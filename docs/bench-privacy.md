@@ -3,10 +3,10 @@
 A result file is published in a public repository under CC0 and stays there. This document says exactly what goes
 into such a file.
 
-> **Status: first implementation.** The benchmark tool is the crate `moe-bench` (binary `moe-bench`). It has only
-> been run against its built-in toy server so far, on macOS; its Linux code paths are compiled but have not run on a
-> Linux machine yet. Three parts enforce the rules below: the tool's self-check before it writes, the file format in
-> [leaderboard/schema/result-0.2.schema.json](../leaderboard/schema/result-0.2.schema.json), which has no field for
+> **Status: first implementation.** The benchmark tool is the crate `moe-bench` (binary `moe-bench`). Its tests run
+> against its built-in toy server on macOS and Linux. Three parts enforce the rules below: the tool's self-check
+> before it writes, the file format in
+> [leaderboard/schema/result-0.3.schema.json](../leaderboard/schema/result-0.3.schema.json), which has no field for
 > anything on the "never" list, and the validator in `leaderboard/tools/validate.py`, which rejects any file that
 > contains such data anyway.
 
@@ -25,7 +25,7 @@ into such a file.
 
 | Group | Fields | Where it comes from |
 |---|---|---|
-| Engine | name, version, source commit, SHA-256 of the executable, build features | your manifest file (`moe-bench hash` computes the hash) |
+| Engine | name, version, source commit, SHA-256 of the executable, build features; optionally the kernel generation or compute path the engine reports | your manifest file (`moe-bench hash` computes the hash) |
 | Model | name, public repository and revision, file names **without directory**, file sizes, SHA-256 of each file | your manifest file (`moe-bench hash` prints name, size and hash without the directory) |
 | Processor | vendor, model name, number of cores and threads | the operating system |
 | Memory | total size rounded to GiB; type, speed and channel count, either detected or stated by you | the operating system or your input |
@@ -33,10 +33,11 @@ into such a file.
 | Device | form factor (mini PC, laptop, ...), product or board **model name** | system information; the board name can be switched off |
 | Power | mains or battery, power profile | the operating system |
 | Software | operating system name and version, kernel release, driver names and versions, CPU governor | the operating system |
+| Device profile (optional) | measured read bandwidth of the memory, the name of the program that measured it, power limit in watts, driver name and version | your manifest file |
 | Settings | tier, approximation switches (name and value), backend, thread count, context size, engine switches | your manifest file |
 | Conditions | base CPU load as a number; temperature before and after if measured; throttling as true, false or unknown (the tool writes unknown: it does not measure it yet) | the operating system |
 | Session | attempt counter, number of aborted runs | the tool |
-| Measurements | every raw run, median, minimum, maximum, spread | the tool |
+| Measurements | per scenario and language of the task texts (`en`, `de`): every raw run, median, minimum, maximum, spread, the sampling preset, the mark `token-not-visible`; drafting statistics if the engine reports them | the tool |
 | Accuracy | deviation from the published reference on the reading and the generating path, or the statement "not measured" | your manifest file (the engine's own tooling measures it) |
 | Deterministic run | a hash of the output generated from a fixed public prompt; the 256 token ids too if the engine sends them, never the text | the tool |
 | Time | start of the session in UTC, **truncated to the full hour** | the system clock |
@@ -55,7 +56,7 @@ into such a file.
 | Serial numbers and unique identifiers: board, drives, system UUID, machine id, volume ids | From the system information at most the product and board model name. |
 | Environment variables | Not read. Proxy settings from the environment are ignored on purpose. |
 | Kernel command line, kernel log, process list, names of other running programs | The base load is recorded as one number. |
-| Time zone, language, keyboard layout | Time is recorded in UTC only. |
+| Time zone, system language, keyboard layout | Time is recorded in UTC only. The language in a result file is the language of the benchmark's own task texts, chosen with `--languages`, not a setting of your machine. |
 | The exact time | Truncated to the hour. |
 | Prompts or outputs other than the fixed public corpus | Of the deterministic run only a hash, and the token ids if the engine sends them. Generated text is kept in memory during the run and never written. |
 | Mail address, Git identity | |

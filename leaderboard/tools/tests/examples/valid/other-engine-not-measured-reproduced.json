@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.2",
-  "result_id": "9ae1d4d50377",
+  "schema_version": "0.3",
+  "result_id": "2918e668e41c",
   "created_utc": "2026-12-20T10:00:00Z",
   "submission": {
     "github": "example-user",
@@ -35,12 +35,12 @@
     "files": [
       {
         "name": "consolidated-00001-of-00002.safetensors",
-        "bytes": 1048576,
+        "bytes": 12000000000,
         "sha256": "690b7596da27a7f534f2f1bc781716113e9d47db180c9e69a830af8cc4e1483e"
       },
       {
         "name": "consolidated-00002-of-00002.safetensors",
-        "bytes": 524288,
+        "bytes": 6000000000,
         "sha256": "758b5e6c4916016312737c05ed39e7a84f600305a60f5d7abfe9fa4f958169fc"
       }
     ]
@@ -97,6 +97,7 @@
   "scenarios": [
     {
       "id": "decode-short",
+      "language": "en",
       "unit": "tok/s",
       "warmup_runs": 1,
       "runs": [
@@ -113,6 +114,7 @@
     },
     {
       "id": "decode-long",
+      "language": "en",
       "unit": "tok/s",
       "warmup_runs": 1,
       "runs": [
@@ -129,6 +131,7 @@
     },
     {
       "id": "prefill-512",
+      "language": "en",
       "unit": "tok/s",
       "warmup_runs": 1,
       "runs": [
@@ -145,6 +148,7 @@
     },
     {
       "id": "prefill-8k",
+      "language": "en",
       "unit": "tok/s",
       "warmup_runs": 1,
       "runs": [

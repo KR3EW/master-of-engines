@@ -2,16 +2,19 @@
 
 How speed and accuracy are measured for the leaderboard, and what makes a run valid.
 
-> **Status: first draft, suite version 0.1.** A first implementation of the benchmark tool exists as the crate
-> `moe-bench` (binary `moe-bench`). It covers the speed scenarios through the HTTP interface and writes result files;
-> where it differs from this specification, the section [The tool: moe-bench](#the-tool-moe-bench) says so. No
-> real engine has been measured with it yet. Every count, tolerance and threshold here is a starting value that has
-> not been calibrated with real runs. The section [What will change](#what-will-change) lists what is still open.
+> **Status: first draft, suite version 0.1, result format 0.3.** A first implementation of the benchmark tool exists
+> as the crate `moe-bench` (binary `moe-bench`). It covers the speed scenarios through the HTTP interface and writes
+> result files; where it differs from this specification, the section [The tool: moe-bench](#the-tool-moe-bench)
+> says so. It has been run against an engine, but no result has been published yet. Every count, tolerance and
+> threshold here is a starting value that has not been calibrated with real runs. The section
+> [What will change](#what-will-change) lists what is still open.
 
 Related documents: the submission and review rules in [leaderboard/README.md](../leaderboard/README.md), the privacy
 rules of the tool in [bench-privacy.md](bench-privacy.md), the file format in
-[leaderboard/schema/result-0.2.schema.json](../leaderboard/schema/result-0.2.schema.json). Format 0.1 is retired:
-its schema file stays in the repository, files in it are no longer accepted.
+[leaderboard/schema/result-0.3.schema.json](../leaderboard/schema/result-0.3.schema.json), the model card and the
+device profile in [formats/model-card.md](formats/model-card.md) and [formats/device-profile.md](formats/device-profile.md).
+Files of format 0.2 stay readable and are shown unranked; format 0.1 is retired: its schema file stays in the
+repository, files in it are no longer accepted.
 
 ## Principles
 
@@ -27,6 +30,32 @@ its schema file stays in the repository, files in it are no longer accepted.
    them.
 6. **Nothing here proves a run took place.** The rules make cheating harder and easier to notice. What makes a number
    trustworthy is that other people reproduce it.
+
+## Languages: compared in English
+
+Every scenario is measured with English task texts, and **only the English series is ranked or compared with other
+engines**. Other engines measure and publish their speed with English prompts. The speed of an engine that drafts
+tokens depends on the text it writes, so only the same English texts make numbers comparable across engines.
+
+The same tasks also exist in German, written for this suite (`bench/tasks.json`, `bench/system/`). A session can run
+both (`moe-bench run --languages en,de`): all scenarios in English first, then all in German. The German results are
+an additional, named series (`german-additional` in `bench/suite.json`). They are in the result file next to the
+English ones, each scenario marked with its language, and the leaderboard page shows them per row, collapsed, with
+the difference to English. They never change the order and never replace a missing English series: the validator
+refuses a file without the English series of every mandatory scenario.
+
+### Speed depends on the text
+
+Engines that draft several tokens and verify them in one forward pass (multi-token prediction, lookup in the
+prompt) commit more tokens per pass on text that is easy to predict. Copying a passage, code and English prose
+usually give more tokens per pass than free prose in another language. The same engine on the same machine can
+therefore show quite different rates for different tasks, and a rate is comparable only with a rate for **the same
+texts**. That is why the suite fixes the texts for every engine, and why `moe-bench compare` runs two engines on the
+same tasks in alternation.
+
+A result can carry what explains such a rate, if the engine reports it: per scenario, `draft.tokens_per_pass`
+(tokens committed per forward pass, 1 without drafting), `draft.acceptance_pct` (accepted divided by proposed draft
+tokens) and `draft.pass_ms` (time per pass). These numbers are shown, not ranked.
 
 ## Precision tiers
 
@@ -94,6 +123,21 @@ Time to first token and the rate of the remaining tokens are reported separately
 a slow start or a slow stream.
 
 Not measured in suite 0.1: energy per token. The counters need administrator rights on most systems.
+
+### The three numbers next to the long generation rate
+
+The leaderboard page shows, for `decode-long`:
+
+| Number | Meaning |
+|---|---|
+| Device bound | `bound [tok/s] = read bandwidth [10^9 bytes/s] × 10^9 / bytes per token`. The read bandwidth is the one measured on the machine (`device_profile.memory_read_gb_s` in the result file). The bytes per token are the bytes of weights the model reads to generate one token in one conversation without drafting, from the model card: for the precision recipe named in `trunk-precision-recipe` if the card states it, otherwise for the files as published. |
+| Best known | The highest English median of the same model files, hardware class and tier among the results that count for a ranking. |
+| This row | The value of the file, with its tier and the accuracy of the generating path in the same cell. |
+
+The bound is the rate if reading the weights were the only cost. It is not a hard limit: an engine that stores
+weights more compactly than the basis of the bound, or that commits several tokens per pass, can exceed it, which is
+why the page names the basis. The bound is shown only when the model card lists exactly the model files of the
+result (same SHA-256 values) and the result carries a measured read bandwidth.
 
 ### Statistics
 
@@ -204,6 +248,10 @@ result as "output differs"; it is not rejected.
    `true`, `false`, and `"unknown"` if the tool could not measure it. `unknown` is not a claim that nothing
    throttled; the page shows it. A result with `throttled: true` is never reproduced or confirmed.
 8. **No caches across runs.** The prompt cache is off, and every prefill run starts from an empty state.
+   **Clean window.** No request other than the benchmark's own may reach the engine while a series runs. A series
+   during which a foreign request arrived is discarded and measured again. `moe-bench` checks `/health` before every
+   run; where the engine keeps a request log, check it for requests without the tool's `X-Client-Request-Id`
+   (`moe-bench-...`) in the time window of the series.
 9. **No special treatment of the benchmark.** An engine must not recognise benchmark input and handle it differently.
    The changing challenge makes recognition harder.
 10. **Complete session.** The tool counts aborted and repeated attempts of a session (`session.attempt_index`,
@@ -278,10 +326,20 @@ commands. This section states how the first implementation reads the rules above
 - **Parallel conversations**: total rate is all generated tokens divided by the time from the first request sent to
   the last token received; rate per conversation is the median of the single rates; the 95th percentile uses the
   nearest-rank method.
-- **Prompt size is nominal.** Prompts are cut from a handbook text by characters. With `--calibrate` the tool first
-  measures characters per token with two one-token requests; single prompts still differ by a few percent, because
-  text density varies. The real count of every run is in the detail report, and a run more than 10 % off its nominal
-  size is flagged `prompt-size-off`.
+- **Prompt size and how prompts are cut.** Prompts are cut from a handbook text by characters. With `--calibrate`
+  the tool first measures characters per token with two one-token requests of different size that start at the
+  same place of the handbook, counting the characters of every text of the request; what the endpoint adds around
+  the texts (the chat template) is the only remaining overhead. Each prompt is then cut so that template, system
+  text, nonce, task and handbook part together come to the nominal size: the other texts of that very request are
+  subtracted before the handbook part is cut. Every language is calibrated on its own texts, because characters per
+  token differ between languages. Single prompts still differ by a few percent, because text density varies. The
+  real count of every run is in the detail report, and a run more than 10 % off its nominal size is flagged
+  `prompt-size-off`.
+- **A token that never appears as text.** Some engines open every answer with a marker (for example the start of
+  the reasoning part) that is generated but never streamed as text. With one token allowed, as in the reading
+  scenarios, the answer then has no visible token at all. If `usage` reports exactly one generated token and no text
+  arrived, the arrival of the finish reason counts as the time of that token, and the run is marked
+  `token-not-visible` (in the result file: `marks` of the scenario).
 - **Cold reading.** Every prompt of a cold scenario begins with a nonce, and the handbook passage rotates from run to
   run. An engine cannot be told through this interface to switch its prompt cache off; the nonce makes a prefix cache
   miss instead.
@@ -290,15 +348,26 @@ commands. This section states how the first implementation reads the rules above
   with a coefficient of variation above 5 % is `noisy`, single runs more than 15 % from the median are marked.
 - **Failed runs** (error status, time limit, broken stream, missing token counts) are repeated once and counted in
   `session.aborted_runs`.
-- **Sampling.** `greedy` is temperature 0. The vendor preset is the recommendation of the model vendor; for Mistral 5
-  Nano that is temperature 1.0, top-p 1.0, min-p 0.005 (`--vendor-sampling` replaces it). The seed is fixed.
-  Engine-specific request fields (for example reasoning switches) are passed with `--extra-body`; the detail report
-  lists their names.
+- **Sampling.** Every scenario names its sampling preset in `bench/suite.json`, and the result file records it per
+  scenario (`sampling_preset`). `greedy` is temperature 0. The vendor preset is the recommendation of the model
+  vendor; for Mistral 5 Nano that is temperature 1.0, top-p 1.0, min-p 0.005 (`--vendor-sampling` replaces it). The
+  seed is fixed. `--sampling-preset <name>` runs every scenario with one preset instead, for example generation with
+  sampling; that measures something other than the suite, so such a session gets no leaderboard file. Engine-specific
+  request fields (for example reasoning switches) are passed with `--extra-body`; the detail report lists their
+  names.
+- **Drafting counters.** If the final `usage` object of a response carries an object `draft` with the counters
+  `passes`, `proposed_tokens` and `accepted_tokens`, the tool computes tokens per pass, the accepted share and the
+  time per pass (the generating window divided by the passes after the first) and writes their medians as `draft`
+  of the generating scenarios. This is not part of the OpenAI interface; an endpoint without it gets no draft
+  statistics, and nothing is estimated.
+- **Engine, device.** The manifest can name the kernel generation or compute path the engine reports
+  (`engine.compute_path`, free text) and a measured device profile (`device_profile`: read bandwidth, power limit,
+  driver). Both are optional; the device profile gives the page its bandwidth bound.
 
 ### Scenarios beyond the result format
 
 Defined as data in `bench/suite.json`, with texts in `bench/` in English and German. These appear in the detail
-report (`moe-bench-report-<label>.json`) only, because format 0.2 has no place for them:
+report (`moe-bench-report-<label>.json`) only, because the result format has no place for them:
 
 | Scenario | What it shows |
 |---|---|
@@ -308,7 +377,16 @@ report (`moe-bench-report-<label>.json`) only, because format 0.2 has no place f
 | `followup` | Several turns of one conversation: time to first token and reading rate from the second turn on, and the share of cached prompt tokens if the endpoint reports it. |
 | `abort-recovery` | Closing the connection in the middle of a long answer, then the time to first token of the next request. |
 
-`moe-bench compare` runs two endpoints in alternation, run by run (A B A B), and prints medians, ranges and the ratio.
+`moe-bench compare` runs two endpoints in alternation, run by run (A B A B), and prints medians, ranges and the
+ratio for every series; its verdict counts the English series only.
+
+### Measuring an engine you use every day
+
+A benchmark session sends hundreds of requests with prompts that no cache knows. An engine that keeps
+conversations in memory (a prefix cache or a pool of held conversations) fills it with them and may push out the
+conversations of its real users, who then wait for their prompts to be read again. If you measure the engine you
+rely on, measure when nobody needs it, consider fewer runs of the large reading scenarios, and restart it or empty
+its cache afterwards if it offers that.
 
 ### Not implemented yet
 
@@ -317,7 +395,8 @@ report (`moe-bench-report-<label>.json`) only, because format 0.2 has no place f
 - **Accuracy.** The tool does not measure it; it has no access to output distributions through this interface. The
   numbers for both paths come from the engine's own tooling through a manifest. Without them the result file says
   `accuracy.status: not-measured`.
-- **Deterministic run.** The request asks for token ids (`return_token_ids: true`). If the endpoint sends 256 of them
+- **Deterministic run.** It always uses the English prompt, also in a session that runs other languages, so that
+  hashes of different sessions compare. The request asks for token ids (`return_token_ids: true`). If the endpoint sends 256 of them
   (a `token_ids` array in the chunk, the choice or the delta), the file has the kind `token-ids`. If the endpoint
   ignores the field, or refuses it (the request is then repeated without it), the file has the kind `text`. The
   request is sent twice to see whether the endpoint repeats itself; the answer to that is in the detail report.

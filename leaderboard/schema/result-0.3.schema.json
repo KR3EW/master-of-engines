@@ -1,0 +1,887 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/KR3EW/master-of-engines/main/leaderboard/schema/result-0.3.schema.json",
+  "title": "MoE leaderboard result, format 0.3",
+  "description": "One benchmark session of one engine with one model on one machine. Unknown fields are rejected everywhere. Strings are restricted to plain character sets so that no value can carry markup, a file system path or a host name. Every scenario names the language of its task texts; rankings use only the English ('en') series, other languages are additional series. Rules that a schema cannot express (statistics that match the raw runs, hashes, private-data patterns, file location, which fields belong to which accuracy status and determinism kind, the link between tier and approximations, mandatory English series) are checked by leaderboard/tools/validate.py. Format 0.2 stays readable; format 0.1 is no longer accepted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "result_id",
+    "created_utc",
+    "submission",
+    "tool",
+    "challenge",
+    "engine",
+    "model",
+    "hardware",
+    "software",
+    "settings",
+    "conditions",
+    "session",
+    "scenarios",
+    "accuracy",
+    "determinism"
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "gitsha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "name": {
+      "description": "Human-readable product or version name.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,79}$"
+    },
+    "slug": {
+      "description": "Machine-readable identifier that is safe to use as a directory name.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]{1,32})?$"
+    },
+    "measurement": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "path_accuracy": {
+      "description": "Deviation from the reference on one path of the engine.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "positions",
+        "kld_mean",
+        "top1_agreement_pct"
+      ],
+      "properties": {
+        "positions": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 100000000
+        },
+        "kld_mean": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "kld_p99": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "top1_agreement_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "ppl_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "description": "Version of this file format.",
+      "const": "0.3"
+    },
+    "result_id": {
+      "description": "Identifier derived from the content, see leaderboard/README.md. It names the file; it is not an integrity protection.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$"
+    },
+    "created_utc": {
+      "description": "Start of the session in UTC, truncated to the full hour.",
+      "type": "string",
+      "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):00:00Z$"
+    },
+    "submission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "github",
+        "state",
+        "license"
+      ],
+      "properties": {
+        "github": {
+          "description": "GitHub account of the submitter, given by the submitter. The only personal identifier in the file.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9](-?[A-Za-z0-9]){0,38}$"
+        },
+        "state": {
+          "description": "Review state. New files are always 'submitted'. Only maintainers change this field, and it is the only field that may change after a file has been merged.",
+          "enum": [
+            "submitted",
+            "reproduced-1",
+            "confirmed",
+            "disputed",
+            "withdrawn"
+          ]
+        },
+        "license": {
+          "description": "The submitter dedicates the file to the public domain.",
+          "const": "CC0-1.0"
+        }
+      }
+    },
+    "tool": {
+      "description": "The benchmark tool that wrote the file.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "commit",
+        "suite_version"
+      ],
+      "properties": {
+        "name": {
+          "const": "moe-bench"
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "commit": {
+          "$ref": "#/$defs/gitsha"
+        },
+        "suite_version": {
+          "description": "Version of scenarios, corpus and rules. Results are only comparable within the same suite version.",
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        }
+      }
+    },
+    "challenge": {
+      "description": "A recent commit of the main branch of this repository. It is mixed into the prompt of the deterministic run, so old output cannot be replayed.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "value"
+      ],
+      "properties": {
+        "source": {
+          "const": "git-main-commit"
+        },
+        "value": {
+          "$ref": "#/$defs/gitsha"
+        }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "commit",
+        "binary_sha256",
+        "build"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/slug"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$"
+        },
+        "commit": {
+          "description": "Source commit the binary was built from.",
+          "$ref": "#/$defs/gitsha"
+        },
+        "binary_sha256": {
+          "description": "SHA-256 of the engine executable that ran.",
+          "$ref": "#/$defs/sha256"
+        },
+        "adapter": {
+          "description": "Benchmark adapter used for an engine other than moe.",
+          "$ref": "#/$defs/slug"
+        },
+        "compute_path": {
+          "description": "Optional, free identifier of the kernel generation or compute path the engine reports for this session, for example 'gen3'. Descriptive only: it does not change the result group.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._+:-]{0,63}$"
+        },
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "official"
+          ],
+          "properties": {
+            "official": {
+              "description": "True only for an unmodified release binary of this project.",
+              "type": "boolean"
+            },
+            "features": {
+              "type": "array",
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/slug"
+              }
+            }
+          }
+        }
+      }
+    },
+    "model": {
+      "description": "The public checkpoint that was loaded. Rankings exist only per exact set of files.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "source_repo",
+        "revision",
+        "format",
+        "files"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/slug"
+        },
+        "source_repo": {
+          "description": "Public repository identifier in the form owner/name.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+        },
+        "revision": {
+          "$ref": "#/$defs/gitsha"
+        },
+        "format": {
+          "enum": [
+            "safetensors",
+            "gguf",
+            "other"
+          ]
+        },
+        "quantization": {
+          "description": "Label of the published files if the publisher offers several, for example a GGUF quantization name.",
+          "$ref": "#/$defs/slug"
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "bytes",
+              "sha256"
+            ],
+            "properties": {
+              "name": {
+                "description": "File name without any directory.",
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 17592186044416
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256"
+              }
+            }
+          }
+        }
+      }
+    },
+    "hardware": {
+      "description": "What describes the class of the machine, and nothing that identifies one machine.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "class_id",
+        "cpu",
+        "memory",
+        "power"
+      ],
+      "properties": {
+        "class_id": {
+          "description": "Hardware class as listed in docs/methodology.md, for example amd-strix-halo-128g.",
+          "$ref": "#/$defs/slug"
+        },
+        "cpu": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "vendor",
+            "model",
+            "cores",
+            "threads"
+          ],
+          "properties": {
+            "vendor": {
+              "$ref": "#/$defs/name"
+            },
+            "model": {
+              "$ref": "#/$defs/name"
+            },
+            "cores": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024
+            },
+            "threads": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2048
+            }
+          }
+        },
+        "memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "total_gib",
+            "source"
+          ],
+          "properties": {
+            "total_gib": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8192
+            },
+            "type": {
+              "$ref": "#/$defs/name"
+            },
+            "speed_mts": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "channels": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16
+            },
+            "source": {
+              "description": "Whether type, speed and channels were read from the system or stated by the submitter.",
+              "enum": [
+                "detected",
+                "declared"
+              ]
+            }
+          }
+        },
+        "gpu": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "vendor",
+            "model"
+          ],
+          "properties": {
+            "vendor": {
+              "$ref": "#/$defs/name"
+            },
+            "model": {
+              "$ref": "#/$defs/name"
+            },
+            "memory_mib": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 16777216
+            },
+            "shared": {
+              "type": "boolean"
+            }
+          }
+        },
+        "board": {
+          "description": "Product or board model name. Never a serial number.",
+          "$ref": "#/$defs/name"
+        },
+        "form": {
+          "enum": [
+            "mini-pc",
+            "laptop",
+            "desktop",
+            "handheld",
+            "server",
+            "other"
+          ]
+        },
+        "power": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {
+              "enum": [
+                "ac",
+                "battery",
+                "unknown"
+              ]
+            },
+            "profile": {
+              "$ref": "#/$defs/slug"
+            }
+          }
+        }
+      }
+    },
+    "software": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "os",
+        "kernel"
+      ],
+      "properties": {
+        "os": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ],
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/name"
+            },
+            "version": {
+              "$ref": "#/$defs/name"
+            }
+          }
+        },
+        "kernel": {
+          "description": "Kernel release string only. Never the host name.",
+          "type": "string",
+          "pattern": "^[0-9A-Za-z.+_-]{1,64}$"
+        },
+        "drivers": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/slug"
+              },
+              "version": {
+                "$ref": "#/$defs/name"
+              }
+            }
+          }
+        },
+        "governor": {
+          "$ref": "#/$defs/slug"
+        }
+      }
+    },
+    "device_profile": {
+      "description": "Optional: what the machine can do, measured, without anything that identifies it. Used to compute the bandwidth bound shown next to the speed (see docs/methodology.md). The full format is docs/formats/device-profile.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "memory_read_gb_s"
+      ],
+      "properties": {
+        "memory_read_gb_s": {
+          "description": "Measured rate of reading from memory on the compute device that ran the model, in 10^9 bytes per second.",
+          "type": "number",
+          "minimum": 0.001,
+          "maximum": 100000
+        },
+        "memory_read_method": {
+          "description": "Name of the program or kernel that measured the read rate.",
+          "$ref": "#/$defs/slug"
+        },
+        "power_limit_w": {
+          "description": "Power limit of the package or device in watts, as set during the session.",
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "driver": {
+          "description": "Driver of the compute device during the session.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ],
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/slug"
+            },
+            "version": {
+              "$ref": "#/$defs/name"
+            }
+          }
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "approximations",
+        "backend",
+        "threads",
+        "context",
+        "tuned",
+        "prompt_cache",
+        "flags"
+      ],
+      "properties": {
+        "tier": {
+          "description": "Precision tier. 'exact' behaves like the reference of the model vendor and has no approximation switch set. 'fast' is anything else.",
+          "enum": [
+            "exact",
+            "fast"
+          ]
+        },
+        "approximations": {
+          "description": "Every switch that was set in this session and can change the output compared with tier 'exact', each with its name and value: for example the precision recipe of the trunk, verifying drafts with fewer experts, a different precision for reading the prompt than for generating, an approximate output head. The list is empty if and only if the tier is 'exact'.",
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/slug"
+              },
+              "value": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._+:,=()/-]{0,79}$"
+              }
+            }
+          }
+        },
+        "backend": {
+          "$ref": "#/$defs/slug"
+        },
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048
+        },
+        "context": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216
+        },
+        "tuned": {
+          "description": "True if any engine switch differs from the engine's defaults.",
+          "type": "boolean"
+        },
+        "prompt_cache": {
+          "description": "Caches that survive from one run to the next are not allowed.",
+          "const": false
+        },
+        "flags": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "pattern": "^--[a-z0-9][a-z0-9-]{0,39}(=[A-Za-z0-9._:,+-]{1,64})?$"
+          }
+        }
+      }
+    },
+    "conditions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "quiet",
+        "idle_cpu_pct",
+        "throttled"
+      ],
+      "properties": {
+        "quiet": {
+          "description": "False if the session was forced to run on a busy system.",
+          "type": "boolean"
+        },
+        "idle_cpu_pct": {
+          "description": "CPU load measured before the session started.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "temp_c_before": {
+          "type": "number",
+          "minimum": -40,
+          "maximum": 150
+        },
+        "temp_c_after": {
+          "type": "number",
+          "minimum": -40,
+          "maximum": 150
+        },
+        "throttled": {
+          "description": "Whether the machine throttled during the session: true, false, or 'unknown' if the tool could not measure it. 'unknown' is not a claim that nothing throttled.",
+          "enum": [
+            true,
+            false,
+            "unknown"
+          ]
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attempt_index",
+        "aborted_runs"
+      ],
+      "properties": {
+        "attempt_index": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "aborted_runs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        }
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 96,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "language",
+          "unit",
+          "warmup_runs",
+          "runs",
+          "median",
+          "min",
+          "max",
+          "cv_pct"
+        ],
+        "properties": {
+          "id": {
+            "enum": [
+              "decode-short",
+              "decode-long",
+              "decode-long-tail",
+              "prefill-512",
+              "prefill-8k",
+              "ttft-chat",
+              "parallel-4-total",
+              "parallel-4-stream",
+              "parallel-4-ttft-p95",
+              "parallel-16-total",
+              "parallel-16-stream",
+              "parallel-16-ttft-p95",
+              "memory-peak-rss",
+              "memory-peak-gpu",
+              "start-warm",
+              "start-cold"
+            ]
+          },
+          "language": {
+            "description": "Language of the task texts of this series, as a two-letter ISO 639-1 code. 'en' is the ranked series.",
+            "type": "string",
+            "pattern": "^[a-z]{2}$"
+          },
+          "unit": {
+            "enum": [
+              "tok/s",
+              "ms",
+              "MiB"
+            ]
+          },
+          "sampling_preset": {
+            "description": "Name of the sampling preset of the suite that this scenario used, for example 'greedy' or 'vendor'.",
+            "$ref": "#/$defs/slug"
+          },
+          "warmup_runs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "runs": {
+            "description": "Every counted run of the session, in order. No run is left out.",
+            "type": "array",
+            "minItems": 5,
+            "maxItems": 50,
+            "items": {
+              "$ref": "#/$defs/measurement"
+            }
+          },
+          "median": {
+            "$ref": "#/$defs/measurement"
+          },
+          "min": {
+            "$ref": "#/$defs/measurement"
+          },
+          "max": {
+            "$ref": "#/$defs/measurement"
+          },
+          "cv_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "marks": {
+            "description": "Remarks about how the value was taken. 'token-not-visible': at least one counted run generated a single token that never appeared as text (for example a marker that opens the reasoning part); its time is the arrival of the finish reason.",
+            "type": "array",
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "token-not-visible"
+              ]
+            }
+          },
+          "draft": {
+            "description": "Optional, for engines that draft tokens and verify them in one pass (for example multi-token prediction), if the engine reports it: what explains the speed. Medians over the counted runs. At least one field.",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "tokens_per_pass": {
+                "description": "Tokens committed per forward pass of the model (1 without drafting).",
+                "type": "number",
+                "minimum": 1,
+                "maximum": 64
+              },
+              "acceptance_pct": {
+                "description": "Accepted draft tokens divided by proposed draft tokens, in percent.",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "pass_ms": {
+                "description": "Wall time per forward pass in milliseconds.",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000000
+              }
+            }
+          }
+        }
+      },
+      "description": "Speed scenarios, each once per task language. The English series ('en') is mandatory and the only one that is ranked; series in other languages are additional information."
+    },
+    "accuracy": {
+      "description": "Deviation of this engine, with the settings and approximation switches of this session, from the published reference of tier 'exact'. With status 'measured' the reference fields and both paths are mandatory; with status 'not-measured' no other field is allowed. A result without measured accuracy is listed in a separate table and can never reach the state 'confirmed'.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "measured",
+            "not-measured"
+          ]
+        },
+        "reference_tier": {
+          "const": "exact"
+        },
+        "reference_id": {
+          "$ref": "#/$defs/slug"
+        },
+        "reference_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "corpus_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "prefill": {
+          "description": "The path that reads a prompt: logits of the engine for the corpus read in one piece.",
+          "$ref": "#/$defs/path_accuracy"
+        },
+        "decode": {
+          "description": "The path that generates: logits of the engine while it writes the corpus token by token the way the speed scenarios ran, including drafting and every approximation switch of this session.",
+          "$ref": "#/$defs/path_accuracy"
+        }
+      }
+    },
+    "determinism": {
+      "description": "Greedy generation from a fixed prompt plus the challenge. Anyone with the same binary, model files and backend can recompute it. 'kind' says what was hashed: the token ids (then they are in the file) or the text.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prompt_id",
+        "seed",
+        "sampler",
+        "n_tokens",
+        "kind",
+        "sequence_sha256"
+      ],
+      "properties": {
+        "prompt_id": {
+          "$ref": "#/$defs/slug"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "sampler": {
+          "const": "greedy"
+        },
+        "n_tokens": {
+          "const": 256
+        },
+        "kind": {
+          "description": "'token-ids': SHA-256 over the 256 token ids as decimal numbers joined by commas. 'text': SHA-256 over the UTF-8 bytes of the generated text, for engines whose interface does not give token ids.",
+          "enum": [
+            "token-ids",
+            "text"
+          ]
+        },
+        "sequence_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "token_ids": {
+          "description": "Mandatory with kind 'token-ids', not allowed with kind 'text'.",
+          "type": "array",
+          "minItems": 256,
+          "maxItems": 256,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000
+          }
+        }
+      }
+    },
+    "notes": {
+      "description": "Optional free text. No markup, no quotes, no line breaks.",
+      "type": "string",
+      "maxLength": 500,
+      "pattern": "^[A-Za-z0-9 .,;:()/+%=_-]*$"
+    }
+  }
+}

@@ -272,7 +272,7 @@ The file contains no time stamp and no host name; the same measurement gives the
 The benchmark tool copies the leaderboard's `accuracy` object from it
 (`AccuracyManifest::leaderboard_accuracy`):
 
-| Leaderboard field (schema 0.2) | From the manifest |
+| Leaderboard field (format 0.3, unchanged since 0.2) | From the manifest |
 |---|---|
 | `status` | `measured` |
 | `reference_tier` | `reference.tier` (must be `exact`) |

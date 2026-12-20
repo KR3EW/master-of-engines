@@ -1,0 +1,582 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/KR3EW/master-of-engines/main/leaderboard/schema/model-card-0.1.schema.json",
+  "title": "MoE model card, format 0.1",
+  "description": "What a model is and where it comes from, as data: identity and files, structure as a sequence of building blocks with their sizes, number formats as published, tokenizer and prompt format, capabilities, and the precision recipes of the engine with room for their measured deviation. Only facts from the published files and the publisher's description. Unknown fields are rejected. See docs/formats/model-card.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "format_version",
+    "name",
+    "display_name",
+    "license",
+    "source",
+    "files",
+    "architecture",
+    "formats_as_published",
+    "language",
+    "capabilities",
+    "recipes"
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "gitsha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "name": {
+      "description": "Human-readable name.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,79}$"
+    },
+    "slug": {
+      "description": "Machine-readable identifier.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "file_name": {
+      "description": "File name without any directory.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "text": {
+      "description": "Short plain text: no markup, no quotes, no line breaks.",
+      "type": "string",
+      "maxLength": 300,
+      "pattern": "^[A-Za-z0-9 .,;:()/+%=_*-]*$"
+    },
+    "utc_hour": {
+      "type": "string",
+      "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):00:00Z$"
+    },
+    "path_accuracy": {
+      "description": "Deviation from the reference on one path, as in the result format.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "positions",
+        "kld_mean",
+        "top1_agreement_pct"
+      ],
+      "properties": {
+        "positions": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 100000000
+        },
+        "kld_mean": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "kld_p99": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "top1_agreement_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "ppl_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        }
+      }
+    },
+    "size": {
+      "description": "One named size of a block, for example hidden or experts.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/slug"
+        },
+        "value": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        }
+      }
+    }
+  },
+  "properties": {
+    "format": {
+      "const": "moe-model-card"
+    },
+    "format_version": {
+      "const": "0.1"
+    },
+    "name": {
+      "description": "Identifier of the model, the same as model.name in result files.",
+      "$ref": "#/$defs/slug"
+    },
+    "display_name": {
+      "$ref": "#/$defs/name"
+    },
+    "license": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "description": "SPDX identifier, or 'other' for a license without one.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "file": {
+          "description": "License file among the published files.",
+          "$ref": "#/$defs/file_name"
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hub",
+        "repo",
+        "revision"
+      ],
+      "properties": {
+        "hub": {
+          "enum": [
+            "huggingface"
+          ]
+        },
+        "repo": {
+          "description": "Public repository in the form owner/name.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+        },
+        "revision": {
+          "$ref": "#/$defs/gitsha"
+        },
+        "published_utc": {
+          "$ref": "#/$defs/utc_hour"
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "role",
+          "bytes",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/file_name"
+          },
+          "role": {
+            "enum": [
+              "weights",
+              "weights-index",
+              "config",
+              "tokenizer",
+              "chat-template",
+              "license",
+              "readme",
+              "other"
+            ]
+          },
+          "bytes": {
+            "description": "Size in bytes, or null if not recorded yet.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 17592186044416
+          },
+          "sha256": {
+            "description": "SHA-256 of the file, or null if not recorded yet.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "parameters": {
+      "description": "Parameter counts as stated by the publisher or counted from the file headers.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "basis"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000000000
+        },
+        "active_per_token": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000000000
+        },
+        "basis": {
+          "enum": [
+            "publisher",
+            "file-headers"
+          ]
+        }
+      }
+    },
+    "architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "blocks"
+      ],
+      "properties": {
+        "family": {
+          "description": "Name of the architecture family, as the publisher calls it.",
+          "$ref": "#/$defs/name"
+        },
+        "layer_pattern": {
+          "description": "The publisher's own string that encodes the order of the blocks, copied unchanged from the configuration file.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9*+._=-]{1,1024}$"
+        },
+        "sizes": {
+          "description": "Sizes that hold for the whole model, for example hidden or vocabulary.",
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/size"
+          }
+        },
+        "blocks": {
+          "description": "The model from input to output as a sequence of building blocks. Consecutive identical blocks are one entry with a count.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "block",
+              "count"
+            ],
+            "properties": {
+              "block": {
+                "description": "Name of the building block, for example embedding, gdp-mixer, sparse-attention, dense-ffn, moe-ffn, output-head, mtp-head.",
+                "$ref": "#/$defs/slug"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000
+              },
+              "sizes": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "$ref": "#/$defs/size"
+                }
+              },
+              "note": {
+                "$ref": "#/$defs/text"
+              }
+            }
+          }
+        }
+      }
+    },
+    "formats_as_published": {
+      "description": "Number format of each tensor role in the published files.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "role",
+          "format"
+        ],
+        "properties": {
+          "role": {
+            "$ref": "#/$defs/slug"
+          },
+          "format": {
+            "description": "For example bf16, f32, mxfp4, or bf16-on-fp8-grid for bf16 values that lie on an FP8 grid with block scales.",
+            "$ref": "#/$defs/slug"
+          },
+          "block": {
+            "description": "Elements per scale block, if the format has block scales.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65536
+          },
+          "note": {
+            "$ref": "#/$defs/text"
+          }
+        }
+      }
+    },
+    "bytes_per_token": {
+      "description": "Bytes of weights read to generate one token in one conversation without drafting, with the files as published. Input of the bandwidth bound on the leaderboard page.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "basis"
+      ],
+      "properties": {
+        "value": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 17592186044416
+        },
+        "basis": {
+          "enum": [
+            "file-headers"
+          ]
+        },
+        "covers": {
+          "$ref": "#/$defs/text"
+        }
+      }
+    },
+    "language": {
+      "description": "Tokenizer, prompt format and the publisher's recommendations.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tokenizer",
+        "chat_template"
+      ],
+      "properties": {
+        "tokenizer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "file"
+          ],
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/slug"
+            },
+            "file": {
+              "$ref": "#/$defs/file_name"
+            },
+            "vocab_size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            }
+          }
+        },
+        "chat_template": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {
+              "enum": [
+                "tokenizer-file",
+                "template-file",
+                "engine"
+              ]
+            },
+            "file": {
+              "$ref": "#/$defs/file_name"
+            }
+          }
+        },
+        "reasoning_levels": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/slug"
+          }
+        },
+        "default_reasoning": {
+          "$ref": "#/$defs/slug"
+        },
+        "recommended_sampling": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "temperature": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 10
+            },
+            "top_p": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "top_k": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000
+            },
+            "min_p": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "languages": {
+          "description": "Languages the publisher names, as two-letter codes.",
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z]{2}$"
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "draft_head",
+        "vision",
+        "tool_calls"
+      ],
+      "properties": {
+        "draft_head": {
+          "description": "A head that proposes further tokens (multi-token prediction).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "present"
+          ],
+          "properties": {
+            "present": {
+              "type": "boolean"
+            },
+            "depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            }
+          }
+        },
+        "vision": {
+          "type": "boolean"
+        },
+        "tool_calls": {
+          "type": "boolean"
+        },
+        "external_tables": {
+          "description": "The model needs tables outside the weight files, for example an n-gram embedding.",
+          "type": "boolean"
+        },
+        "max_context": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1073741824
+        }
+      }
+    },
+    "recipes": {
+      "description": "Precision recipes of the engine for this model: which format each tensor gets. The measured deviation sits next to the recipe and does not change it.",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "tier",
+          "bytes_per_token",
+          "deviation"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/slug"
+          },
+          "tier": {
+            "enum": [
+              "exact",
+              "fast"
+            ]
+          },
+          "description": {
+            "$ref": "#/$defs/text"
+          },
+          "bytes_per_token": {
+            "description": "Bytes of weights read per generated token with this recipe, or null if not stated yet.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 17592186044416
+          },
+          "deviation": {
+            "description": "Measured deviation from the reference of tier exact, or null while it is not measured.",
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "reference_id",
+              "measured_utc",
+              "prefill",
+              "decode"
+            ],
+            "properties": {
+              "reference_id": {
+                "$ref": "#/$defs/slug"
+              },
+              "measured_utc": {
+                "$ref": "#/$defs/utc_hour"
+              },
+              "prefill": {
+                "$ref": "#/$defs/path_accuracy"
+              },
+              "decode": {
+                "$ref": "#/$defs/path_accuracy"
+              }
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "$ref": "#/$defs/text"
+    }
+  }
+}

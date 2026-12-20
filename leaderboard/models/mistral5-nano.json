@@ -1,0 +1,2223 @@
+{
+  "format": "moe-model-card",
+  "format_version": "0.1",
+  "name": "mistral5-nano",
+  "display_name": "Mistral 5 Nano (NemoChonk 95B Preview)",
+  "license": {
+    "id": "other",
+    "name": "Mistral 5 Ecosystem Open-Weight License",
+    "file": "LICENSE.md"
+  },
+  "source": {
+    "hub": "huggingface",
+    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+    "published_utc": "2026-12-18T17:00:00Z"
+  },
+  "files": [
+    {
+      "name": "LICENSE.md",
+      "role": "license",
+      "bytes": 3010,
+      "sha256": null
+    },
+    {
+      "name": "README.md",
+      "role": "readme",
+      "bytes": 15310,
+      "sha256": null
+    },
+    {
+      "name": "consolidated-00001-of-00004.safetensors",
+      "role": "weights",
+      "bytes": 19998636842,
+      "sha256": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e"
+    },
+    {
+      "name": "consolidated-00002-of-00004.safetensors",
+      "role": "weights",
+      "bytes": 19978548978,
+      "sha256": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e"
+    },
+    {
+      "name": "consolidated-00003-of-00004.safetensors",
+      "role": "weights",
+      "bytes": 19998712196,
+      "sha256": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5"
+    },
+    {
+      "name": "consolidated-00004-of-00004.safetensors",
+      "role": "weights",
+      "bytes": 3314684526,
+      "sha256": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54"
+    },
+    {
+      "name": "consolidated.safetensors.index.json",
+      "role": "weights-index",
+      "bytes": 5169469,
+      "sha256": null
+    },
+    {
+      "name": "params.json",
+      "role": "config",
+      "bytes": 3908,
+      "sha256": null
+    },
+    {
+      "name": "tekken.json",
+      "role": "tokenizer",
+      "bytes": 33528416,
+      "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    }
+  ],
+  "parameters": {
+    "total": 95200000000,
+    "active_per_token": 6700000000,
+    "basis": "publisher"
+  },
+  "architecture": {
+    "family": "NemoChonk",
+    "layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+    "sizes": [
+      {
+        "name": "hidden",
+        "value": 3072
+      },
+      {
+        "name": "vocabulary",
+        "value": 262144
+      },
+      {
+        "name": "sublayers",
+        "value": 72
+      },
+      {
+        "name": "residual-streams",
+        "value": 3
+      },
+      {
+        "name": "max-positions",
+        "value": 1048576
+      }
+    ],
+    "blocks": [
+      {
+        "block": "embedding",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "vocabulary",
+            "value": 262144
+          },
+          {
+            "name": "hidden",
+            "value": 3072
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "dense-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "hidden",
+            "value": 12288
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "dense-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "hidden",
+            "value": 12288
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "sparse-attention",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "heads",
+            "value": 16
+          },
+          {
+            "name": "kv-heads",
+            "value": 1
+          },
+          {
+            "name": "head-dim",
+            "value": 256
+          },
+          {
+            "name": "indexer-heads",
+            "value": 4
+          },
+          {
+            "name": "indexer-head-dim",
+            "value": 128
+          },
+          {
+            "name": "indexer-top-k",
+            "value": 2048
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "moe-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "experts",
+            "value": 512
+          },
+          {
+            "name": "experts-per-token",
+            "value": 10
+          },
+          {
+            "name": "shared-experts",
+            "value": 1
+          },
+          {
+            "name": "expert-hidden",
+            "value": 4096
+          },
+          {
+            "name": "expert-latent",
+            "value": 768
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "dense-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "hidden",
+            "value": 12288
+          }
+        ]
+      },
+      {
+        "block": "gdp-mixer",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "qk-heads",
+            "value": 24
+          },
+          {
+            "name": "v-heads",
+            "value": 24
+          },
+          {
+            "name": "qk-head-dim",
+            "value": 128
+          },
+          {
+            "name": "v-head-dim",
+            "value": 64
+          },
+          {
+            "name": "conv-kernel",
+            "value": 4
+          },
+          {
+            "name": "householder-steps",
+            "value": 3
+          }
+        ]
+      },
+      {
+        "block": "dense-ffn",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "hidden",
+            "value": 12288
+          }
+        ]
+      },
+      {
+        "block": "output-head",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "vocabulary",
+            "value": 262144
+          },
+          {
+            "name": "hidden",
+            "value": 3072
+          }
+        ]
+      },
+      {
+        "block": "mtp-head",
+        "count": 1,
+        "sizes": [
+          {
+            "name": "depth",
+            "value": 3
+          }
+        ],
+        "note": "Draft head (multi-token prediction): one block of sparse attention with a mixture of experts; not used for the main output"
+      }
+    ]
+  },
+  "formats_as_published": [
+    {
+      "role": "routed-experts",
+      "format": "mxfp4",
+      "block": 32
+    },
+    {
+      "role": "shared-experts",
+      "format": "bf16-on-fp8-grid",
+      "block": 32
+    },
+    {
+      "role": "dense-ffn",
+      "format": "bf16-on-fp8-grid",
+      "block": 32
+    },
+    {
+      "role": "sparse-attention-projections",
+      "format": "bf16-on-fp8-grid",
+      "block": 32
+    },
+    {
+      "role": "gdp-mixer",
+      "format": "bf16"
+    },
+    {
+      "role": "router",
+      "format": "bf16"
+    },
+    {
+      "role": "router-bias",
+      "format": "f32"
+    },
+    {
+      "role": "embedding",
+      "format": "bf16"
+    },
+    {
+      "role": "output-head",
+      "format": "bf16"
+    },
+    {
+      "role": "norms",
+      "format": "bf16"
+    },
+    {
+      "role": "vision-encoder",
+      "format": "bf16"
+    }
+  ],
+  "bytes_per_token": {
+    "value": 9321527742,
+    "basis": "file-headers",
+    "covers": "trunk, 10 routed experts in each of 28 MoE layers, output head, one embedding row; no draft head, no vision encoder"
+  },
+  "language": {
+    "tokenizer": {
+      "kind": "tekken",
+      "file": "tekken.json",
+      "vocab_size": 262144
+    },
+    "chat_template": {
+      "source": "engine"
+    },
+    "reasoning_levels": [
+      "low",
+      "high",
+      "max"
+    ],
+    "default_reasoning": "high",
+    "recommended_sampling": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.005
+    }
+  },
+  "capabilities": {
+    "draft_head": {
+      "present": true,
+      "depth": 3
+    },
+    "vision": true,
+    "tool_calls": true,
+    "external_tables": false,
+    "max_context": 1048576
+  },
+  "recipes": [
+    {
+      "name": "exact",
+      "tier": "exact",
+      "description": "Vendor behaviour: weights with FP8 block scales on their FP8 grid, everything else as stored",
+      "bytes_per_token": null,
+      "deviation": null
+    },
+    {
+      "name": "dense8-v0",
+      "tier": "fast",
+      "description": "Dense trunk and output head in 8 bits, routed experts unchanged",
+      "bytes_per_token": null,
+      "deviation": null
+    },
+    {
+      "name": "fast-v0",
+      "tier": "fast",
+      "description": "First proposal for the fast tier: 4 to 8 bits per tensor class, routed experts unchanged",
+      "bytes_per_token": null,
+      "deviation": null
+    }
+  ],
+  "notes": "Facts from the published files and the description of the publisher only. Deviations of the recipes on this model are not published yet."
+}

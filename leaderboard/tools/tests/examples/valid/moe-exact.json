@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.2",
-  "result_id": "7804f7362918",
+  "schema_version": "0.3",
+  "result_id": "206144aa1404",
   "created_utc": "2026-12-20T10:00:00Z",
   "submission": {
     "github": "example-user",
@@ -22,6 +22,7 @@
     "version": "0.0.0",
     "commit": "d136d04697ae8ac4f425f328929d96c17d0724ab",
     "binary_sha256": "33925edaf6838b9eaa108399c5ba84880f310ec1238c59a845e37d9a24ec6e16",
+    "compute_path": "example-gen2",
     "build": {
       "official": false,
       "features": [
@@ -37,12 +38,12 @@
     "files": [
       {
         "name": "consolidated-00001-of-00002.safetensors",
-        "bytes": 1048576,
+        "bytes": 12000000000,
         "sha256": "690b7596da27a7f534f2f1bc781716113e9d47db180c9e69a830af8cc4e1483e"
       },
       {
         "name": "consolidated-00002-of-00002.safetensors",
-        "bytes": 524288,
+        "bytes": 6000000000,
         "sha256": "758b5e6c4916016312737c05ed39e7a84f600305a60f5d7abfe9fa4f958169fc"
       }
     ]
@@ -89,6 +90,15 @@
     ],
     "governor": "performance"
   },
+  "device_profile": {
+    "memory_read_gb_s": 200.0,
+    "memory_read_method": "example-read-probe",
+    "power_limit_w": 120,
+    "driver": {
+      "name": "example-driver",
+      "version": "1.2.3"
+    }
+  },
   "settings": {
     "tier": "exact",
     "approximations": [],
@@ -115,7 +125,9 @@
   "scenarios": [
     {
       "id": "decode-short",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         5.1,
@@ -131,7 +143,9 @@
     },
     {
       "id": "decode-long",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         4.9,
@@ -147,7 +161,9 @@
     },
     {
       "id": "prefill-512",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         100.5,
@@ -156,6 +172,9 @@
         100.0,
         100.2
       ],
+      "marks": [
+        "token-not-visible"
+      ],
       "median": 100.2,
       "min": 99.5,
       "max": 101.0,
@@ -163,7 +182,9 @@
     },
     {
       "id": "prefill-8k",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         90.0,
@@ -172,6 +193,9 @@
         89.5,
         90.2
       ],
+      "marks": [
+        "token-not-visible"
+      ],
       "median": 90.2,
       "min": 89.5,
       "max": 91.5,
@@ -179,7 +203,9 @@
     },
     {
       "id": "ttft-chat",
+      "language": "en",
       "unit": "ms",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         800.0,
@@ -195,7 +221,9 @@
     },
     {
       "id": "memory-peak-rss",
+      "language": "en",
       "unit": "MiB",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         1500,

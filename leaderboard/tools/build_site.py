@@ -8,14 +8,22 @@ What it does:
 1. Validates every file under leaderboard/results/ with validate.py (schema, consistency,
    plausibility, private data, file location, unique identifiers). If one file has a
    finding, the findings are printed and nothing is written.
+   The model cards under leaderboard/models/ are validated too (validate_formats.py).
 2. Sorts the results into tables per model and hardware class:
    confirmed, reproduced once, submitted; separately: single devices, results without
-   measured accuracy, disputed results. Withdrawn results are counted, not shown.
+   measured accuracy, files of format 0.2 (task language not recorded), disputed
+   results. Withdrawn results are counted, not shown.
 3. Writes one page, <out>/index.html: plain HTML and CSS, no JavaScript, no external
    resources, light and dark by the reader's system setting.
 
-Every row shows the tier, the approximation switches and the accuracy on both paths. A
-row is one result file; the state is the one stored in the file (see leaderboard/README.md).
+Rankings and every speed column use the English series only. Series in other languages
+are shown per row in a collapsed section, never in the order. Next to the long generation
+rate each row shows three numbers: the bandwidth bound of the device (measured read
+bandwidth from the file's device profile divided by the bytes of weights read per token
+from the model card), the best known value of the same model, hardware class and tier, and
+the value of this row. The tier and the accuracy of the generating path stand in the same
+cell. A row is one result file; the state is the one stored in the file (see
+leaderboard/README.md).
 
 A result file is data. Nothing from it is executed, and every value is escaped before it
 is written into the page.
@@ -33,15 +41,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import validate  # noqa: E402  (needs the path set up above)
+import validate_formats  # noqa: E402
 
 REPOSITORY_URL = "https://github.com/KR3EW/master-of-engines"
+# The scenario that orders the tables, and the further speed columns. English series only.
+RANK_SCENARIO = ("decode-long", "Generate, long")
 SPEED_COLUMNS = (
     ("decode-short", "Generate, short"),
-    ("decode-long", "Generate, long"),
     ("prefill-512", "Read 512"),
     ("prefill-8k", "Read 8k"),
     ("ttft-chat", "First token"),
 )
+RANKED_LANGUAGE = validate.RANKED_LANGUAGE
+# Scenarios for which a bandwidth bound is computed: one conversation, generating.
+BOUND_SCENARIOS = ("decode-short", "decode-long")
+LANGUAGE_NAMES = {"en": "English", "de": "German", "fr": "French", "es": "Spanish", "it": "Italian"}
 
 # Category -> (heading, explanation). The order is the order on the page.
 CATEGORIES = (
@@ -74,12 +88,20 @@ CATEGORIES = (
         "tables above.",
     ),
     (
+        "format-0.2",
+        "Format 0.2: task language not recorded",
+        "Files of the older format 0.2 stay valid, but they do not say in which language the tasks were written. "
+        "Rankings compare English series only, so these files are shown and not ranked.",
+    ),
+    (
         "disputed",
         "Disputed",
         "An open dispute refers to these results. They stay visible until it is settled.",
     ),
 )
 CATEGORY_NAMES = tuple(name for name, _, _ in CATEGORIES)
+# Categories whose rows count for the best known value.
+RANKED_CATEGORIES = ("confirmed", "reproduced-1", "submitted", "single-device")
 
 
 def esc(value):
@@ -163,6 +185,8 @@ def category_of(document, single_classes):
         return None
     if state == "disputed":
         return "disputed"
+    if document["schema_version"] == "0.2":
+        return "format-0.2"
     if document["accuracy"]["status"] != "measured":
         return "not-measured"
     if document["hardware"]["class_id"] in single_classes:
@@ -170,27 +194,115 @@ def category_of(document, single_classes):
     return state
 
 
-def scenario_of(document, name):
+def language_of(scenario):
+    """Language of a series; files of format 0.2 have none and count as unknown."""
+    return scenario.get("language")
+
+
+def scenario_of(document, name, language=RANKED_LANGUAGE):
+    """The series of a scenario in one language, or None. Format 0.2 files have no language
+    and therefore no series that could be ranked."""
+    for scenario in document["scenarios"]:
+        if scenario["id"] == name and language_of(scenario) == language:
+            return scenario
+    return None
+
+
+def any_language_scenario(document, name):
+    """For files without languages (format 0.2): the one series of a scenario."""
     for scenario in document["scenarios"]:
         if scenario["id"] == name:
             return scenario
     return None
 
 
+def additional_languages(document):
+    """Languages other than the ranked one, in order of first appearance."""
+    found = []
+    for scenario in document["scenarios"]:
+        language = language_of(scenario)
+        if language is not None and language != RANKED_LANGUAGE and language not in found:
+            found.append(language)
+    return found
+
+
+def higher_is_better(unit):
+    return unit == "tok/s"
+
+
 def sort_key(document):
-    """Fastest long generation first; ties in a stable, content-defined order."""
-    scenario = scenario_of(document, "decode-long")
+    """Fastest English long generation first; ties in a stable, content-defined order."""
+    scenario = scenario_of(document, RANK_SCENARIO[0])
     median = scenario["median"] if scenario else 0.0
     return (-float(median), document["engine"]["name"], document["result_id"])
 
 
+def best_known(documents_with_category):
+    """{(model, class, tier, scenario): (median, document)} over the English series of
+    the rows that count for a ranking."""
+    best = {}
+    for category, document in documents_with_category:
+        if category not in RANKED_CATEGORIES:
+            continue
+        for scenario in document["scenarios"]:
+            if language_of(scenario) != RANKED_LANGUAGE:
+                continue
+            key = (document["model"]["name"], document["hardware"]["class_id"], document["settings"]["tier"],
+                   scenario["id"])
+            median = float(scenario["median"])
+            current = best.get(key)
+            better = current is None or (
+                median > current[0] if higher_is_better(scenario["unit"]) else median < current[0]
+            )
+            if better or (median == current[0] and document["result_id"] < current[1]["result_id"]):
+                best[key] = (median, document)
+    return best
+
+
+def bound_basis(document, card):
+    """(bytes per token, label of the basis) for the bandwidth bound of a row, or None.
+
+    The model card must describe exactly the files of the row (the same SHA-256 values),
+    and the row must carry a measured read bandwidth in its device profile. A recipe of the
+    card that states its own bytes per token is used when the row names it.
+    """
+    if card is None or "device_profile" not in document:
+        return None
+    card_hashes = {item["sha256"] for item in card["files"] if item["role"] == "weights"}
+    file_hashes = {item["sha256"] for item in document["model"]["files"]}
+    if None in card_hashes or card_hashes != file_hashes:
+        return None
+    switches = {item["name"]: item["value"] for item in document["settings"]["approximations"]}
+    recipe_name = switches.get("trunk-precision-recipe")
+    if recipe_name is None and document["settings"]["tier"] == "exact":
+        recipe_name = "exact"
+    for recipe in card["recipes"]:
+        if recipe["name"] == recipe_name and recipe["bytes_per_token"] is not None:
+            return recipe["bytes_per_token"], "recipe %s" % recipe_name
+    if "bytes_per_token" in card:
+        return card["bytes_per_token"]["value"], "weights as published"
+    return None
+
+
+def bandwidth_bound(document, card):
+    """(tokens per second, bytes per token, basis label) or None: read bandwidth / bytes per token."""
+    basis = bound_basis(document, card)
+    if basis is None:
+        return None
+    bytes_per_token, label = basis
+    gb_s = float(document["device_profile"]["memory_read_gb_s"])
+    return gb_s * 1e9 / bytes_per_token, bytes_per_token, label
+
+
 def arrange(documents):
-    """{model: {class_id: {category: [(relative, document)]}}} plus the withdrawn count."""
+    """{model: {class_id: {category: [(relative, document)]}}}, the withdrawn count, the
+    single-device classes and the best known values."""
     single_classes = single_device_classes(documents)
     tree = {}
     withdrawn = 0
-    for relative, document in documents:
-        category = category_of(document, single_classes)
+    categorised = [(category_of(document, single_classes), document) for _, document in documents]
+    best = best_known(categorised)
+    for (relative, document), (category, _) in zip(documents, categorised):
         if category is None:
             withdrawn += 1
             continue
@@ -201,7 +313,7 @@ def arrange(documents):
         for by_category in by_class.values():
             for rows in by_category.values():
                 rows.sort(key=lambda item: sort_key(item[1]))
-    return tree, withdrawn, single_classes
+    return tree, withdrawn, single_classes, best
 
 
 # --------------------------------------------------------------------------------------
@@ -236,6 +348,9 @@ th { background: var(--head); font-weight: 600; white-space: nowrap; }
 td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 td.nw { white-space: nowrap; }
 td small, th small { display: block; color: var(--muted); font-weight: 400; }
+td small .tag { color: inherit; }
+details summary { cursor: pointer; white-space: nowrap; }
+details ul { margin-top: 0.3rem; }
 ul.switches { margin: 0; padding: 0; list-style: none; }
 ul.switches li { white-space: nowrap; }
 .tag { display: inline-block; border: 1px solid var(--line); border-radius: 0.3rem; padding: 0 0.35rem;
@@ -250,11 +365,31 @@ footer { margin-top: 3rem; padding-top: 0.8rem; border-top: 1px solid var(--line
 """
 
 
-def speed_cell(document, name):
-    scenario = scenario_of(document, name)
+def series_of(document, name):
+    """The series shown in the speed columns: English, or the only one of a 0.2 file."""
+    if document["schema_version"] == "0.2":
+        return any_language_scenario(document, name)
+    return scenario_of(document, name)
+
+
+def digits_for(unit):
+    return 0 if unit == "ms" else 1
+
+
+def marks_text(scenario):
+    small = []
+    if "token-not-visible" in scenario.get("marks", []):
+        small.append('<small><span class="tag">token not visible</span></small>')
+    if "sampling_preset" in scenario:
+        small.append("<small>sampling %s</small>" % esc(scenario["sampling_preset"]))
+    return "".join(small)
+
+
+def speed_cell(document, name, best=None):
+    scenario = series_of(document, name)
     if scenario is None:
         return '<td class="num muted">not run</td>'
-    digits = 0 if scenario["unit"] == "ms" else 1
+    digits = digits_for(scenario["unit"])
     parts = [
         '<td class="num">%s %s' % (esc(number(scenario["median"], digits)), esc(scenario["unit"])),
         "<small>%s to %s, %d runs</small>"
@@ -262,7 +397,113 @@ def speed_cell(document, name):
     ]
     if scenario["cv_pct"] > validate.NOISY_CV_PCT:
         parts.append('<small><span class="tag warn">noisy</span></small>')
+    parts.append(marks_text(scenario))
+    if best is not None:
+        parts.append("<small>best known %s</small>" % esc(number(best[0], digits)))
     return "".join(parts) + "</td>"
+
+
+def best_for(best, document, name):
+    key = (document["model"]["name"], document["hardware"]["class_id"], document["settings"]["tier"], name)
+    return best.get(key)
+
+
+def bound_cell(document, card, name):
+    bound = bandwidth_bound(document, card) if name in BOUND_SCENARIOS else None
+    if bound is None:
+        return '<td class="num muted">no device profile or model card</td>'
+    tokens, bytes_per_token, label = bound
+    return '<td class="num">%s tok/s<small>%s GB/s read</small><small>%s GB per token, %s</small></td>' % (
+        esc(number(tokens, 1)),
+        esc(number(document["device_profile"]["memory_read_gb_s"], 1)),
+        esc(number(bytes_per_token / 1e9, 2)),
+        esc(label),
+    )
+
+
+def best_cell(best, document, name):
+    found = best_for(best, document, name)
+    if found is None:
+        return '<td class="num muted">none yet</td>'
+    median, holder = found
+    scenario = scenario_of(holder, name)
+    digits = digits_for(scenario["unit"])
+    this = "this row" if holder["result_id"] == document["result_id"] else "%s %s" % (
+        holder["engine"]["name"], holder["engine"]["version"])
+    return '<td class="num">%s %s<small>%s</small><small>%s</small></td>' % (
+        esc(number(median, digits)),
+        esc(scenario["unit"]),
+        esc(this),
+        esc(holder["submission"]["state"]),
+    )
+
+
+def entry_cell(document, name):
+    """The value of this row with tier and accuracy of the generating path in the same cell."""
+    scenario = series_of(document, name)
+    tier = document["settings"]["tier"]
+    tag = '<span class="tag %s">%s</span>' % ("exact" if tier == "exact" else "fast", esc(tier))
+    accuracy = document["accuracy"]
+    if accuracy["status"] == "measured":
+        quality = "KLD %s generating" % esc(compact(accuracy["decode"]["kld_mean"]))
+    else:
+        quality = "accuracy not measured"
+    if scenario is None:
+        return '<td class="num muted">not run<small>%s</small><small>%s</small></td>' % (tag, quality)
+    digits = digits_for(scenario["unit"])
+    parts = [
+        '<td class="num"><strong>%s %s</strong>' % (esc(number(scenario["median"], digits)), esc(scenario["unit"])),
+        "<small>%s to %s, %d runs</small>"
+        % (esc(number(scenario["min"], digits)), esc(number(scenario["max"], digits)), len(scenario["runs"])),
+        "<small>%s %s</small>" % (tag, quality),
+    ]
+    if scenario["cv_pct"] > validate.NOISY_CV_PCT:
+        parts.append('<small><span class="tag warn">noisy</span></small>')
+    parts.append(marks_text(scenario))
+    return "".join(parts) + "</td>"
+
+
+def draft_text(draft):
+    pieces = []
+    if "tokens_per_pass" in draft:
+        pieces.append("%s tokens per pass" % esc(number(draft["tokens_per_pass"], 2)))
+    if "acceptance_pct" in draft:
+        pieces.append("%s %% accepted" % esc(number(draft["acceptance_pct"], 1)))
+    if "pass_ms" in draft:
+        pieces.append("%s ms per pass" % esc(number(draft["pass_ms"], 1)))
+    return pieces
+
+
+def draft_cell(document):
+    scenario = series_of(document, RANK_SCENARIO[0])
+    if scenario is None or "draft" not in scenario:
+        return '<td class="muted">not reported</td>'
+    return '<td class="nw">%s</td>' % "<br>".join(draft_text(scenario["draft"]))
+
+
+def additional_cell(document):
+    """Series in other languages: collapsed, with the difference to the English series."""
+    languages = additional_languages(document)
+    if not languages:
+        return '<td class="muted">none</td>'
+    out = ["<td>"]
+    for language in languages:
+        series = [item for item in document["scenarios"] if language_of(item) == language]
+        out.append("<details><summary>%s, %d scenario%s</summary><ul class=\"switches\">" % (
+            esc(LANGUAGE_NAMES.get(language, language)), len(series), "" if len(series) == 1 else "s"))
+        for item in series:
+            digits = digits_for(item["unit"])
+            line = "<code>%s</code> %s %s" % (esc(item["id"]), esc(number(item["median"], digits)), esc(item["unit"]))
+            english = scenario_of(document, item["id"])
+            if english is not None and float(english["median"]) > 0:
+                change = (float(item["median"]) / float(english["median"]) - 1.0) * 100.0
+                line += " (%s%s %% vs. English)" % ("+" if change >= 0 else "", esc(number(change, 1)))
+            if "draft" in item:
+                line += "<small>%s</small>" % esc(", ".join(draft_text(item["draft"])))
+            out.append("<li>%s</li>" % line)
+        out.append("</ul></details>")
+    out.append("</td>")
+    return "".join(out)
 
 
 def accuracy_cell(document, path):
@@ -301,17 +542,16 @@ def engine_cell(document):
         build = "other engine"
         if "adapter" in engine:
             build += ", adapter %s" % engine["adapter"]
-    return '<td class="nw"><strong>%s</strong> %s<small>%s</small><small>commit %s</small></td>' % (
+    path = ""
+    if "compute_path" in engine:
+        path = "<small>compute path %s</small>" % esc(engine["compute_path"])
+    return '<td class="nw"><strong>%s</strong> %s<small>%s</small><small>commit %s</small>%s</td>' % (
         esc(engine["name"]),
         esc(engine["version"]),
         esc(build),
         esc(engine["commit"][:10]),
+        path,
     )
-
-
-def tier_cell(document):
-    tier = document["settings"]["tier"]
-    return '<td><span class="tag %s">%s</span></td>' % ("exact" if tier == "exact" else "fast", esc(tier))
 
 
 def settings_cell(document):
@@ -321,6 +561,13 @@ def settings_cell(document):
         "%d threads" % settings["threads"],
         "tuned" if settings["tuned"] else "default settings",
     ]
+    profile = document.get("device_profile")
+    if profile is not None:
+        lines.append("<small>read %s GB/s measured</small>" % esc(number(profile["memory_read_gb_s"], 1)))
+        if "power_limit_w" in profile:
+            lines.append("<small>power limit %s W</small>" % esc(number(profile["power_limit_w"], 0)))
+        if "driver" in profile:
+            lines.append("<small>%s %s</small>" % (esc(profile["driver"]["name"]), esc(profile["driver"]["version"])))
     return '<td class="nw">%s</td>' % "<br>".join(lines)
 
 
@@ -360,22 +607,34 @@ def state_cell(document, single_classes):
     return "<td>%s%s</td>" % (esc(state), extra)
 
 
-def table(category, rows, single_classes):
-    head = ["Engine", "Tier", "Approximation switches", "Settings"]
+def table(category, rows, single_classes, best, cards):
+    rank_name, rank_label = RANK_SCENARIO
+    head = [
+        "Engine",
+        "%s: device bound" % rank_label,
+        "%s: best known" % rank_label,
+        "%s: this row (tier, accuracy)" % rank_label,
+    ]
     head.extend(label for _, label in SPEED_COLUMNS)
-    head.extend(["Accuracy, reading", "Accuracy, generating", "Conditions", "State", "Submitted by"])
+    head.extend(["Drafting", "Other languages", "Approximation switches", "Accuracy, reading",
+                 "Accuracy, generating", "Settings", "Conditions", "State", "Submitted by"])
     out = ['<div class="scroll"><table data-category="%s">' % esc(category), "<thead><tr>"]
     out.extend("<th>%s</th>" % esc(label) for label in head)
     out.append("</tr></thead><tbody>")
     for relative, document in rows:
+        card = cards.get(document["model"]["name"])
         out.append('<tr id="r-%s">' % esc(document["result_id"]))
         out.append(engine_cell(document))
-        out.append(tier_cell(document))
+        out.append(bound_cell(document, card, rank_name))
+        out.append(best_cell(best, document, rank_name))
+        out.append(entry_cell(document, rank_name))
+        out.extend(speed_cell(document, name, best_for(best, document, name)) for name, _ in SPEED_COLUMNS)
+        out.append(draft_cell(document))
+        out.append(additional_cell(document))
         out.append(switches_cell(document))
-        out.append(settings_cell(document))
-        out.extend(speed_cell(document, name) for name, _ in SPEED_COLUMNS)
         out.append(accuracy_cell(document, "prefill"))
         out.append(accuracy_cell(document, "decode"))
+        out.append(settings_cell(document))
         out.append(conditions_cell(document))
         out.append(state_cell(document, single_classes))
         out.append(source_cell(relative, document))
@@ -390,6 +649,23 @@ LEGEND = """
 <dt>One row is one result file</dt>
 <dd>Each file is one benchmark session of one engine with one model on one machine. Speed values are the median of
 all counted runs of the session, with the smallest and the largest run below. Nothing here is a best run.</dd>
+<dt>English series only</dt>
+<dd>Every scenario is measured with English task texts, and only these series are ranked and compared with other
+engines, because that is how other engines are measured and published. Many files also carry series with the same
+tasks in other languages, for example German. They are shown per row under <em>Other languages</em>, with the
+difference to the English series, and never change the order. Engines that draft tokens run faster on text that is
+easy to predict, so the language and the texts matter: all engines get the same texts.</dd>
+<dt>Device bound, best known, this row</dt>
+<dd>Next to the long generation rate stand three numbers. <em>Device bound</em>: the read bandwidth measured on the
+machine (from the device profile in the file) divided by the bytes of weights the model reads per generated token
+(from its model card, for the files as published or for the named recipe). It is the rate of one conversation with
+one token per pass if nothing but reading the weights took time; an engine that stores the weights more compactly,
+or that commits several tokens per pass, can go beyond it, which is why the basis is shown. <em>Best known</em>: the
+highest English value of the same model, hardware class and tier among the rows that count for a ranking.
+<em>This row</em>: the value of the file, with its tier and the accuracy of its generating path in the same cell.</dd>
+<dt>Drafting</dt>
+<dd>For engines that draft tokens and verify them in one pass, if the engine reports it: tokens committed per pass,
+the share of accepted draft tokens and the time per pass. These numbers explain the speed; they are not ranked.</dd>
 <dt>State</dt>
 <dd><code>submitted</code>: a valid file that nobody else has reproduced. <code>reproduced-1</code>: one other
 account is within the tolerance. <code>confirmed</code>: two other accounts are. No table proves that a run took
@@ -411,13 +687,16 @@ with drafting and every switch of the session.</dd>
 interface only. Such results are in a table of their own and can never be confirmed.</dd>
 <dt>Conditions</dt>
 <dd><em>Throttling unknown</em> means the benchmark tool could not measure whether the machine throttled; it is not
-a claim that it did not. <em>Noisy</em> marks a value whose runs spread by more than 5 %.</dd>
+a claim that it did not. <em>Noisy</em> marks a value whose runs spread by more than 5 %. <em>Token not
+visible</em> marks a scenario in which the single generated token never appeared as text; it was timed at the end of
+the answer.</dd>
 </dl>
 """
 
 
-def render(documents):
-    tree, withdrawn, single_classes = arrange(documents)
+def render(documents, cards=None):
+    cards = cards or {}
+    tree, withdrawn, single_classes, best = arrange(documents)
     shown = sum(len(rows) for by_class in tree.values() for by_cat in by_class.values() for rows in by_cat.values())
     out = [
         "<!DOCTYPE html>",
@@ -469,7 +748,7 @@ def render(documents):
                     continue
                 out.append("<h4>%s</h4>" % esc(heading))
                 out.append('<p class="note">%s</p>' % esc(explanation))
-                out.append(table(category, rows, single_classes))
+                out.append(table(category, rows, single_classes, best, cards))
             out.append("</section>")
         out.append("</section>")
     out.append(LEGEND.strip())
@@ -499,9 +778,9 @@ def parse_arguments(argv):
         help="repository that holds the result files (default: the one this script is in)",
     )
     parser.add_argument(
-        "--schema",
-        default=os.path.join(HERE, "..", "schema", "result-%s.schema.json" % validate.SCHEMA_VERSION),
-        help="schema file (default: next to this script)",
+        "--schema-dir",
+        default=os.path.join(HERE, "..", "schema"),
+        help="directory with the schema files (default: next to this script)",
     )
     parser.add_argument("--max-bytes", type=int, default=validate.MAX_BYTES_DEFAULT, help="size limit per file")
     parser.add_argument("--now", metavar="UTC", help="pretend it is this time, e.g. 2027-01-15T12:00:00Z (for tests)")
@@ -520,13 +799,15 @@ def main(argv=None):
                 raise validate.UsageError("--now must look like 2027-01-15T12:00:00Z")
         else:
             now = datetime.datetime.now(datetime.timezone.utc)
-        validator = validate.load_validator(options.schema)
+        validator = validate.load_validators(options.schema_dir)
+        format_validators = validate_formats.load_format_validators(options.schema_dir)
         report = validate.Report(sys.stdout)
         documents = load_results(options.repo, validator, now, options.max_bytes, report)
+        cards = validate_formats.load_model_cards(options.repo, format_validators, now, report)
         if report.finish() != 0:
-            sys.stderr.write("error: invalid result files; the page was not built\n")
+            sys.stderr.write("error: invalid result files or model cards; the page was not built\n")
             return 1
-        page = render(documents)
+        page = render(documents, cards)
         try:
             os.makedirs(options.out, exist_ok=True)
             target = os.path.join(options.out, "index.html")
@@ -534,7 +815,10 @@ def main(argv=None):
                 handle.write(page)
         except OSError as error:
             raise validate.UsageError("the page can not be written: %s" % type(error).__name__)
-        sys.stdout.write("wrote index.html (%d bytes, %d result files)\n" % (len(page.encode("utf-8")), len(documents)))
+        sys.stdout.write(
+            "wrote index.html (%d bytes, %d result files, %d model cards)\n"
+            % (len(page.encode("utf-8")), len(documents), len(cards))
+        )
         return 0
     except validate.UsageError as error:
         sys.stderr.write("error: %s\n" % validate.safe_text(error, 300))

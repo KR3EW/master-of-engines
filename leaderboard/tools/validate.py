@@ -6,13 +6,16 @@ Standard library only, on purpose: the check for pull requests installs nothing.
 What is checked, in this order:
 
 1. File level: size limit, regular file, UTF-8, strict JSON (no duplicate keys, no NaN).
-2. Schema: leaderboard/schema/result-0.2.schema.json, with a small built-in validator
-   that supports exactly the JSON Schema keywords the schema uses and refuses any other.
-   Files of the older format 0.1 are refused with a message that says so.
+2. Schema: leaderboard/schema/result-0.3.schema.json (current) or result-0.2.schema.json
+   (older files stay readable), chosen by the file's schema_version, with a small built-in
+   validator that supports exactly the JSON Schema keywords the schemas use and refuses any
+   other. Files of the retired format 0.1 are refused with a message that says so; a new
+   submission must use the current format.
 3. Consistency: statistics match the raw runs, hashes match their inputs, the result
    identifier matches the content, the file sits where its content says it belongs,
-   accuracy and determinism carry exactly the fields of their status and kind, and the
-   list of approximation switches is empty if and only if the tier is exact.
+   accuracy and determinism carry exactly the fields of their status and kind, the
+   list of approximation switches is empty if and only if the tier is exact, and (from
+   format 0.3) every mandatory scenario has an English series.
 4. Plausibility: values that are impossible or outside the rules.
 5. Private data: no string anywhere may look like a private network address, a home
    directory, a local host name, a MAC address, a mail address or a URL, and no key may
@@ -39,9 +42,14 @@ import subprocess
 import sys
 from collections import namedtuple
 
-SCHEMA_VERSION = "0.2"
+SCHEMA_VERSION = "0.3"
+# Formats this validator reads, newest first. Files of an older readable format stay valid
+# in the tree; a new submission must use SCHEMA_VERSION.
+READABLE_SCHEMA_VERSIONS = ("0.3", "0.2")
 # Older formats: the schema files stay in the repository, files in them are refused.
 RETIRED_SCHEMA_VERSIONS = ("0.1",)
+# The language of the series that is ranked and compared with other engines.
+RANKED_LANGUAGE = "en"
 SUPPORTED_SUITE_VERSIONS = ("0.1",)
 MAX_BYTES_DEFAULT = 256 * 1024
 RESULTS_DIR = "leaderboard/results"
@@ -340,6 +348,43 @@ class SchemaValidator:
                     out.append(Finding("schema", pointer or "/", "unknown field (not part of the format)"))
 
 
+class ValidatorSet:
+    """One SchemaValidator per readable format version, chosen by a file's schema_version."""
+
+    def __init__(self, validators):
+        if not validators:
+            raise SchemaError("no schema loaded")
+        self.validators = dict(validators)
+
+    @classmethod
+    def of(cls, validator):
+        """Accepts a ValidatorSet, or a single SchemaValidator (then for its own version only)."""
+        if isinstance(validator, cls):
+            return validator
+        return cls({schema_version_of(validator.root): validator})
+
+    def for_document(self, document):
+        """(version, validator) for a parsed document; unknown versions get the current schema."""
+        version = document.get("schema_version") if isinstance(document, dict) else None
+        if isinstance(version, str) and version in self.validators:
+            return version, self.validators[version]
+        if SCHEMA_VERSION in self.validators:
+            return SCHEMA_VERSION, self.validators[SCHEMA_VERSION]
+        only = sorted(self.validators)[-1]
+        return only, self.validators[only]
+
+
+def schema_version_of(schema):
+    """The format version a result schema describes (its schema_version constant)."""
+    try:
+        version = schema["properties"]["schema_version"]["const"]
+    except (KeyError, TypeError):
+        raise SchemaError("the schema does not fix schema_version")
+    if not isinstance(version, str):
+        raise SchemaError("schema_version of the schema is not a string")
+    return version
+
+
 # --------------------------------------------------------------------------------------
 # Private data
 # --------------------------------------------------------------------------------------
@@ -489,6 +534,16 @@ UNIT_BY_SCENARIO = {
     "memory-peak-gpu": "MiB",
 }
 REQUIRED_SCENARIOS = ("decode-short", "decode-long", "prefill-512", "prefill-8k")
+# Scenarios that generate tokens: only these can carry draft statistics.
+GENERATING_SCENARIOS = (
+    "decode-short",
+    "decode-long",
+    "decode-long-tail",
+    "parallel-4-total",
+    "parallel-4-stream",
+    "parallel-16-total",
+    "parallel-16-stream",
+)
 _UPPER_BOUND_BY_UNIT = {
     "tok/s": 100000.0,  # far above anything memory bandwidth allows today
     "ms": 3600000.0,  # one hour
@@ -609,15 +664,23 @@ def check_semantics(document, now):
     if document["settings"]["threads"] > cpu["threads"]:
         fail("plausibility", "/settings/threads", "more engine threads than the CPU has")
 
-    # Scenarios
+    # Scenarios. From format 0.3 every scenario names its language, and a scenario may
+    # appear once per language; format 0.2 had no language and counts as one series.
+    has_language = document["schema_version"] != "0.2"
     seen = set()
     medians = {}
     for index, scenario in enumerate(document["scenarios"]):
         base = "/scenarios/%d" % index
         name = scenario["id"]
-        if name in seen:
-            fail("plausibility", base + "/id", "scenario appears more than once")
-        seen.add(name)
+        language = scenario.get("language", RANKED_LANGUAGE)
+        if (name, language) in seen:
+            fail("plausibility", base + "/id", "scenario appears more than once in the same language")
+        seen.add((name, language))
+        if "draft" in scenario:
+            if not scenario["draft"]:
+                fail("plausibility", base + "/draft", "draft statistics without any value")
+            if name not in GENERATING_SCENARIOS:
+                fail("plausibility", base + "/draft", "draft statistics belong to scenarios that generate tokens")
         unit = UNIT_BY_SCENARIO[name]
         if scenario["unit"] != unit:
             fail("plausibility", base + "/unit", "wrong unit for this scenario")
@@ -628,7 +691,8 @@ def check_semantics(document, now):
         if max(runs) > _UPPER_BOUND_BY_UNIT[unit]:
             fail("plausibility", base + "/runs", "value is beyond what is physically plausible")
         median, low, high, cv_pct = summary_statistics(runs)
-        medians[name] = median
+        if language == RANKED_LANGUAGE:
+            medians[name] = median
         if not _close(scenario["median"], median):
             fail("stats", base + "/median", "does not match the median of the raw runs")
         if not _close(scenario["min"], low):
@@ -638,8 +702,11 @@ def check_semantics(document, now):
         if abs(scenario["cv_pct"] - cv_pct) > max(0.01, 1e-3 * cv_pct):
             fail("stats", base + "/cv_pct", "does not match the variation of the raw runs")
     for name in REQUIRED_SCENARIOS:
-        if name not in seen:
-            fail("plausibility", "/scenarios", "mandatory scenario %s is missing" % name)
+        if (name, RANKED_LANGUAGE) not in seen:
+            if has_language:
+                fail("plausibility", "/scenarios", "mandatory scenario %s has no English series" % name)
+            else:
+                fail("plausibility", "/scenarios", "mandatory scenario %s is missing" % name)
     if "memory-peak-rss" in medians:
         limit_mib = (document["hardware"]["memory"]["total_gib"] + 1) * 1024
         if medians["memory-peak-rss"] > limit_mib:
@@ -687,7 +754,8 @@ def check_semantics(document, now):
         if document["conditions"]["throttled"] is True:
             fail("state", pointer, "a throttled session can not be confirmed")
         for scenario in document["scenarios"]:
-            if scenario["id"] in REQUIRED_SCENARIOS and scenario["cv_pct"] > NOISY_CV_PCT:
+            ranked = scenario.get("language", RANKED_LANGUAGE) == RANKED_LANGUAGE
+            if ranked and scenario["id"] in REQUIRED_SCENARIOS and scenario["cv_pct"] > NOISY_CV_PCT:
                 fail("state", pointer, "a session with a noisy mandatory scenario can not be confirmed")
                 break
 
@@ -697,6 +765,10 @@ def check_semantics(document, now):
 def check_submission_rules(document, now, expect_submitter):
     """Rules for a file that is being submitted right now."""
     findings = []
+    if document["schema_version"] != SCHEMA_VERSION:
+        findings.append(
+            Finding("schema", "/schema_version", "a new submission must use format %s" % SCHEMA_VERSION)
+        )
     if document["submission"]["state"] != "submitted":
         findings.append(Finding("state", "/submission/state", "a new file must have the state submitted"))
     created = parse_utc(document["created_utc"])
@@ -830,8 +902,9 @@ def validate_bytes(data, validator, now, relative_path=None, submission=False, e
                 Finding("schema", "/schema_version", "this format version is no longer accepted; use format %s"
                         % SCHEMA_VERSION)
             ]
-    findings = list(validator.validate(document))
-    findings.extend(scan_private(document, validator.property_names))
+    _, schema_validator = ValidatorSet.of(validator).for_document(document)
+    findings = list(schema_validator.validate(document))
+    findings.extend(scan_private(document, schema_validator.property_names))
     if any(finding.code == "schema" for finding in findings):
         # Later checks rely on the structure the schema guarantees.
         return None, findings
@@ -1002,6 +1075,22 @@ def run_files(repo, validator, now, options, report):
         report.add(path, findings)
 
 
+def load_validators(schema_dir):
+    """A ValidatorSet with the schema of every readable format version from `schema_dir`."""
+    validators = {}
+    for version in READABLE_SCHEMA_VERSIONS:
+        path = os.path.join(schema_dir, "result-%s.schema.json" % version)
+        validator = load_validator(path)
+        try:
+            declared = schema_version_of(validator.root)
+        except SchemaError as error:
+            raise UsageError("schema file is broken: %s" % error)
+        if declared != version:
+            raise UsageError("schema file for format %s describes format %s" % (version, declared))
+        validators[version] = validator
+    return ValidatorSet(validators)
+
+
 def load_validator(schema_path):
     try:
         with open(schema_path, "rb") as handle:
@@ -1030,9 +1119,9 @@ def parse_arguments(argv):
         help="repository that holds the result files (default: the one this script is in)",
     )
     parser.add_argument(
-        "--schema",
-        default=os.path.join(here, "..", "schema", "result-%s.schema.json" % SCHEMA_VERSION),
-        help="schema file (default: next to this script)",
+        "--schema-dir",
+        default=os.path.join(here, "..", "schema"),
+        help="directory with the result-<version>.schema.json files (default: next to this script)",
     )
     parser.add_argument("--submission", action="store_true", help="apply the rules for new submissions")
     parser.add_argument("--expect-submitter", metavar="LOGIN", help="account that must match submission.github")
@@ -1064,7 +1153,7 @@ def main(argv=None):
                 raise UsageError("--now must look like 2027-01-15T12:00:00Z")
         else:
             now = datetime.datetime.now(datetime.timezone.utc)
-        validator = load_validator(options.schema)
+        validator = load_validators(options.schema_dir)
         report = Report(sys.stdout)
         if options.all:
             run_all(options.repo, validator, now, options, report)

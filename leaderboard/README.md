@@ -4,11 +4,12 @@ Benchmark results for MoE and for other engines, as plain JSON files in this rep
 
 > **Status: no results yet.** The file format, the validator and the rules are published first so that they can be
 > reviewed before any number appears. Result files are written by the benchmark tool `moe-bench` (crate
-> `crates/moe-bench`), which exists in a first implementation and has not measured a real engine yet. All tolerances
+> `crates/moe-bench`), which exists in a first implementation; no result has been submitted yet. All tolerances
 > and thresholds below are starting values and have not been calibrated with real runs.
 >
-> **Format 0.2 is the current format.** Files of format 0.1 are no longer accepted; its schema stays in the
-> repository for reference. What changed is listed under [Format 0.2](#format-02).
+> **Format 0.3 is the current format.** Files of format 0.2 stay valid and are shown, unranked, because they do not
+> record the language of the tasks; new submissions must use 0.3. Files of format 0.1 are no longer accepted. What
+> changed is listed under [Format 0.3](#format-03) and [Format 0.2](#format-02).
 
 How the numbers are measured is described in [docs/methodology.md](../docs/methodology.md). What the benchmark tool
 records about a machine, and what it never records, is in [docs/bench-privacy.md](../docs/bench-privacy.md).
@@ -26,6 +27,8 @@ an honest one. The only protection that holds is independent repetition. Therefo
 - **Every approximation is named.** Each file lists every switch that can change the output compared with the tier
   `exact`, and each row of the leaderboard shows that list.
 - Every file contains **all raw runs** of the session. The leaderboard shows the median, never the best run.
+- **Ranked in English.** Every scenario names the language of its task texts. Only the English series is ranked and
+  compared with other engines; series in other languages, such as German, are shown as additional information.
 - MoE and other engines are measured **under the same rules**. If you think an engine is shown unfairly, open a
   dispute or send a corrected result.
 
@@ -33,10 +36,14 @@ an honest one. The only protection that holds is independent repetition. Therefo
 
 | Path | Content |
 |---|---|
-| `schema/result-0.2.schema.json` | The file format (JSON Schema 2020-12). Unknown fields are rejected. |
+| `schema/result-0.3.schema.json` | The file format (JSON Schema 2020-12). Unknown fields are rejected. |
+| `schema/result-0.2.schema.json` | The previous format. Files in it stay valid and are shown unranked; new submissions use 0.3. |
 | `schema/result-0.1.schema.json` | The retired first format, kept for reference. Files in it are refused. |
-| `tools/validate.py` | The validator. Python standard library only. |
-| `tools/build_site.py` | Builds the static leaderboard page from `results/`. Python standard library only. |
+| `schema/model-card-0.1.schema.json`, `schema/device-profile-0.1.schema.json` | Model card and device profile, see [docs/formats/](../docs/formats/). |
+| `models/` | Model cards, one per model: `models/<model>.json`. The page takes the bytes per token for the bandwidth bound from here. |
+| `tools/validate.py` | The validator for result files. Python standard library only. |
+| `tools/validate_formats.py` | The validator for model cards and device profiles. Python standard library only. |
+| `tools/build_site.py` | Builds the static leaderboard page from `results/` and `models/`. Python standard library only. |
 | `tools/tests/` | Tests and synthetic example files, valid and invalid. The examples are not measurements. |
 | `results/` | The result files: `results/<class_id>/<model>/<engine>/<YYYYMMDD>-<result_id>.json` |
 | `LICENSE` | CC0 1.0 for the result files. |
@@ -67,13 +74,15 @@ an honest one. The only protection that holds is independent repetition. Therefo
 - The file is strict JSON, UTF-8, at most 256 KiB, a regular file with the right name in the right directory.
 - It matches the schema. No unknown fields, anywhere.
 - Statistics match the raw runs; hashes match what they are computed from; the identifier matches the content.
-- Values are plausible (units, mandatory scenarios, thread counts, memory, dates).
-- The parts of format 0.2 fit together: measured accuracy has its reference and both paths, accuracy that is not
+- Values are plausible (units, mandatory scenarios with an English series, thread counts, memory, dates, draft
+  statistics only on scenarios that generate).
+- The parts of the format fit together: measured accuracy has its reference and both paths, accuracy that is not
   measured carries no values; the list of approximation switches is empty exactly for the tier `exact`; a
   determinism hash over token ids comes with the ids, one over text without them.
 - No string looks like private data: private network addresses, home-directory or system paths, local host names, MAC
   addresses, mail addresses, URLs, invisible characters.
-- For a new submission: the state is `submitted`, `submission.github` is the account that opened the pull request, the
+- For a new submission: the format is the current one, the state is `submitted`, `submission.github` is the account
+  that opened the pull request, the
   session is not older than 30 days, and the challenge is a commit of `main` that is not older than 14 days.
 
 The validator never executes anything from a result file, and its messages never repeat a value from the file. They
@@ -102,9 +111,39 @@ So that every implementation computes the same values, the derived fields are de
 - `median`, `min`, `max`: of the raw `runs`. `cv_pct`: sample standard deviation (n − 1) divided by the mean, times 100.
   Reported values may be rounded; the validator accepts a deviation of 0.1 % or 0.001, whichever is larger.
 
+## Format 0.3
+
+Format 0.3 replaces 0.2 for new submissions. Files of format 0.2 stay valid, are shown in a table of their own and are
+not ranked, because they do not say in which language their tasks were written. The changes:
+
+| Field | 0.2 | 0.3 |
+|---|---|---|
+| `scenarios[].language` | – | **mandatory**, two-letter code. A scenario may appear once per language. The English series (`en`) of every mandatory scenario must be present; it is the only one that is ranked. |
+| `scenarios[].sampling_preset` | – | optional: the preset of the suite the scenario used (`greedy`, `vendor`) |
+| `scenarios[].marks` | – | optional: `token-not-visible` if a single generated token never appeared as text and was timed at the finish reason |
+| `scenarios[].draft` | – | optional, for engines that draft tokens, if the engine reports it: `tokens_per_pass`, `acceptance_pct`, `pass_ms`; only on scenarios that generate |
+| `engine.compute_path` | – | optional, free: the kernel generation or compute path the engine reports. Does not enter `result_id` or the result group. |
+| `device_profile` | – | optional: `memory_read_gb_s` (measured, mandatory in the block), `memory_read_method`, `power_limit_w`, `driver`. No serial numbers, host names or user names. |
+| `scenarios` | at most 32 | at most 96 (one entry per scenario and language) |
+| Submission | 0.2 accepted | only 0.3 accepted as new; 0.2 files on `main` stay valid |
+
+```json
+"scenarios": [
+  {"id": "decode-long", "language": "en", "unit": "tok/s", "sampling_preset": "greedy", "warmup_runs": 1,
+   "runs": [9.8, 9.9, 9.7, 9.9, 9.8], "median": 9.8, "min": 9.7, "max": 9.9, "cv_pct": 0.852,
+   "draft": {"tokens_per_pass": 1.9, "acceptance_pct": 76.0, "pass_ms": 193.9}},
+  {"id": "decode-long", "language": "de", "unit": "tok/s", "sampling_preset": "greedy", "warmup_runs": 1,
+   "runs": [9.4, 9.5, 9.3, 9.5, 9.4], "median": 9.4, "min": 9.3, "max": 9.5, "cv_pct": 0.888,
+   "draft": {"tokens_per_pass": 1.8}}
+],
+"device_profile": {"memory_read_gb_s": 200.0, "power_limit_w": 120}
+```
+
+The numbers above are synthetic, like every example file.
+
 ## Format 0.2
 
-Format 0.2 replaces 0.1. The reasons are in [docs/methodology.md](../docs/methodology.md); the changes are:
+Format 0.2 replaced 0.1. The reasons are in [docs/methodology.md](../docs/methodology.md); the changes are:
 
 1. **Accuracy may be `not-measured`.** `accuracy.status` is `measured` or `not-measured`. A file with
    `not-measured` is valid, appears in a separate table and can never reach the state `confirmed`.
@@ -160,7 +199,8 @@ and the community is young.
 
 ### What counts as a reproduction
 
-A reproduction is an ordinary submission. It counts for an earlier result if both belong to the same **result group**:
+A reproduction is an ordinary submission. It counts for an earlier result if both belong to the same **result group**
+(compared on the English series):
 
 - the same hardware class,
 - the same model files (identical SHA-256 values),
@@ -239,11 +279,18 @@ Questions about the method itself (scenarios, tolerances, new hardware classes) 
 ## The page
 
 `tools/build_site.py` turns the files under `results/` into one static page: plain HTML and CSS, no JavaScript, light
-and dark. It validates every file with `validate.py` first and writes nothing if one is invalid. Per model and
-hardware class it lists the result files by state (`confirmed`, `reproduced-1`, `submitted`), with separate tables
-for single devices, for results without measured accuracy and for disputed results. Withdrawn results are counted,
-not shown. Every row is one result file and shows the tier, the approximation switches and the accuracy on both
-paths.
+and dark. It validates every result file with `validate.py` and every model card with `validate_formats.py` first and
+writes nothing if one is invalid. Per model and hardware class it lists the result files by state (`confirmed`,
+`reproduced-1`, `submitted`), with separate tables for single devices, for results without measured accuracy, for
+files of format 0.2 and for disputed results. Withdrawn results are counted, not shown.
+
+Every row is one result file. The order and every speed column come from the English series. Next to the long
+generation rate stand three numbers: the bandwidth bound of the device (measured read bandwidth divided by the bytes
+of weights read per token, from the file's device profile and the model card; the formula is in
+[docs/methodology.md](../docs/methodology.md)), the best known value of the same model, hardware class and tier, and
+the value of the row, with its tier and the accuracy of the generating path in the same cell. Each row also shows
+the approximation switches, the accuracy on both paths, the drafting statistics if reported, and the series in other
+languages in a collapsed section with their difference to English.
 
 Not built yet: one line per result group with the median of the medians and the range, the "outdated" category
 (there is only one suite version so far), and the ratio to a comparison engine for single devices. The state shown
@@ -261,6 +308,7 @@ on `main`.
 ```sh
 python3 leaderboard/tools/validate.py --all                 # every file under leaderboard/results/
 python3 leaderboard/tools/validate.py <file> [<file> ...]   # single files
+python3 leaderboard/tools/validate_formats.py --all         # model cards and device profile examples
 python3 -m unittest discover -s leaderboard/tools/tests -t leaderboard/tools
 ```
 

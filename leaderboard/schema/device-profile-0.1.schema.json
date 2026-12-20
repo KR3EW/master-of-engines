@@ -1,0 +1,380 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/KR3EW/master-of-engines/main/leaderboard/schema/device-profile-0.1.schema.json",
+  "title": "MoE device profile, format 0.1",
+  "description": "What one class of device can do and what it costs, measured rather than assumed: read bandwidth per read size, cost of a kernel launch and of a synchronisation with the CPU, matrix rates, cost of further rows in a pass, power limit, memory state, driver versions, known pitfalls. Describes a class of machines, never one machine: no serial numbers, host names, user names, addresses or paths. Unknown fields are rejected. See docs/formats/device-profile.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "format_version",
+    "class_id",
+    "measured_utc",
+    "tool",
+    "device",
+    "software",
+    "memory_read"
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "gitsha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "name": {
+      "description": "Human-readable name.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,79}$"
+    },
+    "slug": {
+      "description": "Machine-readable identifier.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "file_name": {
+      "description": "File name without any directory.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "text": {
+      "description": "Short plain text: no markup, no quotes, no line breaks.",
+      "type": "string",
+      "maxLength": 300,
+      "pattern": "^[A-Za-z0-9 .,;:()/+%=_*-]*$"
+    },
+    "utc_hour": {
+      "type": "string",
+      "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):00:00Z$"
+    }
+  },
+  "properties": {
+    "format": {
+      "const": "moe-device-profile"
+    },
+    "format_version": {
+      "const": "0.1"
+    },
+    "class_id": {
+      "description": "Hardware class as in result files, for example amd-strix-halo-128g.",
+      "$ref": "#/$defs/slug"
+    },
+    "measured_utc": {
+      "description": "When the measurements were taken, truncated to the hour.",
+      "$ref": "#/$defs/utc_hour"
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/slug"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$"
+        },
+        "commit": {
+          "$ref": "#/$defs/gitsha"
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vendor",
+        "model",
+        "memory"
+      ],
+      "properties": {
+        "vendor": {
+          "$ref": "#/$defs/name"
+        },
+        "model": {
+          "$ref": "#/$defs/name"
+        },
+        "compute_units": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "total_gib",
+            "shared"
+          ],
+          "properties": {
+            "total_gib": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8192
+            },
+            "shared": {
+              "description": "True if CPU and GPU use the same memory.",
+              "type": "boolean"
+            },
+            "type": {
+              "$ref": "#/$defs/name"
+            },
+            "bus_bits": {
+              "type": "integer",
+              "minimum": 8,
+              "maximum": 65536
+            },
+            "speed_mts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "theoretical_gb_s": {
+              "description": "Bus width times transfer rate, in 10^9 bytes per second.",
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 100000
+            }
+          }
+        }
+      }
+    },
+    "software": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "drivers"
+      ],
+      "properties": {
+        "os": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ],
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/name"
+            },
+            "version": {
+              "$ref": "#/$defs/name"
+            }
+          }
+        },
+        "kernel": {
+          "description": "Kernel release string only.",
+          "type": "string",
+          "pattern": "^[0-9A-Za-z.+_-]{1,64}$"
+        },
+        "backend": {
+          "description": "Compute interface the measurements went through, for example vulkan.",
+          "$ref": "#/$defs/slug"
+        },
+        "api_version": {
+          "$ref": "#/$defs/name"
+        },
+        "drivers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/slug"
+              },
+              "version": {
+                "$ref": "#/$defs/name"
+              }
+            }
+          }
+        }
+      }
+    },
+    "power": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "limit_w",
+        "source"
+      ],
+      "properties": {
+        "limit_w": {
+          "description": "Power limit of the package or device in watts.",
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "source": {
+          "description": "measured: read from the system; declared: stated by whoever measured.",
+          "enum": [
+            "measured",
+            "declared"
+          ]
+        },
+        "profile": {
+          "$ref": "#/$defs/slug"
+        }
+      }
+    },
+    "memory_read": {
+      "description": "Read bandwidth from memory on the compute device, per size of the data read. The largest value is the one used for bandwidth bounds.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bytes",
+          "gb_s"
+        ],
+        "properties": {
+          "bytes": {
+            "description": "Size of the data read in one measurement.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 17592186044416
+          },
+          "gb_s": {
+            "description": "10^9 bytes per second, median of the repetitions.",
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 100000
+          }
+        }
+      }
+    },
+    "memory_read_method": {
+      "description": "Name of the program or kernel that measured the read rate.",
+      "$ref": "#/$defs/slug"
+    },
+    "dispatch": {
+      "description": "Fixed costs of running work on the device.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "launch_us": {
+          "description": "Cost of one more kernel launch inside one submission, in microseconds.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "sync_us": {
+          "description": "Cost of one round trip with the CPU (submit and wait), in microseconds.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        }
+      }
+    },
+    "matrix_rate": {
+      "description": "Measured rate of matrix products per number format.",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "format",
+          "tflops"
+        ],
+        "properties": {
+          "format": {
+            "$ref": "#/$defs/slug"
+          },
+          "tflops": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000
+          }
+        }
+      }
+    },
+    "row_cost": {
+      "description": "Time of a pass with this many rows relative to a pass with one row, for the weights of one model.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "rows",
+          "relative_time"
+        ],
+        "properties": {
+          "rows": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65536
+          },
+          "relative_time": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100000
+          }
+        }
+      }
+    },
+    "memory_available_gib": {
+      "description": "Memory free for the engine when the profile was measured.",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 8192
+    },
+    "tuning_file": {
+      "description": "File with the best kernel parameters for this device, driver and kernel shape.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/file_name"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "pitfalls": {
+      "description": "Known traps of this device and driver, for example a size limit per buffer.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/slug"
+          },
+          "text": {
+            "$ref": "#/$defs/text"
+          }
+        }
+      }
+    },
+    "notes": {
+      "$ref": "#/$defs/text"
+    }
+  }
+}

@@ -35,8 +35,17 @@ def fake_gitsha(label):
     return hashlib.sha1(("moe-example:" + label).encode("ascii")).hexdigest()
 
 
-def scenario(name, runs):
-    return {"id": name, "unit": validate.UNIT_BY_SCENARIO[name], "warmup_runs": 1, "runs": list(runs)}
+def scenario(name, runs, language="en", sampling_preset="greedy", **extra):
+    item = {
+        "id": name,
+        "language": language,
+        "unit": validate.UNIT_BY_SCENARIO[name],
+        "sampling_preset": sampling_preset,
+        "warmup_runs": 1,
+        "runs": list(runs),
+    }
+    item.update(extra)
+    return item
 
 
 def finalise(document):
@@ -55,9 +64,14 @@ def finalise(document):
 
 
 def base_document():
-    """A complete, valid result: engine moe, tier fast, every optional field present."""
+    """A complete, valid result: engine moe, tier fast, every optional field present.
+
+    English series for every scenario, German additional series for the generating ones
+    (slightly slower, as drafting engines tend to be on German text), draft statistics,
+    a compute path and a device profile.
+    """
     document = {
-        "schema_version": "0.2",
+        "schema_version": "0.3",
         "result_id": "000000000000",
         "created_utc": "2026-12-20T10:00:00Z",
         "submission": {"github": "example-user", "state": "submitted", "license": "CC0-1.0"},
@@ -73,6 +87,7 @@ def base_document():
             "version": "0.0.0",
             "commit": fake_gitsha("engine"),
             "binary_sha256": fake_sha256("binary-fast"),
+            "compute_path": "example-gen2",
             "build": {"official": False, "features": ["example-backend"]},
         },
         "model": {
@@ -81,8 +96,8 @@ def base_document():
             "revision": fake_gitsha("model-revision"),
             "format": "safetensors",
             "files": [
-                {"name": "consolidated-00001-of-00002.safetensors", "bytes": 1048576, "sha256": fake_sha256("file-1")},
-                {"name": "consolidated-00002-of-00002.safetensors", "bytes": 524288, "sha256": fake_sha256("file-2")},
+                {"name": "consolidated-00001-of-00002.safetensors", "bytes": 12000000000, "sha256": fake_sha256("file-1")},
+                {"name": "consolidated-00002-of-00002.safetensors", "bytes": 6000000000, "sha256": fake_sha256("file-2")},
             ],
         },
         "hardware": {
@@ -105,6 +120,12 @@ def base_document():
             "kernel": "6.0.0-example",
             "drivers": [{"name": "example-driver", "version": "1.2.3"}],
             "governor": "performance",
+        },
+        "device_profile": {
+            "memory_read_gb_s": 200.0,
+            "memory_read_method": "example-read-probe",
+            "power_limit_w": 120,
+            "driver": {"name": "example-driver", "version": "1.2.3"},
         },
         "settings": {
             "tier": "fast",
@@ -131,12 +152,20 @@ def base_document():
         },
         "session": {"attempt_index": 1, "aborted_runs": 0},
         "scenarios": [
-            scenario("decode-short", [10.1, 10.3, 10.2, 10.0, 10.2]),
-            scenario("decode-long", [9.8, 9.9, 9.7, 9.9, 9.8]),
-            scenario("prefill-512", [100.5, 101.0, 99.5, 100.0, 100.2]),
-            scenario("prefill-8k", [90.0, 91.5, 90.5, 89.5, 90.2]),
+            scenario("decode-short", [10.1, 10.3, 10.2, 10.0, 10.2],
+                     draft={"tokens_per_pass": 1.8, "acceptance_pct": 78.5, "pass_ms": 176.5}),
+            scenario("decode-long", [9.8, 9.9, 9.7, 9.9, 9.8],
+                     draft={"tokens_per_pass": 1.9, "acceptance_pct": 76.0, "pass_ms": 193.9}),
+            scenario("prefill-512", [100.5, 101.0, 99.5, 100.0, 100.2], marks=["token-not-visible"]),
+            scenario("prefill-8k", [90.0, 91.5, 90.5, 89.5, 90.2], marks=["token-not-visible"]),
             scenario("ttft-chat", [800.0, 790.0, 810.0, 805.0, 795.0]),
             scenario("memory-peak-rss", [1500, 1502, 1501, 1500, 1503]),
+            scenario("decode-short", [9.6, 9.8, 9.7, 9.5, 9.7], language="de",
+                     draft={"tokens_per_pass": 1.6, "acceptance_pct": 74.0}),
+            scenario("decode-long", [9.4, 9.5, 9.3, 9.5, 9.4], language="de",
+                     draft={"tokens_per_pass": 1.8}),
+            scenario("prefill-512", [100.1, 100.8, 99.9, 100.3, 100.0], language="de", marks=["token-not-visible"]),
+            scenario("prefill-8k", [89.8, 91.0, 90.4, 89.9, 90.0], language="de", marks=["token-not-visible"]),
         ],
         "accuracy": {
             "status": "measured",
@@ -182,8 +211,10 @@ def exact_document():
         document["accuracy"][path].update(
             {"kld_mean": 0.00002, "kld_p99": 0.0003, "top1_agreement_pct": 99.98, "ppl_ratio": 1.0}
         )
+    document["scenarios"] = [item for item in document["scenarios"] if item["language"] == "en"]
     for item, runs in zip(document["scenarios"], ([5.1, 5.0, 5.2, 5.1, 5.1], [4.9, 5.0, 4.9, 4.8, 4.9])):
         item["runs"] = runs
+        del item["draft"]
     return finalise(document)
 
 
@@ -199,6 +230,7 @@ def minimal_other_engine_document():
         "build": {"official": False},
     }
     del document["notes"]
+    del document["device_profile"]
     del document["hardware"]["gpu"]
     del document["hardware"]["board"]
     del document["hardware"]["form"]
@@ -211,7 +243,11 @@ def minimal_other_engine_document():
     for path in ("prefill", "decode"):
         del document["accuracy"][path]["kld_p99"]
         del document["accuracy"][path]["ppl_ratio"]
-    document["scenarios"] = [item for item in document["scenarios"] if item["id"] in validate.REQUIRED_SCENARIOS]
+    document["scenarios"] = [
+        {key: value for key, value in item.items() if key not in ("sampling_preset", "marks", "draft")}
+        for item in document["scenarios"]
+        if item["id"] in validate.REQUIRED_SCENARIOS and item["language"] == "en"
+    ]
     return finalise(document)
 
 
@@ -236,13 +272,69 @@ def reproduced_not_measured_document():
     return finalise(document)
 
 
+def legacy_format_0_2_document():
+    """A file of format 0.2: no language, no draft statistics, no device profile. Still readable."""
+    document = minimal_other_engine_document()
+    document["schema_version"] = "0.2"
+    document["engine"]["binary_sha256"] = fake_sha256("binary-other-0.2")
+    for item in document["scenarios"]:
+        del item["language"]
+    return finalise(document)
+
+
 VALID = {
     "moe-fast": base_document,
     "moe-exact": exact_document,
     "other-engine-minimal": minimal_other_engine_document,
     "other-engine-not-measured": not_measured_document,
     "other-engine-not-measured-reproduced": reproduced_not_measured_document,
+    "legacy-format-0.2": legacy_format_0_2_document,
 }
+
+
+def example_model_card():
+    """A synthetic model card for example-model: the weight files of the examples above, 10 GB
+    read per token as published, and a recipe example-w8 that reads 5 GB. Made up."""
+    document = base_document()
+    files = [dict(item, role="weights") for item in document["model"]["files"]]
+    files.append({"name": "LICENSE.md", "role": "license", "bytes": 1000, "sha256": None})
+    files.append({"name": "tokenizer.json", "role": "tokenizer", "bytes": 2000, "sha256": fake_sha256("tokenizer")})
+    return {
+        "format": "moe-model-card",
+        "format_version": "0.1",
+        "name": "example-model",
+        "display_name": "Example Model",
+        "license": {"id": "Apache-2.0", "name": "Apache License 2.0", "file": "LICENSE.md"},
+        "source": {"hub": "huggingface", "repo": "example-org/example-model", "revision": fake_gitsha("model-revision")},
+        "files": files,
+        "parameters": {"total": 2000000000, "active_per_token": 500000000, "basis": "publisher"},
+        "architecture": {
+            "family": "Example",
+            "sizes": [{"name": "hidden", "value": 1024}],
+            "blocks": [
+                {"block": "embedding", "count": 1},
+                {"block": "attention", "count": 1, "sizes": [{"name": "heads", "value": 8}]},
+                {"block": "moe-ffn", "count": 1, "sizes": [{"name": "experts", "value": 64}]},
+                {"block": "output-head", "count": 1},
+            ],
+        },
+        "formats_as_published": [{"role": "routed-experts", "format": "mxfp4", "block": 32},
+                                 {"role": "trunk", "format": "bf16"}],
+        "bytes_per_token": {"value": 10000000000, "basis": "file-headers"},
+        "language": {
+            "tokenizer": {"kind": "example", "file": "tokenizer.json", "vocab_size": 32000},
+            "chat_template": {"source": "engine"},
+            "reasoning_levels": ["low", "high"],
+            "default_reasoning": "high",
+            "recommended_sampling": {"temperature": 1.0, "top_p": 1.0},
+        },
+        "capabilities": {"draft_head": {"present": True, "depth": 1}, "vision": False, "tool_calls": False},
+        "recipes": [
+            {"name": "exact", "tier": "exact", "bytes_per_token": None, "deviation": None},
+            {"name": "example-w8", "tier": "fast", "bytes_per_token": 5000000000, "deviation": None},
+        ],
+        "notes": NOTE,
+    }
 
 
 # ---- invalid examples: one defect each ------------------------------------------------
@@ -405,6 +497,61 @@ def _confirmed_while_throttled(document):
     document["conditions"]["throttled"] = True
 
 
+def _no_english_series(document):
+    for item in document["scenarios"]:
+        item["language"] = "de" if item["language"] == "en" else "fr"
+
+
+def _mandatory_scenario_only_in_german(document):
+    document["scenarios"] = [
+        item for item in document["scenarios"] if not (item["id"] == "decode-long" and item["language"] == "en")
+    ]
+
+
+def _missing_language(document):
+    del document["scenarios"][0]["language"]
+
+
+def _language_not_a_code(document):
+    document["scenarios"][0]["language"] = "english"
+
+
+def _duplicate_scenario_in_german(document):
+    document["scenarios"].append(copy.deepcopy(document["scenarios"][-1]))
+
+
+def _empty_draft(document):
+    document["scenarios"][0]["draft"] = {}
+
+
+def _draft_on_prefill(document):
+    document["scenarios"][2]["draft"] = {"tokens_per_pass": 1.5}
+
+
+def _draft_acceptance_above_100(document):
+    document["scenarios"][0]["draft"]["acceptance_pct"] = 120.0
+
+
+def _fewer_than_one_token_per_pass(document):
+    document["scenarios"][0]["draft"]["tokens_per_pass"] = 0.5
+
+
+def _unknown_mark(document):
+    document["scenarios"][0]["marks"] = ["best-run"]
+
+
+def _device_profile_without_bandwidth(document):
+    del document["device_profile"]["memory_read_gb_s"]
+
+
+def _device_profile_with_serial_number(document):
+    document["device_profile"]["serial_number"] = "x"
+
+
+def _compute_path_with_spaces(document):
+    document["engine"]["compute_path"] = "gen 2 fast"
+
+
 # name -> (mutation, the finding codes the validator must report, nothing else)
 INVALID = {
     "unknown-field": (_unknown_field, {"schema", "privacy"}),
@@ -441,6 +588,19 @@ INVALID = {
     "missing-determinism-kind": (_missing_determinism_kind, {"schema"}),
     "throttled-as-text": (_throttled_as_text, {"schema"}),
     "confirmed-while-throttled": (_confirmed_while_throttled, {"state"}),
+    "no-english-series": (_no_english_series, {"plausibility"}),
+    "mandatory-scenario-only-in-german": (_mandatory_scenario_only_in_german, {"plausibility"}),
+    "missing-language": (_missing_language, {"schema"}),
+    "language-not-a-code": (_language_not_a_code, {"schema"}),
+    "duplicate-scenario-in-german": (_duplicate_scenario_in_german, {"plausibility"}),
+    "empty-draft": (_empty_draft, {"plausibility"}),
+    "draft-on-prefill": (_draft_on_prefill, {"plausibility"}),
+    "draft-acceptance-above-100": (_draft_acceptance_above_100, {"schema"}),
+    "fewer-than-one-token-per-pass": (_fewer_than_one_token_per_pass, {"schema"}),
+    "unknown-mark": (_unknown_mark, {"schema"}),
+    "device-profile-without-bandwidth": (_device_profile_without_bandwidth, {"schema"}),
+    "device-profile-with-serial-number": (_device_profile_with_serial_number, {"schema", "privacy"}),
+    "compute-path-with-spaces": (_compute_path_with_spaces, {"schema"}),
 }
 
 
@@ -463,7 +623,7 @@ def generated_files():
         files["invalid/%s.json" % name] = to_text(invalid_document(name))
     # Raw text on purpose: a JSON library would never write a key twice.
     duplicate = to_text(base_document()).replace(
-        '"schema_version": "0.2",', '"schema_version": "0.2",\n  "schema_version": "0.2",', 1
+        '"schema_version": "0.3",', '"schema_version": "0.3",\n  "schema_version": "0.3",', 1
     )
     files["invalid/duplicate-key.json"] = duplicate
     return files

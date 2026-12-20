@@ -1,7 +1,7 @@
 {
-  "schema_version": "0.2",
-  "schema_version": "0.2",
-  "result_id": "8d61413719f6",
+  "schema_version": "0.3",
+  "schema_version": "0.3",
+  "result_id": "55552593bab5",
   "created_utc": "2026-12-20T10:00:00Z",
   "submission": {
     "github": "example-user",
@@ -23,6 +23,7 @@
     "version": "0.0.0",
     "commit": "d136d04697ae8ac4f425f328929d96c17d0724ab",
     "binary_sha256": "b89b5a70878378eb15f05cdd33de65f1e105a8729bb914b2da5e8dba818788ac",
+    "compute_path": "example-gen2",
     "build": {
       "official": false,
       "features": [
@@ -38,12 +39,12 @@
     "files": [
       {
         "name": "consolidated-00001-of-00002.safetensors",
-        "bytes": 1048576,
+        "bytes": 12000000000,
         "sha256": "690b7596da27a7f534f2f1bc781716113e9d47db180c9e69a830af8cc4e1483e"
       },
       {
         "name": "consolidated-00002-of-00002.safetensors",
-        "bytes": 524288,
+        "bytes": 6000000000,
         "sha256": "758b5e6c4916016312737c05ed39e7a84f600305a60f5d7abfe9fa4f958169fc"
       }
     ]
@@ -89,6 +90,15 @@
       }
     ],
     "governor": "performance"
+  },
+  "device_profile": {
+    "memory_read_gb_s": 200.0,
+    "memory_read_method": "example-read-probe",
+    "power_limit_w": 120,
+    "driver": {
+      "name": "example-driver",
+      "version": "1.2.3"
+    }
   },
   "settings": {
     "tier": "fast",
@@ -137,7 +147,9 @@
   "scenarios": [
     {
       "id": "decode-short",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         10.1,
@@ -146,6 +158,11 @@
         10.0,
         10.2
       ],
+      "draft": {
+        "tokens_per_pass": 1.8,
+        "acceptance_pct": 78.5,
+        "pass_ms": 176.5
+      },
       "median": 10.2,
       "min": 10.0,
       "max": 10.3,
@@ -153,7 +170,9 @@
     },
     {
       "id": "decode-long",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         9.8,
@@ -162,6 +181,11 @@
         9.9,
         9.8
       ],
+      "draft": {
+        "tokens_per_pass": 1.9,
+        "acceptance_pct": 76.0,
+        "pass_ms": 193.9
+      },
       "median": 9.8,
       "min": 9.7,
       "max": 9.9,
@@ -169,7 +193,9 @@
     },
     {
       "id": "prefill-512",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         100.5,
@@ -178,6 +204,9 @@
         100.0,
         100.2
       ],
+      "marks": [
+        "token-not-visible"
+      ],
       "median": 100.2,
       "min": 99.5,
       "max": 101.0,
@@ -185,7 +214,9 @@
     },
     {
       "id": "prefill-8k",
+      "language": "en",
       "unit": "tok/s",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         90.0,
@@ -194,6 +225,9 @@
         89.5,
         90.2
       ],
+      "marks": [
+        "token-not-visible"
+      ],
       "median": 90.2,
       "min": 89.5,
       "max": 91.5,
@@ -201,7 +235,9 @@
     },
     {
       "id": "ttft-chat",
+      "language": "en",
       "unit": "ms",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         800.0,
@@ -217,7 +253,9 @@
     },
     {
       "id": "memory-peak-rss",
+      "language": "en",
       "unit": "MiB",
+      "sampling_preset": "greedy",
       "warmup_runs": 1,
       "runs": [
         1500,
@@ -230,6 +268,91 @@
       "min": 1500.0,
       "max": 1503.0,
       "cv_pct": 0.087
+    },
+    {
+      "id": "decode-short",
+      "language": "de",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        9.6,
+        9.8,
+        9.7,
+        9.5,
+        9.7
+      ],
+      "draft": {
+        "tokens_per_pass": 1.6,
+        "acceptance_pct": 74.0
+      },
+      "median": 9.7,
+      "min": 9.5,
+      "max": 9.8,
+      "cv_pct": 1.18
+    },
+    {
+      "id": "decode-long",
+      "language": "de",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        9.4,
+        9.5,
+        9.3,
+        9.5,
+        9.4
+      ],
+      "draft": {
+        "tokens_per_pass": 1.8
+      },
+      "median": 9.4,
+      "min": 9.3,
+      "max": 9.5,
+      "cv_pct": 0.888
+    },
+    {
+      "id": "prefill-512",
+      "language": "de",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        100.1,
+        100.8,
+        99.9,
+        100.3,
+        100.0
+      ],
+      "marks": [
+        "token-not-visible"
+      ],
+      "median": 100.1,
+      "min": 99.9,
+      "max": 100.8,
+      "cv_pct": 0.356
+    },
+    {
+      "id": "prefill-8k",
+      "language": "de",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        89.8,
+        91.0,
+        90.4,
+        89.9,
+        90.0
+      ],
+      "marks": [
+        "token-not-visible"
+      ],
+      "median": 90.0,
+      "min": 89.8,
+      "max": 91.0,
+      "cv_pct": 0.545
     }
   ],
   "accuracy": {

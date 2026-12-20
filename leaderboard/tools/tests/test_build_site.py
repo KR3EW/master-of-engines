@@ -121,6 +121,12 @@ class SiteCase(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.repo, ignore_errors=True)
 
+    def add_card(self, card, name=None):
+        target = os.path.join(self.repo, "leaderboard", "models", (name or card["name"]) + ".json")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(card, indent=2) + "\n")
+
     def add(self, document, relative=None, raw=None):
         relative = relative or validate.expected_relative_path(document)
         target = os.path.join(self.repo, *relative.split("/"))
@@ -281,6 +287,17 @@ class Tables(SiteCase):
         self.assertIn("confirmed", fast)
         self.assertIn("account-a", fast)
         self.assertIn("output hash over token ids", fast)
+        # Tier and accuracy of the generating path stand next to the speed.
+        self.assertIn("9.8 tok/s 9.7 to 9.9, 5 runs fast KLD 0.0456 generating", fast)
+        # What format 0.3 adds: drafting, marks, sampling preset, compute path, device profile.
+        self.assertIn("1.90 tokens per pass", fast)
+        self.assertIn("76.0 % accepted", fast)
+        self.assertIn("193.9 ms per pass", fast)
+        self.assertIn("token not visible", fast)
+        self.assertIn("sampling greedy", fast)
+        self.assertIn("compute path example-gen2", fast)
+        self.assertIn("read 200.0 GB/s measured", fast)
+        self.assertIn("power limit 120 W", fast)
 
         exact = " ".join(page.row_text[ids["exact"]].split())
         self.assertIn("exact", exact)
@@ -288,7 +305,9 @@ class Tables(SiteCase):
         self.assertIn("KLD 0.00002", exact)
 
         unmeasured = " ".join(page.row_text[ids["unmeasured"]].split())
-        self.assertEqual(unmeasured.count("not measured"), 2)
+        # Both accuracy columns, and next to the speed.
+        self.assertEqual(unmeasured.count("not measured"), 3)
+        self.assertIn("accuracy not measured", unmeasured)
         self.assertIn("undeclared : unknown", unmeasured)
         self.assertIn("throttling unknown", unmeasured)
         self.assertIn("output hash over text", unmeasured)
@@ -340,6 +359,145 @@ class Tables(SiteCase):
         _, _, first = self.build()
         _, _, second = self.build()
         self.assertEqual(first, second)
+
+
+class Languages(SiteCase):
+    def test_the_order_comes_from_the_english_series_only(self):
+        def fast_in_german(document):
+            for item in document["scenarios"]:
+                if item["id"] == "decode-long":
+                    item["runs"] = [30.1, 30.2, 30.0, 30.2, 30.1] if item["language"] == "de" else item["runs"]
+
+        def fast_in_english(document):
+            for item in document["scenarios"]:
+                if item["id"] == "decode-long":
+                    item["runs"] = [12.1, 12.2, 12.0, 12.2, 12.1] if item["language"] == "en" else [5.0] * 5
+
+        german = self.add(variant(examples.base_document, "account-a", engine_hash="de", mutate=fast_in_german))
+        english = self.add(variant(examples.base_document, "account-b", engine_hash="en", mutate=fast_in_english))
+        _, _, page_text = self.build()
+        self.assertLess(page_text.index("r-" + english), page_text.index("r-" + german))
+        page = parse(page_text)
+        # The German value is shown, collapsed, and is not the best known value.
+        row = " ".join(page.row_text[german].split())
+        self.assertIn("German, 4 scenarios", row)
+        self.assertIn("decode-long 30.1 tok/s (+207.1 % vs. English)", row)
+        self.assertIn("no device profile or model card 12.1 tok/s moe 0.0.0 submitted", row)
+        self.assertIn("12.1 tok/s this row submitted", " ".join(page.row_text[english].split()))
+
+    def test_additional_languages_are_collapsed(self):
+        identifier = self.add(variant(examples.base_document, "account-a"))
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        self.assertIn("details", page.tags)
+        self.assertIn("summary", page.tags)
+        row = " ".join(page.row_text[identifier].split())
+        self.assertIn("decode-short 9.7 tok/s (-4.9 % vs. English)", row)
+        self.assertIn("1.60 tokens per pass, 74.0 % accepted", row)
+        # The main columns show the English series: 10.2 is the English median of decode-short.
+        self.assertIn("10.2 tok/s", row)
+        exact = self.add(variant(examples.exact_document, "account-b"))
+        _, _, page_text = self.build()
+        self.assertIn("Other languages", page_text)
+        self.assertIn(" none", " ".join(parse(page_text).row_text[exact].split()))
+
+    def test_format_0_2_files_are_shown_but_not_ranked(self):
+        legacy = self.add(variant(examples.legacy_format_0_2_document, "account-a", engine_hash="old"))
+        current = self.add(variant(examples.base_document, "account-b", engine_hash="new"))
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        page = parse(page_text)
+        self.assertEqual(page.rows[legacy], "format-0.2")
+        self.assertEqual(page.rows[current], "submitted")
+        self.assertIn("Format 0.2: task language not recorded", [text for tag, text in page.headings])
+        # The 0.2 row shows its values, but the best known value comes from the 0.3 row.
+        legacy_row = " ".join(page.row_text[legacy].split())
+        self.assertIn("9.8 tok/s", legacy_row)
+        self.assertIn("other engine", legacy_row)
+
+
+class Bounds(SiteCase):
+    def test_bound_from_device_profile_and_model_card(self):
+        self.add_card(examples.example_model_card())
+        fast = self.add(variant(examples.base_document, "account-a", engine_hash="fast"))
+        exact = self.add(variant(examples.exact_document, "account-b", engine_hash="exact"))
+        minimal = self.add(variant(examples.minimal_other_engine_document, "account-c", engine_hash="min"))
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        self.assertIn("1 model cards", output)
+        page = parse(page_text)
+        # 200 GB/s read, 5 GB per token with the named recipe, 10 GB as published.
+        self.assertIn("40.0 tok/s 200.0 GB/s read 5.00 GB per token, recipe example-w8",
+                      " ".join(page.row_text[fast].split()))
+        self.assertIn("20.0 tok/s 200.0 GB/s read 10.00 GB per token, weights as published",
+                      " ".join(page.row_text[exact].split()))
+        # No device profile in the file: no bound.
+        self.assertIn("no device profile or model card", " ".join(page.row_text[minimal].split()))
+
+    def test_no_bound_without_a_card_for_exactly_these_files(self):
+        card = examples.example_model_card()
+        card["files"][0]["sha256"] = examples.fake_sha256("other-file")
+        self.add_card(card)
+        identifier = self.add(variant(examples.base_document, "account-a"))
+        _, _, page_text = self.build()
+        self.assertIn("no device profile or model card", page_text)
+        self.assertNotIn("GB per token", " ".join(parse(page_text).row_text[identifier].split()))
+
+    def test_best_known_value_per_model_class_and_tier(self):
+        def faster(document):
+            for item in document["scenarios"]:
+                if item["id"] == "decode-long" and item["language"] == "en":
+                    item["runs"] = [19.8, 19.9, 19.7, 19.9, 19.8]
+
+        def fastest_but_unmeasured(document):
+            for item in document["scenarios"]:
+                if item["id"] == "decode-long":
+                    item["runs"] = [50.0, 50.1, 49.9, 50.0, 50.0]
+
+        slow = self.add(variant(examples.base_document, "account-a", engine_hash="slow"))
+        fast = self.add(variant(examples.base_document, "account-b", engine_hash="fast", mutate=faster))
+        unmeasured = self.add(variant(examples.not_measured_document, "account-c", engine_hash="nm",
+                                      mutate=fastest_but_unmeasured))
+        exact = self.add(variant(examples.exact_document, "account-c", engine_hash="ex"))
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        slow_row = " ".join(page.row_text[slow].split())
+        fast_row = " ".join(page.row_text[fast].split())
+        # Without measured accuracy a row never sets the best known value.
+        self.assertIn("19.8 tok/s moe 0.0.0 submitted", slow_row)
+        self.assertIn("19.8 tok/s this row submitted", fast_row)
+        self.assertNotIn("50.0 tok/s this row", " ".join(page.row_text[unmeasured].split()))
+        # Tiers are not compared: the exact row is its own best.
+        self.assertIn("4.9 tok/s this row submitted", " ".join(page.row_text[exact].split()))
+
+    def test_an_invalid_model_card_stops_the_build(self):
+        card = examples.example_model_card()
+        card["hostname"] = "x"
+        self.add_card(card)
+        self.add(variant(examples.base_document, "account-a"))
+        status, output, page_text = self.build()
+        self.assertEqual(status, 1, output)
+        self.assertIsNone(page_text)
+        self.assertIn("leaderboard/models/example-model.json", output)
+        # A card under another name than its model is refused as well.
+        shutil.rmtree(os.path.join(self.repo, "leaderboard", "models"))
+        self.add_card(examples.example_model_card(), name="renamed")
+        status, output, _ = self.build()
+        self.assertEqual(status, 1, output)
+        self.assertIn("named after its model", output)
+
+    def test_bound_formula(self):
+        document = examples.base_document()
+        card = examples.example_model_card()
+        tokens, bytes_per_token, label = build_site.bandwidth_bound(document, card)
+        self.assertEqual((bytes_per_token, label), (5000000000, "recipe example-w8"))
+        self.assertAlmostEqual(tokens, 200.0e9 / 5.0e9)
+        document["settings"]["approximations"] = [{"name": "draft-experts", "value": "6 of 10"}]
+        tokens, bytes_per_token, label = build_site.bandwidth_bound(document, card)
+        self.assertEqual((tokens, label), (20.0, "weights as published"))
+        del document["device_profile"]
+        self.assertIsNone(build_site.bandwidth_bound(document, card))
+        self.assertIsNone(build_site.bandwidth_bound(examples.base_document(), None))
 
 
 class PlainPage(SiteCase):
@@ -494,7 +652,7 @@ class Arguments(unittest.TestCase):
             self.assertIn(build_site.category_of(document, set()), build_site.CATEGORY_NAMES)
         document["submission"]["state"] = "withdrawn"
         self.assertIsNone(build_site.category_of(document, set()))
-        with open(os.path.join(TOOLS, "..", "schema", "result-0.2.schema.json"), encoding="utf-8") as handle:
+        with open(os.path.join(TOOLS, "..", "schema", "result-0.3.schema.json"), encoding="utf-8") as handle:
             schema_states = json.load(handle)["properties"]["submission"]["properties"]["state"]["enum"]
         self.assertEqual(sorted(schema_states), ["confirmed", "disputed", "reproduced-1", "submitted", "withdrawn"])
 

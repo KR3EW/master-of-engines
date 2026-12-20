@@ -32,19 +32,22 @@ if HERE not in sys.path:
 import examples  # noqa: E402
 import validate  # noqa: E402
 
-SCHEMA_PATH = os.path.join(TOOLS, "..", "schema", "result-0.2.schema.json")
+SCHEMA_DIR = os.path.join(TOOLS, "..", "schema")
+SCHEMA_PATH = os.path.join(SCHEMA_DIR, "result-0.3.schema.json")
+SCHEMA_PATH_0_2 = os.path.join(SCHEMA_DIR, "result-0.2.schema.json")
 NOW = datetime.datetime(2026, 12, 21, 12, 0, 0, tzinfo=datetime.timezone.utc)
 NOW_TEXT = "2026-12-21T12:00:00Z"
 HAVE_GIT = shutil.which("git") is not None
 
 
-def load_schema():
-    with open(SCHEMA_PATH, "rb") as handle:
+def load_schema(path=SCHEMA_PATH):
+    with open(path, "rb") as handle:
         return json.loads(handle.read().decode("utf-8"))
 
 
 def new_validator():
-    return validate.SchemaValidator(load_schema())
+    """The validators of every readable format, as the command line loads them."""
+    return validate.load_validators(SCHEMA_DIR)
 
 
 def check(document, **options):
@@ -115,7 +118,9 @@ class ExampleFiles(unittest.TestCase):
 
 class SchemaSubset(unittest.TestCase):
     def test_schema_uses_only_supported_keywords(self):
-        new_validator()  # raises SchemaError otherwise
+        for path in (SCHEMA_PATH, SCHEMA_PATH_0_2):
+            validate.SchemaValidator(load_schema(path))  # raises SchemaError otherwise
+        self.assertEqual(sorted(new_validator().validators), ["0.2", "0.3"])
 
     def test_unsupported_keyword_is_refused(self):
         for broken in (
@@ -142,6 +147,7 @@ class SchemaSubset(unittest.TestCase):
                     walk(value, "%s/%d" % (where, index))
 
         walk(load_schema(), "#")
+        walk(load_schema(SCHEMA_PATH_0_2), "#")
 
     def test_required_fields_of_the_task(self):
         schema = load_schema()
@@ -186,6 +192,7 @@ class SchemaSubset(unittest.TestCase):
                 walk(node["items"])
 
         walk(load_schema())
+        walk(load_schema(SCHEMA_PATH_0_2))
 
     def test_types(self):
         validator = validate.SchemaValidator(
@@ -214,23 +221,30 @@ class SchemaSubset(unittest.TestCase):
             import jsonschema
         except ImportError:
             self.skipTest("jsonschema is not installed (optional cross-check)")
-        schema = load_schema()
-        jsonschema.Draft202012Validator.check_schema(schema)
-        reference = jsonschema.Draft202012Validator(schema)
         documents = [build() for build in examples.VALID.values()]
         documents += [examples.invalid_document(name) for name in examples.INVALID]
         documents += [[], "text", 5, None, {}]
-        ours = new_validator()
-        for position, document in enumerate(documents):
-            expected = not reference.is_valid(document)
-            got = bool(ours.validate(document))
-            self.assertEqual(got, expected, "document %d" % position)
+        for path in (SCHEMA_PATH, SCHEMA_PATH_0_2):
+            schema = load_schema(path)
+            jsonschema.Draft202012Validator.check_schema(schema)
+            reference = jsonschema.Draft202012Validator(schema)
+            ours = validate.SchemaValidator(schema)
+            for position, document in enumerate(documents):
+                expected = not reference.is_valid(document)
+                got = bool(ours.validate(document))
+                self.assertEqual(got, expected, "%s, document %d" % (os.path.basename(path), position))
 
 
 class Consistency(unittest.TestCase):
     def test_base_document_has_no_findings(self):
         codes, findings = check(examples.base_document())
         self.assertEqual(codes, set(), findings)
+
+    def test_a_single_schema_validator_is_still_accepted(self):
+        # Callers that pass one SchemaValidator get exactly that format.
+        single = validate.SchemaValidator(load_schema())
+        _, findings = validate.validate_bytes(json.dumps(examples.base_document()).encode(), single, NOW)
+        self.assertEqual(findings, [])
 
     def test_rounded_statistics_are_accepted_but_wrong_ones_are_not(self):
         document = examples.base_document()
@@ -468,7 +482,7 @@ class Format02(unittest.TestCase):
     def test_format_0_1_stays_as_a_file_but_is_refused(self):
         old_schema = os.path.join(TOOLS, "..", "schema", "result-0.1.schema.json")
         self.assertTrue(os.path.isfile(old_schema))
-        self.assertEqual(validate.SCHEMA_VERSION, "0.2")
+        self.assertEqual(validate.SCHEMA_VERSION, "0.3")
         document = examples.base_document()
         document["schema_version"] = "0.1"
         codes, findings = check(document)
@@ -581,6 +595,156 @@ class Format02(unittest.TestCase):
                 document["conditions"]["throttled"] = value
                 document["submission"]["state"] = state
                 self.assertEqual(check(document)[0], codes, "%r %s" % (value, state))
+
+
+class Format03(unittest.TestCase):
+    """What format 0.3 added: task language per scenario (ranking in English only), draft
+    statistics, marks and sampling preset, compute path, device profile; 0.2 stays readable."""
+
+    def test_every_scenario_names_its_language(self):
+        schema = load_schema()
+        item = schema["properties"]["scenarios"]["items"]
+        self.assertIn("language", item["required"])
+        self.assertEqual(validate.RANKED_LANGUAGE, "en")
+        for value, valid in (("en", True), ("de", True), ("fr", True), ("EN", False), ("eng", False),
+                             ("english", False), ("", False), (1, False), (None, False)):
+            document = examples.base_document()
+            document["scenarios"][0]["language"] = value
+            codes, _ = check(document)
+            if valid and value != "en":
+                # decode-short then lacks its English series, or appears twice in German.
+                self.assertEqual(codes, {"plausibility"}, repr(value))
+            else:
+                self.assertEqual(codes, set() if valid else {"schema"}, repr(value))
+
+    def test_a_file_without_english_main_series_is_refused(self):
+        codes, findings = check(examples.invalid_document("no-english-series"))
+        self.assertEqual(codes, {"plausibility"})
+        messages = [finding.message for finding in findings]
+        for name in validate.REQUIRED_SCENARIOS:
+            self.assertIn("mandatory scenario %s has no English series" % name, messages)
+        # A German series does not stand in for a missing English one.
+        codes, findings = check(examples.invalid_document("mandatory-scenario-only-in-german"))
+        self.assertEqual([f.message for f in findings], ["mandatory scenario decode-long has no English series"])
+
+    def test_additional_languages_are_optional_and_may_be_partial(self):
+        document = examples.base_document()
+        languages = {item["language"] for item in document["scenarios"]}
+        self.assertEqual(languages, {"en", "de"})
+        self.assertEqual(check(document)[0], set())
+        # German only for one scenario: fine.
+        document["scenarios"] = [item for item in document["scenarios"]
+                                 if item["language"] == "en" or item["id"] == "decode-long"]
+        self.assertEqual(check(document)[0], set())
+        # The same scenario twice in one language is not.
+        document["scenarios"].append(copy.deepcopy(document["scenarios"][-1]))
+        self.assertEqual(check(document)[0], {"plausibility"})
+
+    def test_noise_in_an_additional_language_does_not_block_confirmation(self):
+        document = examples.base_document()
+        document["submission"]["state"] = "confirmed"
+        for item in document["scenarios"]:
+            if item["language"] == "de" and item["id"] == "decode-short":
+                item["runs"] = [10.0, 12.0, 8.0, 11.0, 9.0]
+        examples.finalise(document)
+        self.assertEqual(check(document)[0], set())
+        document["scenarios"][0]["runs"] = [10.0, 12.0, 8.0, 11.0, 9.0]
+        examples.finalise(document)
+        self.assertEqual(check(document)[0], {"state"})
+
+    def test_draft_statistics(self):
+        document = examples.base_document()
+        self.assertEqual(set(document["scenarios"][0]["draft"]), {"tokens_per_pass", "acceptance_pct", "pass_ms"})
+        for draft, codes in (
+            ({"tokens_per_pass": 1.0}, set()),
+            ({"acceptance_pct": 0}, set()),
+            ({"pass_ms": 12.5}, set()),
+            ({}, {"plausibility"}),
+            ({"tokens_per_pass": 0.9}, {"schema"}),
+            ({"tokens_per_pass": 65}, {"schema"}),
+            ({"acceptance_pct": 100.5}, {"schema"}),
+            ({"pass_ms": -1}, {"schema"}),
+            ({"accepted": 3}, {"schema"}),
+            ({"tokens_per_pass": "2"}, {"schema"}),
+        ):
+            document = examples.base_document()
+            document["scenarios"][0]["draft"] = draft
+            self.assertEqual(check(document)[0], codes, repr(draft))
+        for index, codes in ((2, {"plausibility"}), (4, {"plausibility"}), (5, {"plausibility"}), (1, set())):
+            document = examples.base_document()
+            document["scenarios"][index]["draft"] = {"tokens_per_pass": 1.5}
+            self.assertEqual(check(document)[0], codes, document["scenarios"][index]["id"])
+
+    def test_marks_and_sampling_preset(self):
+        document = examples.base_document()
+        self.assertEqual(document["scenarios"][2]["marks"], ["token-not-visible"])
+        for marks, codes in ((["token-not-visible"], set()), ([], set()), (["token-not-visible"] * 2, {"schema"}),
+                             (["noisy"], {"schema"}), ("token-not-visible", {"schema"})):
+            document = examples.base_document()
+            document["scenarios"][2]["marks"] = marks
+            self.assertEqual(check(document)[0], codes, repr(marks))
+        for preset, codes in (("vendor", set()), ("greedy", set()), ("Vendor Preset", {"schema"}), ("", {"schema"})):
+            document = examples.base_document()
+            document["scenarios"][0]["sampling_preset"] = preset
+            self.assertEqual(check(document)[0], codes, repr(preset))
+
+    def test_compute_path_is_free_but_plain(self):
+        for value, codes in (("gen3", set()), ("vk-gen2+fp16:mma", set()), ("G2.1_x", set()),
+                             ("gen 3", {"schema"}), ("-gen", {"schema"}), ("x" * 65, {"schema"})):
+            document = examples.base_document()
+            document["engine"]["compute_path"] = value
+            examples.finalise(document)
+            self.assertEqual(check(document)[0], codes, value)
+        # It is descriptive and does not enter the identifier.
+        document = examples.base_document()
+        other = copy.deepcopy(document)
+        other["engine"]["compute_path"] = "gen9"
+        self.assertEqual(validate.result_id_for(document), validate.result_id_for(other))
+
+    def test_device_profile(self):
+        document = examples.base_document()
+        del document["device_profile"]
+        self.assertEqual(check(document)[0], set())
+        for change, codes in (
+            (lambda p: p.pop("power_limit_w"), set()),
+            (lambda p: p.pop("driver"), set()),
+            (lambda p: p.pop("memory_read_method"), set()),
+            (lambda p: p.pop("memory_read_gb_s"), {"schema"}),
+            (lambda p: p.update(memory_read_gb_s=0), {"schema"}),
+            (lambda p: p.update(memory_read_gb_s="256"), {"schema"}),
+            (lambda p: p.update(hostname="x"), {"schema", "privacy"}),
+            (lambda p: p["driver"].update(version="see " + "/" + "home" + "/someone"), {"privacy"}),
+        ):
+            document = examples.base_document()
+            change(document["device_profile"])
+            self.assertEqual(check(document)[0], codes)
+
+    def test_format_0_2_stays_readable_but_is_not_accepted_as_new(self):
+        document = examples.legacy_format_0_2_document()
+        self.assertEqual(document["schema_version"], "0.2")
+        self.assertNotIn("language", document["scenarios"][0])
+        self.assertEqual(check(document)[0], set())
+        codes, findings = check(document, submission=True)
+        self.assertEqual(codes, {"schema"})
+        self.assertIn("must use format 0.3", findings[0].message)
+        # Fields of 0.3 are unknown to 0.2, and 0.3 needs the language.
+        with_language = copy.deepcopy(document)
+        with_language["scenarios"][0]["language"] = "en"
+        self.assertEqual(check(with_language)[0], {"schema"})
+        as_new = copy.deepcopy(document)
+        as_new["schema_version"] = "0.3"
+        examples.finalise(as_new)
+        self.assertEqual(check(as_new)[0], {"schema"})
+        # The mandatory scenarios of 0.2 count as the ranked series.
+        missing = copy.deepcopy(document)
+        missing["scenarios"] = missing["scenarios"][1:]
+        _, findings = check(missing)
+        self.assertEqual([f.message for f in findings], ["mandatory scenario decode-short is missing"])
+
+    def test_unknown_format_version_gets_a_schema_finding(self):
+        document = examples.base_document()
+        document["schema_version"] = "0.9"
+        self.assertEqual(check(document)[0], {"schema"})
 
 
 class SubmissionRules(unittest.TestCase):
