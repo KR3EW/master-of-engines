@@ -1,0 +1,707 @@
+//! Key/value and indexer-key store of one sparse-attention layer, kept on
+//! the device as pages.
+//!
+//! * A **page** holds a fixed number of tokens. It exists twice with the same
+//!   id: in the *indexer pool* (`page_tokens` indexer keys, read sequentially
+//!   by the indexer) and in the *KV pool* (`page_tokens` records of key
+//!   followed by value, gathered by the attention).
+//! * A conversation is a **page table** plus its committed length. Full pages
+//!   are never written again, so conversations with a common prefix share
+//!   them by reference count ([`KvStore::fork`]). Appending to a shared,
+//!   partly filled last page copies that one page first.
+//! * Rows of a pass are **pending**: every row writes its key, value and
+//!   indexer key into a private slot (one per row of the pass). Kernels see a
+//!   row's ancestors through its path of slots. [`KvStore::commit`] moves the
+//!   accepted rows into the pages with device-side copies of one record each
+//!   (2.5 KiB per token at the real shape); nothing large is ever copied and
+//!   nothing goes through the host.
+//! * Pools grow by whole buffers; nothing is preallocated for a maximal
+//!   context.
+//!
+//! The storage precision is a parameter ([`StorePrecision`]); only `F32`
+//! (what the model specification states for the exact tier) is implemented.
+
+use crate::device::{BufferId, Cmd, Gpu};
+use crate::error::{Error, Result};
+use std::collections::HashMap;
+
+/// Number format of the stored rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorePrecision {
+    /// IEEE binary32, as the exact tier specifies.
+    F32,
+}
+
+/// Shape of a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreShape {
+    /// Width of a key and of a value (`Da`).
+    pub key_dim: u32,
+    /// Width of an indexer key (`Di`).
+    pub idx_dim: u32,
+    /// Tokens per page (a power of two, at least 64).
+    pub page_tokens: u32,
+    /// Pages per pool buffer (the growth step).
+    pub pages_per_buffer: u32,
+    /// Pending slots, the largest number of rows in a pass.
+    pub max_rows: u32,
+    /// Storage precision.
+    pub precision: StorePrecision,
+}
+
+impl StoreShape {
+    /// Words of one KV record (key followed by value).
+    pub fn kv_row_words(&self) -> u32 {
+        2 * self.key_dim
+    }
+    /// Words of one KV page.
+    pub fn kv_page_words(&self) -> u32 {
+        self.page_tokens * self.kv_row_words()
+    }
+    /// Words of one indexer page.
+    pub fn idx_page_words(&self) -> u32 {
+        self.page_tokens * self.idx_dim
+    }
+    /// Bytes one token occupies in both pools.
+    pub fn bytes_per_token(&self) -> u64 {
+        u64::from(self.kv_row_words() + self.idx_dim) * 4
+    }
+    fn check(&self) -> Result<()> {
+        let ok = self.page_tokens.is_power_of_two()
+            && self.page_tokens >= 64
+            && self.key_dim > 0
+            && self.key_dim.is_multiple_of(4)
+            && self.idx_dim > 0
+            && self.idx_dim.is_multiple_of(4)
+            && self.pages_per_buffer > 0
+            && (1..=8).contains(&self.max_rows);
+        if !ok {
+            return Err(Error::Plan(
+                "store: page_tokens must be a power of two >= 64, widths multiples of 4, 1..=8 rows".into(),
+            ));
+        }
+        let bytes = u64::from(self.pages_per_buffer) * u64::from(self.kv_page_words()) * 4;
+        if bytes >= 1 << 32 {
+            return Err(Error::Plan(
+                "store: a pool buffer must stay below 4 GiB".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Identity of a page: buffer index times `pages_per_buffer` plus slot.
+pub type PageId = u32;
+
+/// One row of a pass as the store sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreRow {
+    /// Conversation the row belongs to.
+    pub conversation: u64,
+    /// Index of the parent row in the same pass, or `None` if the row
+    /// continues the committed state.
+    pub parent: Option<u32>,
+}
+
+/// Where a row of a pass finds its context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowLayout {
+    /// Index into [`PassLayout::groups`].
+    pub group: u32,
+    /// Committed tokens the row sees.
+    pub committed: u32,
+    /// Pending slots on the path from the first uncommitted token to this
+    /// row; the last entry is the row's own slot.
+    pub path: Vec<u32>,
+}
+
+impl RowLayout {
+    /// Tokens the row attends over, itself included.
+    pub fn context(&self) -> u32 {
+        self.committed + self.path.len() as u32
+    }
+}
+
+/// The committed part of a conversation as seen by a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupLayout {
+    /// Conversation id.
+    pub conversation: u64,
+    /// Committed tokens.
+    pub committed: u32,
+    /// Its pages in order.
+    pub pages: Vec<PageId>,
+}
+
+/// Layout of one pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PassLayout {
+    /// One entry per row.
+    pub rows: Vec<RowLayout>,
+    /// One entry per conversation of the pass.
+    pub groups: Vec<GroupLayout>,
+}
+
+/// The rows of a conversation in host memory (checkpoints, moving state
+/// between backends). Same layout as the conversation state of `moe-core`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoreExport {
+    /// Committed tokens.
+    pub len: u64,
+    /// Keys, `len * key_dim`.
+    pub k: Vec<f32>,
+    /// Values, `len * key_dim`.
+    pub v: Vec<f32>,
+    /// Indexer keys, `len * idx_dim`.
+    pub ki: Vec<f32>,
+}
+
+/// Counters of a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoreStats {
+    /// Pages handed out so far.
+    pub pages_allocated: u64,
+    /// Pages copied because a shared last page was appended to.
+    pub pages_copied: u64,
+    /// Rows moved from pending slots into pages.
+    pub rows_committed: u64,
+    /// Bytes those row copies moved.
+    pub commit_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Conv {
+    len: u64,
+    pages: Vec<PageId>,
+}
+
+/// The store of one attention layer.
+#[derive(Debug)]
+pub struct KvStore {
+    shape: StoreShape,
+    idx_bufs: Vec<BufferId>,
+    kv_bufs: Vec<BufferId>,
+    refs: Vec<u32>,
+    free: Vec<PageId>,
+    pend_kv: BufferId,
+    pend_idx: BufferId,
+    stage_kv: BufferId,
+    stage_idx: BufferId,
+    convs: HashMap<u64, Conv>,
+    pass: PassLayout,
+    /// Counters.
+    pub stats: StoreStats,
+}
+
+impl KvStore {
+    /// Creates an empty store. Pool buffers are created on demand.
+    pub fn new(gpu: &mut Gpu, shape: StoreShape) -> Result<KvStore> {
+        shape.check()?;
+        let rows = u64::from(shape.max_rows);
+        let pend_kv = gpu.create_buffer(rows * u64::from(shape.kv_row_words()) * 4)?;
+        let pend_idx = gpu.create_buffer(rows * u64::from(shape.idx_dim) * 4)?;
+        let stage_kv = gpu.create_buffer(u64::from(shape.kv_page_words()) * 4)?;
+        let stage_idx = gpu.create_buffer(u64::from(shape.idx_page_words()) * 4)?;
+        Ok(KvStore {
+            shape,
+            idx_bufs: Vec::new(),
+            kv_bufs: Vec::new(),
+            refs: Vec::new(),
+            free: Vec::new(),
+            pend_kv,
+            pend_idx,
+            stage_kv,
+            stage_idx,
+            convs: HashMap::new(),
+            pass: PassLayout::default(),
+            stats: StoreStats::default(),
+        })
+    }
+
+    /// The shape.
+    pub fn shape(&self) -> &StoreShape {
+        &self.shape
+    }
+
+    /// Number of pool buffers (per pool). Recorded programs that bind pool
+    /// buffers must be rebuilt when this number changes.
+    pub fn buffers(&self) -> usize {
+        self.idx_bufs.len()
+    }
+
+    /// Indexer pool buffer `i`.
+    pub fn idx_buffer(&self, i: usize) -> BufferId {
+        self.idx_bufs[i]
+    }
+
+    /// KV pool buffer `i`.
+    pub fn kv_buffer(&self, i: usize) -> BufferId {
+        self.kv_bufs[i]
+    }
+
+    /// Pending KV slots (`max_rows` records).
+    pub fn pending_kv(&self) -> BufferId {
+        self.pend_kv
+    }
+
+    /// Pending indexer-key slots.
+    pub fn pending_idx(&self) -> BufferId {
+        self.pend_idx
+    }
+
+    /// Buffer index and slot of a page.
+    pub fn locate(&self, page: PageId) -> (u32, u32) {
+        (
+            page / self.shape.pages_per_buffer,
+            page % self.shape.pages_per_buffer,
+        )
+    }
+
+    /// Pages in use.
+    pub fn pages_in_use(&self) -> usize {
+        self.refs.iter().filter(|r| **r > 0).count()
+    }
+
+    /// Number of conversations referencing `page`.
+    pub fn page_refs(&self, page: PageId) -> u32 {
+        self.refs.get(page as usize).copied().unwrap_or(0)
+    }
+
+    /// The page table of a conversation.
+    pub fn pages(&self, conversation: u64) -> Option<&[PageId]> {
+        self.convs.get(&conversation).map(|c| c.pages.as_slice())
+    }
+
+    /// Committed length of a conversation.
+    pub fn len(&self, conversation: u64) -> Option<u64> {
+        self.convs.get(&conversation).map(|c| c.len)
+    }
+
+    /// Whether no conversation is open.
+    pub fn is_empty(&self) -> bool {
+        self.convs.is_empty()
+    }
+
+    /// Opens an empty conversation.
+    pub fn open(&mut self, conversation: u64) -> Result<()> {
+        if self.convs.contains_key(&conversation) {
+            return Err(Error::Range(format!(
+                "store: conversation {conversation} exists"
+            )));
+        }
+        self.convs.insert(conversation, Conv::default());
+        Ok(())
+    }
+
+    /// Drops a conversation; pages no one else references become free.
+    pub fn close(&mut self, conversation: u64) -> Result<()> {
+        let conv = self
+            .convs
+            .remove(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        for p in conv.pages {
+            self.release(p);
+        }
+        Ok(())
+    }
+
+    /// Makes `to` a copy of `from` that shares every page (also the last,
+    /// partly filled one; whoever appends first copies it).
+    pub fn fork(&mut self, from: u64, to: u64) -> Result<()> {
+        if self.convs.contains_key(&to) {
+            return Err(Error::Range(format!("store: conversation {to} exists")));
+        }
+        let conv = self.convs.get(&from).ok_or_else(|| no_conv(from))?.clone();
+        for p in &conv.pages {
+            self.refs[*p as usize] += 1;
+        }
+        self.convs.insert(to, conv);
+        Ok(())
+    }
+
+    /// Shortens a conversation to `len` tokens (rejected drafts, rollback).
+    pub fn truncate(&mut self, conversation: u64, len: u64) -> Result<()> {
+        let pt = u64::from(self.shape.page_tokens);
+        let conv = self
+            .convs
+            .get_mut(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        if len > conv.len {
+            return Err(Error::Range(format!(
+                "store: cannot truncate {} tokens to {len}",
+                conv.len
+            )));
+        }
+        conv.len = len;
+        let keep = len.div_ceil(pt) as usize;
+        let dropped: Vec<PageId> = conv.pages.drain(keep..).collect();
+        for p in dropped {
+            self.release(p);
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, page: PageId) {
+        let r = &mut self.refs[page as usize];
+        *r -= 1;
+        if *r == 0 {
+            self.free.push(page);
+        }
+    }
+
+    fn alloc_page(&mut self, gpu: &mut Gpu) -> Result<PageId> {
+        if self.free.is_empty() {
+            let ppb = self.shape.pages_per_buffer;
+            // The device writes these pages (commit copies) before anything
+            // reads them; the host never touches them.
+            let idx = gpu.create_buffer_uninit(
+                u64::from(ppb) * u64::from(self.shape.idx_page_words()) * 4,
+            )?;
+            let kv = match gpu
+                .create_buffer_uninit(u64::from(ppb) * u64::from(self.shape.kv_page_words()) * 4)
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    gpu.destroy_buffer(idx);
+                    return Err(e);
+                }
+            };
+            let first = self.idx_bufs.len() as u32 * ppb;
+            self.idx_bufs.push(idx);
+            self.kv_bufs.push(kv);
+            self.refs.resize(self.refs.len() + ppb as usize, 0);
+            // Lowest id first.
+            self.free.extend((first..first + ppb).rev());
+        }
+        let page = self
+            .free
+            .pop()
+            .ok_or_else(|| Error::Plan("store: no page".into()))?;
+        self.refs[page as usize] = 1;
+        self.stats.pages_allocated += 1;
+        Ok(page)
+    }
+
+    fn idx_at(&self, page: PageId, token: u64) -> (BufferId, u64) {
+        let (b, slot) = self.locate(page);
+        let words = u64::from(slot) * u64::from(self.shape.idx_page_words())
+            + token * u64::from(self.shape.idx_dim);
+        (self.idx_bufs[b as usize], words)
+    }
+
+    fn kv_at(&self, page: PageId, token: u64) -> (BufferId, u64) {
+        let (b, slot) = self.locate(page);
+        let words = u64::from(slot) * u64::from(self.shape.kv_page_words())
+            + token * u64::from(self.shape.kv_row_words());
+        (self.kv_bufs[b as usize], words)
+    }
+
+    /// Validates the rows of a pass and lays them out: every row gets the
+    /// pending slot with its own index.
+    pub fn plan_pass(&mut self, rows: &[StoreRow]) -> Result<&PassLayout> {
+        if rows.is_empty() || rows.len() > self.shape.max_rows as usize {
+            return Err(Error::Range(format!(
+                "store: a pass has 1..={} rows, got {}",
+                self.shape.max_rows,
+                rows.len()
+            )));
+        }
+        let mut layout = PassLayout::default();
+        for (i, row) in rows.iter().enumerate() {
+            let conv = self
+                .convs
+                .get(&row.conversation)
+                .ok_or_else(|| no_conv(row.conversation))?;
+            let committed = u32::try_from(conv.len)
+                .map_err(|_| Error::Range("store: conversation too long".into()))?;
+            let group = match layout
+                .groups
+                .iter()
+                .position(|g| g.conversation == row.conversation)
+            {
+                Some(g) => g as u32,
+                None => {
+                    layout.groups.push(GroupLayout {
+                        conversation: row.conversation,
+                        committed,
+                        pages: conv.pages.clone(),
+                    });
+                    layout.groups.len() as u32 - 1
+                }
+            };
+            let mut path = match row.parent {
+                None => Vec::new(),
+                Some(p) => {
+                    let parent = layout.rows.get(p as usize).ok_or_else(|| {
+                        Error::Range(format!(
+                            "store: row {i} names parent {p}, which is not an earlier row"
+                        ))
+                    })?;
+                    if parent.group != group {
+                        return Err(Error::Range(format!(
+                            "store: row {i} and its parent {p} are in different conversations"
+                        )));
+                    }
+                    parent.path.clone()
+                }
+            };
+            path.push(i as u32);
+            layout.rows.push(RowLayout {
+                group,
+                committed,
+                path,
+            });
+        }
+        self.pass = layout;
+        Ok(&self.pass)
+    }
+
+    /// The layout of the last planned pass.
+    pub fn pass(&self) -> &PassLayout {
+        &self.pass
+    }
+
+    /// Appends the accepted rows of the last pass to their conversations.
+    /// Per conversation the rows must form a chain that starts at a row
+    /// without parent. An empty list discards the pass. The pass is consumed.
+    pub fn commit(&mut self, gpu: &mut Gpu, accepted: &[u32]) -> Result<()> {
+        let pass = std::mem::take(&mut self.pass);
+        let mut last: HashMap<u32, u32> = HashMap::new();
+        for a in accepted {
+            let row = pass
+                .rows
+                .get(*a as usize)
+                .ok_or_else(|| Error::Range(format!("store: no row {a} in the pass")))?;
+            let chain_ok = match last.get(&row.group) {
+                None => row.path.len() == 1,
+                Some(l) => row.path.len() >= 2 && row.path[row.path.len() - 2] == *l,
+            };
+            if !chain_ok {
+                return Err(Error::Range(format!(
+                    "store: accepted row {a} does not continue the chain of its conversation"
+                )));
+            }
+            last.insert(row.group, *a);
+        }
+        let s = self.shape;
+        let pt = u64::from(s.page_tokens);
+        let mut cmds: Vec<Cmd> = Vec::new();
+        for a in accepted {
+            let row = &pass.rows[*a as usize];
+            let id = pass.groups[row.group as usize].conversation;
+            let (len, tail) = {
+                let c = self.convs.get(&id).ok_or_else(|| no_conv(id))?;
+                (c.len, c.pages.last().copied())
+            };
+            let within = len % pt;
+            let page = if within == 0 {
+                let p = self.alloc_page(gpu)?;
+                self.convs
+                    .get_mut(&id)
+                    .ok_or_else(|| no_conv(id))?
+                    .pages
+                    .push(p);
+                p
+            } else {
+                let old = tail.ok_or_else(|| Error::Plan("store: page table is short".into()))?;
+                if self.refs[old as usize] > 1 {
+                    // Shared, partly filled page: this conversation gets its
+                    // own copy (through a staging page, because a copy
+                    // command needs two different buffers).
+                    let new = self.alloc_page(gpu)?;
+                    let (src_i, off_i) = self.idx_at(old, 0);
+                    let (dst_i, new_i) = self.idx_at(new, 0);
+                    let (src_k, off_k) = self.kv_at(old, 0);
+                    let (dst_k, new_k) = self.kv_at(new, 0);
+                    let ib = within * u64::from(s.idx_dim) * 4;
+                    let kb = within * u64::from(s.kv_row_words()) * 4;
+                    // Earlier row copies of this commit must land first.
+                    if !cmds.is_empty() {
+                        gpu.run_once(&[std::mem::take(&mut cmds)])?;
+                    }
+                    gpu.run_once(&[
+                        vec![
+                            copy(src_i, off_i, self.stage_idx, 0, ib),
+                            copy(src_k, off_k, self.stage_kv, 0, kb),
+                        ],
+                        vec![
+                            copy(self.stage_idx, 0, dst_i, new_i, ib),
+                            copy(self.stage_kv, 0, dst_k, new_k, kb),
+                        ],
+                    ])?;
+                    self.release(old);
+                    let c = self.convs.get_mut(&id).ok_or_else(|| no_conv(id))?;
+                    let end = c.pages.len() - 1;
+                    c.pages[end] = new;
+                    self.stats.pages_copied += 1;
+                    new
+                } else {
+                    old
+                }
+            };
+            let (ib, iw) = self.idx_at(page, within);
+            let (kb, kw) = self.kv_at(page, within);
+            cmds.push(copy(
+                self.pend_idx,
+                u64::from(*a) * u64::from(s.idx_dim),
+                ib,
+                iw,
+                u64::from(s.idx_dim) * 4,
+            ));
+            cmds.push(copy(
+                self.pend_kv,
+                u64::from(*a) * u64::from(s.kv_row_words()),
+                kb,
+                kw,
+                u64::from(s.kv_row_words()) * 4,
+            ));
+            self.convs.get_mut(&id).ok_or_else(|| no_conv(id))?.len += 1;
+            self.stats.rows_committed += 1;
+            self.stats.commit_bytes += s.bytes_per_token();
+        }
+        if !cmds.is_empty() {
+            gpu.run_once(&[cmds])?;
+        }
+        Ok(())
+    }
+
+    /// Reads the rows of a conversation into host memory.
+    pub fn export(&self, gpu: &Gpu, conversation: u64) -> Result<StoreExport> {
+        let conv = self
+            .convs
+            .get(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        let s = self.shape;
+        let (da, di) = (s.key_dim as usize, s.idx_dim as usize);
+        let mut out = StoreExport {
+            len: conv.len,
+            ..StoreExport::default()
+        };
+        let mut left = conv.len;
+        for page in &conv.pages {
+            let n = left.min(u64::from(s.page_tokens)) as usize;
+            let (ib, iw) = self.idx_at(*page, 0);
+            let (kb, kw) = self.kv_at(*page, 0);
+            out.ki.extend(gpu.read_f32(ib, iw, n * di)?);
+            let kv = gpu.read_f32(kb, kw, n * 2 * da)?;
+            for rec in kv.chunks_exact(2 * da) {
+                out.k.extend_from_slice(&rec[..da]);
+                out.v.extend_from_slice(&rec[da..]);
+            }
+            left -= n as u64;
+        }
+        Ok(out)
+    }
+
+    /// Fills an open, empty conversation from host memory.
+    pub fn import(&mut self, gpu: &mut Gpu, conversation: u64, data: &StoreExport) -> Result<()> {
+        let s = self.shape;
+        let (da, di) = (s.key_dim as usize, s.idx_dim as usize);
+        let n = data.len as usize;
+        if data.k.len() != n * da || data.v.len() != n * da || data.ki.len() != n * di {
+            return Err(Error::Range(
+                "store: export arrays do not match its length".into(),
+            ));
+        }
+        match self.convs.get(&conversation) {
+            None => return Err(no_conv(conversation)),
+            Some(c) if c.len != 0 => {
+                return Err(Error::Range(
+                    "store: import needs an empty conversation".into(),
+                ));
+            }
+            _ => {}
+        }
+        let pt = s.page_tokens as usize;
+        let mut pages = Vec::new();
+        for first in (0..n).step_by(pt) {
+            let count = pt.min(n - first);
+            let page = self.alloc_page(gpu)?;
+            pages.push(page);
+            let (ib, iw) = self.idx_at(page, 0);
+            let (kb, kw) = self.kv_at(page, 0);
+            gpu.write_f32(ib, iw, &data.ki[first * di..(first + count) * di])?;
+            let mut kv = Vec::with_capacity(count * 2 * da);
+            for t in first..first + count {
+                kv.extend_from_slice(&data.k[t * da..(t + 1) * da]);
+                kv.extend_from_slice(&data.v[t * da..(t + 1) * da]);
+            }
+            gpu.write_f32(kb, kw, &kv)?;
+        }
+        let c = self
+            .convs
+            .get_mut(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        c.pages = pages;
+        c.len = data.len;
+        Ok(())
+    }
+
+    /// Reads the pending rows of slot `slot`: key, value, indexer key.
+    pub fn read_pending(&self, gpu: &Gpu, slot: u32) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let s = self.shape;
+        let da = s.key_dim as usize;
+        let kv = gpu.read_f32(
+            self.pend_kv,
+            u64::from(slot) * u64::from(s.kv_row_words()),
+            2 * da,
+        )?;
+        let ki = gpu.read_f32(
+            self.pend_idx,
+            u64::from(slot) * u64::from(s.idx_dim),
+            s.idx_dim as usize,
+        )?;
+        Ok((kv[..da].to_vec(), kv[da..].to_vec(), ki))
+    }
+
+    /// Releases every buffer.
+    pub fn free(self, gpu: &mut Gpu) {
+        for b in self.idx_bufs.into_iter().chain(self.kv_bufs).chain([
+            self.pend_kv,
+            self.pend_idx,
+            self.stage_kv,
+            self.stage_idx,
+        ]) {
+            gpu.destroy_buffer(b);
+        }
+    }
+}
+
+fn no_conv(id: u64) -> Error {
+    Error::Range(format!("store: no conversation {id}"))
+}
+
+fn copy(src: BufferId, src_word: u64, dst: BufferId, dst_word: u64, bytes: u64) -> Cmd {
+    Cmd::Copy {
+        src,
+        src_offset: src_word * 4,
+        dst,
+        dst_offset: dst_word * 4,
+        bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shapes_are_checked() {
+        let mut s = StoreShape {
+            key_dim: 256,
+            idx_dim: 128,
+            page_tokens: 256,
+            pages_per_buffer: 512,
+            max_rows: 8,
+            precision: StorePrecision::F32,
+        };
+        assert!(s.check().is_ok());
+        assert_eq!(s.bytes_per_token(), 2560);
+        assert_eq!(s.idx_page_words() * 4, 128 << 10);
+        s.page_tokens = 100;
+        assert!(s.check().is_err());
+        s.page_tokens = 256;
+        s.pages_per_buffer = 1 << 14;
+        assert!(s.check().is_err());
+    }
+}

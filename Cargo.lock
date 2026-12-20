@@ -611,7 +611,10 @@ name = "moe-vk"
 version = "0.0.0"
 dependencies = [
  "ash",
+ "moe-core",
  "moe-format",
+ "moe-ref",
+ "moe-sample",
  "serde_json",
 ]
 

@@ -22,6 +22,16 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
 | `tune` | grid search over plan parameters, persistent store keyed by device, driver, power mode and kernel form |
 | `selftest`, `synth` | self test against the references, short measurements, synthetic data |
 | `counters` | weight bytes read, dispatches, submissions and their durations |
+| `mathfn` | deterministic `exp`, `tanh`, `sigmoid`, `softplus`, reciprocal and reciprocal square root: one sequence of operations as a GLSL block and as Rust, bit-equal on the device |
+| `trunkgen` | kernels of the dense trunk: stream read with RMSNorm, product with an epilogue (convolution with window, activation, stream write), GDP state step |
+| `trunk`, `norm`, `gdp`, `ffn` | host side of the trunk: work buffer, parameters and row table, stages per sublayer, state slots of the rows (private until committed) |
+| `trunk_run`, `trunk_ref`, `trunk_selftest` | a run of trunk sublayers as one recorded program, its scalar twin, self test and measurement |
+| `kvstore` | key/value and indexer-key store of an attention layer as pages: page table per conversation, pending slots per row of a pass, shared prefixes, export and import |
+| `attn`, `indexer` | sparse multi-query attention sublayer: projections, indexer scores and exact choice of the best positions on the device, attention over the chosen rows, output projection; host twin |
+| `head` | output head as its own stage: full logits, drawing on the device with keyed noise, exactly presorted head from a low-resolution copy, short-list draft head |
+| `mtp` | the MTP draft block: one step per draft depth, draft tokens with confidence |
+| `mathfn_attn` | keyed noise and binary64 arithmetic emulated with 32-bit integers (GLSL block and Rust), bound tables for the noise |
+| `attn_selftest` | self test and short measurement of the attention sublayer and the head |
 
 ## Rules built in
 
@@ -38,6 +48,48 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
   bundle; the zero-skipping down-projection gives the same bits as the dense
   one.
 
+## Dense trunk
+
+A GDP mixer sublayer is four dispatches (read, input projections with
+convolution, state step, output projection with stream write), a dense
+feed-forward three (read, `w1` with activation, `w2` with stream write), for
+1 to 8 rows alike; every matrix is read once per pass. The six input
+projections of a GDP mixer are stored as one matrix
+`[wq | wk | wv | wo_gate | w_decay | w_beta]`.
+
+The recurrent state of a row lives in a private slot of a pool: a row reads
+the slot of its parent row (or the committed slot of its conversation) and
+writes its own. The rows of a pass run in order inside each dispatch, so a
+chain of rows needs no extra dispatch. Committing replaces the committed
+slot index of the conversation, discarding returns the slots; neither runs
+anything on the device. Slots can be exported, imported and copied.
+
+The trunk kernels use no built-in elementary function and no division:
+`mathfn` provides them from additions and multiplications without
+contraction, and `trunk_ref` repeats every kernel operation for operation on
+the CPU. The self test compares the two bit for bit (the sign of a zero and
+subnormal numbers are outside the contract).
+
+## Sparse attention, output head, draft block
+
+The store of an attention layer keeps keys, values and indexer keys in pages
+of 256 tokens. Rows of a pass write into pending slots; committing copies
+one record per accepted token on the device. Full pages are never written
+again and can be shared between conversations.
+
+The indexer reads every key once per pass for all rows that see it and picks
+the best positions on the device (three histogram levels on an
+order-preserving key, then an ordered compaction; among equal scores the
+lower position wins). While a context is not longer than the selection size
+nothing is scored.
+
+The head ends in one resolver kernel that applies the sampler to a list of
+candidates with exact logits; the methods differ in how the list is made.
+The noise of a token is a pure function of seed, position and token id and
+is evaluated with emulated binary64 arithmetic, so a device without 64-bit
+floats returns the token the host sampler returns. `top_p` and
+log-probabilities need the logit rows on the host.
+
 ## Build and test
 
 Building needs neither a Vulkan device nor a shader compiler.
@@ -52,6 +104,9 @@ To run them:
 * macOS: `brew install molten-vk vulkan-loader shaderc`
 * Debian/Ubuntu: `apt-get install glslc libvulkan1 mesa-vulkan-drivers`
   (the last one provides lavapipe, a software device)
+
+The golden tests of the trunk (`tests/gdp_golden.rs`) also need
+`MOE_TINY_MODEL_DIR`, the directory of the public tiny checkpoint.
 
 Environment: `MOE_VULKAN_LIB` (path of the loader library), `MOE_VK_DEVICE`
 (device index), `GLSLC` (compiler program), `MOE_VK_CACHE_DIR` (SPIR-V cache

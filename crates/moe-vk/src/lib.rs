@@ -22,6 +22,8 @@
 //! time, kernels need `glslc` (or a filled cache directory) and a device.
 
 pub mod arena;
+pub mod attn;
+pub mod attn_selftest;
 pub mod compile;
 pub mod counters;
 pub mod dense;
@@ -29,12 +31,26 @@ pub mod device;
 pub mod error;
 pub mod expert;
 pub mod expert_ref;
+pub mod ffn;
+pub mod gdp;
+pub mod head;
+pub mod indexer;
 pub mod kernelgen;
 pub mod kernels;
+pub mod kvstore;
+pub mod mathfn;
+pub mod mathfn_attn;
+pub mod mtp;
+pub mod norm;
 pub mod pack;
 pub mod selftest;
 pub mod seq;
 pub mod synth;
+pub mod trunk;
+pub mod trunk_ref;
+pub mod trunk_run;
+pub mod trunk_selftest;
+pub mod trunkgen;
 pub mod tune;
 
 pub use arena::{Arena, ArenaPlan, UploadMode};

@@ -130,7 +130,7 @@ impl WeightFormat {
         format!("{code}{scale}")
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         match self.code {
             Code::Int(b) if !(2..=8).contains(&b) => {
                 Err(Error::Plan(format!("integer width {b} not in 2..=8")))
@@ -178,7 +178,7 @@ impl RowPlan {
         self.grid_width * self.group_rows
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let pow2 = |v: u32| v.is_power_of_two();
         if !pow2(self.local_size) || !(8..=256).contains(&self.local_size) {
             return Err(Error::Plan(format!(
@@ -198,7 +198,7 @@ impl RowPlan {
         Ok(())
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!(
             "ls{}-gr{}-gw{}-st{}-ah{}",
             self.local_size, self.group_rows, self.grid_width, self.stagger, self.ahead
@@ -337,7 +337,7 @@ pub enum KernelKey {
 /// Words one unit of the touch kernel reads.
 pub const TOUCH_UNIT_WORDS: u32 = 16384;
 
-fn stage_ok(rows: u32) -> Result<()> {
+pub(crate) fn stage_ok(rows: u32) -> Result<()> {
     if matches!(rows, 1 | 2 | 4 | 8) {
         Ok(())
     } else {
@@ -521,11 +521,11 @@ impl KernelKey {
     }
 }
 
-fn def(s: &mut String, name: &str, value: u32) {
+pub(crate) fn def(s: &mut String, name: &str, value: u32) {
     let _ = writeln!(s, "#define {name} {value}");
 }
 
-fn header(local_size: u32, strict: bool, id: &str) -> String {
+pub(crate) fn header(local_size: u32, strict: bool, id: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "#version 450");
     let _ = writeln!(s, "// generated kernel: {id}");
@@ -550,7 +550,7 @@ layout(std430, set = 0, binding = 0) readonly buffer B0 { uint c[]; } CTL;
 
 /// Element decoders shared by all skeletons. Each returns four consecutive
 /// elements from packed words; none uses a table.
-const DECODE_FUNCTIONS: &str = r#"
+pub(crate) const DECODE_FUNCTIONS: &str = r#"
 // Four MXFP4 codes in the low 16 bits of w (element 0 in the lowest nibble).
 // A code is sign (bit 3), two exponent bits, one mantissa bit; the float is
 // assembled from the fields: exponent 0 gives 0 or 0.5, otherwise
@@ -588,7 +588,7 @@ vec4 e8m0_x4(uint w) {
 }
 "#;
 
-fn decoder(format: WeightFormat) -> String {
+pub(crate) fn decoder(format: WeightFormat) -> String {
     let mut s = String::new();
     s.push_str("// Loaded code words of the blocks a lane is working on.\n");
     s.push_str("uint blk[BITS * AHEAD];\n");

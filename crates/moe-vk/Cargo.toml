@@ -13,5 +13,10 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std",
 moe-format = { path = "../moe-format" }
 serde_json = "1"
 
+[dev-dependencies]
+moe-core = { path = "../moe-core" }
+moe-ref = { path = "../moe-ref" }
+moe-sample = { path = "../moe-sample" }
+
 [lints]
 workspace = true

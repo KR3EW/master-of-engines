@@ -620,7 +620,8 @@ pub enum Cmd {
         /// Value written to every word.
         value: u32,
     },
-    /// Copies a byte range between buffers on the device.
+    /// Copies a byte range between buffers on the device, or between two
+    /// ranges of one buffer that do not overlap.
     Copy {
         /// Source buffer.
         src: BufferId,
@@ -1455,8 +1456,11 @@ impl Gpu {
                         bytes,
                     } => {
                         let (s, d) = (self.buf(*src)?, self.buf(*dst)?);
-                        if src_offset + bytes > s.size || dst_offset + bytes > d.size || src == dst
-                        {
+                        // Inside one buffer the two ranges must not overlap.
+                        let overlap = src == dst
+                            && *src_offset < dst_offset + bytes
+                            && *dst_offset < src_offset + bytes;
+                        if src_offset + bytes > s.size || dst_offset + bytes > d.size || overlap {
                             return Err(Error::Range("copy range".into()));
                         }
                         rec.buffers.extend_from_slice(&[*src, *dst]);

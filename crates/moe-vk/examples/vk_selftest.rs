@@ -11,6 +11,10 @@
 //! ```
 //!
 //! Options: `--full` (self test also in the real expert shape), `--no-measure`,
+//! `--no-trunk` (skip the measurement of the dense trunk in the Nano shape),
+//! `--no-attention` (skip the indexer and head measurement), `--contexts A,B,..`
+//! (context lengths of the indexer measurement), `--head-dim N` (width of the
+//! synthetic output matrix, 3072 for the real size),
 //! `--dense-rows N`, `--copies N`, `--experts N`, `--rounds N`, `--zero-share F`
 //! (extra expert measurement with that share of zero intermediate values),
 //! `--tune` (grid search for the dense FP8 kernel and the expert block),
@@ -36,6 +40,10 @@ use std::process::ExitCode;
 struct Args {
     full: bool,
     measure: bool,
+    trunk: bool,
+    attention: bool,
+    contexts: Vec<u32>,
+    head_dim: u32,
     tune: bool,
     dense_rows: u32,
     copies: u32,
@@ -52,6 +60,10 @@ fn parse() -> Result<Args, String> {
     let mut a = Args {
         full: false,
         measure: true,
+        trunk: true,
+        attention: true,
+        contexts: vec![2048, 18_000, 100_000, 262_144],
+        head_dim: 256,
         tune: false,
         dense_rows: 1024,
         copies: 4,
@@ -73,6 +85,18 @@ fn parse() -> Result<Args, String> {
         match arg.as_str() {
             "--full" => a.full = true,
             "--no-measure" => a.measure = false,
+            "--no-trunk" => a.trunk = false,
+            "--no-attention" => a.attention = false,
+            "--contexts" => {
+                a.contexts = value(&arg)?
+                    .split(',')
+                    .map(|v| {
+                        v.parse()
+                            .map_err(|_| format!("{arg}: `{v}` is not a number"))
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
+            "--head-dim" => a.head_dim = num(&arg, value(&arg)?)?,
             "--tune" => a.tune = true,
             "--dense-rows" => a.dense_rows = num(&arg, value(&arg)?)?,
             "--copies" => a.copies = num(&arg, value(&arg)?)?,
@@ -148,7 +172,19 @@ fn main() -> ExitCode {
     }
 
     // 1. Self test: nothing is measured before every kernel is right.
-    let checks = self_test(&mut gpu, &mut kernels, args.full);
+    let mut checks = self_test(&mut gpu, &mut kernels, args.full);
+    // Deterministic functions and the dense trunk (GDP mixer, feed-forward).
+    checks.extend(moe_vk::trunk_selftest::self_test(
+        &mut gpu,
+        &mut kernels,
+        args.full,
+    ));
+    // Sparse attention with indexer and store, output head, keyed noise.
+    checks.extend(moe_vk::attn_selftest::self_test(
+        &mut gpu,
+        &mut kernels,
+        args.full,
+    ));
     let failed = checks.iter().filter(|c| !c.ok).count();
     for c in &checks {
         eprintln!(
@@ -222,6 +258,20 @@ fn main() -> ExitCode {
                     &ecost,
                 )?);
             }
+            // The dense trunk in the shape of Mistral 5 Nano: a GDP mixer
+            // alone, and a GDP mixer followed by a dense feed-forward.
+            if args.trunk {
+                for pattern in ["M", "M-"] {
+                    rows.extend(moe_vk::trunk_selftest::measure_trunk(
+                        &mut gpu,
+                        &mut kernels,
+                        &moe_vk::trunk_selftest::SynthTrunk::nano(pattern),
+                        "nano",
+                        args.rounds,
+                        &cost,
+                    )?);
+                }
+            }
             Ok(())
         })();
         for m in &rows {
@@ -242,6 +292,42 @@ fn main() -> ExitCode {
             report["measurement_error"] = json!(e.to_string());
             eprintln!("vk_selftest: measurement stopped: {e}");
             code = 1;
+        }
+        // Indexer at long contexts (bytes of keys per token and layer,
+        // dispatches) and the output head at the real vocabulary size.
+        if args.attention && code == 0 {
+            let cost = moe_vk::CostModel::default();
+            let attention = moe_vk::attn_selftest::measure_indexer(
+                &mut gpu,
+                &mut kernels,
+                &cost,
+                &args.contexts,
+                args.rounds as u32,
+            )
+            .and_then(|mut rows| {
+                rows.extend(moe_vk::attn_selftest::measure_head(
+                    &mut gpu,
+                    &mut kernels,
+                    &cost,
+                    args.head_dim,
+                    8,
+                    args.rounds as u32,
+                )?);
+                Ok(rows)
+            });
+            match attention {
+                Ok(rows) => {
+                    for r in &rows {
+                        eprintln!("{r}");
+                    }
+                    report["attention_and_head"] = json!(rows);
+                }
+                Err(e) => {
+                    report["attention_error"] = json!(e.to_string());
+                    eprintln!("vk_selftest: attention measurement stopped: {e}");
+                    code = 1;
+                }
+            }
         }
     }
 
