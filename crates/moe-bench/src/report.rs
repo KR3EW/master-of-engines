@@ -1,5 +1,5 @@
 //! Turns measured runs into files: the detail report (everything that was measured) and the
-//! leaderboard result of format 0.1 (only what that format knows, and only if complete).
+//! leaderboard result of format 0.2 (only what that format knows, and only if complete).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,13 @@ pub fn created_utc(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:00:00Z")
 }
 
+/// SHA-256 over the generated text, as the leaderboard defines it for the determinism
+/// kind `text`: the UTF-8 bytes of the reasoning text, one line feed, the answer text.
+#[must_use]
+pub fn text_sha256(reasoning: &str, answer: &str) -> String {
+    sha256_hex(format!("{reasoning}\n{answer}").as_bytes())
+}
+
 /// Result of the deterministic run.
 #[derive(Debug, Clone)]
 pub struct Determinism {
@@ -74,8 +81,12 @@ pub struct Determinism {
     pub seed: u64,
     /// Generated tokens according to the endpoint.
     pub completion_tokens: Option<u64>,
-    /// SHA-256 of the generated text.
+    /// SHA-256 of the generated text, see [`text_sha256`].
     pub text_sha256: String,
+    /// Number of generated characters (reasoning and answer).
+    pub text_chars: usize,
+    /// True if the first request ran to its end.
+    pub complete: bool,
     /// True if a second identical request produced the identical text.
     pub repeatable: bool,
     /// Token ids, if the endpoint streamed them.
@@ -94,6 +105,7 @@ impl Determinism {
             "completion_tokens": self.completion_tokens,
             "text_sha256": self.text_sha256,
             "repeatable": self.repeatable,
+            "text_chars": self.text_chars,
             "ids_streamed": self.token_ids.len(),
             "sequence_sha256": if self.token_ids.is_empty() { Value::Null } else { json!(sequence_sha256(&self.token_ids)) },
         })
@@ -235,7 +247,9 @@ pub struct Manifest {
     pub engine: Map<String, Value>,
     /// The `model` object of the result format.
     pub model: Map<String, Value>,
-    /// The `settings` object of the result format (`prompt_cache` is always written as false).
+    /// The `settings` object of the result format (`prompt_cache` is always written as
+    /// false). It must contain `approximations`: every switch that can change the output
+    /// compared with tier `exact`, as name and value; an empty list only with tier `exact`.
     pub settings: Map<String, Value>,
     /// Hardware class, for example `amd-strix-halo-128g`.
     pub class_id: String,
@@ -245,7 +259,9 @@ pub struct Manifest {
     /// Declared software properties merged over the detected ones.
     #[serde(default)]
     pub software: Map<String, Value>,
-    /// The `accuracy` object, as measured by the engine's own tooling.
+    /// The `accuracy` object, as measured by the engine's own tooling (reference fields
+    /// plus `prefill` and `decode`). Left out: the file says `not-measured`, is listed
+    /// separately and can never be confirmed.
     #[serde(default)]
     pub accuracy: Option<Map<String, Value>>,
     /// Optional note.
@@ -282,13 +298,22 @@ impl Manifest {
                 "revision": "0000000000000000000000000000000000000000", "format": "safetensors",
                 "files": [{"name": "model.safetensors", "bytes": 1, "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}]
             },
-            "settings": {"tier": "fast", "backend": "vulkan", "threads": 1, "context": 32768, "tuned": false, "flags": []},
+            "settings": {
+                "tier": "fast",
+                "approximations": [
+                    {"name": "trunk-precision-recipe", "value": "name of the recipe"},
+                    {"name": "draft-experts", "value": "6 of 10"}
+                ],
+                "backend": "vulkan", "threads": 1, "context": 32768, "tuned": false, "flags": []
+            },
             "hardware": {"memory": {"type": "LPDDR5X", "speed_mts": 8000, "channels": 4, "source": "declared"}, "form": "mini-pc"},
             "accuracy": {
+                "status": "measured",
                 "reference_tier": "exact", "reference_id": "reference-name",
                 "reference_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
                 "corpus_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-                "positions": 32768, "kld_mean": 0.0, "top1_agreement_pct": 100.0
+                "prefill": {"positions": 32768, "kld_mean": 0.0, "top1_agreement_pct": 100.0},
+                "decode": {"positions": 32768, "kld_mean": 0.0, "top1_agreement_pct": 100.0}
             }
         })
     }
@@ -327,11 +352,16 @@ fn is_gitsha(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Builds the leaderboard result of format 0.1.
+/// Builds the leaderboard result of format 0.2.
+///
+/// Accuracy that is not in the manifest is written as `not-measured`; a deterministic run
+/// without token ids is hashed over its text; throttling is `unknown` because this tool
+/// does not measure it.
 ///
 /// # Errors
-/// Returns [`Error::Incomplete`] naming everything that is missing: the format has no way
-/// to say "not measured", so an incomplete session gets no leaderboard file at all.
+/// Returns [`Error::Incomplete`] naming everything that is missing: a session without the
+/// mandatory scenarios, the deterministic run or the list of approximation switches gets
+/// no leaderboard file at all.
 pub fn leaderboard_result(
     output: &SessionOutput<'_>,
     suite: &Suite,
@@ -357,12 +387,36 @@ pub fn leaderboard_result(
             "machine description (run on the engine's machine or pass --machine-file)".into(),
         ));
     };
-    let accuracy = manifest.accuracy.clone().unwrap_or_else(|| {
-        missing.push(
-            "accuracy (not measured; the engine's own measurement goes into the manifest)".into(),
-        );
-        Map::new()
-    });
+    let accuracy = match &manifest.accuracy {
+        Some(measured) => {
+            let mut accuracy = measured.clone();
+            accuracy
+                .entry("status".to_owned())
+                .or_insert_with(|| json!("measured"));
+            accuracy
+        }
+        None => {
+            let mut accuracy = Map::new();
+            accuracy.insert("status".to_owned(), json!("not-measured"));
+            accuracy
+        }
+    };
+    match manifest.settings.get("approximations") {
+        Some(Value::Array(switches)) => {
+            let exact = manifest.settings.get("tier").and_then(Value::as_str) == Some("exact");
+            if exact != switches.is_empty() {
+                missing.push(
+                    "settings.approximations in the manifest (empty for tier exact and only then)"
+                        .into(),
+                );
+            }
+        }
+        _ => missing.push(
+            "settings.approximations in the manifest (every switch that can change the output \
+             compared with tier exact, as name and value; an empty list only with tier exact)"
+                .into(),
+        ),
+    }
 
     let mut scenarios = Vec::new();
     for result in output.results {
@@ -401,13 +455,14 @@ pub fn leaderboard_result(
     if config.warmup_runs < 1 {
         missing.push("warm-up run".into());
     }
-    let token_ids = output
+    // 256 token ids if the endpoint streams them; otherwise the hash of the text.
+    let by_ids = output.determinism.is_some_and(|d| d.token_ids.len() == 256);
+    let by_text = output
         .determinism
-        .map(|d| d.token_ids.clone())
-        .unwrap_or_default();
-    if token_ids.len() != 256 {
+        .is_some_and(|d| d.complete && d.token_ids.is_empty() && d.text_chars > 0);
+    if !by_ids && !by_text {
         missing.push(
-            "deterministic run with 256 token ids (the endpoint must stream token ids)".into(),
+            "deterministic run (256 token ids from the endpoint, or a complete answer text)".into(),
         );
     }
     if !missing.is_empty() {
@@ -422,19 +477,31 @@ pub fn leaderboard_result(
     let mut settings = manifest.settings.clone();
     settings.insert("prompt_cache".into(), json!(false));
     let determinism = output.determinism.map_or(Value::Null, |d| {
-        json!({
-            "prompt_id": d.prompt_id,
-            "seed": d.seed,
-            "sampler": "greedy",
-            "n_tokens": 256,
-            "sequence_sha256": sequence_sha256(&d.token_ids),
-            "token_ids": d.token_ids,
-        })
+        if by_ids {
+            json!({
+                "prompt_id": d.prompt_id,
+                "seed": d.seed,
+                "sampler": "greedy",
+                "n_tokens": 256,
+                "kind": "token-ids",
+                "sequence_sha256": sequence_sha256(&d.token_ids),
+                "token_ids": d.token_ids,
+            })
+        } else {
+            json!({
+                "prompt_id": d.prompt_id,
+                "seed": d.seed,
+                "sampler": "greedy",
+                "n_tokens": 256,
+                "kind": "text",
+                "sequence_sha256": d.text_sha256,
+            })
+        }
     });
     let quiet =
         !submission.forced && !output.session.foreign_load_seen && machine.idle_cpu_pct <= 5.0;
     let mut document = json!({
-        "schema_version": "0.1",
+        "schema_version": "0.2",
         "result_id": "000000000000",
         "created_utc": created,
         "submission": {"github": submission.github, "state": "submitted", "license": "CC0-1.0"},
@@ -445,7 +512,7 @@ pub fn leaderboard_result(
         "hardware": hardware,
         "software": software,
         "settings": settings,
-        "conditions": {"quiet": quiet, "idle_cpu_pct": machine.idle_cpu_pct, "throttled": false},
+        "conditions": {"quiet": quiet, "idle_cpu_pct": machine.idle_cpu_pct, "throttled": "unknown"},
         "session": {"attempt_index": submission.attempt_index, "aborted_runs": output.session.aborted_runs},
         "scenarios": scenarios,
         "accuracy": accuracy,
@@ -479,6 +546,14 @@ pub fn result_id(document: &Value) -> Option<String> {
     }
     parts.push(text("/hardware/class_id")?.into());
     parts.push(text("/settings/tier")?.into());
+    for switch in document.pointer("/settings/approximations")?.as_array()? {
+        parts.push(format!(
+            "{}={}",
+            switch.get("name")?.as_str()?,
+            switch.get("value")?.as_str()?
+        ));
+    }
+    parts.push(text("/determinism/kind")?.into());
     parts.push(text("/determinism/sequence_sha256")?.into());
     Some(sha256_hex(parts.join("\n").as_bytes())[..12].to_owned())
 }
@@ -507,6 +582,9 @@ mod tests {
     fn hashes_match_the_validator_definitions() {
         // python3: hashlib.sha256(b"17,4021,9").hexdigest()
         assert_eq!(sequence_sha256(&[17, 4021, 9]), sha256_hex(b"17,4021,9"));
+        // Reasoning, one line feed, answer; the line feed is there without reasoning too.
+        assert_eq!(text_sha256("think", "answer"), sha256_hex(b"think\nanswer"));
+        assert_eq!(text_sha256("", "answer"), sha256_hex(b"\nanswer"));
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

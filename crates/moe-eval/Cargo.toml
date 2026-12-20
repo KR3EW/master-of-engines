@@ -1,0 +1,29 @@
+[package]
+name = "moe-eval"
+description = "Accuracy measurement: deviation between two backends or precision tiers on a fixed corpus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Tokenizes the corpus with a tekken tokenizer file through `moe-tokenizer`.
+tekken = ["dep:moe-tokenizer"]
+
+[dependencies]
+moe-core = { path = "../moe-core" }
+moe-tokenizer = { path = "../moe-tokenizer", optional = true }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: a manifest read back must hold the same numbers, to the last bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+ureq = { version = "3", default-features = false }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "corpus_tokens"
+required-features = ["tekken"]

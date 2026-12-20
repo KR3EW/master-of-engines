@@ -8,7 +8,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::{MODEL, capabilities, joined, say, start, start_with, test_config};
-use moe_server::{Capabilities, Config, Grammar, Secret, ToyCodec, ToyScript};
+use moe_server::{
+    Capabilities, Config, Grammar, ModelInfo, RecommendedSampling, Secret, Server, ToyCodec,
+    ToyEngine, ToyScript,
+};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
@@ -261,17 +264,13 @@ async fn reasoning_is_separated_from_the_answer() {
     let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
     assert!(prompt.contains("<15>max<16>"), "{prompt}");
     for (reasoning, param) in [
-        (json!({"enabled": false}), "reasoning.enabled"),
-        (
-            json!({"enabled": true, "effort": "none"}),
-            "reasoning.effort",
-        ),
-        (json!({"effort": "medium"}), "reasoning.effort"),
         (
             json!({"effort": "low", "max_tokens": 100}),
             "reasoning.max_tokens",
         ),
         (json!("high"), "reasoning"),
+        (json!({"effort": 3}), "reasoning.effort"),
+        (json!({"enabled": "no"}), "reasoning.enabled"),
     ] {
         let response = server
             .post(&with(user("x"), json!({"reasoning": reasoning})))
@@ -282,19 +281,101 @@ async fn reasoning_is_separated_from_the_answer() {
     let clash = json!({"reasoning_effort": "low", "reasoning": {"effort": "high"}});
     assert_eq!(server.post(&with(user("x"), clash)).await.status, 400);
 
-    // An effort the model does not have is rejected with the valid names.
-    let response = server
-        .post(&with(user("x"), json!({"reasoning_effort": "medium"})))
-        .await;
-    assert_eq!(response.status, 400);
-    let error = &response.json()["error"];
-    assert_eq!(error["param"], "reasoning_effort");
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("low, high, max")
-    );
+    // An effort the model does not have (the toy model has low, high, max)
+    // is not refused: it is mapped to a supported one, and the change is
+    // named with the old and the new value in the header and in the log.
+    for (index, (extra, used, old)) in [
+        (
+            json!({"reasoning_effort": "medium"}),
+            "high",
+            "reasoning_effort 'medium'",
+        ),
+        (
+            json!({"reasoning_effort": "xhigh"}),
+            "max",
+            "reasoning_effort 'xhigh'",
+        ),
+        (
+            json!({"reasoning_effort": "minimal"}),
+            "low",
+            "reasoning_effort 'minimal'",
+        ),
+        (
+            json!({"reasoning_effort": "none"}),
+            "low",
+            "reasoning_effort 'none'",
+        ),
+        (
+            json!({"reasoning_effort": "ultra"}),
+            "high",
+            "reasoning_effort 'ultra'",
+        ),
+        (
+            json!({"reasoning_effort": "sehr hoch\u{e9}"}),
+            "high",
+            "reasoning_effort 'sehr?hoch?'",
+        ),
+        (
+            json!({"reasoning": {"effort": "medium"}}),
+            "high",
+            "reasoning.effort 'medium'",
+        ),
+        (
+            json!({"reasoning": {"enabled": true, "effort": "none"}}),
+            "low",
+            "reasoning.effort 'none'",
+        ),
+        (
+            json!({"reasoning": {"enabled": false}}),
+            "low",
+            "reasoning.enabled false",
+        ),
+        (
+            json!({"reasoning": {"enabled": false, "effort": "max"}}),
+            "low",
+            "reasoning.enabled false",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("effort-{index}");
+        let response = server
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Client-Request-Id", &id)],
+                with(user("x"), extra.clone()).to_string().as_bytes(),
+            )
+            .await;
+        assert_eq!(response.status, 200, "{extra}: {}", response.text());
+        let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+        assert!(
+            prompt.contains(&format!("<15>{used}<16>")),
+            "{extra}: {prompt}"
+        );
+        let header = response
+            .header("x-moe-adjusted")
+            .unwrap_or_default()
+            .to_owned();
+        let expected = format!("{old} changed to reasoning_effort '{used}'");
+        assert!(header.contains(&expected), "{extra}: {header}");
+        assert!(header.contains("supported: low/high/max"), "{header}");
+        let line = server.chat_log(&id).await;
+        assert_eq!(line["reasoning_effort"], used, "{line}");
+        assert!(
+            line["adjusted"][0].as_str().unwrap().contains(&expected),
+            "{line}"
+        );
+    }
+    // A supported effort is used as it is, without a note.
+    for effort in ["low", "high", "max"] {
+        let response = server
+            .post(&with(user("x"), json!({"reasoning_effort": effort})))
+            .await;
+        assert_eq!(response.status, 200);
+        assert!(response.header("x-moe-adjusted").is_none());
+    }
 
     // Cut off inside the reasoning: content is empty, reason is length.
     server.engine.set_script(ToyScript {
@@ -690,8 +771,8 @@ async fn json_output_is_refused_without_grammar_masking() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sampling_values_reach_the_engine() {
     let mut config = test_config();
-    config.defaults.top_k = 20;
-    config.defaults.top_p = 0.95;
+    config.defaults.top_k = Some(20);
+    config.defaults.top_p = Some(0.95);
     let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
     server.post(&user("x")).await;
     let sampling = server.engine.last_request().unwrap().sampling;
@@ -1431,4 +1512,282 @@ async fn broken_input_never_takes_the_server_down() {
     assert_eq!(health["status"], "ok");
     assert_eq!(health["requests"]["active"], 0);
     assert_eq!(health["requests"]["queued"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vendor_sampling_is_the_default_and_shown_in_health() {
+    let mut config = test_config();
+    config.defaults.top_k = Some(40);
+    let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+
+    // Without a recommendation: neutral values, named as such.
+    let health = server.get("/health").await.json();
+    assert_eq!(health["defaults"]["temperature"], 1.0);
+    assert_eq!(health["defaults"]["min_p"], 0.0);
+    assert_eq!(health["defaults"]["top_k"], 40);
+    assert_eq!(
+        health["defaults"]["sampling_source"]["temperature"],
+        "neutral"
+    );
+    assert_eq!(health["defaults"]["sampling_source"]["top_k"], "config");
+
+    // The recommendation of the model vendor, as the engine reports it.
+    server
+        .engine
+        .set_recommended_sampling(Some(RecommendedSampling {
+            temperature: Some(0.7),
+            top_p: Some(1.0),
+            top_k: Some(64),
+            min_p: Some(0.005),
+        }));
+    let health = server.get("/health").await.json();
+    let defaults = &health["defaults"];
+    assert!((defaults["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+    assert_eq!(defaults["top_p"], 1.0);
+    assert!((defaults["min_p"].as_f64().unwrap() - 0.005).abs() < 1e-7);
+    assert_eq!(defaults["sampling_source"]["temperature"], "model");
+    assert_eq!(defaults["sampling_source"]["top_p"], "model");
+    assert_eq!(defaults["sampling_source"]["min_p"], "model");
+    // The configuration of the operator wins over the recommendation.
+    assert_eq!(defaults["top_k"], 40);
+    assert_eq!(defaults["sampling_source"]["top_k"], "config");
+
+    server.post(&user("x")).await;
+    let sampling = server.engine.last_request().unwrap().sampling;
+    assert_eq!(sampling.temperature, 0.7);
+    assert_eq!(sampling.top_p, 1.0);
+    assert_eq!(sampling.top_k, 40);
+    assert_eq!(sampling.min_p, 0.005);
+
+    // A value in the request wins over both.
+    let request = with(
+        user("x"),
+        json!({"temperature": 0.2, "top_k": 5, "min_p": 0}),
+    );
+    server.post(&request).await;
+    let sampling = server.engine.last_request().unwrap().sampling;
+    assert_eq!(sampling.temperature, 0.2);
+    assert_eq!(sampling.top_k, 5);
+    assert_eq!(sampling.min_p, 0.0);
+    assert_eq!(sampling.top_p, 1.0);
+
+    // A configured default effort the model does not have is mapped like one in a
+    // request, named in every answer, and /health shows the effort really used.
+    let mut config = test_config();
+    config.defaults.reasoning_effort = Some("medium".to_owned());
+    let mapped = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+    let response = mapped.post(&user("x")).await;
+    assert_eq!(response.status, 200);
+    let note = response.header("x-moe-adjusted").unwrap_or_default();
+    assert!(
+        note.contains("MOE_DEFAULT_REASONING_EFFORT 'medium' changed to reasoning_effort 'high'"),
+        "{note}"
+    );
+    let prompt = ToyCodec::render(&mapped.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("<15>high<16>"), "{prompt}");
+    assert_eq!(
+        mapped.get("/health").await.json()["defaults"]["reasoning_effort"],
+        "high"
+    );
+    // A request that names a supported effort is not touched by the default.
+    let response = mapped
+        .post(&with(user("x"), json!({"reasoning_effort": "low"})))
+        .await;
+    assert!(response.header("x-moe-adjusted").is_none());
+
+    // A recommendation outside the valid range is not used.
+    server
+        .engine
+        .set_recommended_sampling(Some(RecommendedSampling {
+            temperature: Some(f32::NAN),
+            top_p: Some(0.0),
+            min_p: Some(2.0),
+            ..RecommendedSampling::default()
+        }));
+    server.post(&user("x")).await;
+    let sampling = server.engine.last_request().unwrap().sampling;
+    assert_eq!(sampling.temperature, 1.0);
+    assert_eq!(sampling.top_p, 1.0);
+    assert_eq!(sampling.min_p, 0.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_ids_are_sent_only_on_request() {
+    // "Gr\u{fc}n" has a two-byte letter: the toy tokenizer splits it into
+    // two tokens of which the first yields no text of its own.
+    let script = ToyScript {
+        tokens: script_tokens("Denk", "Gr\u{fc}n ok", &[]),
+        ..ToyScript::default()
+    };
+    let expected: Vec<u64> = script.tokens.iter().map(|&id| u64::from(id)).collect();
+    let server = start(script).await;
+
+    // Not asked for: no such field anywhere.
+    let plain = server.post(&with(user("x"), json!({"stream": true}))).await;
+    assert!(!plain.text().contains("token_ids"));
+    let plain = server.post(&user("x")).await;
+    assert!(!plain.text().contains("token_ids"));
+
+    // Stream: the ids of all chunks, in order, are the generated tokens.
+    let request = with(
+        user("x"),
+        json!({"stream": true, "return_token_ids": true,
+            "stream_options": {"include_usage": true}}),
+    );
+    let response = server.post(&request).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let events = response.events();
+    let mut ids = Vec::new();
+    for event in &events {
+        let Some(choice) = event["choices"].get(0) else {
+            continue;
+        };
+        let chunk = choice["token_ids"]
+            .as_array()
+            .expect("token_ids in every chunk");
+        ids.extend(chunk.iter().map(|id| id.as_u64().unwrap()));
+    }
+    // The toy engine may leave out nothing: every scripted token arrives.
+    assert_eq!(ids, expected);
+    assert_eq!(
+        joined(&events),
+        ("Denk".to_owned(), "Gr\u{fc}n ok".to_owned())
+    );
+    let usage = &events[events.len() - 2]["usage"];
+    assert_eq!(usage["completion_tokens"], expected.len());
+
+    // Without a stream: one list in the choice.
+    let response = server
+        .post(&with(user("x"), json!({"return_token_ids": true})))
+        .await;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    let ids: Vec<u64> = body["choices"][0]["token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, expected);
+
+    // The field takes a boolean only.
+    let response = server
+        .post(&with(user("x"), json!({"return_token_ids": "yes"})))
+        .await;
+    assert_eq!(response.status, 400);
+    assert_eq!(response.json()["error"]["param"], "return_token_ids");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bind_outside_loopback_needs_a_key_or_the_explicit_switch() {
+    let engine = || {
+        Arc::new(ToyEngine::new(
+            ModelInfo {
+                id: MODEL.to_owned(),
+                context_length: 4096,
+                capabilities: capabilities(),
+            },
+            say("ok"),
+        ))
+    };
+    let anywhere = std::net::IpAddr::from([0, 0, 0, 0]);
+    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let server = |config: Config| {
+        let sink = Arc::clone(&logs);
+        Server::with_log(
+            engine(),
+            Arc::new(ToyCodec),
+            config,
+            Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_owned())),
+        )
+    };
+
+    // No key, no switch: refused, and the message names both ways out.
+    let refused = Config {
+        host: anywhere,
+        port: 0,
+        ..Config::default()
+    };
+    let error = server(refused.clone())
+        .bind()
+        .await
+        .expect_err("must refuse");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    let message = error.to_string();
+    assert!(message.contains("MOE_API_KEY"), "{message}");
+    assert!(message.contains("MOE_ALLOW_UNAUTHENTICATED=1"), "{message}");
+    // A listener bound elsewhere is refused by `serve` as well.
+    let listener = tokio::net::TcpListener::bind((anywhere, 0)).await.unwrap();
+    let error = server(refused)
+        .serve(listener, async {})
+        .await
+        .expect_err("must refuse");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // With a key it binds.
+    let with_key = Config {
+        host: anywhere,
+        port: 0,
+        api_key: Some(Secret(["k", "1"].concat())),
+        ..Config::default()
+    };
+    assert!(server(with_key).bind().await.is_ok());
+
+    // With the explicit switch it binds and says so loudly at start-up.
+    let allowed = Config {
+        host: anywhere,
+        port: 0,
+        allow_unauthenticated: true,
+        ..Config::default()
+    };
+    let warnings = |logs: &std::sync::Mutex<Vec<String>>| -> Vec<Value> {
+        logs.lock()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["event"] == "unauthenticated_bind")
+            .collect()
+    };
+    logs.lock().unwrap().clear();
+    let open = server(allowed.clone());
+    let listener = open.bind().await.expect("allowed");
+    // `bind` alone already says it: a program that embeds the routes never calls `serve`.
+    let after_bind = warnings(&logs);
+    assert_eq!(after_bind.len(), 1);
+    assert_eq!(after_bind[0]["level"], "warn");
+    assert!(
+        after_bind[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("MOE_ALLOW_UNAUTHENTICATED")
+    );
+    open.serve(listener, async {}).await.expect("serve");
+    assert_eq!(warnings(&logs).len(), 1, "the warning is written once");
+    // `serve` with a listener bound elsewhere says it too.
+    logs.lock().unwrap().clear();
+    let listener = tokio::net::TcpListener::bind((anywhere, 0)).await.unwrap();
+    server(allowed)
+        .serve(listener, async {})
+        .await
+        .expect("serve");
+    assert_eq!(warnings(&logs).len(), 1);
+    // With a key there is nothing to warn about.
+    logs.lock().unwrap().clear();
+    let keyed = server(Config {
+        host: anywhere,
+        port: 0,
+        api_key: Some(Secret(["k", "2"].concat())),
+        allow_unauthenticated: true,
+        ..Config::default()
+    });
+    let listener = keyed.bind().await.expect("bind");
+    keyed.serve(listener, async {}).await.expect("serve");
+    assert!(warnings(&logs).is_empty());
+
+    // Loopback stays open without a key, as before.
+    let local = Config {
+        port: 0,
+        ..Config::default()
+    };
+    assert!(server(local).bind().await.is_ok());
 }

@@ -130,7 +130,16 @@ fn result_file_passes_the_leaderboard_validator() {
     let file = result_file(&dir);
     let document: Value =
         serde_json::from_str(&std::fs::read_to_string(&file).expect("file")).expect("json");
-    assert_eq!(document["schema_version"], "0.1");
+    assert_eq!(document["schema_version"], "0.2");
+    assert_eq!(document["determinism"]["kind"], "token-ids");
+    assert_eq!(document["accuracy"]["status"], "measured");
+    assert!(document["accuracy"]["decode"].is_object());
+    assert_eq!(document["conditions"]["throttled"], "unknown");
+    assert!(
+        document["settings"]["approximations"]
+            .as_array()
+            .is_some_and(|switches| !switches.is_empty())
+    );
     assert_eq!(document["settings"]["prompt_cache"], false);
     assert_eq!(
         document["determinism"]["token_ids"]
@@ -180,21 +189,24 @@ fn result_file_passes_the_leaderboard_validator() {
     );
 }
 
-#[test]
-fn without_measured_accuracy_there_is_no_leaderboard_file() {
-    let _serial = serial();
-    let dir = scratch("no-accuracy");
-    let mut manifest = Manifest::template();
-    manifest.as_object_mut().expect("object").remove("accuracy");
+/// Runs the validator of the repository on a result file; `None` without python3.
+fn validate(file: &Path) -> Option<Output> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let validator = repo.join("leaderboard/tools/validate.py");
+    Command::new("python3")
+        .arg(&validator)
+        .arg(file)
+        .output()
+        .ok()
+}
+
+fn full_run(dir: &Path, manifest: &Value, scenarios: &str, target: &[&str]) -> Output {
     let path = dir.join("manifest.json");
     std::fs::write(&path, manifest.to_string()).expect("manifest");
-    let output = run(&[
+    let mut arguments = vec![
         "run",
-        "--toy",
-        "--toy-tok-per-s",
-        "4000",
         "--scenarios",
-        "decode-short",
+        scenarios,
         "--runs",
         "5",
         "--manifest",
@@ -211,24 +223,199 @@ fn without_measured_accuracy_there_is_no_leaderboard_file() {
         "--idle-seconds",
         "0",
         "--quiet",
-    ]);
+    ];
+    arguments.extend_from_slice(target);
+    run(&arguments)
+}
+
+/// The built-in toy server, fast enough for a full leaderboard set.
+const TOY: &[&str] = &["--toy", "--toy-tok-per-s", "4000"];
+
+#[test]
+fn an_incomplete_session_or_manifest_gets_no_leaderboard_file() {
+    let _serial = serial();
+    // Approximation switches are mandatory: not declared is not the same as none.
+    let dir = scratch("no-approximations");
+    let mut manifest = Manifest::template();
+    manifest["settings"]
+        .as_object_mut()
+        .expect("settings")
+        .remove("approximations");
+    let output = full_run(&dir, &manifest, "leaderboard", TOY);
     assert!(!output.status.success());
     let message = text(&output);
-    assert!(message.contains("accuracy (not measured"), "{message}");
+    assert!(message.contains("settings.approximations"), "{message}");
+
+    // Tier fast with an empty list, and tier exact with switches, are contradictions.
+    for (tier, switches) in [
+        ("fast", serde_json::json!([])),
+        (
+            "exact",
+            serde_json::json!([{"name": "draft-experts", "value": "6 of 10"}]),
+        ),
+    ] {
+        let dir = scratch(&format!("contradiction-{tier}"));
+        let mut manifest = Manifest::template();
+        manifest["settings"]["tier"] = tier.into();
+        manifest["settings"]["approximations"] = switches;
+        let output = full_run(&dir, &manifest, "leaderboard", TOY);
+        assert!(!output.status.success(), "{tier}");
+        assert!(
+            text(&output).contains("settings.approximations"),
+            "{tier}: {}",
+            text(&output)
+        );
+    }
+
+    // A session without the mandatory scenarios.
+    let dir = scratch("too-few-scenarios");
+    let output = full_run(&dir, &Manifest::template(), "decode-short", TOY);
+    assert!(!output.status.success());
+    let message = text(&output);
     assert!(
         message.contains("mandatory scenario decode-long"),
         "{message}"
     );
-    // The detail report is still there and says so.
+    assert!(dir.join("moe-bench-report-toy.json").exists());
+    assert_eq!(
+        std::fs::read_dir(&dir).expect("dir").count(),
+        2,
+        "only manifest and report"
+    );
+}
+
+/// The words the toy server writes: the first `reasoning` ones as reasoning.
+fn toy_text(reasoning: u64, total: u64) -> (String, String) {
+    (
+        (0..reasoning).map(|i| format!("w{i} ")).collect(),
+        (reasoning..total).map(|i| format!("w{i} ")).collect(),
+    )
+}
+
+#[test]
+fn a_foreign_endpoint_gets_a_file_without_accuracy_and_token_ids() {
+    let _serial = serial();
+    // An endpoint that ignores `return_token_ids`, measured from "another machine", with
+    // a manifest that has no accuracy and declares tier exact (no approximation switch).
+    let toy = ToyServer::start(
+        ToyConfig {
+            tok_per_s: 4000.0,
+            prefill_tok_per_s: Some(20_000.0),
+            reasoning_tokens: 3,
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy");
+    let dir = scratch("foreign");
+    let machine = dir.join("machine.json");
+    let output = run(&[
+        "machine",
+        "--idle-seconds",
+        "0",
+        "--out",
+        machine.to_str().expect("path"),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    let mut manifest = Manifest::template();
+    manifest.as_object_mut().expect("object").remove("accuracy");
+    manifest["settings"]["tier"] = "exact".into();
+    manifest["settings"]["approximations"] = serde_json::json!([]);
+    let output = full_run(
+        &dir,
+        &manifest,
+        "leaderboard",
+        &[
+            "--url",
+            &toy.base_url(),
+            "--model",
+            "toy",
+            "--label",
+            "toy",
+            "--remote",
+            "--machine-file",
+            machine.to_str().expect("path"),
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    let file = result_file(&dir);
+    let document: Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("file")).expect("json");
+    assert_eq!(
+        document["accuracy"],
+        serde_json::json!({"status": "not-measured"})
+    );
+    assert_eq!(document["submission"]["state"], "submitted");
+    assert_eq!(document["settings"]["tier"], "exact");
+    assert_eq!(
+        document["settings"]["approximations"],
+        serde_json::json!([])
+    );
+    assert_eq!(document["conditions"]["throttled"], "unknown");
+    let determinism = &document["determinism"];
+    assert_eq!(determinism["kind"], "text");
+    assert!(determinism.get("token_ids").is_none());
+    let (reasoning, answer) = toy_text(3, 256);
+    assert_eq!(
+        determinism["sequence_sha256"],
+        moe_bench::report::text_sha256(&reasoning, &answer)
+    );
+    // The detail report says that accuracy was not measured as well.
     let report: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join("moe-bench-report-toy.json")).expect("report"),
     )
     .expect("json");
     assert_eq!(report["accuracy"]["status"], "not-measured");
+    let Some(check) = validate(&file) else {
+        eprintln!("SKIPPED: python3 is not available, the validator did not run");
+        return;
+    };
+    assert!(check.status.success(), "{}", text(&check));
+}
+
+#[test]
+fn an_endpoint_that_refuses_the_token_id_field_is_asked_again_without_it() {
+    let _serial = serial();
+    let toy = ToyServer::start(
+        ToyConfig {
+            tok_per_s: 4000.0,
+            refuse_token_ids_field: true,
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy");
+    let dir = scratch("refuses-ids");
+    let output = run(&[
+        "run",
+        "--url",
+        &toy.base_url(),
+        "--model",
+        "toy",
+        "--label",
+        "toy",
+        "--remote",
+        "--scenarios",
+        "decode-short",
+        "--runs",
+        "5",
+        "--out-dir",
+        dir.to_str().expect("path"),
+        "--quiet",
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    let report: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("moe-bench-report-toy.json")).expect("report"),
+    )
+    .expect("json");
+    let determinism = &report["determinism"];
+    assert_eq!(determinism["outcome"], "complete", "{determinism}");
+    assert_eq!(determinism["repeatable"], true);
+    assert_eq!(determinism["ids_streamed"], 0);
+    let (reasoning, answer) = toy_text(0, 256);
     assert_eq!(
-        std::fs::read_dir(&dir).expect("dir").count(),
-        2,
-        "only manifest and report"
+        determinism["text_sha256"],
+        moe_bench::report::text_sha256(&reasoning, &answer)
     );
 }
 

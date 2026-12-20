@@ -1,0 +1,237 @@
+Harbour office logbook, first quarter
+
+Every arrival is entered with a running number. Weights are in tonnes. A summary follows
+after every tenth entry, and an index of all vessels closes the book.
+
+Entry 001. 2 January, 07:30. Seven Bells, berth 4, 80 t of fertiliser. Unloading finished without delay. First call this quarter.
+Entry 002. 2 January, 18:30. Velmar Star, berth 6, 145 t of fertiliser. Berth had to be cleared of ice before mooring. First call this quarter.
+Entry 003. 2 January, 16:45. Grey Heron, berth 3, 140 t of containers. Customs inspection, no findings. First call this quarter.
+Entry 004. 2 January, 06:00. Anselma, berth 5, 395 t of gravel. Unloading finished without delay. First call this quarter.
+Entry 005. 3 January, 05:05. Elmstead Pride, berth 1, 125 t of timber. Night shift called in to finish before the tide. First call this quarter.
+Entry 006. 4 January, 12:25. Grey Heron, berth 4, 235 t of fertiliser. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 003 with 140 t.
+Entry 007. 4 January, 06:10. Velmar Star, berth 2, 175 t of containers. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 002 with 145 t.
+Entry 008. 5 January, 11:55. Nordlicht, berth 6, 195 t of fertiliser. Crane 2 out of service for forty minutes; work continued with crane 1. First call this quarter.
+Entry 009. 5 January, 20:30. Grey Heron, berth 2, 120 t of timber. Berth had to be cleared of ice before mooring. Previous call: entry 006 with 235 t.
+Entry 010. 5 January, 18:40. Seven Bells, berth 1, 90 t of fertiliser. Customs inspection, no findings. Previous call: entry 001 with 80 t.
+
+Summary of entries 001 to 010
+Tonnage: 80 + 145 + 140 + 395 + 125 + 235 + 175 + 195 + 120 + 90 = 1700 t.
+Largest single cargo: 395 t of gravel (Anselma, entry 004).
+Vessels in this period (6): Anselma, Elmstead Pride, Grey Heron, Nordlicht, Seven Bells, Velmar Star.
+Running total for the quarter: 1700 t.
+
+Entry 011. 6 January, 15:25. Grey Heron, berth 6, 195 t of grain. Pilot requested because of fog in the outer channel. Previous call: entry 009 with 120 t.
+Entry 012. 7 January, 13:05. Velmar Star, berth 1, 130 t of timber. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 007 with 175 t.
+Entry 013. 8 January, 08:40. Oltmann, berth 4, 280 t of gravel. Departure postponed by the harbour master because of wind above force 7. First call this quarter.
+Entry 014. 8 January, 13:55. Oltmann, berth 1, 145 t of road salt. Departure postponed by the harbour master because of wind above force 7. Previous call: entry 013 with 280 t.
+Entry 015. 9 January, 05:15. Elmstead Pride, berth 1, 210 t of gravel. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 005 with 125 t.
+Entry 016. 10 January, 13:40. Velmar Star, berth 3, 225 t of fertiliser. Customs inspection, no findings. Previous call: entry 012 with 130 t.
+Entry 017. 11 January, 05:50. Carrow Light, berth 5, 205 t of timber. Unloading finished without delay. First call this quarter.
+Entry 018. 11 January, 15:05. Kelby Trader, berth 4, 235 t of road salt. Customs inspection, no findings. First call this quarter.
+Entry 019. 11 January, 10:10. Oltmann, berth 5, 315 t of gravel. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 014 with 145 t.
+Entry 020. 11 January, 09:25. Morgenwind, berth 4, 330 t of scrap metal. Unloading finished without delay. First call this quarter.
+
+Summary of entries 011 to 020
+Tonnage: 195 + 130 + 280 + 145 + 210 + 225 + 205 + 235 + 315 + 330 = 2270 t.
+Largest single cargo: 330 t of scrap metal (Morgenwind, entry 020).
+Vessels in this period (7): Carrow Light, Elmstead Pride, Grey Heron, Kelby Trader, Morgenwind, Oltmann, Velmar Star.
+Running total for the quarter: 3970 t.
+
+Entry 021. 11 January, 15:50. Silberreiher, berth 2, 325 t of cement. Draught checked twice; under-keel clearance was 0.6 m at low water. First call this quarter.
+Entry 022. 12 January, 16:45. Oltmann, berth 6, 95 t of fertiliser. Crew change during the stay. Previous call: entry 019 with 315 t.
+Entry 023. 13 January, 06:00. Morgenwind, berth 2, 280 t of grain. Unloading finished without delay. Previous call: entry 020 with 330 t.
+Entry 024. 14 January, 13:30. Grey Heron, berth 3, 155 t of grain. Crew change during the stay. Previous call: entry 011 with 195 t.
+Entry 025. 14 January, 20:55. Nordlicht, berth 5, 245 t of grain. Waited at anchor for a free berth. Previous call: entry 008 with 195 t.
+Entry 026. 14 January, 11:05. Morgenwind, berth 3, 160 t of timber. Crew change during the stay. Previous call: entry 023 with 280 t.
+Entry 027. 15 January, 18:35. Oltmann, berth 3, 135 t of scrap metal. Berth had to be cleared of ice before mooring. Previous call: entry 022 with 95 t.
+Entry 028. 16 January, 14:20. Silberreiher, berth 5, 280 t of gravel. Departure postponed by the harbour master because of wind above force 7. Previous call: entry 021 with 325 t.
+Entry 029. 17 January, 10:05. Morgenwind, berth 3, 275 t of cement. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 026 with 160 t.
+Entry 030. 17 January, 08:20. Silberreiher, berth 1, 200 t of cement. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 028 with 280 t.
+
+Summary of entries 021 to 030
+Tonnage: 325 + 95 + 280 + 155 + 245 + 160 + 135 + 280 + 275 + 200 = 2150 t.
+Largest single cargo: 325 t of cement (Silberreiher, entry 021).
+Vessels in this period (5): Grey Heron, Morgenwind, Nordlicht, Oltmann, Silberreiher.
+Running total for the quarter: 6120 t.
+
+Entry 031. 18 January, 19:30. Grey Heron, berth 4, 285 t of gravel. Customs inspection, no findings. Previous call: entry 024 with 155 t.
+Entry 032. 19 January, 20:25. Velmar Star, berth 2, 315 t of grain. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 016 with 225 t.
+Entry 033. 20 January, 13:55. Morgenwind, berth 6, 325 t of scrap metal. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 029 with 275 t.
+Entry 034. 21 January, 13:50. Silberreiher, berth 1, 180 t of grain. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 030 with 200 t.
+Entry 035. 22 January, 15:45. Carrow Light, berth 2, 285 t of road salt. Customs inspection, no findings. Previous call: entry 017 with 205 t.
+Entry 036. 23 January, 14:45. Oltmann, berth 5, 80 t of containers. Pilot requested because of fog in the outer channel. Previous call: entry 027 with 135 t.
+Entry 037. 23 January, 10:45. Seven Bells, berth 1, 110 t of timber. Waited at anchor for a free berth. Previous call: entry 010 with 90 t.
+Entry 038. 24 January, 11:30. Silberreiher, berth 6, 330 t of cement. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 034 with 180 t.
+Entry 039. 24 January, 15:15. Seven Bells, berth 4, 150 t of fertiliser. Departure postponed by the harbour master because of wind above force 7. Previous call: entry 037 with 110 t.
+Entry 040. 24 January, 07:10. Morgenwind, berth 2, 350 t of gravel. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 033 with 325 t.
+
+Summary of entries 031 to 040
+Tonnage: 285 + 315 + 325 + 180 + 285 + 80 + 110 + 330 + 150 + 350 = 2410 t.
+Largest single cargo: 350 t of gravel (Morgenwind, entry 040).
+Vessels in this period (7): Carrow Light, Grey Heron, Morgenwind, Oltmann, Seven Bells, Silberreiher, Velmar Star.
+Running total for the quarter: 8530 t.
+
+Entry 041. 24 January, 15:35. Silberreiher, berth 1, 285 t of scrap metal. Night shift called in to finish before the tide. Previous call: entry 038 with 330 t.
+Entry 042. 24 January, 05:40. Carrow Light, berth 1, 290 t of cement. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 035 with 285 t.
+Entry 043. 24 January, 06:55. Nordlicht, berth 5, 215 t of grain. Customs inspection, no findings. Previous call: entry 025 with 245 t.
+Entry 044. 25 January, 11:10. Nordlicht, berth 5, 115 t of timber. Waited at anchor for a free berth. Previous call: entry 043 with 215 t.
+Entry 045. 25 January, 20:55. Silberreiher, berth 6, 125 t of containers. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 041 with 285 t.
+Entry 046. 25 January, 06:20. Tannery Rose, berth 1, 315 t of gravel. Waited at anchor for a free berth. First call this quarter.
+Entry 047. 25 January, 08:35. Elmstead Pride, berth 2, 150 t of fertiliser. Customs inspection, no findings. Previous call: entry 015 with 210 t.
+Entry 048. 25 January, 12:35. Kelby Trader, berth 5, 255 t of grain. Berth had to be cleared of ice before mooring. Previous call: entry 018 with 235 t.
+Entry 049. 26 January, 12:45. Elmstead Pride, berth 2, 110 t of fertiliser. Waited at anchor for a free berth. Previous call: entry 047 with 150 t.
+Entry 050. 27 January, 08:20. Anselma, berth 1, 295 t of gravel. Customs inspection, no findings. Previous call: entry 004 with 395 t.
+
+Summary of entries 041 to 050
+Tonnage: 285 + 290 + 215 + 115 + 125 + 315 + 150 + 255 + 110 + 295 = 2155 t.
+Largest single cargo: 315 t of gravel (Tannery Rose, entry 046).
+Vessels in this period (7): Anselma, Carrow Light, Elmstead Pride, Kelby Trader, Nordlicht, Silberreiher, Tannery Rose.
+Running total for the quarter: 10685 t.
+
+Entry 051. 27 January, 08:40. Kelby Trader, berth 3, 115 t of containers. Minor damage to a fender reported and photographed. Previous call: entry 048 with 255 t.
+Entry 052. 28 January, 20:35. Grey Heron, berth 2, 195 t of gravel. Pilot requested because of fog in the outer channel. Previous call: entry 031 with 285 t.
+Entry 053. 29 January, 15:00. Tannery Rose, berth 4, 345 t of grain. Waited at anchor for a free berth. Previous call: entry 046 with 315 t.
+Entry 054. 29 January, 16:45. Seven Bells, berth 6, 300 t of cement. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 039 with 150 t.
+Entry 055. 29 January, 06:45. Tannery Rose, berth 5, 245 t of timber. Pilot requested because of fog in the outer channel. Previous call: entry 053 with 345 t.
+Entry 056. 29 January, 20:30. Silberreiher, berth 6, 225 t of scrap metal. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 045 with 125 t.
+Entry 057. 30 January, 09:20. Elmstead Pride, berth 2, 255 t of grain. Unloading finished without delay. Previous call: entry 049 with 110 t.
+Entry 058. 31 January, 17:35. Kelby Trader, berth 5, 370 t of grain. Pilot requested because of fog in the outer channel. Previous call: entry 051 with 115 t.
+Entry 059. 31 January, 13:25. Velmar Star, berth 3, 315 t of cement. Customs inspection, no findings. Previous call: entry 032 with 315 t.
+Entry 060. 31 January, 09:05. Seven Bells, berth 2, 130 t of road salt. Minor damage to a fender reported and photographed. Previous call: entry 054 with 300 t.
+
+Summary of entries 051 to 060
+Tonnage: 115 + 195 + 345 + 300 + 245 + 225 + 255 + 370 + 315 + 130 = 2495 t.
+Largest single cargo: 370 t of grain (Kelby Trader, entry 058).
+Vessels in this period (7): Elmstead Pride, Grey Heron, Kelby Trader, Seven Bells, Silberreiher, Tannery Rose, Velmar Star.
+Running total for the quarter: 13180 t.
+
+Entry 061. 31 January, 20:30. Carrow Light, berth 2, 175 t of scrap metal. Minor damage to a fender reported and photographed. Previous call: entry 042 with 290 t.
+Entry 062. 31 January, 19:00. Seven Bells, berth 3, 235 t of grain. Unloading finished without delay. Previous call: entry 060 with 130 t.
+Entry 063. 31 January, 14:10. Oltmann, berth 6, 275 t of gravel. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 036 with 80 t.
+Entry 064. 31 January, 18:35. Elmstead Pride, berth 1, 130 t of fertiliser. Berth had to be cleared of ice before mooring. Previous call: entry 057 with 255 t.
+Entry 065. 31 January, 11:30. Kelby Trader, berth 1, 130 t of fertiliser. Minor damage to a fender reported and photographed. Previous call: entry 058 with 370 t.
+Entry 066. 1 February, 19:35. Velmar Star, berth 6, 180 t of cement. Pilot requested because of fog in the outer channel. Previous call: entry 059 with 315 t.
+Entry 067. 2 February, 11:15. Anselma, berth 4, 200 t of fertiliser. Night shift called in to finish before the tide. Previous call: entry 050 with 295 t.
+Entry 068. 3 February, 07:35. Carrow Light, berth 1, 100 t of fertiliser. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 061 with 175 t.
+Entry 069. 3 February, 16:05. Carrow Light, berth 2, 265 t of scrap metal. Minor damage to a fender reported and photographed. Previous call: entry 068 with 100 t.
+Entry 070. 4 February, 16:25. Elmstead Pride, berth 4, 335 t of cement. Unloading finished without delay. Previous call: entry 064 with 130 t.
+
+Summary of entries 061 to 070
+Tonnage: 175 + 235 + 275 + 130 + 130 + 180 + 200 + 100 + 265 + 335 = 2025 t.
+Largest single cargo: 335 t of cement (Elmstead Pride, entry 070).
+Vessels in this period (7): Anselma, Carrow Light, Elmstead Pride, Kelby Trader, Oltmann, Seven Bells, Velmar Star.
+Running total for the quarter: 15205 t.
+
+Entry 071. 5 February, 12:20. Tannery Rose, berth 6, 105 t of timber. Crew change during the stay. Previous call: entry 055 with 245 t.
+Entry 072. 6 February, 07:10. Silberreiher, berth 4, 325 t of gravel. Customs inspection, no findings. Previous call: entry 056 with 225 t.
+Entry 073. 7 February, 13:05. Carrow Light, berth 6, 155 t of fertiliser. Customs inspection, no findings. Previous call: entry 069 with 265 t.
+Entry 074. 7 February, 08:40. Grey Heron, berth 2, 155 t of fertiliser. Departure postponed by the harbour master because of wind above force 7. Previous call: entry 052 with 195 t.
+Entry 075. 8 February, 17:30. Grey Heron, berth 4, 260 t of grain. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 074 with 155 t.
+Entry 076. 9 February, 09:00. Oltmann, berth 2, 60 t of containers. Pilot requested because of fog in the outer channel. Previous call: entry 063 with 275 t.
+Entry 077. 10 February, 17:40. Carrow Light, berth 6, 315 t of cement. Night shift called in to finish before the tide. Previous call: entry 073 with 155 t.
+Entry 078. 11 February, 17:20. Carrow Light, berth 6, 240 t of road salt. Berth had to be cleared of ice before mooring. Previous call: entry 077 with 315 t.
+Entry 079. 12 February, 10:45. Morgenwind, berth 2, 145 t of scrap metal. Unloading finished without delay. Previous call: entry 040 with 350 t.
+Entry 080. 12 February, 18:35. Elmstead Pride, berth 6, 305 t of scrap metal. Departure postponed by the harbour master because of wind above force 7. Previous call: entry 070 with 335 t.
+
+Summary of entries 071 to 080
+Tonnage: 105 + 325 + 155 + 155 + 260 + 60 + 315 + 240 + 145 + 305 = 2065 t.
+Largest single cargo: 325 t of gravel (Silberreiher, entry 072).
+Vessels in this period (7): Carrow Light, Elmstead Pride, Grey Heron, Morgenwind, Oltmann, Silberreiher, Tannery Rose.
+Running total for the quarter: 17270 t.
+
+Entry 081. 13 February, 12:15. Elmstead Pride, berth 3, 150 t of timber. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 080 with 305 t.
+Entry 082. 14 February, 14:40. Anselma, berth 4, 170 t of road salt. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 067 with 200 t.
+Entry 083. 15 February, 09:00. Grey Heron, berth 4, 275 t of grain. Customs inspection, no findings. Previous call: entry 075 with 260 t.
+Entry 084. 16 February, 09:15. Elmstead Pride, berth 3, 150 t of grain. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 081 with 150 t.
+Entry 085. 17 February, 10:35. Anselma, berth 3, 345 t of grain. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 082 with 170 t.
+Entry 086. 17 February, 05:00. Nordlicht, berth 2, 180 t of cement. Customs inspection, no findings. Previous call: entry 044 with 115 t.
+Entry 087. 18 February, 10:10. Silberreiher, berth 1, 250 t of timber. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 072 with 325 t.
+Entry 088. 18 February, 16:10. Grey Heron, berth 2, 355 t of cement. Customs inspection, no findings. Previous call: entry 083 with 275 t.
+Entry 089. 18 February, 05:55. Grey Heron, berth 5, 200 t of timber. Berth had to be cleared of ice before mooring. Previous call: entry 088 with 355 t.
+Entry 090. 18 February, 13:25. Silberreiher, berth 4, 120 t of road salt. Minor damage to a fender reported and photographed. Previous call: entry 087 with 250 t.
+
+Summary of entries 081 to 090
+Tonnage: 150 + 170 + 275 + 150 + 345 + 180 + 250 + 355 + 200 + 120 = 2195 t.
+Largest single cargo: 355 t of cement (Grey Heron, entry 088).
+Vessels in this period (5): Anselma, Elmstead Pride, Grey Heron, Nordlicht, Silberreiher.
+Running total for the quarter: 19465 t.
+
+Entry 091. 18 February, 07:25. Oltmann, berth 3, 280 t of road salt. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 076 with 60 t.
+Entry 092. 19 February, 18:40. Carrow Light, berth 6, 70 t of containers. Crane 2 out of service for forty minutes; work continued with crane 1. Previous call: entry 078 with 240 t.
+Entry 093. 20 February, 13:40. Oltmann, berth 3, 195 t of scrap metal. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 091 with 280 t.
+Entry 094. 20 February, 16:10. Nordlicht, berth 3, 285 t of gravel. Unloading finished without delay. Previous call: entry 086 with 180 t.
+Entry 095. 20 February, 10:30. Seven Bells, berth 5, 300 t of cement. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 062 with 235 t.
+Entry 096. 21 February, 14:15. Silberreiher, berth 2, 265 t of road salt. Customs inspection, no findings. Previous call: entry 090 with 120 t.
+Entry 097. 21 February, 10:20. Silberreiher, berth 2, 240 t of cement. Minor damage to a fender reported and photographed. Previous call: entry 096 with 265 t.
+Entry 098. 21 February, 17:05. Elmstead Pride, berth 3, 285 t of cement. Pilot requested because of fog in the outer channel. Previous call: entry 084 with 150 t.
+Entry 099. 21 February, 10:55. Elmstead Pride, berth 6, 230 t of road salt. Waited at anchor for a free berth. Previous call: entry 098 with 285 t.
+Entry 100. 22 February, 10:25. Oltmann, berth 1, 135 t of timber. Unloading finished without delay. Previous call: entry 093 with 195 t.
+
+Summary of entries 091 to 100
+Tonnage: 280 + 70 + 195 + 285 + 300 + 265 + 240 + 285 + 230 + 135 = 2285 t.
+Largest single cargo: 300 t of cement (Seven Bells, entry 095).
+Vessels in this period (6): Carrow Light, Elmstead Pride, Nordlicht, Oltmann, Seven Bells, Silberreiher.
+Running total for the quarter: 21750 t.
+
+Entry 101. 22 February, 19:45. Nordlicht, berth 4, 195 t of road salt. Paperwork incomplete on arrival, corrected by the agent within the hour. Previous call: entry 094 with 285 t.
+Entry 102. 22 February, 16:15. Oltmann, berth 3, 155 t of scrap metal. Pilot requested because of fog in the outer channel. Previous call: entry 100 with 135 t.
+Entry 103. 23 February, 20:40. Elmstead Pride, berth 3, 295 t of cement. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 099 with 230 t.
+Entry 104. 23 February, 07:50. Grey Heron, berth 2, 200 t of timber. Pilot requested because of fog in the outer channel. Previous call: entry 089 with 200 t.
+Entry 105. 23 February, 15:00. Anselma, berth 1, 255 t of cement. Waited at anchor for a free berth. Previous call: entry 085 with 345 t.
+Entry 106. 24 February, 15:45. Morgenwind, berth 3, 190 t of containers. Departure postponed by the harbour master because of wind above force 7. Previous call: entry 079 with 145 t.
+Entry 107. 24 February, 12:20. Grey Heron, berth 1, 135 t of containers. Crew change during the stay. Previous call: entry 104 with 200 t.
+Entry 108. 24 February, 07:30. Seven Bells, berth 4, 250 t of timber. Crew change during the stay. Previous call: entry 095 with 300 t.
+Entry 109. 24 February, 19:55. Carrow Light, berth 4, 150 t of scrap metal. Waited at anchor for a free berth. Previous call: entry 092 with 70 t.
+Entry 110. 24 February, 07:15. Seven Bells, berth 6, 125 t of fertiliser. Berth had to be cleared of ice before mooring. Previous call: entry 108 with 250 t.
+
+Summary of entries 101 to 110
+Tonnage: 195 + 155 + 295 + 200 + 255 + 190 + 135 + 250 + 150 + 125 = 1950 t.
+Largest single cargo: 295 t of cement (Elmstead Pride, entry 103).
+Vessels in this period (8): Anselma, Carrow Light, Elmstead Pride, Grey Heron, Morgenwind, Nordlicht, Oltmann, Seven Bells.
+Running total for the quarter: 23700 t.
+
+Entry 111. 25 February, 09:30. Grey Heron, berth 5, 215 t of cement. Crew change during the stay. Previous call: entry 107 with 135 t.
+Entry 112. 26 February, 05:45. Oltmann, berth 1, 175 t of containers. Crew change during the stay. Previous call: entry 102 with 155 t.
+Entry 113. 26 February, 12:35. Velmar Star, berth 3, 240 t of road salt. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 066 with 180 t.
+Entry 114. 26 February, 16:35. Grey Heron, berth 6, 290 t of grain. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 111 with 215 t.
+Entry 115. 27 February, 17:00. Velmar Star, berth 5, 325 t of gravel. Berth had to be cleared of ice before mooring. Previous call: entry 113 with 240 t.
+Entry 116. 27 February, 16:10. Kelby Trader, berth 4, 245 t of timber. Crew change during the stay. Previous call: entry 065 with 130 t.
+Entry 117. 27 February, 12:30. Anselma, berth 2, 180 t of containers. Unloading finished without delay. Previous call: entry 105 with 255 t.
+Entry 118. 27 February, 15:15. Carrow Light, berth 5, 335 t of cement. Draught checked twice; under-keel clearance was 0.6 m at low water. Previous call: entry 109 with 150 t.
+Entry 119. 28 February, 08:50. Tannery Rose, berth 4, 130 t of timber. Crew change during the stay. Previous call: entry 071 with 105 t.
+Entry 120. 28 February, 15:50. Oltmann, berth 2, 255 t of grain. Pilot requested because of fog in the outer channel. Previous call: entry 112 with 175 t.
+
+Summary of entries 111 to 120
+Tonnage: 215 + 175 + 240 + 290 + 325 + 245 + 180 + 335 + 130 + 255 = 2390 t.
+Largest single cargo: 335 t of cement (Carrow Light, entry 118).
+Vessels in this period (7): Anselma, Carrow Light, Grey Heron, Kelby Trader, Oltmann, Tannery Rose, Velmar Star.
+Running total for the quarter: 26090 t.
+
+Index of vessels
+
+Silberreiher: 13 calls (entries 021, 028, 030, 034, 038, 041, 045, 056, 072, 087, 090, 096, 097), 3150 t in total.
+Anselma: 7 calls (entries 004, 050, 067, 082, 085, 105, 117), 1840 t in total.
+Kelby Trader: 6 calls (entries 018, 048, 051, 058, 065, 116), 1350 t in total.
+Morgenwind: 8 calls (entries 020, 023, 026, 029, 033, 040, 079, 106), 2055 t in total.
+Grey Heron: 16 calls (entries 003, 006, 009, 011, 024, 031, 052, 074, 075, 083, 088, 089, 104, 107, 111, 114), 3410 t in total.
+Tannery Rose: 5 calls (entries 046, 053, 055, 071, 119), 1140 t in total.
+Velmar Star: 9 calls (entries 002, 007, 012, 016, 032, 059, 066, 113, 115), 2050 t in total.
+Nordlicht: 7 calls (entries 008, 025, 043, 044, 086, 094, 101), 1430 t in total.
+Carrow Light: 12 calls (entries 017, 035, 042, 061, 068, 069, 073, 077, 078, 092, 109, 118), 2585 t in total.
+Elmstead Pride: 13 calls (entries 005, 015, 047, 049, 057, 064, 070, 080, 081, 084, 098, 099, 103), 2730 t in total.
+Oltmann: 14 calls (entries 013, 014, 019, 022, 027, 036, 063, 076, 091, 093, 100, 102, 112, 120), 2580 t in total.
+Seven Bells: 10 calls (entries 001, 010, 037, 039, 054, 060, 062, 095, 108, 110), 1770 t in total.
+
+Tonnage by cargo
+
+gravel: 4130 t
+timber: 2875 t
+grain: 4620 t
+road salt: 2535 t
+scrap metal: 2690 t
+fertiliser: 2470 t
+cement: 5325 t
+containers: 1445 t
+all cargo: 26090 t in 120 entries
+
+The vessel with the most calls was Grey Heron (16); the largest total was carried by Grey Heron (3410 t).

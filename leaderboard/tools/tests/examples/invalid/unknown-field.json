@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.1",
-  "result_id": "fdb49d6e4438",
+  "schema_version": "0.2",
+  "result_id": "8d61413719f6",
   "created_utc": "2026-12-20T10:00:00Z",
   "submission": {
     "github": "example-user",
@@ -91,6 +91,28 @@
   },
   "settings": {
     "tier": "fast",
+    "approximations": [
+      {
+        "name": "trunk-precision-recipe",
+        "value": "example-w8"
+      },
+      {
+        "name": "draft-experts",
+        "value": "6 of 10"
+      },
+      {
+        "name": "prefill-precision",
+        "value": "8 bit"
+      },
+      {
+        "name": "decode-precision",
+        "value": "4 bit"
+      },
+      {
+        "name": "head-approximation",
+        "value": "two-stage, 512 candidates"
+      }
+    ],
     "backend": "example-backend",
     "threads": 16,
     "context": 16384,
@@ -210,21 +232,32 @@
     }
   ],
   "accuracy": {
+    "status": "measured",
     "reference_tier": "exact",
     "reference_id": "example-model-ref-v1",
     "reference_sha256": "87bdec626c6a0f476ca7a6e69f55a4f89defacdcef065632be77035ac6cda6f3",
     "corpus_sha256": "332d5bf4f7a8a8227560b152771799dd09856bb8e1ae8af722f939f2722057a8",
-    "positions": 32768,
-    "kld_mean": 0.0123,
-    "kld_p99": 0.0987,
-    "top1_agreement_pct": 97.5,
-    "ppl_ratio": 1.004
+    "prefill": {
+      "positions": 32768,
+      "kld_mean": 0.0123,
+      "kld_p99": 0.0987,
+      "top1_agreement_pct": 97.5,
+      "ppl_ratio": 1.004
+    },
+    "decode": {
+      "positions": 8192,
+      "kld_mean": 0.0456,
+      "kld_p99": 0.321,
+      "top1_agreement_pct": 94.25,
+      "ppl_ratio": 1.012
+    }
   },
   "determinism": {
     "prompt_id": "det-01",
     "seed": 20261220,
     "sampler": "greedy",
     "n_tokens": 256,
+    "kind": "token-ids",
     "sequence_sha256": "0a8cd5c8784557a9e1064c70a7566a6ff11d4e533c03336df4ee66e2347c5cd3",
     "token_ids": [
       13,

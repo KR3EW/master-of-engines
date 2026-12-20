@@ -1,0 +1,361 @@
+//! A backend without weights, for tests of everything around the forward pass.
+//!
+//! The logits of a row are a hash of the last three tokens on its path, so the "model" is a
+//! deterministic function of the conversation like a real one, and greedy output soon runs
+//! into a cycle (which gives the lookup source something to find). Its "MTP block" drafts the
+//! greedy continuation.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use moe_core::backend::MtpDraft;
+use moe_core::desc::MtpDesc;
+use moe_core::{
+    Backend, ConversationId, ConversationState, ModelDesc, PassOptions, PassOutput, Position, Row,
+    RowRequest, TokenId,
+};
+use moe_format::params::ModelParams;
+
+/// `params.json` of the public tiny checkpoint, used only to obtain a valid [`ModelDesc`].
+const PARAMS: &str = r#"{"dim":32,"n_layers":9,"head_dim":256,"hidden_dim":64,"n_heads":2,
+"n_kv_heads":1,"rope_theta":10000.0,"norm_eps":1e-05,"vocab_size":262144,"tied_embeddings":false,
+"max_position_embeddings":1048576,"nope":"nope","ssmax_scaling":false,"lerope":false,
+"dsa":{"topk":2048,"n_heads":4,"head_dim":128,"rope_head_dim":0,"match_nope":true,
+"ssmax_scaling":false,"norm_eps":1e-06,"sharing":"off,off,off,full,off,off,off,off,off",
+"fp8_indexer":true,"fp8_kv_cache":true},
+"moe":{"expert_parallel":1,"expert_model_parallel":1,"route_every_n":1,"first_k_dense_replace":0,
+"num_experts":16,"num_experts_per_tok":10,"num_expert_groups":1,"num_expert_groups_per_tok":1,
+"routed_scale":3.16,"expert_hidden_dim":64,"num_shared_experts":1,"expert_latent_dim":32,
+"expert_latent_rms_norm":true,"shortcut_moe_pos1":true,"experts_fake_quant":"mxfp4",
+"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score"},
+"hybrid_layer_pattern":"M-M*EMEM-","layer_naming_convention":"megatron","ffn_type":"squared_relu",
+"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,
+"gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":128,"v_head_dim":64,"conv_kernel_size":4,
+"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null},"num_householder":3},
+"residual":{"residual_discount":null,"wide_residual":{"num_residuals":3,"wide_embedding":false,
+"write_init_scale":0.01,"retention":{"init":0.999,"max_forget":0.1}}},
+"quantization":{"qscheme_act":"BLOCK","qformat_weight":"fp8_e4m3","qdynamic_act":true,
+"qscheme_weight":"BLOCK","use_ue8m0_for_qscales":true,"block_size_out":1,"block_size_in":32,
+"quantize_kv_a":false,"qformat_act":"fp8_e4m3","quantize_attn_projections":true,
+"quantize_indexer_q_projection":true}}"#;
+
+/// What the toy backend can fail with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToyError {
+    /// The conversation does not exist.
+    UnknownConversation(ConversationId),
+    /// The conversation exists already.
+    ConversationExists(ConversationId),
+    /// A row or a commit breaks the rules of a pass.
+    Rows(String),
+    /// A token outside the vocabulary.
+    Token(TokenId),
+    /// Not part of the toy.
+    Unsupported(&'static str),
+    /// A failure injected by the test.
+    Injected,
+}
+
+impl std::fmt::Display for ToyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToyError::UnknownConversation(id) => write!(f, "unknown conversation {id}"),
+            ToyError::ConversationExists(id) => write!(f, "conversation {id} exists already"),
+            ToyError::Rows(message) => write!(f, "rows: {message}"),
+            ToyError::Token(token) => write!(f, "token {token} is outside the vocabulary"),
+            ToyError::Unsupported(what) => write!(f, "the toy backend has no {what}"),
+            ToyError::Injected => write!(f, "injected failure"),
+        }
+    }
+}
+
+impl std::error::Error for ToyError {}
+
+/// Counters of a [`ToyBackend`], shared with the test that built it.
+#[derive(Debug, Default)]
+pub struct ToyCounters {
+    /// Calls of `forward`.
+    pub passes: std::sync::atomic::AtomicU64,
+    /// Rows computed.
+    pub rows: std::sync::atomic::AtomicU64,
+    /// Rows computed without logits (prompt rows).
+    pub rows_without_logits: std::sync::atomic::AtomicU64,
+    /// Calls of `rollback`.
+    pub rollbacks: std::sync::atomic::AtomicU64,
+}
+
+/// A backend whose logits are a hash of the last three tokens.
+#[derive(Debug)]
+pub struct ToyBackend {
+    desc: ModelDesc,
+    conversations: HashMap<ConversationId, Vec<TokenId>>,
+    /// Rows of the most recent pass with their tokens.
+    pending: Vec<(Row, TokenId)>,
+    pass_delay: Duration,
+    fail_after_passes: Option<u64>,
+    counters: std::sync::Arc<ToyCounters>,
+}
+
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+impl ToyBackend {
+    /// A toy model with `vocab` tokens and an "MTP block" of `mtp_depth` steps (0: none).
+    ///
+    /// # Panics
+    /// If `vocab` is 0.
+    pub fn new(vocab: usize, mtp_depth: usize) -> Self {
+        assert!(vocab > 0, "the vocabulary must not be empty");
+        // The constant above is a valid description; a failure here is a bug in this file.
+        let params = ModelParams::from_json(PARAMS).expect("built-in params.json parses");
+        let mut desc = ModelDesc::from_params(&params).expect("built-in params.json is supported");
+        desc.vocab = vocab;
+        desc.mtp = (mtp_depth > 0).then_some(MtpDesc {
+            depth: mtp_depth,
+            attn: desc.attn,
+        });
+        ToyBackend {
+            desc,
+            conversations: HashMap::new(),
+            pending: Vec::new(),
+            pass_delay: Duration::ZERO,
+            fail_after_passes: None,
+            counters: std::sync::Arc::default(),
+        }
+    }
+
+    /// Sleeps this long in every pass.
+    #[must_use]
+    pub fn with_pass_delay(mut self, delay: Duration) -> Self {
+        self.pass_delay = delay;
+        self
+    }
+
+    /// Lets every pass after the first `passes` fail.
+    #[must_use]
+    pub fn failing_after(mut self, passes: u64) -> Self {
+        self.fail_after_passes = Some(passes);
+        self
+    }
+
+    /// The counters; keep a clone before the backend moves into an engine.
+    pub fn counters(&self) -> std::sync::Arc<ToyCounters> {
+        std::sync::Arc::clone(&self.counters)
+    }
+
+    /// The logits after a context that ends with `context`.
+    pub fn logits_after(vocab: usize, context: &[TokenId]) -> Vec<f32> {
+        let start = context.len().saturating_sub(3);
+        let key = context[start..]
+            .iter()
+            .fold(0x51_7c_c1_b7u64, |acc, &t| mix(acc ^ u64::from(t)));
+        (0..vocab as u64)
+            .map(|token| {
+                let bits = mix(key ^ token.wrapping_mul(0x2545_f491_4f6c_dd1d));
+                // Uniform in [-4, 4): a few tokens stand out, like in a real row.
+                (bits >> 40) as f32 / (1u64 << 24) as f32 * 8.0 - 4.0
+            })
+            .collect()
+    }
+
+    fn path(&self, index: usize) -> Result<Vec<TokenId>, ToyError> {
+        let (row, token) = self.pending[index];
+        let mut tail = vec![token];
+        let mut parent = row.parent;
+        while let Some(p) = parent {
+            let (row, token) = self.pending[p as usize];
+            tail.push(token);
+            parent = row.parent;
+        }
+        let committed = self
+            .conversations
+            .get(&row.conversation)
+            .ok_or(ToyError::UnknownConversation(row.conversation))?;
+        let keep = committed.len().saturating_sub(3);
+        let mut context = committed[keep..].to_vec();
+        context.extend(tail.iter().rev());
+        Ok(context)
+    }
+}
+
+impl Backend for ToyBackend {
+    type Error = ToyError;
+    type Checkpoint = usize;
+
+    fn desc(&self) -> &ModelDesc {
+        &self.desc
+    }
+
+    fn open(&mut self, conversation: ConversationId) -> Result<(), ToyError> {
+        if self.conversations.contains_key(&conversation) {
+            return Err(ToyError::ConversationExists(conversation));
+        }
+        self.conversations.insert(conversation, Vec::new());
+        Ok(())
+    }
+
+    fn close(&mut self, conversation: ConversationId) -> Result<(), ToyError> {
+        self.pending.clear();
+        self.conversations
+            .remove(&conversation)
+            .map(|_| ())
+            .ok_or(ToyError::UnknownConversation(conversation))
+    }
+
+    fn committed_len(&self, conversation: ConversationId) -> Option<Position> {
+        self.conversations
+            .get(&conversation)
+            .map(|t| t.len() as u64)
+    }
+
+    fn forward(
+        &mut self,
+        rows: &[RowRequest],
+        _options: &PassOptions,
+    ) -> Result<PassOutput, ToyError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pending.clear();
+        let passes = self.counters.passes.fetch_add(1, Relaxed);
+        if self.fail_after_passes.is_some_and(|limit| passes >= limit) {
+            return Err(ToyError::Injected);
+        }
+        if !self.pass_delay.is_zero() {
+            std::thread::sleep(self.pass_delay);
+        }
+        let mut output = PassOutput::new(self.desc.dim, self.desc.vocab);
+        let hidden = vec![0.0f32; self.desc.dim];
+        for (index, request) in rows.iter().enumerate() {
+            let row = request.row;
+            if request.token as usize >= self.desc.vocab {
+                return Err(ToyError::Token(request.token));
+            }
+            let committed = self
+                .committed_len(row.conversation)
+                .ok_or(ToyError::UnknownConversation(row.conversation))?;
+            let expected = match row.parent {
+                None => committed,
+                Some(p) => {
+                    let Some((parent, _)) = self.pending.get(p as usize) else {
+                        return Err(ToyError::Rows(format!("row {index} has a later parent")));
+                    };
+                    if parent.conversation != row.conversation {
+                        return Err(ToyError::Rows(format!(
+                            "row {index} hangs on another conversation"
+                        )));
+                    }
+                    parent.position + 1
+                }
+            };
+            if row.position != expected {
+                return Err(ToyError::Rows(format!(
+                    "row {index} is at position {}, expected {expected}",
+                    row.position
+                )));
+            }
+            self.pending.push((row, request.token));
+            self.counters.rows.fetch_add(1, Relaxed);
+            if request.logits {
+                let logits = Self::logits_after(self.desc.vocab, &self.path(index)?);
+                output.push_row(&hidden, Some(&logits), None);
+            } else {
+                self.counters.rows_without_logits.fetch_add(1, Relaxed);
+                output.push_row(&hidden, None, None);
+            }
+        }
+        Ok(output)
+    }
+
+    fn commit(&mut self, rows: &[u32]) -> Result<(), ToyError> {
+        let pending = std::mem::take(&mut self.pending);
+        for &index in rows {
+            let Some(&(row, token)) = pending.get(index as usize) else {
+                return Err(ToyError::Rows(format!("row {index} is not in the pass")));
+            };
+            let tokens = self
+                .conversations
+                .get_mut(&row.conversation)
+                .ok_or(ToyError::UnknownConversation(row.conversation))?;
+            if tokens.len() as u64 != row.position {
+                return Err(ToyError::Rows(format!(
+                    "commit of row {index} at position {} onto {} tokens",
+                    row.position,
+                    tokens.len()
+                )));
+            }
+            tokens.push(token);
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, conversation: ConversationId) -> Result<usize, ToyError> {
+        self.conversations
+            .get(&conversation)
+            .map(Vec::len)
+            .ok_or(ToyError::UnknownConversation(conversation))
+    }
+
+    fn rollback(
+        &mut self,
+        conversation: ConversationId,
+        checkpoint: &usize,
+    ) -> Result<(), ToyError> {
+        self.pending.clear();
+        let tokens = self
+            .conversations
+            .get_mut(&conversation)
+            .ok_or(ToyError::UnknownConversation(conversation))?;
+        if *checkpoint > tokens.len() {
+            return Err(ToyError::Rows("rollback forwards".to_owned()));
+        }
+        tokens.truncate(*checkpoint);
+        self.counters
+            .rollbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn export_state(&self, _conversation: ConversationId) -> Result<ConversationState, ToyError> {
+        Err(ToyError::Unsupported("state export"))
+    }
+
+    fn import_state(
+        &mut self,
+        _conversation: ConversationId,
+        _state: ConversationState,
+    ) -> Result<(), ToyError> {
+        Err(ToyError::Unsupported("state import"))
+    }
+
+    fn mtp_draft(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+    ) -> Result<MtpDraft, ToyError> {
+        let committed = self
+            .conversations
+            .get(&conversation)
+            .ok_or(ToyError::UnknownConversation(conversation))?;
+        let keep = committed.len().saturating_sub(3);
+        let mut context = committed[keep..].to_vec();
+        context.push(first_token);
+        let mut draft = MtpDraft::default();
+        for _ in 0..steps {
+            let logits = Self::logits_after(self.desc.vocab, &context);
+            let mut best = 0;
+            for (token, &value) in logits.iter().enumerate() {
+                if value > logits[best] {
+                    best = token;
+                }
+            }
+            draft.tokens.push(best as TokenId);
+            draft.hidden.extend(std::iter::repeat_n(0.0, self.desc.dim));
+            context.push(best as TokenId);
+        }
+        Ok(draft)
+    }
+}

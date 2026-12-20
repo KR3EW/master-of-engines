@@ -1,0 +1,28 @@
+Betreff: Kickoff nächste Woche / agenda and open points
+
+Hallo zusammen, hi all,
+
+ich schreibe zweisprachig, weil nicht alle im Team Deutsch lesen. English follows each paragraph in short form.
+
+Der Kickoff für das Projekt "Hafenkarte" findet am Dienstag um 10:00 im großen Besprechungsraum statt. Wer nicht vor Ort ist, wählt sich über den üblichen Link ein. Bitte plant zwei Stunden ein, auch wenn wir hoffentlich schneller sind.
+EN: Kickoff is Tuesday 10:00, big meeting room or the usual call link. Block two hours.
+
+Zur Tagesordnung: Erstens stellt Jorunn den Stand der Anforderungen vor, zweitens zeigt Emre den Prototyp, drittens verteilen wir die Arbeitspakete. Am Ende machen wir einen kurzen Round-up, wer bis wann was liefert.
+EN: Agenda: requirements (Jorunn), prototype demo (Emre), then we split the work packages and agree on who delivers what.
+
+Ein paar offene Punkte, die wir vorher klären sollten. Das Backend-Team möchte wissen, ob wir beim Deployment bei der bisherigen Pipeline bleiben oder auf das neue Setup wechseln. Ich persönlich würde erst nach dem ersten Release wechseln, never change a running system, aber ich lasse mich gern überzeugen. Außerdem fehlt noch das Feedback vom Kunden zum Wireframe. Ich habe gestern nachgefragt, bisher keine Antwort.
+EN: Open points: keep the current deployment pipeline or move to the new setup (my vote: after the first release), and we are still waiting for the client's feedback on the wireframes.
+
+Zum Budget: Wir haben 40 Personentage für Phase eins. Das ist sportlich. Wenn wir das Feature "Offline-Modus" in vollem Umfang wollen, reicht es nicht; als abgespeckte Version, quasi ein MVP, geht es. Mein Vorschlag wäre, das Thema zu timeboxen: drei Tage Spike, dann entscheiden wir auf Basis von Fakten statt Bauchgefühl.
+EN: Budget is 40 person-days for phase one, which is tight. Full offline mode will not fit; a minimal version will. Proposal: a three-day spike, then decide.
+
+Noch etwas Organisatorisches. Die Dailys verschieben wir ab der kommenden Woche von 9:30 auf 9:15, damit die Kolleginnen in der anderen Zeitzone noch vor ihrem Mittag dabei sein können. Das Board habe ich aufgeräumt: Alles, was seit mehr als vier Wochen in "In Progress" hing, steht jetzt wieder im Backlog. Wer sich dabei übergangen fühlt, meldet sich bitte, das war keine Wertung, nur Housekeeping.
+EN: Daily moves from 9:30 to 9:15 starting next week. I moved stale tickets (more than four weeks in progress) back to the backlog. Shout if I moved yours by mistake.
+
+Und zuletzt: Danke an alle, die letzte Woche beim Umzug der Server geholfen haben. Das lief erstaunlich smooth, und zwar nicht aus Glück, sondern weil die Checkliste gut war. Lessons learned dazu sammle ich im Wiki, Ergänzungen sind willkommen.
+EN: Thanks to everyone who helped with the server move. It went smoothly because the checklist was good. I am collecting lessons learned in the wiki.
+
+Bis Dienstag, see you Tuesday,
+Henrike
+
+PS: Wer Kuchen mitbringt, ist von der Protokollpflicht befreit. Whoever brings cake does not have to take the minutes. This rule is not negotiable.

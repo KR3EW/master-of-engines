@@ -246,11 +246,38 @@ async fn truncated_reasoning_in_the_history_is_accepted_by_the_real_format() {
     let image = json!({"model": MODEL, "messages": [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]});
     assert_eq!(server.post(&image).await.status, 400);
-    let effort = json!({"model": MODEL, "reasoning_effort": "none",
-        "messages": [{"role": "user", "content": "x"}]});
-    let response = server.post(&effort).await;
-    assert_eq!(response.status, 400);
-    assert_eq!(response.json()["error"]["param"], "reasoning_effort");
+    // The real tokenizer file has the efforts low, high and max. Others are
+    // mapped and named, never refused and never changed silently.
+    for (sent, used) in [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("medium", "high"),
+        ("xhigh", "max"),
+    ] {
+        let effort = json!({"model": MODEL, "reasoning_effort": sent,
+            "messages": [{"role": "user", "content": "x"}]});
+        let response = server.post(&effort).await;
+        assert_eq!(response.status, 200, "{sent}: {}", response.text());
+        let note = response.header("x-moe-adjusted").unwrap_or_default();
+        assert!(
+            note.contains(&format!(
+                "reasoning_effort '{sent}' changed to reasoning_effort '{used}'"
+            )),
+            "{sent}: {note}"
+        );
+        // The prompt is the one the supported effort gives.
+        let mapped = server.engine.last_request().unwrap().prompt;
+        let direct = json!({"model": MODEL, "reasoning_effort": used,
+            "messages": [{"role": "user", "content": "x"}]});
+        let response = server.post(&direct).await;
+        assert_eq!(response.status, 200);
+        assert!(response.header("x-moe-adjusted").is_none());
+        assert_eq!(
+            server.engine.last_request().unwrap().prompt,
+            mapped,
+            "{sent}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

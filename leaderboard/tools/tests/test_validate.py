@@ -32,7 +32,7 @@ if HERE not in sys.path:
 import examples  # noqa: E402
 import validate  # noqa: E402
 
-SCHEMA_PATH = os.path.join(TOOLS, "..", "schema", "result-0.1.schema.json")
+SCHEMA_PATH = os.path.join(TOOLS, "..", "schema", "result-0.2.schema.json")
 NOW = datetime.datetime(2026, 12, 21, 12, 0, 0, tzinfo=datetime.timezone.utc)
 NOW_TEXT = "2026-12-21T12:00:00Z"
 HAVE_GIT = shutil.which("git") is not None
@@ -149,6 +149,10 @@ class SchemaSubset(unittest.TestCase):
             self.assertIn(name, schema["required"])
         properties = schema["properties"]
         self.assertEqual(properties["accuracy"]["properties"]["reference_tier"], {"const": "exact"})
+        self.assertEqual(properties["accuracy"]["required"], ["status"])
+        self.assertIn("approximations", properties["settings"]["required"])
+        self.assertIn("kind", properties["determinism"]["required"])
+        self.assertEqual(properties["conditions"]["properties"]["throttled"]["enum"], [True, False, "unknown"])
         self.assertIn("runs", properties["scenarios"]["items"]["required"])
         for name in ("commit", "binary_sha256"):
             self.assertIn(name, properties["engine"]["required"])
@@ -456,6 +460,127 @@ class PrivateData(unittest.TestCase):
             self.assertEqual(findings, [], label)
         for build in examples.VALID.values():
             self.assertEqual(validate.scan_private(build()), [])
+
+
+class Format02(unittest.TestCase):
+    """What format 0.2 added: accuracy status and paths, approximation switches, hash kind, throttling."""
+
+    def test_format_0_1_stays_as_a_file_but_is_refused(self):
+        old_schema = os.path.join(TOOLS, "..", "schema", "result-0.1.schema.json")
+        self.assertTrue(os.path.isfile(old_schema))
+        self.assertEqual(validate.SCHEMA_VERSION, "0.2")
+        document = examples.base_document()
+        document["schema_version"] = "0.1"
+        codes, findings = check(document)
+        self.assertEqual(codes, {"schema"})
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].pointer, "/schema_version")
+        self.assertIn("no longer accepted", findings[0].message)
+        # A file that really has the shape of 0.1 gets the same single message.
+        with open(old_schema, "rb") as handle:
+            self.assertEqual(json.loads(handle.read().decode("utf-8"))["properties"]["schema_version"]["const"], "0.1")
+
+    def test_not_measured_accuracy_is_valid_but_never_confirmed(self):
+        document = examples.not_measured_document()
+        self.assertEqual(document["accuracy"], {"status": "not-measured"})
+        self.assertEqual(check(document)[0], set())
+        self.assertEqual(check(document, submission=True)[0], set())
+        document["submission"]["state"] = "reproduced-1"
+        self.assertEqual(check(document)[0], set())
+        document["submission"]["state"] = "confirmed"
+        codes, findings = check(document)
+        self.assertEqual(codes, {"state"})
+        self.assertIn("without measured accuracy", findings[0].message)
+        for state in ("disputed", "withdrawn"):
+            document["submission"]["state"] = state
+            self.assertEqual(check(document)[0], set(), state)
+
+    def test_measured_accuracy_needs_reference_and_both_paths(self):
+        for name in validate.ACCURACY_MEASURED_FIELDS:
+            document = examples.base_document()
+            del document["accuracy"][name]
+            codes, findings = check(document)
+            self.assertEqual(codes, {"plausibility"}, name)
+            self.assertEqual(findings[0].pointer, "/accuracy/" + name)
+        document = examples.base_document()
+        del document["accuracy"]["status"]
+        self.assertEqual(check(document)[0], {"schema"})
+        for path in ("prefill", "decode"):
+            for field in ("positions", "kld_mean", "top1_agreement_pct"):
+                document = examples.base_document()
+                del document["accuracy"][path][field]
+                self.assertEqual(check(document)[0], {"schema"}, path + "/" + field)
+            document = examples.base_document()
+            document["accuracy"][path]["draft"] = True
+            self.assertEqual(check(document)[0], {"schema"}, path)
+
+    def test_not_measured_accuracy_carries_nothing_else(self):
+        for name in validate.ACCURACY_MEASURED_FIELDS:
+            document = examples.base_document()
+            document["accuracy"] = {"status": "not-measured", name: examples.base_document()["accuracy"][name]}
+            self.assertEqual(check(document)[0], {"plausibility"}, name)
+
+    def test_approximations_are_empty_exactly_for_tier_exact(self):
+        self.assertEqual(check(examples.exact_document())[0], set())
+        self.assertEqual(examples.exact_document()["settings"]["approximations"], [])
+        fast = examples.base_document()
+        self.assertGreaterEqual(len(fast["settings"]["approximations"]), 4)
+        fast["settings"]["approximations"] = []
+        examples.finalise(fast)
+        self.assertEqual(check(fast)[0], {"plausibility"})
+        exact = examples.exact_document()
+        exact["settings"]["approximations"] = [{"name": "draft-experts", "value": "6"}]
+        examples.finalise(exact)
+        self.assertEqual(check(exact)[0], {"plausibility"})
+
+    def test_approximation_entries_are_name_and_value(self):
+        for entry in (
+            {"name": "draft-experts"},
+            {"value": "6"},
+            {"name": "draft-experts", "value": 6},
+            {"name": "Draft Experts", "value": "6"},
+            {"name": "draft-experts", "value": ""},
+            {"name": "draft-experts", "value": "<b>6</b>"},
+            {"name": "draft-experts", "value": "6", "note": "x"},
+            "draft-experts=6",
+        ):
+            document = examples.base_document()
+            document["settings"]["approximations"] = [entry]
+            self.assertIn("schema", check(document)[0], repr(entry))
+
+    def test_result_id_depends_on_the_approximations_and_the_hash_kind(self):
+        document = examples.base_document()
+        other = copy.deepcopy(document)
+        other["settings"]["approximations"][1]["value"] = "8 of 10"
+        self.assertNotEqual(validate.result_id_for(document), validate.result_id_for(other))
+        other = copy.deepcopy(document)
+        other["determinism"]["kind"] = "text"
+        self.assertNotEqual(validate.result_id_for(document), validate.result_id_for(other))
+
+    def test_determinism_by_text_has_no_token_ids(self):
+        document = examples.not_measured_document()
+        self.assertEqual(document["determinism"]["kind"], "text")
+        self.assertNotIn("token_ids", document["determinism"])
+        self.assertEqual(check(document)[0], set())
+        document["determinism"]["token_ids"] = examples.base_document()["determinism"]["token_ids"]
+        self.assertEqual(check(document)[0], {"plausibility"})
+        document = examples.base_document()
+        document["determinism"]["kind"] = "bytes"
+        self.assertEqual(check(document)[0], {"schema"})
+
+    def test_throttled_has_three_values(self):
+        for value, valid in ((True, True), (False, True), ("unknown", True), ("no", False), (None, False),
+                             (0, False), ("true", False)):
+            document = examples.base_document()
+            document["conditions"]["throttled"] = value
+            self.assertEqual(check(document)[0], set() if valid else {"schema"}, repr(value))
+        # Throttled blocks a reproduction state; unknown and false do not.
+        for value, codes in ((True, {"state"}), (False, set()), ("unknown", set())):
+            for state in ("reproduced-1", "confirmed"):
+                document = examples.base_document()
+                document["conditions"]["throttled"] = value
+                document["submission"]["state"] = state
+                self.assertEqual(check(document)[0], codes, "%r %s" % (value, state))
 
 
 class SubmissionRules(unittest.TestCase):

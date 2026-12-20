@@ -17,8 +17,13 @@ use crate::error::{Error, Result};
 /// Number of elements that share a scale, in every format.
 pub const BLOCK: usize = 32;
 
-/// Row strides of both planes are multiples of this many bytes.
+/// Row strides of the code plane are multiples of this many bytes.
 pub const ROW_ALIGN: usize = 64;
+
+/// Row strides of the scale plane are multiples of this many bytes. Scales are one byte per
+/// block in every format; padding their rows to 64 bytes would cost more than a tenth of the
+/// plane for common row lengths (224 blocks would become 256).
+pub const SCALE_ROW_ALIGN: usize = 8;
 
 /// Planes start at multiples of this many bytes inside a cache file.
 pub const DATA_ALIGN: u64 = 4096;
@@ -33,16 +38,16 @@ pub enum PackFormat {
     /// tensors that ship with `qscale_weight` scales. 8.25 bits per weight.
     #[serde(rename = "fp8-e4m3")]
     Fp8E4m3,
-    /// Signed 8-bit integers times a BF16 block scale. 8.5 bits per weight.
+    /// Signed 8-bit integers times an 8-bit block scale. 8.25 bits per weight.
     #[serde(rename = "int8")]
     Int8,
-    /// Signed 6-bit integers times a BF16 block scale. 6.5 bits per weight.
+    /// Signed 6-bit integers times an 8-bit block scale. 6.25 bits per weight.
     #[serde(rename = "int6")]
     Int6,
-    /// Signed 5-bit integers times a BF16 block scale. 5.5 bits per weight.
+    /// Signed 5-bit integers times an 8-bit block scale. 5.25 bits per weight.
     #[serde(rename = "int5")]
     Int5,
-    /// Signed 4-bit integers times a BF16 block scale. 4.5 bits per weight.
+    /// Signed 4-bit integers times an 8-bit block scale. 4.25 bits per weight.
     #[serde(rename = "int4")]
     Int4,
     /// MXFP4 as used by the routed experts: E2M1 codes, one E8M0 exponent per block. 4.25 bits
@@ -118,12 +123,12 @@ impl PackFormat {
         self.code_bits() as usize * BLOCK / 8
     }
 
-    /// Bytes of one block scale: 1 for E8M0 exponents, 2 for BF16 scales, 0 for `Keep`.
+    /// Bytes of one block scale: 1 in every packed format (an E8M0 exponent, or the 8-bit
+    /// scale code of the integer formats), 0 for `Keep`.
     pub fn scale_bytes_per_block(self) -> usize {
         match self {
             PackFormat::Keep => 0,
-            PackFormat::Fp8E4m3 | PackFormat::Mxfp4 => 1,
-            _ => 2,
+            _ => 1,
         }
     }
 
@@ -159,8 +164,46 @@ pub struct Layout {
     pub code_row_stride: usize,
     /// Used bytes of one row of the scale plane.
     pub scale_row_bytes: usize,
-    /// Distance between two rows of the scale plane, a multiple of 64.
+    /// Distance between two rows of the scale plane, a multiple of 8.
     pub scale_row_stride: usize,
+    /// Exponent offset of the block scales of the integer formats: the scale code `c` of a
+    /// block means `(16 + (c & 15)) * 2^(scale_exp + (c >> 4))`. One value per tensor, chosen
+    /// by the packer from the largest magnitude of the tensor ([`scale_exp_for`]) and stored
+    /// in the cache header. Always 0 for the other formats.
+    pub scale_exp: i32,
+}
+
+/// Smallest and largest exponent offset a tensor of an integer format may carry. Inside this
+/// range every block scale is zero or a finite `f32`.
+pub const SCALE_EXP_RANGE: std::ops::RangeInclusive<i32> = -180..=108;
+
+/// Exponent of a positive finite `f64`: `floor(log2(x))`, from the bits (no `libm` call, so
+/// the result is the same on every platform).
+pub(crate) fn exponent_of(x: f64) -> i32 {
+    let biased = ((x.to_bits() >> 52) & 0x7FF) as i32;
+    if biased == 0 {
+        // Subnormal `f64`: far below every value this crate handles.
+        -1075
+    } else {
+        biased - 1023
+    }
+}
+
+/// The exponent offset the packer gives a tensor of `format` whose largest magnitude is
+/// `max_abs`: the block scale that maps `max_abs` to the largest integer gets the exponent
+/// field 14 of 0..=15, which leaves a factor of at least 1.9 above it and 14 octaves below.
+/// Returns 0 for the formats without an offset and for a tensor of zeros.
+pub fn scale_exp_for(format: PackFormat, max_abs: f32) -> i32 {
+    let Some(bits) = format.int_bits() else {
+        return 0;
+    };
+    if !(max_abs.is_finite() && max_abs > 0.0) {
+        return 0;
+    }
+    let qmax = ((1i32 << (bits - 1)) - 1) as f64;
+    // Scale code (e = 14, m = 0) is 16 * 2^(scale_exp + 14) = 2^(scale_exp + 18).
+    (exponent_of(max_abs as f64 / qmax) - 18)
+        .clamp(*SCALE_EXP_RANGE.start(), *SCALE_EXP_RANGE.end())
 }
 
 impl Layout {
@@ -194,7 +237,7 @@ impl Layout {
             .checked_next_multiple_of(ROW_ALIGN)
             .ok_or_else(overflow)?;
         let scale_row_stride = scale_row_bytes
-            .checked_next_multiple_of(ROW_ALIGN)
+            .checked_next_multiple_of(SCALE_ROW_ALIGN)
             .ok_or_else(overflow)?;
         let layout = Layout {
             format,
@@ -205,6 +248,7 @@ impl Layout {
             code_row_stride,
             scale_row_bytes,
             scale_row_stride,
+            scale_exp: 0,
         };
         // Make sure the plane sizes and the element count are representable.
         rows.checked_mul(code_row_stride).ok_or_else(overflow)?;
@@ -213,6 +257,22 @@ impl Layout {
             .and_then(|blocks| blocks.checked_mul(BLOCK))
             .ok_or_else(overflow)?;
         Ok(layout)
+    }
+
+    /// The same layout with another exponent offset of the block scales.
+    pub fn with_scale_exp(mut self, scale_exp: i32) -> Self {
+        self.scale_exp = scale_exp;
+        self
+    }
+
+    /// The same layout with the exponent offset the packer chooses for these values
+    /// ([`scale_exp_for`] of their largest finite magnitude).
+    pub fn fitted(self, values: &[f32]) -> Self {
+        let max_abs = values
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0f32, |m, v| m.max(v.abs()));
+        self.with_scale_exp(scale_exp_for(self.format, max_abs))
     }
 
     /// Number of logical elements.
@@ -259,10 +319,10 @@ mod tests {
     #[test]
     fn bits_per_weight() {
         assert_eq!(PackFormat::Fp8E4m3.bits_per_weight(), 8.25);
-        assert_eq!(PackFormat::Int8.bits_per_weight(), 8.5);
-        assert_eq!(PackFormat::Int6.bits_per_weight(), 6.5);
-        assert_eq!(PackFormat::Int5.bits_per_weight(), 5.5);
-        assert_eq!(PackFormat::Int4.bits_per_weight(), 4.5);
+        assert_eq!(PackFormat::Int8.bits_per_weight(), 8.25);
+        assert_eq!(PackFormat::Int6.bits_per_weight(), 6.25);
+        assert_eq!(PackFormat::Int5.bits_per_weight(), 5.25);
+        assert_eq!(PackFormat::Int4.bits_per_weight(), 4.25);
         assert_eq!(PackFormat::Mxfp4.bits_per_weight(), 4.25);
         for format in PackFormat::PACKED {
             assert_eq!(format.code_bytes_per_block() % 4, 0, "{format}");
@@ -276,16 +336,16 @@ mod tests {
         assert_eq!(layout.blocks_per_row, 4);
         assert_eq!(layout.code_row_bytes, 80);
         assert_eq!(layout.code_row_stride, 128);
-        assert_eq!(layout.scale_row_bytes, 8);
-        assert_eq!(layout.scale_row_stride, 64);
+        assert_eq!(layout.scale_row_bytes, 4);
+        assert_eq!(layout.scale_row_stride, 8);
         assert_eq!(layout.code_len(), 384);
-        assert_eq!(layout.scale_len(), 192);
+        assert_eq!(layout.scale_len(), 24);
         assert_eq!(layout.elements(), 300);
 
         let layout = Layout::new(PackFormat::Fp8E4m3, &[2, 4, 64]).unwrap();
         assert_eq!((layout.rows, layout.cols), (8, 64));
         assert_eq!(layout.code_row_stride, 64);
-        assert_eq!(layout.scale_row_stride, 64);
+        assert_eq!(layout.scale_row_stride, 8);
 
         let layout = Layout::new(PackFormat::Mxfp4, &[7]).unwrap();
         assert_eq!((layout.rows, layout.cols, layout.blocks_per_row), (1, 7, 1));
@@ -293,6 +353,35 @@ mod tests {
         assert_eq!((layout.rows, layout.cols), (1, 1));
         let layout = Layout::new(PackFormat::Int8, &[0, 32]).unwrap();
         assert_eq!(layout.packed_len(), 0);
+    }
+
+    #[test]
+    fn scale_exponent_by_hand() {
+        // int4: qmax 7. Largest magnitude 7 -> max scale 1 = 16 * 2^(-18 + 14).
+        assert_eq!(scale_exp_for(PackFormat::Int4, 7.0), -18);
+        assert_eq!(scale_exp_for(PackFormat::Int4, 13.9), -18);
+        assert_eq!(scale_exp_for(PackFormat::Int4, 14.0), -17);
+        assert_eq!(scale_exp_for(PackFormat::Int4, 6.99), -19);
+        // int8: qmax 127.
+        assert_eq!(scale_exp_for(PackFormat::Int8, 127.0), -18);
+        assert_eq!(scale_exp_for(PackFormat::Int8, 0.02), -31);
+        // No offset without an integer format or without a magnitude.
+        assert_eq!(scale_exp_for(PackFormat::Mxfp4, 3.0), 0);
+        assert_eq!(scale_exp_for(PackFormat::Fp8E4m3, 3.0), 0);
+        assert_eq!(scale_exp_for(PackFormat::Int5, 0.0), 0);
+        assert_eq!(scale_exp_for(PackFormat::Int5, f32::NAN), 0);
+        // The whole f32 range stays inside the valid offsets.
+        for value in [f32::MIN_POSITIVE, 1e-45, f32::MAX] {
+            for format in [PackFormat::Int4, PackFormat::Int8] {
+                assert!(SCALE_EXP_RANGE.contains(&scale_exp_for(format, value)));
+            }
+        }
+        let layout = Layout::new(PackFormat::Int4, &[1, 4]).unwrap();
+        assert_eq!(layout.scale_exp, 0);
+        assert_eq!(layout.fitted(&[0.5, -7.0, f32::NAN, 1.0]).scale_exp, -18);
+        assert_eq!(exponent_of(1.0), 0);
+        assert_eq!(exponent_of(0.75), -1);
+        assert_eq!(exponent_of(1024.5), 10);
     }
 
     #[test]

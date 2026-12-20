@@ -1,0 +1,15 @@
+Datensicherung nach der 3-2-1-Regel
+
+Eine Datensicherung ist erst dann eine, wenn sich die Daten aus ihr wiederherstellen lassen. Diese Bedingung klingt selbstverständlich, wird aber in der Praxis am häufigsten verletzt. Die folgende Beschreibung richtet sich an kleine Büros und Haushalte und erklärt ein Verfahren, das ohne besondere Technik auskommt.
+
+Die Regel. Die 3-2-1-Regel verlangt drei Kopien der Daten, auf zwei verschiedenen Arten von Speichern, davon eine an einem anderen Ort. Die drei Kopien schützen vor dem Ausfall eines einzelnen Geräts. Die zwei Speicherarten schützen vor Fehlern, die eine ganze Bauart betreffen, etwa einer fehlerhaften Serie von Festplatten. Die Kopie an einem anderen Ort schützt vor Feuer, Wasser und Diebstahl.
+
+Vollsicherung und Zuwachs. Eine Vollsicherung kopiert alles. Sie ist einfach wiederherzustellen, braucht aber viel Platz und Zeit. Eine Zuwachssicherung kopiert nur, was sich seit der letzten Sicherung geändert hat. Sie ist schnell und klein, doch zur Wiederherstellung braucht man die letzte Vollsicherung und alle Zuwächse danach, in der richtigen Reihenfolge. Fehlt ein Glied der Kette, sind alle späteren wertlos. Üblich ist deshalb eine Vollsicherung je Woche und ein Zuwachs je Tag.
+
+Aufbewahrung. Nicht jede Sicherung muss ewig bleiben. Ein bewährtes Schema hält die täglichen Stände sieben Tage, die wöchentlichen vier Wochen und die monatlichen zwölf Monate. So lässt sich auch eine Datei zurückholen, deren Beschädigung erst nach Wochen bemerkt wird. Das ist wichtig, denn eine Sicherung, die nur den letzten Stand kennt, kopiert auch den Schaden.
+
+Prüfung. Jede Sicherung sollte mit einer Prüfsumme versehen werden. Eine Prüfsumme ist eine kurze Zahl, die aus dem Inhalt einer Datei berechnet wird. Ändert sich auch nur ein Bit, ändert sich die Zahl. Vergleicht man die Prüfsumme der Kopie mit der des Originals, weiß man, ob die Kopie unversehrt ist. Darüber hinaus gehört einmal im Vierteljahr eine Probe dazu: Man wählt zufällig einige Dateien aus, stellt sie an einem anderen Ort wieder her und öffnet sie. Erst dieser Schritt zeigt, ob das Verfahren als Ganzes funktioniert.
+
+Verschlüsselung. Die Kopie außer Haus muss verschlüsselt sein, denn sie liegt außerhalb der eigenen Kontrolle. Der Schlüssel darf nicht nur auf dem Gerät liegen, das gesichert wird. Geht dieses Gerät verloren, wäre sonst auch die Sicherung verloren. Ein Ausdruck in einem verschlossenen Umschlag an einem dritten Ort genügt.
+
+Häufige Fehler. Die Sicherung läuft, aber niemand liest die Meldungen. Die externe Platte bleibt dauerhaft angeschlossen und wird bei einem Schadprogramm mit verschlüsselt. Es werden die Programme gesichert, aber nicht die Einstellungen. Und der häufigste Fehler von allen: Die Wiederherstellung wurde nie geübt.

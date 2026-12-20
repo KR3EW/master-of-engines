@@ -19,11 +19,11 @@ use moe_format::{MistralCheckpoint, WeightFormat, WeightView};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::cache::{Header, PREAMBLE_LEN, TensorEntry, encode_preamble, plane_digest};
+use crate::cache::{Header, PREAMBLE_LEN, TensorEntry, encode_preamble, header_json, plane_digest};
 use crate::codec::{self, ScaleSearch};
 use crate::digest::{Digest, FingerprintMode};
 use crate::error::{Error, Result};
-use crate::format::{BLOCK, Layout, PackFormat, align_data};
+use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE, align_data, scale_exp_for};
 use crate::key::{CacheKey, cache_file_name};
 use crate::recipe::{Recipe, TensorClass, TensorTraits};
 use crate::report::{ErrorStats, RecipeReport, TensorReport};
@@ -254,7 +254,17 @@ impl PackPlan {
         Ok(plan)
     }
 
-    fn entry(&self, tensor: &PlannedTensor, sha256: Digest) -> TensorEntry {
+    fn entry(&self, tensor: &PlannedTensor, packed: Option<&PackedInfo>) -> TensorEntry {
+        // The exponent offset of the integer formats is known only after the weights are
+        // read. The plan reserves room for its widest text; the written header is padded.
+        let widest = match tensor.format.int_bits() {
+            Some(_) => *SCALE_EXP_RANGE.start(),
+            None => 0,
+        };
+        let (sha256, scale_exp) = match packed {
+            Some(info) => (info.sha256, info.scale_exp),
+            None => (Digest::default(), widest),
+        };
         TensorEntry {
             name: tensor.name.clone(),
             format: tensor.format,
@@ -265,13 +275,15 @@ impl PackPlan {
             scale_offset: tensor.scale_offset,
             scale_length: tensor.layout.scale_len() as u64,
             scale_row_stride: tensor.layout.scale_row_stride as u64,
+            scale_exp,
             sha256,
         }
     }
 
-    /// The header of a part. `digests` holds one checksum per tensor of the part; missing ones
-    /// are zero (the header length does not depend on their value).
-    pub fn header(&self, part: usize, part_count: usize, digests: &[Digest]) -> Header {
+    /// The header of a part. `packed` holds checksum and scale exponent per tensor of the
+    /// part. Missing ones are a zero checksum and the widest exponent, which gives the header
+    /// its planned length; the header that is written is padded with spaces to that length.
+    pub fn header(&self, part: usize, part_count: usize, packed: &[PackedInfo]) -> Header {
         let range = self
             .parts
             .get(part)
@@ -279,7 +291,7 @@ impl PackPlan {
         let tensors = self.tensors[range]
             .iter()
             .enumerate()
-            .map(|(i, t)| self.entry(t, digests.get(i).copied().unwrap_or_default()))
+            .map(|(i, t)| self.entry(t, packed.get(i)))
             .collect();
         Header {
             key_id: self.key.id(),
@@ -312,7 +324,7 @@ impl PackPlan {
             file_len: 0,
         };
         for index in 0..self.tensors.len() {
-            let mut widest = self.entry(&self.tensors[index], Digest::default());
+            let mut widest = self.entry(&self.tensors[index], None);
             widest.code_offset = u64::MAX;
             widest.scale_offset = u64::MAX;
             let entry_bound = Self::json_len(&widest)? + 1;
@@ -411,6 +423,15 @@ impl PackPlan {
     }
 }
 
+/// What is known about a tensor only after it was packed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackedInfo {
+    /// Checksum of both planes.
+    pub sha256: Digest,
+    /// Exponent offset of the block scales (0 unless the format is an integer format).
+    pub scale_exp: i32,
+}
+
 /// What [`pack_checkpoint`] produced.
 #[derive(Clone, Debug)]
 pub struct PackOutcome {
@@ -433,21 +454,32 @@ struct ChunkJob<'a, 'w> {
     measure: bool,
 }
 
-/// Packs one chunk of rows and returns its error measures `(vs_stored, vs_normative)`.
-fn pack_chunk(
-    job: &ChunkJob<'_, '_>,
-    first_row: usize,
-    codes: &mut [u8],
-    scales: &mut [u8],
-) -> Result<(ErrorStats, ErrorStats)> {
+/// The values of one chunk of rows.
+struct ChunkValues {
+    /// As stored in the checkpoint.
+    stored: Vec<f32>,
+    /// The FP8 rounding of `stored`, if the tensor has block scales and the target format is
+    /// not the vendor grid itself.
+    normative: Option<Vec<f32>>,
+    /// The FP8 block scales of the checkpoint, if any.
+    grid: Option<Vec<f32>>,
+}
+
+impl ChunkValues {
+    /// What the lossy formats approximate.
+    fn target(&self) -> &[f32] {
+        self.normative.as_deref().unwrap_or(&self.stored)
+    }
+}
+
+/// Reads `rows` rows starting at `first_row`.
+fn load_chunk(job: &ChunkJob<'_, '_>, first_row: usize, rows: usize) -> Result<ChunkValues> {
     let ChunkJob {
         weight,
         layout,
         whole,
-        search,
-        measure,
+        ..
     } = *job;
-    let rows = codes.len() / layout.code_row_stride;
     let mut stored = vec![0f32; rows * layout.cols];
     if whole {
         weight.decode_f32_into(&mut stored)?;
@@ -481,15 +513,43 @@ fn pack_chunk(
         }
         _ => None,
     };
-    let target = normative.as_deref().unwrap_or(&stored);
-    let grid_scales = grid.as_ref().map(|(grid, _)| grid.as_slice());
-    codec::encode_rows(layout, target, grid_scales, search, codes, scales)?;
+    Ok(ChunkValues {
+        stored,
+        normative,
+        grid: grid.map(|(grid, _)| grid),
+    })
+}
+
+/// Packs one chunk of rows and returns its error measures `(vs_stored, vs_normative)`.
+fn pack_chunk(
+    job: &ChunkJob<'_, '_>,
+    first_row: usize,
+    codes: &mut [u8],
+    scales: &mut [u8],
+) -> Result<(ErrorStats, ErrorStats)> {
+    let ChunkJob {
+        layout,
+        search,
+        measure,
+        ..
+    } = *job;
+    let rows = codes.len() / layout.code_row_stride;
+    let values = load_chunk(job, first_row, rows)?;
+    let (stored, target) = (&values.stored, values.target());
+    codec::encode_rows(
+        layout,
+        target,
+        values.grid.as_deref(),
+        search,
+        codes,
+        scales,
+    )?;
 
     let mut stats = (ErrorStats::default(), ErrorStats::default());
     if measure {
         let mut decoded = vec![0f32; stored.len()];
         codec::decode_rows(layout, codes, scales, &mut decoded)?;
-        stats.0.accumulate(&stored, &decoded);
+        stats.0.accumulate(stored, &decoded);
         if layout.format == PackFormat::Fp8E4m3 {
             // The vendor grid is the normative weight itself.
             stats.1.accumulate(&decoded, &decoded);
@@ -500,14 +560,110 @@ fn pack_chunk(
     Ok(stats)
 }
 
-/// Packs one tensor into freshly allocated planes.
+/// Packs one tensor into freshly allocated planes. Also returns the layout with the exponent
+/// offset that was chosen for the tensor.
 fn pack_tensor(
     weight: &WeightView<'_>,
     planned: &PlannedTensor,
     search: ScaleSearch,
     options: &PackOptions,
-) -> Result<(Vec<u8>, Vec<u8>, TensorReport)> {
-    let layout = planned.layout;
+) -> Result<(Vec<u8>, Vec<u8>, Layout, TensorReport)> {
+    let (codes, scales, layout, totals) = pack_planes(weight, planned.layout, search, options)?;
+    let report = TensorReport {
+        name: planned.name.clone(),
+        class: planned.class,
+        group: planned.group,
+        format: planned.format,
+        shape: planned.shape.clone(),
+        elements: planned.elements,
+        source_bytes: planned.source_bytes,
+        packed_bytes: layout.packed_len(),
+        vs_stored: totals.0,
+        vs_normative: totals.1,
+    };
+    Ok((codes, scales, layout, report))
+}
+
+/// The format `recipe` assigns to a weight tensor of `checkpoint`, exactly as [`PackPlan`]
+/// decides it (class from the tensor name and the layer plan, FP8 scales from the catalog).
+pub fn recipe_format(
+    checkpoint: &MistralCheckpoint,
+    recipe: &Recipe,
+    weight: &WeightView<'_>,
+) -> PackFormat {
+    let class = match classify(weight.name()) {
+        Some((key, _)) => TensorClass::of(&key, checkpoint.plan()),
+        None => TensorClass::Other,
+    };
+    recipe.format_for(&TensorTraits {
+        name: weight.name(),
+        class,
+        has_fp8_scales: matches!(weight.format(), WeightFormat::Bf16Fp8Grid { .. }),
+    })
+}
+
+/// The weights an engine computes with when a tensor of the checkpoint is held in `format`:
+/// the tensor is packed in memory exactly as [`pack_checkpoint`] packs it and decoded again.
+///
+/// [`PackFormat::Keep`] gives the normative weights: the stored values, rounded to the vendor's
+/// FP8 grid if the tensor ships with block scales. The result equals
+/// [`crate::cache::PackedTensor::decode_f32`] of a cache built with the same format and scale
+/// search, value for value. A reference implementation uses this to compute with the weights
+/// of a recipe without writing a cache.
+pub fn effective_weights(
+    weight: &WeightView<'_>,
+    format: PackFormat,
+    search: ScaleSearch,
+) -> Result<Vec<f32>> {
+    if format == PackFormat::Keep {
+        let mut values = weight.decode_f32()?;
+        if let WeightFormat::Bf16Fp8Grid { block } = weight.format()
+            && let Some(scales) = weight.scales()
+        {
+            let scales = scales.decode_f32();
+            let codes = fp8::encode_blocks(&values, &scales, block)?;
+            fp8::decode_blocks(&codes, &scales, block, &mut values)?;
+        }
+        return Ok(values);
+    }
+    let reject = |why: &str| {
+        Error::Recipe(format!(
+            "`{}` cannot be packed as {format}: {why}",
+            weight.name()
+        ))
+    };
+    match weight.format() {
+        WeightFormat::Bf16 | WeightFormat::F32 | WeightFormat::F16 => {
+            if format == PackFormat::Fp8E4m3 {
+                return Err(reject("the checkpoint has no FP8 block scales for it"));
+            }
+        }
+        WeightFormat::Bf16Fp8Grid { block } => {
+            if format == PackFormat::Fp8E4m3 && block != BLOCK {
+                return Err(reject("its FP8 scales do not cover 32 elements"));
+            }
+        }
+        _ => return Err(reject("its source format is never repacked")),
+    }
+    let layout = Layout::new(format, weight.shape())?;
+    let options = PackOptions {
+        measure: false,
+        ..PackOptions::default()
+    };
+    let (codes, scales, layout, _) = pack_planes(weight, layout, search, &options)?;
+    codec::decode_tensor(&layout, &codes, &scales)
+}
+
+/// Code plane, scale plane, final layout and the error measures `(vs_stored, vs_normative)`.
+type PackedPlanes = (Vec<u8>, Vec<u8>, Layout, (ErrorStats, ErrorStats));
+
+/// Packs one tensor into freshly allocated planes.
+fn pack_planes(
+    weight: &WeightView<'_>,
+    mut layout: Layout,
+    search: ScaleSearch,
+    options: &PackOptions,
+) -> Result<PackedPlanes> {
     let mut codes = vec![0u8; layout.code_len()];
     let mut scales = vec![0u8; layout.scale_len()];
     let mut totals = (ErrorStats::default(), ErrorStats::default());
@@ -519,6 +675,29 @@ fn pack_tensor(
         } else {
             (options.chunk_elements / layout.cols).clamp(1, layout.rows)
         };
+        if layout.format.int_bits().is_some() {
+            // First pass: the largest magnitude of the target fixes the exponent offset of
+            // the block scales of the whole tensor.
+            let job = ChunkJob {
+                weight,
+                layout: &layout,
+                whole,
+                search,
+                measure: false,
+            };
+            let starts: Vec<usize> = (0..layout.rows).step_by(rows_per_chunk).collect();
+            let maxima: Vec<f32> = starts
+                .par_iter()
+                .map(|&first| {
+                    let rows = rows_per_chunk.min(layout.rows - first);
+                    let values = load_chunk(&job, first, rows)?;
+                    let finite = values.target().iter().filter(|v| v.is_finite());
+                    Ok(finite.fold(0f32, |m, v| m.max(v.abs())))
+                })
+                .collect::<Result<_>>()?;
+            let max_abs = maxima.iter().fold(0f32, |m, &v| m.max(v));
+            layout = layout.with_scale_exp(scale_exp_for(layout.format, max_abs));
+        }
         let job = ChunkJob {
             weight,
             layout: &layout,
@@ -538,19 +717,7 @@ fn pack_tensor(
             totals.1.merge(vs_normative);
         }
     }
-    let report = TensorReport {
-        name: planned.name.clone(),
-        class: planned.class,
-        group: planned.group,
-        format: planned.format,
-        shape: planned.shape.clone(),
-        elements: planned.elements,
-        source_bytes: planned.source_bytes,
-        packed_bytes: layout.packed_len(),
-        vs_stored: totals.0,
-        vs_normative: totals.1,
-    };
-    Ok((codes, scales, report))
+    Ok((codes, scales, layout, totals))
 }
 
 struct PartWriter<'a> {
@@ -607,20 +774,22 @@ fn write_part(
     let mut digests = Vec::with_capacity(geometry.count);
     for planned in &plan.tensors[geometry.first..geometry.first + geometry.count] {
         let weight = WeightView::new(checkpoint.catalog(), &planned.name)?;
-        let (codes, scales, report) =
+        let (codes, scales, layout, report) =
             pack_tensor(&weight, planned, plan.recipe.scale_search, options)?;
         writer.pad_to(geometry.data_offset + planned.code_offset)?;
         writer.write(&codes)?;
         writer.pad_to(geometry.data_offset + planned.scale_offset)?;
         writer.write(&scales)?;
-        digests.push(plane_digest(&codes, &scales));
+        digests.push(PackedInfo {
+            sha256: plane_digest(&codes, &scales),
+            scale_exp: layout.scale_exp,
+        });
         reports.push(report);
     }
     writer.pad_to(geometry.file_len)?;
 
     let header = plan.header(part, plan.parts.len(), &digests);
-    let json = serde_json::to_vec(&header)
-        .map_err(|e| Error::Codec(format!("cannot serialise the cache header: {e}")))?;
+    let json = header_json(&header, geometry.header_len as usize)?;
     if json.len() as u64 != geometry.header_len {
         return Err(Error::Codec(
             "internal error: cache header changed its length".to_string(),

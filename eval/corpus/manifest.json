@@ -1,0 +1,659 @@
+{
+  "format": "moe-eval-corpus",
+  "version": 1,
+  "name": "moe-eval-corpus",
+  "revision": "2026-12-20",
+  "license": "CC0-1.0",
+  "sets": {
+    "full": {
+      "files": 48,
+      "bytes": 195710,
+      "words": 29935,
+      "sha256": "8e94c65c511f2290b4cccbde3de552117a54906a61ac613133d870d62cce5dfc"
+    },
+    "small": {
+      "files": 12,
+      "bytes": 36781,
+      "words": 5438,
+      "sha256": "f0918485c6fd22d37653943edbbaf2cecc5ba1bd7a23be072dfc2410e2b7d2bc"
+    }
+  },
+  "files": [
+    {
+      "id": "chat/01-reiseplanung",
+      "path": "chat/01-reiseplanung.chat.json",
+      "category": "chat",
+      "language": "de",
+      "format": "chat",
+      "bytes": 3247,
+      "words": 448,
+      "sha256": "c95daf92982500f464251751e3cc63848e647616214dcab5eba5fcd7dc292217",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "chat/02-debugging",
+      "path": "chat/02-debugging.chat.json",
+      "category": "chat",
+      "language": "en",
+      "format": "chat",
+      "bytes": 3440,
+      "words": 502,
+      "sha256": "a3ab46143753b6edcb64938285cb946022b5e213cc3c8dab9b5dac3d664d958c",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "chat/03-rezept-umrechnen",
+      "path": "chat/03-rezept-umrechnen.chat.json",
+      "category": "chat",
+      "language": "de",
+      "format": "chat",
+      "bytes": 3284,
+      "words": 502,
+      "sha256": "3bc95d8f9285e64ee26d3280c70dec8b5afcb5a15171385d11662ef997b73034",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "chat/04-support-return",
+      "path": "chat/04-support-return.chat.json",
+      "category": "chat",
+      "language": "en",
+      "format": "chat",
+      "bytes": 3273,
+      "words": 447,
+      "sha256": "da884a7a3f251d346439eae77402cbf7a0a0b7e712cad4dd348f6427056985b0",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "chat/05-nachhilfe",
+      "path": "chat/05-nachhilfe.chat.json",
+      "category": "chat",
+      "language": "de",
+      "format": "chat",
+      "bytes": 2880,
+      "words": 444,
+      "sha256": "5d90836d28dd27ed5173ef168c268bfdb60f93c40fb4422943fd2091a00b6c70",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "code/01-ring-buffer",
+      "path": "code/01-ring-buffer.rs",
+      "category": "code",
+      "language": "en",
+      "format": "rust",
+      "bytes": 3449,
+      "words": 390,
+      "sha256": "6fb408ab6405f9a318f2c5512f8f15aaa4bab58c966958c61b748e36f5732fbe",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "code/02-config-parser",
+      "path": "code/02-config-parser.rs",
+      "category": "code",
+      "language": "en",
+      "format": "rust",
+      "bytes": 4494,
+      "words": 477,
+      "sha256": "eae5e0446a0eb8a49d3f9ca165df531ef9501809e73c9dd6e9ababed2bb23541",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "code/03-inventory",
+      "path": "code/03-inventory.py",
+      "category": "code",
+      "language": "en",
+      "format": "python",
+      "bytes": 3920,
+      "words": 394,
+      "sha256": "f6b350435aaeeee8c67e87eb022ef828db4acd73ea819f2cb59709563e4cfc5b",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "code/04-running-stats",
+      "path": "code/04-running-stats.py",
+      "category": "code",
+      "language": "en",
+      "format": "python",
+      "bytes": 3764,
+      "words": 415,
+      "sha256": "2cd2bc4f5f8c737e956a2183ea5e5705aa36a87243aa285c376491be4f7c55fc",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "code/05-linked-list",
+      "path": "code/05-linked-list.c",
+      "category": "code",
+      "language": "en",
+      "format": "c",
+      "bytes": 3376,
+      "words": 461,
+      "sha256": "c559a1edec14eb6124fc887148705344fed43c31ad22414012645f3d95ba8e5c",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "code/06-word-count",
+      "path": "code/06-word-count.c",
+      "category": "code",
+      "language": "en",
+      "format": "c",
+      "bytes": 2461,
+      "words": 337,
+      "sha256": "79a53c670a4a071da9b9d437f911a560421364ac656dcd711cd4fa625d47959b",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "code/07-event-emitter",
+      "path": "code/07-event-emitter.ts",
+      "category": "code",
+      "language": "en",
+      "format": "typescript",
+      "bytes": 3080,
+      "words": 380,
+      "sha256": "b25a0017200ccf6d3efd3f767aa7c91a49be03bdd791a13305583bfa263e4346",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "code/08-form-validation",
+      "path": "code/08-form-validation.ts",
+      "category": "code",
+      "language": "en",
+      "format": "typescript",
+      "bytes": 3571,
+      "words": 516,
+      "sha256": "9365e515201c82f0322299d29ecd37c51030c31a5cacb094f495f6e243fdf052",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "long/01-muehle",
+      "path": "long/01-muehle.txt",
+      "category": "long",
+      "language": "de",
+      "format": "text",
+      "bytes": 8763,
+      "words": 1437,
+      "sha256": "0fc0ebc077bfff366a8a7d509b676c130c82baeb8d69f69f15d44f1486fdab2a",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "long/02-logbook",
+      "path": "long/02-logbook.txt",
+      "category": "long",
+      "language": "en",
+      "format": "text",
+      "bytes": 24395,
+      "words": 4390,
+      "sha256": "04f8bcb28cf7e5bb6f22a0cb66b9b7308561ead239979694933bf4b1e155b91c",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "long/03-inventar",
+      "path": "long/03-inventar.md",
+      "category": "long",
+      "language": "de",
+      "format": "markdown",
+      "bytes": 27368,
+      "words": 4064,
+      "sha256": "cd8ebc4ada8503a6353e65286a784b9a718bfe26cdbad2e068788ed4b64e0b3f",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "mixed/01-kickoff-mail",
+      "path": "mixed/01-kickoff-mail.txt",
+      "category": "mixed",
+      "language": "mixed",
+      "format": "text",
+      "bytes": 3123,
+      "words": 499,
+      "sha256": "2fa7bc0fc863413122f74365d9567f108a454d36a4037e89b0c310df5a3b9efa",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "mixed/02-glossar",
+      "path": "mixed/02-glossar.txt",
+      "category": "mixed",
+      "language": "mixed",
+      "format": "text",
+      "bytes": 3128,
+      "words": 449,
+      "sha256": "ce2033137acadaa862e57a9b815511a399801bae729034ec3397ea7a9d5649a7",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "mixed/03-phrasebook",
+      "path": "mixed/03-phrasebook.txt",
+      "category": "mixed",
+      "language": "mixed",
+      "format": "text",
+      "bytes": 3249,
+      "words": 526,
+      "sha256": "bc8a1b4b331337e103817baba62902a55ed269ea3eca34e3c6e9c6751f6f8c36",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "mixed/04-readme-brotkasten",
+      "path": "mixed/04-readme-brotkasten.txt",
+      "category": "mixed",
+      "language": "mixed",
+      "format": "text",
+      "bytes": 2968,
+      "words": 480,
+      "sha256": "1aab5601e98dbedd850d320bc719620b63ee12a1f965e51d5a03d816dceac0c5",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "numbers/01-alltagsrechnen",
+      "path": "numbers/01-alltagsrechnen.txt",
+      "category": "numbers",
+      "language": "de",
+      "format": "text",
+      "bytes": 2585,
+      "words": 465,
+      "sha256": "18231610cc8e123e9150ae2cfdde44e295e196ac39467f1e4b6297566396bd2b",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "numbers/02-conversions",
+      "path": "numbers/02-conversions.txt",
+      "category": "numbers",
+      "language": "en",
+      "format": "text",
+      "bytes": 2649,
+      "words": 597,
+      "sha256": "4415f4c7dc8c28d9fdd0676354d9e278ad9e5235bb34c052751981d25b313cea",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "numbers/03-kassenbericht",
+      "path": "numbers/03-kassenbericht.txt",
+      "category": "numbers",
+      "language": "de",
+      "format": "text",
+      "bytes": 3042,
+      "words": 428,
+      "sha256": "3cc9dc8bc85c41742b76d6eba8ed72c8a8c220331c54edef9822346840086637",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "numbers/04-sequences",
+      "path": "numbers/04-sequences.txt",
+      "category": "numbers",
+      "language": "en",
+      "format": "text",
+      "bytes": 2971,
+      "words": 625,
+      "sha256": "a937a03cf3329c3e47e925bd963b548dd601bf483344d8a09cf234ebb5a04450",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-de/01-faehre",
+      "path": "prose-de/01-faehre.txt",
+      "category": "prose-de",
+      "language": "de",
+      "format": "text",
+      "bytes": 2418,
+      "words": 401,
+      "sha256": "d8448f111eaa2b5b084815955847f77c8c46a074b34513cff44f6e05defb48d4",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "prose-de/02-werkstatt",
+      "path": "prose-de/02-werkstatt.txt",
+      "category": "prose-de",
+      "language": "de",
+      "format": "text",
+      "bytes": 2473,
+      "words": 405,
+      "sha256": "1e3d606f9f43072aff59ab92bad273f75fd9b43ef49a65681c828a744a8f95c3",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-de/03-brief",
+      "path": "prose-de/03-brief.txt",
+      "category": "prose-de",
+      "language": "de",
+      "format": "text",
+      "bytes": 2322,
+      "words": 389,
+      "sha256": "8e9955c8e70381c369b03bf8154df1d346d837ecc3d98a3d4eef666b7780756e",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-de/04-stadtrat",
+      "path": "prose-de/04-stadtrat.txt",
+      "category": "prose-de",
+      "language": "de",
+      "format": "text",
+      "bytes": 2551,
+      "words": 383,
+      "sha256": "7c7e8938dfb0a225686c3d8997d1f438812f09571ff41bfcc99a1564f8cdf86b",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-de/05-gedanken",
+      "path": "prose-de/05-gedanken.txt",
+      "category": "prose-de",
+      "language": "de",
+      "format": "text",
+      "bytes": 2494,
+      "words": 403,
+      "sha256": "fd8a42da156b5aaff9adc232abe3d3316f4546a0230ab39a1c3d1a69ce4a3f77",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-en/01-lighthouse",
+      "path": "prose-en/01-lighthouse.txt",
+      "category": "prose-en",
+      "language": "en",
+      "format": "text",
+      "bytes": 2461,
+      "words": 457,
+      "sha256": "fd83aedf8949bddc702a3ed9a5a466296794ae6566a863d37b65b7c4a9ce5d67",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "prose-en/02-market",
+      "path": "prose-en/02-market.txt",
+      "category": "prose-en",
+      "language": "en",
+      "format": "text",
+      "bytes": 2396,
+      "words": 437,
+      "sha256": "d629b6b2d697dd118a511d4302a874aa495132490d80de7867a71ed124db0f47",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-en/03-essay-maps",
+      "path": "prose-en/03-essay-maps.txt",
+      "category": "prose-en",
+      "language": "en",
+      "format": "text",
+      "bytes": 2331,
+      "words": 447,
+      "sha256": "cc42a5ceb8c01f6dd34ffb5c2bd8cd79cfb31389c2b91994ce044d35f2189d3a",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-en/04-report-flood",
+      "path": "prose-en/04-report-flood.txt",
+      "category": "prose-en",
+      "language": "en",
+      "format": "text",
+      "bytes": 2454,
+      "words": 442,
+      "sha256": "5aa4638ea441e8970bd9455bcb9b2b27a76072cb3b0f8145fd060ea2431e36ca",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "prose-en/05-kitchen",
+      "path": "prose-en/05-kitchen.txt",
+      "category": "prose-en",
+      "language": "en",
+      "format": "text",
+      "bytes": 2300,
+      "words": 446,
+      "sha256": "5cf8c02fdbd9d07f9b05c23057aa0a38bb9e996a5bc88bc2f00aa10ba38940bc",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "structured/01-weather-export",
+      "path": "structured/01-weather-export.json",
+      "category": "structured",
+      "language": "en",
+      "format": "json",
+      "bytes": 3313,
+      "words": 332,
+      "sha256": "59026ceec830d8457efc88902911f7ace8a0d70ae83629ade430b407a0cb0b11",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "structured/02-tool-calls",
+      "path": "structured/02-tool-calls.json",
+      "category": "structured",
+      "language": "en",
+      "format": "json",
+      "bytes": 4198,
+      "words": 434,
+      "sha256": "c7d05611e6fca3c2a2012bc17a0156f49dea99188dd5652bce6f8db6b8e2e557",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "structured/03-service-log",
+      "path": "structured/03-service-log.jsonl",
+      "category": "structured",
+      "language": "en",
+      "format": "jsonl",
+      "bytes": 4172,
+      "words": 28,
+      "sha256": "770303c0696d27d6592f6ee823d0e2cded586991fb3076df64b259ca54f6e729",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "structured/04-loan-schema",
+      "path": "structured/04-loan-schema.json",
+      "category": "structured",
+      "language": "en",
+      "format": "json",
+      "bytes": 3850,
+      "words": 352,
+      "sha256": "9958dec0baca98d69aff9583c473d5351ef1e5bee711101851c99a15e75eb544",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "tables/01-lastenraeder",
+      "path": "tables/01-lastenraeder.md",
+      "category": "tables",
+      "language": "de",
+      "format": "markdown",
+      "bytes": 2539,
+      "words": 536,
+      "sha256": "8e9f66a51a0d8e3197710adc37e068a2718fdc8f975b933aa9cf529e67c9c656",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "tables/02-release-notes",
+      "path": "tables/02-release-notes.md",
+      "category": "tables",
+      "language": "en",
+      "format": "markdown",
+      "bytes": 2967,
+      "words": 565,
+      "sha256": "d44f85ebd93cfb696d33dd099e69ad33d66db90ce734acce2c7b48cc51250324",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "tables/03-haushaltsplan",
+      "path": "tables/03-haushaltsplan.md",
+      "category": "tables",
+      "language": "de",
+      "format": "markdown",
+      "bytes": 2939,
+      "words": 520,
+      "sha256": "26bfa621e06c5009cdc08f924159c0b129ef05ea23bac408cb2ee08b7ec1a97e",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "tables/04-on-call-rota",
+      "path": "tables/04-on-call-rota.md",
+      "category": "tables",
+      "language": "en",
+      "format": "markdown",
+      "bytes": 2771,
+      "words": 579,
+      "sha256": "eee6e828382f3cd525364dc654df21c4b608fddcad40e9afe8205d6bdec2c420",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "technical/01-waermepumpe",
+      "path": "technical/01-waermepumpe.txt",
+      "category": "technical",
+      "language": "de",
+      "format": "text",
+      "bytes": 2837,
+      "words": 414,
+      "sha256": "0af04b8a92a784c51fb8346f726e626705c5828a31aa05799884e4aff8071083",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "technical/02-datensicherung",
+      "path": "technical/02-datensicherung.txt",
+      "category": "technical",
+      "language": "de",
+      "format": "text",
+      "bytes": 2832,
+      "words": 412,
+      "sha256": "94b68f99b230090c66172261f0b01f2f0c4155b168cc66128e27e030f9872f64",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "technical/03-messunsicherheit",
+      "path": "technical/03-messunsicherheit.txt",
+      "category": "technical",
+      "language": "de",
+      "format": "text",
+      "bytes": 2881,
+      "words": 421,
+      "sha256": "95348af8629f4bfdf571b79f2f021c540f5400c7dbfe91aae1969421984ef223",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "technical/04-caching",
+      "path": "technical/04-caching.txt",
+      "category": "technical",
+      "language": "en",
+      "format": "text",
+      "bytes": 2564,
+      "words": 498,
+      "sha256": "32678fca694c38f57f5823157e7e7878e3d0216d9cf1261b2ff7003b8af0d4f9",
+      "sets": [
+        "small",
+        "full"
+      ]
+    },
+    {
+      "id": "technical/05-sourdough",
+      "path": "technical/05-sourdough.txt",
+      "category": "technical",
+      "language": "en",
+      "format": "text",
+      "bytes": 2609,
+      "words": 480,
+      "sha256": "78521c598bef15480932c6aa36a2487b10ef175a4f8c163c7c9cd8871f887788",
+      "sets": [
+        "full"
+      ]
+    },
+    {
+      "id": "technical/06-bicycle-gears",
+      "path": "technical/06-bicycle-gears.txt",
+      "category": "technical",
+      "language": "en",
+      "format": "text",
+      "bytes": 2558,
+      "words": 481,
+      "sha256": "f2e5afd5ba30e6b1cf5dc995a87d002532da64675dee81e32df245007ae8e1f1",
+      "sets": [
+        "full"
+      ]
+    }
+  ]
+}

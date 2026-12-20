@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Tests for build_site.py. Standard library only.
+
+Run from the repository root:
+
+    python3 -m unittest discover -s leaderboard/tools/tests -t leaderboard/tools
+
+The result files used here are the synthetic examples of examples.py, placed into a
+temporary results tree. None of them is a measurement.
+"""
+
+import contextlib
+import copy
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from html.parser import HTMLParser
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.dirname(HERE)
+for entry in (TOOLS, HERE):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+import build_site  # noqa: E402
+import examples  # noqa: E402
+import validate  # noqa: E402
+
+NOW_TEXT = "2026-12-21T12:00:00Z"
+VOID = {"meta", "br", "link", "img", "input", "hr"}
+
+
+class Page(HTMLParser):
+    """Collects what the tests ask about: tags, nesting, and which table holds which row."""
+
+    def __init__(self):
+        HTMLParser.__init__(self, convert_charrefs=True)
+        self.stack = []
+        self.tags = []
+        self.attributes = []
+        self.errors = []
+        self.rows = {}  # result id -> category of the enclosing table
+        self.row_text = {}  # result id -> text of the row
+        self.sections = {}  # result id -> ids of the enclosing sections
+        self.headings = []
+        self.text = []
+        self._category = None
+        self._row = None
+        self._heading = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        self.tags.append(tag)
+        self.attributes.append((tag, attrs))
+        if tag not in VOID:
+            self.stack.append((tag, attrs))
+        if tag == "table":
+            self._category = attrs.get("data-category")
+        if tag == "tr" and "id" in attrs:
+            self._row = attrs["id"][2:]
+            self.rows[self._row] = self._category
+            self.row_text[self._row] = ""
+            self.sections[self._row] = [a.get("id") for t, a in self.stack if t == "section"]
+        if tag in ("h2", "h3", "h4"):
+            self._heading = ""
+
+    def handle_endtag(self, tag):
+        if tag in VOID:
+            return
+        if not self.stack or self.stack[-1][0] != tag:
+            self.errors.append("unexpected </%s>" % tag)
+            return
+        self.stack.pop()
+        if tag == "table":
+            self._category = None
+        if tag == "tr":
+            self._row = None
+        if tag in ("h2", "h3", "h4") and self._heading is not None:
+            self.headings.append((tag, self._heading))
+            self._heading = None
+
+    def handle_data(self, data):
+        self.text.append(data)
+        if self._row is not None:
+            self.row_text[self._row] += " " + data
+        if self._heading is not None:
+            self._heading += data
+
+
+def parse(page_text):
+    page = Page()
+    page.feed(page_text)
+    page.close()
+    return page
+
+
+def variant(build, account="example-user", state="submitted", class_id=None, engine_hash=None, mutate=None):
+    """An example document with another submitter, state or hardware class, made consistent again."""
+    document = build()
+    document["submission"]["github"] = account
+    document["submission"]["state"] = state
+    if class_id is not None:
+        document["hardware"]["class_id"] = class_id
+    if engine_hash is not None:
+        document["engine"]["binary_sha256"] = examples.fake_sha256(engine_hash)
+    if mutate is not None:
+        mutate(document)
+    return examples.finalise(document)
+
+
+class SiteCase(unittest.TestCase):
+    def setUp(self):
+        self.repo = tempfile.mkdtemp(prefix="moe-site-test-")
+        self.out = os.path.join(self.repo, "site")
+        os.makedirs(os.path.join(self.repo, "leaderboard", "results"))
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def add(self, document, relative=None, raw=None):
+        relative = relative or validate.expected_relative_path(document)
+        target = os.path.join(self.repo, *relative.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(raw if raw is not None else examples.to_text(document))
+        return document["result_id"] if document is not None else None
+
+    def build(self):
+        """Runs the command line in-process. Returns (exit status, stdout, page text or None)."""
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                status = build_site.main(["--repo", self.repo, "--out", self.out, "--now", NOW_TEXT])
+            except SystemExit as stop:  # argparse
+                status = stop.code
+        page_path = os.path.join(self.out, "index.html")
+        page_text = None
+        if os.path.exists(page_path):
+            with open(page_path, encoding="utf-8") as handle:
+                page_text = handle.read()
+        return status, stream.getvalue(), page_text
+
+
+class EmptyTree(SiteCase):
+    def test_page_without_results_says_so(self):
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        page = parse(page_text)
+        self.assertEqual(page.errors, [])
+        self.assertEqual(page.stack, [])
+        self.assertEqual(page.rows, {})
+        self.assertIn("No results yet.", " ".join(page.text))
+        self.assertNotIn("table", page.tags)
+        self.assertEqual(os.listdir(self.out), ["index.html"])
+
+    def test_the_repository_itself_builds(self):
+        # The real tree of this repository (empty at the time of writing) must always build.
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
+            status = build_site.main(["--out", self.out])
+        self.assertEqual(status, 0, stream.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "index.html")))
+
+    def test_missing_results_directory_is_a_usage_error(self):
+        shutil.rmtree(os.path.join(self.repo, "leaderboard"))
+        status, _, page_text = self.build()
+        self.assertEqual(status, 2)
+        self.assertIsNone(page_text)
+
+
+class Tables(SiteCase):
+    def fill(self):
+        """A tree with every category. Returns {label: result id}."""
+        ids = {}
+        # A class with three accounts: the normal tables.
+        ids["confirmed"] = self.add(variant(examples.base_document, "account-a", "confirmed", engine_hash="a"))
+        ids["reproduced"] = self.add(variant(examples.base_document, "account-b", "reproduced-1", engine_hash="b"))
+        ids["submitted"] = self.add(variant(examples.base_document, "account-c", "submitted", engine_hash="c"))
+        ids["exact"] = self.add(variant(examples.exact_document, "account-c", "submitted", engine_hash="d"))
+        ids["disputed"] = self.add(variant(examples.base_document, "account-a", "disputed", engine_hash="e"))
+        ids["withdrawn"] = self.add(variant(examples.base_document, "account-b", "withdrawn", engine_hash="f"))
+        # Accuracy not measured: its own table, whatever the state.
+        ids["unmeasured"] = self.add(variant(examples.not_measured_document, "account-a", engine_hash="g"))
+        ids["unmeasured-reproduced"] = self.add(
+            variant(examples.not_measured_document, "account-b", "reproduced-1", engine_hash="h")
+        )
+        # A class with a single account: its own table.
+        ids["single"] = self.add(
+            variant(examples.base_document, "lonely-owner", class_id="rare-chip-512g", engine_hash="i")
+        )
+        ids["single-unmeasured"] = self.add(
+            variant(examples.not_measured_document, "lonely-owner", class_id="rare-chip-512g", engine_hash="j")
+        )
+        # A second model in the shared class.
+
+        def other_model(document):
+            document["model"]["name"] = "second-model"
+            document["model"]["files"][0]["sha256"] = examples.fake_sha256("second-model-file")
+
+        ids["second-model"] = self.add(
+            variant(examples.base_document, "account-a", engine_hash="k", mutate=other_model)
+        )
+        self.assertEqual(len(set(ids.values())), len(ids))
+        return ids
+
+    def test_every_result_lands_in_the_table_of_its_category(self):
+        ids = self.fill()
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        page = parse(page_text)
+        self.assertEqual(page.errors, [])
+        self.assertEqual(page.stack, [])
+        expected = {
+            "confirmed": "confirmed",
+            "reproduced": "reproduced-1",
+            "submitted": "submitted",
+            "exact": "submitted",
+            "disputed": "disputed",
+            "unmeasured": "not-measured",
+            "unmeasured-reproduced": "not-measured",
+            "single": "single-device",
+            "single-unmeasured": "not-measured",
+            "second-model": "submitted",
+        }
+        for label, category in expected.items():
+            self.assertEqual(page.rows.get(ids[label]), category, label)
+        # Withdrawn results are counted and not shown.
+        self.assertNotIn(ids["withdrawn"], page.rows)
+        self.assertEqual(len(page.rows), len(expected))
+        self.assertIn("1 withdrawn", " ".join(page.text))
+        self.assertIn("10 result files shown", " ".join(page.text))
+        # Every table belongs to a known category.
+        for tag, attrs in page.attributes:
+            if tag == "table":
+                self.assertIn(attrs.get("data-category"), build_site.CATEGORY_NAMES)
+
+    def test_tables_are_grouped_by_model_and_hardware_class(self):
+        ids = self.fill()
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        self.assertEqual(page.sections[ids["confirmed"]], ["m-example-model", "m-example-model-c-example-chip-64g"])
+        self.assertEqual(page.sections[ids["single"]], ["m-example-model", "m-example-model-c-rare-chip-512g"])
+        self.assertEqual(page.sections[ids["second-model"]], ["m-second-model", "m-second-model-c-example-chip-64g"])
+        self.assertEqual([text for tag, text in page.headings if tag == "h2"][:2], ["example-model", "second-model"])
+        headings = [text for tag, text in page.headings if tag == "h4"]
+        for heading in ("Confirmed", "Reproduced once", "Submitted, not independently confirmed", "Single device",
+                        "Accuracy not measured", "Disputed"):
+            self.assertIn(heading, headings)
+        # Within one class the categories keep the order of the page.
+        first_class = headings[: headings.index("Disputed") + 1]
+        self.assertEqual(
+            first_class,
+            ["Confirmed", "Reproduced once", "Submitted, not independently confirmed", "Accuracy not measured",
+             "Disputed"],
+        )
+
+    def test_every_row_shows_tier_switches_and_accuracy(self):
+        ids = self.fill()
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        fast = " ".join(page.row_text[ids["confirmed"]].split())
+        self.assertIn("fast", fast)
+        for switch in ("trunk-precision-recipe : example-w8", "draft-experts : 6 of 10", "prefill-precision : 8 bit",
+                       "decode-precision : 4 bit", "head-approximation : two-stage, 512 candidates"):
+            self.assertIn(switch, fast)
+        # Reading path and generating path, as in the example file.
+        self.assertIn("KLD 0.0123", fast)
+        self.assertIn("top-1 97.50 %", fast)
+        self.assertIn("KLD 0.0456", fast)
+        self.assertIn("top-1 94.25 %", fast)
+        self.assertIn("32768 positions", fast)
+        self.assertIn("8192 positions", fast)
+        # Median, range and number of runs of a speed scenario.
+        self.assertIn("9.8 tok/s", fast)
+        self.assertIn("9.7 to 9.9, 5 runs", fast)
+        self.assertIn("800 ms", fast)
+        self.assertIn("confirmed", fast)
+        self.assertIn("account-a", fast)
+        self.assertIn("output hash over token ids", fast)
+
+        exact = " ".join(page.row_text[ids["exact"]].split())
+        self.assertIn("exact", exact)
+        self.assertIn("none", exact)
+        self.assertIn("KLD 0.00002", exact)
+
+        unmeasured = " ".join(page.row_text[ids["unmeasured"]].split())
+        self.assertEqual(unmeasured.count("not measured"), 2)
+        self.assertIn("undeclared : unknown", unmeasured)
+        self.assertIn("throttling unknown", unmeasured)
+        self.assertIn("output hash over text", unmeasured)
+        self.assertIn("not run", unmeasured)  # the minimal example has no ttft-chat
+        self.assertIn("other engine, adapter example-engine", unmeasured)
+
+        single = " ".join(page.row_text[ids["single-unmeasured"]].split())
+        self.assertIn("single device", single)
+
+    def test_rows_are_sorted_by_long_generation_fastest_first(self):
+        def faster(document):
+            document["scenarios"][1]["runs"] = [19.8, 19.9, 19.7, 19.9, 19.8]
+
+        slow = self.add(variant(examples.base_document, "account-a", engine_hash="slow"))
+        fast = self.add(variant(examples.base_document, "account-b", engine_hash="fast", mutate=faster))
+        _, _, page_text = self.build()
+        self.assertLess(page_text.index("r-" + fast), page_text.index("r-" + slow))
+
+    def test_noisy_scenarios_are_marked(self):
+        def noisy(document):
+            document["scenarios"][0]["runs"] = [10.0, 12.0, 8.0, 11.0, 9.0]
+
+        calm = self.add(variant(examples.base_document, "account-a", engine_hash="calm"))
+        loud = self.add(variant(examples.base_document, "account-b", engine_hash="loud", mutate=noisy))
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        self.assertIn("noisy", page.row_text[loud])
+        self.assertNotIn("noisy", page.row_text[calm])
+
+    def test_a_class_stops_being_a_single_device_with_a_second_account(self):
+        first = self.add(variant(examples.base_document, "account-a", engine_hash="one"))
+        _, _, page_text = self.build()
+        self.assertEqual(parse(page_text).rows[first], "single-device")
+        second = self.add(variant(examples.base_document, "account-b", engine_hash="two"))
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        self.assertEqual(page.rows[first], "submitted")
+        self.assertEqual(page.rows[second], "submitted")
+        # The same account in another spelling is still one account.
+        shutil.rmtree(os.path.join(self.repo, "leaderboard", "results"))
+        os.makedirs(os.path.join(self.repo, "leaderboard", "results"))
+        first = self.add(variant(examples.base_document, "account-a", engine_hash="one"))
+        self.add(variant(examples.base_document, "Account-A", engine_hash="three"))
+        _, _, page_text = self.build()
+        self.assertEqual(parse(page_text).rows[first], "single-device")
+
+    def test_the_page_is_deterministic(self):
+        self.fill()
+        _, _, first = self.build()
+        _, _, second = self.build()
+        self.assertEqual(first, second)
+
+
+class PlainPage(SiteCase):
+    def test_no_script_and_no_external_resource(self):
+        self.add(variant(examples.base_document, "account-a"))
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        for tag in ("script", "iframe", "img", "link", "object", "embed", "form", "input", "base"):
+            self.assertNotIn(tag, page.tags, tag)
+        for tag, attrs in page.attributes:
+            for name, value in attrs.items():
+                self.assertFalse(name.startswith("on"), name)
+                self.assertNotIn(name, ("src", "srcset", "style", "action"), tag)
+                if name == "href":
+                    self.assertTrue(
+                        value.startswith("#") or value.startswith(build_site.REPOSITORY_URL + "/")
+                        or value == build_site.REPOSITORY_URL,
+                        value,
+                    )
+        self.assertNotIn("@import", page_text)
+        self.assertNotIn("url(", page_text)
+        self.assertNotIn("javascript:", page_text.lower())
+
+    def test_light_and_dark(self):
+        _, _, page_text = self.build()
+        self.assertIn("color-scheme: light dark", page_text)
+        self.assertIn("@media (prefers-color-scheme: dark)", page_text)
+        self.assertIn('<meta name="viewport"', page_text)
+        self.assertIn('<html lang="en">', page_text)
+
+    def test_links_point_at_the_result_file(self):
+        document = variant(examples.base_document, "account-a")
+        identifier = self.add(document)
+        _, _, page_text = self.build()
+        expected = "%s/blob/main/%s" % (build_site.REPOSITORY_URL, validate.expected_relative_path(document))
+        self.assertIn('href="%s"' % expected, page_text)
+        self.assertIn(">%s</a>" % identifier, page_text)
+
+    def test_values_are_escaped(self):
+        self.assertEqual(build_site.esc('<b a="1">&\'</b>'), "&lt;b a=&quot;1&quot;&gt;&amp;&#x27;&lt;/b&gt;")
+        # Even if a value with markup got past the validator, it would not become markup.
+        document = variant(examples.base_document, "account-a")
+        document["engine"]["version"] = '"><script>alert(1)</script>'
+        document["settings"]["approximations"][0]["value"] = "<img src=x onerror=alert(1)>"
+        document["submission"]["github"] = "<b>bold</b>"
+        page = parse(build_site.render([("leaderboard/results/x.json", document)]))
+        self.assertEqual(page.errors, [])
+        self.assertNotIn("script", page.tags)
+        self.assertNotIn("img", page.tags)
+        self.assertNotIn("b", page.tags)
+        self.assertIn("<script>alert(1)</script>", " ".join(page.text))
+
+
+class Refusal(SiteCase):
+    def assert_refused(self, expected_text):
+        status, output, page_text = self.build()
+        self.assertEqual(status, 1, output)
+        self.assertIsNone(page_text, "a page was written although a file is invalid")
+        self.assertFalse(os.path.exists(self.out))
+        self.assertIn("FAIL", output)
+        self.assertIn(expected_text, output)
+
+    def test_every_file_is_validated_first(self):
+        good = variant(examples.base_document, "account-a")
+        self.add(good)
+        for name in sorted(examples.INVALID):
+            with self.subTest(name=name):
+                shutil.rmtree(os.path.join(self.repo, "leaderboard", "results"))
+                os.makedirs(os.path.join(self.repo, "leaderboard", "results"))
+                self.add(good)
+                bad = examples.invalid_document(name)
+                self.add(None, relative="leaderboard/results/example-chip-64g/example-model/moe/bad.json",
+                         raw=examples.to_text(bad))
+                self.assert_refused("failed 1")
+
+    def test_format_0_1_is_refused(self):
+        document = examples.base_document()
+        document["schema_version"] = "0.1"
+        self.add(None, relative=validate.expected_relative_path(examples.base_document()),
+                 raw=examples.to_text(document))
+        self.assert_refused("no longer accepted")
+
+    def test_misplaced_file_is_refused(self):
+        document = variant(examples.base_document, "account-a")
+        self.add(document, relative="leaderboard/results/other-class/example-model/moe/x.json")
+        self.assert_refused("does not match the content")
+
+    def test_duplicate_identifier_is_refused(self):
+        document = variant(examples.base_document, "account-a")
+        self.add(document)
+        copy_path = validate.expected_relative_path(document).replace("/moe/", "/moe/copy/")
+        self.add(document, relative=copy_path)
+        self.assert_refused("identifier is used by another file")
+
+    def test_not_json_and_symlinks_are_refused(self):
+        self.add(None, relative="leaderboard/results/readme.txt", raw="hello\n")
+        self.assert_refused("not strict JSON")
+        os.remove(os.path.join(self.repo, "leaderboard", "results", "readme.txt"))
+        if not hasattr(os, "symlink"):
+            return
+        document = variant(examples.base_document, "account-a")
+        target = os.path.join(self.repo, "elsewhere.json")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(examples.to_text(document))
+        link = os.path.join(self.repo, *validate.expected_relative_path(document).split("/"))
+        os.makedirs(os.path.dirname(link))
+        try:
+            os.symlink(target, link)
+        except OSError:
+            return
+        self.assert_refused("symbolic links are not accepted")
+
+    def test_private_values_never_reach_the_output(self):
+        document = variant(examples.base_document, "account-a")
+        secret = "/" + "Users" + "/someone/models"
+        document["notes"] = secret
+        self.add(None, relative=validate.expected_relative_path(document), raw=examples.to_text(document))
+        status, output, page_text = self.build()
+        self.assertEqual(status, 1)
+        self.assertIsNone(page_text)
+        self.assertNotIn("someone", output)
+
+    def test_a_stale_page_is_not_touched_when_the_build_is_refused(self):
+        self.add(variant(examples.base_document, "account-a"))
+        status, _, first = self.build()
+        self.assertEqual(status, 0)
+        self.add(None, relative="leaderboard/results/broken.json", raw="{")
+        status, _, second = self.build()
+        self.assertEqual(status, 1)
+        self.assertEqual(first, second)
+
+
+class Arguments(unittest.TestCase):
+    def run_cli(self, *arguments):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return build_site.main(list(arguments))
+            except SystemExit as stop:
+                return stop.code
+
+    def test_out_is_required(self):
+        self.assertEqual(self.run_cli(), 2)
+
+    def test_now_is_checked(self):
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self.run_cli("--out", out, "--now", "yesterday"), 2)
+
+    def test_categories_cover_every_shown_state(self):
+        document = copy.deepcopy(examples.base_document())
+        for state in ("submitted", "reproduced-1", "confirmed", "disputed"):
+            document["submission"]["state"] = state
+            self.assertIn(build_site.category_of(document, set()), build_site.CATEGORY_NAMES)
+        document["submission"]["state"] = "withdrawn"
+        self.assertIsNone(build_site.category_of(document, set()))
+        with open(os.path.join(TOOLS, "..", "schema", "result-0.2.schema.json"), encoding="utf-8") as handle:
+            schema_states = json.load(handle)["properties"]["submission"]["properties"]["state"]["enum"]
+        self.assertEqual(sorted(schema_states), ["confirmed", "disputed", "reproduced-1", "submitted", "withdrawn"])
+
+
+if __name__ == "__main__":
+    unittest.main()

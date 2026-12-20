@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use moe_core::backend::MtpDraft;
+use moe_core::desc::SublayerKind;
 use moe_core::row::{validate_commit, validate_rows};
 use moe_core::{
     Backend, ConversationId, ConversationState, ModelDesc, PassOptions, PassOutput, Position, Row,
@@ -10,7 +11,9 @@ use moe_core::{
 };
 
 use crate::error::{Error, Result};
-use crate::forward::{ActivationStats, RowState, RowsView, Sink, Trace, forward_row, mtp_step};
+use crate::forward::{
+    ActivationStats, RowState, RowStats, RowsView, Sink, Trace, forward_row, mtp_step,
+};
 use crate::model::RefModel;
 
 /// The rows of the most recent pass, kept until they are committed or dropped.
@@ -31,7 +34,12 @@ pub struct RefBackend {
     pending: Option<Pending>,
     trace: Option<Trace>,
     stats: ActivationStats,
+    row_stats: Option<Vec<RowStats>>,
+    max_pending_bytes: u64,
 }
+
+/// Default of [`RefBackend::set_max_pending_bytes`]: 4 GiB.
+pub const DEFAULT_MAX_PENDING_BYTES: u64 = 4 << 30;
 
 impl RefBackend {
     /// A backend without conversations.
@@ -42,6 +50,53 @@ impl RefBackend {
             pending: None,
             trace: None,
             stats: ActivationStats::default(),
+            row_stats: None,
+            max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
+        }
+    }
+
+    /// Bytes one uncommitted row holds until its pass is committed or dropped: a private copy
+    /// of every GDP state and convolution window, its attention rows, its hidden state, and
+    /// its logits if it asks for them. About 32 MB on Mistral 5 Nano, plus 1 MiB of logits.
+    pub fn pending_row_bytes(&self, logits: bool) -> u64 {
+        let desc = self.model.desc();
+        let gdp = desc.gdp.state_len() + desc.gdp.window_len();
+        let attn = 2 * desc.attn.head_dim + desc.attn.indexer_dim;
+        let mtp = desc.mtp.as_ref().map_or(0, |mtp| {
+            2 * mtp.attn.head_dim + mtp.attn.indexer_dim + desc.dim
+        });
+        let values = gdp * desc.count(SublayerKind::Gdp)
+            + attn * desc.count(SublayerKind::Attention)
+            + mtp
+            + desc.dim
+            + if logits { desc.vocab } else { 0 };
+        values as u64 * 4
+    }
+
+    /// Upper bound for the memory the rows of one pass may hold ([`RefBackend::pending_row_bytes`]
+    /// summed over its rows). A pass above it is refused with [`Error::Limit`] before anything
+    /// is computed; the caller splits it and commits in between.
+    pub fn set_max_pending_bytes(&mut self, bytes: u64) {
+        self.max_pending_bytes = bytes;
+    }
+
+    /// The bound set by [`RefBackend::set_max_pending_bytes`].
+    pub fn max_pending_bytes(&self) -> u64 {
+        self.max_pending_bytes
+    }
+
+    /// Starts recording, for every row computed by [`Backend::forward`] from now on, which
+    /// experts it chose and which inner activations were exactly zero (dropping what was
+    /// recorded before), or stops recording. Rows of [`Backend::mtp_draft`] are not recorded.
+    pub fn set_row_stats(&mut self, on: bool) {
+        self.row_stats = on.then(Vec::new);
+    }
+
+    /// Takes the recorded rows, in the order they were computed; recording continues.
+    pub fn take_row_stats(&mut self) -> Vec<RowStats> {
+        match &mut self.row_stats {
+            Some(rows) => std::mem::take(rows),
+            None => Vec::new(),
         }
     }
 
@@ -120,11 +175,25 @@ impl Backend for RefBackend {
         let rows: Vec<Row> = requests.iter().map(|r| r.row).collect();
         validate_rows(&rows, |c| self.committed_len(c))?;
 
+        let needed: u64 = requests
+            .iter()
+            .map(|request| self.pending_row_bytes(request.logits))
+            .sum();
+        if needed > self.max_pending_bytes {
+            return Err(Error::Limit(format!(
+                "a pass of {} rows holds {needed} bytes until it is committed, the limit is {} \
+                 bytes; split the pass",
+                requests.len(),
+                self.max_pending_bytes
+            )));
+        }
+
         let RefBackend {
             model,
             conversations,
             trace,
             stats,
+            row_stats,
             ..
         } = self;
         let desc = model.desc();
@@ -143,9 +212,11 @@ impl Backend for RefBackend {
             }
             chain.reverse();
 
+            let mut row_record = RowStats::default();
             let mut sink = Sink {
                 trace: trace.as_mut(),
                 stats: &mut *stats,
+                row: row_stats.as_ref().map(|_| &mut row_record),
             };
             let gdp_before = chain.last().map_or(&committed.gdp, |parent| &parent.gdp);
             let mut state = forward_row(
@@ -194,6 +265,9 @@ impl Backend for RefBackend {
             let logits = request.logits.then(|| model.logits(&state.hidden));
             output.push_row(&state.hidden, logits.as_deref(), mtp_hidden.as_deref());
             states.push(state);
+            if let Some(rows) = row_stats {
+                rows.push(row_record);
+            }
         }
         self.pending = Some(Pending {
             rows,
@@ -206,7 +280,7 @@ impl Backend for RefBackend {
     fn commit(&mut self, selected: &[u32]) -> Result<()> {
         let pending = self.pending.take().ok_or(RowError::NoPendingPass)?;
         validate_commit(&pending.rows, selected)?;
-        for &index in selected {
+        for (order, &index) in selected.iter().enumerate() {
             let index = index as usize;
             let row = &pending.rows[index];
             let computed = &pending.states[index];
@@ -215,7 +289,14 @@ impl Backend for RefBackend {
                 .get_mut(&row.conversation)
                 .ok_or(Error::UnknownConversation(row.conversation))?;
             state.tokens.push(pending.tokens[index]);
-            state.gdp.clone_from(&computed.gdp);
+            // The GDP state is overwritten by every row; only the last committed row of a
+            // conversation needs to be copied.
+            let last_of_conversation = !selected[order + 1..]
+                .iter()
+                .any(|&later| pending.rows[later as usize].conversation == row.conversation);
+            if last_of_conversation {
+                state.gdp.clone_from(&computed.gdp);
+            }
             for (rows, new) in state.attn.iter_mut().zip(&computed.attn) {
                 rows.push(&new.k, &new.v, &new.ki);
             }
@@ -282,7 +363,11 @@ impl Backend for RefBackend {
                 "a draft needs a conversation computed with MTP context from its start".into(),
             ));
         }
-        let mut sink = Sink { trace: None, stats };
+        let mut sink = Sink {
+            trace: None,
+            stats,
+            row: None,
+        };
         let mut draft = MtpDraft::default();
         let mut rows = Vec::with_capacity(steps);
         let mut token = first_token;

@@ -1,6 +1,9 @@
 //! The `moe` command line tool.
 
+mod generate;
 mod inspect;
+mod model;
+mod serve;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -28,17 +31,33 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Answer one prompt: applies the prompt format, streams the text to stdout and prints
+    /// counters to stderr.
+    ///
+    /// Runs on the scalar CPU reference backend, which is exact and slow.
+    Generate(generate::Args),
+    /// Serve the OpenAI-compatible HTTP interface.
+    ///
+    /// Configured with the MOE_* environment variables of the server (see docs/server.md);
+    /// binds to the loopback interface unless MOE_HOST says otherwise. Stops cleanly on
+    /// SIGINT and SIGTERM.
+    Serve(serve::Args),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
-        Command::Inspect { dir, json } => inspect::run(dir, *json),
+        Command::Inspect { dir, json } => inspect::run(dir, *json).map_err(|e| e.to_string()),
+        Command::Generate(args) => generate::run(args),
+        Command::Serve(args) => serve::run(args),
     };
     match result {
         Ok(text) => {
             // A closed pipe (`moe inspect ... | head`) is not an error worth a panic.
-            let _ = writeln!(std::io::stdout(), "{}", text.trim_end());
+            // `generate` and `serve` write their own output and return nothing.
+            if !text.is_empty() {
+                let _ = writeln!(std::io::stdout(), "{}", text.trim_end());
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {

@@ -6,10 +6,13 @@ Standard library only, on purpose: the check for pull requests installs nothing.
 What is checked, in this order:
 
 1. File level: size limit, regular file, UTF-8, strict JSON (no duplicate keys, no NaN).
-2. Schema: leaderboard/schema/result-0.1.schema.json, with a small built-in validator
+2. Schema: leaderboard/schema/result-0.2.schema.json, with a small built-in validator
    that supports exactly the JSON Schema keywords the schema uses and refuses any other.
+   Files of the older format 0.1 are refused with a message that says so.
 3. Consistency: statistics match the raw runs, hashes match their inputs, the result
-   identifier matches the content, the file sits where its content says it belongs.
+   identifier matches the content, the file sits where its content says it belongs,
+   accuracy and determinism carry exactly the fields of their status and kind, and the
+   list of approximation switches is empty if and only if the tier is exact.
 4. Plausibility: values that are impossible or outside the rules.
 5. Private data: no string anywhere may look like a private network address, a home
    directory, a local host name, a MAC address, a mail address or a URL, and no key may
@@ -36,7 +39,9 @@ import subprocess
 import sys
 from collections import namedtuple
 
-SCHEMA_VERSION = "0.1"
+SCHEMA_VERSION = "0.2"
+# Older formats: the schema files stay in the repository, files in them are refused.
+RETIRED_SCHEMA_VERSIONS = ("0.1",)
 SUPPORTED_SUITE_VERSIONS = ("0.1",)
 MAX_BYTES_DEFAULT = 256 * 1024
 RESULTS_DIR = "leaderboard/results"
@@ -490,6 +495,7 @@ _UPPER_BOUND_BY_UNIT = {
     "MiB": 16.0 * 1024 * 1024,  # 16 TiB
 }
 NOISY_CV_PCT = 5.0
+ACCURACY_MEASURED_FIELDS = ("reference_tier", "reference_id", "reference_sha256", "corpus_sha256", "prefill", "decode")
 
 
 def token_ids_digest(token_ids):
@@ -514,13 +520,9 @@ def result_id_for(document):
         document["engine"]["binary_sha256"],
     ]
     parts.extend(item["sha256"] for item in document["model"]["files"])
-    parts.extend(
-        [
-            document["hardware"]["class_id"],
-            document["settings"]["tier"],
-            document["determinism"]["sequence_sha256"],
-        ]
-    )
+    parts.extend([document["hardware"]["class_id"], document["settings"]["tier"]])
+    parts.extend("%s=%s" % (item["name"], item["value"]) for item in document["settings"]["approximations"])
+    parts.extend([document["determinism"]["kind"], document["determinism"]["sequence_sha256"]])
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
@@ -643,17 +645,46 @@ def check_semantics(document, now):
         if medians["memory-peak-rss"] > limit_mib:
             fail("plausibility", "/scenarios", "peak process memory exceeds the stated total memory")
 
+    # Tier and approximation switches belong together: 'exact' means none is set, and
+    # anything else must say which ones are.
+    settings = document["settings"]
+    switches = [item["name"] for item in settings["approximations"]]
+    if len(set(switches)) != len(switches):
+        fail("plausibility", "/settings/approximations", "an approximation switch appears more than once")
+    if settings["tier"] == "exact" and switches:
+        fail("plausibility", "/settings/approximations", "tier exact can not have approximation switches")
+    if settings["tier"] != "exact" and not switches:
+        fail("plausibility", "/settings/approximations", "an empty list is only allowed with tier exact")
+
+    # Accuracy: either measured on both paths with its reference, or not measured at all.
+    accuracy = document["accuracy"]
+    if accuracy["status"] == "measured":
+        for name in ACCURACY_MEASURED_FIELDS:
+            if name not in accuracy:
+                fail("plausibility", "/accuracy/" + name, "required when accuracy is measured")
+    elif len(accuracy) > 1:
+        fail("plausibility", "/accuracy", "accuracy that is not measured must not carry values")
+
     # Deterministic run
     determinism = document["determinism"]
-    if determinism["sequence_sha256"] != token_ids_digest(determinism["token_ids"]):
-        fail("stats", "/determinism/sequence_sha256", "does not match the token ids")
+    if determinism["kind"] == "token-ids":
+        if "token_ids" not in determinism:
+            fail("plausibility", "/determinism/token_ids", "required when the kind is token-ids")
+        elif determinism["sequence_sha256"] != token_ids_digest(determinism["token_ids"]):
+            fail("stats", "/determinism/sequence_sha256", "does not match the token ids")
+    elif "token_ids" in determinism:
+        fail("plausibility", "/determinism/token_ids", "not allowed when the kind is text")
 
     # States that claim independent reproduction have preconditions.
-    if document["submission"]["state"] in ("reproduced-1", "confirmed"):
+    state = document["submission"]["state"]
+    if state == "confirmed" and accuracy["status"] != "measured":
+        fail("state", "/submission/state", "a result without measured accuracy can not be confirmed")
+    if state in ("reproduced-1", "confirmed"):
         pointer = "/submission/state"
         if not document["conditions"]["quiet"]:
             fail("state", pointer, "a session on a busy system can not be confirmed")
-        if document["conditions"]["throttled"]:
+        # 'unknown' is neither true nor false: it does not block, and it is shown.
+        if document["conditions"]["throttled"] is True:
             fail("state", pointer, "a throttled session can not be confirmed")
         for scenario in document["scenarios"]:
             if scenario["id"] in REQUIRED_SCENARIOS and scenario["cv_pct"] > NOISY_CV_PCT:
@@ -792,6 +823,13 @@ def validate_bytes(data, validator, now, relative_path=None, submission=False, e
     document, reason = load_json_strict(data)
     if reason is not None:
         return None, [Finding("file", "/", reason)]
+    if isinstance(document, dict):
+        version = document.get("schema_version")
+        if isinstance(version, str) and version in RETIRED_SCHEMA_VERSIONS:
+            return None, [
+                Finding("schema", "/schema_version", "this format version is no longer accepted; use format %s"
+                        % SCHEMA_VERSION)
+            ]
     findings = list(validator.validate(document))
     findings.extend(scan_private(document, validator.property_names))
     if any(finding.code == "schema" for finding in findings):

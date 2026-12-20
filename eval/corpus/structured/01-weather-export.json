@@ -1,0 +1,71 @@
+{
+  "export": {
+    "format_version": 3,
+    "generated_at": "2025-06-02T06:15:00Z",
+    "source": "weather-station-network",
+    "units": {"temperature": "celsius", "wind": "km/h", "pressure": "hPa", "rain": "mm"}
+  },
+  "stations": [
+    {
+      "id": "NH-01",
+      "name": "Nordhaven Harbour",
+      "position": {"lat": 54.3121, "lon": 9.8843, "elevation_m": 4},
+      "active": true,
+      "sensors": ["temperature", "wind", "pressure", "rain"],
+      "readings": [
+        {"time": "2025-06-01T00:00:00Z", "temperature": 12.4, "wind": {"speed": 18, "gust": 31, "direction": 270}, "pressure": 1009.2, "rain": 0.0},
+        {"time": "2025-06-01T06:00:00Z", "temperature": 11.8, "wind": {"speed": 22, "gust": 38, "direction": 265}, "pressure": 1007.9, "rain": 1.2},
+        {"time": "2025-06-01T12:00:00Z", "temperature": 15.1, "wind": {"speed": 27, "gust": 44, "direction": 250}, "pressure": 1005.4, "rain": 3.6},
+        {"time": "2025-06-01T18:00:00Z", "temperature": 14.0, "wind": {"speed": 20, "gust": 35, "direction": 240}, "pressure": 1006.1, "rain": 0.4}
+      ],
+      "daily": {"temperature_min": 11.8, "temperature_max": 15.1, "rain_total": 5.2, "gust_max": 44}
+    },
+    {
+      "id": "EL-02",
+      "name": "Elmsiel School",
+      "position": {"lat": 54.1007, "lon": 10.2215, "elevation_m": 37},
+      "active": true,
+      "sensors": ["temperature", "pressure", "rain"],
+      "readings": [
+        {"time": "2025-06-01T00:00:00Z", "temperature": 10.9, "wind": null, "pressure": 1010.0, "rain": 0.0},
+        {"time": "2025-06-01T06:00:00Z", "temperature": 10.2, "wind": null, "pressure": 1008.8, "rain": 0.8},
+        {"time": "2025-06-01T12:00:00Z", "temperature": 16.7, "wind": null, "pressure": 1006.0, "rain": 2.9},
+        {"time": "2025-06-01T18:00:00Z", "temperature": 15.3, "wind": null, "pressure": 1006.9, "rain": 0.0}
+      ],
+      "daily": {"temperature_min": 10.2, "temperature_max": 16.7, "rain_total": 3.7, "gust_max": null}
+    },
+    {
+      "id": "KB-03",
+      "name": "Kellbrunn Ridge",
+      "position": {"lat": 53.9450, "lon": 10.6102, "elevation_m": 212},
+      "active": false,
+      "sensors": ["temperature", "wind"],
+      "readings": [],
+      "daily": null,
+      "maintenance": {
+        "since": "2025-05-28",
+        "reason": "anemometer bearing replaced, awaiting calibration",
+        "expected_back": "2025-06-05",
+        "tickets": [4411, 4419]
+      }
+    }
+  ],
+  "summary": {
+    "stations_total": 3,
+    "stations_reporting": 2,
+    "warmest": {"station": "EL-02", "temperature": 16.7, "time": "2025-06-01T12:00:00Z"},
+    "coldest": {"station": "EL-02", "temperature": 10.2, "time": "2025-06-01T06:00:00Z"},
+    "wettest": {"station": "NH-01", "rain_total": 5.2},
+    "mean_pressure": 1007.54,
+    "warnings": [
+      {"level": "yellow", "kind": "wind", "station": "NH-01", "text": "Gusts above 40 km/h around midday."},
+      {"level": "info", "kind": "data", "station": "KB-03", "text": "No readings: station under maintenance."}
+    ]
+  },
+  "schema_notes": [
+    "A sensor that a station does not have is reported as null, never as 0.",
+    "Times are UTC. Readings are taken every six hours.",
+    "daily.rain_total is the sum of the four readings of the day.",
+    "mean_pressure is the mean over all readings of all reporting stations."
+  ]
+}

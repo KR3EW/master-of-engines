@@ -1,0 +1,73 @@
+Travel phrases in four languages, with notes
+
+The same short situations in English, German, French and Spanish. The notes explain where a word-for-word translation would go wrong.
+
+1. Greeting someone in the morning
+English: Good morning.
+German: Guten Morgen.
+French: Bonjour.
+Spanish: Buenos días.
+Note: French has no separate morning greeting; "bonjour" covers the whole day until evening, when it becomes "bonsoir". Spanish uses the plural, literally "good days".
+
+2. Asking for the bill
+English: Could we have the bill, please?
+German: Wir möchten bitte zahlen.
+French: L'addition, s'il vous plaît.
+Spanish: La cuenta, por favor.
+Note: The German phrase says "we would like to pay" and does not mention a bill at all. "Die Rechnung, bitte" is also correct but sounds more like a hotel than a café.
+
+3. Asking the way to the station
+English: Excuse me, how do I get to the station?
+German: Entschuldigung, wie komme ich zum Bahnhof?
+French: Excusez-moi, pour aller à la gare ?
+Spanish: Perdone, ¿cómo llego a la estación?
+Note: French puts a space before the question mark. Spanish opens the question with an inverted mark, so the reader knows from the first word how to pitch the sentence.
+
+4. Saying you do not understand
+English: Sorry, I didn't catch that.
+German: Wie bitte?
+French: Pardon ?
+Spanish: ¿Cómo dice?
+Note: "Wie bitte?" is two words where English needs five. Do not translate it as "How please?".
+
+5. Ordering two coffees
+English: Two coffees, please.
+German: Zwei Kaffee, bitte.
+French: Deux cafés, s'il vous plaît.
+Spanish: Dos cafés, por favor.
+Note: German often leaves drinks in the singular after a number: "zwei Kaffee", "drei Bier". "Zwei Kaffees" exists but means two kinds of coffee.
+
+6. Checking the price
+English: How much is this?
+German: Was kostet das?
+French: C'est combien ?
+Spanish: ¿Cuánto cuesta?
+Note: German asks "what" rather than "how much". Numbers are a trap: German says the units before the tens, so 25 is "fünfundzwanzig", five-and-twenty. French counts 80 as "quatre-vingts", four twenties, and 97 as "quatre-vingt-dix-sept", four-twenty-ten-seven.
+
+7. Making an apology
+English: I'm sorry I'm late.
+German: Entschuldigung, dass ich zu spät bin.
+French: Désolé pour le retard.
+Spanish: Perdón por llegar tarde.
+Note: French and Spanish apologise for the lateness itself, as a noun or an infinitive; English and German use a full clause.
+
+8. Saying goodbye
+English: See you tomorrow.
+German: Bis morgen.
+French: À demain.
+Spanish: Hasta mañana.
+Note: German "morgen" is "tomorrow" and "Morgen" is "morning", so "morgen früh" means tomorrow morning and nobody says "morgen Morgen". Spanish has the same double meaning in "mañana".
+
+9. On the telephone
+English: Who's speaking, please?
+German: Mit wem spreche ich, bitte?
+French: C'est de la part de qui ?
+Spanish: ¿De parte de quién?
+Note: French and Spanish ask "on whose behalf", a phrase left over from the days of operators.
+
+10. Declining politely
+English: No, thank you.
+German: Nein, danke.
+French: Non, merci.
+Spanish: No, gracias.
+Note: In German a bare "danke" in reply to an offer usually means no. A bare "merci" in French can mean the same. If you want the second helping, say "ja, bitte" or "oui, volontiers".

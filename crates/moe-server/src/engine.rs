@@ -38,6 +38,22 @@ pub struct ModelInfo {
     pub capabilities: Capabilities,
 }
 
+/// Sampling values the vendor of a model recommends, taken from the model
+/// description of the engine. A field that is `None` has no recommendation;
+/// the server then uses the neutral value (temperature 1.0, top_p 1.0,
+/// top_k off, min_p off).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecommendedSampling {
+    /// Recommended temperature.
+    pub temperature: Option<f32>,
+    /// Recommended nucleus threshold.
+    pub top_p: Option<f32>,
+    /// Recommended `top_k` (0 = off).
+    pub top_k: Option<u32>,
+    /// Recommended `min_p` (0 = off).
+    pub min_p: Option<f32>,
+}
+
 /// Sampling parameters of one generation, already merged with the server
 /// defaults: every field has its final value.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +106,9 @@ pub struct GenerateRequest {
     pub grammar: Option<Grammar>,
 }
 
-/// Log probability of a generated token and of its alternatives.
+/// Log probability of a generated token and of its alternatives, in the
+/// distribution of the model: the softmax of the logits at that position,
+/// before temperature, `top_p`, `top_k` and `min_p` are applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TokenLogprob {
     /// Natural log of the probability of the chosen token.
@@ -240,6 +258,15 @@ pub trait Engine: Send + Sync + 'static {
     /// Starts a generation. Must return quickly: the work happens while the
     /// stream is read. The generation stops when the stream is dropped.
     fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError>;
+
+    /// The sampling values the vendor of `model` recommends, from the model
+    /// description of the engine. The server uses them for fields a request
+    /// leaves out, unless the operator set a `MOE_DEFAULT_*` variable, and
+    /// shows them in `/health`. The default is "no recommendation".
+    fn recommended_sampling(&self, model: &str) -> Option<RecommendedSampling> {
+        let _ = model;
+        None
+    }
 }
 
 /// What the [`ToyEngine`] does for the next requests.
@@ -292,6 +319,7 @@ pub struct ToyEngine {
     model: ModelInfo,
     script: Mutex<ToyScript>,
     last_request: Mutex<Option<GenerateRequest>>,
+    recommended: Mutex<Option<RecommendedSampling>>,
     counters: Arc<ToyCounters>,
 }
 
@@ -302,8 +330,14 @@ impl ToyEngine {
             model,
             script: Mutex::new(script),
             last_request: Mutex::new(None),
+            recommended: Mutex::new(None),
             counters: Arc::new(ToyCounters::default()),
         }
+    }
+
+    /// Sets what [`Engine::recommended_sampling`] answers.
+    pub fn set_recommended_sampling(&self, recommended: Option<RecommendedSampling>) {
+        *lock(&self.recommended) = recommended;
     }
 
     /// Replaces the script for the following requests.
@@ -347,6 +381,14 @@ impl Engine for ToyEngine {
             }
         });
         Ok(stream)
+    }
+
+    fn recommended_sampling(&self, model: &str) -> Option<RecommendedSampling> {
+        if model == self.model.id {
+            *lock(&self.recommended)
+        } else {
+            None
+        }
     }
 }
 

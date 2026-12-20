@@ -498,10 +498,17 @@ dependencies = [
 name = "moe-cli"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "clap",
+ "moe-engine",
  "moe-format",
+ "moe-ref",
+ "moe-server",
+ "moe-tokenizer",
  "serde",
  "serde_json",
+ "tokio",
+ "tower-service",
 ]
 
 [[package]]
@@ -514,6 +521,33 @@ dependencies = [
 [[package]]
 name = "moe-draft"
 version = "0.0.0"
+
+[[package]]
+name = "moe-engine"
+version = "0.0.0"
+dependencies = [
+ "moe-core",
+ "moe-draft",
+ "moe-format",
+ "moe-ref",
+ "moe-sample",
+ "moe-server",
+ "moe-tokenizer",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "moe-eval"
+version = "0.0.0"
+dependencies = [
+ "moe-core",
+ "moe-tokenizer",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
 
 [[package]]
 name = "moe-format"
@@ -542,6 +576,8 @@ version = "0.0.0"
 dependencies = [
  "moe-core",
  "moe-format",
+ "moe-pack",
+ "rayon",
  "serde_json",
 ]
 

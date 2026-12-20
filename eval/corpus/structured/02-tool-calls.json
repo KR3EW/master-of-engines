@@ -1,0 +1,103 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "search_timetable",
+        "description": "Find train connections between two stations on a given day.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "from": {"type": "string", "description": "Name of the departure station."},
+            "to": {"type": "string", "description": "Name of the arrival station."},
+            "date": {"type": "string", "format": "date"},
+            "earliest": {"type": "string", "description": "Earliest departure, HH:MM."},
+            "max_changes": {"type": "integer", "minimum": 0, "maximum": 3, "default": 1}
+          },
+          "required": ["from", "to", "date"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "reserve_seats",
+        "description": "Reserve seats on a connection returned by search_timetable.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "connection_id": {"type": "string"},
+            "seats": {"type": "integer", "minimum": 1, "maximum": 6},
+            "area": {"type": "string", "enum": ["quiet", "family", "any"]}
+          },
+          "required": ["connection_id", "seats"]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {"role": "system", "content": "You book train journeys. Call a tool when you need data. Never invent connection IDs."},
+    {"role": "user", "content": "Two adults and a child from Nordhaven to Kellbrunn next Saturday morning, not before eight. We'd like the family area."},
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_a1",
+          "type": "function",
+          "function": {
+            "name": "search_timetable",
+            "arguments": "{\"from\": \"Nordhaven\", \"to\": \"Kellbrunn\", \"date\": \"2025-06-14\", \"earliest\": \"08:00\", \"max_changes\": 1}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "{\"connections\": [{\"id\": \"c-7731\", \"depart\": \"08:42\", \"arrive\": \"11:48\", \"changes\": 1, \"via\": \"Elmsiel\", \"family_area\": true}, {\"id\": \"c-7739\", \"depart\": \"09:12\", \"arrive\": \"11:55\", \"changes\": 0, \"via\": null, \"family_area\": false}, {\"id\": \"c-7745\", \"depart\": \"09:42\", \"arrive\": \"12:48\", \"changes\": 1, \"via\": \"Elmsiel\", \"family_area\": true}]}"
+    },
+    {
+      "role": "assistant",
+      "content": "There are three connections on Saturday morning. The direct train at 09:12 has no family area. The 08:42 via Elmsiel does, and it arrives first, at 11:48. I'll reserve three seats there.",
+      "tool_calls": [
+        {
+          "id": "call_a2",
+          "type": "function",
+          "function": {
+            "name": "reserve_seats",
+            "arguments": "{\"connection_id\": \"c-7731\", \"seats\": 3, \"area\": \"family\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_a2",
+      "content": "{\"status\": \"partial\", \"reserved\": [{\"leg\": 1, \"coach\": 4, \"seats\": [61, 62, 63], \"area\": \"family\"}], \"failed\": [{\"leg\": 2, \"reason\": \"family area full\", \"alternatives\": [\"any\"]}]}"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_a3",
+          "type": "function",
+          "function": {
+            "name": "reserve_seats",
+            "arguments": "{\"connection_id\": \"c-7731\", \"seats\": 3, \"area\": \"any\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_a3",
+      "content": "{\"status\": \"ok\", \"reserved\": [{\"leg\": 2, \"coach\": 2, \"seats\": [14, 15, 16], \"area\": \"any\"}]}"
+    },
+    {
+      "role": "assistant",
+      "content": "Your seats are reserved on connection c-7731, Saturday 14 June:\n\n- Nordhaven 08:42 to Elmsiel: coach 4, seats 61 to 63, family area\n- Elmsiel to Kellbrunn, arriving 11:48: coach 2, seats 14 to 16\n\nThe family area on the second leg was full, so those three seats are in the ordinary section, next to each other."
+    }
+  ]
+}

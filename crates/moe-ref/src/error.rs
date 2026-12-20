@@ -26,6 +26,12 @@ pub enum Error {
     },
     /// The MTP block cannot run (no block, or its context rows are incomplete).
     Mtp(String),
+    /// A precision recipe or a pack cache could not supply a weight.
+    Pack(moe_pack::Error),
+    /// A weight from a pack cache does not fit the checkpoint.
+    Weights(String),
+    /// A pass or a setting exceeds a configured limit.
+    Limit(String),
 }
 
 impl fmt::Display for Error {
@@ -38,6 +44,9 @@ impl fmt::Display for Error {
                 write!(f, "token {token} is outside the vocabulary of {vocab}")
             }
             Error::Mtp(message) => write!(f, "MTP: {message}"),
+            Error::Pack(error) => write!(f, "{error}"),
+            Error::Weights(message) => write!(f, "weights: {message}"),
+            Error::Limit(message) => write!(f, "limit: {message}"),
         }
     }
 }
@@ -46,6 +55,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Core(error) => Some(error),
+            Error::Pack(error) => Some(error),
             _ => None,
         }
     }
@@ -54,6 +64,12 @@ impl std::error::Error for Error {
 impl From<moe_core::Error> for Error {
     fn from(error: moe_core::Error) -> Self {
         Error::Core(error)
+    }
+}
+
+impl From<moe_pack::Error> for Error {
+    fn from(error: moe_pack::Error) -> Self {
+        Error::Pack(error)
     }
 }
 

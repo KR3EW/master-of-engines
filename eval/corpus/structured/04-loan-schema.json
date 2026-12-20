@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.example/library/loan.schema.json",
+  "title": "Library loan",
+  "description": "One item lent to one member. Dates are calendar days in the library's own time zone.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["loan_id", "member", "item", "lent_on", "due_on", "status"],
+  "properties": {
+    "loan_id": {"type": "string", "pattern": "^L-[0-9]{6}$"},
+    "member": {"$ref": "#/$defs/member"},
+    "item": {"$ref": "#/$defs/item"},
+    "lent_on": {"type": "string", "format": "date"},
+    "due_on": {"type": "string", "format": "date"},
+    "returned_on": {"type": ["string", "null"], "format": "date"},
+    "renewals": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+    "status": {"enum": ["on_loan", "returned", "overdue", "lost"]},
+    "fees": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/fee"},
+      "default": []
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "returned"}}},
+      "then": {"required": ["returned_on"], "properties": {"returned_on": {"type": "string"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "lost"}}},
+      "then": {"properties": {"fees": {"minItems": 1}}}
+    }
+  ],
+  "$defs": {
+    "member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["member_id", "category"],
+      "properties": {
+        "member_id": {"type": "string", "pattern": "^M-[0-9]{5}$"},
+        "category": {"enum": ["adult", "child", "student", "institution"]},
+        "max_loans": {"type": "integer", "minimum": 1, "maximum": 50}
+      }
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item_id", "kind", "title"],
+      "properties": {
+        "item_id": {"type": "string", "pattern": "^I-[0-9]{7}$"},
+        "kind": {"enum": ["book", "audiobook", "film", "game", "magazine"]},
+        "title": {"type": "string", "minLength": 1, "maxLength": 300},
+        "loan_days": {"type": "integer", "enum": [7, 14, 28]},
+        "reference_only": {"type": "boolean", "default": false}
+      }
+    },
+    "fee": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "amount_cents"],
+      "properties": {
+        "kind": {"enum": ["late", "replacement", "damage"]},
+        "amount_cents": {"type": "integer", "minimum": 0},
+        "paid": {"type": "boolean", "default": false}
+      }
+    }
+  },
+  "examples": [
+    {
+      "loan_id": "L-004182",
+      "member": {"member_id": "M-00317", "category": "child", "max_loans": 10},
+      "item": {"item_id": "I-0020455", "kind": "book", "title": "The Seal on the South Rock", "loan_days": 28},
+      "lent_on": "2025-04-03",
+      "due_on": "2025-05-01",
+      "returned_on": "2025-04-29",
+      "renewals": 0,
+      "status": "returned",
+      "fees": []
+    },
+    {
+      "loan_id": "L-004377",
+      "member": {"member_id": "M-01102", "category": "adult"},
+      "item": {"item_id": "I-0031870", "kind": "film", "title": "Three Days of Rain", "loan_days": 7},
+      "lent_on": "2025-04-20",
+      "due_on": "2025-04-27",
+      "returned_on": null,
+      "renewals": 1,
+      "status": "overdue",
+      "fees": [{"kind": "late", "amount_cents": 350, "paid": false}]
+    },
+    {
+      "loan_id": "L-003915",
+      "member": {"member_id": "M-00840", "category": "student", "max_loans": 20},
+      "item": {"item_id": "I-0007712", "kind": "game", "title": "Harbour Master", "loan_days": 14},
+      "lent_on": "2025-02-10",
+      "due_on": "2025-02-24",
+      "returned_on": null,
+      "renewals": 3,
+      "status": "lost",
+      "fees": [
+        {"kind": "late", "amount_cents": 1000, "paid": true},
+        {"kind": "replacement", "amount_cents": 3495, "paid": false}
+      ]
+    }
+  ]
+}

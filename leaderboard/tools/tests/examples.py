@@ -48,7 +48,8 @@ def finalise(document):
         item["max"] = round(high, 3)
         item["cv_pct"] = round(cv_pct, 3)
     determinism = document["determinism"]
-    determinism["sequence_sha256"] = validate.token_ids_digest(determinism["token_ids"])
+    if "token_ids" in determinism:
+        determinism["sequence_sha256"] = validate.token_ids_digest(determinism["token_ids"])
     document["result_id"] = validate.result_id_for(document)
     return document
 
@@ -56,7 +57,7 @@ def finalise(document):
 def base_document():
     """A complete, valid result: engine moe, tier fast, every optional field present."""
     document = {
-        "schema_version": "0.1",
+        "schema_version": "0.2",
         "result_id": "000000000000",
         "created_utc": "2026-12-20T10:00:00Z",
         "submission": {"github": "example-user", "state": "submitted", "license": "CC0-1.0"},
@@ -107,6 +108,13 @@ def base_document():
         },
         "settings": {
             "tier": "fast",
+            "approximations": [
+                {"name": "trunk-precision-recipe", "value": "example-w8"},
+                {"name": "draft-experts", "value": "6 of 10"},
+                {"name": "prefill-precision", "value": "8 bit"},
+                {"name": "decode-precision", "value": "4 bit"},
+                {"name": "head-approximation", "value": "two-stage, 512 candidates"},
+            ],
             "backend": "example-backend",
             "threads": 16,
             "context": 16384,
@@ -131,21 +139,32 @@ def base_document():
             scenario("memory-peak-rss", [1500, 1502, 1501, 1500, 1503]),
         ],
         "accuracy": {
+            "status": "measured",
             "reference_tier": "exact",
             "reference_id": "example-model-ref-v1",
             "reference_sha256": fake_sha256("reference"),
             "corpus_sha256": fake_sha256("corpus"),
-            "positions": 32768,
-            "kld_mean": 0.0123,
-            "kld_p99": 0.0987,
-            "top1_agreement_pct": 97.5,
-            "ppl_ratio": 1.004,
+            "prefill": {
+                "positions": 32768,
+                "kld_mean": 0.0123,
+                "kld_p99": 0.0987,
+                "top1_agreement_pct": 97.5,
+                "ppl_ratio": 1.004,
+            },
+            "decode": {
+                "positions": 8192,
+                "kld_mean": 0.0456,
+                "kld_p99": 0.321,
+                "top1_agreement_pct": 94.25,
+                "ppl_ratio": 1.012,
+            },
         },
         "determinism": {
             "prompt_id": "det-01",
             "seed": 20261220,
             "sampler": "greedy",
             "n_tokens": 256,
+            "kind": "token-ids",
             "sequence_sha256": "",
             "token_ids": [(index * 7919 + 13) % 262144 for index in range(256)],
         },
@@ -158,7 +177,11 @@ def exact_document():
     document = base_document()
     document["engine"]["binary_sha256"] = fake_sha256("binary-exact")
     document["settings"]["tier"] = "exact"
-    document["accuracy"].update({"kld_mean": 0.00002, "kld_p99": 0.0003, "top1_agreement_pct": 99.98, "ppl_ratio": 1.0})
+    document["settings"]["approximations"] = []
+    for path in ("prefill", "decode"):
+        document["accuracy"][path].update(
+            {"kld_mean": 0.00002, "kld_p99": 0.0003, "top1_agreement_pct": 99.98, "ppl_ratio": 1.0}
+        )
     for item, runs in zip(document["scenarios"], ([5.1, 5.0, 5.2, 5.1, 5.1], [4.9, 5.0, 4.9, 4.8, 4.9])):
         item["runs"] = runs
     return finalise(document)
@@ -185,9 +208,31 @@ def minimal_other_engine_document():
     del document["software"]["governor"]
     del document["conditions"]["temp_c_before"]
     del document["conditions"]["temp_c_after"]
-    del document["accuracy"]["kld_p99"]
-    del document["accuracy"]["ppl_ratio"]
+    for path in ("prefill", "decode"):
+        del document["accuracy"][path]["kld_p99"]
+        del document["accuracy"][path]["ppl_ratio"]
     document["scenarios"] = [item for item in document["scenarios"] if item["id"] in validate.REQUIRED_SCENARIOS]
+    return finalise(document)
+
+
+def not_measured_document():
+    """Another engine measured over its HTTP interface: no accuracy, no token ids, throttling unknown."""
+    document = minimal_other_engine_document()
+    document["engine"]["binary_sha256"] = fake_sha256("binary-other-http")
+    document["settings"]["approximations"] = [{"name": "undeclared", "value": "unknown"}]
+    document["accuracy"] = {"status": "not-measured"}
+    document["conditions"]["throttled"] = "unknown"
+    del document["determinism"]["token_ids"]
+    document["determinism"]["kind"] = "text"
+    document["determinism"]["sequence_sha256"] = fake_sha256("generated-text")
+    return finalise(document)
+
+
+def reproduced_not_measured_document():
+    """Speed reproduced once; without measured accuracy this is as far as a result can get."""
+    document = not_measured_document()
+    document["engine"]["binary_sha256"] = fake_sha256("binary-other-http-2")
+    document["submission"]["state"] = "reproduced-1"
     return finalise(document)
 
 
@@ -195,6 +240,8 @@ VALID = {
     "moe-fast": base_document,
     "moe-exact": exact_document,
     "other-engine-minimal": minimal_other_engine_document,
+    "other-engine-not-measured": not_measured_document,
+    "other-engine-not-measured-reproduced": reproduced_not_measured_document,
 }
 
 
@@ -283,6 +330,81 @@ def _more_threads_than_cpu(document):
     document["settings"]["threads"] = 64
 
 
+def _retired_format(document):
+    document["schema_version"] = "0.1"
+
+
+def _confirmed_without_accuracy(document):
+    document["accuracy"] = {"status": "not-measured"}
+    document["submission"]["state"] = "confirmed"
+
+
+def _not_measured_with_values(document):
+    document["accuracy"]["status"] = "not-measured"
+
+
+def _measured_without_decode_path(document):
+    del document["accuracy"]["decode"]
+
+
+def _accuracy_of_format_0_1(document):
+    document["accuracy"] = {
+        "status": "measured",
+        "reference_tier": "exact",
+        "reference_id": "example-model-ref-v1",
+        "reference_sha256": fake_sha256("reference"),
+        "corpus_sha256": fake_sha256("corpus"),
+        "positions": 32768,
+        "kld_mean": 0.0123,
+        "top1_agreement_pct": 97.5,
+    }
+
+
+def _fast_without_approximations(document):
+    document["settings"]["approximations"] = []
+    finalise(document)
+
+
+def _exact_with_approximations(document):
+    document["settings"]["tier"] = "exact"
+    finalise(document)
+
+
+def _missing_approximations(document):
+    del document["settings"]["approximations"]
+
+
+def _approximation_without_value(document):
+    document["settings"]["approximations"][0] = {"name": "draft-experts"}
+
+
+def _duplicate_approximation(document):
+    document["settings"]["approximations"].append(copy.deepcopy(document["settings"]["approximations"][0]))
+    finalise(document)
+
+
+def _text_hash_with_token_ids(document):
+    document["determinism"]["kind"] = "text"
+    finalise(document)
+
+
+def _token_ids_missing(document):
+    del document["determinism"]["token_ids"]
+
+
+def _missing_determinism_kind(document):
+    del document["determinism"]["kind"]
+
+
+def _throttled_as_text(document):
+    document["conditions"]["throttled"] = "no"
+
+
+def _confirmed_while_throttled(document):
+    document["submission"]["state"] = "confirmed"
+    document["conditions"]["throttled"] = True
+
+
 # name -> (mutation, the finding codes the validator must report, nothing else)
 INVALID = {
     "unknown-field": (_unknown_field, {"schema", "privacy"}),
@@ -304,6 +426,21 @@ INVALID = {
     "created-in-the-future": (_created_in_the_future, {"plausibility"}),
     "wrong-data-license": (_wrong_data_license, {"schema"}),
     "more-threads-than-cpu": (_more_threads_than_cpu, {"plausibility"}),
+    "retired-format-0.1": (_retired_format, {"schema"}),
+    "confirmed-without-accuracy": (_confirmed_without_accuracy, {"state"}),
+    "not-measured-with-values": (_not_measured_with_values, {"plausibility"}),
+    "measured-without-decode-path": (_measured_without_decode_path, {"plausibility"}),
+    "accuracy-of-format-0.1": (_accuracy_of_format_0_1, {"schema"}),
+    "fast-without-approximations": (_fast_without_approximations, {"plausibility"}),
+    "exact-with-approximations": (_exact_with_approximations, {"plausibility"}),
+    "missing-approximations": (_missing_approximations, {"schema"}),
+    "approximation-without-value": (_approximation_without_value, {"schema"}),
+    "duplicate-approximation": (_duplicate_approximation, {"plausibility"}),
+    "text-hash-with-token-ids": (_text_hash_with_token_ids, {"plausibility"}),
+    "token-ids-missing": (_token_ids_missing, {"plausibility"}),
+    "missing-determinism-kind": (_missing_determinism_kind, {"schema"}),
+    "throttled-as-text": (_throttled_as_text, {"schema"}),
+    "confirmed-while-throttled": (_confirmed_while_throttled, {"state"}),
 }
 
 
@@ -326,7 +463,7 @@ def generated_files():
         files["invalid/%s.json" % name] = to_text(invalid_document(name))
     # Raw text on purpose: a JSON library would never write a key twice.
     duplicate = to_text(base_document()).replace(
-        '"schema_version": "0.1",', '"schema_version": "0.1",\n  "schema_version": "0.1",', 1
+        '"schema_version": "0.2",', '"schema_version": "0.2",\n  "schema_version": "0.2",', 1
     )
     files["invalid/duplicate-key.json"] = duplicate
     return files

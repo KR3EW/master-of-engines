@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::recipe::Recipe;
 
 /// Version of the cache file format described in `docs/formats/pack-cache.md`.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Everything a cache depends on. Two caches with equal keys hold the same bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

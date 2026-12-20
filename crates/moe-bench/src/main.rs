@@ -23,7 +23,7 @@ use moe_bench::toy::{ToyConfig, ToyServer};
 
 const ABOUT: &str = "Measures any OpenAI-compatible endpoint: generation rate, prompt reading rate, time to \
 first token, follow-up turns, parallel conversations. Writes a detail report and, when everything the \
-leaderboard asks for is present, a result file of format 0.1.";
+leaderboard asks for is present, a result file of format 0.2.";
 
 const AFTER: &str = "\
 WHAT IS MEASURED (per request, monotonic clock, one time stamp per stream chunk)
@@ -44,23 +44,31 @@ RULES
 
 SCENARIO SETS (--scenarios takes sets and ids, comma-separated; see `moe-bench list`)
   quick        short check of all kinds
-  leaderboard  everything the result format 0.1 knows
+  leaderboard  everything the result format 0.2 knows
   everyday     agent-style: tasks behind an 18k-token system text, copying, follow-ups, abort
   acceptance   the three tasks prose, code, extract (for comparing two engines)
   all          everything
 
 FILES (written to --out-dir; only file names are printed, never directories)
   moe-bench-report-<label>.json   everything that was measured
-  <YYYYMMDD>-<result_id>.json     leaderboard result; only with --manifest, --github-user,
-                                  --challenge, the leaderboard set, measured accuracy in the
-                                  manifest and an endpoint that streams token ids
+  <YYYYMMDD>-<result_id>.json     leaderboard result (format 0.2); only with --manifest,
+                                  --github-user, --challenge and the leaderboard set. The
+                                  manifest must list every approximation switch. Accuracy
+                                  that is not in the manifest is written as not-measured
+                                  (own table, never confirmed). The deterministic run is
+                                  hashed over token ids if the endpoint sends them on
+                                  `return_token_ids`, else over the text. Throttling is
+                                  written as unknown: this tool does not measure it.
 
 PRIVACY
-  Never read or written: addresses of the endpoint, host name, user name, paths, network
-  data, serial numbers, environment variables. `moe-bench machine` shows what is captured and
-  from which source. Before anything is written, every string is checked against private
-  address ranges, home and system paths, local host names, MAC and mail addresses, URLs and
-  the host and user name of this machine; on a match the tool stops and names the field.
+  Never written, printed or sent: addresses of the endpoint, host name, user name, paths,
+  network data, serial numbers, environment variables. `moe-bench machine` shows what is
+  captured and from which source. Before anything is written, every string is checked against
+  private address ranges, home and system paths, local host names, MAC and mail addresses,
+  URLs and the host and user name of this machine; on a match the tool stops and names the
+  field. For that one comparison the tool reads the host name and the user name of this
+  machine. They stay in memory, are never stored, printed or sent, and are gone when the
+  tool exits. The only network connection is the one to the --url you give.
 
 EXAMPLES
   moe-bench run --url http://<server-ip>:8080 --model <name> --label my-engine --scenarios quick --remote
@@ -690,13 +698,21 @@ fn run(args: &RunArgs) -> Result<(), Error> {
     }
     if let Some(d) = &determinism {
         println!(
-            "deterministic run: {}, repeatable: {}, token ids streamed: {}",
+            "deterministic run: {}, repeatable: {}, token ids streamed: {} (hash over {})",
             d.outcome,
             d.repeatable,
-            d.token_ids.len()
+            d.token_ids.len(),
+            if d.token_ids.is_empty() {
+                "the text"
+            } else {
+                "token ids"
+            }
         );
     }
-    println!("accuracy: not measured by this tool (comes from the engine, through the manifest)\n");
+    println!(
+        "accuracy: not measured by this tool (comes from the engine, through the manifest; \
+         without it a leaderboard file says not-measured)\n"
+    );
     let finished = Finished {
         results,
         determinism,

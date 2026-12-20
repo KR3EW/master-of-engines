@@ -8,10 +8,12 @@ use moe_core::state::{AttnRows, GdpLayerState};
 use moe_core::{ModelDesc, TokenId};
 
 use crate::error::{Error, Result};
+use rayon::prelude::*;
+
 use crate::math::{
-    Mat, act, add_scaled, dot, layer_norm, rms_norm, rms_scale, sigmoid, silu, softplus,
+    Mat, Par, act, add_scaled, dot, layer_norm, rms_norm, rms_scale, sigmoid, silu, softplus,
 };
-use crate::model::{Attn, Conn, Ffn, Gdp, Mixer, Moe, RefModel};
+use crate::model::{Attn, Conn, ExpertMat, Ffn, Gdp, Mixer, Moe, RefModel};
 
 /// Epsilon of the key and query normalisation of the GDP mixer (section 4.2, step 4).
 const GDP_KEY_EPS: f32 = 1e-6;
@@ -71,10 +73,10 @@ pub struct ActivationStats {
 }
 
 impl ActivationStats {
-    fn count(&mut self, site: ActivationSite, values: &[f32]) {
+    fn add(&mut self, site: ActivationSite, zeros: u64, total: u64) {
         let entry = self.sites.entry(site).or_default();
-        entry.zeros += values.iter().filter(|v| **v == 0.0).count() as u64;
-        entry.total += values.len() as u64;
+        entry.zeros += zeros;
+        entry.total += total;
     }
 
     /// The sum over all routed-expert sites of the trunk.
@@ -90,13 +92,73 @@ impl ActivationStats {
     }
 }
 
+/// The exact zeros of one inner feed-forward activation of one row: which columns of the
+/// second matrix (`w2`) that row does not need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivationRecord {
+    /// Where the activation sits.
+    pub site: ActivationSite,
+    /// The routed expert, for the routed sites; `None` for shared experts and dense layers.
+    pub expert: Option<u32>,
+    /// Number of activation values.
+    pub width: u32,
+    /// Bit `j` of word `j / 64` is set if value `j` is exactly zero.
+    pub zero_mask: Vec<u64>,
+}
+
+impl ActivationRecord {
+    /// Number of exact zeros.
+    pub fn zeros(&self) -> u32 {
+        self.zero_mask.iter().map(|word| word.count_ones()).sum()
+    }
+}
+
+/// What one computed row did in its feed-forward sublayers, in the order of the forward pass.
+/// The records of a routed site list its experts in selection order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowStats {
+    /// One record per activation vector.
+    pub records: Vec<ActivationRecord>,
+}
+
+impl RowStats {
+    /// The experts the row chose at a routed site, in selection order.
+    pub fn experts(&self, site: ActivationSite) -> Vec<u32> {
+        self.records
+            .iter()
+            .filter(|record| record.site == site)
+            .filter_map(|record| record.expert)
+            .collect()
+    }
+}
+
+/// What a feed-forward reports about its inner activation.
+struct Inner {
+    zeros: u64,
+    total: u64,
+    mask: Option<Vec<u64>>,
+}
+
 /// Where a row reports to.
 pub(crate) struct Sink<'a> {
     pub trace: Option<&'a mut Trace>,
     pub stats: &'a mut ActivationStats,
+    pub row: Option<&'a mut RowStats>,
 }
 
 impl Sink<'_> {
+    fn activation(&mut self, site: ActivationSite, expert: Option<usize>, inner: Inner) {
+        self.stats.add(site, inner.zeros, inner.total);
+        if let (Some(row), Some(zero_mask)) = (&mut self.row, inner.mask) {
+            row.records.push(ActivationRecord {
+                site,
+                expert: expert.map(|e| e as u32),
+                width: inner.total as u32,
+                zero_mask,
+            });
+        }
+    }
+
     fn floats(&mut self, name: &str, position: Option<usize>, values: &[f32]) {
         if let Some(trace) = &mut self.trace {
             trace
@@ -210,17 +272,17 @@ fn write(streams: &mut [f32], conn: &Conn, update: &[f32]) {
 }
 
 /// Section 4.2. Updates `state` in place and returns the mixer output.
-fn gdp(w: &Gdp, g: &GdpDesc, eps: f32, a: &[f32], state: &mut GdpLayerState) -> Vec<f32> {
+fn gdp(w: &Gdp, g: &GdpDesc, eps: f32, a: &[f32], state: &mut GdpLayerState, par: Par) -> Vec<f32> {
     let (heads, dk, dv, steps, kernel) = (g.heads, g.key_dim, g.value_dim, g.householder, g.kernel);
     let channels = g.channels();
 
     // 1. Projections.
-    let mut x = w.wq.mul(a);
-    x.extend(w.wk.mul(a));
-    x.extend(w.wv.mul(a));
-    let gate = w.wo_gate.mul(a);
-    let delta = w.w_decay.mul(a);
-    let b = w.w_beta.mul(a);
+    let mut x = w.wq.mul_par(a, par);
+    x.extend(w.wk.mul_par(a, par));
+    x.extend(w.wv.mul_par(a, par));
+    let gate = w.wo_gate.mul_par(a, par);
+    let delta = w.w_decay.mul_par(a, par);
+    let b = w.w_beta.mul_par(a, par);
 
     // 2. Causal depthwise convolution: taps 0..K−2 on the window (oldest first), tap K−1 on
     // the current token; then SiLU. The window keeps the raw projections.
@@ -285,7 +347,7 @@ fn gdp(w: &Gdp, g: &GdpDesc, eps: f32, a: &[f32], state: &mut GdpLayerState) -> 
             *value = *value * scale * w.o_norm[h * dv + r];
         }
     }
-    w.wo.mul(&out)
+    w.wo.mul_par(&out, par)
 }
 
 /// Section 4.3. Returns the mixer output and this token's row. `position` names the trace
@@ -295,17 +357,18 @@ fn attention(
     a: &[f32],
     rows: &RowsView<'_>,
     position: Option<usize>,
+    par: Par,
     sink: &mut Sink<'_>,
 ) -> (Vec<f32>, AttnRow) {
     let desc = &w.desc;
     let (heads, da, di) = (desc.heads, desc.head_dim, desc.indexer_dim);
     // 1. to 3. The current token is part of its own context.
-    let q = w.wq.mul(a);
+    let q = w.wq.mul_par(a, par);
     let own = AttnRow {
-        k: w.wk.mul(a),
-        v: w.wv.mul(a),
+        k: w.wk.mul_par(a, par),
+        v: w.wv.mul_par(a, par),
         ki: layer_norm(
-            &w.indexer_wk.mul(a),
+            &w.indexer_wk.mul_par(a, par),
             &w.k_norm_weight,
             &w.k_norm_bias,
             desc.indexer_eps,
@@ -318,14 +381,17 @@ fn attention(
     let selection: Vec<usize> = if n <= desc.topk {
         (0..n).collect()
     } else {
-        let qi = w.indexer_wq.mul(&layer_norm(
-            a,
-            &w.q_norm_weight,
-            &w.q_norm_bias,
-            desc.indexer_eps,
-        ));
+        let qi = w.indexer_wq.mul_par(
+            &layer_norm(a, &w.q_norm_weight, &w.q_norm_bias, desc.indexer_eps),
+            par,
+        );
         let scale = 1.0 / ((desc.indexer_heads * di) as f32).sqrt();
-        let omega: Vec<f32> = w.weights_proj.mul(a).iter().map(|x| x * scale).collect();
+        let omega: Vec<f32> = w
+            .weights_proj
+            .mul_par(a, par)
+            .iter()
+            .map(|x| x * scale)
+            .collect();
         let scores: Vec<f32> = (0..n)
             .map(|s| {
                 let ki = if s < before {
@@ -383,24 +449,55 @@ fn attention(
             add_scaled(out, weight / sum, value);
         }
     }
-    (w.wo.mul(&mixed), own)
+    (w.wo.mul_par(&mixed, par), own)
+}
+
+/// A matrix a feed-forward multiplies with.
+trait Linear {
+    fn apply(&self, x: &[f32], par: Par) -> Vec<f32>;
+}
+
+impl Linear for Mat {
+    fn apply(&self, x: &[f32], par: Par) -> Vec<f32> {
+        self.mul_par(x, par)
+    }
+}
+
+impl Linear for ExpertMat<'_> {
+    fn apply(&self, x: &[f32], par: Par) -> Vec<f32> {
+        self.mul_par(x, par)
+    }
 }
 
 /// Section 4.4: `w2 · act(w1 · f)`, counting exact zeros after the activation.
 fn feed_forward(
-    w1: &Mat,
-    w2: &Mat,
+    w1: &impl Linear,
+    w2: &impl Linear,
     input: &[f32],
     clamp: f32,
-    site: ActivationSite,
-    stats: &mut ActivationStats,
-) -> Vec<f32> {
-    let mut inner = w1.mul(input);
+    par: Par,
+    want_mask: bool,
+) -> (Vec<f32>, Inner) {
+    let mut inner = w1.apply(input, par);
     for value in inner.iter_mut() {
         *value = act(*value, clamp);
     }
-    stats.count(site, &inner);
-    w2.mul(&inner)
+    let zeros = inner.iter().filter(|v| **v == 0.0).count() as u64;
+    let mask = want_mask.then(|| {
+        let mut mask = vec![0u64; inner.len().div_ceil(64)];
+        for (index, value) in inner.iter().enumerate() {
+            if *value == 0.0 {
+                mask[index / 64] |= 1 << (index % 64);
+            }
+        }
+        mask
+    });
+    let info = Inner {
+        zeros,
+        total: inner.len() as u64,
+        mask,
+    };
+    (w2.apply(&inner, par), info)
 }
 
 /// Names and sites of a MoE instance (trunk sublayer or MTP block).
@@ -424,8 +521,10 @@ fn moe(
 ) -> Result<Vec<f32>> {
     let desc = model.desc();
     let m = &desc.moe;
+    let par = model.par();
+    let want_mask = sink.row.is_some();
     // 1. Router: the bias is added to the score, not to the logit.
-    let p: Vec<f32> = w.gate.mul(z).into_iter().map(sigmoid).collect();
+    let p: Vec<f32> = w.gate.mul_par(z, par).into_iter().map(sigmoid).collect();
     let keys: Vec<f32> = p.iter().zip(&w.router_bias).map(|(p, b)| p + b).collect();
     // A NaN key counts as +∞; the lower expert index wins a tie.
     let rank = |e: usize| {
@@ -444,18 +543,29 @@ fn moe(
     // 2. Weights, renormalised over the selection; the bias does not enter.
     let total = chosen.iter().fold(0f32, |sum, &e| sum + p[e]);
     // 3. and 4. Latent input and experts, summed in selection order.
-    let r = w.down.mul(z);
-    let mut latent = vec![0f32; m.latent];
-    for &e in &chosen {
+    let r = w.down.mul_par(z, par);
+    // The experts are independent of each other; they may run side by side. Their outputs
+    // are added afterwards, in selection order.
+    let run = |&e: &usize| -> Result<(Vec<f32>, Inner)> {
         let expert = model.expert(w, e)?;
-        let x = feed_forward(
+        Ok(feed_forward(
             &expert.w1,
             &expert.w2,
             &r,
             desc.act_clamp,
-            tags.routed,
-            sink.stats,
-        );
+            par,
+            want_mask,
+        ))
+    };
+    let work = chosen.len() * 2 * m.hidden * m.latent;
+    let outputs: Vec<(Vec<f32>, Inner)> = if par.splits(work) {
+        chosen.par_iter().map(run).collect::<Result<_>>()?
+    } else {
+        chosen.iter().map(run).collect::<Result<_>>()?
+    };
+    let mut latent = vec![0f32; m.latent];
+    for (&e, (x, inner)) in chosen.iter().zip(outputs) {
+        sink.activation(tags.routed, Some(e), inner);
         add_scaled(&mut latent, m.routed_scale * p[e] / total, &x);
     }
     // 5. Combine.
@@ -463,31 +573,21 @@ fn moe(
     if let Some(name) = tags.latent {
         sink.floats(name, tags.position, &normed);
     }
-    let mut u = w.up.mul(&normed);
+    let mut u = w.up.mul_par(&normed, par);
     // 6. and 7. Shared expert.
-    let shared = feed_forward(
+    let (shared, inner) = feed_forward(
         &w.shared_w1,
         &w.shared_w2,
         f,
         desc.act_clamp,
-        tags.shared,
-        sink.stats,
+        par,
+        want_mask,
     );
+    sink.activation(tags.shared, None, inner);
     for (value, g) in u.iter_mut().zip(&shared) {
         *value += g;
     }
     Ok(u)
-}
-
-fn embedding(model: &RefModel, token: TokenId) -> Result<&[f32]> {
-    if (token as usize) < model.embedding.rows {
-        Ok(model.embedding.row(token as usize))
-    } else {
-        Err(Error::TokenOutOfRange {
-            token,
-            vocab: model.embedding.rows,
-        })
-    }
 }
 
 /// Section 5: one token through the trunk.
@@ -503,8 +603,9 @@ pub(crate) fn forward_row<'a>(
 ) -> Result<RowState> {
     let desc: &ModelDesc = model.desc();
     let eps = desc.norm_eps;
-    let emb = embedding(model, token)?;
-    sink.floats("embedding", None, emb);
+    let par = model.par();
+    let emb = model.embedding_row(token)?;
+    sink.floats("embedding", None, &emb);
     let mut streams: Vec<f32> = emb.repeat(desc.streams);
     let mut gdp_after = gdp_before.to_vec();
     let mut attn_rows = Vec::new();
@@ -526,9 +627,9 @@ pub(crate) fn forward_row<'a>(
         };
         let slot = desc.sublayers[p].slot;
         let m = match &block.mixer {
-            Mixer::Gdp(w) => gdp(w, &desc.gdp, eps, &a, &mut gdp_after[slot]),
+            Mixer::Gdp(w) => gdp(w, &desc.gdp, eps, &a, &mut gdp_after[slot], par),
             Mixer::Attention(w) => {
-                let (m, row) = attention(w, &a, &rows(slot), Some(p), sink);
+                let (m, row) = attention(w, &a, &rows(slot), Some(p), par, sink);
                 attn_rows.push(row);
                 m
             }
@@ -542,14 +643,12 @@ pub(crate) fn forward_row<'a>(
             let f = read(&streams, &conn.read, &conn.norm, eps);
             sink.floats("read", Some(q), &f);
             let u = match ffn {
-                Ffn::Dense(w) => feed_forward(
-                    &w.w1,
-                    &w.w2,
-                    &f,
-                    desc.act_clamp,
-                    ActivationSite::Dense(q),
-                    sink.stats,
-                ),
+                Ffn::Dense(w) => {
+                    let want_mask = sink.row.is_some();
+                    let (u, inner) = feed_forward(&w.w1, &w.w2, &f, desc.act_clamp, par, want_mask);
+                    sink.activation(ActivationSite::Dense(q), None, inner);
+                    u
+                }
                 Ffn::Moe(w) => {
                     let tags = MoeTags {
                         keys: "router_keys",
@@ -591,13 +690,14 @@ pub(crate) fn mtp_step(
         return Err(Error::Mtp("the model has no MTP block".into()));
     };
     let eps = model.desc().norm_eps;
+    let par = model.par();
     // Embedding first, then the hidden state.
-    let mut pair = rms_norm(embedding(model, token)?, &mtp.norm_e, eps);
+    let mut pair = rms_norm(&model.embedding_row(token)?, &mtp.norm_e, eps);
     pair.extend(rms_norm(h_in, &mtp.norm_h, eps));
-    let x0 = mtp.linear.mul(&pair);
+    let x0 = mtp.linear.mul_par(&pair, par);
     sink.floats("mtp.x0", None, &x0);
     let a = rms_norm(&x0, &mtp.attention_norm, eps);
-    let (m, row) = attention(&mtp.attn, &a, rows, None, sink);
+    let (m, row) = attention(&mtp.attn, &a, rows, None, par, sink);
     let r: Vec<f32> = x0.iter().zip(&m).map(|(x, m)| x + m).collect();
     sink.floats("mtp.after_attention", None, &r);
     let f = rms_norm(&r, &mtp.ffn_norm, eps);

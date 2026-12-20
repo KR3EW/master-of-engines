@@ -13,23 +13,58 @@
 //! **`int8`, `int6`, `int5`, `int4`**. Code plane: per block `32 * bits` bits, that is `bits`
 //! little-endian 32-bit words; element `i` occupies the bits `i * bits .. (i + 1) * bits` of the
 //! block (bit 0 is the lowest bit of the first byte) as a two's complement integer `q`. Scale
-//! plane: one BF16 value `s >= 0` per block. `value = q * s`. The encoder emits
-//! `|q| <= 2^(bits-1) - 1`.
+//! plane: one byte `c` per block, a small float with a 4-bit exponent and a 4-bit mantissa:
+//! `s = (16 + (c & 15)) * 2^(scale_exp + (c >> 4))`, where `scale_exp` is one integer per
+//! tensor ([`Layout::scale_exp`]). `value = q * s`; the product is exact in `f32`. The encoder
+//! emits `|q| <= 2^(bits-1) - 1`.
 //!
 //! **`mxfp4`**. Code plane: two E2M1 codes per byte, the element with the even index in the low
 //! nibble. Scale plane: one E8M0 byte per block. Identical to the format of the routed experts.
 
 use std::sync::OnceLock;
 
-use moe_format::numeric::{bf16, e8m0, fp8, mxfp4};
+use moe_format::numeric::{e8m0, fp8, mxfp4};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::format::{BLOCK, Layout, PackFormat};
+use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE, exponent_of};
 
 /// Revision of the encoders. Part of every cache key: bump it whenever an encoder may produce
 /// different bytes for the same input.
-pub const CODEC_REVISION: u32 = 1;
+///
+/// Revision 2: the integer formats carry an 8-bit block scale instead of a BF16 one.
+pub const CODEC_REVISION: u32 = 2;
+
+/// The block scale of the integer formats for the scale code `code` of a tensor with the
+/// exponent offset `scale_exp`: `(16 + (code & 15)) * 2^(scale_exp + (code >> 4))`.
+///
+/// For offsets in [`SCALE_EXP_RANGE`] the result is finite; it is exact unless it falls below
+/// the normal range of `f32`.
+#[inline]
+pub fn int_scale(code: u8, scale_exp: i32) -> f32 {
+    let mantissa = (16 + (code & 15)) as f64;
+    (mantissa * 2f64.powi(scale_exp + (code >> 4) as i32)) as f32
+}
+
+/// The scale code whose scale is nearest to `scale` (`up = false`) or the smallest one that is
+/// not below it (`up = true`), saturating at both ends of the grid.
+fn scale_code(scale: f64, scale_exp: i32, up: bool) -> u8 {
+    // In units of 2^scale_exp the grid runs from 16 to 31 * 2^15.
+    let units = scale / 2f64.powi(scale_exp);
+    if units.is_nan() || units <= 16.0 {
+        return 0;
+    }
+    let exponent = (exponent_of(units) - 4).clamp(0, 15);
+    let mantissa = units / 2f64.powi(exponent);
+    let mantissa = if up {
+        mantissa.ceil()
+    } else {
+        mantissa.round_ties_even()
+    };
+    // A mantissa of 32 carries into the next exponent by itself: e * 16 + 16.
+    let code = exponent as i64 * 16 + (mantissa.min(1e6) as i64 - 16);
+    code.clamp(0, 255) as u8
+}
 
 /// How the block scale of the integer formats and of MXFP4 is chosen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -132,15 +167,21 @@ pub fn encode_rows(
         ),
         PackFormat::Int8 | PackFormat::Int6 | PackFormat::Int5 | PackFormat::Int4 => {
             let bits = layout.format.code_bits();
+            let scale_exp = layout.scale_exp;
+            if !SCALE_EXP_RANGE.contains(&scale_exp) {
+                return Err(Error::Codec(format!(
+                    "scale exponent {scale_exp} is outside {SCALE_EXP_RANGE:?}"
+                )));
+            }
             for_each_block(
                 layout,
                 values,
                 codes,
                 scales,
                 |block, code_out, scale_out| {
-                    let (q, scale) = encode_int_block(block, bits, search);
+                    let (q, scale) = encode_int_block(block, bits, search, scale_exp);
                     pack_bits(&q, bits, code_out);
-                    scale_out.copy_from_slice(&scale.to_le_bytes());
+                    scale_out[0] = scale;
                     Ok(())
                 },
             )
@@ -257,33 +298,39 @@ fn int_error(block: &[f32; BLOCK], q: &[i8; BLOCK], scale: f32) -> f64 {
     sum
 }
 
-/// Encodes one block as integers of `bits` bits and returns them with the BF16 bits of the scale.
-fn encode_int_block(block: &[f32; BLOCK], bits: u32, search: ScaleSearch) -> ([i8; BLOCK], u16) {
+/// Encodes one block as integers of `bits` bits and returns them with the scale code.
+fn encode_int_block(
+    block: &[f32; BLOCK],
+    bits: u32,
+    search: ScaleSearch,
+    scale_exp: i32,
+) -> ([i8; BLOCK], u8) {
     let qmax = ((1i32 << (bits - 1)) - 1) as f32;
     let max_abs = block.iter().fold(0f32, |m, &x| m.max(x.abs()));
     if max_abs == 0.0 {
         return ([0; BLOCK], 0);
     }
-    let mut best: Option<(f64, [i8; BLOCK], u16)> = None;
-    let mut consider = |scale: f32| {
-        let scale_bits = bf16::from_f32(scale);
-        let scale = bf16::to_f32(scale_bits);
+    let mut best: Option<(f64, [i8; BLOCK], u8)> = None;
+    let mut consider = |code: u8| {
+        let scale = int_scale(code, scale_exp);
         if !(scale.is_finite() && scale > 0.0) {
-            return;
+            return None;
         }
         let q = quantize_int(block, scale, qmax);
         let error = int_error(block, &q, scale);
         if best.as_ref().is_none_or(|(least, ..)| error < *least) {
-            best = Some((error, q, scale_bits));
+            best = Some((error, q, code));
         }
+        best.as_ref().map(|(_, _, code)| *code)
     };
+    // The max scale is rounded up on the grid, so that it never clips.
     let max_scale = max_abs / qmax;
-    consider(max_scale);
+    let mut winner = consider(scale_code(max_scale as f64, scale_exp, true));
     if search == ScaleSearch::MinSquaredError {
         for &factor in clip_factors(bits) {
             let start = max_scale * factor;
             if factor != 1.0 {
-                consider(start);
+                winner = consider(scale_code(start as f64, scale_exp, false)).or(winner);
             }
             // Least-squares scale for the integers that the start scale gives.
             if start.is_finite() && start > 0.0 {
@@ -294,14 +341,23 @@ fn encode_int_block(block: &[f32; BLOCK], bits: u32, search: ScaleSearch) -> ([i
                     den += q as f64 * q as f64;
                 }
                 if den > 0.0 {
-                    consider((num / den) as f32);
+                    winner = consider(scale_code(num / den, scale_exp, false)).or(winner);
                 }
+            }
+        }
+        // The grid is coarse (3 to 6 % between neighbours): try both neighbours of the winner.
+        if let Some(code) = winner {
+            if code > 0 {
+                consider(code - 1);
+            }
+            if code < u8::MAX {
+                consider(code + 1);
             }
         }
     }
     match best {
-        Some((_, q, scale_bits)) => (q, scale_bits),
-        // The scale underflows BF16: the block is zero for every purpose.
+        Some((_, q, code)) => (q, code),
+        // Every scale of the tensor's grid underflows: the block is zero for every purpose.
         None => ([0; BLOCK], 0),
     }
 }
@@ -423,6 +479,12 @@ pub fn decode_rows(layout: &Layout, codes: &[u8], scales: &[u8], out: &mut [f32]
     if format == PackFormat::Keep {
         return Err(Error::Codec("format `keep` cannot be decoded".to_string()));
     }
+    if format.int_bits().is_some() && !SCALE_EXP_RANGE.contains(&layout.scale_exp) {
+        return Err(Error::Codec(format!(
+            "scale exponent {} is outside {SCALE_EXP_RANGE:?}",
+            layout.scale_exp
+        )));
+    }
     let code_block = format.code_bytes_per_block();
     let scale_block = format.scale_bytes_per_block();
     let table = e4m3_table();
@@ -453,7 +515,7 @@ pub fn decode_rows(layout: &Layout, codes: &[u8], scales: &[u8], out: &mut [f32]
                     }
                 }
                 PackFormat::Int8 | PackFormat::Int6 | PackFormat::Int5 | PackFormat::Int4 => {
-                    let factor = bf16::to_f32(u16::from_le_bytes([scale[0], scale[1]]));
+                    let factor = int_scale(scale[0], layout.scale_exp);
                     let q = unpack_bits(code, format.code_bits());
                     for (value, &q) in values.iter_mut().zip(&q) {
                         *value = q as f32 * factor;
@@ -493,6 +555,7 @@ pub fn decode_tensor(layout: &Layout, codes: &[u8], scales: &[u8]) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moe_format::numeric::bf16;
 
     /// Small deterministic generator for tests (xorshift64*); not used outside tests.
     pub(crate) struct Rng(u64);
@@ -600,14 +663,63 @@ mod tests {
     }
 
     #[test]
+    fn scale_grid_by_hand() {
+        // Codes are monotonic and exact: (16 + m) * 2^(exp + e).
+        assert_eq!(int_scale(0, 0), 16.0);
+        assert_eq!(int_scale(15, 0), 31.0);
+        assert_eq!(int_scale(16, 0), 32.0);
+        assert_eq!(int_scale(255, 0), 31.0 * 32768.0);
+        assert_eq!(int_scale(0x35, -10), 21.0 * 8.0 / 1024.0);
+        for exp in [-180, -40, 0, 108] {
+            let mut last = 0f32;
+            for code in 0..=255u8 {
+                let scale = int_scale(code, exp);
+                assert!(scale.is_finite());
+                assert!(scale > last || scale == 0.0, "code {code} exp {exp}");
+                last = scale;
+                if scale > 0.0 && scale.is_normal() {
+                    // Grid points map to themselves in both rounding directions.
+                    assert_eq!(scale_code(scale as f64, exp, false), code);
+                    assert_eq!(scale_code(scale as f64, exp, true), code);
+                }
+            }
+        }
+        // Rounding: 16.4 -> 16 (nearest) or 17 (up); 31.6 -> 32 = code 16 by the carry.
+        assert_eq!(scale_code(16.4, 0, false), 0);
+        assert_eq!(scale_code(16.4, 0, true), 1);
+        assert_eq!(scale_code(31.6, 0, false), 16);
+        assert_eq!(scale_code(33.0, 0, false), 16);
+        assert_eq!(scale_code(33.0, 0, true), 17);
+        // Saturation at both ends, and no panic for odd inputs.
+        assert_eq!(scale_code(1.0, 0, true), 0);
+        assert_eq!(scale_code(0.0, 0, false), 0);
+        assert_eq!(scale_code(f64::NAN, 0, false), 0);
+        assert_eq!(scale_code(1e300, 0, true), 255);
+        assert_eq!(scale_code(f64::INFINITY, 0, false), 255);
+    }
+
+    #[test]
+    fn int_formats_reject_an_exponent_outside_the_range() {
+        let layout = Layout::new(PackFormat::Int4, &[1, 32]).unwrap();
+        for exp in [-181, 109, i32::MAX, i32::MIN] {
+            let layout = layout.with_scale_exp(exp);
+            assert!(encode_tensor(&layout, &[0.5f32; 32], None, ScaleSearch::Max).is_err());
+            assert!(decode_tensor(&layout, &[0u8; 64], &[0u8; 64]).is_err());
+        }
+    }
+
+    #[test]
     fn int4_block_by_hand() {
         // Largest magnitude 7 -> max scale exactly 1; integers survive unchanged.
         let mut block = [0f32; BLOCK];
         for (i, value) in block.iter_mut().enumerate() {
             *value = (i as i32 % 15 - 7) as f32;
         }
-        let (q, scale) = encode_int_block(&block, 4, ScaleSearch::MinSquaredError);
-        assert_eq!(bf16::to_f32(scale), 1.0);
+        let scale_exp = crate::format::scale_exp_for(PackFormat::Int4, 7.0);
+        let (q, scale) = encode_int_block(&block, 4, ScaleSearch::MinSquaredError, scale_exp);
+        // 1.0 = 16 * 2^(-18 + 14): exponent field 14, mantissa field 0.
+        assert_eq!((scale_exp, scale), (-18, 14 << 4));
+        assert_eq!(int_scale(scale, scale_exp), 1.0);
         for (q, x) in q.iter().zip(&block) {
             assert_eq!(*q as f32, *x);
         }
@@ -622,8 +734,13 @@ mod tests {
         let mut rng = Rng::new(3);
         for format in LOSSY {
             for &(rows, cols) in &[(1usize, 32usize), (5, 96), (3, 100), (2, 7), (4, 1)] {
-                let layout = Layout::new(format, &[rows, cols]).unwrap();
                 let values = random_matrix(&mut rng, rows, cols);
+                let layout = Layout::new(format, &[rows, cols]).unwrap().fitted(&values);
+                // Smallest scale of the tensor's grid; blocks far below it are stored coarsely.
+                let floor = match format.int_bits() {
+                    Some(_) => int_scale(0, layout.scale_exp),
+                    None => 0.0,
+                };
                 let (codes, scales) =
                     encode_tensor(&layout, &values, None, ScaleSearch::Max).unwrap();
                 assert_eq!(codes.len(), layout.code_len());
@@ -642,6 +759,8 @@ mod tests {
                             // coarsest spacing of E2M1 is 2 steps.
                             None => max / 4.0 * 2.0,
                         };
+                        // The max scale is rounded up on the scale grid by at most 1/16.
+                        let step = (step * 1.0625).max(floor);
                         for (o, d) in orig.iter().zip(dec) {
                             assert!(
                                 (o - d).abs() <= step * 1.01 + f32::MIN_POSITIVE,
@@ -650,11 +769,14 @@ mod tests {
                         }
                     }
                 }
-                // Decoding and encoding again changes nothing: decoded values are on the grid.
-                let (codes2, scales2) =
-                    encode_tensor(&layout, &decoded, None, ScaleSearch::Max).unwrap();
-                let decoded2 = decode_tensor(&layout, &codes2, &scales2).unwrap();
-                assert_eq!(decoded, decoded2, "{format} {rows}x{cols}");
+                // MXFP4: decoding and encoding again changes nothing. (The integer formats do
+                // not promise that: the re-derived max scale may land on another grid point.)
+                if format == PackFormat::Mxfp4 {
+                    let (codes2, scales2) =
+                        encode_tensor(&layout, &decoded, None, ScaleSearch::Max).unwrap();
+                    let decoded2 = decode_tensor(&layout, &codes2, &scales2).unwrap();
+                    assert_eq!(decoded, decoded2, "{format} {rows}x{cols}");
+                }
             }
         }
     }
@@ -664,8 +786,8 @@ mod tests {
         let mut rng = Rng::new(4);
         for format in LOSSY {
             let (rows, cols) = (64, 160);
-            let layout = Layout::new(format, &[rows, cols]).unwrap();
             let values = random_matrix(&mut rng, rows, cols);
+            let layout = Layout::new(format, &[rows, cols]).unwrap().fitted(&values);
             let decode_with = |search| {
                 let (codes, scales) = encode_tensor(&layout, &values, None, search).unwrap();
                 decode_tensor(&layout, &codes, &scales).unwrap()
@@ -702,7 +824,7 @@ mod tests {
             PackFormat::Int6,
             PackFormat::Int8,
         ] {
-            let layout = Layout::new(format, &[rows, cols]).unwrap();
+            let layout = Layout::new(format, &[rows, cols]).unwrap().fitted(&values);
             let (codes, scales) =
                 encode_tensor(&layout, &values, None, ScaleSearch::MinSquaredError).unwrap();
             let decoded = decode_tensor(&layout, &codes, &scales).unwrap();
@@ -830,13 +952,13 @@ mod tests {
     #[test]
     fn zero_and_extreme_blocks() {
         for format in LOSSY {
-            let layout = Layout::new(format, &[1, 96]).unwrap();
             let mut values = vec![0f32; 96];
             // Block 1: tiny values near the bottom of the f32 range; block 2: huge values.
             for i in 0..32 {
                 values[32 + i] = 1e-37 * (i as f32 - 16.0);
                 values[64 + i] = 1e37 * (i as f32 - 16.0);
             }
+            let layout = Layout::new(format, &[1, 96]).unwrap().fitted(&values);
             for search in [ScaleSearch::Max, ScaleSearch::MinSquaredError] {
                 let (codes, scales) = encode_tensor(&layout, &values, None, search).unwrap();
                 let decoded = decode_tensor(&layout, &codes, &scales).unwrap();
@@ -849,8 +971,9 @@ mod tests {
         }
     }
 
-    /// Multiplying all weights by a power of two changes nothing but the scales: same codes,
-    /// same relative error. (This is why `tiny` and `tiny-x32` report identical errors.)
+    /// Multiplying all weights by a power of two changes nothing but the scales (MXFP4) or the
+    /// exponent offset of the tensor (integer formats): same codes, same relative error. (This
+    /// is why `tiny` and `tiny-x32` report identical errors.)
     #[test]
     fn power_of_two_rescaling_keeps_the_codes() {
         let mut rng = Rng::new(8);
@@ -858,14 +981,20 @@ mod tests {
         let values = random_matrix(&mut rng, rows, cols);
         let scaled: Vec<f32> = values.iter().map(|v| v * 32.0).collect();
         for format in LOSSY {
-            let layout = Layout::new(format, &[rows, cols]).unwrap();
+            let layout = Layout::new(format, &[rows, cols]).unwrap().fitted(&values);
+            let layout32 = layout.fitted(&scaled);
             for search in [ScaleSearch::Max, ScaleSearch::MinSquaredError] {
                 let (codes, scales) = encode_tensor(&layout, &values, None, search).unwrap();
-                let (codes32, scales32) = encode_tensor(&layout, &scaled, None, search).unwrap();
+                let (codes32, scales32) = encode_tensor(&layout32, &scaled, None, search).unwrap();
                 assert_eq!(codes, codes32, "{format}");
-                assert_ne!(scales, scales32, "{format}");
+                if format.int_bits().is_some() {
+                    assert_eq!(scales, scales32, "{format}");
+                    assert_eq!(layout32.scale_exp, layout.scale_exp + 5, "{format}");
+                } else {
+                    assert_ne!(scales, scales32, "{format}");
+                }
                 let decoded = decode_tensor(&layout, &codes, &scales).unwrap();
-                let decoded32 = decode_tensor(&layout, &codes32, &scales32).unwrap();
+                let decoded32 = decode_tensor(&layout32, &codes32, &scales32).unwrap();
                 let expected: Vec<f32> = decoded.iter().map(|v| v * 32.0).collect();
                 assert_eq!(decoded32, expected, "{format}");
             }

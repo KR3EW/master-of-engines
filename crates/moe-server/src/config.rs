@@ -14,17 +14,20 @@ impl std::fmt::Debug for Secret {
 }
 
 /// Sampling values used for fields a request leaves out. A value in the
-/// request always wins.
+/// request always wins. A sampling field that is `None` here takes the
+/// recommendation of the model vendor from the engine
+/// ([`crate::Engine::recommended_sampling`]) and, without one, the neutral
+/// value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Defaults {
-    /// `temperature`
-    pub temperature: f32,
-    /// `top_p`
-    pub top_p: f32,
-    /// `top_k` (0 = off)
-    pub top_k: u32,
-    /// `min_p` (0 = off)
-    pub min_p: f32,
+    /// `temperature`; `None` = vendor recommendation, else 1.0
+    pub temperature: Option<f32>,
+    /// `top_p`; `None` = vendor recommendation, else 1.0
+    pub top_p: Option<f32>,
+    /// `top_k` (0 = off); `None` = vendor recommendation, else off
+    pub top_k: Option<u32>,
+    /// `min_p` (0 = off); `None` = vendor recommendation, else off
+    pub min_p: Option<f32>,
     /// `max_tokens`; `None` means "until the context is full".
     pub max_tokens: Option<u32>,
     /// `reasoning_effort`; `None` means the default of the tokenizer file.
@@ -40,6 +43,8 @@ pub struct Config {
     pub port: u16,
     /// Bearer key clients must send; `None` disables the check.
     pub api_key: Option<Secret>,
+    /// Allow binding to an address other than loopback without a key.
+    pub allow_unauthenticated: bool,
     /// Largest accepted request body in bytes.
     pub max_body_bytes: usize,
     /// Generations that run at the same time.
@@ -64,6 +69,7 @@ impl Default for Config {
             host: IpAddr::from([127, 0, 0, 1]),
             port: 8080,
             api_key: None,
+            allow_unauthenticated: false,
             max_body_bytes: 16 * 1024 * 1024,
             max_concurrent: 1,
             max_queue: 16,
@@ -71,10 +77,10 @@ impl Default for Config {
             idle_timeout: None,
             log: true,
             defaults: Defaults {
-                temperature: 1.0,
-                top_p: 1.0,
-                top_k: 0,
-                min_p: 0.0,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                min_p: None,
                 max_tokens: None,
                 reasoning_effort: None,
             },
@@ -105,6 +111,12 @@ pub const VARIABLES: &[(&str, &str, bool, &str)] = &[
         "(unset)",
         false,
         "bearer key clients must send",
+    ),
+    (
+        "MOE_ALLOW_UNAUTHENTICATED",
+        "0",
+        false,
+        "1 = allow a bind outside loopback without MOE_API_KEY",
     ),
     (
         "MOE_MAX_BODY_BYTES",
@@ -139,25 +151,25 @@ pub const VARIABLES: &[(&str, &str, bool, &str)] = &[
     ("MOE_LOG", "on", false, "log lines on stderr: on or off"),
     (
         "MOE_DEFAULT_TEMPERATURE",
-        "1.0",
+        "(model vendor, else 1.0)",
         true,
         "temperature if the request has none",
     ),
     (
         "MOE_DEFAULT_TOP_P",
-        "1.0",
+        "(model vendor, else 1.0)",
         true,
         "top_p if the request has none",
     ),
     (
         "MOE_DEFAULT_TOP_K",
-        "0",
+        "(model vendor, else 0)",
         true,
         "top_k if the request has none",
     ),
     (
         "MOE_DEFAULT_MIN_P",
-        "0.0",
+        "(model vendor, else 0.0)",
         true,
         "min_p if the request has none",
     ),
@@ -226,6 +238,13 @@ impl Config {
                     check(!value.is_empty(), n, "a non-empty key")?;
                     config.api_key = Some(Secret(value));
                 }
+                "MOE_ALLOW_UNAUTHENTICATED" => {
+                    config.allow_unauthenticated = match value.trim() {
+                        "1" | "true" | "on" => true,
+                        "0" | "false" | "off" => false,
+                        _ => return Err(ConfigError(format!("{n}: expected 1 or 0"))),
+                    }
+                }
                 "MOE_MAX_BODY_BYTES" => {
                     config.max_body_bytes = parse(n, &value, "a number of bytes")?;
                     check(config.max_body_bytes > 0, n, "a number above 0")?;
@@ -267,18 +286,20 @@ impl Config {
                 "MOE_DEFAULT_TEMPERATURE" => {
                     let v: f32 = parse(n, &value, "a number")?;
                     check(v.is_finite() && v >= 0.0, n, "a number of at least 0")?;
-                    config.defaults.temperature = v;
+                    config.defaults.temperature = Some(v);
                 }
                 "MOE_DEFAULT_TOP_P" => {
                     let v: f32 = parse(n, &value, "a number")?;
                     check(v > 0.0 && v <= 1.0, n, "a number above 0 up to 1")?;
-                    config.defaults.top_p = v;
+                    config.defaults.top_p = Some(v);
                 }
-                "MOE_DEFAULT_TOP_K" => config.defaults.top_k = parse(n, &value, "a number")?,
+                "MOE_DEFAULT_TOP_K" => {
+                    config.defaults.top_k = Some(parse(n, &value, "a number")?);
+                }
                 "MOE_DEFAULT_MIN_P" => {
                     let v: f32 = parse(n, &value, "a number")?;
                     check((0.0..=1.0).contains(&v), n, "a number from 0 to 1")?;
-                    config.defaults.min_p = v;
+                    config.defaults.min_p = Some(v);
                 }
                 "MOE_DEFAULT_MAX_TOKENS" => {
                     let v: u32 = parse(n, &value, "a number above 0")?;
@@ -333,7 +354,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.port, 9000);
-        assert_eq!(config.defaults.top_k, 20);
+        assert_eq!(config.defaults.top_k, Some(20));
         assert_eq!(config.unknown_env, vec!["MOE_TYPO".to_owned()]);
         assert!(!format!("{config:?}").contains("s3cret"));
     }
@@ -353,6 +374,18 @@ mod tests {
             assert!(error.0.starts_with(name), "{error}");
             assert!(value.is_empty() || !error.0.contains(value), "{error}");
         }
+    }
+
+    #[test]
+    fn unauthenticated_bind_needs_an_explicit_switch() {
+        assert!(!Config::default().allow_unauthenticated);
+        let config = Config::from_vars(vars(&[("MOE_ALLOW_UNAUTHENTICATED", "1")]), &[]).unwrap();
+        assert!(config.allow_unauthenticated);
+        let config = Config::from_vars(vars(&[("MOE_ALLOW_UNAUTHENTICATED", "0")]), &[]).unwrap();
+        assert!(!config.allow_unauthenticated);
+        let error =
+            Config::from_vars(vars(&[("MOE_ALLOW_UNAUTHENTICATED", "yes")]), &[]).unwrap_err();
+        assert!(error.0.starts_with("MOE_ALLOW_UNAUTHENTICATED"), "{error}");
     }
 
     #[test]

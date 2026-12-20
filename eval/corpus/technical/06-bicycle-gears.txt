@@ -1,0 +1,15 @@
+Gear Ratios on a Bicycle
+
+A bicycle's gears do not add power. They let the rider choose how the power is delivered: as a large force at low speed, for climbing, or as a small force at high speed, for the flat. The choice is expressed as a ratio.
+
+The ratio. Divide the number of teeth on the front chainring by the number of teeth on the rear sprocket. A 40-tooth ring driving a 20-tooth sprocket gives a ratio of 2.0: the rear wheel turns twice for each turn of the pedals. With a 10-tooth sprocket the ratio is 4.0, and with a 40-tooth sprocket it is 1.0.
+
+Development. The ratio alone does not say how far the bicycle travels, because wheels differ in size. Multiply the ratio by the circumference of the wheel to get the development, the distance covered per turn of the pedals. A typical road wheel has a circumference of about 2.1 metres. At a ratio of 2.0 the bicycle moves 4.2 metres per turn; at 4.0 it moves 8.4 metres.
+
+Speed. Riders turn the pedals at a cadence that is comfortable for them, usually between 70 and 100 turns a minute. Speed follows directly. At 90 turns a minute and a development of 4.2 metres, the bicycle covers 378 metres a minute, which is 22.7 kilometres an hour. In the 4.0 ratio at the same cadence the speed is 45.4 kilometres an hour, which few riders can hold for long on level ground.
+
+Force. What the rider gains in distance is paid for in force. Doubling the ratio halves the force at the rear tyre for the same push on the pedal. On a steep hill the required force at the tyre is large, so a low ratio is needed. A slope of 10 per cent with a rider and bicycle of 85 kilograms needs about 83 newtons at the tyre just to overcome gravity, before any rolling or air resistance.
+
+Range and steps. Two figures describe a set of gears. The range is the highest ratio divided by the lowest. A system with ratios from 1.0 to 4.0 has a range of 400 per cent. The step is the change from one gear to the next. Steps of 10 to 15 per cent feel smooth; a step of 25 per cent forces a noticeable change of cadence. A wide range with few gears means large steps, which is why touring bicycles carry many sprockets.
+
+Duplicates. On a bicycle with two chainrings, some combinations give almost the same ratio. A 50-tooth ring with a 25-tooth sprocket and a 34-tooth ring with a 17-tooth sprocket are both exactly 2.0. A machine with 2 by 11 gears therefore has fewer than 22 distinct ratios, typically 14 or 15. The extreme diagonal combinations, large ring with large sprocket, also run the chain at an angle and wear it faster.

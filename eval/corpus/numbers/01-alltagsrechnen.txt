@@ -1,0 +1,45 @@
+Rechnen im Alltag: zwölf Aufgaben mit Lösungsweg
+
+1. Ein Zug fährt um 14:37 ab und kommt um 17:12 an. Wie lange dauert die Fahrt?
+Von 14:37 bis 15:00 sind es 23 Minuten, von 15:00 bis 17:00 zwei Stunden, dazu 12 Minuten.
+23 + 120 + 12 = 155 Minuten, also 2 Stunden und 35 Minuten.
+
+2. Ein Auto verbraucht 6,4 Liter auf 100 Kilometer. Wie viel braucht es für 375 Kilometer?
+375 : 100 = 3,75. 3,75 × 6,4 = 24,0 Liter.
+
+3. Der Liter kostet 1,729 Euro. Was kostet die Füllung aus Aufgabe 2?
+24 × 1,729 = 41,496, gerundet 41,50 Euro.
+
+4. Eine Rechnung über 238,00 Euro enthält 19 Prozent Mehrwertsteuer. Wie hoch ist der Nettobetrag?
+238,00 : 1,19 = 200,00 Euro. Die Steuer beträgt 38,00 Euro.
+
+5. Ein Rezept verlangt 3/4 Liter Milch. Vorhanden sind Becher mit 200 Millilitern. Wie viele Becher braucht man?
+3/4 Liter sind 750 Milliliter. 750 : 200 = 3,75. Man braucht 4 Becher und hat 50 Milliliter übrig.
+
+6. Ein Zimmer ist 4,20 Meter lang und 3,60 Meter breit. Wie viele Quadratmeter Boden sind zu verlegen, wenn
+man 8 Prozent Verschnitt einrechnet?
+4,20 × 3,60 = 15,12 Quadratmeter. 15,12 × 1,08 = 16,3296, also rund 16,33 Quadratmeter.
+
+7. Das Laminat wird in Paketen zu 2,22 Quadratmetern verkauft. Wie viele Pakete sind nötig?
+16,33 : 2,22 = 7,36. Es werden 8 Pakete gebraucht.
+
+8. Drei Freunde teilen eine Rechnung über 86,40 Euro. Einer hat bereits 20 Euro angezahlt. Wie viel zahlt jeder noch?
+86,40 : 3 = 28,80 Euro je Person. Wer angezahlt hat, zahlt noch 8,80 Euro, die beiden anderen je 28,80 Euro.
+Probe: 20 + 8,80 + 28,80 + 28,80 = 86,40.
+
+9. Ein Sparbetrag von 5.000 Euro wird drei Jahre lang mit 2,5 Prozent verzinst, die Zinsen bleiben stehen.
+Nach einem Jahr: 5.000 × 1,025 = 5.125,00 Euro.
+Nach zwei Jahren: 5.125 × 1,025 = 5.253,13 Euro.
+Nach drei Jahren: 5.253,13 × 1,025 = 5.384,45 Euro.
+
+10. Eine Wanderung ist 18 Kilometer lang und hat 600 Höhenmeter im Aufstieg. Man rechnet mit 4 Kilometern je
+Stunde in der Ebene und einer zusätzlichen Stunde je 400 Höhenmeter. Wie lange dauert sie?
+18 : 4 = 4,5 Stunden. 600 : 400 = 1,5 Stunden. Zusammen 6 Stunden, ohne Pausen.
+
+11. In einer Klasse mit 25 Kindern haben 14 ein Fahrrad, 9 einen Roller und 4 beides. Wie viele haben keines von beiden?
+14 + 9 − 4 = 19 Kinder haben mindestens eines. 25 − 19 = 6 Kinder haben keines.
+
+12. Ein Wasserhahn tropft alle zwei Sekunden. Zwanzig Tropfen ergeben einen Milliliter. Wie viel Wasser geht
+an einem Tag verloren?
+Ein Tag hat 86.400 Sekunden, das sind 43.200 Tropfen. 43.200 : 20 = 2.160 Milliliter, also 2,16 Liter am Tag
+und rund 788 Liter im Jahr.

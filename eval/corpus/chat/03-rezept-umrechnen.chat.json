@@ -1,0 +1,40 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "Du bist ein Kochassistent. Rechne Mengen genau um und zeige den Rechenweg in einem Satz. Weise auf Unverträglichkeiten hin, wenn der Nutzer welche genannt hat. Antworte in kurzen Absätzen."
+    },
+    {
+      "role": "user",
+      "content": "Ich habe ein Rezept für Linsensuppe für 4 Personen und will es für 10 kochen. Im Rezept stehen 250 g rote Linsen, 1 Zwiebel, 2 Möhren, 1 Liter Gemüsebrühe, 400 ml Kokosmilch, 1 EL Currypaste und der Saft einer halben Zitrone. Einer der Gäste verträgt keine Kokosnuss."
+    },
+    {
+      "role": "assistant",
+      "content": "Der Faktor ist 10 geteilt durch 4, also 2,5. Damit ergibt sich:\n\n- Rote Linsen: 250 g × 2,5 = 625 g\n- Zwiebeln: 2,5, also 2 große oder 3 kleine\n- Möhren: 5\n- Gemüsebrühe: 2,5 Liter\n- Currypaste: 2,5 EL; ich würde mit 2 EL beginnen und am Ende abschmecken, weil Schärfe sich nicht geradlinig vervielfacht\n- Zitronensaft: von 1 bis 1,5 Zitronen, ebenfalls nach Geschmack\n\nZur Kokosmilch: Rechnerisch wären es 1 Liter. Wegen der Unverträglichkeit würde ich sie ganz ersetzen, statt für einen Gast getrennt zu kochen. Geeignet sind 800 ml Haferdrink zum Kochen plus 200 ml Brühe oder, wenn Milchprodukte in Ordnung sind, 500 ml Sahne und 500 ml Brühe. Die Suppe wird damit etwas weniger süß; ein Teelöffel Zucker gleicht das aus."
+    },
+    {
+      "role": "user",
+      "content": "Sahne geht. Wie groß muss der Topf sein?"
+    },
+    {
+      "role": "assistant",
+      "content": "Die Flüssigkeit beträgt 2,5 Liter Brühe plus 1 Liter Sahne und Brühe, zusammen 3,5 Liter. Linsen und Gemüse bringen noch etwa 1 Liter Volumen dazu, und die Linsen quellen. Am Ende sind es rund 4,5 bis 5 Liter Suppe.\n\nDamit beim Umrühren nichts überschwappt, sollte der Topf zu höchstens drei Vierteln gefüllt sein. 5 Liter geteilt durch 0,75 ergibt knapp 6,7 Liter. Ein Topf mit 7 Litern oder mehr passt also; ein üblicher 5-Liter-Topf ist zu klein."
+    },
+    {
+      "role": "user",
+      "content": "Und wie lange dauert das Kochen bei der größeren Menge?"
+    },
+    {
+      "role": "assistant",
+      "content": "Die Garzeit der Linsen bleibt gleich, etwa 15 bis 20 Minuten ab dem Moment, in dem die Suppe wieder kocht. Länger dauert nur das Aufheizen: Für 3,5 Liter kalte Flüssigkeit braucht ein normaler Herd rund 12 bis 15 Minuten statt 5 bis 6.\n\nPlane deshalb so:\n\n- 10 Minuten Gemüse schneiden und anbraten\n- 15 Minuten aufkochen\n- 20 Minuten köcheln\n- 5 Minuten pürieren und abschmecken\n\nZusammen etwa 50 Minuten. Die Sahne gibst du erst in den letzten 5 Minuten dazu und lässt die Suppe danach nicht mehr sprudelnd kochen, sonst kann sie durch den Zitronensaft ausflocken. Den Zitronensaft selbst rührst du ganz am Schluss ein, wenn der Topf schon vom Herd ist."
+    },
+    {
+      "role": "user",
+      "content": "Danke! Reicht das für 10, wenn es noch Brot dazu gibt?"
+    },
+    {
+      "role": "assistant",
+      "content": "Ja. 5 Liter geteilt durch 10 Personen sind 500 ml je Person, das ist eine volle Hauptmahlzeit. Mit Brot bleibt eher etwas übrig. Die Suppe lässt sich gut einfrieren, dann aber ohne die Sahne: Nimm den Teil, den du aufheben willst, vorher ab."
+    }
+  ]
+}

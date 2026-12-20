@@ -620,21 +620,45 @@ impl Session<'_> {
             &sampling,
             self.suite.seed,
         );
+        // Ask for the token ids (`moe-server` sends them on request). An endpoint that
+        // refuses the field is asked again without it; the hash is then over the text.
+        let mut with_ids = body.clone();
+        with_ids["return_token_ids"] = json!(true);
         let (options, _) = self.next_request("determinism");
-        let first = stream_chat(&self.target, &body, &options);
+        let mut first = stream_chat(&self.target, &with_ids, &options);
+        let mut ids_refused = false;
+        if matches!(
+            first.outcome,
+            crate::client::Outcome::HttpStatus(400 | 404 | 422 | 501)
+        ) {
+            ids_refused = true;
+            let (options, _) = self.next_request("determinism");
+            first = stream_chat(&self.target, &body, &options);
+        }
         let (options, _) = self.next_request("determinism");
-        let second = stream_chat(&self.target, &body, &options);
+        let second = stream_chat(
+            &self.target,
+            if ids_refused { &body } else { &with_ids },
+            &options,
+        );
         let outcome = if first.is_complete() {
             second.outcome.label()
         } else {
             first.outcome.label()
         };
+        let complete = first.is_complete();
         crate::report::Determinism {
             prompt_id: def.prompt_id,
             seed: self.suite.seed,
             completion_tokens: first.usage.map(|usage| usage.completion_tokens),
-            text_sha256: crate::report::sha256_hex(first.text.as_bytes()),
-            repeatable: first.is_complete() && second.is_complete() && first.text == second.text,
+            text_sha256: crate::report::text_sha256(&first.reasoning_text, &first.text),
+            text_chars: first.reasoning_text.chars().count() + first.text.chars().count(),
+            complete,
+            repeatable: complete
+                && second.is_complete()
+                && first.text == second.text
+                && first.reasoning_text == second.reasoning_text
+                && first.token_ids == second.token_ids,
             token_ids: first.token_ids,
             outcome,
         }

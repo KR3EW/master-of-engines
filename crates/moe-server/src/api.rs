@@ -115,6 +115,7 @@ pub const SUPPORTED: &[&str] = &[
     "response_format",
     "prompt_cache_key",
     "return_progress",
+    "return_token_ids",
     "continue_final_message",
 ];
 
@@ -179,6 +180,8 @@ pub struct ChatParams {
     pub conversation: Option<u64>,
     /// Name of the reasoning effort in use
     pub reasoning_effort: Option<String>,
+    /// `return_token_ids`: send the ids of the generated tokens along
+    pub token_ids: bool,
     /// Fields that were accepted without effect.
     pub ignored: Vec<String>,
     /// Changes the server made to the request, in words.
@@ -191,8 +194,73 @@ pub struct ParseContext<'a> {
     pub capabilities: Capabilities,
     /// Reasoning efforts the model accepts.
     pub reasoning_efforts: &'a [String],
-    /// Server defaults.
+    /// The reasoning effort of the model when a request sets none.
+    pub default_reasoning_effort: Option<&'a str>,
+    /// Server defaults, already merged with the recommendation of the model
+    /// vendor; a sampling field that is still `None` takes the neutral value.
     pub defaults: &'a Defaults,
+}
+
+/// The effort names clients send, weakest first.
+const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn effort_rank(name: &str) -> Option<usize> {
+    EFFORT_ORDER.iter().position(|known| *known == name)
+}
+
+/// Maps a requested reasoning effort to one the model supports; `None` if
+/// the model takes no reasoning effort at all.
+///
+/// A supported name is kept. `none` becomes the weakest supported effort
+/// (unless the model supports `none` itself). Any other known name becomes
+/// the next stronger supported effort, or the strongest one if there is no
+/// stronger. A name outside the known order becomes the default of the
+/// model.
+pub fn map_reasoning_effort(
+    requested: &str,
+    supported: &[String],
+    default: Option<&str>,
+) -> Option<String> {
+    if supported.is_empty() {
+        return None;
+    }
+    if supported.iter().any(|name| name == requested) {
+        return Some(requested.to_owned());
+    }
+    let mut ranked: Vec<(usize, &String)> = supported
+        .iter()
+        .filter_map(|name| Some((effort_rank(name)?, name)))
+        .collect();
+    ranked.sort();
+    let fallback = || {
+        default
+            .filter(|name| supported.iter().any(|known| known == name))
+            .map_or_else(|| supported[0].clone(), str::to_owned)
+    };
+    let (Some(rank), Some(weakest), Some(strongest)) =
+        (effort_rank(requested), ranked.first(), ranked.last())
+    else {
+        return Some(fallback());
+    };
+    if rank == 0 {
+        return Some(weakest.1.clone());
+    }
+    let next = ranked.iter().find(|(known, _)| *known > rank);
+    Some(next.unwrap_or(strongest).1.clone())
+}
+
+/// A client-chosen name as it may appear in a header and in the log.
+fn plain_name(name: &str) -> String {
+    name.chars()
+        .take(32)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// The fields of a request body, not yet interpreted.
@@ -378,7 +446,7 @@ impl RawBody {
 
         let defaults = context.defaults;
         let temperature = match self.value("temperature")? {
-            None => defaults.temperature,
+            None => defaults.temperature.unwrap_or(1.0),
             Some(value) => {
                 let number = as_f64("temperature", &value)?;
                 if !(0.0..=100.0).contains(&number) {
@@ -388,7 +456,7 @@ impl RawBody {
             }
         };
         let top_p = match self.value("top_p")? {
-            None => defaults.top_p,
+            None => defaults.top_p.unwrap_or(1.0),
             Some(value) => {
                 let number = as_f64("top_p", &value)?;
                 if !(number > 0.0 && number <= 1.0) {
@@ -398,11 +466,11 @@ impl RawBody {
             }
         };
         let top_k = match self.value("top_k")? {
-            None => defaults.top_k,
+            None => defaults.top_k.unwrap_or(0),
             Some(value) => as_u32("top_k", &value)?,
         };
         let min_p = match self.value("min_p")? {
-            None => defaults.min_p,
+            None => defaults.min_p.unwrap_or(0.0),
             Some(value) => {
                 let number = as_f64("min_p", &value)?;
                 if !(0.0..=1.0).contains(&number) {
@@ -417,6 +485,7 @@ impl RawBody {
             Some(value) => Some(as_str("reasoning_effort", &value)?.to_owned()),
             None => None,
         };
+        let mut reasoning_off = false;
         // The nested form some clients send: {"enabled": true, "effort": "high"}.
         if let Some(reasoning) = self.value("reasoning")? {
             let object = reasoning
@@ -437,35 +506,61 @@ impl RawBody {
                         effort_name = Some(name.to_owned());
                         effort_param = "reasoning.effort";
                     }
-                    "enabled" => {
-                        if !as_bool(&param, value)? {
-                            return Err(ApiError::unsupported(
-                                param,
-                                format!(
-                                    "This model cannot answer without reasoning; it accepts the efforts {}.",
-                                    context.reasoning_efforts.join(", ")
-                                ),
-                            ));
-                        }
-                    }
+                    "enabled" => reasoning_off = !as_bool(&param, value)?,
                     _ => return Err(ApiError::unsupported(param, "")),
                 }
             }
         }
-        let effort_name = effort_name.or_else(|| defaults.reasoning_effort.clone());
-        if let Some(name) = &effort_name {
-            let effort = ReasoningEffort::from_name(name)
-                .filter(|_| context.reasoning_efforts.contains(name))
-                .ok_or_else(|| {
+        // An effort the model does not have is never refused and never
+        // changed silently: it is mapped to a supported one and the change
+        // is reported with the old and the new value.
+        let supported = context.reasoning_efforts;
+        let (wanted, wanted_label) = if reasoning_off {
+            (
+                Some("none".to_owned()),
+                "reasoning.enabled false".to_owned(),
+            )
+        } else if let Some(name) = effort_name {
+            let label = format!("{effort_param} '{}'", plain_name(&name));
+            (Some(name), label)
+        } else if let Some(name) = defaults.reasoning_effort.clone() {
+            let label = format!("MOE_DEFAULT_REASONING_EFFORT '{}'", plain_name(&name));
+            (Some(name), label)
+        } else {
+            (None, String::new())
+        };
+        let mut effort_name = None;
+        if let Some(wanted) = wanted {
+            let mapped = map_reasoning_effort(&wanted, supported, context.default_reasoning_effort);
+            match &mapped {
+                Some(name) if *name == wanted => {}
+                Some(name) => {
+                    let why = if wanted == "none" {
+                        "this model cannot answer without reasoning; "
+                    } else {
+                        ""
+                    };
+                    adjusted.push(format!(
+                        "{wanted_label} changed to reasoning_effort '{name}' ({why}supported: {})",
+                        supported.join("/")
+                    ));
+                }
+                None => adjusted.push(format!(
+                    "{wanted_label} dropped (this model takes no reasoning effort)"
+                )),
+            }
+            if let Some(name) = &mapped {
+                // A supported name the prompt format does not know cannot
+                // happen with a real tokenizer file; refuse it by name.
+                let effort = ReasoningEffort::from_name(name).ok_or_else(|| {
                     ApiError::invalid(
                         effort_param,
-                        format!(
-                            "this model accepts {}",
-                            context.reasoning_efforts.join(", ")
-                        ),
+                        format!("this model accepts {}", supported.join(", ")),
                     )
                 })?;
-            chat.reasoning_effort = Some(effort);
+                chat.reasoning_effort = Some(effort);
+            }
+            effort_name = mapped;
         }
 
         let logprobs_on = self.flag("logprobs")?;
@@ -630,6 +725,7 @@ impl RawBody {
             grammar,
             conversation,
             reasoning_effort: effort_name,
+            token_ids: self.flag("return_token_ids")?,
             ignored,
             adjusted,
         })
@@ -677,6 +773,7 @@ impl RawBody {
             | "response_format"
             | "prompt_cache_key"
             | "return_progress"
+            | "return_token_ids"
             | "continue_final_message" => Ok(()),
             "user" | "metadata" | "store" | "service_tier" | "safety_identifier" => {
                 ignored.push(name.to_owned());
@@ -1023,4 +1120,90 @@ fn parse_tool_calls(at: &str, value: Option<&Value>) -> Result<Vec<ToolCall>, Ap
         calls.push(call);
     }
     Ok(calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(requested: &str, supported: &[&str], default: Option<&str>) -> Option<String> {
+        let supported: Vec<String> = supported.iter().map(|name| (*name).to_owned()).collect();
+        map_reasoning_effort(requested, &supported, default)
+    }
+
+    #[test]
+    fn efforts_of_mistral_5_nano() {
+        let model = ["low", "high", "max"];
+        for (requested, used) in [
+            ("low", "low"),
+            ("high", "high"),
+            ("max", "max"),
+            ("none", "low"),
+            ("minimal", "low"),
+            ("medium", "high"),
+            ("xhigh", "max"),
+            // Not in the order clients use: the default of the model.
+            ("ultra", "high"),
+            ("", "high"),
+            ("HIGH", "high"),
+        ] {
+            assert_eq!(
+                map(requested, &model, Some("high")).as_deref(),
+                Some(used),
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_sets_of_efforts() {
+        // A model that can answer without reasoning keeps `none`.
+        let with_off = ["none", "low", "medium", "high"];
+        assert_eq!(
+            map("none", &with_off, Some("medium")).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            map("minimal", &with_off, Some("medium")).as_deref(),
+            Some("low")
+        );
+        // Above the strongest: the strongest.
+        assert_eq!(
+            map("xhigh", &with_off, Some("medium")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            map("max", &with_off, Some("medium")).as_deref(),
+            Some("high")
+        );
+        // One effort only: everything becomes it.
+        for requested in ["none", "low", "max", "strange"] {
+            assert_eq!(map(requested, &["high"], None).as_deref(), Some("high"));
+        }
+        // The order of the list does not matter.
+        assert_eq!(
+            map("medium", &["max", "low", "high"], None).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            map("none", &["max", "low", "high"], None).as_deref(),
+            Some("low")
+        );
+        // An unknown name without a usable default: the first listed effort.
+        assert_eq!(
+            map("strange", &["max", "low"], Some("gone")).as_deref(),
+            Some("max")
+        );
+        // A model without reasoning efforts takes none.
+        assert_eq!(map("high", &[], Some("high")), None);
+        assert_eq!(map("none", &[], None), None);
+    }
+
+    #[test]
+    fn client_names_are_made_plain() {
+        assert_eq!(plain_name("medium"), "medium");
+        assert_eq!(plain_name("a b\r\nX-Evil: 1"), "a?b??X-Evil??1");
+        assert_eq!(plain_name(&"x".repeat(100)).len(), 32);
+        assert_eq!(plain_name("h\u{f6}her"), "h?her");
+    }
 }

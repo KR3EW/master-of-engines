@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 moe-core = { path = "../moe-core" }
 moe-format = { path = "../moe-format" }
+moe-pack = { path = "../moe-pack" }
+rayon = "1"
 
 [dev-dependencies]
 serde_json = "1"

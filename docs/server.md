@@ -53,18 +53,19 @@ A field with the value `null` counts as absent.
 | `max_tokens`, `max_completion_tokens` | The same thing; if both are sent they must be equal. A value above the room left in the context is lowered and reported in `X-MoE-Adjusted` |
 | `stop` | A string or up to 16 strings. Applied by the server to the answer text (not to reasoning or tool arguments); the stop string is not part of the answer; the generation is cancelled |
 | `seed` | Integer |
-| `temperature` | 0 to 100; 0 is greedy |
+| `temperature` | 0 to 100; 0 is greedy. Absent: see "Sampling defaults" |
 | `top_p` | Above 0, at most 1 |
 | `top_k` | Integer, 0 = off |
 | `min_p` | 0 to 1, 0 = off |
-| `reasoning_effort` | One of the efforts the tokenizer file lists (`low`, `high`, `max` for Mistral 5 Nano; default `high`). Other names are rejected with the list |
-| `reasoning` | Nested form of the same: `{"effort": "high", "enabled": true}`. `enabled: false` is rejected: the model has no setting without reasoning |
+| `reasoning_effort` | A string. The efforts a model has are listed by its tokenizer file (`low`, `high`, `max` for Mistral 5 Nano; default `high`) and shown in `/health`. A name the model does not have is mapped, not refused: see "Reasoning effort" |
+| `reasoning` | Nested form of the same: `{"effort": "high", "enabled": true}`. `enabled: false` asks for no reasoning |
 | `logprobs`, `top_logprobs` | Only if the engine reports the capability; `top_logprobs` up to the engine's limit (at most 20) |
 | `tools` | Functions (`type: "function"`). The JSON text of `parameters` goes into the prompt with the key order of the request |
 | `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt) |
 | `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only if the engine reports grammar masking, else 400 `unsupported_response_format` |
 | `prompt_cache_key` | Hashed (FNV-1a, 64 bit) into the conversation id the engine uses to place its cache |
 | `return_progress` | With `stream: true`: prompt reading progress as SSE comment lines (`: prompt_progress processed=… total=… cached=…`) |
+| `return_token_ids` | `true` adds the ids of the generated tokens: `choices[0].token_ids` in every stream chunk (the tokens since the previous chunk; a chunk can carry none or several) and in the answer without a stream. Absent or `false`: no such field |
 | `continue_final_message` | The last message, an assistant message, is the start of the answer (same as `prefix: true` on that message) |
 
 ### Accepted and ignored (named in `X-MoE-Ignored` and in the log)
@@ -86,6 +87,46 @@ masking of tool arguments), `enable_thinking`, `thinking`, `max_thinking_tokens`
 `reasoning_effort`), `audio`, `prediction`, `web_search_options`, non-neutral penalties and
 `logit_bias`, `n` above 1, unknown fields inside `stream_options`, `reasoning`, messages, tool calls
 and tools.
+
+### Reasoning effort
+
+Clients send effort names a model may not have (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`). Such a request is served, never refused and never changed silently:
+
+- A name the model has is used as it is.
+- A name between two efforts of the model becomes the next stronger one; a name above the strongest
+  becomes the strongest. For Mistral 5 Nano (`low`, `high`, `max`): `minimal` → `low`, `medium` →
+  `high`, `xhigh` → `max`.
+- `none` and `reasoning.enabled: false` switch reasoning off if the prompt format of the model can
+  express that (it lists `none`); otherwise they become the weakest effort (`low` for Mistral 5
+  Nano, which cannot answer without reasoning). `enabled: false` wins over an effort sent with it.
+- A name outside that list becomes the default effort of the model.
+- If the model takes no reasoning effort at all, the field is dropped.
+
+Every change is named with the old and the new value in the response header `X-MoE-Adjusted` and in
+the `adjusted` field of the log line, for example
+`reasoning_effort 'medium' changed to reasoning_effort 'high' (supported: low/high/max)`. The log
+field `reasoning_effort` holds the effort that was used. A wrong type (a number, a list) and two
+different names in `reasoning_effort` and `reasoning.effort` are still a 400.
+
+### Sampling defaults
+
+For `temperature`, `top_p`, `top_k` and `min_p` the first of these that exists is used:
+
+1. the value in the request;
+2. the server default the operator set (`MOE_DEFAULT_TEMPERATURE` and so on);
+3. the recommendation of the model vendor from the model description of the engine (for Mistral 5
+   Nano: `temperature` 1.0, `top_p` 1.0, `min_p` 0.005);
+4. the neutral value (`temperature` 1.0, `top_p` 1.0, `top_k` off, `min_p` off).
+
+`/health` shows the values a request without sampling fields gets (`defaults`) and where each one
+comes from (`defaults.sampling_source`: `config`, `model` or `neutral`).
+
+`max_tokens` above the room left in the context is lowered and reported, not refused.
+
+Log probabilities (`logprobs`) describe the distribution of the model: the softmax of its logits at
+that position, before temperature, `top_p`, `top_k` and `min_p` are applied. They do not change
+with the sampling settings of the request.
 
 ## Messages
 
@@ -157,6 +198,13 @@ With `stream: true` the answer is `text/event-stream`, each event a `data:` line
 If the engine fails after the stream began, an event `data: {"error": {…}}` is sent, followed by
 `data: [DONE]`.
 
+With `return_token_ids: true` every chunk of kind 1 to 3 has `choices[0].token_ids`, the ids of the
+tokens generated since the previous chunk. A token that yields no text of its own (part of a
+character, a control token) travels with the next chunk; the chunk with the `finish_reason` carries
+what is left. All lists in order are exactly the tokens the server took from the engine, including
+the token that completed a stop string. Whether the end-of-sequence token is among them depends on
+the engine.
+
 Response headers: `X-Request-Id` (the value of the request header `X-Client-Request-Id` if it is 1
 to 128 characters of letters, digits and `-_.:`, else a generated id), `X-MoE-Ignored`,
 `X-MoE-Adjusted`.
@@ -204,30 +252,47 @@ request. Values in a request always win over defaults.
 
 | Variable | Default | Changes output | Meaning |
 |---|---|---|---|
-| `MOE_HOST` | `127.0.0.1` | no | Address to bind to. A non-loopback address is reported at start (`non_loopback_bind`) |
+| `MOE_HOST` | `127.0.0.1` | no | Address to bind to. An address outside loopback needs `MOE_API_KEY` (see "Binding outside loopback") and is reported at start (`non_loopback_bind`) |
 | `MOE_PORT` | `8080` | no | Port; `0` picks a free one |
 | `MOE_API_KEY` | unset | no | If set, every route except `/health` needs `Authorization: Bearer <key>`. Compared in constant time, never logged |
+| `MOE_ALLOW_UNAUTHENTICATED` | `0` | no | `1` allows a bind outside loopback without `MOE_API_KEY`. Reported at start (`unauthenticated_bind`) |
 | `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
 | `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024) |
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
 | `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
 | `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
 | `MOE_LOG` | `on` | no | `on` or `off`: JSON log lines on stderr |
-| `MOE_DEFAULT_TEMPERATURE` | `1.0` | **yes** | `temperature` for requests without one |
-| `MOE_DEFAULT_TOP_P` | `1.0` | **yes** | `top_p` for requests without one |
-| `MOE_DEFAULT_TOP_K` | `0` | **yes** | `top_k` for requests without one |
-| `MOE_DEFAULT_MIN_P` | `0.0` | **yes** | `min_p` for requests without one |
+| `MOE_DEFAULT_TEMPERATURE` | model vendor, else `1.0` | **yes** | `temperature` for requests without one |
+| `MOE_DEFAULT_TOP_P` | model vendor, else `1.0` | **yes** | `top_p` for requests without one |
+| `MOE_DEFAULT_TOP_K` | model vendor, else `0` | **yes** | `top_k` for requests without one |
+| `MOE_DEFAULT_MIN_P` | model vendor, else `0.0` | **yes** | `min_p` for requests without one |
 | `MOE_DEFAULT_MAX_TOKENS` | unset | **yes** | `max_tokens` for requests without one; unset = until the context is full |
-| `MOE_DEFAULT_REASONING_EFFORT` | unset | **yes** | `reasoning_effort` for requests without one; unset = the default of the tokenizer file |
+| `MOE_DEFAULT_REASONING_EFFORT` | unset | **yes** | `reasoning_effort` for requests without one; unset = the default of the tokenizer file. A name the model does not have is mapped and reported like one in a request |
 
 The table is also in the code (`moe_server::config::VARIABLES`); a test checks that every variable
 listed there is parsed.
+
+### Binding outside loopback
+
+Without a key every machine that can reach the address can use the model. The server therefore
+refuses to start on an address outside loopback (`MOE_HOST` other than `127.0.0.1` or `::1`,
+including `0.0.0.0`) unless one of these is true:
+
+- `MOE_API_KEY` is set, or
+- `MOE_ALLOW_UNAUTHENTICATED=1` is set. The log then has a warning line
+  `"event": "unauthenticated_bind"` that says so in words. It is written once, when the address is
+  bound (`Server::bind`) or, for a listener bound elsewhere, when serving starts (`Server::serve`).
+
+The refusal is an error at start (`refusing to serve on <address> without a key: …`) from both
+`Server::bind` and `Server::serve`, not a silent fallback to loopback. `/health` stays open with a key as well; it shows the model, limits and
+defaults, never content.
 
 ## Log
 
 One JSON object per line on stderr.
 
-At start: `unknown_env` (one per unknown variable), `non_loopback_bind` if it applies, then `start`
+At start: `unknown_env` (one per unknown variable), `non_loopback_bind` and `unauthenticated_bind`
+if they apply, then `start`
 with version, bind address, model, context length, limits, whether a key is set, and the sampling
 defaults. At the end: `stop`.
 
@@ -256,8 +321,16 @@ pub trait Engine: Send + Sync + 'static {
     fn models(&self) -> Vec<ModelInfo>;            // id, context_length, capabilities
     /// Starts a generation; must return quickly. Dropping the stream cancels it.
     fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError>;
+    /// Sampling values the model vendor recommends; the default is "none".
+    fn recommended_sampling(&self, model: &str) -> Option<RecommendedSampling> { None }
 }
 ```
+
+- `RecommendedSampling`: `temperature`, `top_p`, `top_k`, `min_p`, each optional. It comes from the
+  model description of the engine and becomes the default for requests that leave the field out
+  (see "Sampling defaults"). Values outside the valid range are not used.
+- `TokenLogprob` holds log probabilities of the model distribution (softmax of the logits, before
+  temperature and filters).
 
 - `GenerateRequest`: `model`, `prompt: Vec<u32>`, `sampling: SamplingParams` (`temperature`,
   `top_p`, `top_k`, `min_p`, `seed: Option<u64>`, `max_tokens`, `stop`), `conversation: Option<u64>`,

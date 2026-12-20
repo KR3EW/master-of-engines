@@ -1,0 +1,13 @@
+How a Cache Works, and When It Hurts
+
+A cache is a small, fast store that keeps copies of answers so that the slow way of getting them does not have to be repeated. The idea is the same whether the slow thing is a disk, a database, a remote server or a long calculation. A request arrives; the cache is asked first; if it holds the answer (a hit), the answer is returned at once; if not (a miss), the slow path runs and its result is stored on the way back.
+
+Why it works. Caches rely on a property of real workloads called locality. Requests are not spread evenly. A small part of the data is asked for again and again, and something that was needed a moment ago is likely to be needed again soon. If one tenth of the items account for nine tenths of the requests, a cache that holds only that tenth removes most of the slow work.
+
+The hit rate. The benefit can be estimated with one line of arithmetic. Let the fast path cost 1 millisecond, the slow path 50 milliseconds, and the hit rate be h. The average cost is h × 1 + (1 − h) × 51, because a miss pays for the failed lookup as well. At a hit rate of 90 per cent the average is 6 milliseconds; at 99 per cent it is 1.5. Note how much the last few per cent matter: going from 90 to 99 cuts the average by a factor of four.
+
+Eviction. A cache is smaller than the data behind it, so something must be thrown out when it is full. The common rule is to discard the entry that has gone unused for the longest time, known as least recently used. It is simple and close to optimal for many workloads. Its weakness is a single large scan that touches every item once and pushes out everything useful. Variants that also count how often an entry was used resist this better.
+
+Staleness. The hard problem is not speed but truth. A cached answer is a copy, and the original may change. There are three usual defences. An entry may be given a time to live, after which it is fetched again. The writer may delete the entry whenever it changes the original. Or each entry may carry a version number that is checked cheaply against the source. Each trades freshness against cost, and none is free.
+
+When it hurts. A cache adds a second place where data lives, and with it a class of faults that are hard to reproduce: the answer was right an hour ago. It can also hide a slow system until the day the cache is empty, after a restart, when every request misses at once and the slow path collapses under the load. A system should therefore be tested with a cold cache, and it should survive, slowly, with no cache at all.

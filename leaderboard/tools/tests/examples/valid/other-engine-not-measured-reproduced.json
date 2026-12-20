@@ -1,0 +1,174 @@
+{
+  "schema_version": "0.2",
+  "result_id": "9ae1d4d50377",
+  "created_utc": "2026-12-20T10:00:00Z",
+  "submission": {
+    "github": "example-user",
+    "state": "reproduced-1",
+    "license": "CC0-1.0"
+  },
+  "tool": {
+    "name": "moe-bench",
+    "version": "0.0.0",
+    "commit": "e539d0b20246fdc8724b57ca5ebf6451d4ef5122",
+    "suite_version": "0.1"
+  },
+  "challenge": {
+    "source": "git-main-commit",
+    "value": "fbc31363753ed5c560fdf029b5c82bc8a442bf01"
+  },
+  "engine": {
+    "name": "example-engine",
+    "version": "b1234",
+    "commit": "57900376c23f7023068bac9c61812fe3ac234a49",
+    "binary_sha256": "a692726b56414d4aa73715d0c0b15e57caea22c9d8bc2449ea8a3868f19260f0",
+    "adapter": "example-engine",
+    "build": {
+      "official": false
+    }
+  },
+  "model": {
+    "name": "example-model",
+    "source_repo": "example-org/example-model",
+    "revision": "07224e5c4446e2125ab034ad3df49c353696b322",
+    "format": "safetensors",
+    "files": [
+      {
+        "name": "consolidated-00001-of-00002.safetensors",
+        "bytes": 1048576,
+        "sha256": "690b7596da27a7f534f2f1bc781716113e9d47db180c9e69a830af8cc4e1483e"
+      },
+      {
+        "name": "consolidated-00002-of-00002.safetensors",
+        "bytes": 524288,
+        "sha256": "758b5e6c4916016312737c05ed39e7a84f600305a60f5d7abfe9fa4f958169fc"
+      }
+    ]
+  },
+  "hardware": {
+    "class_id": "example-chip-64g",
+    "cpu": {
+      "vendor": "Example",
+      "model": "Example Chip 9000 (16 cores)",
+      "cores": 16,
+      "threads": 32
+    },
+    "memory": {
+      "total_gib": 64,
+      "source": "detected"
+    },
+    "power": {
+      "source": "ac"
+    }
+  },
+  "software": {
+    "os": {
+      "name": "Example Linux",
+      "version": "1.0"
+    },
+    "kernel": "6.0.0-example"
+  },
+  "settings": {
+    "tier": "fast",
+    "approximations": [
+      {
+        "name": "undeclared",
+        "value": "unknown"
+      }
+    ],
+    "backend": "example-backend",
+    "threads": 16,
+    "context": 16384,
+    "tuned": false,
+    "prompt_cache": false,
+    "flags": [
+      "--threads=16"
+    ]
+  },
+  "conditions": {
+    "quiet": true,
+    "idle_cpu_pct": 0.8,
+    "throttled": "unknown"
+  },
+  "session": {
+    "attempt_index": 1,
+    "aborted_runs": 0
+  },
+  "scenarios": [
+    {
+      "id": "decode-short",
+      "unit": "tok/s",
+      "warmup_runs": 1,
+      "runs": [
+        10.1,
+        10.3,
+        10.2,
+        10.0,
+        10.2
+      ],
+      "median": 10.2,
+      "min": 10.0,
+      "max": 10.3,
+      "cv_pct": 1.122
+    },
+    {
+      "id": "decode-long",
+      "unit": "tok/s",
+      "warmup_runs": 1,
+      "runs": [
+        9.8,
+        9.9,
+        9.7,
+        9.9,
+        9.8
+      ],
+      "median": 9.8,
+      "min": 9.7,
+      "max": 9.9,
+      "cv_pct": 0.852
+    },
+    {
+      "id": "prefill-512",
+      "unit": "tok/s",
+      "warmup_runs": 1,
+      "runs": [
+        100.5,
+        101.0,
+        99.5,
+        100.0,
+        100.2
+      ],
+      "median": 100.2,
+      "min": 99.5,
+      "max": 101.0,
+      "cv_pct": 0.558
+    },
+    {
+      "id": "prefill-8k",
+      "unit": "tok/s",
+      "warmup_runs": 1,
+      "runs": [
+        90.0,
+        91.5,
+        90.5,
+        89.5,
+        90.2
+      ],
+      "median": 90.2,
+      "min": 89.5,
+      "max": 91.5,
+      "cv_pct": 0.823
+    }
+  ],
+  "accuracy": {
+    "status": "not-measured"
+  },
+  "determinism": {
+    "prompt_id": "det-01",
+    "seed": 20261220,
+    "sampler": "greedy",
+    "n_tokens": 256,
+    "kind": "text",
+    "sequence_sha256": "7ac33474925bdda3c478ab917d6cb2daeedccfdb5db2b3f4f5761dfd63f47566"
+  }
+}

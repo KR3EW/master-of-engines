@@ -21,7 +21,7 @@ pub use codec::{ChatCodec, CodecError, OutputSplitter, TekkenCodec, ToyCodec};
 pub use config::{Config, ConfigError, Defaults, Secret};
 pub use engine::{
     Cancelled, Capabilities, Engine, EngineError, Event, EventSender, EventStream, Finish,
-    FinishReason, GenerateRequest, Grammar, ModelInfo, SamplingParams, TokenLogprob, ToyCounters,
-    ToyEngine, ToyScript,
+    FinishReason, GenerateRequest, Grammar, ModelInfo, RecommendedSampling, SamplingParams,
+    TokenLogprob, ToyCounters, ToyEngine, ToyScript,
 };
 pub use server::{LogSink, Server};

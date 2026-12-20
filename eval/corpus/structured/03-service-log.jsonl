@@ -1,0 +1,22 @@
+{"ts":"2025-03-11T08:00:00.104Z","level":"info","service":"gateway","event":"startup","version":"2.14.1","listen":"0.0.0.0:8080","workers":8}
+{"ts":"2025-03-11T08:00:00.611Z","level":"info","service":"gateway","event":"upstream_ready","upstream":"orders","latency_ms":12}
+{"ts":"2025-03-11T08:00:00.640Z","level":"info","service":"gateway","event":"upstream_ready","upstream":"catalog","latency_ms":9}
+{"ts":"2025-03-11T08:00:01.002Z","level":"warn","service":"gateway","event":"upstream_slow","upstream":"payments","latency_ms":840,"threshold_ms":500}
+{"ts":"2025-03-11T08:00:04.317Z","level":"info","service":"gateway","event":"request","id":"req-000001","method":"GET","path":"/catalog/items","query":{"page":1,"size":50},"status":200,"duration_ms":23,"bytes":18244}
+{"ts":"2025-03-11T08:00:04.920Z","level":"info","service":"gateway","event":"request","id":"req-000002","method":"GET","path":"/catalog/items/4471","status":200,"duration_ms":7,"bytes":912,"cache":"hit"}
+{"ts":"2025-03-11T08:00:05.488Z","level":"info","service":"gateway","event":"request","id":"req-000003","method":"POST","path":"/orders","status":201,"duration_ms":64,"bytes":301,"order":{"id":"o-88213","items":3,"total":57.40,"currency":"EUR"}}
+{"ts":"2025-03-11T08:00:05.733Z","level":"info","service":"orders","event":"order_created","order_id":"o-88213","customer":"c-1042","lines":[{"sku":"PS-110","qty":1,"price":24.90},{"sku":"GL-020","qty":2,"price":16.25}],"total":57.40}
+{"ts":"2025-03-11T08:00:06.051Z","level":"error","service":"gateway","event":"request","id":"req-000004","method":"POST","path":"/payments","status":504,"duration_ms":5000,"error":{"kind":"upstream_timeout","upstream":"payments","retries":2}}
+{"ts":"2025-03-11T08:00:06.052Z","level":"warn","service":"gateway","event":"circuit_open","upstream":"payments","failures":5,"window_s":30,"retry_after_s":15}
+{"ts":"2025-03-11T08:00:07.900Z","level":"info","service":"gateway","event":"request","id":"req-000005","method":"POST","path":"/payments","status":503,"duration_ms":1,"error":{"kind":"circuit_open","upstream":"payments"}}
+{"ts":"2025-03-11T08:00:09.418Z","level":"info","service":"gateway","event":"request","id":"req-000006","method":"GET","path":"/orders/o-88213","status":200,"duration_ms":11,"bytes":455}
+{"ts":"2025-03-11T08:00:12.006Z","level":"debug","service":"catalog","event":"cache_stats","entries":1820,"hits":15233,"misses":611,"hit_rate":0.9614,"evictions":42}
+{"ts":"2025-03-11T08:00:21.060Z","level":"info","service":"gateway","event":"circuit_half_open","upstream":"payments"}
+{"ts":"2025-03-11T08:00:21.377Z","level":"info","service":"gateway","event":"request","id":"req-000007","method":"POST","path":"/payments","status":200,"duration_ms":310,"payment":{"id":"p-55102","order_id":"o-88213","amount":57.40,"method":"card","captured":true}}
+{"ts":"2025-03-11T08:00:21.378Z","level":"info","service":"gateway","event":"circuit_closed","upstream":"payments","open_for_s":15.326}
+{"ts":"2025-03-11T08:00:21.702Z","level":"info","service":"orders","event":"order_paid","order_id":"o-88213","payment_id":"p-55102","paid_at":"2025-03-11T08:00:21.377Z"}
+{"ts":"2025-03-11T08:00:30.000Z","level":"info","service":"gateway","event":"metrics","window_s":30,"requests":7,"by_status":{"200":4,"201":1,"503":1,"504":1},"p50_ms":23,"p95_ms":5000,"error_rate":0.2857}
+{"ts":"2025-03-11T08:00:31.144Z","level":"info","service":"gateway","event":"request","id":"req-000008","method":"DELETE","path":"/orders/o-88213/lines/2","status":409,"duration_ms":6,"error":{"kind":"conflict","detail":"order already paid"}}
+{"ts":"2025-03-11T08:00:33.529Z","level":"info","service":"gateway","event":"request","id":"req-000009","method":"GET","path":"/catalog/items","query":{"page":2,"size":50,"sort":"-price"},"status":200,"duration_ms":31,"bytes":17650}
+{"ts":"2025-03-11T08:00:40.811Z","level":"warn","service":"catalog","event":"slow_query","table":"items","rows":48211,"duration_ms":412,"hint":"missing index on (category, price)"}
+{"ts":"2025-03-11T08:01:00.000Z","level":"info","service":"gateway","event":"metrics","window_s":30,"requests":2,"by_status":{"200":1,"409":1},"p50_ms":6,"p95_ms":31,"error_rate":0.0}

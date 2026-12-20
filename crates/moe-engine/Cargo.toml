@@ -1,0 +1,25 @@
+[package]
+name = "moe-engine"
+description = "Connects a backend, the sampler and the draft driver into a running engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+moe-core = { path = "../moe-core" }
+moe-draft = { path = "../moe-draft" }
+moe-format = { path = "../moe-format" }
+moe-sample = { path = "../moe-sample" }
+moe-server = { path = "../moe-server" }
+serde_json = "1"
+
+[dev-dependencies]
+moe-ref = { path = "../moe-ref" }
+moe-tokenizer = { path = "../moe-tokenizer" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+
+[lints]
+workspace = true

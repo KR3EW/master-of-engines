@@ -121,6 +121,8 @@ pub struct StreamTiming {
     pub finish_reason: Option<String>,
     /// Generated content (kept in memory for follow-up turns and hashing, never written).
     pub text: String,
+    /// Generated reasoning text (kept in memory for hashing, never written).
+    pub reasoning_text: String,
     /// Number of reasoning characters received.
     pub reasoning_chars: usize,
     /// Token ids, if the endpoint streams them.
@@ -140,6 +142,7 @@ impl StreamTiming {
             usage: None,
             finish_reason: None,
             text: String::new(),
+            reasoning_text: String::new(),
             reasoning_chars: 0,
             token_ids: Vec::new(),
         }
@@ -384,6 +387,7 @@ fn absorb_event(event: &Value, now: f64, timing: &mut StreamTiming) {
     if let Some(text) = reasoning {
         timing.first_reasoning_s.get_or_insert(now);
         timing.reasoning_chars += text.chars().count();
+        timing.reasoning_text.push_str(text);
     }
     if let Some(text) = content {
         timing.first_content_s.get_or_insert(now);

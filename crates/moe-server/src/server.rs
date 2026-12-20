@@ -24,6 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use crate::api::{ApiError, ChatParams, ParseContext, RawBody};
 use crate::codec::{ChatCodec, CodecError, OutputSplitter};
 use crate::config::Config;
+use crate::config::Defaults;
 use crate::engine::{
     Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest, ModelInfo,
     SamplingParams,
@@ -60,6 +61,8 @@ struct Inner {
     counter: AtomicU64,
     started: Instant,
     started_unix: u64,
+    /// The warning about serving other machines without a key was written.
+    warned_unauthenticated: std::sync::atomic::AtomicBool,
 }
 
 /// The server: an engine, a codec and a configuration.
@@ -90,6 +93,20 @@ impl Inner {
             );
         }
         (self.log)(&line.to_string());
+    }
+
+    /// Says loudly, once, that other machines can use the server without a key. Called
+    /// from `bind` and from `serve`, because an embedding program may use only one.
+    fn warn_unauthenticated(&self, address: std::net::IpAddr) {
+        if address.is_loopback() || self.config.api_key.is_some() {
+            return;
+        }
+        if self.warned_unauthenticated.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.log(json!({"event": "unauthenticated_bind", "level": "warn",
+            "message": "MOE_ALLOW_UNAUTHENTICATED is set and there is no MOE_API_KEY: \
+                every machine that can reach this address can use the server without a key"}));
     }
 
     fn active(&self) -> usize {
@@ -125,6 +142,7 @@ impl Server {
                 counter: AtomicU64::new(0),
                 started: Instant::now(),
                 started_unix: unix_now().as_secs(),
+                warned_unauthenticated: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -150,9 +168,14 @@ impl Server {
             .with_state(Arc::clone(&self.inner))
     }
 
-    /// Binds to the configured address.
+    /// Binds to the configured address. An address other than loopback is
+    /// refused without a key, unless the configuration allows it
+    /// (`MOE_ALLOW_UNAUTHENTICATED=1`).
     pub async fn bind(&self) -> std::io::Result<TcpListener> {
-        TcpListener::bind((self.inner.config.host, self.inner.config.port)).await
+        check_bind(&self.inner.config, self.inner.config.host)?;
+        let listener = TcpListener::bind((self.inner.config.host, self.inner.config.port)).await?;
+        self.inner.warn_unauthenticated(self.inner.config.host);
+        Ok(listener)
     }
 
     /// Writes the start-up lines and serves until `shutdown` completes.
@@ -164,6 +187,7 @@ impl Server {
         let inner = &self.inner;
         let config = &inner.config;
         let address = listener.local_addr()?;
+        check_bind(config, address.ip())?;
         let models = inner.engine.models();
         for name in &config.unknown_env {
             inner.log(
@@ -175,6 +199,7 @@ impl Server {
             inner.log(json!({"event": "non_loopback_bind", "level": "warn",
                 "auth": config.api_key.is_some(),
                 "message": "the server is reachable from other machines"}));
+            inner.warn_unauthenticated(address.ip());
         }
         inner.log(json!({
             "event": "start",
@@ -202,16 +227,96 @@ impl Server {
     }
 }
 
+/// Refuses an address other than loopback when there is no key and the
+/// operator did not allow that explicitly.
+fn check_bind(config: &Config, address: std::net::IpAddr) -> std::io::Result<()> {
+    if address.is_loopback() || config.api_key.is_some() || config.allow_unauthenticated {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "refusing to serve on {address} without a key: set MOE_API_KEY, bind to loopback, \
+             or set MOE_ALLOW_UNAUTHENTICATED=1 to serve other machines without a key"
+        ),
+    ))
+}
+
+/// Where a sampling default comes from.
+const FROM_CONFIG: &str = "config";
+const FROM_MODEL: &str = "model";
+const FROM_NEUTRAL: &str = "neutral";
+
+/// The sampling defaults for `model`: the configuration first, then the
+/// recommendation of the model vendor from the engine, then the neutral
+/// value. Every sampling field of the result is set; the second value names
+/// the source of temperature, top_p, top_k and min_p.
+fn resolve_defaults(inner: &Inner, model: Option<&str>) -> (Defaults, [&'static str; 4]) {
+    fn pick<T: Copy>(
+        config: Option<T>,
+        model: Option<T>,
+        neutral: T,
+        valid: impl Fn(T) -> bool,
+    ) -> (T, &'static str) {
+        match (config, model.filter(|value| valid(*value))) {
+            (Some(value), _) => (value, FROM_CONFIG),
+            (None, Some(value)) => (value, FROM_MODEL),
+            (None, None) => (neutral, FROM_NEUTRAL),
+        }
+    }
+    let config = &inner.config.defaults;
+    let vendor = model
+        .and_then(|model| inner.engine.recommended_sampling(model))
+        .unwrap_or_default();
+    let (temperature, from_temperature) =
+        pick(config.temperature, vendor.temperature, 1.0, |v: f32| {
+            v.is_finite() && v >= 0.0
+        });
+    let (top_p, from_top_p) = pick(config.top_p, vendor.top_p, 1.0, |v: f32| {
+        v > 0.0 && v <= 1.0
+    });
+    let (top_k, from_top_k) = pick(config.top_k, vendor.top_k, 0, |_| true);
+    let (min_p, from_min_p) = pick(config.min_p, vendor.min_p, 0.0, |v: f32| {
+        (0.0..=1.0).contains(&v)
+    });
+    (
+        Defaults {
+            temperature: Some(temperature),
+            top_p: Some(top_p),
+            top_k: Some(top_k),
+            min_p: Some(min_p),
+            max_tokens: config.max_tokens,
+            reasoning_effort: config.reasoning_effort.clone(),
+        },
+        [from_temperature, from_top_p, from_top_k, from_min_p],
+    )
+}
+
+/// The defaults of the first model, for `/health` and the start-up line.
 fn defaults_json(inner: &Inner) -> Value {
-    let defaults = &inner.config.defaults;
+    let models = inner.engine.models();
+    let (defaults, sources) = resolve_defaults(inner, models.first().map(|m| m.id.as_str()));
+    let supported = inner.codec.reasoning_efforts();
+    let model_effort = inner.codec.default_reasoning_effort();
+    // The effort a request without one really gets (a configured name the
+    // model does not have is mapped, as for a request).
+    let reasoning_effort = match &defaults.reasoning_effort {
+        Some(name) => crate::api::map_reasoning_effort(name, &supported, model_effort.as_deref()),
+        None => model_effort,
+    };
     json!({
         "temperature": defaults.temperature,
         "top_p": defaults.top_p,
         "top_k": defaults.top_k,
         "min_p": defaults.min_p,
         "max_tokens": defaults.max_tokens,
-        "reasoning_effort": defaults.reasoning_effort.clone()
-            .or_else(|| inner.codec.default_reasoning_effort()),
+        "reasoning_effort": reasoning_effort,
+        "sampling_source": {
+            "temperature": sources[0],
+            "top_p": sources[1],
+            "top_k": sources[2],
+            "min_p": sources[3],
+        },
     })
 }
 
@@ -683,12 +788,17 @@ enum Sink {
         content: String,
         tool_calls: Vec<Value>,
         logprobs: Vec<Value>,
+        /// Ids of the generated tokens, if the request asked for them.
+        token_ids: Option<Vec<u32>>,
     },
     Stream {
         tx: mpsc::Sender<Bytes>,
         /// `id`, `object`, `created`, `model` of every chunk.
         base: Value,
         include_usage: bool,
+        /// Ids of the tokens generated since the last chunk, if the request
+        /// asked for them.
+        token_ids: Option<Vec<u32>>,
     },
 }
 
@@ -709,8 +819,16 @@ impl Sink {
         }
     }
 
+    /// Remembers a generated token for the next chunk (or the answer).
+    fn note_token(&mut self, id: u32) {
+        let (Sink::Collect { token_ids, .. } | Sink::Stream { token_ids, .. }) = self;
+        if let Some(ids) = token_ids {
+            ids.push(id);
+        }
+    }
+
     async fn chunk(
-        &self,
+        &mut self,
         delta: Value,
         finish_reason: Option<&str>,
         logprobs: &mut Vec<Value>,
@@ -718,6 +836,7 @@ impl Sink {
         let Sink::Stream {
             base,
             include_usage,
+            token_ids,
             ..
         } = self
         else {
@@ -729,13 +848,18 @@ impl Sink {
         } else {
             json!({"content": std::mem::take(logprobs)})
         };
-        chunk["choices"] = json!([{
+        let mut choice = json!({
             "index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish_reason,
-        }]);
+        });
+        if let Some(ids) = token_ids {
+            choice["token_ids"] = json!(std::mem::take(ids));
+        }
+        chunk["choices"] = json!([choice]);
         if *include_usage {
             chunk["usage"] = Value::Null;
         }
-        self.send_raw(format!("data: {chunk}\n\n")).await
+        let line = format!("data: {chunk}\n\n");
+        self.send_raw(line).await
     }
 
     async fn delta(&mut self, delta: Delta, pending_logprobs: &mut Vec<Value>) -> Result<(), Gone> {
@@ -745,6 +869,7 @@ impl Sink {
                 content,
                 tool_calls,
                 logprobs,
+                ..
             } => {
                 logprobs.append(pending_logprobs);
                 match delta {
@@ -947,6 +1072,7 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
             break ("length", None);
         }
         log.completion_tokens += 1;
+        sink.note_token(id);
         if splitter.in_thinking() {
             log.reasoning_tokens += 1;
         }
@@ -1275,10 +1401,13 @@ async fn chat_inner(
     log.model = Some(model.id.clone());
 
     let efforts = inner.codec.reasoning_efforts();
+    let default_effort = inner.codec.default_reasoning_effort();
+    let (defaults, _) = resolve_defaults(inner, Some(&model.id));
     let params = raw.into_params(&ParseContext {
         capabilities: model.capabilities,
         reasoning_efforts: &efforts,
-        defaults: &inner.config.defaults,
+        default_reasoning_effort: default_effort.as_deref(),
+        defaults: &defaults,
     })?;
     log.stream = params.stream;
     log.ignored.clone_from(&params.ignored);
@@ -1373,6 +1502,7 @@ async fn chat_inner(
                 "created": job.created, "model": job.model,
             }),
             include_usage: job.params.include_usage,
+            token_ids: job.params.token_ids.then(Vec::new),
         };
         return Ok(Reply::Stream(Box::new(job), sink, rx));
     }
@@ -1382,6 +1512,7 @@ async fn chat_inner(
         content: String::new(),
         tool_calls: Vec::new(),
         logprobs: Vec::new(),
+        token_ids: job.params.token_ids.then(Vec::new),
     };
     match drive(inner, &mut job, &mut sink, log).await {
         // Not reachable for a collected answer: its future is dropped.
@@ -1399,6 +1530,7 @@ async fn chat_inner(
                 content,
                 tool_calls,
                 logprobs,
+                token_ids,
             } = sink
             else {
                 return Err(ApiError::new(500, "server_error", "internal", "wrong sink"));
@@ -1418,15 +1550,19 @@ async fn chat_inner(
             } else {
                 Value::Null
             };
+            let mut choice = json!({
+                "index": 0, "message": message, "logprobs": logprobs,
+                "finish_reason": reason,
+            });
+            if let Some(ids) = token_ids {
+                choice["token_ids"] = json!(ids);
+            }
             let body = json!({
                 "id": job.chat_id,
                 "object": "chat.completion",
                 "created": job.created,
                 "model": job.model,
-                "choices": [{
-                    "index": 0, "message": message, "logprobs": logprobs,
-                    "finish_reason": reason,
-                }],
+                "choices": [choice],
                 "usage": usage,
                 "timings": timings,
             });

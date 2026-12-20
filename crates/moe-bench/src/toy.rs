@@ -30,8 +30,12 @@ pub struct ToyConfig {
     pub reasoning_tokens: u64,
     /// Send a final chunk with `usage`.
     pub with_usage: bool,
-    /// Send the ids of the generated tokens in every chunk (`token_ids`).
+    /// Can send the ids of the generated tokens in every chunk (`token_ids`). It does so
+    /// for requests that ask with `return_token_ids: true`, like `moe-server`.
     pub with_token_ids: bool,
+    /// Answer a request that carries `return_token_ids` with HTTP 400, like an endpoint
+    /// that refuses fields it does not know.
+    pub refuse_token_ids_field: bool,
     /// Answer every chat request with this HTTP status instead of a stream.
     pub fail_status: Option<u16>,
     /// Cut the connection after this many tokens, without a terminating event.
@@ -54,6 +58,7 @@ impl Default for ToyConfig {
             reasoning_tokens: 0,
             with_usage: true,
             with_token_ids: false,
+            refuse_token_ids_field: false,
             fail_status: None,
             drop_after_tokens: None,
             send_done: true,
@@ -265,6 +270,15 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         );
     }
 
+    let wants_ids = body.get("return_token_ids").and_then(Value::as_bool) == Some(true);
+    if config.refuse_token_ids_field && body.get("return_token_ids").is_some() {
+        return respond(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"error":{"message":"unknown field","param":"return_token_ids"}}"#,
+        );
+    }
+
     let words = prompt_words(&body);
     let prompt_tokens = words.len() as u64;
     let mut cached_tokens = 0_u64;
@@ -291,6 +305,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         prompt_tokens,
         cached_tokens,
         completion_tokens,
+        config.with_token_ids && wants_ids,
     );
     stats.in_flight.fetch_sub(1, Ordering::Relaxed);
     if result.is_err() {
@@ -306,6 +321,7 @@ fn stream_tokens(
     prompt_tokens: u64,
     cached_tokens: u64,
     completion_tokens: u64,
+    send_ids: bool,
 ) -> std::io::Result<()> {
     let config = &shared.config;
     let mut sent_first = 0.0;
@@ -333,13 +349,14 @@ fn stream_tokens(
         } else {
             "content"
         };
-        let mut delta = json!({ field: format!("w{index} ") });
-        if config.with_token_ids {
-            delta["token_ids"] = json!([1000 + index]);
+        let delta = json!({ field: format!("w{index} ") });
+        let mut choice = json!({"index": 0, "delta": delta, "finish_reason": null});
+        if send_ids {
+            choice["token_ids"] = json!([1000 + index]);
         }
         let event = json!({
             "id": "toy", "object": "chat.completion.chunk", "model": "toy",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
+            "choices": [choice],
         });
         let payload = event.to_string();
         sent_last = received.elapsed().as_secs_f64();

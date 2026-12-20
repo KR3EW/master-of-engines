@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.1",
-  "result_id": "fdb49d6e4438",
+  "schema_version": "0.2",
+  "result_id": "8d61413719f6",
   "created_utc": "2026-12-20T10:00:00Z",
   "submission": {
     "github": "example-user",
@@ -91,6 +91,28 @@
   },
   "settings": {
     "tier": "fast",
+    "approximations": [
+      {
+        "name": "trunk-precision-recipe",
+        "value": "example-w8"
+      },
+      {
+        "name": "draft-experts",
+        "value": "6 of 10"
+      },
+      {
+        "name": "prefill-precision",
+        "value": "8 bit"
+      },
+      {
+        "name": "decode-precision",
+        "value": "4 bit"
+      },
+      {
+        "name": "head-approximation",
+        "value": "two-stage, 512 candidates"
+      }
+    ],
     "backend": "example-backend",
     "threads": 16,
     "context": 16384,
@@ -214,6 +236,7 @@
     "seed": 20261220,
     "sampler": "greedy",
     "n_tokens": 256,
+    "kind": "token-ids",
     "sequence_sha256": "0a8cd5c8784557a9e1064c70a7566a6ff11d4e533c03336df4ee66e2347c5cd3",
     "token_ids": [
       13,

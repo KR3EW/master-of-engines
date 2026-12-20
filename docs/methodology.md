@@ -10,13 +10,15 @@ How speed and accuracy are measured for the leaderboard, and what makes a run va
 
 Related documents: the submission and review rules in [leaderboard/README.md](../leaderboard/README.md), the privacy
 rules of the tool in [bench-privacy.md](bench-privacy.md), the file format in
-[leaderboard/schema/result-0.1.schema.json](../leaderboard/schema/result-0.1.schema.json).
+[leaderboard/schema/result-0.2.schema.json](../leaderboard/schema/result-0.2.schema.json). Format 0.1 is retired:
+its schema file stays in the repository, files in it are no longer accepted.
 
 ## Principles
 
 1. **Speed and accuracy belong together.** An engine can always get faster by computing something else: fewer
-   experts, coarser numbers, an early exit, a cached answer. A speed number is only accepted together with the measured
-   deviation from the reference.
+   experts, coarser numbers, an early exit, a cached answer. A speed number counts for the ranking only together with
+   the measured deviation from the reference, measured **on the path the speed was measured on**, and with **every
+   approximation switch named**. A result without measured accuracy is listed separately and is never confirmed.
 2. **Median of all runs, not the best run.** Every counted run of a session is in the file.
 3. **Measure the path people use.** Latency and concurrency are measured through the server interface, not through a
    separate benchmark code path.
@@ -30,14 +32,40 @@ rules of the tool in [bench-privacy.md](bench-privacy.md), the file format in
 
 | Tier | Meaning |
 |---|---|
-| `exact` | The engine computes with the weights exactly as the model vendor published them. Nothing is re-quantized, pruned or approximated. Differences to the reference come only from floating-point arithmetic. This tier is the yardstick for all deviations. |
+| `exact` | The engine computes what the reference implementation of the model vendor computes with the published weights. Nothing is pruned, shortened or approximated beyond that, and no approximation switch is set. Differences to the reference come only from floating-point arithmetic. This tier is the yardstick for all deviations. |
 | `fast` | Anything else: weights converted to a smaller or faster representation, approximations, shortcuts. In MoE this is the default tier. Its deviation from `exact` is measured and published with every result. |
 
 The tier is declared in `settings.tier`. The declaration is not taken on trust: the accuracy numbers in the same file
 show what the engine actually did. Rankings never mix tiers.
 
-For engines other than MoE the same definition applies: a run counts as `exact` only if the engine evaluates the
-published weights without conversion.
+For engines other than MoE the same definition applies: a run counts as `exact` only if the engine computes what the
+vendor's reference computes and no approximation switch is set.
+
+### Approximation switches
+
+Several engines buy speed with approximations that their headline numbers do not mention: drafts are verified with 6
+instead of 10 experts, the prompt is read with 8-bit weights and the answer is written with 4-bit weights, the output
+head looks at a short list of candidates only. "Tier `fast`" alone does not say which of these were on.
+
+Every result therefore lists, in `settings.approximations`, **every switch that was set in the session and can change
+the output compared with tier `exact`**, each as a name and a value. Examples:
+
+| Name | Example value | What it means |
+|---|---|---|
+| `trunk-precision-recipe` | name of the recipe | Which number format each tensor of the trunk uses |
+| `draft-experts` | `6 of 10` | Drafted tokens are verified with fewer experts than the model has |
+| `prefill-precision`, `decode-precision` | `8 bit`, `4 bit` | Reading the prompt computes with other weights than generating |
+| `head-approximation` | `two-stage, 512 candidates` | The output head does not evaluate the whole vocabulary |
+
+Rules:
+
+- The list is mandatory. It is empty **if and only if** the tier is `exact`; the validator rejects a `fast` result
+  with an empty list and an `exact` result with entries.
+- Names are lower-case identifiers chosen by the engine; values are short plain text. The names of MoE's own switches
+  are the ones its documentation uses. For another engine the submitter lists what the engine's settings and
+  documentation say; if that cannot be found out, the entry `undeclared` with the value `unknown` says so openly.
+- Two results belong to the same result group only if their lists are equal.
+- The list is shown in every row of the leaderboard.
 
 ## What is measured
 
@@ -57,7 +85,7 @@ All scenarios use fixed prompts from a published text corpus. Token counts refer
 | `memory-peak-rss`, `memory-peak-gpu` | MiB | Peak process memory and peak graphics memory during `decode-long` and `prefill-8k`. | no |
 | `start-warm` | ms | Process start until the first answered one-token request, model files in the page cache. | no |
 | `start-cold` | ms | The same with an emptied page cache. Needs administrator rights; left out otherwise. | no |
-| accuracy | KL divergence, % | Deviation from the reference of tier `exact`, see below. | yes |
+| accuracy | KL divergence, % | Deviation from the reference of tier `exact`, on the reading path and on the generating path, see below. | for the main ranking and for `confirmed`; a file may say `not-measured` |
 | deterministic run | hash | Greedy generation with a challenge, see below. | yes |
 
 "Planned" means: the scenario becomes mandatory as soon as the server exists. Until then a file without it is valid.
@@ -81,22 +109,46 @@ being confirmed.
 
 ## Accuracy
 
-Accuracy is mandatory for every result, including results of tier `exact`.
+Accuracy is part of every result, including results of tier `exact`. The field `accuracy.status` says whether it was
+measured:
+
+| `accuracy.status` | Meaning | Where the result appears |
+|---|---|---|
+| `measured` | Reference, corpus and both paths below are in the file. | Normal tables; can become `confirmed`. |
+| `not-measured` | The file carries no accuracy value at all. | A separate table, "accuracy not measured". It can be reproduced (`reproduced-1`) but **never reaches `confirmed`**, and it is never ranked against measured results. |
+
+`not-measured` exists so that an engine can be measured through its HTTP interface at all, where output distributions
+are not available. It is a statement about the file, not about the engine: the speed in such a file may have been
+bought with anything.
+
+### Two paths
+
+Some engines compute differently when they read a prompt than when they generate: other weight precision, drafts
+verified with fewer experts, an approximate output head that is only used while generating. Accuracy measured on the
+reading path alone would miss exactly the approximations that make generation fast. A measured result therefore
+reports both:
+
+| Field | Path | How |
+|---|---|---|
+| `accuracy.prefill` | Reading | The engine reads each passage of the corpus in one piece, as it reads a prompt. The distributions of all positions are compared with the reference. |
+| `accuracy.decode` | Generating | The engine produces the distributions token by token on its generating path, **configured exactly as in the speed scenarios**: with drafting on if it was on, with every approximation switch of the session. The tokens are forced to the corpus text, so the positions are the same as in the reference; what is compared is the distribution the engine would have sampled from at each step. |
 
 1. For every supported model the project publishes a **reference**: the output distributions of the reference
    implementation, computed with the published weights in tier `exact`, on a fixed text corpus. The reference and the
-   corpus are identified by SHA-256.
-2. The benchmark tool computes the same positions with the engine, tier and model files under test and compares.
-3. The file reports
+   corpus are identified by SHA-256 (`reference_id`, `reference_sha256`, `corpus_sha256`).
+2. The engine's own tooling computes the same positions on each path and compares. `moe-bench` does not do this
+   itself: it has no access to output distributions through the HTTP interface (see below).
+3. Per path the file reports
    - `kld_mean`: mean Kullback-Leibler divergence from the reference distribution,
    - `kld_p99`: its 99th percentile (optional),
    - `top1_agreement_pct`: how often the most likely token is the same,
    - `ppl_ratio`: perplexity of the engine divided by perplexity of the reference (optional),
-   - `positions`: how many token positions were compared.
+   - `positions`: how many token positions were compared (at least 1024).
 
 Planned size of the reference: 64 passages of 512 tokens, 32,768 positions. To keep the reference file small, it
 stores the 64 most likely tokens per position and the remaining probability mass. The KL divergence computed from that
-is an approximation, and it is the same approximation for every engine.
+is an approximation, and it is the same approximation for every engine. The generating path is slower to measure; it
+may use a published subset of the passages.
 
 Results are compared only within the same model files (identical SHA-256). Different quantizations of a model are
 different models as far as the leaderboard is concerned.
@@ -105,8 +157,9 @@ Starting thresholds:
 
 | Case | Condition | Consequence |
 |---|---|---|
-| Every submission | accuracy present; reference and corpus hashes are the published ones | otherwise invalid |
-| Reproduction | mean KL divergence within 0.0005 absolute, top-1 agreement within 0.2 percentage points | otherwise it does not count as a confirmation |
+| Every submission | `accuracy.status` present; if `measured`: both paths, and reference and corpus hashes are the published ones | otherwise invalid |
+| Confirmation | `accuracy.status` is `measured` | a `not-measured` result is never confirmed |
+| Reproduction | on each path: mean KL divergence within 0.0005 absolute, top-1 agreement within 0.2 percentage points | otherwise it does not count as a confirmation |
 | Loss of quality | to be defined once reference values exist | results beyond the limit are listed in a separate table, not in the main ranking |
 
 ## Deterministic run and challenge
@@ -115,7 +168,12 @@ Purpose: show that the output is current and was really produced by the named en
 
 - A fixed prompt from the corpus plus a **challenge**, fixed seed, greedy sampling (temperature 0), 256 generated
   tokens.
-- The file contains the 256 token ids and their SHA-256.
+- The file contains a SHA-256 of the output and says what was hashed (`determinism.kind`):
+  - `token-ids`: the 256 token ids, which are then in the file too. This is the strong form: a difference shows at
+    the exact token. `moe-server` sends the ids when a request asks with `return_token_ids: true`.
+  - `text`: the generated text (the UTF-8 bytes of the reasoning text, one line feed, the answer text), for engines
+    whose interface gives no token ids. The text itself is not in the file; the hash can be checked only by running
+    the same engine again.
 - The challenge is the current commit hash of the `main` branch of this repository. You fetch it yourself, for example
   with `git ls-remote`, and pass it to the tool. The tool opens no network connection for it.
 - A submission is accepted if the challenge is a commit of `main` and not older than 14 days.
@@ -142,14 +200,17 @@ result as "output differs"; it is not rejected.
 5. **Median.** The reported value is the median of the counted runs, next to minimum, maximum and all raw values.
 6. **Spread.** A coefficient of variation above 5 % marks the scenario as noisy.
 7. **Temperature.** Temperature before and after and detected throttling are recorded. Between scenarios the tool
-   waits until the start temperature is reached again, at most 120 seconds.
+   waits until the start temperature is reached again, at most 120 seconds. `conditions.throttled` has three values:
+   `true`, `false`, and `"unknown"` if the tool could not measure it. `unknown` is not a claim that nothing
+   throttled; the page shows it. A result with `throttled: true` is never reproduced or confirmed.
 8. **No caches across runs.** The prompt cache is off, and every prefill run starts from an empty state.
 9. **No special treatment of the benchmark.** An engine must not recognise benchmark input and handle it differently.
    The changing challenge makes recognition harder.
 10. **Complete session.** The tool counts aborted and repeated attempts of a session (`session.attempt_index`,
     `session.aborted_runs`).
 11. **Disclose the switches.** All engine switches are in the file in normalised form. Any deviation from the engine's
-    defaults sets `settings.tuned = true`.
+    defaults sets `settings.tuned = true`. Every switch that can change the output is also in
+    `settings.approximations` (see [Approximation switches](#approximation-switches)), whether it is a default or not.
 12. **Comparison run.** The first submission of an account for a hardware class includes a run of a comparison engine
     on the same device, as a file of its own. The ratio of the two is more stable across devices than the absolute
     value.
@@ -229,14 +290,15 @@ commands. This section states how the first implementation reads the rules above
   with a coefficient of variation above 5 % is `noisy`, single runs more than 15 % from the median are marked.
 - **Failed runs** (error status, time limit, broken stream, missing token counts) are repeated once and counted in
   `session.aborted_runs`.
-- **Sampling.** `greedy` is temperature 0. The vendor preset is temperature 1.0 with top-p 0.95. The seed is fixed.
+- **Sampling.** `greedy` is temperature 0. The vendor preset is the recommendation of the model vendor; for Mistral 5
+  Nano that is temperature 1.0, top-p 1.0, min-p 0.005 (`--vendor-sampling` replaces it). The seed is fixed.
   Engine-specific request fields (for example reasoning switches) are passed with `--extra-body`; the detail report
   lists their names.
 
 ### Scenarios beyond the result format
 
 Defined as data in `bench/suite.json`, with texts in `bench/` in English and German. These appear in the detail
-report (`moe-bench-report-<label>.json`) only, because format 0.1 has no place for them:
+report (`moe-bench-report-<label>.json`) only, because format 0.2 has no place for them:
 
 | Scenario | What it shows |
 |---|---|
@@ -253,15 +315,17 @@ report (`moe-bench-report-<label>.json`) only, because format 0.1 has no place f
 - `decode-long-tail`, `memory-peak-*`, `start-warm`, `start-cold`. The command `moe-bench ready` measures one start
   until the first one-token answer, but not as a scenario with repetitions.
 - **Accuracy.** The tool does not measure it; it has no access to output distributions through this interface. The
-  numbers come from the engine's own tooling through a manifest. Without them no result file is written: the format
-  cannot say "not measured".
-- **Deterministic run.** The 256 token ids are taken from the stream if the endpoint sends them (a `token_ids` array
-  in the chunk, the choice or the delta). Otherwise only a hash of the text goes into the detail report and no result
-  file is written. The request is sent twice to see whether the endpoint repeats itself.
-- **Engine, model and settings** cannot be seen through an HTTP address. They are stated in the manifest
-  (`moe-bench manifest-template`, `moe-bench hash`).
-- **Temperature and throttling** are not read; `conditions.throttled` is always written as `false`, which is a claim
-  the tool cannot back yet. No waiting for the start temperature between scenarios.
+  numbers for both paths come from the engine's own tooling through a manifest. Without them the result file says
+  `accuracy.status: not-measured`.
+- **Deterministic run.** The request asks for token ids (`return_token_ids: true`). If the endpoint sends 256 of them
+  (a `token_ids` array in the chunk, the choice or the delta), the file has the kind `token-ids`. If the endpoint
+  ignores the field, or refuses it (the request is then repeated without it), the file has the kind `text`. The
+  request is sent twice to see whether the endpoint repeats itself; the answer to that is in the detail report.
+- **Engine, model, settings and approximation switches** cannot be seen through an HTTP address. They are stated in
+  the manifest (`moe-bench manifest-template`, `moe-bench hash`). A manifest without `settings.approximations` gets
+  no result file: not declared is not the same as none.
+- **Temperature and throttling** are not read; `conditions.throttled` is written as `"unknown"`. No waiting for the
+  start temperature between scenarios.
 - **Base load** is the load of the machine the tool runs on: two samples of `/proc/stat` on Linux, the one-minute
   load average on macOS. If the engine runs on another machine, describe that machine there with `moe-bench machine`
   and pass the file.
@@ -276,7 +340,7 @@ report (`moe-bench-report-<label>.json`) only, because format 0.1 has no place f
 | Invent numbers | reproduction by other accounts, challenge, comparison run | single devices stay unconfirmed |
 | Pick the best run | raw runs, median, session counters | several sessions, only the best submitted: noticed only on reproduction |
 | Recognise the benchmark | forbidden, changing challenge, measurement through the real server interface | recognition by the shape of the requests |
-| Trade quality for speed | accuracy is mandatory | losses below the threshold |
+| Trade quality for speed | accuracy on the reading and the generating path, every approximation switch named, no confirmation without measured accuracy | losses below the threshold; a switch that is not declared shows only as a deviation |
 | Caches | prompt cache off, empty state per run | none known |
 | A different binary than stated | binary hash, comparison with release hashes | own builds are verifiable only by reproduction |
 | Misstate the hardware | recorded memory properties, tuned class | self-declared stays self-declared |

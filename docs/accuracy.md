@@ -1,0 +1,332 @@
+# Accuracy: what is measured and how to read it
+
+Speed without accuracy is not a result. The fastest tier is the default of this engine, and
+its deviation from the tier `exact` is always measured and always published next to the speed.
+The crate `moe-eval` produces that number. This page says what it measures, how, and what the
+numbers do and do not tell you.
+
+## The two sides
+
+Every measurement compares a **candidate** with a **reference**.
+
+- The reference is the tier `exact`: the behaviour of the model vendor's reference, computed by
+  the scalar backend. It is slow, so its result can be stored once and reused (a *reference
+  pack*, see below).
+- The candidate is whatever is being judged: a faster tier, another backend, a build with an
+  approximation switched on. Every switch that can change the output is listed by name and value
+  in the result (`candidate.approximations`). A result with an unlisted switch is wrong, however
+  good its numbers look.
+
+Both sides must have read the same model files and the same tokens. The result therefore
+carries the SHA-256 of every model file, the digest of the corpus set and a digest over the
+token IDs.
+
+## The two paths
+
+An engine does two different things, and it can be accurate at one and not at the other.
+
+**Read path** (`read` in the result, `prefill` on the leaderboard). Both sides read the same
+text token by token (teacher forcing). At every position the two distributions over the next
+token are compared. This is the classic measurement and the one most published numbers refer
+to.
+
+**Write path** (`write` in the result, `decode` on the leaderboard). The candidate writes text
+the way it does in production: with drafts, in bundles, with whatever it does to be fast while
+generating. This path exists because some engines verify drafts with fewer experts than they
+read with, or write with a coarser copy of the weights. On the read path such an engine looks
+better than what it writes.
+
+### How the write path is compared
+
+Two inexact systems that write freely drift apart after the first differing token, and from
+there on they are no longer answering the same question. The comparison therefore keeps the
+candidate on the reference text:
+
+1. The reference writes `N` tokens after a prompt, one position at a time. Tokens are chosen by
+   a *chooser* that is a pure function of the logits and the position: greedy, or sampling as
+   a maximum search with noise keyed by seed, position and token. This is the reference text
+   `y_1 … y_N`.
+2. The candidate gets the same prompt and the same chooser and writes in **rounds**. A round
+   delivers one or more tokens (an accepted draft delivers several), and for each token the
+   logits it was chosen from.
+3. The tokens of a round are checked against the reference text in order. Equal: the position
+   counts as a match. The first token that differs counts as a **mismatch**; the rest of that
+   round is discarded, because it was written after a prefix the reference never produced; the
+   candidate's text is cut back and the reference token `y_t` is put in its place (*forcing*).
+   Then the next round starts.
+
+Every position is compared exactly once, always under the reference prefix. At every position
+the logits of both sides are compared with the same metrics as on the read path.
+
+With the same seed and position-keyed noise, **a candidate that computes the same logits as the
+reference writes the same text**: zero mismatches, zero divergence, in every bundle size and
+with any draft source. If an "exact" build does not reproduce the reference text, it is not
+exact.
+
+Writing always runs for exactly `N` tokens per prompt; it does not stop at an end-of-sequence
+token. The prompts are the first tokens of the corpus texts, so the continuation has a natural
+context in every category.
+
+A consequence of forcing: after a mismatch the candidate starts a fresh round. With a high
+mismatch rate its drafts are restarted more often than in production. This changes how many
+tokens it delivers per round, not whether a position matches.
+
+## The numbers
+
+KL divergences are in **nats**. Agreements and shares are fractions between 0 and 1 in the
+result file; the leaderboard prints them as percentages.
+
+| Field | Meaning |
+|---|---|
+| `kl_mean`, `kl_median`, `kl_p99`, `kl_max` | `KL(reference ‖ candidate)` per position: mean, median, 99th percentile, largest |
+| `top1_agreement` | share of positions where both sides have the same most likely token |
+| `near_tie_share` | share of positions where the reference's two most likely tokens are within `near_tie_margin` logits of each other (default 0.1) |
+| `top1_agreement_decided` | top-1 agreement on the positions that are *not* near-ties |
+| `top1_agreement_near_tie` | top-1 agreement on the near-ties only |
+| `topk_agreement` | mean share of the reference's top-k tokens found in the candidate's top-k (default k = 10) |
+| `logit_err_max`, `logit_err_mean` | largest and mean absolute difference of the raw logits |
+| `logit_err_centered_max` | largest logit difference after removing the mean difference of the position |
+| `ppl_reference`, `ppl_candidate`, `ppl_ratio`, `nll_delta` | perplexity of both sides on the text, their ratio, and the difference of the mean negative log-likelihoods |
+| `ci` | 95 % confidence intervals of the main numbers |
+
+Write path only:
+
+| Field | Meaning |
+|---|---|
+| `token_mismatch_rate` | share of positions where the candidate, given the reference prefix, wrote another token |
+| `kl_at_mismatch_mean`, `kl_at_mismatch_max` | KL divergence at the mismatching positions |
+| `kl_at_match_mean` | KL divergence at the matching positions |
+| `mismatches_near_tie` | mismatches at positions where the reference itself was a near-tie |
+| `identical_texts` | texts reproduced token for token |
+| `candidate_rounds`, `candidate_tokens_per_round`, `candidate_tokens_discarded` | how the candidate wrote during the measurement |
+
+### How to read them
+
+- **`kl_mean` is the headline.** It answers "how different are the distributions on average".
+  As a feel for the scale: independent noise of standard deviation σ on every logit gives a KL
+  divergence of about σ²/2 · (1 − Σ p²). A mean of 0.001 nats corresponds to logit noise of
+  roughly 0.05.
+- **`kl_p99` and `kl_max` show the bad positions.** A candidate can have a fine mean and still
+  be badly wrong at one position in a hundred. For an agent that runs for thousands of tokens,
+  the tail matters more than the mean.
+- **Do not judge by raw `top1_agreement`.** When the reference's two best tokens are almost
+  equally likely, the smallest numerical difference flips the winner, and nothing of value was
+  lost. `top1_agreement_decided` leaves those positions out; it is the number that says whether
+  the candidate picks the wrong token when there was a right one. `near_tie_share` tells you how
+  much of the corpus was set aside.
+- **`logit_err_*` is for engine developers.** Logits are only defined up to a constant per
+  position; a backend that adds 3.0 to every logit has a `logit_err_max` of 3.0 and exactly the
+  same distribution. `logit_err_centered_max` removes that freedom.
+- **`ppl_ratio` near 1 is necessary, not sufficient.** Errors of opposite sign cancel in a
+  perplexity. Symmetric noise barely moves it while the KL divergence shows it plainly.
+- **`token_mismatch_rate` depends on the chooser.** With greedy choice it counts flipped
+  top-1 tokens. With sampling and shared noise it is of the order of the total variation
+  between the two distributions, which is at most `sqrt(kl / 2)`. Always read it together
+  with `chooser`.
+
+### Arithmetic
+
+All per-position arithmetic is done in `f64` on log-probabilities relative to the row maximum.
+The KL divergence is evaluated as `Σ [p_i (ln p_i − ln q_i) + q_i − p_i]`; the added terms sum
+to zero, every summand is non-negative in exact arithmetic, and identical rows give exactly
+`0.0`. Top-k sets break ties by the smaller token ID. Quantiles use the nearest-rank rule, so
+they are always observed values. Rows with NaN or infinite logits are an error, not a number.
+
+### Confidence intervals
+
+Positions of one text are not independent, so the uncertainty is estimated by resampling
+**texts**: a replicate draws as many texts as the set has, with replacement, pools their
+positions and evaluates the statistic; the interval is the central 95 % of 1,000 replicates
+(percentile bootstrap). The resampling uses a fixed seed that is written into the result, so
+the same measurement always reports the same interval.
+
+The interval says how much the number would move with *other texts of the same kind*. It says
+nothing about texts of another kind, and nothing about the run-to-run variation of a backend
+that is not deterministic.
+
+## The corpus
+
+`eval/corpus/` holds 48 texts written for this project and dedicated to the public domain
+(CC0): German and English prose, technical text, chats with a system message, code in Rust,
+Python, C and TypeScript, JSON and tool calls, Markdown tables, arithmetic, mixed-language text,
+and three long texts in which later parts depend on facts from thousands of tokens earlier.
+`eval/corpus/README.md` describes it.
+
+Two sets:
+
+| Set | Texts | Tokens (Mistral 5 Nano tokenizer, with BOS) | Use |
+|---|---:|---:|---|
+| `small` | 12 | 9,353 | continuous integration, slow references |
+| `full` | 48 | 54,530 | published numbers |
+
+Every file is listed in `manifest.json` with its SHA-256. A set is identified by its *set
+digest* (the SHA-256 over the `<sha256>  <path>` lines of its files); that digest is the
+`corpus_sha256` of a result. `moe-eval` refuses to measure on a corpus that differs from its
+manifest.
+
+Chats are stored as message lists. By default they are flattened into a neutral transcript; to
+measure with the prompt format of a model, apply the model's chat template before tokenising
+and say so in the tokenizer identifier.
+
+The corpus is small. It is large enough to tell 0.001 from 0.002 nats and to find tail
+positions at the 1 % level; it is not a statement about every kind of text. It contains no
+image input, no very long documents (the longest text is about 8,000 tokens) and only two
+natural languages in depth.
+
+## Memory, and why reference packs hold full rows
+
+A row of logits for Mistral 5 Nano is 262,144 values: 1 MiB as `f32`. The logits of a corpus do
+not fit into memory, and nothing in `moe-eval` keeps them:
+
+- **In step** (default for two local backends). Texts are read in chunks of 16 rows; both
+  sides compute the chunk, every scored row is reduced to its metrics (88 bytes) and dropped.
+  Peak memory is two chunks of logits (32 MiB at the default) plus what the backends need. No
+  disk, no approximation.
+- **Reference pack.** The reference rows are written to a file once; later comparisons read
+  the file instead of running the reference.
+
+A pack stores **complete rows**. The KL divergence needs the reference probability of every
+token; a file with the 64 or 200 most likely tokens plus the rest mass can bound the divergence
+but cannot compute it. Two encodings:
+
+| Encoding | Bytes per row (Nano) | Exactness |
+|---|---:|---|
+| `f32-logits` | 1,048,576 | bit-exact: the same numbers as against the live reference |
+| `f16-logprobs` | 524,288 | log-probabilities in half precision; moves the reference by 1e-7 to a few 1e-6 nats |
+
+The noise floor of `f16-logprobs` is far below the divergence of any lossy tier (1e-3 and
+more), but above the difference between two backends that are meant to be exact; compare those
+against `f32-logits` or in step.
+
+Rows are what makes a pack large, so a pack can thin the scored positions (`stride`): every
+token is still read, but only every n-th position gets a row.
+
+| Pack for Mistral 5 Nano | Rows | `f32-logits` | `f16-logprobs` |
+|---|---:|---:|---:|
+| `small`, every position | 9,353 | 9.1 GiB | 4.6 GiB |
+| `small`, every 8th position | 1,169 | 1.1 GiB | 0.57 GiB |
+| `full`, every position | 54,530 | 53 GiB | 27 GiB |
+| `full`, every 8th position | 6,816 | 6.7 GiB | 3.3 GiB |
+
+### Pack file layout (version 1, little-endian)
+
+```text
+offset 0   8 bytes   magic "MOEREFPK"
+       8   u32       layout version (1)
+      12   u32       H = length of the header in bytes
+      16   H bytes   header, UTF-8 JSON
+           0-7 bytes zero padding to a multiple of 8
+           body      for every text of the header, in order:
+                       tokens   u32 × tokens
+                       rows     (f32 | f16) × vocab × rows, positions ascending
+           8 bytes   magic "MOEREFEN"
+           32 bytes  SHA-256 over every byte before this field (content hash)
+```
+
+The header names: `vocab`, `encoding`, the model with the SHA-256 of each of its files, the
+reference side (engine, version, backend, tier, recipe), the corpus set with its digest, the
+tokenizer, the selection of positions (`stride`, `offset`), and per text its ID, token count,
+row count and a hash of its tokens.
+
+Two hashes identify a pack:
+
+- `key_sha256` (in the header) is a hash over what *determines* the content: model file
+  hashes, corpus digest, tokenizer, token hashes, tier, recipe, vocabulary and selection. Packs
+  with the same key hold the same reference, whoever computed them and in whichever encoding.
+- The **content hash** (the last 32 bytes) identifies the bytes of this file. It is what a
+  result quotes as `reference_sha256`.
+
+Reading a pack checks the file size against the header before any row is read, compares the
+tokens of every text with the tokens of the candidate (another tokenizer or prompt format is an
+error, not a slightly different number), and verifies the content hash at the end.
+
+## The result file
+
+`moe-eval` writes an *accuracy manifest*: one JSON file, schema `moe-accuracy-manifest` version
+`0.1`, with
+
+- `model` (ID, files with hashes), `vocab`;
+- `reference` and `candidate`: engine, version, backend, tier, recipe, `approximations`
+  (name and value of every switch that can change the output);
+- `corpus`: name, revision, set, set digest, tokenizer, number of texts and tokens, digest of
+  the tokens;
+- `reference_pack`: content hash, key and encoding, if a pack was used;
+- `read` and `write`: the numbers of each path with confidence intervals and per-text results;
+- `http`: the approximate comparison described below, if one was made;
+- `notes`.
+
+The file contains no time stamp and no host name; the same measurement gives the same bytes.
+
+The benchmark tool copies the leaderboard's `accuracy` object from it
+(`AccuracyManifest::leaderboard_accuracy`):
+
+| Leaderboard field (schema 0.2) | From the manifest |
+|---|---|
+| `status` | `measured` |
+| `reference_tier` | `reference.tier` (must be `exact`) |
+| `reference_sha256` | `reference_pack.content_sha256`, or the pack key if both sides ran in step |
+| `corpus_sha256` | `corpus.sha256` |
+| `prefill.positions`, `.kld_mean`, `.kld_p99` | `read.summary.positions`, `.kl_mean`, `.kl_p99` |
+| `prefill.top1_agreement_pct` | `read.summary.top1_agreement × 100` |
+| `prefill.ppl_ratio` | `read.summary.ppl_ratio` |
+| `decode.*` | the same fields of `write.summary` |
+| `settings.approximations` | `candidate.approximations` |
+
+The leaderboard takes the plain top-1 agreement. The manifest additionally holds the top-1
+agreement without near-ties, the mismatch rate of the write path and all intervals.
+
+## Other engines over HTTP: an approximation
+
+An OpenAI-compatible endpoint does not hand out logits. The most it reports per position is the
+log-probability of its `N` most likely tokens. `moe-eval` can compare that with the full
+reference rows (one request per scored position: the prefix as token IDs, one new token,
+`logprobs: N`). The result is stored under `http` and carries the sentence "approximation from
+reported top-N log-probabilities" in the file itself.
+
+What this measures:
+
+- **Top-1 agreement**, exactly, as far as reported token texts map back to token IDs.
+- **Top-k overlap** for `k ≤ N`.
+- A **lower bound of the KL divergence** (`kl_lower_bound_*`). With `M` the reported tokens,
+  all other tokens merged into one outcome "rest":
+  `Σ_{i∈M} p_i ln(p_i/q_i) + p_rest ln(p_rest/q_rest) ≤ KL(p ‖ q)`.
+  The true divergence can be larger by any amount if the remote engine reshuffles probability
+  inside the tail. `reference_mass_covered_mean` says how much of the reference distribution
+  the bound actually looks at.
+
+What it cannot measure:
+
+- the KL divergence itself, its percentiles, any logit error;
+- perplexity (the next token of the text is often not among the reported ones);
+- **the write path as the engine runs it.** A forced prefix with one new token per request
+  never exercises a drafted bundle. An engine that verifies drafts with fewer experts looks
+  exact here;
+- whether the endpoint reports the distribution it samples from. Some servers report
+  log-probabilities after temperature and filters, some round them.
+
+A `kl_lower_bound_mean` must never be put in the same column as a `kl_mean`. For an engine
+that should stand next to ours in a table, the full comparison needs its logits: a native
+export of full rows in the pack layout above is enough.
+
+## Running it
+
+```sh
+# verify the corpus against its manifest
+cargo run -p moe-eval --example corpus_manifest -- eval/corpus
+
+# count tokens with a model's tokenizer
+cargo run --release -p moe-eval --features tekken --example corpus_tokens -- \
+    eval/corpus /path/to/model/tekken.json
+
+# two backends on the small set: read path, write path, manifest (toy backends)
+cargo run --release -p moe-eval --example compare -- eval/corpus \
+    --set small --sigma 0.05 --out accuracy.json --pack reference.refpack
+
+# what the comparison itself costs at a vocabulary of 262,144
+cargo run --release -p moe-eval --example cost -- 262144
+```
+
+The example `compare` runs with the toy backend that ships with the crate: a small
+deterministic model and a copy with known noise on its logits. The tests use the same pair to
+check that identical backends give exactly zero and that a known disturbance is measured at
+the size the theory predicts.

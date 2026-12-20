@@ -1,0 +1,57 @@
+Worked arithmetic: unit conversions and estimates
+
+A. Speed
+A runner covers 10 kilometres in 52 minutes and 30 seconds.
+52 min 30 s = 52.5 min = 3,150 s.
+Pace: 52.5 / 10 = 5.25 min per km = 5 min 15 s per km.
+Speed: 10 km / 0.875 h = 11.43 km/h (0.875 h because 52.5 / 60 = 0.875).
+In metres per second: 10,000 / 3,150 = 3.17 m/s.
+
+B. Data sizes
+A video stream uses 4.5 megabits per second. How much data is one hour?
+4.5 Mbit/s x 3,600 s = 16,200 Mbit.
+16,200 / 8 = 2,025 megabytes = 2.025 gigabytes.
+A 64 GB memory card therefore holds 64 / 2.025 = 31.6 hours.
+
+C. Temperature
+Convert 68 degrees Fahrenheit to Celsius: (68 - 32) x 5 / 9 = 36 x 5 / 9 = 20 degrees Celsius.
+Convert -40 degrees Celsius to Fahrenheit: -40 x 9 / 5 + 32 = -72 + 32 = -40. The two scales meet there.
+
+D. Fuel economy
+A car uses 6.0 litres per 100 km. In miles per gallon (1 mile = 1.609 km, 1 US gallon = 3.785 litres):
+100 km = 62.15 miles; 6.0 litres = 1.585 gallons; 62.15 / 1.585 = 39.2 miles per gallon.
+Shortcut: 235.2 divided by litres per 100 km. 235.2 / 6.0 = 39.2.
+
+E. Compound growth
+A town of 12,000 people grows by 1.5 per cent a year.
+After 1 year: 12,000 x 1.015 = 12,180
+After 2 years: 12,180 x 1.015 = 12,362.7
+After 5 years: 12,000 x 1.015^5 = 12,000 x 1.07728 = 12,927
+After 10 years: 12,000 x 1.16054 = 13,926
+Doubling time by the rule of 72: 72 / 1.5 = 48 years. Exact: ln 2 / ln 1.015 = 0.6931 / 0.014889 = 46.6 years.
+
+F. Area and volume
+A rectangular pond is 6 m long, 4 m wide and 0.8 m deep.
+Volume: 6 x 4 x 0.8 = 19.2 cubic metres = 19,200 litres.
+A pump delivering 40 litres a minute fills it in 19,200 / 40 = 480 minutes = 8 hours.
+A liner must cover the floor and the four walls: 6 x 4 + 2 x (6 x 0.8) + 2 x (4 x 0.8) = 24 + 9.6 + 6.4 = 40 square metres.
+
+G. Percentages that do not add
+A price rises by 20 per cent and then falls by 20 per cent.
+100 x 1.20 = 120; 120 x 0.80 = 96. The result is 4 per cent below the start, not equal to it.
+To undo a rise of 20 per cent the fall must be 1 - 1/1.2 = 16.67 per cent.
+
+H. Fermi estimate
+How many heartbeats in a lifetime of 80 years at 70 beats a minute?
+70 x 60 = 4,200 an hour; x 24 = 100,800 a day; x 365 = 36,792,000 a year; x 80 = 2,943,360,000.
+About three billion.
+
+I. Averages
+Five test scores: 62, 71, 71, 85, 96.
+Mean: (62 + 71 + 71 + 85 + 96) / 5 = 385 / 5 = 77.
+Median: 71. Mode: 71. Range: 96 - 62 = 34.
+If a sixth score of 41 is added, the mean drops to 426 / 6 = 71 while the median stays at 71.
+
+J. Time zones
+A call is set for 15:00 in a city at UTC+1. For a colleague at UTC-5 that is 15:00 - 6 h = 09:00.
+For a colleague at UTC+9 it is 15:00 + 8 h = 23:00 on the same day.

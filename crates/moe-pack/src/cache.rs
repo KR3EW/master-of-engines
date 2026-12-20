@@ -16,7 +16,7 @@ use sha2::{Digest as _, Sha256};
 use crate::codec;
 use crate::digest::Digest;
 use crate::error::{CacheError, Error, Result};
-use crate::format::{DATA_ALIGN, Layout, PackFormat};
+use crate::format::{DATA_ALIGN, Layout, PackFormat, SCALE_EXP_RANGE};
 use crate::key::{CacheKey, FORMAT_VERSION, cache_file_name};
 use crate::recipe::Recipe;
 
@@ -48,8 +48,11 @@ pub struct TensorEntry {
     pub scale_offset: u64,
     /// Length of the scale plane: rows times `scale_row_stride`.
     pub scale_length: u64,
-    /// Distance between rows of the scale plane, a multiple of 64.
+    /// Distance between rows of the scale plane, a multiple of 8.
     pub scale_row_stride: u64,
+    /// Exponent offset of the block scales of the integer formats (`Layout::scale_exp`);
+    /// 0 for the other formats.
+    pub scale_exp: i32,
     /// Checksum of both planes, see [`plane_digest`].
     pub sha256: Digest,
 }
@@ -88,14 +91,25 @@ pub(crate) fn encode_preamble(
     preamble
 }
 
+/// Serialises a header and pads it with spaces to `min_len` bytes. The packer fixes the header
+/// length before the weights are read; the only field whose width is not known then is
+/// `scale_exp`, so the JSON is planned with its widest value and padded.
+pub(crate) fn header_json(header: &Header, min_len: usize) -> Result<Vec<u8>> {
+    let mut json = serde_json::to_vec(header)
+        .map_err(|e| Error::Codec(format!("cannot serialise the cache header: {e}")))?;
+    if json.len() < min_len {
+        json.resize(min_len, b' ');
+    }
+    Ok(json)
+}
+
 /// Assembles a complete part file in memory from a header and its data region: preamble,
 /// header JSON, zero padding up to the next multiple of 4096, data.
 ///
 /// The packer writes parts incrementally and does not use this; it exists for tools and for
 /// tests that need hand-made files. Nothing is validated here, [`parse_part`] does that.
 pub fn encode_part(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(header)
-        .map_err(|e| Error::Codec(format!("cannot serialise the cache header: {e}")))?;
+    let json = header_json(header, 0)?;
     let data_offset = (PREAMBLE_LEN + json.len()).next_multiple_of(DATA_ALIGN as usize);
     let file_len = data_offset + data.len();
     let mut bytes = Vec::with_capacity(file_len);
@@ -237,7 +251,19 @@ pub fn parse_part(bytes: &[u8]) -> std::result::Result<ParsedPart, CacheError> {
         if entry.format == PackFormat::Keep {
             return Err(table("format `keep` has no data".to_string()));
         }
-        let layout = Layout::new(entry.format, &entry.shape).map_err(|e| table(e.to_string()))?;
+        let layout = Layout::new(entry.format, &entry.shape)
+            .map_err(|e| table(e.to_string()))?
+            .with_scale_exp(entry.scale_exp);
+        let exp_valid = match entry.format.int_bits() {
+            Some(_) => SCALE_EXP_RANGE.contains(&entry.scale_exp),
+            None => entry.scale_exp == 0,
+        };
+        if !exp_valid {
+            return Err(table(format!(
+                "scale_exp {} is not valid for format {}",
+                entry.scale_exp, entry.format
+            )));
+        }
         let expected = [
             ("code_length", layout.code_len() as u64, entry.code_length),
             (

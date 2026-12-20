@@ -1,0 +1,242 @@
+//! The handle of an engine: starts the worker thread and feeds its queue.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use moe_core::Backend;
+
+use crate::stats::EngineStats;
+use crate::types::{EngineConfig, Event, Request};
+use crate::worker::{self, Command, Sink};
+
+/// A request the engine refuses before it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    /// The request is not valid (empty prompt, token outside the vocabulary, sampler settings,
+    /// prompt longer than the context).
+    Invalid(String),
+    /// The queue is full.
+    Busy(String),
+    /// The worker is gone.
+    Stopped,
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SubmitError::Invalid(m) => write!(f, "invalid request: {m}"),
+            SubmitError::Busy(m) => write!(f, "engine busy: {m}"),
+            SubmitError::Stopped => write!(f, "the engine has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+/// A running generation. Dropping it cancels the generation.
+#[derive(Debug)]
+pub struct Generation {
+    rx: mpsc::Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Generation {
+    /// The next event; `None` after [`Event::End`] or if the engine stopped.
+    pub fn recv(&self) -> Option<Event> {
+        self.rx.recv().ok()
+    }
+
+    /// Asks the engine to stop this generation. It still ends with [`Event::End`].
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Reads to the end: the generated tokens and the final summary. `None` if the engine
+    /// stopped before the end.
+    pub fn collect(self) -> Option<(Vec<u32>, crate::types::Summary)> {
+        let mut tokens = Vec::new();
+        while let Some(event) = self.recv() {
+            match event {
+                Event::Prompt { .. } => {}
+                Event::Token { id, .. } => tokens.push(id),
+                Event::End(summary) => return Some((tokens, summary)),
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct ChannelSink {
+    tx: mpsc::Sender<Event>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Sink for ChannelSink {
+    fn send(&mut self, event: Event) -> bool {
+        self.tx.send(event).is_ok()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// An engine: one worker thread that owns the backend, behind a queue.
+pub struct Engine {
+    config: EngineConfig,
+    vocab: usize,
+    tx: mpsc::Sender<Command>,
+    queued: Arc<AtomicUsize>,
+    stats: Arc<Mutex<EngineStats>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// Starts the worker thread with `backend`.
+    ///
+    /// # Errors
+    /// If the thread cannot be started.
+    pub fn start<B>(backend: B, config: EngineConfig) -> std::io::Result<Engine>
+    where
+        B: Backend + Send + 'static,
+    {
+        let vocab = backend.desc().vocab;
+        let (tx, rx) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let stats = Arc::new(Mutex::new(EngineStats::default()));
+        let thread = {
+            let config = config.clone();
+            let queued = Arc::clone(&queued);
+            let stats = Arc::clone(&stats);
+            std::thread::Builder::new()
+                .name("moe-engine".to_owned())
+                .spawn(move || worker::run(backend, config, rx, stats, queued))?
+        };
+        Ok(Engine {
+            config,
+            vocab,
+            tx,
+            queued,
+            stats,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// The settings the engine was started with.
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Vocabulary size of the model.
+    pub fn vocab_size(&self) -> usize {
+        self.vocab
+    }
+
+    /// A snapshot of the counters.
+    pub fn stats(&self) -> EngineStats {
+        let mut stats = match self.stats.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        stats.queued = self.queued.load(Ordering::Relaxed) as u64;
+        stats
+    }
+
+    /// Queues a generation and returns the handle to read its events from.
+    ///
+    /// # Errors
+    /// See [`SubmitError`].
+    pub fn generate(&self, request: Request) -> Result<Generation, SubmitError> {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = ChannelSink {
+            tx,
+            cancel: Arc::clone(&cancel),
+        };
+        self.submit(request, Box::new(sink))?;
+        Ok(Generation { rx, cancel })
+    }
+
+    pub(crate) fn submit(
+        &self,
+        mut request: Request,
+        sink: Box<dyn Sink>,
+    ) -> Result<(), SubmitError> {
+        if request.prompt.is_empty() {
+            return Err(SubmitError::Invalid("the prompt is empty".to_owned()));
+        }
+        if let Some(&token) = request.prompt.iter().find(|&&t| t as usize >= self.vocab) {
+            return Err(SubmitError::Invalid(format!(
+                "token {token} is outside the vocabulary of {}",
+                self.vocab
+            )));
+        }
+        for sequence in &request.stop_sequences {
+            if let Some(&token) = sequence.iter().find(|&&t| t as usize >= self.vocab) {
+                return Err(SubmitError::Invalid(format!(
+                    "stop token {token} is outside the vocabulary of {}",
+                    self.vocab
+                )));
+            }
+        }
+        request
+            .sampler
+            .validate()
+            .map_err(|e| SubmitError::Invalid(e.to_string()))?;
+        let context = self.config.context_length as usize;
+        if request.prompt.len() >= context {
+            return Err(SubmitError::Invalid(format!(
+                "the prompt has {} tokens, the context holds {context}",
+                request.prompt.len()
+            )));
+        }
+        let free = u32::try_from(context - request.prompt.len()).unwrap_or(u32::MAX);
+        request.max_tokens = request.max_tokens.min(free);
+        if self.queued.load(Ordering::Relaxed) >= self.config.max_queue {
+            return Err(SubmitError::Busy(format!(
+                "{} requests are waiting",
+                self.config.max_queue
+            )));
+        }
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        if self.tx.send(Command::Generate(request, sink)).is_err() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            return Err(SubmitError::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Stops the worker: running generations end with an error, the thread is joined.
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(Command::Shutdown);
+        let handle = match self.thread.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

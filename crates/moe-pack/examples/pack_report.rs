@@ -154,7 +154,7 @@ fn print_plan(checkpoint: &MistralCheckpoint, plan: &PackPlan) {
         .map(|t| t.elements as f64 * t.format.bits_per_weight() / 8.0)
         .sum();
     println!(
-        "  row padding to 64 bytes: {:.1} MB of the planes ({:.2} %)",
+        "  row padding (codes to 64 bytes, scales to 8): {:.1} MB of the planes ({:.2} %)",
         (plan.packed_bytes() as f64 - nominal) / 1e6,
         (plan.packed_bytes() as f64 / nominal.max(1.0) - 1.0) * 100.0
     );

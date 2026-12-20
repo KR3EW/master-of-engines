@@ -159,8 +159,12 @@ fn fast_matches_the_single_threaded_codec_and_reports_errors() {
         // Chunked, parallel packing gives the bytes of one pass over the whole tensor, and the
         // target is the normative weight.
         let target = normative(&checkpoint, tensor.name());
-        let layout = Layout::new(tensor.format(), tensor.shape()).unwrap();
+        // The exponent offset of the block scales follows from the largest target magnitude.
+        let layout = Layout::new(tensor.format(), tensor.shape())
+            .unwrap()
+            .fitted(&target);
         assert_eq!(&layout, tensor.layout());
+        assert_eq!(tensor.entry().scale_exp, layout.scale_exp);
         let (codes, scales) = encode_tensor(&layout, &target, None, recipe.scale_search).unwrap();
         assert_eq!(tensor.codes(), codes, "{}", tensor.name());
         assert_eq!(tensor.scales(), scales, "{}", tensor.name());
@@ -289,7 +293,7 @@ fn several_parts() {
     let whole = PackCache::open(dir.path(), &recipe, &single.key).unwrap();
 
     let out = TempDir::new("moe-pack-parts").unwrap();
-    let limit = 128 * 1024;
+    let limit = 96 * 1024;
     let small = PackOptions {
         max_part_bytes: limit,
         ..options()
@@ -613,6 +617,14 @@ fn inconsistent_tables_are_rejected() {
             Box::new(|h| h.tensors[0].scale_row_stride = 0),
         ),
         (
+            "scale exponent out of range",
+            Box::new(|h| h.tensors[0].scale_exp = 109),
+        ),
+        (
+            "scale exponent far out of range",
+            Box::new(|h| h.tensors[0].scale_exp = i32::MIN),
+        ),
+        (
             "overlap",
             Box::new(|h| h.tensors[1].code_offset = h.tensors[0].code_offset),
         ),
@@ -656,7 +668,7 @@ fn inconsistent_tables_are_rejected() {
         ("key id", Box::new(|h| h.key_id.0[0] ^= 1)),
         ("recipe swapped", Box::new(|h| h.recipe = Recipe::exact())),
         ("recipe hash", Box::new(|h| h.key.recipe_hash.0[5] ^= 1)),
-        ("format version", Box::new(|h| h.key.format_version = 2)),
+        ("format version", Box::new(|h| h.key.format_version += 1)),
     ];
     for (what, edit) in &header_edits {
         let error = expect_rejected(&rebuild(edit.as_ref()), what);

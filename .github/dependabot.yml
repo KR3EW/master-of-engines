@@ -4,6 +4,8 @@
 # - the gitleaks and actionlint release archives in .github/workflows/
 # - the TruffleHog image tag and digest in .github/workflows/secrets.yml
 # - the zizmor version in .github/workflows/workflows-lint.yml
+# - the Rust version in rust-toolchain.toml and the MSRV in .github/workflows/ci.yml
+# - the NumPy version in .github/workflows/ci.yml
 version: 2
 updates:
   - package-ecosystem: github-actions

@@ -1,0 +1,73 @@
+# Build the static leaderboard page and publish it with GitHub Pages.
+#
+# - Runs only for changes under leaderboard/ on main (and by hand). Pull requests never
+#   publish.
+# - The build validates every result file first and fails if one is invalid; it uses the
+#   Python standard library only and installs nothing.
+# - The build job can only read the repository. Only the deploy job may publish, and it
+#   runs no code from the repository: it hands the uploaded artifact to GitHub Pages.
+#
+# Pages itself must be switched on once in the repository settings (Settings -> Pages ->
+# Source: "GitHub Actions"). Until then the deploy job fails; the build job still shows
+# whether the page can be built.
+name: pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "leaderboard/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+# One deployment at a time; a running deployment is finished, not cancelled.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tests of the page builder and the validator
+        run: python3 -I -m unittest discover -s leaderboard/tools/tests -t leaderboard/tools
+
+      - name: Build the page (validates every result file first)
+        run: python3 -I leaderboard/tools/build_site.py --out "$RUNNER_TEMP/site"
+
+      - name: Upload the page as a Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    name: deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write # publish the artifact
+      id-token: write # GitHub Pages verifies where the deployment comes from
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish with GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

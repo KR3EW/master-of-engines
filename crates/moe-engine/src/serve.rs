@@ -1,0 +1,128 @@
+//! [`moe_server::Engine`] for [`Engine`].
+
+use moe_sample::SamplerParams;
+use moe_server::{
+    Capabilities, EngineError, EventSender, EventStream, GenerateRequest, ModelInfo,
+    RecommendedSampling,
+};
+
+use crate::engine::{Engine, SubmitError};
+use crate::types::{Event, Finish, Request};
+use crate::worker::Sink;
+
+/// Events the worker may be ahead of the HTTP side before it waits.
+const STREAM_CAPACITY: usize = 256;
+
+/// Largest number of alternatives reported per token.
+const MAX_TOP_LOGPROBS: u32 = 20;
+
+struct ServerSink(EventSender);
+
+impl Sink for ServerSink {
+    fn send(&mut self, event: Event) -> bool {
+        let event = match event {
+            Event::Prompt {
+                processed,
+                total,
+                cached,
+            } => moe_server::Event::PromptProgress {
+                processed,
+                total,
+                cached,
+            },
+            Event::Token { id, logprob } => moe_server::Event::Token {
+                id,
+                logprob: logprob.map(|l| moe_server::TokenLogprob {
+                    logprob: l.logprob,
+                    top: l.top,
+                }),
+            },
+            Event::End(summary) => {
+                let reason = match summary.finish {
+                    Finish::Eos | Finish::StopSequence(_) => moe_server::FinishReason::Stop,
+                    Finish::Length => moe_server::FinishReason::Length,
+                    // The stream is gone; nobody reads this.
+                    Finish::Cancelled => return false,
+                    Finish::Error(message) => moe_server::FinishReason::Error(message),
+                };
+                moe_server::Event::End(moe_server::Finish {
+                    reason,
+                    prompt_tokens: summary.prompt_tokens,
+                    cached_tokens: summary.cached_tokens,
+                    completion_tokens: summary.completion_tokens,
+                    prompt_time: summary.prompt_time,
+                    generation_time: summary.generation_time,
+                })
+            }
+        };
+        self.0.blocking_send(event).is_ok()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
+impl moe_server::Engine for Engine {
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![ModelInfo {
+            id: self.config().model_id.clone(),
+            context_length: self.config().context_length,
+            capabilities: Capabilities {
+                grammar: false,
+                logprobs: true,
+                max_top_logprobs: MAX_TOP_LOGPROBS,
+            },
+        }]
+    }
+
+    fn recommended_sampling(&self, model: &str) -> Option<RecommendedSampling> {
+        if model != self.config().model_id {
+            return None;
+        }
+        let sampler = self.config().recommended_sampling.as_ref()?;
+        Some(RecommendedSampling {
+            temperature: Some(sampler.temperature),
+            top_p: Some(sampler.top_p),
+            top_k: Some(sampler.top_k),
+            min_p: Some(sampler.min_p),
+        })
+    }
+
+    fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError> {
+        if request.model != self.config().model_id {
+            return Err(EngineError::UnknownModel(request.model));
+        }
+        if request.grammar.is_some() {
+            return Err(EngineError::Invalid(
+                "this engine cannot constrain the output to a grammar".to_owned(),
+            ));
+        }
+        let sampling = request.sampling;
+        let engine_request = Request {
+            prompt: request.prompt,
+            sampler: SamplerParams {
+                temperature: sampling.temperature,
+                top_k: sampling.top_k,
+                top_p: sampling.top_p,
+                min_p: sampling.min_p,
+                logit_bias: Vec::new(),
+            },
+            seed: sampling.seed,
+            max_tokens: sampling.max_tokens,
+            // Stop strings are enforced by the server on the text.
+            stop_sequences: Vec::new(),
+            logprobs: request.logprobs.map(|n| n.min(MAX_TOP_LOGPROBS)),
+            // The server has no field for a predicted output yet.
+            prediction: Vec::new(),
+        };
+        let (tx, stream) = EventStream::channel(STREAM_CAPACITY);
+        self.submit(engine_request, Box::new(ServerSink(tx)))
+            .map_err(|error| match error {
+                SubmitError::Invalid(m) => EngineError::Invalid(m),
+                SubmitError::Busy(m) => EngineError::Busy(m),
+                SubmitError::Stopped => EngineError::Internal("the engine has stopped".to_owned()),
+            })?;
+        Ok(stream)
+    }
+}

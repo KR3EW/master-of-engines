@@ -3,9 +3,10 @@
 A result file is published in a public repository under CC0 and stays there. This document says exactly what goes
 into such a file.
 
-> **Status: specification.** The benchmark tool `moe bench` is planned for version 0.1.0 and does not exist yet. The
-> rules below are the requirements it is built against. Two parts exist already and enforce them today: the file format
-> in [leaderboard/schema/result-0.1.schema.json](../leaderboard/schema/result-0.1.schema.json), which has no field for
+> **Status: first implementation.** The benchmark tool is the crate `moe-bench` (binary `moe-bench`). It has only
+> been run against its built-in toy server so far, on macOS; its Linux code paths are compiled but have not run on a
+> Linux machine yet. Three parts enforce the rules below: the tool's self-check before it writes, the file format in
+> [leaderboard/schema/result-0.2.schema.json](../leaderboard/schema/result-0.2.schema.json), which has no field for
 > anything on the "never" list, and the validator in `leaderboard/tools/validate.py`, which rejects any file that
 > contains such data anyway.
 
@@ -14,65 +15,100 @@ into such a file.
 - The tool records what describes the **class** of your machine: which processor, how much memory, which driver. It
   records nothing that identifies **your** machine, your network or you.
 - The only personal identifier in a file is your **GitHub account name**, and only because you type it in yourself.
-- The tool **opens no network connection**. It uploads nothing. You submit the file yourself, after reading it.
+- The tool opens **exactly one kind of network connection**: to the address of the engine you give it (`--url`), to
+  measure it. It contacts nothing else and uploads nothing. You submit the file yourself, after reading it.
+- The tool **reads the host name and the user name** of the machine it runs on, for one purpose: to check that
+  neither appears in anything it is about to write. They are never stored, printed or sent. Details below.
 - The file has **no free-form fields** except one short optional note with a restricted character set.
 
 ## What is recorded
 
 | Group | Fields | Where it comes from |
 |---|---|---|
-| Engine | name, version, source commit, SHA-256 of the executable, build features | the engine binary |
-| Model | name, public repository and revision, file names **without directory**, file sizes, SHA-256 of each file | the model files |
+| Engine | name, version, source commit, SHA-256 of the executable, build features | your manifest file (`moe-bench hash` computes the hash) |
+| Model | name, public repository and revision, file names **without directory**, file sizes, SHA-256 of each file | your manifest file (`moe-bench hash` prints name, size and hash without the directory) |
 | Processor | vendor, model name, number of cores and threads | the operating system |
 | Memory | total size rounded to GiB; type, speed and channel count, either detected or stated by you | the operating system or your input |
 | Graphics | vendor, model name, memory size, whether memory is shared | the driver |
 | Device | form factor (mini PC, laptop, ...), product or board **model name** | system information; the board name can be switched off |
 | Power | mains or battery, power profile | the operating system |
 | Software | operating system name and version, kernel release, driver names and versions, CPU governor | the operating system |
-| Settings | tier, backend, thread count, context size, engine switches from a fixed allow-list | the benchmark invocation |
-| Conditions | base CPU load as a number, temperature before and after, whether throttling occurred | sensors |
+| Settings | tier, approximation switches (name and value), backend, thread count, context size, engine switches | your manifest file |
+| Conditions | base CPU load as a number; temperature before and after if measured; throttling as true, false or unknown (the tool writes unknown: it does not measure it yet) | the operating system |
 | Session | attempt counter, number of aborted runs | the tool |
 | Measurements | every raw run, median, minimum, maximum, spread | the tool |
-| Accuracy | deviation from the published reference | the tool |
-| Deterministic run | 256 token ids generated from a fixed public prompt, and their hash | the tool |
+| Accuracy | deviation from the published reference on the reading and the generating path, or the statement "not measured" | your manifest file (the engine's own tooling measures it) |
+| Deterministic run | a hash of the output generated from a fixed public prompt; the 256 token ids too if the engine sends them, never the text | the tool |
 | Time | start of the session in UTC, **truncated to the full hour** | the system clock |
 | Submitter | your GitHub account name | you, as a command-line argument |
 | Challenge | a commit hash of this repository | you, as a command-line argument |
 
-## What is never read, recorded or stored
+## What is never recorded, stored or sent
 
 | Never | Note |
 |---|---|
-| Host name, domain name | The tool asks the system for the kernel release only, never for the node name. |
-| User name, user id, home directory | |
+| Host name, domain name | Read for the self-check only, see the next section. The kernel release is recorded without the node name. |
+| User name, user id, home directory | The user name is read for the self-check only, see the next section. The user id and the home directory are not read. |
+| The address of the engine (`--url`) | Used to connect, never written or printed, also not in error messages. |
 | Absolute paths of the model, the binary or the working directory | File names only, without any directory. |
-| IP addresses, MAC addresses, network interfaces, wireless network names, VPN or overlay-network names | The tool reads no network information at all. |
+| IP addresses, MAC addresses, network interfaces, wireless network names, VPN or overlay-network names | The tool reads no network information about the machine at all. |
 | Serial numbers and unique identifiers: board, drives, system UUID, machine id, volume ids | From the system information at most the product and board model name. |
-| Environment variables | Engine switches come from a fixed allow-list. |
+| Environment variables | Not read. Proxy settings from the environment are ignored on purpose. |
 | Kernel command line, kernel log, process list, names of other running programs | The base load is recorded as one number. |
 | Time zone, language, keyboard layout | Time is recorded in UTC only. |
 | The exact time | Truncated to the hour. |
-| Prompts or outputs other than the fixed public corpus | Only the token ids of the deterministic run. |
+| Prompts or outputs other than the fixed public corpus | Of the deterministic run only a hash, and the token ids if the engine sends them. Generated text is kept in memory during the run and never written. |
 | Mail address, Git identity | |
 | A random device identifier | Deliberately not: it would be a new way to recognise a machine, and anyone who wants to cheat would simply delete it. |
 
 Two machines with the same equipment produce files that differ in the measurements and in nothing else. A result
 cannot be traced to a device.
 
+## What the tool reads but never keeps: host name and user name
+
+An earlier version of this document said the host name is never read. That is not what the tool does, and this
+section describes what it does.
+
+Before the tool writes or prints a description of the machine or a result, it checks every string in it. Patterns
+catch addresses and paths, but they cannot know what your machine is called or what your account on it is called. A
+host name can end up in a kernel release string of a self-built kernel, a user name in a board or driver label. To
+catch that, the tool needs the two names to compare against:
+
+- **Host name:** read from `/proc/sys/kernel/hostname` on Linux, otherwise from the command `hostname`. The full name
+  and the part before the first dot are used.
+- **User name:** read from the command `id -un`.
+
+What happens to them:
+
+- They exist only in the memory of the running tool, in lower case, as a list to compare strings with. Names shorter
+  than three characters are dropped, because they would match by accident.
+- They are **never written** to a file, **never printed**, not even in an error message, and **never sent**
+  anywhere. If a string matches, the tool stops and names the *field* that matched and the rule ("host name or user
+  name of this machine"), never the value.
+- The GitHub account name you pass is exempt from this comparison, because it may well be the same as your local user
+  name, and it is the one identifier you chose to publish.
+- A test of the tool runs its commands, collects everything they print and every file they write, and fails if the
+  host name or the user name of the test machine appears anywhere.
+
+If you do not want the tool to run `hostname` and `id` at all, do not run it; there is no switch for skipping the
+self-check, because a check that can be skipped protects nobody.
+
 ## Safeguards
 
-1. **You see the file before anyone else does.** The tool writes one JSON file into the current directory and prints
-   what it contains. A dry-run mode writes nothing.
+1. **You see the file before anyone else does.** The tool writes its files into the directory you name and prints
+   only their names. `moe-bench run --dry-run` sends nothing and writes nothing: it shows the plan and every captured
+   value with its source. `moe-bench machine` shows what is captured about the machine.
 2. **Self-check before writing.** Before the file is written, every string in it is tested against the same patterns
    the repository's validator uses: private address ranges (10/8, 172.16/12, 192.168/16, 100.64/10, link-local), local
    IPv6 addresses, MAC addresses, home-directory and system paths, host names from local networks, mail addresses,
-   URLs. On a match the tool stops and names the field.
+   URLs, and against the host name and user name of the machine (see above). On a match the tool stops and names the
+   field.
 3. **Closed format.** The schema rejects unknown fields everywhere and restricts every string to a plain character
    set. There is no place in the file where a path or an address would be a legal value. Markup and quotes are not
    legal anywhere.
 4. **Custom kernels.** A kernel release string can contain a self-chosen suffix. The field allows only letters,
-   digits and `. + _ -`, up to 64 characters. If the kernel is not a distribution kernel, the tool asks before
-   recording it.
+   digits and `. + _ -`, up to 64 characters, and the self-check stops if it contains the host name or the user name.
+   Any other self-chosen suffix is recorded as it is: read the file before you submit it.
 5. **Second check in the repository.** Every submitted file is validated again, with the validator from the main
    branch, before it is merged, and again on every later change to the leaderboard.
 6. **The validator does not repeat values.** Its messages name the position and the rule, so a rejected file does not

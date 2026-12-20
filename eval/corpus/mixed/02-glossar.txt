@@ -1,0 +1,33 @@
+Kleines Glossar: englische Begriffe aus der Softwareentwicklung, auf Deutsch erklärt
+
+Backlog (der). Die geordnete Liste dessen, was noch zu tun ist. Wörtlich "Rückstand", aber ohne den Vorwurf, der im deutschen Wort steckt. Beispiel: "Das nehmen wir ins Backlog auf" heißt in der Praxis oft "nicht jetzt".
+
+Branch (der). Ein Zweig in der Versionsverwaltung, auf dem man arbeitet, ohne die Hauptlinie zu stören. Man sagt "einen Branch anlegen" und, weniger schön, "auschecken". The main branch is the one everybody agrees on.
+
+Bug (der). Ein Fehler im Programm. Das Wort bedeutet "Käfer"; die oft erzählte Geschichte von der Motte im Relais ist hübsch, erklärt aber nicht den Ursprung, denn Ingenieure nannten Störungen schon vorher so.
+
+Code Review (das). Die Durchsicht von Quelltext durch eine zweite Person, bevor er übernommen wird. Auf Deutsch gelegentlich "Vier-Augen-Prinzip". A good review asks questions; a bad one only counts spaces.
+
+Commit (der). Ein gespeicherter Stand in der Versionsverwaltung, zusammen mit einer kurzen Nachricht. Das Verb lautet im Büroalltag "committen", ich habe committet, was jeder Rechtschreibprüfung wehtut.
+
+Deadline (die). Der Abgabetermin. Ursprünglich eine Linie um ein Gefangenenlager, die niemand überschreiten durfte. Der heutige Gebrauch ist milder, meistens.
+
+Deployment (das). Das Ausrollen einer neuen Version auf die Rechner, auf denen sie laufen soll. "Wir deployen freitags nicht" ist kein Aberglaube, sondern Erfahrung.
+
+Feature (das). Eine Eigenschaft oder Funktion des Produkts. Der Satz "It's not a bug, it's a feature" wird als Witz gebraucht, wenn ein Fehler sich als nützlich herausstellt oder man das wenigstens behauptet.
+
+Legacy Code (der). Bestehender Quelltext, den niemand mehr ganz versteht und von dem trotzdem alles abhängt. Deutsch etwa "Altlast", wobei "legacy" eigentlich "Erbe" bedeutet, also freundlicher klingt, als es gemeint ist.
+
+Merge (der). Das Zusammenführen zweier Zweige. Wenn beide dieselbe Stelle geändert haben, entsteht ein Merge-Konflikt, und jemand muss entscheiden, which side wins.
+
+Refactoring (das). Das Umbauen von Quelltext, ohne dass sich sein Verhalten ändert. Vergleichbar mit dem Aufräumen einer Werkstatt: Danach kann man nichts Neues, aber man findet alles.
+
+Release (das). Eine veröffentlichte Version. Dazu gehören die Release Notes, also die Liste der Änderungen, die kaum jemand liest, bis etwas nicht mehr geht.
+
+Rollback (das). Die Rückkehr zur vorherigen Version, wenn die neue nicht funktioniert. The first rule of on-call: roll back first, investigate second.
+
+Sprint (der). Ein fester Zeitraum, meist zwei Wochen, in dem ein Team eine vereinbarte Menge Arbeit erledigt. Der Name täuscht: Wer in jedem Sprint sprintet, hält nicht lange durch.
+
+Stakeholder (der). Jemand, der ein berechtigtes Interesse am Ergebnis hat. Auf Deutsch gibt es dafür kein gutes Wort; "Anspruchsgruppe" hat sich nie durchgesetzt.
+
+Workaround (der). Eine Umgehungslösung, die das Problem nicht behebt, aber die Arbeit weitergehen lässt. Workarounds are temporary in the same way that temporary buildings are.

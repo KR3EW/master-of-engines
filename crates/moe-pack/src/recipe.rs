@@ -496,12 +496,12 @@ mod tests {
         let exact = Recipe::exact();
         assert_eq!(
             exact.canonical_text(),
-            "moe-pack recipe v1\ncodec 1\nscale-search mse\nrule fp8-scales -> fp8-e4m3\n"
+            "moe-pack recipe v1\ncodec 2\nscale-search mse\nrule fp8-scales -> fp8-e4m3\n"
         );
         // SHA-256 of the text above, computed independently with `shasum -a 256`.
         assert_eq!(
             exact.hash().to_string(),
-            "ed225608f4044e7affab32a25f81493ad2ca04e79a76fea0b96b3a6931891337"
+            "ac40ee95f8edab506a9590ebfa275df51874f5c6e55c0ebde34e8bb145722131"
         );
     }
 

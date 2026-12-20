@@ -1,4 +1,4 @@
-# Pack cache format (`.moepack`), version 1
+# Pack cache format (`.moepack`), version 2
 
 The pack cache holds the dense tensors of a model in compact block formats.
 It is built **once, locally**, from the original checkpoint and a *recipe*
@@ -14,6 +14,11 @@ normative description; the crate's tests check it.
 
 All integers are little-endian. "GB" in this document is 10^9 bytes, "GiB"
 2^30 bytes.
+
+Version history: version 2 (codec revision 2) stores the block scale of the
+integer formats in 8 bits instead of BF16 (section 3.2), adds the per-tensor
+field `scale_exp` and aligns the rows of the scale plane to 8 instead of 64
+bytes. Readers reject version 1 files; they are rebuilt from the checkpoint.
 
 ## 1. Files
 
@@ -47,7 +52,7 @@ file_len      end of file
 | Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `4D 4F 45 50 41 43 4B 00` (`"MOEPACK\0"`) |
-| 8 | 4 | format version | `1` |
+| 8 | 4 | format version | `2` |
 | 12 | 4 | preamble length | `128` |
 | 16 | 8 | `header_len` | length of the header JSON in bytes |
 | 24 | 8 | `data_offset` | must equal `128 + header_len` rounded up to a multiple of 4096 |
@@ -61,13 +66,17 @@ checksum, a single flipped bit anywhere in preamble or header is detected.
 
 ### 2.2 Header
 
-One JSON object (compact, no trailing whitespace):
+One JSON object in compact form, followed by spaces (`0x20`) up to
+`header_len`. The packer fixes `header_len`, and with it every offset of the
+file, before it reads a weight; the only field whose text length is not known
+then is `scale_exp`, so the header is planned with its widest value (`-180`)
+and padded. The padding is covered by the header checksum.
 
 ```json
 {
   "key": {
-    "format_version": 1,
-    "codec_revision": 1,
+    "format_version": 2,
+    "codec_revision": 2,
     "recipe_hash": "<64 hex digits>",
     "fingerprint_mode": "quick",
     "sources": [
@@ -88,8 +97,9 @@ One JSON object (compact, no trailing whitespace):
       "code_length": 65536000,
       "code_row_stride": 3200,
       "scale_offset": 65536000,
-      "scale_length": 6553600,
-      "scale_row_stride": 320,
+      "scale_length": 3276800,
+      "scale_row_stride": 160,
+      "scale_exp": -31,
       "sha256": "<64 hex digits>"
     }
   ]
@@ -99,6 +109,9 @@ One JSON object (compact, no trailing whitespace):
 * `tensors[].name` is the name of the weight tensor in the source checkpoint;
   `shape` is its logical shape there.
 * Offsets are relative to `data_offset` and are multiples of 4096.
+* `scale_exp` is the exponent offset of the block scales of an integer format
+  (section 3.2), an integer in `-180..=108`; it is `0` for `fp8-e4m3` and
+  `mxfp4`.
 * `sha256` is the checksum of both planes (row padding included, the padding
   between planes excluded). It is a two-level hash so that it can be computed
   on all cores:
@@ -113,8 +126,9 @@ One JSON object (compact, no trailing whitespace):
 A reader must reject a part if: the JSON does not parse; `key_id` is not the
 identifier of `key`; the recipe does not hash to `key.recipe_hash`;
 `part_index >= part_count`; a name occurs twice; a format is `keep`; a length
-or stride differs from what format and shape require (section 3); an offset is
-not a multiple of 4096; a plane lies outside the data region; two planes overlap.
+or stride differs from what format and shape require (section 3); `scale_exp`
+is outside its range or non-zero for a format without it; an offset is not a
+multiple of 4096; a plane lies outside the data region; two planes overlap.
 
 ## 3. Packed tensors
 
@@ -129,25 +143,27 @@ Each tensor has two **planes**:
 | Plane | Row content | Row stride |
 |---|---|---|
 | code plane | `blocks_per_row` blocks of `code_bytes` each | `blocks_per_row * code_bytes` rounded up to a multiple of 64 |
-| scale plane | `blocks_per_row` scales of `scale_bytes` each | `blocks_per_row * scale_bytes` rounded up to a multiple of 64 |
+| scale plane | `blocks_per_row` scales of one byte each | `blocks_per_row` rounded up to a multiple of 8 |
 
 `plane length = rows * row stride`. Padding bytes are zero. Both planes start
-at a multiple of 4096 in the file, so every row starts at a multiple of 64
-bytes and the code block of every format is a whole number of 32-bit words.
+at a multiple of 4096 in the file, so every code row starts at a multiple of
+64 bytes, every scale row at a multiple of 8 bytes, and the code block of
+every format is a whole number of 32-bit words.
 
-| Format | Code bits per element | `code_bytes` per block | Scale | `scale_bytes` | Bits per weight |
-|---|---:|---:|---|---:|---:|
-| `fp8-e4m3` | 8 | 32 | E8M0 exponent | 1 | 8.25 |
-| `int8` | 8 | 32 | BF16 | 2 | 8.5 |
-| `int6` | 6 | 24 | BF16 | 2 | 6.5 |
-| `int5` | 5 | 20 | BF16 | 2 | 5.5 |
-| `int4` | 4 | 16 | BF16 | 2 | 4.5 |
-| `mxfp4` | 4 | 16 | E8M0 exponent | 1 | 4.25 |
+| Format | Code bits per element | `code_bytes` per block | Scale (1 byte per block) | Bits per weight |
+|---|---:|---:|---|---:|
+| `fp8-e4m3` | 8 | 32 | E8M0 exponent | 8.25 |
+| `int8` | 8 | 32 | scale code (3.2) | 8.25 |
+| `int6` | 6 | 24 | scale code | 6.25 |
+| `int5` | 5 | 20 | scale code | 5.25 |
+| `int4` | 4 | 16 | scale code | 4.25 |
+| `mxfp4` | 4 | 16 | E8M0 exponent | 4.25 |
 
-"Bits per weight" excludes row padding. Padding matters only for short rows:
-a row of 768 elements in `int5` takes 5.75 instead of 5.5 bits per weight.
-Over all packed tensors of Mistral 5 Nano it adds 0.26 % (recipe `fast-v0`).
-`PackPlan` computes the exact sizes from the checkpoint headers alone.
+"Bits per weight" excludes row padding. Padding matters only for short code
+rows: a row of 768 elements in `int5` takes 5.58 instead of 5.25 bits per
+weight. Over all packed tensors of Mistral 5 Nano it adds 0.10 % (recipe
+`fast-v0`). `PackPlan` computes the exact sizes from the checkpoint headers
+alone.
 
 All formats decode by arithmetic on the element's own bits and its block
 scale. There are no tables indexed per element.
@@ -186,9 +202,38 @@ value = q * s
   `raw = (w[(i*b) >> 5] >> ((i*b) & 31)) | (w[((i*b) >> 5) + 1] << (32 - ((i*b) & 31)))`
   (second term only if the element crosses a word boundary), and
   `q = (raw << (32 - b)) >>arithmetic (32 - b)`.
-* `s`: the block scale, a non-negative BF16 value (the upper 16 bits of an
-  IEEE binary32), 2 bytes little-endian. A block of zeros has `s = 0`.
+* `s`: the block scale, one byte `c` per block. It is a small float with a
+  4-bit exponent field and a 4-bit mantissa field, shifted by the tensor's
+  `scale_exp` from the header:
+
+  ```
+  s = (16 + (c & 15)) * 2^(scale_exp + (c >> 4))
+  ```
+
+  The grid has 256 scales over 16 octaves; neighbours differ by 3.1 to 6.25 %.
+  There is no code for zero and none is needed: a block of zeros has `q = 0`
+  everywhere (the encoder writes `c = 0`).
+* `scale_exp` is one integer per tensor. The packer derives it from the
+  largest magnitude `m` of the tensor's target values (3.4):
+  `scale_exp = floor(log2(m / (2^(b-1) - 1))) - 18`, clamped to `-180..=108`
+  and `0` for a tensor of zeros. The scale that maps `m` to the largest integer
+  then has the exponent field 14, which leaves a factor of at least 1.9 above
+  it and 14 octaves below. A block whose values are more than 2^14 times
+  smaller than the largest block of its tensor is stored with the smallest
+  scale of the grid, that is with an absolute error of at most half of it.
+* `q * s` is exact in binary32 (at most 7 + 5 significant bits) unless it
+  falls below the normal range, so every decoder produces the same values
+  whatever the order of its operations.
 * The encoder emits `|q| <= 2^(b-1) - 1`. Decoders must accept `-2^(b-1)` too.
+
+Compared with a BF16 scale (format version 1) the 8-bit scale saves 0.25 bits
+per weight, 136 MB per token over trunk and head of Mistral 5 Nano in recipe
+`fast-v0` (the smaller scale rows included). The price, measured on the tiny
+checkpoint with `pack_report`: 1 to 4 % more squared weight error on tensors
+stored in BF16, and 1 to 27 % on tensors whose target is the FP8 grid (the
+largest value for `int6` on the sparse attention; such targets sit on a coarse
+grid of their own, which a 16-bit scale could follow more closely). The effect
+on the logits of the real model is not measured yet.
 
 ### 3.3 `mxfp4`
 
@@ -205,14 +250,16 @@ value. The deviation of a lossy tier is therefore measured against tier `exact`.
 
 The block scale is chosen by the recipe's `scale_search`:
 
-* `max`: `s = max|x| / (2^(b-1) - 1)` rounded to BF16; for `mxfp4` the exponent
+* `max`: the smallest scale of the grid that is not below
+  `max|x| / (2^(b-1) - 1)`, so nothing is clipped; for `mxfp4` the exponent
   `floor(log2(max|x|)) - 2` of the OCP MX specification.
 * `mse` (default): the candidate with the smallest squared error of the block.
   Candidates for `int*`: the `max` scale, that scale times fixed clip factors
   (`int8`: 1, 0.98, 0.96; `int6`: 1 to 0.8 in steps of 0.05; `int5`: 1 to 0.7;
   `int4`: 1 to 0.6), and for each the least-squares scale
-  `sum(x*q) / sum(q*q)` of the integers it produces; all rounded to BF16 before
-  they are evaluated. Candidates for `mxfp4`: the `max` exponent and its two
+  `sum(x*q) / sum(q*q)` of the integers it produces, each rounded to the
+  nearest scale of the grid before it is evaluated; finally the two grid
+  neighbours of the best candidate so far. Candidates for `mxfp4`: the `max` exponent and its two
   neighbours. Ties keep the earlier candidate, the `max` scale first, so `mse`
   is never worse than `max` on any block.
 
@@ -263,9 +310,12 @@ rule <selector> -> <format>          one line per rule, in order
 
 with `<selector>` one of `class <label>`, `name <pattern>`, `fp8-scales`,
 `any`, and every line terminated by `\n`. Name, description and measurement
-do not enter the hash. Example: the recipe `exact` has the canonical text
-`moe-pack recipe v1\ncodec 1\nscale-search mse\nrule fp8-scales -> fp8-e4m3\n`
-and the hash `ed225608f4044e7affab32a25f81493ad2ca04e79a76fea0b96b3a6931891337`.
+do not enter the hash: the hash covers exactly what determines the packed
+bytes. A measured deviation (KLD against tier `exact`) is recorded next to the
+recipe, in `measured` or in a separate result file, and never changes a cache
+key. Example: the recipe `exact` has the canonical text
+`moe-pack recipe v1\ncodec 2\nscale-search mse\nrule fp8-scales -> fp8-e4m3\n`
+and the hash `ac40ee95f8edab506a9590ebfa275df51874f5c6e55c0ebde34e8bb145722131`.
 
 Built-in recipes (also as files in `crates/moe-pack/recipes/`, a starting
 point for own recipes):

@@ -1,3 +1,7 @@
+# One fixed Rust version for CI and every developer machine: a new stable release can add
+# clippy lints and turn the build red without any change in this repository. Raise the
+# version on purpose, in a commit of its own. Dependabot does not update this file.
+# The oldest supported version (MSRV) is `rust-version` in Cargo.toml; CI checks it.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
