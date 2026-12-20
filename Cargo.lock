@@ -545,6 +545,7 @@ version = "0.0.0"
 dependencies = [
  "moe-core",
  "moe-draft",
+ "moe-engine",
  "moe-format",
  "moe-pack",
  "moe-ref",

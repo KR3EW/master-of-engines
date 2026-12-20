@@ -20,6 +20,8 @@ reference = ["tekken", "dep:moe-ref", "dep:moe-pack", "dep:moe-format", "dep:ray
 moe-core = { path = "../moe-core" }
 # Neither has dependencies of its own: the production sampler and the draft driver.
 moe-draft = { path = "../moe-draft" }
+# The engine's write path, without its HTTP part.
+moe-engine = { path = "../moe-engine", default-features = false }
 moe-sample = { path = "../moe-sample" }
 moe-format = { path = "../moe-format", optional = true }
 moe-pack = { path = "../moe-pack", optional = true }
