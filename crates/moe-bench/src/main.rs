@@ -13,17 +13,18 @@ use moe_bench::machine::{CaptureOptions, MachineInfo, capture};
 use moe_bench::privacy::{OwnNames, ensure_clean};
 use moe_bench::report::{
     Determinism, Manifest, SessionOutput, Submission, created_utc_now, detail_report,
-    leaderboard_result, result_file_name, sha256_hex,
+    leaderboard_result, omitted_additional_series, result_file_name, sha256_hex,
 };
 use moe_bench::runner::{
-    RunConfig, ScenarioResult, Session, higher_is_better, run_interleaved, unit_of,
+    RunConfig, ScenarioResult, Session, higher_is_better, run_languages, unit_of,
 };
 use moe_bench::suite::{Corpus, Lang, Suite};
 use moe_bench::toy::{ToyConfig, ToyServer};
 
 const ABOUT: &str = "Measures any OpenAI-compatible endpoint: generation rate, prompt reading rate, time to \
-first token, follow-up turns, parallel conversations. Writes a detail report and, when everything the \
-leaderboard asks for is present, a result file of format 0.2.";
+first token, follow-up turns, parallel conversations, with the same tasks in English and, on request, \
+German. Writes a detail report and, when everything the leaderboard asks for is present, a result file of \
+format 0.3 (ranked on the English series only).";
 
 const AFTER: &str = "\
 WHAT IS MEASURED (per request, monotonic clock, one time stamp per stream chunk)
@@ -37,6 +38,13 @@ WHAT IS MEASURED (per request, monotonic clock, one time stamp per stream chunk)
   run is flagged `no-usage`; nothing is estimated. A one-token answer whose token never
   appears as text (a reasoning marker) is timed at its finish reason, flag `token-not-visible`.
 
+LANGUAGES (--languages en,de)
+  Every scenario runs once per language: all of English first, then all of German, each with
+  its own prompt calibration. Rankings and comparisons with other engines use the English
+  series only; German is an additional, named series in the detail report and the result file.
+  Engines that draft tokens are faster on text that is easy to predict, so the tasks are the
+  same for every engine. The deterministic run always uses the English prompt.
+
 RULES
   Per scenario: wait until /health reports no foreign request (if the endpoint offers it),
   one warm-up, five counted runs, median with all raw values, fixed seed, sampling fixed per
@@ -45,15 +53,16 @@ RULES
 
 SCENARIO SETS (--scenarios takes sets and ids, comma-separated; see `moe-bench list`)
   quick        short check of all kinds
-  leaderboard  everything the result format 0.2 knows
+  leaderboard  everything the result format 0.3 knows
   everyday     agent-style: tasks behind an 18k-token system text, copying, follow-ups, abort
   acceptance   the three tasks prose, code, extract (for comparing two engines)
   all          everything
 
 FILES (written to --out-dir; only file names are printed, never directories)
   moe-bench-report-<label>.json   everything that was measured
-  <YYYYMMDD>-<result_id>.json     leaderboard result (format 0.2); only with --manifest,
-                                  --github-user, --challenge and the leaderboard set. The
+  <YYYYMMDD>-<result_id>.json     leaderboard result (format 0.3); only with --manifest,
+                                  --github-user, --challenge and the leaderboard set in
+                                  English (German series are added if complete). The
                                   manifest must list every approximation switch. Accuracy
                                   that is not in the manifest is written as not-measured
                                   (own table, never confirmed). The deterministic run is
@@ -75,7 +84,7 @@ EXAMPLES
   moe-bench run --url http://<server-ip>:8080 --model <name> --label my-engine --scenarios quick --remote
       (--remote: the engine runs on another machine, so this one is neither described nor checked for load)
   moe-bench compare --a-url http://<a> --a-model <m> --a-label moe --b-url http://<b> --b-model <m> \\
-      --b-label other --scenarios acceptance --lang de
+      --b-label other --scenarios acceptance --languages en,de
   moe-bench run --toy --scenarios quick          (built-in toy server, no engine needed)
   python3 leaderboard/tools/validate.py <YYYYMMDD>-<result_id>.json";
 
@@ -133,9 +142,16 @@ struct CommonArgs {
     /// Sets and scenario ids, comma-separated.
     #[arg(long, default_value = "quick")]
     scenarios: String,
-    /// Language of the task texts.
-    #[arg(long, value_enum, default_value = "en")]
-    lang: Lang,
+    /// Languages of the task texts, comma-separated, for example `en,de`. English always runs
+    /// first and is the only ranked series; other languages are additional series.
+    #[arg(
+        long = "languages",
+        visible_alias = "lang",
+        value_enum,
+        value_delimiter = ',',
+        default_value = "en"
+    )]
+    languages: Vec<Lang>,
     /// Counted runs per scenario (the leaderboard needs at least 5).
     #[arg(long)]
     runs: Option<u32>,
@@ -402,8 +418,8 @@ fn summary_line(result: &ScenarioResult, suite: &Suite, runs: u32) -> String {
     let summaries = result.summaries(suite);
     match summaries.get(key) {
         Some(s) => format!(
-            "{:<16} {:<22} median {:>10.2} {:<5} (min {:.2}, max {:.2}, cv {:.1} %){}{}",
-            result.def.id,
+            "{:<19} {:<22} median {:>10.2} {:<5} (min {:.2}, max {:.2}, cv {:.1} %){}{}",
+            series_label(result),
             key,
             s.median,
             unit_of(key),
@@ -418,8 +434,8 @@ fn summary_line(result: &ScenarioResult, suite: &Suite, runs: u32) -> String {
             },
         ),
         None => format!(
-            "{:<16} {:<22} no counted run ({})",
-            result.def.id,
+            "{:<19} {:<22} no counted run ({})",
+            series_label(result),
             key,
             result
                 .failed
@@ -431,7 +447,10 @@ fn summary_line(result: &ScenarioResult, suite: &Suite, runs: u32) -> String {
 
 struct Prepared {
     suite: Suite,
-    corpus: Corpus,
+    /// Task texts per language, in the order the languages run (English first).
+    corpora: Vec<Corpus>,
+    /// English texts for the deterministic run, whatever languages were chosen.
+    english: Corpus,
     config: RunConfig,
     machine: Option<MachineInfo>,
     own: OwnNames,
@@ -448,7 +467,11 @@ fn prepare(common: &CommonArgs) -> Result<Prepared, Error> {
     if let Some(preset) = &common.sampling_preset {
         suite.force_sampling(preset)?;
     }
-    let corpus = Corpus::builtin(common.lang)?;
+    let mut corpora = Vec::new();
+    for lang in Lang::ranked_first(&common.languages) {
+        corpora.push(Corpus::builtin(lang)?);
+    }
+    let english = Corpus::builtin(Lang::RANKED)?;
     let config = RunConfig {
         runs: common.runs.unwrap_or(suite.runs),
         warmup_runs: common.warmup.unwrap_or(suite.warmup_runs),
@@ -473,7 +496,8 @@ fn prepare(common: &CommonArgs) -> Result<Prepared, Error> {
     };
     Ok(Prepared {
         suite,
-        corpus,
+        corpora,
+        english,
         config,
         machine,
         own: OwnNames::detect(),
@@ -484,8 +508,21 @@ fn prepare(common: &CommonArgs) -> Result<Prepared, Error> {
 fn dry_run(prepared: &Prepared, common: &CommonArgs) -> Result<(), Error> {
     println!("Dry run: nothing is sent, nothing is written.\n");
     println!(
-        "Plan ({} warm-up, {} counted runs per scenario):",
-        prepared.config.warmup_runs, prepared.config.runs
+        "Plan ({} warm-up, {} counted runs per scenario), languages in this order: {}",
+        prepared.config.warmup_runs,
+        prepared.config.runs,
+        prepared
+            .corpora
+            .iter()
+            .map(|corpus| {
+                let series = prepared
+                    .suite
+                    .language(corpus.lang)
+                    .map_or("", |l| l.series.as_str());
+                format!("{} ({series})", corpus.lang.code())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     for def in prepared.suite.select(&common.scenarios)? {
         println!(
@@ -537,13 +574,7 @@ fn write_outputs(
         determinism: finished.determinism.as_ref(),
         machine: prepared.machine.as_ref(),
     };
-    let report = detail_report(
-        &output,
-        &prepared.suite,
-        &prepared.config,
-        common.lang,
-        created,
-    );
+    let report = detail_report(&output, &prepared.suite, &prepared.config, created);
     let name = format!("moe-bench-report-{}.json", session.label);
     write_document(&common.out_dir, &name, &report, &prepared.own, &[])?;
     let Some(manifest_path) = manifest_path else {
@@ -578,6 +609,14 @@ fn write_outputs(
         &submission,
         created,
     )?;
+    let omitted = omitted_additional_series(&finished.results, &prepared.suite, &prepared.config);
+    if !omitted.is_empty() {
+        println!(
+            "left out of the leaderboard file for {} (incomplete additional series, kept in the detail report): {}",
+            session.label,
+            omitted.join(", ")
+        );
+    }
     write_document(
         &common.out_dir,
         &result_file_name(&document),
@@ -605,18 +644,50 @@ fn calibrate(sessions: &mut [Session<'_>], common: &CommonArgs) {
         return;
     }
     for session in sessions {
+        let lang = session.language().code();
         if session.calibrate() {
             println!(
-                "{}: prompt size calibrated, {:.2} characters per token, {:.0} tokens of chat template",
+                "{} ({lang}): prompt size calibrated, {:.2} characters per token, {:.0} tokens of chat template",
                 session.label, session.chars_per_token, session.overhead_tokens
             );
         } else {
             println!(
-                "{}: calibration not possible (no token counts), prompt sizes stay nominal",
+                "{} ({lang}): calibration not possible (no token counts), prompt sizes stay nominal",
                 session.label
             );
         }
     }
+}
+
+/// Every language in turn (English first), then the deterministic run on the English texts.
+fn measure<'a>(
+    sessions: &mut [Session<'a>],
+    prepared: &'a Prepared,
+    scenarios: &[moe_bench::suite::ScenarioDef],
+    common: &CommonArgs,
+) -> Vec<Finished> {
+    let mut all = run_languages(
+        sessions,
+        &prepared.corpora,
+        scenarios,
+        &prepared.config,
+        &mut |sessions: &mut [Session<'a>]| calibrate(sessions, common),
+    );
+    let challenge = common.challenge.as_deref().unwrap_or("none");
+    let mut finished = Vec::new();
+    for (session, results) in sessions.iter_mut().zip(all.drain(..)) {
+        let determinism = if common.no_determinism {
+            None
+        } else {
+            session.use_corpus(&prepared.english);
+            Some(session.determinism(challenge))
+        };
+        finished.push(Finished {
+            results,
+            determinism,
+        });
+    }
+    finished
 }
 
 /// After the files are written: a session with scenarios that did not get all their counted
@@ -659,6 +730,7 @@ fn run(args: &RunArgs) -> Result<(), Error> {
             prefix_cache: true,
             tok_per_s: args.toy_tok_per_s,
             with_token_ids: true,
+            draft_tokens_per_pass: Some(2),
             ..ToyConfig::default()
         };
         Some(ToyServer::start(config, 0).map_err(io_error("toy server"))?)
@@ -688,30 +760,29 @@ fn run(args: &RunArgs) -> Result<(), Error> {
     } else {
         &args.endpoint.label
     });
+    let first = prepared.corpora.first().unwrap_or(&prepared.english);
     let mut sessions = vec![Session::new(
         &label,
         target,
         &prepared.suite,
-        &prepared.corpus,
+        first,
         &prepared.config,
         &session_id(),
     )];
-    calibrate(&mut sessions, common);
-    let mut all = run_interleaved(&mut sessions, &scenarios, &prepared.config);
-    let results = all.pop().unwrap_or_default();
-    let determinism = if common.no_determinism {
-        None
-    } else {
-        Some(sessions[0].determinism(common.challenge.as_deref().unwrap_or("none")))
-    };
+    let finished = measure(&mut sessions, &prepared, &scenarios, common)
+        .pop()
+        .unwrap_or(Finished {
+            results: Vec::new(),
+            determinism: None,
+        });
     println!();
-    for result in &results {
+    for result in &finished.results {
         println!(
             "{}",
             summary_line(result, &prepared.suite, prepared.config.runs)
         );
     }
-    if let Some(d) = &determinism {
+    if let Some(d) = &finished.determinism {
         println!(
             "deterministic run: {}, repeatable: {}, token ids streamed: {} (hash over {})",
             d.outcome,
@@ -728,10 +799,6 @@ fn run(args: &RunArgs) -> Result<(), Error> {
         "accuracy: not measured by this tool (comes from the engine, through the manifest; \
          without it a leaderboard file says not-measured)\n"
     );
-    let finished = Finished {
-        results,
-        determinism,
-    };
     write_outputs(
         &prepared,
         common,
@@ -765,12 +832,13 @@ fn compare(args: &CompareArgs) -> Result<(), Error> {
     if label_a == label_b {
         label_b.push_str("-b");
     }
+    let first = prepared.corpora.first().unwrap_or(&prepared.english);
     let mut sessions = vec![
         Session::new(
             &label_a,
             target(&args.a_url, &args.a_model, args.a_extra_body.as_deref())?,
             &prepared.suite,
-            &prepared.corpus,
+            first,
             &prepared.config,
             &format!("{id}a"),
         ),
@@ -778,26 +846,26 @@ fn compare(args: &CompareArgs) -> Result<(), Error> {
             &label_b,
             target(&args.b_url, &args.b_model, args.b_extra_body.as_deref())?,
             &prepared.suite,
-            &prepared.corpus,
+            first,
             &prepared.config,
             &format!("{id}b"),
         ),
     ];
-    calibrate(&mut sessions, common);
-    let mut all = run_interleaved(&mut sessions, &scenarios, &prepared.config);
-    let results_b = all.pop().unwrap_or_default();
-    let results_a = all.pop().unwrap_or_default();
-    let challenge = common.challenge.as_deref().unwrap_or("none");
-    let (det_a, det_b) = if common.no_determinism {
-        (None, None)
-    } else {
-        (
-            Some(sessions[0].determinism(challenge)),
-            Some(sessions[1].determinism(challenge)),
-        )
+    let mut finished = measure(&mut sessions, &prepared, &scenarios, common);
+    let empty = || Finished {
+        results: Vec::new(),
+        determinism: None,
     };
+    let finished_b = finished.pop().unwrap_or_else(empty);
+    let finished_a = finished.pop().unwrap_or_else(empty);
 
-    let (table, rows) = comparison(&results_a, &results_b, &prepared.suite, &label_a, &label_b);
+    let (table, rows) = comparison(
+        &finished_a.results,
+        &finished_b.results,
+        &prepared.suite,
+        &label_a,
+        &label_b,
+    );
     println!("\n{table}\n");
     let document = json!({
         "format": "moe-bench-comparison", "format_version": "0.1", "created_utc": created,
@@ -810,14 +878,6 @@ fn compare(args: &CompareArgs) -> Result<(), Error> {
         &prepared.own,
         &[],
     )?;
-    let finished_a = Finished {
-        results: results_a,
-        determinism: det_a,
-    };
-    let finished_b = Finished {
-        results: results_b,
-        determinism: det_b,
-    };
     let first = write_outputs(
         &prepared,
         common,
@@ -841,6 +901,10 @@ fn compare(args: &CompareArgs) -> Result<(), Error> {
     )
 }
 
+fn series_label(result: &ScenarioResult) -> String {
+    format!("{}/{}", result.def.id, result.lang.code())
+}
+
 fn comparison(
     a: &[ScenarioResult],
     b: &[ScenarioResult],
@@ -853,8 +917,8 @@ fn comparison(
             "Comparison, runs alternating {label_a} / {label_b}. Median (min .. max) of the counted runs."
         ),
         format!(
-            "{:<15} {:<26} {:>32} {:>32} {:>7}  better",
-            "scenario", "metric", label_a, label_b, "A/B"
+            "{:<18} {:<26} {:>32} {:>32} {:>7}  better",
+            "scenario/language", "metric", label_a, label_b, "A/B"
         ),
     ];
     let mut rows = Vec::new();
@@ -887,8 +951,8 @@ fn comparison(
                 _ => "-",
             };
             lines.push(format!(
-                "{:<15} {:<26} {:>32} {:>32} {:>7}  {} (one cold read each)",
-                result_a.def.id,
+                "{:<18} {:<26} {:>32} {:>32} {:>7}  {} (one cold read each)",
+                series_label(result_a),
                 "cold_read_s [s]",
                 format!("{read_a:.3}"),
                 format!("{read_b:.3}"),
@@ -896,7 +960,7 @@ fn comparison(
                 better
             ));
             rows.push(json!({
-                "scenario": result_a.def.id, "metric": "cold_read_s", "unit": "s",
+                "scenario": result_a.def.id, "language": result_a.lang.code(), "metric": "cold_read_s", "unit": "s",
                 "a": {"runs": [moe_bench::stats::round3(read_a)], "prefill_tok_s": rate_a.map(moe_bench::stats::round3)},
                 "b": {"runs": [moe_bench::stats::round3(read_b)], "prefill_tok_s": rate_b.map(moe_bench::stats::round3)},
                 "ratio_a_over_b": ratio.map(moe_bench::stats::round3), "better": better,
@@ -939,8 +1003,8 @@ fn comparison(
                 _ => (None, "-".to_owned()),
             };
             lines.push(format!(
-                "{:<15} {:<26} {:>32} {:>32} {:>7}  {}",
-                result_a.def.id,
+                "{:<18} {:<26} {:>32} {:>32} {:>7}  {}",
+                series_label(result_a),
                 format!("{metric} [{}]", unit_of(metric)),
                 cell(one),
                 cell(two),
@@ -948,14 +1012,19 @@ fn comparison(
                 better
             ));
             rows.push(json!({
-                "scenario": result_a.def.id, "metric": metric, "unit": unit_of(metric),
+                "scenario": result_a.def.id, "language": result_a.lang.code(), "metric": metric, "unit": unit_of(metric),
                 "a": one, "b": two, "ratio_a_over_b": ratio.map(moe_bench::stats::round3), "better": better,
             }));
         }
     }
     lines.push("~ marks a metric whose spread is above the noise limit.".into());
+    // The verdict compares the English series only; other languages are shown above.
     let (mut compared, mut a_better, mut a_clear) = (0, 0, 0);
-    for (result_a, result_b) in a.iter().zip(b) {
+    for (result_a, result_b) in a
+        .iter()
+        .zip(b)
+        .filter(|(result_a, _)| result_a.lang == Lang::RANKED)
+    {
         let key = result_a.def.kind.key_metric();
         let (sum_a, sum_b) = (result_a.summaries(suite), result_b.summaries(suite));
         if let (Some(x), Some(y)) = (sum_a.get(key), sum_b.get(key)) {
@@ -970,10 +1039,10 @@ fn comparison(
         }
     }
     lines.push(format!(
-        "Key metric: {label_a} is better in {a_better} of {compared} scenarios; in {a_clear} of them every run of {label_a} beats every run of {label_b}."
+        "Key metric, English series: {label_a} is better in {a_better} of {compared} scenarios; in {a_clear} of them every run of {label_a} beats every run of {label_b}."
     ));
     rows.push(json!({
-        "summary": {"scenarios_compared": compared, "a_better": a_better, "a_better_in_every_run": a_clear},
+        "summary": {"language": Lang::RANKED.code(), "scenarios_compared": compared, "a_better": a_better, "a_better_in_every_run": a_clear},
     }));
     (lines.join("\n"), rows)
 }

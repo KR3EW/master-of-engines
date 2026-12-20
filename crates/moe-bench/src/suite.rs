@@ -14,15 +14,18 @@ const SYSTEM_EN: &str = include_str!("../../../bench/system/agent-system.en.md")
 const SYSTEM_DE: &str = include_str!("../../../bench/system/agent-system.de.md");
 
 /// Language of the task texts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, clap::ValueEnum)]
 pub enum Lang {
-    /// English texts.
+    /// English texts: the series that is ranked and compared with other engines.
     En,
-    /// German texts.
+    /// German texts: an additional series with the same tasks.
     De,
 }
 
 impl Lang {
+    /// The language of the ranked series.
+    pub const RANKED: Self = Self::En;
+
     /// Two-letter code.
     #[must_use]
     pub fn code(self) -> &'static str {
@@ -31,6 +34,59 @@ impl Lang {
             Self::De => "de",
         }
     }
+
+    /// The language with this two-letter code.
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "en" => Some(Self::En),
+            "de" => Some(Self::De),
+            _ => None,
+        }
+    }
+
+    /// Puts the ranked language first and drops repetitions, keeping the order otherwise.
+    #[must_use]
+    pub fn ranked_first(languages: &[Self]) -> Vec<Self> {
+        let mut out: Vec<Self> = Vec::new();
+        if languages.contains(&Self::RANKED) {
+            out.push(Self::RANKED);
+        }
+        for language in languages {
+            if !out.contains(language) {
+                out.push(*language);
+            }
+        }
+        out
+    }
+}
+
+/// Source and license of one text of the suite.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextSource {
+    /// File under `bench/`.
+    pub file: String,
+    /// Which part of the file.
+    pub part: String,
+    /// Where the text comes from.
+    pub source: String,
+    /// License of the text (SPDX identifier).
+    pub license: String,
+}
+
+/// One language of the task texts: a named series of every scenario.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanguageDef {
+    /// Two-letter code.
+    pub code: String,
+    /// Name of the series in reports.
+    pub series: String,
+    /// True for the one series that is ranked (English).
+    pub ranked: bool,
+    /// The texts of this language with their source and license.
+    pub texts: Vec<TextSource>,
 }
 
 /// What a scenario does.
@@ -122,6 +178,8 @@ pub struct ScenarioDef {
 pub struct DeterminismDef {
     /// Identifier of the fixed prompt.
     pub prompt_id: String,
+    /// Language of the fixed prompt; always the ranked one, so that hashes compare.
+    pub language: String,
     /// Nominal size of the handbook part in the prompt.
     pub prompt_tokens: u64,
     /// Number of tokens to generate.
@@ -147,6 +205,8 @@ pub struct Suite {
     pub runs: u32,
     /// Sampling presets: name to request fields.
     pub sampling: BTreeMap<String, Map<String, Value>>,
+    /// Languages of the task texts, each a named series; exactly one is ranked.
+    pub languages: Vec<LanguageDef>,
     /// The deterministic run.
     pub determinism: DeterminismDef,
     /// All scenarios, in the order they run.
@@ -173,7 +233,32 @@ impl Suite {
                 )));
             }
         }
+        let ranked: Vec<&LanguageDef> = suite.languages.iter().filter(|l| l.ranked).collect();
+        if ranked.len() != 1 || ranked[0].code != Lang::RANKED.code() {
+            return Err(Error::Suite(
+                "exactly one language, English, must be the ranked series".into(),
+            ));
+        }
+        for language in &suite.languages {
+            if Lang::from_code(&language.code).is_none() || language.texts.is_empty() {
+                return Err(Error::Suite(format!(
+                    "language {}: unknown, or without texts",
+                    language.code
+                )));
+            }
+        }
+        if suite.determinism.language != Lang::RANKED.code() {
+            return Err(Error::Suite(
+                "the deterministic run must use the ranked language".into(),
+            ));
+        }
         Ok(suite)
+    }
+
+    /// The definition of a language of the suite.
+    #[must_use]
+    pub fn language(&self, lang: Lang) -> Option<&LanguageDef> {
+        self.languages.iter().find(|l| l.code == lang.code())
     }
 
     /// Runs every scenario with the named sampling preset instead of the one it names, for
@@ -343,6 +428,57 @@ mod tests {
             assert!(corpus.followups().len() >= 4);
             assert!(corpus.system_text().chars().count() > 60_000);
         }
+    }
+
+    #[test]
+    fn languages_are_named_series_with_source_and_license() {
+        let suite = Suite::builtin().expect("suite");
+        let codes: Vec<&str> = suite.languages.iter().map(|l| l.code.as_str()).collect();
+        assert_eq!(codes, ["en", "de"]);
+        let english = suite.language(Lang::En).expect("en");
+        assert!(english.ranked);
+        assert_eq!(english.series, "main");
+        let german = suite.language(Lang::De).expect("de");
+        assert!(!german.ranked);
+        assert_eq!(german.series, "german-additional");
+        for language in &suite.languages {
+            for text in &language.texts {
+                assert!(!text.source.is_empty() && text.license == "Apache-2.0");
+                assert!(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../bench")
+                        .join(&text.file)
+                        .is_file(),
+                    "{}",
+                    text.file
+                );
+            }
+        }
+        // Same tasks in both languages: the same names.
+        let all: Value = serde_json::from_str(TASKS_JSON).expect("tasks");
+        let names = |code: &str| {
+            let mut keys: Vec<String> =
+                all[code].as_object().expect(code).keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(names("en"), names("de"));
+        assert_eq!(suite.determinism.language, "en");
+    }
+
+    #[test]
+    fn english_always_runs_first() {
+        assert_eq!(
+            Lang::ranked_first(&[Lang::De, Lang::En]),
+            [Lang::En, Lang::De]
+        );
+        assert_eq!(Lang::ranked_first(&[Lang::De, Lang::De]), [Lang::De]);
+        assert_eq!(
+            Lang::ranked_first(&[Lang::En, Lang::De, Lang::En]),
+            [Lang::En, Lang::De]
+        );
+        assert_eq!(Lang::from_code("de"), Some(Lang::De));
+        assert_eq!(Lang::from_code("fr"), None);
     }
 
     #[test]

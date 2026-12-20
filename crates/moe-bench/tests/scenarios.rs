@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use moe_bench::client::Target;
-use moe_bench::runner::{RunConfig, Session, run_interleaved};
+use moe_bench::runner::{RunConfig, Session, run_interleaved, run_languages};
 use moe_bench::suite::{Corpus, Lang, ScenarioDef, Suite};
-use moe_bench::toy::{ToyConfig, ToyServer};
+use moe_bench::toy::{ToyConfig, ToyServer, toy_draft_counts};
 use serde_json::{Map, json};
 
 /// Timing tests share the processor with each other when they run at the same time, and the
@@ -426,4 +426,154 @@ fn calibrated_prompts_hit_their_size_also_with_a_long_task_text() {
         let tokens = run.metrics["prompt_tokens"];
         assert!(within(tokens, 160.0, 10.0), "{tokens}");
     }
+}
+
+#[test]
+fn both_languages_run_one_after_the_other_english_first() {
+    let _serial = serial();
+    let server = ToyServer::start(ToyConfig::default(), 0).expect("toy");
+    let suite = Suite::builtin().expect("suite");
+    let config = config(2);
+    // Given German first on purpose: English still runs first.
+    let corpora = [
+        Corpus::builtin(Lang::De).expect("de"),
+        Corpus::builtin(Lang::En).expect("en"),
+    ];
+    let english = Corpus::builtin(Lang::En).expect("en");
+    let decode = scenario(
+        json!({"id": "decode", "kind": "decode", "prompt_tokens": 160, "max_tokens": 4,
+        "sampling": "greedy", "sets": []}),
+    );
+    let prefill = scenario(
+        json!({"id": "prefill", "kind": "prefill", "prompt_tokens": 512, "max_tokens": 1,
+        "sampling": "greedy", "sets": []}),
+    );
+    let mut sessions = vec![Session::new(
+        "toy",
+        target(&server),
+        &suite,
+        &corpora[0],
+        &config,
+        "t10",
+    )];
+    let mut calibrated = Vec::new();
+    let results = run_languages(
+        &mut sessions,
+        &corpora,
+        &[decode, prefill],
+        &config,
+        &mut |sessions: &mut [Session<'_>]| {
+            for session in sessions {
+                assert!(session.calibrate());
+                calibrated.push((session.language(), session.chars_per_token));
+            }
+        },
+    )
+    .remove(0);
+    let order: Vec<(String, Lang)> = results
+        .iter()
+        .map(|result| (result.def.id.clone(), result.lang))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("decode".to_owned(), Lang::En),
+            ("prefill".to_owned(), Lang::En),
+            ("decode".to_owned(), Lang::De),
+            ("prefill".to_owned(), Lang::De),
+        ]
+    );
+    assert!(results.iter().all(|result| result.runs.len() == 2));
+    // Every language is calibrated on its own texts, and both hit the nominal size.
+    assert_eq!(
+        calibrated.iter().map(|(lang, _)| *lang).collect::<Vec<_>>(),
+        [Lang::En, Lang::De]
+    );
+    for result in results.iter().filter(|result| result.def.id == "prefill") {
+        for run in &result.runs {
+            let tokens = run.metrics["prompt_tokens"];
+            assert!(within(tokens, 512.0, 10.0), "{:?} {tokens}", result.lang);
+        }
+    }
+    // Returning to English restores its calibration (the deterministic run relies on it).
+    let session = &mut sessions[0];
+    assert_eq!(session.language(), Lang::De);
+    session.use_corpus(&english);
+    assert_eq!(session.language(), Lang::En);
+    assert!(session.calibrated);
+    assert!((session.chars_per_token - calibrated[0].1).abs() < 1e-12);
+    assert_eq!(session.calibrations().len(), 2);
+    let determinism = session.determinism("none");
+    assert_eq!(determinism.language, Lang::En);
+}
+
+#[test]
+fn draft_counters_of_the_endpoint_become_draft_statistics() {
+    let _serial = serial();
+    let server = ToyServer::start(
+        ToyConfig {
+            first_token_delay: Duration::from_millis(20),
+            tok_per_s: 400.0,
+            draft_tokens_per_pass: Some(4),
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy");
+    let (suite, corpus, config) = (
+        Suite::builtin().expect("suite"),
+        Corpus::builtin(Lang::En).expect("corpus"),
+        config(2),
+    );
+    let def = scenario(
+        json!({"id": "decode", "kind": "decode", "prompt_tokens": 64, "max_tokens": 128,
+        "sampling": "greedy", "sets": []}),
+    );
+    let mut sessions = vec![Session::new(
+        "toy",
+        target(&server),
+        &suite,
+        &corpus,
+        &config,
+        "t11",
+    )];
+    let result = run_interleaved(&mut sessions, &[def], &config)
+        .remove(0)
+        .remove(0);
+    let (passes, proposed, accepted) = toy_draft_counts(128, 4);
+    assert_eq!((passes, proposed, accepted), (32, 128, 96));
+    for run in &result.runs {
+        assert!((run.metrics["draft_tokens_per_pass"] - 4.0).abs() < 1e-9);
+        assert!((run.metrics["draft_acceptance_pct"] - 75.0).abs() < 1e-9);
+        // 127 tokens after the first at 400 tok/s, spread over 31 passes.
+        let expected_ms = 127.0 / 400.0 * 1000.0 / 31.0;
+        assert!(
+            within(run.metrics["draft_pass_ms"], expected_ms, 15.0),
+            "{}",
+            run.metrics["draft_pass_ms"]
+        );
+    }
+    // An endpoint without the counters has no draft statistics, and nothing is guessed.
+    let plain = ToyServer::start(ToyConfig::default(), 0).expect("toy");
+    let def = scenario(
+        json!({"id": "decode", "kind": "decode", "prompt_tokens": 64, "max_tokens": 16,
+        "sampling": "greedy", "sets": []}),
+    );
+    let mut sessions = vec![Session::new(
+        "plain",
+        target(&plain),
+        &suite,
+        &corpus,
+        &config,
+        "t12",
+    )];
+    let result = run_interleaved(&mut sessions, &[def], &config)
+        .remove(0)
+        .remove(0);
+    assert!(
+        result
+            .runs
+            .iter()
+            .all(|run| run.metrics.keys().all(|name| !name.starts_with("draft_")))
+    );
 }

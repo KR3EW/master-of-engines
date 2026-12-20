@@ -10,7 +10,7 @@ use crate::client::{
     Health, Outcome, RequestOptions, StreamTiming, Target, chat_body, stream_chat, wait_until_idle,
 };
 use crate::stats::{Summary, median, percentile, summarise};
-use crate::suite::{Corpus, Kind, ScenarioDef, Suite};
+use crate::suite::{Corpus, Kind, Lang, ScenarioDef, Suite};
 
 /// Settings of a session that are not part of the suite definition.
 #[derive(Debug, Clone)]
@@ -42,11 +42,13 @@ pub struct RunRecord {
     pub flags: Vec<String>,
 }
 
-/// All runs of one scenario for one endpoint.
+/// All runs of one scenario in one language for one endpoint.
 #[derive(Debug, Clone)]
 pub struct ScenarioResult {
     /// The scenario.
     pub def: ScenarioDef,
+    /// Language of the task texts of this series.
+    pub lang: Lang,
     /// Warm-up runs (not counted).
     pub warmup: Vec<RunRecord>,
     /// Counted runs that succeeded, in order.
@@ -87,6 +89,14 @@ impl ScenarioResult {
         let first = self.warmup.first().filter(|record| record.ok)?;
         let seconds = first.metrics.get("ttft_ms")? / 1000.0;
         Some((seconds, first.metrics.get("prefill_tok_s").copied()))
+    }
+
+    /// True if at least one counted run timed a single token that never appeared as text.
+    #[must_use]
+    pub fn token_not_visible(&self) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.flags.iter().any(|flag| flag == "token-not-visible"))
     }
 
     /// `ok`, `incomplete` (fewer counted runs than asked for) or `failed` (none).
@@ -144,6 +154,8 @@ pub struct Session<'a> {
     pub foreign_load_seen: bool,
     /// Last state of the health route.
     pub last_health: Health,
+    /// Calibrations of the languages this session has left, to restore them on return.
+    saved: Vec<(Lang, Calibration)>,
     /// Characters per token used to size prompts (nominal, or measured by `calibrate`).
     pub chars_per_token: f64,
     /// Prompt tokens the endpoint adds around the texts (chat template, role markers), if
@@ -151,6 +163,17 @@ pub struct Session<'a> {
     /// counted separately for every prompt, because their length differs from task to task.
     pub overhead_tokens: f64,
     /// True after a successful calibration.
+    pub calibrated: bool,
+}
+
+/// The prompt sizing of one language (characters differ per language).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Calibration {
+    /// Characters per token.
+    pub chars_per_token: f64,
+    /// Tokens of chat template.
+    pub overhead_tokens: f64,
+    /// True if measured, false if nominal.
     pub calibrated: bool,
 }
 
@@ -176,10 +199,66 @@ impl<'a> Session<'a> {
             aborted_runs: 0,
             foreign_load_seen: false,
             last_health: Health::Unknown,
+            saved: Vec::new(),
             chars_per_token: config.chars_per_token,
             overhead_tokens: 0.0,
             calibrated: false,
         }
+    }
+
+    /// The language of the task texts in use.
+    #[must_use]
+    pub fn language(&self) -> Lang {
+        self.corpus.lang
+    }
+
+    /// The prompt sizing of the language in use.
+    #[must_use]
+    pub fn calibration(&self) -> Calibration {
+        Calibration {
+            chars_per_token: self.chars_per_token,
+            overhead_tokens: self.overhead_tokens,
+            calibrated: self.calibrated,
+        }
+    }
+
+    /// The prompt sizing of every language this session has used, the current one included.
+    #[must_use]
+    pub fn calibrations(&self) -> Vec<(Lang, Calibration)> {
+        let mut all = self.saved.clone();
+        all.retain(|(lang, _)| *lang != self.corpus.lang);
+        all.push((self.corpus.lang, self.calibration()));
+        all.sort_by_key(|(lang, _)| *lang);
+        all
+    }
+
+    /// Switches to the task texts of another language. The calibration of the language left
+    /// is kept and comes back when the session returns to it; a new language starts with the
+    /// nominal size. Counters, request identifiers and the health state carry on: it is one
+    /// session.
+    pub fn use_corpus(&mut self, corpus: &'a Corpus) {
+        if corpus.lang == self.corpus.lang {
+            return;
+        }
+        let current = (self.corpus.lang, self.calibration());
+        self.saved.retain(|(lang, _)| *lang != current.0);
+        self.saved.push(current);
+        let restored = self
+            .saved
+            .iter()
+            .find(|(lang, _)| *lang == corpus.lang)
+            .map_or(
+                Calibration {
+                    chars_per_token: self.config.chars_per_token,
+                    overhead_tokens: 0.0,
+                    calibrated: false,
+                },
+                |(_, calibration)| *calibration,
+            );
+        self.chars_per_token = restored.chars_per_token;
+        self.overhead_tokens = restored.overhead_tokens;
+        self.calibrated = restored.calibrated;
+        self.corpus = corpus;
     }
 
     /// A part of the handbook such that the whole prompt comes to about `tokens` tokens:
@@ -609,7 +688,9 @@ impl<'a> Session<'a> {
 
 impl Session<'_> {
     /// The deterministic run: fixed prompt plus challenge, greedy sampling, fixed seed. The
-    /// request is sent twice to see whether the endpoint repeats itself.
+    /// request is sent twice to see whether the endpoint repeats itself. It uses the task
+    /// texts in use; a leaderboard file accepts it only in the ranked language (English),
+    /// so switch to the English texts first with [`Session::use_corpus`].
     pub fn determinism(&mut self, challenge: &str) -> crate::report::Determinism {
         let def = self.suite.determinism.clone();
         let task = self
@@ -665,6 +746,7 @@ impl Session<'_> {
         let complete = first.is_complete();
         crate::report::Determinism {
             prompt_id: def.prompt_id,
+            language: self.corpus.lang,
             seed: self.suite.seed,
             completion_tokens: first.usage.map(|usage| usage.completion_tokens),
             text_sha256: crate::report::text_sha256(&first.reasoning_text, &first.text),
@@ -733,12 +815,50 @@ pub fn record_of(timing: &StreamTiming, max_tokens: u64) -> RunRecord {
     if let Some(rate) = timing.prefill_tok_s() {
         metrics.insert("prefill_tok_s".to_owned(), rate);
     }
+    let (per_pass, accepted, pass_ms) = timing.draft_stats();
+    for (name, value) in [
+        ("draft_tokens_per_pass", per_pass),
+        ("draft_acceptance_pct", accepted),
+        ("draft_pass_ms", pass_ms),
+    ] {
+        if let Some(value) = value {
+            metrics.insert(name.to_owned(), value);
+        }
+    }
     RunRecord {
         ok: timing.is_complete(),
         outcome: timing.outcome.label(),
         metrics,
         flags,
     }
+}
+
+/// Runs every scenario in every language, English first: all scenarios in one language, then
+/// all in the next, each language with its own prompt calibration (when `calibrate` is set).
+/// `corpora` lists the languages in the order given; the ranked one is moved to the front.
+pub fn run_languages<'a>(
+    sessions: &mut [Session<'a>],
+    corpora: &'a [Corpus],
+    scenarios: &[ScenarioDef],
+    config: &RunConfig,
+    calibrate: &mut dyn FnMut(&mut [Session<'a>]),
+) -> Vec<Vec<ScenarioResult>> {
+    let order = Lang::ranked_first(&corpora.iter().map(|c| c.lang).collect::<Vec<_>>());
+    let mut all: Vec<Vec<ScenarioResult>> = sessions.iter().map(|_| Vec::new()).collect();
+    for lang in order {
+        let Some(corpus) = corpora.iter().find(|c| c.lang == lang) else {
+            continue;
+        };
+        for session in sessions.iter_mut() {
+            session.use_corpus(corpus);
+        }
+        calibrate(sessions);
+        let results = run_interleaved(sessions, scenarios, config);
+        for (list, mut more) in all.iter_mut().zip(results) {
+            list.append(&mut more);
+        }
+    }
+    all
 }
 
 /// Runs every scenario on every session, alternating between the sessions run by run
@@ -755,8 +875,9 @@ pub fn run_interleaved(
     for def in scenarios {
         let mut results: Vec<ScenarioResult> = sessions
             .iter()
-            .map(|_| ScenarioResult {
+            .map(|session| ScenarioResult {
                 def: def.clone(),
+                lang: session.language(),
                 warmup: vec![],
                 runs: vec![],
                 failed: vec![],

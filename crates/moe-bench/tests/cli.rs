@@ -162,7 +162,7 @@ fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
     let file = result_file(&dir);
     let document: Value =
         serde_json::from_str(&std::fs::read_to_string(&file).expect("file")).expect("json");
-    assert_eq!(document["schema_version"], "0.2");
+    assert_eq!(document["schema_version"], "0.3");
     assert_eq!(document["determinism"]["kind"], "token-ids");
     assert_eq!(document["accuracy"]["status"], "measured");
     assert!(document["accuracy"]["decode"].is_object());
@@ -196,6 +196,20 @@ fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
     ] {
         assert!(ids.contains(&id), "{id} missing in {ids:?}");
     }
+    // Format 0.3: one English series per scenario, with its sampling preset; the toy
+    // reports drafting counters, so the generation rates carry draft statistics.
+    for scenario in document["scenarios"].as_array().expect("scenarios") {
+        assert_eq!(scenario["language"], "en");
+        assert_eq!(scenario["sampling_preset"], "greedy");
+    }
+    let long = document["scenarios"]
+        .as_array()
+        .expect("scenarios")
+        .iter()
+        .find(|s| s["id"] == "decode-long")
+        .expect("decode-long");
+    assert_eq!(long["draft"]["tokens_per_pass"], 2.0);
+    assert_eq!(document["device_profile"]["memory_read_gb_s"], 200.0);
     // The address of the endpoint is not in the file.
     let raw = std::fs::read_to_string(&file).expect("file");
     assert!(
@@ -223,6 +237,108 @@ fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
         text(&check)
     );
     true
+}
+
+#[test]
+fn both_languages_land_in_one_file_with_english_first() {
+    let _serial = serial();
+    for attempt in 0..3 {
+        let dir = scratch("languages");
+        let output = full_run(
+            &dir,
+            &Manifest::template(),
+            "decode-short,decode-long,prefill-512,prefill-8k",
+            &[TOY, &["--languages", "de,en", "--calibrate"]].concat(),
+        );
+        assert!(output.status.success(), "{}", text(&output));
+        // Progress order on the console: every English line before the first German one.
+        let console = text(&output);
+        let first_de = console.find("/de ").expect("a German line");
+        assert!(
+            console.rfind("/en ").expect("an English line") < first_de,
+            "{console}"
+        );
+        assert!(
+            console.contains("toy (en): prompt size calibrated"),
+            "{console}"
+        );
+        assert!(
+            console.contains("toy (de): prompt size calibrated"),
+            "{console}"
+        );
+        let file = result_file(&dir);
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).expect("file")).expect("json");
+        let series: Vec<(String, String)> = document["scenarios"]
+            .as_array()
+            .expect("scenarios")
+            .iter()
+            .map(|s| {
+                (
+                    s["id"].as_str().unwrap_or("").to_owned(),
+                    s["language"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        let english: Vec<&str> = series
+            .iter()
+            .filter(|(_, lang)| lang == "en")
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let german: Vec<&str> = series
+            .iter()
+            .filter(|(_, lang)| lang == "de")
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            english,
+            ["decode-short", "decode-long", "prefill-512", "prefill-8k"]
+        );
+        assert_eq!(german, english);
+        assert_eq!(series[0].1, "en", "English first in the file");
+        // The detail report keeps both series, each with its own prompt sizing.
+        let report: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("moe-bench-report-toy.json")).expect("report"),
+        )
+        .expect("json");
+        assert_eq!(report["languages"], serde_json::json!(["en", "de"]));
+        assert_eq!(report["ranked_language"], "en");
+        assert_eq!(report["determinism"]["language"], "en");
+        let sizing = report["run_settings"]["prompt_sizing"]
+            .as_array()
+            .expect("sizing");
+        assert_eq!(sizing.len(), 2);
+        assert!(sizing.iter().all(|s| s["calibrated"] == true));
+        let Some(check) = validate(&file) else {
+            eprintln!("SKIPPED: python3 is not available, the validator did not run");
+            return;
+        };
+        if attempt < 2 && !check.status.success() && only_timing_noise(&text(&check)) {
+            eprintln!("the measured rates were implausible (machine stalled), measuring again");
+            continue;
+        }
+        assert!(check.status.success(), "{}", text(&check));
+        return;
+    }
+}
+
+#[test]
+fn a_session_without_english_gets_no_leaderboard_file() {
+    let _serial = serial();
+    let dir = scratch("german-only");
+    let output = full_run(
+        &dir,
+        &Manifest::template(),
+        "decode-short,decode-long,prefill-512,prefill-8k",
+        &[TOY, &["--languages", "de"]].concat(),
+    );
+    assert!(!output.status.success());
+    let message = text(&output);
+    assert!(
+        message.contains("mandatory scenario decode-short in English"),
+        "{message}"
+    );
+    assert!(dir.join("moe-bench-report-toy.json").exists());
 }
 
 #[test]

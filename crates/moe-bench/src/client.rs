@@ -64,6 +64,22 @@ pub struct Usage {
     pub cached_tokens: Option<u64>,
     /// Reasoning tokens, if the endpoint says so.
     pub reasoning_tokens: Option<u64>,
+    /// Drafting counters, if the endpoint reports them (see [`DraftCounts`]).
+    pub draft: Option<DraftCounts>,
+}
+
+/// Counters of an engine that drafts tokens and verifies them in one forward pass, read from
+/// the optional object `usage.draft` of the final chunk: `passes` (forward passes of the
+/// model for this answer), `proposed_tokens` and `accepted_tokens` (draft tokens). Not part
+/// of the OpenAI interface; an endpoint that does not send it simply has no draft statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DraftCounts {
+    /// Forward passes of the model that produced the answer.
+    pub passes: Option<u64>,
+    /// Draft tokens proposed.
+    pub proposed_tokens: Option<u64>,
+    /// Draft tokens accepted.
+    pub accepted_tokens: Option<u64>,
 }
 
 /// How a request ended.
@@ -194,6 +210,44 @@ impl StreamTiming {
         }
         #[allow(clippy::cast_precision_loss)]
         Some((usage.completion_tokens - 1) as f64 / window)
+    }
+
+    /// Drafting statistics of this answer, if the endpoint reported its counters:
+    /// `(tokens per pass, accepted share in percent, milliseconds per pass)`, each where the
+    /// counters allow it. Milliseconds per pass are taken over the generating window: the
+    /// passes after the first one, from the first to the last token.
+    #[must_use]
+    pub fn draft_stats(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let Some(usage) = self.usage else {
+            return (None, None, None);
+        };
+        let Some(draft) = usage.draft else {
+            return (None, None, None);
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let per_pass = draft
+            .passes
+            .filter(|passes| *passes > 0 && usage.completion_tokens >= *passes)
+            .map(|passes| usage.completion_tokens as f64 / passes as f64);
+        #[allow(clippy::cast_precision_loss)]
+        let accepted = match (draft.accepted_tokens, draft.proposed_tokens) {
+            (Some(accepted), Some(proposed)) if proposed > 0 && accepted <= proposed => {
+                Some(accepted as f64 / proposed as f64 * 100.0)
+            }
+            _ => None,
+        };
+        let window = match (self.first_token_s(), self.last_token_s) {
+            (Some(first), Some(last)) if last > first => Some(last - first),
+            _ => None,
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let pass_ms = match (draft.passes, window) {
+            (Some(passes), Some(window)) if passes >= 2 => {
+                Some(window * 1000.0 / (passes - 1) as f64)
+            }
+            _ => None,
+        };
+        (per_pass, accepted, pass_ms)
     }
 
     /// Prompt tokens divided by the time to the first token. `None` without `usage`.
@@ -383,11 +437,21 @@ fn absorb_event(event: &Value, now: f64, timing: &mut StreamTiming) {
         if let (Some(prompt_tokens), Some(completion_tokens)) =
             (number("prompt_tokens"), number("completion_tokens"))
         {
+            let draft = usage
+                .get("draft")
+                .filter(|draft| draft.is_object())
+                .map(|_| DraftCounts {
+                    passes: detail("draft", "passes"),
+                    proposed_tokens: detail("draft", "proposed_tokens"),
+                    accepted_tokens: detail("draft", "accepted_tokens"),
+                })
+                .filter(|counts| *counts != DraftCounts::default());
             timing.usage = Some(Usage {
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens: detail("prompt_tokens_details", "cached_tokens"),
                 reasoning_tokens: detail("completion_tokens_details", "reasoning_tokens"),
+                draft,
             });
         }
     }

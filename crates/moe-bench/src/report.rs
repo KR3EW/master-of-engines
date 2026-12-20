@@ -1,5 +1,9 @@
 //! Turns measured runs into files: the detail report (everything that was measured) and the
-//! leaderboard result of format 0.2 (only what that format knows, and only if complete).
+//! leaderboard result of format 0.3 (only what that format knows, and only if complete).
+//!
+//! Every scenario is reported once per language of the task texts. The English series is the
+//! one that is ranked; a leaderboard file needs it complete. Series in other languages are
+//! additional information and are left out of the file if they are incomplete.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -72,11 +76,16 @@ pub fn text_sha256(reasoning: &str, answer: &str) -> String {
     sha256_hex(format!("{reasoning}\n{answer}").as_bytes())
 }
 
+/// Version of the leaderboard result format this tool writes.
+pub const SCHEMA_VERSION: &str = "0.3";
+
 /// Result of the deterministic run.
 #[derive(Debug, Clone)]
 pub struct Determinism {
     /// Identifier of the fixed prompt.
     pub prompt_id: String,
+    /// Language of the prompt (the ranked one, so that hashes of different sessions compare).
+    pub language: Lang,
     /// Seed that was sent.
     pub seed: u64,
     /// Generated tokens according to the endpoint.
@@ -99,6 +108,7 @@ impl Determinism {
     fn to_report(&self) -> Value {
         json!({
             "prompt_id": self.prompt_id,
+            "language": self.language.code(),
             "seed": self.seed,
             "sampler": "greedy",
             "outcome": self.outcome,
@@ -149,7 +159,6 @@ pub fn detail_report(
     output: &SessionOutput<'_>,
     suite: &Suite,
     config: &RunConfig,
-    lang: Lang,
     created: &str,
 ) -> Value {
     let scenarios: Vec<Value> = output
@@ -195,7 +204,9 @@ pub fn detail_report(
             json!({
                 "id": result.def.id,
                 "kind": result.def.kind.name(),
-                "language": lang.code(),
+                "language": result.lang.code(),
+                "series": suite.language(result.lang).map(|l| l.series.as_str()),
+                "ranked": result.lang == Lang::RANKED,
                 "cold_read": cold_read,
                 "status": result.status(config.runs),
                 "key_metric": key,
@@ -213,19 +224,38 @@ pub fn detail_report(
     let machine = output.machine.map_or(Value::Null, |info| {
         json!({"hardware": info.hardware, "software": info.software, "idle_cpu_pct": info.idle_cpu_pct})
     });
+    let calibrations = output.session.calibrations();
+    let mut languages: Vec<Lang> = Vec::new();
+    for result in output.results {
+        if !languages.contains(&result.lang) {
+            languages.push(result.lang);
+        }
+    }
+    let sizing: Vec<Value> = calibrations
+        .iter()
+        .filter(|(lang, _)| languages.contains(lang))
+        .map(|(lang, calibration)| {
+            json!({
+                "language": lang.code(),
+                "chars_per_token": crate::stats::round3(calibration.chars_per_token),
+                "template_tokens": crate::stats::round3(calibration.overhead_tokens),
+                "calibrated": calibration.calibrated,
+            })
+        })
+        .collect();
     json!({
         "format": "moe-bench-report",
         "format_version": "0.1",
         "created_utc": created,
         "tool": {"name": "moe-bench", "version": TOOL_VERSION, "commit": TOOL_COMMIT, "suite_version": suite.suite_version},
         "label": output.session.label,
-        "language": lang.code(),
+        "languages": languages.iter().map(|lang| lang.code()).collect::<Vec<_>>(),
+        "ranked_language": Lang::RANKED.code(),
         "run_settings": {
             "runs": config.runs,
             "warmup_runs": config.warmup_runs,
             "seed": suite.seed,
-            "chars_per_token": crate::stats::round3(output.session.chars_per_token),
-            "prompt_size_calibrated": output.session.calibrated,
+            "prompt_sizing": sizing,
             "timeout_s": config.timeout.as_secs(),
             "sampling": suite.sampling,
             "sampling_preset_forced": suite.forced_sampling,
@@ -266,6 +296,10 @@ pub struct Manifest {
     /// separately and can never be confirmed.
     #[serde(default)]
     pub accuracy: Option<Map<String, Value>>,
+    /// The `device_profile` object of the result format: measured read bandwidth, power
+    /// limit, driver. Optional; it gives the page the bandwidth bound of the device.
+    #[serde(default)]
+    pub device_profile: Option<Map<String, Value>>,
     /// Optional note.
     #[serde(default)]
     pub notes: Option<String>,
@@ -293,6 +327,7 @@ impl Manifest {
                 "commit": "0000000000000000000000000000000000000000",
                 "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
                 "adapter": "openai-http",
+                "compute_path": "kernel-generation-or-path-the-engine-reports",
                 "build": {"official": false, "features": []}
             },
             "model": {
@@ -309,6 +344,10 @@ impl Manifest {
                 "backend": "vulkan", "threads": 1, "context": 32768, "tuned": false, "flags": []
             },
             "hardware": {"memory": {"type": "LPDDR5X", "speed_mts": 8000, "channels": 4, "source": "declared"}, "form": "mini-pc"},
+            "device_profile": {
+                "memory_read_gb_s": 200.0, "memory_read_method": "name-of-the-measuring-program",
+                "power_limit_w": 120, "driver": {"name": "driver-name", "version": "1.0.0"}
+            },
             "accuracy": {
                 "status": "measured",
                 "reference_tier": "exact", "reference_id": "reference-name",
@@ -354,16 +393,86 @@ fn is_gitsha(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Builds the leaderboard result of format 0.2.
+/// One entry of the `scenarios` list of the result format, if the series is complete.
+fn scenario_entry(
+    result: &ScenarioResult,
+    schema_id: &str,
+    metric: &str,
+    suite: &Suite,
+    config: &RunConfig,
+) -> Option<Value> {
+    let summaries = result.summaries(suite);
+    let summary = summaries.get(metric)?;
+    if summary.runs.len() < 5 || result.status(config.runs) != "ok" {
+        return None;
+    }
+    let mut entry = json!({
+        "id": schema_id,
+        "language": result.lang.code(),
+        "unit": match unit_of(metric) { "tok/s" => "tok/s", "ms" => "ms", _ => "MiB" },
+        "sampling_preset": result.def.sampling,
+        "warmup_runs": config.warmup_runs,
+        "runs": summary.runs,
+        "median": summary.median,
+        "min": summary.min,
+        "max": summary.max,
+        "cv_pct": summary.cv_pct,
+    });
+    if result.token_not_visible() {
+        entry["marks"] = json!(["token-not-visible"]);
+    }
+    // Drafting statistics belong to the generation rate of one conversation.
+    if metric == "decode_tok_s" {
+        let mut draft = Map::new();
+        for (name, field, low, high) in [
+            ("draft_tokens_per_pass", "tokens_per_pass", 1.0, 64.0),
+            ("draft_acceptance_pct", "acceptance_pct", 0.0, 100.0),
+            ("draft_pass_ms", "pass_ms", 0.0, 1_000_000.0),
+        ] {
+            if let Some(value) = summaries.get(name).map(|summary| summary.median)
+                && (low..=high).contains(&value)
+            {
+                draft.insert(field.into(), json!(crate::stats::round3(value)));
+            }
+        }
+        if !draft.is_empty() {
+            entry["draft"] = Value::Object(draft);
+        }
+    }
+    Some(entry)
+}
+
+/// Series in languages other than English that are left out of a leaderboard file because
+/// they are incomplete, as `<scenario> (<language>)`. They stay in the detail report.
+#[must_use]
+pub fn omitted_additional_series(
+    results: &[ScenarioResult],
+    suite: &Suite,
+    config: &RunConfig,
+) -> Vec<String> {
+    let mut omitted = Vec::new();
+    for result in results.iter().filter(|r| r.lang != Lang::RANKED) {
+        for (schema_id, metric) in &result.def.schema {
+            if scenario_entry(result, schema_id, metric, suite, config).is_none() {
+                omitted.push(format!("{schema_id} ({})", result.lang.code()));
+            }
+        }
+    }
+    omitted
+}
+
+/// Builds the leaderboard result of format 0.3.
 ///
-/// Accuracy that is not in the manifest is written as `not-measured`; a deterministic run
-/// without token ids is hashed over its text; throttling is `unknown` because this tool
-/// does not measure it.
+/// Every scenario of the leaderboard set appears once per language that was run; the
+/// English series must be complete, series in other languages are added when they are
+/// complete. Accuracy that is not in the manifest is written as `not-measured`; a
+/// deterministic run without token ids is hashed over its text; throttling is `unknown`
+/// because this tool does not measure it.
 ///
 /// # Errors
 /// Returns [`Error::Incomplete`] naming everything that is missing: a session without the
-/// mandatory scenarios, the deterministic run or the list of approximation switches gets
-/// no leaderboard file at all.
+/// English series of the mandatory scenarios, the deterministic run or the list of
+/// approximation switches gets no leaderboard file at all.
 pub fn leaderboard_result(
     output: &SessionOutput<'_>,
     suite: &Suite,
@@ -420,37 +529,33 @@ pub fn leaderboard_result(
         ),
     }
 
+    // English first, then the additional languages in the order they ran.
+    let mut ordered: Vec<&ScenarioResult> = output
+        .results
+        .iter()
+        .filter(|r| r.lang == Lang::RANKED)
+        .collect();
+    ordered.extend(output.results.iter().filter(|r| r.lang != Lang::RANKED));
     let mut scenarios = Vec::new();
-    for result in output.results {
-        if result.def.schema.is_empty() {
-            continue;
-        }
-        let summaries = result.summaries(suite);
+    for result in ordered {
         for (schema_id, metric) in &result.def.schema {
-            match summaries.get(metric) {
-                Some(summary) if summary.runs.len() >= 5 && result.status(config.runs) == "ok" => {
-                    scenarios.push(json!({
-                        "id": schema_id,
-                        "unit": match unit_of(metric) { "tok/s" => "tok/s", "ms" => "ms", _ => "MiB" },
-                        "warmup_runs": config.warmup_runs,
-                        "runs": summary.runs,
-                        "median": summary.median,
-                        "min": summary.min,
-                        "max": summary.max,
-                        "cv_pct": summary.cv_pct,
-                    }));
-                }
-                _ => missing.push(format!(
-                    "scenario {schema_id} (needs at least five counted runs with token counts)"
+            match scenario_entry(result, schema_id, metric, suite, config) {
+                Some(entry) => scenarios.push(entry),
+                None if result.lang == Lang::RANKED => missing.push(format!(
+                    "scenario {schema_id} in English (needs at least five counted runs with token counts)"
                 )),
+                None => {}
             }
         }
     }
     for required in ["decode-short", "decode-long", "prefill-512", "prefill-8k"] {
-        let present = scenarios.iter().any(|s| s["id"] == required);
+        let present = scenarios
+            .iter()
+            .any(|s| s["id"] == required && s["language"] == Lang::RANKED.code());
         if !present && !missing.iter().any(|m| m.contains(required)) {
             missing.push(format!(
-                "mandatory scenario {required} (run the set leaderboard)"
+                "mandatory scenario {required} in English (run the set leaderboard with English \
+                 among the languages)"
             ));
         }
     }
@@ -458,10 +563,11 @@ pub fn leaderboard_result(
         missing.push("warm-up run".into());
     }
     // 256 token ids if the endpoint streams them; otherwise the hash of the text.
-    let by_ids = output.determinism.is_some_and(|d| d.token_ids.len() == 256);
-    let by_text = output
+    let english = output
         .determinism
-        .is_some_and(|d| d.complete && d.token_ids.is_empty() && d.text_chars > 0);
+        .filter(|d| d.language == Lang::RANKED && d.prompt_id == suite.determinism.prompt_id);
+    let by_ids = english.is_some_and(|d| d.token_ids.len() == 256);
+    let by_text = english.is_some_and(|d| d.complete && d.token_ids.is_empty() && d.text_chars > 0);
     if !by_ids && !by_text {
         missing.push(
             "deterministic run (256 token ids from the endpoint, or a complete answer text)".into(),
@@ -503,7 +609,7 @@ pub fn leaderboard_result(
     let quiet =
         !submission.forced && !output.session.foreign_load_seen && machine.idle_cpu_pct <= 5.0;
     let mut document = json!({
-        "schema_version": "0.2",
+        "schema_version": SCHEMA_VERSION,
         "result_id": "000000000000",
         "created_utc": created,
         "submission": {"github": submission.github, "state": "submitted", "license": "CC0-1.0"},
@@ -520,6 +626,9 @@ pub fn leaderboard_result(
         "accuracy": accuracy,
         "determinism": determinism,
     });
+    if let Some(profile) = &manifest.device_profile {
+        document["device_profile"] = Value::Object(profile.clone());
+    }
     if let Some(notes) = &manifest.notes {
         document["notes"] = json!(notes);
     }

@@ -49,6 +49,20 @@ pub struct ToyConfig {
     pub health: bool,
     /// Extra number added to `in_flight` in the health answer (simulates foreign load).
     pub foreign_in_flight: u64,
+    /// Report drafting counters in `usage.draft` as an engine that commits this many tokens
+    /// per forward pass would (see [`toy_draft_counts`]). The timeline does not change.
+    pub draft_tokens_per_pass: Option<u64>,
+}
+
+/// The drafting counters the toy server reports for `completion` tokens at `per_pass`
+/// tokens per pass: `(passes, proposed, accepted)`. Every pass proposes `per_pass` draft
+/// tokens and commits one token of its own plus the accepted ones.
+#[must_use]
+pub fn toy_draft_counts(completion: u64, per_pass: u64) -> (u64, u64, u64) {
+    let per_pass = per_pass.max(1);
+    let passes = completion.div_ceil(per_pass).max(1);
+    let accepted = completion.saturating_sub(passes);
+    (passes, passes * per_pass, accepted)
 }
 
 impl Default for ToyConfig {
@@ -68,6 +82,7 @@ impl Default for ToyConfig {
             send_done: true,
             health: true,
             foreign_in_flight: 0,
+            draft_tokens_per_pass: None,
         }
     }
 }
@@ -381,7 +396,7 @@ fn stream_tokens(
     });
     send_event(stream, &done.to_string())?;
     if config.with_usage {
-        let usage = json!({
+        let mut usage = json!({
             "id": "toy", "object": "chat.completion.chunk", "model": "toy", "choices": [],
             "usage": {
                 "prompt_tokens": prompt_tokens,
@@ -393,6 +408,12 @@ fn stream_tokens(
                 },
             },
         });
+        if let Some(per_pass) = config.draft_tokens_per_pass {
+            let (passes, proposed, accepted) = toy_draft_counts(completion_tokens, per_pass);
+            usage["usage"]["draft"] = json!({
+                "passes": passes, "proposed_tokens": proposed, "accepted_tokens": accepted,
+            });
+        }
         send_event(stream, &usage.to_string())?;
     }
     if config.send_done {
