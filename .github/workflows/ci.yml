@@ -248,7 +248,7 @@ jobs:
           MOE_VK_TEST_ABORT_S: "120"
           FORBID: "^SKIP "
           ALLOW_SKIP: "^SKIP nano_shape_prefill_equals_the_write_path: no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)$"
-        run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-vk -- --show-output
+        run: bash .github/scripts/test-no-skips.sh cargo test --locked --no-fail-fast -p moe-vk -- --show-output
 
   deny:
     name: cargo-deny

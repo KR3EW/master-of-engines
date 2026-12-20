@@ -758,7 +758,9 @@ fn counters_match_the_balance() {
             assert_eq!(gpu.counters.dispatches - before.dispatches, 11);
             assert_eq!(gpu.counters.submissions - before.submissions, 1);
             assert_eq!(gpu.counters.passes - before.passes, 1);
-            assert_eq!(stats.over_budget, 0);
+            if common::timings_count(&gpu) {
+                assert_eq!(stats.over_budget, 0);
+            }
             trunk.discard();
         }
         trunk.free(&mut gpu);
@@ -887,8 +889,11 @@ fn self_test_and_short_measurement_run() {
     );
     for m in &rows {
         assert_eq!((m.dispatches, m.submissions), (11, 1), "{}", m.kernel);
-        assert!(m.gb_per_s > 0.0 && m.over_budget == 0);
-        assert!(m.longest_submission_s < gpu.config().budget_s);
+        assert!(m.gb_per_s > 0.0);
+        if common::timings_count(&gpu) {
+            assert_eq!(m.over_budget, 0);
+            assert!(m.longest_submission_s < gpu.config().budget_s);
+        }
     }
     // The same bytes at every stage: a matrix is read once per pass.
     assert!(rows.iter().all(|m| m.weight_bytes == rows[0].weight_bytes));

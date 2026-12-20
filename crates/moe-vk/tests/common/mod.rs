@@ -11,6 +11,14 @@ use moe_vk::{DeviceConfig, Gpu, Kernels};
 /// [`moe_vk::device::MIN_BUFFER_BYTES`].
 pub const SMALL_SHAPES_MIN_BUFFER_BYTES: u64 = 64 << 20;
 
+/// Whether time limits mean something on this device: not on a device that
+/// is a CPU (software Vulkan), where every submission takes far longer.
+/// Tests check their results everywhere and their timings only where this
+/// holds.
+pub fn timings_count(gpu: &Gpu) -> bool {
+    gpu.caps().device_type != "CPU"
+}
+
 /// Opens the default device for a test with small shapes, or prints why the
 /// test is skipped.
 pub fn gpu(test: &str) -> Option<(Gpu, Kernels)> {
