@@ -54,6 +54,8 @@ pub mod trunk_run;
 pub mod trunk_selftest;
 pub mod trunkgen;
 pub mod tune;
+#[path = "variant_mod.rs"]
+pub mod variant;
 
 /// Scalar twin of the expert block (see [`moe_twin::expert`]).
 pub use moe_twin::expert as expert_ref;

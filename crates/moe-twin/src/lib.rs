@@ -32,5 +32,6 @@ pub mod mathfn;
 pub mod moe;
 pub mod numeric;
 pub mod trunk;
+pub mod variant;
 
 pub use error::{Error, Result};
