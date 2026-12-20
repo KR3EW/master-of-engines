@@ -699,6 +699,7 @@ fn matrix_bytes(format: WeightFormat, rows: u32, cols: u32) -> u64 {
         Scale::None => 0,
         Scale::E8m0 => blocks.div_ceil(4) * 4,
         Scale::F32 => blocks * 4,
+        Scale::E4m4 => 4 + blocks.div_ceil(4) * 4,
     };
     u64::from(rows) * (code_bytes + scale_bytes)
 }

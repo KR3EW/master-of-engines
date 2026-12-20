@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use moe_core::backend::{DraftPick, DraftPicker, MtpDraft, PickedDraft};
+use moe_core::backend::{
+    DraftPick, DraftPicker, HeadMethod, MtpDraft, PickSpec, PickedDraft, PickedPass, RowPick,
+};
 use moe_core::row::{Row, validate_commit, validate_rows};
 use moe_core::state::{AttnRows, GdpLayerState};
 use moe_core::{
@@ -101,6 +103,10 @@ pub struct VkOptions {
     /// scored) after every sub-pass. A few words per sublayer; off, the
     /// host reads nothing but the results.
     pub device_counters: bool,
+    /// The cost model the planner cuts submissions with (bytes per second it
+    /// assumes, fixed cost per dispatch). The default is cautious; a
+    /// measured device can plan with its own numbers.
+    pub cost: CostModel,
 }
 
 impl Default for VkOptions {
@@ -120,6 +126,7 @@ impl Default for VkOptions {
             skip_zero: true,
             mode: RunMode::Batched,
             device_counters: true,
+            cost: CostModel::default(),
         }
     }
 }
@@ -539,7 +546,7 @@ impl VkBackend {
         model: DeviceModel,
         opts: VkOptions,
     ) -> Result<VkBackend> {
-        let cost = CostModel::default();
+        let cost = opts.cost;
         let desc = model.desc.clone();
         let regions = Regions::new(&model)?;
         let d = desc.dim as u32;
@@ -825,6 +832,33 @@ impl VkBackend {
         self.ensure_program(stage, false)?;
         let p = &self.programs[&(stage, false)];
         Ok(p.steps.clone())
+    }
+
+    /// Changes the per-submission limits of the device (seconds): the
+    /// planning target applies to programs recorded from now on, the abort
+    /// limit to every following run.
+    pub fn set_submission_limits(&mut self, budget_s: f64, abort_s: f64) {
+        self.gpu.set_limits(budget_s, abort_s);
+    }
+
+    /// The submissions of the recorded program of a row stage: per
+    /// submission the planner's time estimate, the weight bytes its
+    /// dispatches read at capacity (routed experts at their capacity, so an
+    /// upper bound; where a stage does not count its bytes, the bytes its
+    /// share of the estimate stands for) and the number of dispatches.
+    pub fn submission_plan(&mut self, stage: u32) -> Result<Vec<SubmissionEstimate>> {
+        self.ensure_program(stage, false)?;
+        let plan = &self.programs[&(stage, false)].program.plan;
+        let mut subs = submission_estimates(plan);
+        // Stages that do not count their bytes per unit: the bytes the cost
+        // model put into the estimate.
+        for s in &mut subs {
+            let modelled = (s.seconds - s.dispatches as f64 * self.cost.seconds_per_dispatch)
+                .max(0.0)
+                * self.cost.weight_bytes_per_s;
+            s.weight_bytes = s.weight_bytes.max(modelled as u64);
+        }
+        Ok(subs)
     }
 
     /// Starts recording intermediate values (dropping earlier ones) or stops.
@@ -1608,7 +1642,7 @@ impl VkBackend {
         for a in self.attn.iter().filter(|_| self.opts.device_counters) {
             let keys = a.op.keys_scored(&self.gpu)?;
             counters.host_read_bytes += 4;
-            counters.indexer_bytes += keys * u64::from(self.model.desc.attn.indexer_dim as u32) * 4;
+            counters.indexer_bytes += keys * u64::from(a.store.shape().idx_row_words()) * 4;
         }
         if let Some(t) = &mut self.trace {
             let prog = &self.programs[&(stage, trace)];
@@ -2291,6 +2325,7 @@ impl VkBackend {
         token: TokenId,
         hidden: Option<&[f32]>,
         want_logits: bool,
+        spec: Option<SampleSpec>,
     ) -> Result<DraftStep> {
         let previous = hidden.is_none();
         let now = self.stores_buffers();
@@ -2361,12 +2396,12 @@ impl VkBackend {
             .head
             .as_ref()
             .ok_or_else(|| Error::Plan("MTP head".into()))?;
-        let greedy = [SampleSpec::greedy()];
+        let draw = [spec.unwrap_or_else(SampleSpec::greedy)];
         let hc = head.pass_counts(
             &mut self.gpu,
             1,
             want_logits,
-            (!want_logits).then_some(&greedy[..]),
+            (!want_logits).then_some(&draw[..]),
         )?;
         counts[prog.head_base..prog.head_base + prog.head_sources].copy_from_slice(&hc);
         let stats = prog.program.run(&mut self.gpu, &counts, 1, mode)?;
@@ -2420,13 +2455,24 @@ impl VkBackend {
         let mut draft = PickedDraft::default();
         let mut token = first_token;
         let mut result = Ok(());
+        // A picker that draws like the sampler with a key the device knows:
+        // the head draws on the device with the same noise, and only token
+        // and confidence come back.
+        let device_draw = picker
+            .as_ref()
+            .and_then(|p| p.sampling(conversation))
+            .filter(|(params, _)| device_drawable(params));
         for k in 0..steps {
             let position = (len + 1 + k) as Position;
+            let spec = device_draw
+                .as_ref()
+                .map(|(params, seed)| sample_spec(params, *seed, position));
             let step = self.draft_step(
                 conversation,
                 token,
                 (k == 0).then_some(&last_hidden[..]),
-                picker.is_some(),
+                picker.is_some() && spec.is_none(),
+                spec,
             );
             let (h, choice, logits) = match step {
                 Ok(v) => v,
@@ -2437,6 +2483,29 @@ impl VkBackend {
             };
             let pick = match (&mut picker, choice, logits) {
                 (Some(p), _, Some(l)) => p.pick(conversation, position, &l),
+                (Some(p), Some(c), None) => match c.token {
+                    // The probability of the token under the softmax of the
+                    // draft logits (what the engine's picker reports for
+                    // greedy decoding; for sampling it reports the
+                    // probability after the filters, which is a little
+                    // higher).
+                    Some(t) => Some(DraftPick {
+                        token: t,
+                        probability: c.confidence.clamp(0.0, 1.0),
+                    }),
+                    None => {
+                        // The device handed the row back: the picker decides
+                        // on the logits.
+                        let l = self
+                            .mtp
+                            .as_ref()
+                            .and_then(|m| m.head.as_ref())
+                            .map(|hd| hd.read_logits(&self.gpu, 0))
+                            .transpose()?
+                            .unwrap_or_default();
+                        p.pick(conversation, position, &l)
+                    }
+                },
                 (None, Some(c), _) => match c.token {
                     Some(t) => Some(DraftPick {
                         token: t,
@@ -2501,14 +2570,20 @@ fn commit_stages(
     let tab = gpu.create_io_buffer((nbuf.max(1) * COMMIT_CAP * 4 * 4) as u64)?;
     let base = counts.reserve(nbuf);
     let sh = store.shape();
-    let pipe = match pipeline(
-        gpu,
-        kernels,
-        &TrunkKey::KvCommit {
+    let key = if sh.fp8() {
+        TrunkKey::KvCommitAt {
+            kvw: sh.kv_row_words(),
+            di: sh.idx_row_words(),
+            kv_slot: (sh.pending_kv_words(), sh.pending_kv_record()),
+            idx_slot: (sh.pending_idx_words(), sh.pending_idx_record()),
+        }
+    } else {
+        TrunkKey::KvCommit {
             kvw: sh.kv_row_words(),
             di: sh.idx_dim,
-        },
-    ) {
+        }
+    };
+    let pipe = match pipeline(gpu, kernels, &key) {
         Ok(p) => p,
         Err(e) => {
             gpu.destroy_buffer(tab);
@@ -2819,6 +2894,155 @@ impl Backend for VkBackend {
         result
     }
 
+    fn forward_picked(
+        &mut self,
+        rows: &[RowRequest],
+        specs: &[Option<PickSpec<'_>>],
+        options: &PassOptions,
+    ) -> Result<PickedPass> {
+        if specs.len() != rows.len() {
+            return Err(Error::Range("forward_picked: one entry per row".into()));
+        }
+        // Rows the device cannot draw for (nucleus filter, logit bias) need
+        // their logits on the host.
+        let host: Vec<bool> = specs
+            .iter()
+            .map(|s| s.as_ref().is_some_and(|s| !device_drawable(s.params)))
+            .collect();
+        let draws: Vec<Option<SampleSpec>> = specs
+            .iter()
+            .zip(&host)
+            .map(|(s, h)| match (s, h) {
+                (Some(s), false) => Some(sample_spec(s.params, s.seed, s.position)),
+                _ => None,
+            })
+            .collect();
+        let requests: Vec<RowRequest> = rows
+            .iter()
+            .zip(&host)
+            .map(|(r, h)| RowRequest {
+                logits: r.logits || *h,
+                ..*r
+            })
+            .collect();
+        let (mut output, choices) = self.forward_impl(&requests, options, &draws)?;
+        let mut picks = Vec::with_capacity(rows.len());
+        let mut redo = false;
+        for (i, spec) in specs.iter().enumerate() {
+            let Some(spec) = spec else {
+                picks.push(None);
+                continue;
+            };
+            if host[i] {
+                let logits = output
+                    .logits(i)
+                    .ok_or_else(|| Error::Check("forward_picked: logits missing".into()))?;
+                picks.push(Some(moe_core::pick_from_logits(logits, spec)));
+                continue;
+            }
+            match choices.get(i).copied().flatten() {
+                Some(HeadChoice {
+                    token: Some(token),
+                    confidence,
+                    method,
+                    candidates,
+                    ..
+                }) => picks.push(Some(Ok(RowPick {
+                    token,
+                    probability: if spec.params.temperature == 0.0 {
+                        1.0
+                    } else {
+                        confidence
+                    },
+                    method: match method {
+                        crate::head::HeadMethod::Full => HeadMethod::FullLogits,
+                        _ => HeadMethod::Candidates {
+                            evaluated: candidates,
+                        },
+                    },
+                }))),
+                _ => {
+                    redo = true;
+                    picks.push(None);
+                }
+            }
+        }
+        if redo {
+            // The head handed rows back: the same rows again with their
+            // logits (a pass recomputes from the committed state, same bits),
+            // drawn on the host.
+            let again: Vec<RowRequest> = rows
+                .iter()
+                .zip(specs)
+                .map(|(r, s)| RowRequest {
+                    logits: r.logits || s.is_some(),
+                    ..*r
+                })
+                .collect();
+            let full = self.forward(&again, options)?;
+            for (i, spec) in specs.iter().enumerate() {
+                if let (Some(spec), None) = (spec, &picks[i]) {
+                    let logits = full
+                        .logits(i)
+                        .ok_or_else(|| Error::Check("forward_picked: logits missing".into()))?;
+                    picks[i] = Some(moe_core::pick_from_logits(logits, spec).map(|p| RowPick {
+                        method: HeadMethod::Fallback,
+                        ..p
+                    }));
+                }
+            }
+            output = full;
+        }
+        // Logits go back only to the rows that asked for them.
+        let output = strip_logits(output, rows, self.model.desc.dim, self.model.desc.vocab);
+        Ok(PickedPass { output, picks })
+    }
+
+    fn fork(
+        &mut self,
+        from: ConversationId,
+        to: ConversationId,
+        checkpoint: Option<&VkCheckpoint>,
+    ) -> Result<()> {
+        self.discard()?;
+        self.flush_commits()?;
+        if self.convs.contains_key(&to) {
+            return Err(Error::Range(format!("conversation {to} is already open")));
+        }
+        if self.convs.len() >= self.opts.max_conversations as usize {
+            return Err(Error::Range(format!(
+                "at most {} conversations are open at a time",
+                self.opts.max_conversations
+            )));
+        }
+        let source = self.conv(from)?.clone();
+        // The GDP slot is copied on the device; the pages of the stores are
+        // shared (the first to append to a shared page copies it).
+        let slot = self.pool.alloc()?;
+        if let Err(e) = self.pool.copy(&mut self.gpu, source.slot, slot) {
+            self.pool.release(slot);
+            return Err(e);
+        }
+        let shared = (|| -> Result<()> {
+            for a in &mut self.attn {
+                a.store.fork(from, to)?;
+            }
+            if let Some(m) = &mut self.mtp {
+                m.store.fork(from, to)?;
+            }
+            Ok(())
+        })();
+        self.convs.insert(to, Conv { slot, ..source });
+        let result = shared.and_then(|()| match checkpoint {
+            Some(cp) => self.rollback(to, cp),
+            None => Ok(()),
+        });
+        if result.is_err() {
+            let _ = self.close(to);
+        }
+        result
+    }
+
     fn mtp_draft(
         &mut self,
         conversation: ConversationId,
@@ -2841,6 +3065,129 @@ impl Backend for VkBackend {
     ) -> Result<PickedDraft> {
         self.draft_impl(conversation, first_token, steps, Some(picker))
     }
+}
+
+/// One submission of a recorded program, as planned.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubmissionEstimate {
+    /// The planner's estimate in seconds (from its cost model).
+    pub seconds: f64,
+    /// Weight bytes the dispatches read at capacity.
+    pub weight_bytes: u64,
+    /// Dispatch commands.
+    pub dispatches: usize,
+}
+
+impl SubmissionEstimate {
+    /// Seconds to read the weight bytes at `bytes_per_s`.
+    pub fn seconds_at(&self, bytes_per_s: f64) -> f64 {
+        self.weight_bytes as f64 / bytes_per_s
+    }
+}
+
+/// Per submission of a plan: estimate, weight bytes and dispatches.
+pub fn submission_estimates(plan: &crate::seq::Plan) -> Vec<SubmissionEstimate> {
+    plan.submissions
+        .iter()
+        .zip(&plan.est_seconds)
+        .map(|(sub, est)| {
+            let mut bytes = 0u64;
+            let mut dispatches = 0usize;
+            for c in sub {
+                if let crate::seq::Planned::Dispatch { slot, .. } = c {
+                    let s = &plan.slots[*slot as usize];
+                    bytes += u64::from(s.cap) * s.weight_bytes_per_unit;
+                    dispatches += 1;
+                }
+            }
+            SubmissionEstimate {
+                seconds: *est,
+                weight_bytes: bytes,
+                dispatches,
+            }
+        })
+        .collect()
+}
+
+/// Device bytes a [`VkBackend`] needs besides the weights, estimated from
+/// the model description and the options before anything is allocated:
+/// the GDP state pool, the key/value and indexer stores filled to
+/// `max_context` for every conversation, and an allowance for work, head
+/// and expert buffers.
+pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str, u64)> {
+    let gdp = crate::gdp::GdpShape {
+        heads: desc.gdp.heads as u32,
+        key_dim: desc.gdp.key_dim as u32,
+        value_dim: desc.gdp.value_dim as u32,
+        steps: desc.gdp.householder as u32,
+        taps: desc.gdp.kernel as u32,
+    };
+    let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u64;
+    let slots = u64::from(opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints);
+    let pool = slots * gdp_layers.max(1) * u64::from(gdp.layer_words()) * 4;
+    let stores =
+        desc.count(moe_core::desc::SublayerKind::Attention) as u64 + u64::from(desc.mtp.is_some());
+    let shape = StoreShape {
+        key_dim: desc.attn.head_dim as u32,
+        idx_dim: desc.attn.indexer_dim as u32,
+        page_tokens: opts.page_tokens,
+        pages_per_buffer: opts.pages_per_buffer,
+        max_rows: MAX_STAGE,
+        precision: opts.store_precision,
+    };
+    let pages = u64::from(opts.max_context.div_ceil(opts.page_tokens.max(1)))
+        * u64::from(opts.max_conversations);
+    let pages = pages.next_multiple_of(u64::from(opts.pages_per_buffer.max(1)));
+    let per_page = u64::from(shape.kv_page_words() + shape.idx_page_words()) * 4;
+    let kv = stores * (pages * per_page + 2 * per_page);
+    let d = desc.dim as u64;
+    let other = 512u64 << 20;
+    let head = u64::from(MAX_STAGE) * desc.vocab as u64 * 4 * 4 + d * 4 * 64;
+    vec![
+        ("gdp_state_pool", pool),
+        ("kv_and_indexer_stores", kv),
+        ("head_buffers", head),
+        ("work_and_other", other),
+    ]
+}
+
+/// Whether the head can draw for these sampler settings on the device (no
+/// nucleus filter, no logit bias).
+fn device_drawable(params: &moe_sample::SamplerParams) -> bool {
+    params.top_p >= 1.0 && params.logit_bias.is_empty()
+}
+
+/// The draw of the head for the sampler, the seed and the position of the
+/// token drawn.
+fn sample_spec(params: &moe_sample::SamplerParams, seed: u64, position: Position) -> SampleSpec {
+    SampleSpec {
+        temperature: params.temperature,
+        top_k: params.top_k,
+        top_p: params.top_p,
+        min_p: params.min_p,
+        seed,
+        position,
+    }
+}
+
+/// The output with logits only for the rows that asked for them.
+fn strip_logits(output: PassOutput, rows: &[RowRequest], dim: usize, vocab: usize) -> PassOutput {
+    if rows
+        .iter()
+        .enumerate()
+        .all(|(i, r)| r.logits || output.logits(i).is_none())
+    {
+        return output;
+    }
+    let mut out = PassOutput::new(dim, vocab);
+    for (i, r) in rows.iter().enumerate() {
+        out.push_row(
+            output.hidden(i),
+            output.logits(i).filter(|_| r.logits),
+            output.mtp_hidden(i),
+        );
+    }
+    out
 }
 
 /// Index of the largest value; the lowest index wins a tie.

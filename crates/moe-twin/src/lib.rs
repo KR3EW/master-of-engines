@@ -27,6 +27,7 @@ pub mod error;
 pub mod expert;
 pub mod format;
 pub mod head;
+pub mod kvfp8;
 pub mod mathfn;
 pub mod moe;
 pub mod numeric;

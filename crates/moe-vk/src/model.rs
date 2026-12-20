@@ -31,7 +31,7 @@ use moe_core::weights::{
 use moe_format::{MistralCheckpoint, WeightFormat as Stored, WeightView};
 
 use crate::arena::{Arena, ArenaPlan, UploadMode};
-use crate::attn::{AttnPlacement, AttnShape, AttnWeights, MatRef, matrix_from_view, stack};
+use crate::attn::{AttnPlacement, AttnShape, MatRef, matrix_from_view};
 use crate::device::Gpu;
 use crate::error::{Error, Result};
 use crate::ffn::FfnParams;
@@ -80,6 +80,12 @@ pub enum Storage {
     /// Two's-complement integers of 4 to 8 bits with an `f32` scale per
     /// block of 32 (largest magnitude of the block maps to the largest code).
     Int(u8),
+    /// The format a precision recipe of `moe-pack` assigns, packed exactly
+    /// as `moe-pack` packs it (the same weights as its cache files and as
+    /// the reference with that recipe); `Keep` and `Fp8E4m3` are the
+    /// vendor's reading, the integer formats carry the 8-bit block scale
+    /// ([`Scale::E4m4`](crate::kernelgen::Scale)), MXFP4 its exponent byte.
+    Packed(moe_pack::PackFormat, moe_pack::ScaleSearch),
 }
 
 /// The storage of every class of dense tensors.
@@ -166,6 +172,17 @@ pub struct LoadOptions {
     pub threads: usize,
     /// Buffer size limit of the arena (`None`: the device limit).
     pub chunk_limit: Option<u64>,
+    /// Largest number of bytes the process may hold on the device (weights
+    /// plus [`LoadOptions::reserve_bytes`]); the load stops before
+    /// allocating when the plan is larger.
+    pub max_device_bytes: Option<u64>,
+    /// Device bytes the caller needs besides the weights (state, stores,
+    /// work buffers); part of the check before the load.
+    pub reserve_bytes: u64,
+    /// A precision recipe of `moe-pack`. When set, it decides the format of
+    /// every dense tensor (and [`LoadOptions::precision`] only names the
+    /// tier).
+    pub recipe: Option<moe_pack::Recipe>,
 }
 
 impl Default for LoadOptions {
@@ -175,6 +192,9 @@ impl Default for LoadOptions {
             upload: UploadMode::GpuCopy,
             threads: 0,
             chunk_limit: None,
+            max_device_bytes: None,
+            reserve_bytes: 0,
+            recipe: None,
         }
     }
 }
@@ -282,6 +302,8 @@ pub struct LoadReport {
     pub embedding_bytes: u64,
     /// Arena buffers.
     pub arena_buffers: usize,
+    /// Bytes uploaded straight from the mapping of the files.
+    pub streamed_bytes: u64,
 }
 
 /// A model in the arena of a device.
@@ -311,6 +333,8 @@ pub struct DeviceModel {
     pub plans: TrunkPlans,
     /// What the load did.
     pub report: LoadReport,
+    /// The memory plan the load was checked against.
+    pub memory: MemoryPlan,
 }
 
 fn floats(view: &WeightView<'_>) -> Result<Vec<f32>> {
@@ -393,6 +417,7 @@ pub fn pack_view(view: &WeightView<'_>, storage: Storage) -> Result<PackedMatrix
             matrix_from_view(view, false)
         }
         Storage::AsStored => matrix_from_view(view, true),
+        Storage::Packed(f, search) => pack_recipe(view, f, search),
         Storage::Int(bits) => {
             // The target is the normative weight: on the FP8 grid where the
             // checkpoint ships scales.
@@ -421,65 +446,361 @@ pub fn attn_shape(desc: &ModelDesc, a: &AttnDesc) -> AttnShape {
     }
 }
 
-fn attn_weights(w: &CoreAttn<'_>, p: &Precision) -> Result<AttnWeights> {
-    let a = p.of(TensorClass::Attention);
-    let i = p.of(TensorClass::Indexer);
-    let mut norms = Vec::new();
-    for n in [
-        &w.q_norm_weight,
-        &w.q_norm_bias,
-        &w.k_norm_weight,
-        &w.k_norm_bias,
-    ] {
-        norms.extend(floats(n)?);
+/// Groups of weights in the memory plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum WeightGroup {
+    /// The embedding table.
+    Embedding,
+    /// The output matrix.
+    Head,
+    /// Dense matrices of the trunk (mixers, feed-forwards, router, latent
+    /// projections, shared experts).
+    Trunk,
+    /// Routed experts of the trunk.
+    Experts,
+    /// Dense matrices of the MTP block.
+    MtpDense,
+    /// Routed experts of the MTP block.
+    MtpExperts,
+}
+
+impl WeightGroup {
+    /// Every group in report order.
+    pub const ALL: [WeightGroup; 6] = [
+        WeightGroup::Embedding,
+        WeightGroup::Head,
+        WeightGroup::Trunk,
+        WeightGroup::Experts,
+        WeightGroup::MtpDense,
+        WeightGroup::MtpExperts,
+    ];
+
+    /// Name in reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            WeightGroup::Embedding => "embedding",
+            WeightGroup::Head => "head",
+            WeightGroup::Trunk => "trunk",
+            WeightGroup::Experts => "experts",
+            WeightGroup::MtpDense => "mtp_dense",
+            WeightGroup::MtpExperts => "mtp_experts",
+        }
     }
-    Ok(AttnWeights {
-        qkv: stack(&[
-            &pack_view(&w.wq, a)?,
-            &pack_view(&w.wk, a)?,
-            &pack_view(&w.wv, a)?,
-        ])?,
-        idx_kw: stack(&[
-            &pack_view(&w.indexer_wk, i)?,
-            &pack_view(&w.weights_proj, i)?,
-        ])?,
-        idx_q: pack_view(&w.indexer_wq, i)?,
-        wo: pack_view(&w.wo, a)?,
-        norms,
+}
+
+/// What a load will put on the device and how much host memory it needs,
+/// computed from the tensor headers before anything is allocated or read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemoryPlan {
+    /// Device bytes per weight group (with alignment inside the arena).
+    pub groups: Vec<(WeightGroup, u64)>,
+    /// Device bytes of all arena buffers.
+    pub weight_bytes: u64,
+    /// Number of arena buffers.
+    pub buffers: usize,
+    /// Largest arena buffer in bytes.
+    pub largest_buffer: u64,
+    /// Bytes read from the checkpoint files (the tensors the pass uses).
+    pub file_bytes: u64,
+    /// Peak of the host heap during the load (largest tensor packed in
+    /// memory at once, conversion buffers, staging of the copies). The files
+    /// themselves are read through a mapping and are not copied to the heap.
+    pub host_peak_bytes: u64,
+    /// Tensors uploaded straight from the mapping (no conversion).
+    pub streamed_tensors: usize,
+    /// Tensors converted on the host (rounded, packed or reordered).
+    pub converted_tensors: usize,
+}
+
+impl MemoryPlan {
+    /// The plan as JSON (bytes and GiB).
+    pub fn to_json(&self) -> serde_json::Value {
+        let gib = |b: u64| (b as f64 / (1u64 << 30) as f64 * 1000.0).round() / 1000.0;
+        let groups: serde_json::Map<String, serde_json::Value> = self
+            .groups
+            .iter()
+            .map(|(g, b)| (g.name().to_string(), serde_json::json!(b)))
+            .collect();
+        serde_json::json!({
+            "groups_bytes": groups,
+            "weight_bytes": self.weight_bytes,
+            "weight_gib": gib(self.weight_bytes),
+            "buffers": self.buffers,
+            "largest_buffer_bytes": self.largest_buffer,
+            "file_bytes": self.file_bytes,
+            "host_peak_bytes": self.host_peak_bytes,
+            "host_peak_gib": gib(self.host_peak_bytes),
+            "streamed_tensors": self.streamed_tensors,
+            "converted_tensors": self.converted_tensors,
+        })
+    }
+}
+
+/// Progress of a load, reported after every uploaded tensor or batch of
+/// experts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadProgress {
+    /// Device bytes written so far.
+    pub done_bytes: u64,
+    /// Device bytes of the whole load.
+    pub total_bytes: u64,
+    /// Seconds since the upload started.
+    pub seconds: f64,
+    /// Name of the placement just written.
+    pub name: String,
+}
+
+/// One matrix stacked into a placement, starting at `first_row`.
+#[derive(Clone, Copy)]
+struct Part<'w> {
+    view: &'w WeightView<'w>,
+    storage: Storage,
+    first_row: u32,
+}
+
+/// What has to be uploaded into a placement.
+enum Job<'w> {
+    /// Dense matrices stacked on top of each other.
+    Matrix {
+        placement: usize,
+        format: WeightFormat,
+        parts: Vec<Part<'w>>,
+    },
+    /// The routed experts of one sublayer.
+    Experts {
+        placement: usize,
+        moe: &'w MoeWeights<'w>,
+    },
+}
+
+/// The storage format a matrix gets, from its header alone.
+fn planned_format(view: &WeightView<'_>, storage: Storage) -> WeightFormat {
+    use moe_pack::PackFormat as P;
+    match storage {
+        Storage::Exact | Storage::Packed(P::Keep | P::Fp8E4m3, _) if view.scales().is_some() => {
+            WeightFormat::FP8
+        }
+        Storage::Exact | Storage::AsStored | Storage::Packed(P::Keep | P::Fp8E4m3, _) => {
+            WeightFormat::BF16
+        }
+        Storage::Int(bits) => WeightFormat::int(bits),
+        Storage::Packed(P::Mxfp4, _) => WeightFormat::MXFP4,
+        Storage::Packed(f, _) => WeightFormat::int_e4m4(f.int_bits().unwrap_or(8) as u8),
+    }
+}
+
+/// Packs a matrix as `moe-pack` packs it into `format` and lays the planes
+/// out as row records: the codes of a row, then (integer formats) the
+/// biased exponent of the tensor and the scale bytes, or (MXFP4) the
+/// exponent bytes. `Keep` and `Fp8E4m3` are the vendor's reading.
+pub fn pack_recipe(
+    view: &WeightView<'_>,
+    format: moe_pack::PackFormat,
+    search: moe_pack::ScaleSearch,
+) -> Result<PackedMatrix> {
+    use moe_pack::PackFormat as P;
+    let [rows, cols] = view.shape() else {
+        return Err(Error::Range(format!("`{}` is not a matrix", view.name())));
+    };
+    let (rows, cols) = (*rows, *cols);
+    if matches!(format, P::Keep | P::Fp8E4m3) {
+        return pack_view(view, Storage::Exact);
+    }
+    if !cols.is_multiple_of(32) {
+        return Err(Error::Range(format!(
+            "`{}`: {cols} columns are not a multiple of 32",
+            view.name()
+        )));
+    }
+    pack_recipe_with(view, format, search, rows, cols)
+}
+
+fn pack_recipe_with(
+    view: &WeightView<'_>,
+    format: moe_pack::PackFormat,
+    search: moe_pack::ScaleSearch,
+    rows: usize,
+    cols: usize,
+) -> Result<PackedMatrix> {
+    use moe_pack::PackFormat as P;
+    let (codes, scales, layout) = moe_pack::pack_tensor_planes(view, format, search)
+        .map_err(|e| Error::Range(format!("`{}`: {e}", view.name())))?;
+    let wf = planned_format(view, Storage::Packed(format, search));
+    let nblk = cols / 32;
+    let row_words = wf.row_words(cols as u32) as usize;
+    let code_words = wf.code_words(cols as u32) as usize;
+    if layout.code_row_bytes != code_words * 4 || layout.rows != rows {
+        return Err(Error::Check(format!(
+            "`{}`: packed rows of {} bytes, the records hold {}",
+            view.name(),
+            layout.code_row_bytes,
+            code_words * 4
+        )));
+    }
+    let base = if format == P::Mxfp4 {
+        None
+    } else {
+        Some(
+            crate::pack::ScaleData::e4m4_base(layout.scale_exp).ok_or_else(|| {
+                Error::Range(format!(
+                    "`{}`: scale exponent {} gives scales outside the normal range of f32",
+                    view.name(),
+                    layout.scale_exp
+                ))
+            })?,
+        )
+    };
+    let mut words = vec![0u32; rows * row_words];
+    for r in 0..rows {
+        let rec = &mut words[r * row_words..(r + 1) * row_words];
+        let crow = &codes[r * layout.code_row_stride..][..layout.code_row_bytes];
+        for (w, b) in rec[..code_words].iter_mut().zip(crow.as_chunks::<4>().0) {
+            *w = u32::from_le_bytes(*b);
+        }
+        let srow = &scales[r * layout.scale_row_stride..][..nblk];
+        let mut at = code_words;
+        if let Some(b) = base {
+            rec[at] = b;
+            at += 1;
+        }
+        for (k, c) in srow.iter().enumerate() {
+            rec[at + k / 4] |= u32::from(*c) << ((k % 4) * 8);
+        }
+    }
+    Ok(PackedMatrix {
+        format: wf,
+        rows: rows as u32,
+        cols: cols as u32,
+        words,
     })
 }
 
-/// A matrix waiting for its upload.
-struct Pending {
-    placement: usize,
-    matrix: PackedMatrix,
+/// Whether the row records of a matrix are its stored bytes.
+fn is_raw(view: &WeightView<'_>, format: WeightFormat) -> bool {
+    format == WeightFormat::BF16
+        && view.scales().is_none()
+        && view.format() == Stored::Bf16
+        && matches!(view.shape(), [_, c] if c % 32 == 0)
 }
 
-/// Collects placements and the host data to upload.
-struct Planner {
+/// The storage of a tensor of a class (from the precision or a recipe).
+type StorageOf<'a> = dyn Fn(&WeightView<'_>, TensorClass) -> Storage + 'a;
+
+/// Collects placements and the jobs that fill them.
+struct Planner<'w> {
     plan: ArenaPlan,
-    pending: Vec<Pending>,
+    jobs: Vec<Job<'w>>,
+    groups: Vec<(WeightGroup, u64)>,
+    file_bytes: u64,
+    host_peak: u64,
+    streamed: usize,
+    converted: usize,
 }
 
-impl Planner {
-    fn matrix(&mut self, name: &str, m: PackedMatrix, rp: RowPlan) -> Result<MatrixRef> {
-        let placement = self.plan.place(name, u64::from(m.rows), m.row_bytes())?;
-        let r = MatrixRef {
-            placement,
-            format: m.format,
-            rows: m.rows,
-            cols: m.cols,
-            plan: rp,
-        };
-        self.pending.push(Pending {
-            placement,
-            matrix: m,
-        });
-        Ok(r)
+/// Rows converted per piece when a matrix is converted in pieces.
+const PIECE_BYTES: u64 = 32 << 20;
+/// Experts reordered and uploaded per batch.
+const EXPERT_BATCH: usize = 32;
+/// Abort limit of one upload submission in seconds (see `load_with`).
+const UPLOAD_ABORT_S: f64 = 10.0;
+
+impl<'w> Planner<'w> {
+    fn add_group(&mut self, g: WeightGroup, bytes: u64) {
+        match self.groups.iter_mut().find(|(x, _)| *x == g) {
+            Some((_, b)) => *b += bytes,
+            None => self.groups.push((g, bytes)),
+        }
     }
 
-    fn matref(&mut self, name: &str, m: PackedMatrix) -> Result<MatRef> {
-        let r = self.matrix(name, m, RowPlan::WIDE)?;
+    fn stacked(
+        &mut self,
+        name: &str,
+        group: WeightGroup,
+        parts: &[(&'w WeightView<'w>, Storage)],
+        rp: RowPlan,
+    ) -> Result<MatrixRef> {
+        let mut rows = 0u32;
+        let mut cols = None;
+        let mut format = None;
+        let mut list = Vec::new();
+        for (view, storage) in parts {
+            let [r, c] = view.shape() else {
+                return Err(Error::Range(format!("`{}` is not a matrix", view.name())));
+            };
+            let f = planned_format(view, *storage);
+            if format.is_some_and(|x| x != f) || cols.is_some_and(|x| x != *c as u32) {
+                return Err(Error::Range(format!(
+                    "`{name}`: stacked matrices differ in format or width"
+                )));
+            }
+            format = Some(f);
+            cols = Some(*c as u32);
+            list.push(Part {
+                view,
+                storage: *storage,
+                first_row: rows,
+            });
+            rows += *r as u32;
+            self.file_bytes +=
+                view.raw().len() as u64 + view.scales().map_or(0, |s| s.raw().len() as u64);
+            let raw = is_raw(view, f);
+            if raw {
+                self.streamed += 1;
+            } else {
+                self.converted += 1;
+                // A matrix with block scales is converted at once (codes,
+                // scales and the packed records); one without in pieces.
+                let whole = (*r as u64) * (*c as u64);
+                let packed = whole * u64::from(f.row_words(*c as u32)) * 4 / *c as u64;
+                let peak = if matches!(storage, Storage::Packed(..)) {
+                    // Planes and records of the whole tensor.
+                    2 * packed + PIECE_BYTES
+                } else if view.scales().is_some() || *storage == Storage::AsStored {
+                    whole * 4 + packed
+                } else {
+                    PIECE_BYTES * 3
+                };
+                self.host_peak = self.host_peak.max(peak);
+            }
+        }
+        let (Some(format), Some(cols)) = (format, cols) else {
+            return Err(Error::Range(format!("`{name}`: no matrix")));
+        };
+        let unit = u64::from(format.row_words(cols)) * 4;
+        let placement = self.plan.place(name, u64::from(rows), unit)?;
+        self.add_group(group, u64::from(rows) * unit);
+        self.jobs.push(Job::Matrix {
+            placement,
+            format,
+            parts: list,
+        });
+        Ok(MatrixRef {
+            placement,
+            format,
+            rows,
+            cols,
+            plan: rp,
+        })
+    }
+
+    fn matrix(
+        &mut self,
+        name: &str,
+        group: WeightGroup,
+        view: &'w WeightView<'w>,
+        storage: Storage,
+        rp: RowPlan,
+    ) -> Result<MatrixRef> {
+        self.stacked(name, group, &[(view, storage)], rp)
+    }
+
+    fn matref(
+        &mut self,
+        name: &str,
+        group: WeightGroup,
+        parts: &[(&'w WeightView<'w>, Storage)],
+    ) -> Result<MatRef> {
+        let r = self.stacked(name, group, parts, RowPlan::WIDE)?;
         Ok(MatRef {
             format: r.format,
             rows: r.rows,
@@ -488,85 +809,128 @@ impl Planner {
         })
     }
 
-    fn attn(&mut self, name: &str, w: AttnWeights) -> Result<(AttnPlacement, Vec<f32>)> {
+    fn attn(
+        &mut self,
+        name: &str,
+        group: WeightGroup,
+        w: &'w CoreAttn<'w>,
+        st: &StorageOf<'_>,
+    ) -> Result<(AttnPlacement, Vec<f32>)> {
+        let a = |v| st(v, TensorClass::Attention);
+        let i = |v| st(v, TensorClass::Indexer);
+        let mut norms = Vec::new();
+        for n in [
+            &w.q_norm_weight,
+            &w.q_norm_bias,
+            &w.k_norm_weight,
+            &w.k_norm_bias,
+        ] {
+            norms.extend(floats(n)?);
+        }
         Ok((
             AttnPlacement {
-                qkv: self.matref(&format!("{name}.qkv"), w.qkv)?,
-                idx_kw: self.matref(&format!("{name}.idx_kw"), w.idx_kw)?,
-                idx_q: self.matref(&format!("{name}.idx_q"), w.idx_q)?,
-                wo: self.matref(&format!("{name}.wo"), w.wo)?,
+                qkv: self.matref(
+                    &format!("{name}.qkv"),
+                    group,
+                    &[(&w.wq, a(&w.wq)), (&w.wk, a(&w.wk)), (&w.wv, a(&w.wv))],
+                )?,
+                idx_kw: self.matref(
+                    &format!("{name}.idx_kw"),
+                    group,
+                    &[
+                        (&w.indexer_wk, i(&w.indexer_wk)),
+                        (&w.weights_proj, i(&w.weights_proj)),
+                    ],
+                )?,
+                idx_q: self.matref(
+                    &format!("{name}.idx_q"),
+                    group,
+                    &[(&w.indexer_wq, i(&w.indexer_wq))],
+                )?,
+                wo: self.matref(&format!("{name}.wo"), group, &[(&w.wo, a(&w.wo))])?,
             },
-            w.norms,
+            norms,
         ))
     }
-}
 
-/// The experts of one sublayer, uploaded after the arena exists.
-struct ExpertJob<'a> {
-    placement: usize,
-    moe: &'a MoeWeights<'a>,
-}
-
-fn moe_matrices(
-    planner: &mut Planner,
-    name: &str,
-    w: &MoeWeights<'_>,
-    p: &Precision,
-    shape: &MoeShape,
-    plans: &TrunkPlans,
-) -> Result<(MoeMatrices, usize)> {
-    let gate = pack_view(&w.gate, p.of(TensorClass::Router))?;
-    let down = pack_view(&w.down, p.of(TensorClass::Latent))?;
-    let (gate, down) = if gate.format == down.format {
-        (
-            planner.matrix(
-                &format!("{name}.gate_down"),
-                stack(&[&gate, &down])?,
-                plans.input,
-            )?,
-            None,
-        )
-    } else {
-        (
-            planner.matrix(&format!("{name}.gate"), gate, plans.input)?,
-            Some(planner.matrix(&format!("{name}.down"), down, plans.input)?),
-        )
-    };
-    let up = planner.matrix(
-        &format!("{name}.up"),
-        pack_view(&w.up, p.of(TensorClass::Latent))?,
-        plans.input,
-    )?;
-    let shared_w1 = planner.matrix(
-        &format!("{name}.shared_w1"),
-        pack_view(&w.shared_w1, p.of(TensorClass::SharedExpert))?,
-        plans.input,
-    )?;
-    let shared_w2 = planner.matrix(
-        &format!("{name}.shared_w2"),
-        pack_view(&w.shared_w2, p.of(TensorClass::SharedExpert))?,
-        plans.w2,
-    )?;
-    let es = shape.experts_shape();
-    if w.expert_w1.len() != shape.experts as usize || w.expert_w2.len() != shape.experts as usize {
-        return Err(Error::Range(format!("{name}: expert count")));
+    fn experts(
+        &mut self,
+        name: &str,
+        group: WeightGroup,
+        moe: &'w MoeWeights<'w>,
+        shape: &MoeShape,
+    ) -> Result<usize> {
+        let es = shape.experts_shape();
+        let n = moe.expert_w1.len();
+        if n != shape.experts as usize || moe.expert_w2.len() != n {
+            return Err(Error::Range(format!("{name}: expert count")));
+        }
+        let unit = u64::from(es.record_words()) * 4;
+        let placement = self
+            .plan
+            .place(&format!("{name}.experts"), n as u64, unit)?;
+        self.add_group(group, n as u64 * unit);
+        for v in moe.expert_w1.iter().chain(&moe.expert_w2) {
+            self.file_bytes +=
+                v.raw().len() as u64 + v.scales().map_or(0, |s| s.raw().len() as u64);
+        }
+        self.converted += 2 * n;
+        self.host_peak = self.host_peak.max(EXPERT_BATCH as u64 * unit * 2);
+        self.jobs.push(Job::Experts { placement, moe });
+        Ok(placement)
     }
-    let experts = planner.plan.place(
-        &format!("{name}.experts"),
-        u64::from(shape.experts),
-        u64::from(es.record_words()) * 4,
-    )?;
-    Ok((
-        MoeMatrices {
+
+    fn moe_matrices(
+        &mut self,
+        name: &str,
+        group: WeightGroup,
+        w: &'w MoeWeights<'w>,
+        st: &StorageOf<'_>,
+        plans: &TrunkPlans,
+    ) -> Result<MoeMatrices> {
+        let gs = st(&w.gate, TensorClass::Router);
+        let ds = st(&w.down, TensorClass::Latent);
+        let us = st(&w.up, TensorClass::Latent);
+        let (gate, down) = if planned_format(&w.gate, gs) == planned_format(&w.down, ds) {
+            (
+                self.stacked(
+                    &format!("{name}.gate_down"),
+                    group,
+                    &[(&w.gate, gs), (&w.down, ds)],
+                    plans.input,
+                )?,
+                None,
+            )
+        } else {
+            (
+                self.matrix(&format!("{name}.gate"), group, &w.gate, gs, plans.input)?,
+                Some(self.matrix(&format!("{name}.down"), group, &w.down, ds, plans.input)?),
+            )
+        };
+        let up = self.matrix(&format!("{name}.up"), group, &w.up, us, plans.input)?;
+        let shared_w1 = self.matrix(
+            &format!("{name}.shared_w1"),
+            group,
+            &w.shared_w1,
+            st(&w.shared_w1, TensorClass::SharedExpert),
+            plans.input,
+        )?;
+        let shared_w2 = self.matrix(
+            &format!("{name}.shared_w2"),
+            group,
+            &w.shared_w2,
+            st(&w.shared_w2, TensorClass::SharedExpert),
+            plans.w2,
+        )?;
+        Ok(MoeMatrices {
             gate,
             down,
             up,
             shared_w1,
             shared_w2,
-            experts,
-        },
-        experts,
-    ))
+            experts: 0,
+        })
+    }
 }
 
 fn moe_params(w: &MoeWeights<'_>, shortcut: Option<Vec<f32>>, c: &ConnParams) -> Result<MoeParams> {
@@ -582,19 +946,25 @@ fn moe_params(w: &MoeWeights<'_>, shortcut: Option<Vec<f32>>, c: &ConnParams) ->
     })
 }
 
-/// Reorders the experts of one sublayer on `threads` threads into records.
-fn expert_records(w: &MoeWeights<'_>, shape: ExpertShape, threads: usize) -> Result<Vec<u32>> {
+/// Reorders experts `first..first + n` of one sublayer on `threads` threads
+/// into records.
+fn expert_records(
+    w: &MoeWeights<'_>,
+    shape: ExpertShape,
+    threads: usize,
+    first: usize,
+    n: usize,
+) -> Result<Vec<u32>> {
     let words = shape.record_words() as usize;
-    let n = w.expert_w1.len();
     let mut out = vec![0u32; n * words];
     let per = n.div_ceil(threads.max(1)).max(1);
     let result: Result<()> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for (chunk_index, chunk) in out.chunks_mut(per * words).enumerate() {
-            let first = chunk_index * per;
+            let start = first + chunk_index * per;
             handles.push(scope.spawn(move || -> Result<()> {
                 for (i, rec) in chunk.chunks_mut(words).enumerate() {
-                    let e = first + i;
+                    let e = start + i;
                     let (w1, w2) = (&w.expert_w1[e], &w.expert_w2[e]);
                     let s1 = w1
                         .scales()
@@ -624,8 +994,476 @@ fn expert_records(w: &MoeWeights<'_>, shape: ExpertShape, threads: usize) -> Res
     Ok(out)
 }
 
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+/// Decodes rows `first..first + n` of a bfloat16 matrix without scales.
+fn bf16_rows(view: &WeightView<'_>, cols: usize, first: usize, n: usize) -> Vec<f32> {
+    let raw = &view.raw()[first * cols * 2..(first + n) * cols * 2];
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+        .collect()
+}
+
+/// The layout of a model: placements, jobs and everything the device model
+/// keeps, before anything is allocated.
+struct Layout<'w> {
+    planner: Planner<'w>,
+    embedding: MatRef,
+    output: MatRef,
+    readout: (Vec<f32>, Vec<f32>),
+    blocks: Vec<DeviceBlock>,
+    mtp: Option<DeviceMtp>,
+    gdp: GdpShape,
+    moe: MoeShape,
+    plans: TrunkPlans,
+    embedding_bytes: u64,
+}
+
+impl<'w> Layout<'w> {
+    fn memory_plan(&self) -> MemoryPlan {
+        let mut groups = Vec::new();
+        for g in WeightGroup::ALL {
+            if let Some((_, b)) = self.planner.groups.iter().find(|(x, _)| *x == g) {
+                groups.push((g, *b));
+            }
+        }
+        let chunks = self.planner.plan.chunk_bytes();
+        let staging = 64u64 << 20;
+        MemoryPlan {
+            groups,
+            weight_bytes: chunks.iter().sum(),
+            buffers: chunks.len(),
+            largest_buffer: chunks.iter().copied().max().unwrap_or(0),
+            file_bytes: self.planner.file_bytes,
+            host_peak_bytes: self.planner.host_peak + staging + PIECE_BYTES,
+            streamed_tensors: self.planner.streamed,
+            converted_tensors: self.planner.converted,
+        }
+    }
+}
+
+fn layout<'w>(
+    checkpoint: &MistralCheckpoint,
+    desc: &ModelDesc,
+    weights: &'w ModelWeights<'w>,
+    opts: &LoadOptions,
+    plan: ArenaPlan,
+) -> Result<Layout<'w>> {
+    let p = &opts.precision;
+    let st = |view: &WeightView<'_>, class: TensorClass| match &opts.recipe {
+        Some(r) => Storage::Packed(moe_pack::recipe_format(checkpoint, r, view), r.scale_search),
+        None => p.of(class),
+    };
+    let plans = TrunkPlans::default();
+    let mut planner = Planner {
+        plan,
+        jobs: Vec::new(),
+        groups: Vec::new(),
+        file_bytes: 0,
+        host_peak: 0,
+        streamed: 0,
+        converted: 0,
+    };
+    let gdp = GdpShape {
+        heads: desc.gdp.heads as u32,
+        key_dim: desc.gdp.key_dim as u32,
+        value_dim: desc.gdp.value_dim as u32,
+        steps: desc.gdp.householder as u32,
+        taps: desc.gdp.kernel as u32,
+    };
+    let moe = MoeShape {
+        d: desc.dim as u32,
+        streams: desc.streams as u32,
+        experts: desc.moe.experts as u32,
+        top_k: desc.moe.top_k as u32,
+        latent: desc.moe.latent as u32,
+        hidden: desc.moe.hidden as u32,
+        shared_hidden: desc.moe.shared_hidden as u32,
+        routed_scale: desc.moe.routed_scale,
+        eps: desc.norm_eps,
+        clamp: desc.act_clamp,
+    };
+    let d = desc.dim as u32;
+    // Embedding: bfloat16 rows; the kernel reads them straight.
+    if planned_format(&weights.embedding, Storage::Exact) != WeightFormat::BF16
+        || !is_raw(&weights.embedding, WeightFormat::BF16)
+    {
+        return Err(Error::Plan("the embedding table must be bfloat16".into()));
+    }
+    let embedding = planner.matref(
+        "tok_embeddings",
+        WeightGroup::Embedding,
+        &[(&weights.embedding, Storage::Exact)],
+    )?;
+    let embedding_bytes = u64::from(embedding.rows) * u64::from(embedding.cols) * 2;
+    let output = planner.matref(
+        "output",
+        WeightGroup::Head,
+        &[(&weights.output, st(&weights.output, TensorClass::Head))],
+    )?;
+    let mut blocks = Vec::new();
+    let trunk = WeightGroup::Trunk;
+    for (bi, block) in weights.blocks.iter().enumerate() {
+        let name = format!("layers.{}", block.mixer_position);
+        let mc = conn(&block.mixer_connection, desc.max_forget)?;
+        let mixer = match &block.mixer {
+            MixerWeights::Gdp(w) => {
+                let s = |v| st(v, TensorClass::GdpInput);
+                let proj = planner.stacked(
+                    &format!("{name}.proj"),
+                    trunk,
+                    &[
+                        (&w.wq, s(&w.wq)),
+                        (&w.wk, s(&w.wk)),
+                        (&w.wv, s(&w.wv)),
+                        (&w.wo_gate, s(&w.wo_gate)),
+                        (&w.w_decay, s(&w.w_decay)),
+                        (&w.w_beta, s(&w.w_beta)),
+                    ],
+                    plans.input,
+                )?;
+                let wo = planner.matrix(
+                    &format!("{name}.wo"),
+                    trunk,
+                    &w.wo,
+                    st(&w.wo, TensorClass::GdpOutput),
+                    plans.wo,
+                )?;
+                let mut taps = floats(&w.conv_q)?;
+                taps.extend(floats(&w.conv_k)?);
+                taps.extend(floats(&w.conv_v)?);
+                DeviceMixer::Gdp {
+                    proj,
+                    wo,
+                    params: GdpParams {
+                        read_factors: mc.read.clone(),
+                        norm_gain: mc.gain.clone(),
+                        taps,
+                        neg_exp_a: neg_exp(&floats(&w.a_log)?),
+                        dt_bias: floats(&w.dt_bias)?,
+                        out_gain: floats(&w.o_norm)?,
+                        keep: mc.keep.clone(),
+                        write: mc.write.clone(),
+                    },
+                }
+            }
+            MixerWeights::Attention(w) => {
+                let (at, norms) = planner.attn(&name, trunk, w, &st)?;
+                DeviceMixer::Attention {
+                    at,
+                    norms,
+                    conn: mc,
+                }
+            }
+        };
+        let ffn = match &block.ffn {
+            None => None,
+            Some((q, c, FfnWeights::Dense(w))) => {
+                let c = conn(c, desc.max_forget)?;
+                let w1 = planner.matrix(
+                    &format!("layers.{q}.w1"),
+                    trunk,
+                    &w.w1,
+                    st(&w.w1, TensorClass::DenseFfn),
+                    plans.input,
+                )?;
+                let w2 = planner.matrix(
+                    &format!("layers.{q}.w2"),
+                    trunk,
+                    &w.w2,
+                    st(&w.w2, TensorClass::DenseFfn),
+                    plans.w2,
+                )?;
+                Some((
+                    *q,
+                    DeviceFfn::Dense {
+                        w1,
+                        w2,
+                        params: FfnParams {
+                            read_factors: c.read,
+                            norm_gain: c.gain,
+                            keep: c.keep,
+                            write: c.write,
+                        },
+                    },
+                ))
+            }
+            Some((q, c, FfnWeights::Moe(w))) => {
+                let c = conn(c, desc.max_forget)?;
+                let lname = format!("layers.{q}");
+                let mut mats = planner.moe_matrices(&lname, trunk, w, &st, &plans)?;
+                mats.experts = planner.experts(&lname, WeightGroup::Experts, w, &moe)?;
+                let shortcut = match &w.shortcut_read_logit {
+                    Some(v) => floats(v)?
+                        .iter()
+                        .map(|r| moe_twin::mathfn::sigmoid(*r))
+                        .collect(),
+                    None => {
+                        return Err(Error::Range(format!(
+                            "block {bi}: the shortcut read logits are missing"
+                        )));
+                    }
+                };
+                Some((
+                    *q,
+                    DeviceFfn::Moe {
+                        mats,
+                        params: moe_params(w, Some(shortcut), &c)?,
+                    },
+                ))
+            }
+        };
+        blocks.push(DeviceBlock {
+            mixer_position: block.mixer_position,
+            mixer,
+            ffn,
+        });
+    }
+    let readout: (Vec<f32>, Vec<f32>) = (
+        floats(&weights.readout_logit)?
+            .iter()
+            .map(|r| moe_twin::mathfn::sigmoid(*r))
+            .collect(),
+        floats(&weights.final_norm)?,
+    );
+    if readout.0.len() != desc.streams || readout.1.len() != d as usize {
+        return Err(Error::Range("final read: sizes".into()));
+    }
+    let mtp = match (&weights.mtp, &desc.mtp) {
+        (Some(m), Some(_)) => {
+            let g = WeightGroup::MtpDense;
+            let one = |planner: &mut Planner<'w>, name: &str, v: &'w WeightView<'w>, c| {
+                planner.matref(name, g, &[(v, st(v, c))])
+            };
+            let linear = one(
+                &mut planner,
+                "mtp.linear",
+                &m.linear,
+                TensorClass::MtpLinear,
+            )?;
+            let gate = one(&mut planner, "mtp.gate", &m.moe.gate, TensorClass::Router)?;
+            let down = one(&mut planner, "mtp.down", &m.moe.down, TensorClass::Latent)?;
+            let up = one(&mut planner, "mtp.up", &m.moe.up, TensorClass::Latent)?;
+            let shared_w1 = one(
+                &mut planner,
+                "mtp.shared_w1",
+                &m.moe.shared_w1,
+                TensorClass::SharedExpert,
+            )?;
+            let shared_w2 = one(
+                &mut planner,
+                "mtp.shared_w2",
+                &m.moe.shared_w2,
+                TensorClass::SharedExpert,
+            )?;
+            let (attn_at, attn_norms) = planner.attn("mtp.attn", g, &m.attn, &st)?;
+            let placement = planner.experts("mtp", WeightGroup::MtpExperts, &m.moe, &moe)?;
+            let mut gains = Vec::new();
+            for v in [
+                &m.norm_e,
+                &m.norm_h,
+                &m.attention_norm,
+                &m.moe.shortcut_norm,
+                &m.ffn_norm,
+                &m.moe.norm,
+                &m.norm,
+            ] {
+                gains.extend(floats(v)?);
+            }
+            Some(DeviceMtp {
+                at: crate::mtp::MtpPlacement {
+                    linear,
+                    gate,
+                    down,
+                    up,
+                    shared_w1,
+                    shared_w2,
+                    attn: attn_at,
+                    experts: placement,
+                },
+                gains,
+                router_bias: floats(&m.moe.router_bias)?,
+                attn_norms,
+            })
+        }
+        _ => None,
+    };
+    Ok(Layout {
+        planner,
+        embedding,
+        output,
+        readout,
+        blocks,
+        mtp,
+        gdp,
+        moe,
+        plans,
+        embedding_bytes,
+    })
+}
+
+/// Uploads `words` (whole row records of `row_words` words) at unit
+/// `first_unit`, converting at most [`PIECE_BYTES`] to bytes at a time.
+#[allow(clippy::too_many_arguments)]
+fn upload_words(
+    arena: &mut Arena,
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    placement: usize,
+    first_unit: u64,
+    words: &[u32],
+    row_words: usize,
+    mode: UploadMode,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    let rows_per = ((PIECE_BYTES as usize / 4) / row_words.max(1)).max(1);
+    for (i, piece) in words.chunks(rows_per * row_words).enumerate() {
+        buf.clear();
+        buf.extend(piece.iter().flat_map(|w| w.to_le_bytes()));
+        arena.upload_units(
+            gpu,
+            kernels,
+            placement,
+            first_unit + (i * rows_per) as u64,
+            buf,
+            mode,
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs one upload job; returns the device bytes it wrote.
+#[allow(clippy::too_many_arguments)]
+fn run_job(
+    arena: &mut Arena,
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    job: &Job<'_>,
+    mode: UploadMode,
+    threads: usize,
+    shape: ExpertShape,
+    buf: &mut Vec<u8>,
+    report: &mut LoadReport,
+) -> Result<()> {
+    match job {
+        Job::Matrix {
+            placement,
+            format,
+            parts,
+        } => {
+            for part in parts {
+                let view = part.view;
+                let [rows, cols] = view.shape() else {
+                    return Err(Error::Range(format!("`{}` is not a matrix", view.name())));
+                };
+                let (rows, cols) = (*rows, *cols);
+                let row_words = format.row_words(cols as u32) as usize;
+                let row_bytes = row_words * 4;
+                let first = u64::from(part.first_row);
+                if is_raw(view, *format) {
+                    // The stored bytes are the records: straight from the mapping.
+                    let raw = view.raw();
+                    if raw.len() != rows * row_bytes {
+                        return Err(Error::Range(format!("`{}`: size", view.name())));
+                    }
+                    let rows_per = (PIECE_BYTES as usize / row_bytes).max(1) * 2;
+                    for (i, piece) in raw.chunks(rows_per * row_bytes).enumerate() {
+                        arena.upload_units(
+                            gpu,
+                            kernels,
+                            *placement,
+                            first + (i * rows_per) as u64,
+                            piece,
+                            mode,
+                        )?;
+                    }
+                    report.streamed_bytes += raw.len() as u64;
+                } else if let (Storage::Int(bits), None, Stored::Bf16) =
+                    (part.storage, view.scales(), view.format())
+                {
+                    // Converted in pieces of rows.
+                    let rows_per = (PIECE_BYTES as usize / (cols * 4)).max(1);
+                    let mut r = 0;
+                    while r < rows {
+                        let n = rows_per.min(rows - r);
+                        let values = bf16_rows(view, cols, r, n);
+                        let m = pack_int(n as u32, cols as u32, &values, bits)?;
+                        upload_words(
+                            arena,
+                            gpu,
+                            kernels,
+                            *placement,
+                            first + r as u64,
+                            &m.words,
+                            row_words,
+                            mode,
+                            buf,
+                        )?;
+                        r += n;
+                    }
+                } else {
+                    let m = pack_view(view, part.storage)?;
+                    if m.format != *format || m.rows as usize != rows {
+                        return Err(Error::Check(format!(
+                            "`{}`: packed as {:?} x {}, planned {:?} x {rows}",
+                            view.name(),
+                            m.format,
+                            m.rows,
+                            format
+                        )));
+                    }
+                    upload_words(
+                        arena, gpu, kernels, *placement, first, &m.words, row_words, mode, buf,
+                    )?;
+                }
+                report.dense_bytes += (rows * row_bytes) as u64;
+            }
+        }
+        Job::Experts { placement, moe } => {
+            let n = moe.expert_w1.len();
+            let mut first = 0;
+            while first < n {
+                let k = EXPERT_BATCH.min(n - first);
+                let t = Instant::now();
+                let words = expert_records(moe, shape, threads, first, k)?;
+                report.expert_reorder_seconds += t.elapsed().as_secs_f64();
+                buf.clear();
+                buf.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+                drop(words);
+                arena.upload_units(gpu, kernels, *placement, first as u64, buf, mode)?;
+                report.expert_bytes += buf.len() as u64;
+                first += k;
+            }
+            report.experts += n as u64;
+        }
+    }
+    Ok(())
+}
+
+/// How much the device can still take, from the heaps its buffers come
+/// from: the budget the driver reports minus what this process uses, or
+/// the heap size minus what this device allocated when there is no budget.
+pub fn device_room(gpu: &Gpu) -> (u64, serde_json::Value) {
+    let heaps = gpu.memory_heaps();
+    let allocated = gpu.allocated_bytes();
+    let mut room = 0u64;
+    let mut list = Vec::new();
+    for h in &heaps {
+        let free = match (h.budget, h.usage) {
+            (Some(b), Some(u)) => b.saturating_sub(u),
+            _ => h.size.saturating_sub(allocated),
+        };
+        room += free;
+        list.push(serde_json::json!({
+            "heap": h.heap,
+            "size": h.size,
+            "device_local": h.device_local,
+            "budget": h.budget,
+            "usage": h.usage,
+            "room": free,
+        }));
+    }
+    (room, serde_json::Value::Array(list))
 }
 
 impl DeviceModel {
@@ -636,297 +1474,148 @@ impl DeviceModel {
         dir: &Path,
         opts: &LoadOptions,
     ) -> Result<DeviceModel> {
+        Self::load_with(gpu, kernels, dir, opts, &mut |_| {})
+    }
+
+    /// The memory plan of a load, from the tensor headers alone: nothing is
+    /// allocated and no weight is read (small vectors such as norm gains
+    /// excepted). `chunk_limit` is the buffer size limit of the arena.
+    pub fn plan(dir: &Path, opts: &LoadOptions, chunk_limit: u64) -> Result<MemoryPlan> {
+        let bad = |e: &dyn std::fmt::Display| Error::Range(format!("checkpoint: {e}"));
+        let checkpoint = MistralCheckpoint::open(dir).map_err(|e| bad(&e))?;
+        let desc = ModelDesc::from_params(checkpoint.params()).map_err(|e| bad(&e))?;
+        let weights = ModelWeights::bind(&checkpoint, &desc).map_err(|e| bad(&e))?;
+        let plan = ArenaPlan::new(opts.chunk_limit.unwrap_or(chunk_limit), 2 << 20)?;
+        Ok(layout(&checkpoint, &desc, &weights, opts, plan)?.memory_plan())
+    }
+
+    /// Loads the checkpoint in `dir` onto the device and reports progress.
+    ///
+    /// The memory plan is made first, from the headers; the load stops
+    /// before allocating anything when the plan plus
+    /// [`LoadOptions::reserve_bytes`] exceeds [`LoadOptions::max_device_bytes`]
+    /// or the room the device reports. Tensors are then read through the
+    /// mapping of the files and uploaded one at a time; only conversions
+    /// (FP8 rounding, integer packing, the reordering of experts) pass
+    /// through the host heap, in pieces.
+    pub fn load_with(
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        dir: &Path,
+        opts: &LoadOptions,
+        progress: &mut dyn FnMut(&LoadProgress),
+    ) -> Result<DeviceModel> {
         let start = Instant::now();
         let bad = |e: &dyn std::fmt::Display| Error::Range(format!("checkpoint: {e}"));
         let checkpoint = MistralCheckpoint::open(dir).map_err(|e| bad(&e))?;
         let desc = ModelDesc::from_params(checkpoint.params()).map_err(|e| bad(&e))?;
         let weights = ModelWeights::bind(&checkpoint, &desc).map_err(|e| bad(&e))?;
-        Self::from_weights(gpu, kernels, desc, &weights, opts, start)
-    }
-
-    fn from_weights(
-        gpu: &mut Gpu,
-        kernels: &mut Kernels,
-        desc: ModelDesc,
-        weights: &ModelWeights<'_>,
-        opts: &LoadOptions,
-        start: Instant,
-    ) -> Result<DeviceModel> {
-        let p = &opts.precision;
-        let plans = TrunkPlans::default();
         let plan = match opts.chunk_limit {
             Some(limit) => ArenaPlan::new(limit, 4096)?,
             None => ArenaPlan::for_device(gpu.caps())?,
         };
-        let mut planner = Planner {
-            plan,
-            pending: Vec::new(),
-        };
-        let gdp = GdpShape {
-            heads: desc.gdp.heads as u32,
-            key_dim: desc.gdp.key_dim as u32,
-            value_dim: desc.gdp.value_dim as u32,
-            steps: desc.gdp.householder as u32,
-            taps: desc.gdp.kernel as u32,
-        };
-        let moe = MoeShape {
-            d: desc.dim as u32,
-            streams: desc.streams as u32,
-            experts: desc.moe.experts as u32,
-            top_k: desc.moe.top_k as u32,
-            latent: desc.moe.latent as u32,
-            hidden: desc.moe.hidden as u32,
-            shared_hidden: desc.moe.shared_hidden as u32,
-            routed_scale: desc.moe.routed_scale,
-            eps: desc.norm_eps,
-            clamp: desc.act_clamp,
-        };
-        let d = desc.dim as u32;
-        // Embedding: bfloat16 rows; the kernel reads them straight.
-        let emb = pack_view(&weights.embedding, Storage::Exact)?;
-        if emb.format != WeightFormat::BF16 {
-            return Err(Error::Plan("the embedding table must be bfloat16".into()));
+        let mut lay = layout(&checkpoint, &desc, &weights, opts, plan)?;
+        let memory = lay.memory_plan();
+        let need = memory.weight_bytes + opts.reserve_bytes;
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        if let Some(max) = opts.max_device_bytes
+            && need > max
+        {
+            return Err(Error::Plan(format!(
+                "the model needs {:.2} GiB on the device ({:.2} GiB weights in {} buffers, {:.2} GiB for state and work), above the limit of {:.2} GiB",
+                gib(need),
+                gib(memory.weight_bytes),
+                memory.buffers,
+                gib(opts.reserve_bytes),
+                gib(max)
+            )));
         }
-        let embedding_bytes = emb.words.len() as u64 * 4;
-        let embedding = planner.matref("tok_embeddings", emb)?;
-        let output = planner.matref(
-            "output",
-            pack_view(&weights.output, p.of(TensorClass::Head))?,
-        )?;
-        let mut blocks = Vec::new();
-        let mut experts: Vec<ExpertJob<'_>> = Vec::new();
-        for (bi, block) in weights.blocks.iter().enumerate() {
-            let name = format!("layers.{}", block.mixer_position);
-            let mc = conn(&block.mixer_connection, desc.max_forget)?;
-            let mixer = match &block.mixer {
-                MixerWeights::Gdp(w) => {
-                    let s = p.of(TensorClass::GdpInput);
-                    let mut parts = Vec::new();
-                    for v in [&w.wq, &w.wk, &w.wv, &w.wo_gate, &w.w_decay, &w.w_beta] {
-                        parts.push(pack_view(v, s)?);
-                    }
-                    let refs: Vec<&PackedMatrix> = parts.iter().collect();
-                    let proj =
-                        planner.matrix(&format!("{name}.proj"), stack(&refs)?, plans.input)?;
-                    let wo = planner.matrix(
-                        &format!("{name}.wo"),
-                        pack_view(&w.wo, p.of(TensorClass::GdpOutput))?,
-                        plans.wo,
-                    )?;
-                    let mut taps = floats(&w.conv_q)?;
-                    taps.extend(floats(&w.conv_k)?);
-                    taps.extend(floats(&w.conv_v)?);
-                    DeviceMixer::Gdp {
-                        proj,
-                        wo,
-                        params: GdpParams {
-                            read_factors: mc.read.clone(),
-                            norm_gain: mc.gain.clone(),
-                            taps,
-                            neg_exp_a: neg_exp(&floats(&w.a_log)?),
-                            dt_bias: floats(&w.dt_bias)?,
-                            out_gain: floats(&w.o_norm)?,
-                            keep: mc.keep.clone(),
-                            write: mc.write.clone(),
-                        },
-                    }
-                }
-                MixerWeights::Attention(w) => {
-                    let (at, norms) = planner.attn(&name, attn_weights(w, p)?)?;
-                    DeviceMixer::Attention {
-                        at,
-                        norms,
-                        conn: mc,
-                    }
-                }
-            };
-            let ffn = match &block.ffn {
-                None => None,
-                Some((q, c, FfnWeights::Dense(w))) => {
-                    let c = conn(c, desc.max_forget)?;
-                    let s = p.of(TensorClass::DenseFfn);
-                    let w1 = planner.matrix(
-                        &format!("layers.{q}.w1"),
-                        pack_view(&w.w1, s)?,
-                        plans.input,
-                    )?;
-                    let w2 = planner.matrix(
-                        &format!("layers.{q}.w2"),
-                        pack_view(&w.w2, s)?,
-                        plans.w2,
-                    )?;
-                    Some((
-                        *q,
-                        DeviceFfn::Dense {
-                            w1,
-                            w2,
-                            params: FfnParams {
-                                read_factors: c.read,
-                                norm_gain: c.gain,
-                                keep: c.keep,
-                                write: c.write,
-                            },
-                        },
-                    ))
-                }
-                Some((q, c, FfnWeights::Moe(w))) => {
-                    let c = conn(c, desc.max_forget)?;
-                    let (mats, placement) =
-                        moe_matrices(&mut planner, &format!("layers.{q}"), w, p, &moe, &plans)?;
-                    experts.push(ExpertJob { placement, moe: w });
-                    let shortcut = match &w.shortcut_read_logit {
-                        Some(v) => floats(v)?
-                            .iter()
-                            .map(|r| moe_twin::mathfn::sigmoid(*r))
-                            .collect(),
-                        None => {
-                            return Err(Error::Range(format!(
-                                "block {bi}: the shortcut read logits are missing"
-                            )));
-                        }
-                    };
-                    Some((
-                        *q,
-                        DeviceFfn::Moe {
-                            mats,
-                            params: moe_params(w, Some(shortcut), &c)?,
-                        },
-                    ))
-                }
-            };
-            blocks.push(DeviceBlock {
-                mixer_position: block.mixer_position,
-                mixer,
-                ffn,
-            });
+        let (room, heaps) = device_room(gpu);
+        if need > room {
+            return Err(Error::Plan(format!(
+                "the model needs {:.2} GiB on the device ({:.2} GiB weights, {:.2} GiB for state and work), the device has room for {:.2} GiB (heaps: {heaps})",
+                gib(need),
+                gib(memory.weight_bytes),
+                gib(opts.reserve_bytes),
+                gib(room)
+            )));
         }
-        let readout: (Vec<f32>, Vec<f32>) = (
-            floats(&weights.readout_logit)?
-                .iter()
-                .map(|r| moe_twin::mathfn::sigmoid(*r))
-                .collect(),
-            floats(&weights.final_norm)?,
-        );
-        if readout.0.len() != desc.streams || readout.1.len() != d as usize {
-            return Err(Error::Range("final read: sizes".into()));
-        }
-        let mtp = match (&weights.mtp, &desc.mtp) {
-            (Some(m), Some(_)) => {
-                let linear = planner.matref(
-                    "mtp.linear",
-                    pack_view(&m.linear, p.of(TensorClass::MtpLinear))?,
-                )?;
-                let gate = planner.matref(
-                    "mtp.gate",
-                    pack_view(&m.moe.gate, p.of(TensorClass::Router))?,
-                )?;
-                let down = planner.matref(
-                    "mtp.down",
-                    pack_view(&m.moe.down, p.of(TensorClass::Latent))?,
-                )?;
-                let up =
-                    planner.matref("mtp.up", pack_view(&m.moe.up, p.of(TensorClass::Latent))?)?;
-                let shared_w1 = planner.matref(
-                    "mtp.shared_w1",
-                    pack_view(&m.moe.shared_w1, p.of(TensorClass::SharedExpert))?,
-                )?;
-                let shared_w2 = planner.matref(
-                    "mtp.shared_w2",
-                    pack_view(&m.moe.shared_w2, p.of(TensorClass::SharedExpert))?,
-                )?;
-                let (attn_at, attn_norms) = planner.attn("mtp.attn", attn_weights(&m.attn, p)?)?;
-                let es = moe.experts_shape();
-                let placement = planner.plan.place(
-                    "mtp.experts",
-                    m.moe.expert_w1.len() as u64,
-                    u64::from(es.record_words()) * 4,
-                )?;
-                experts.push(ExpertJob {
-                    placement,
-                    moe: &m.moe,
-                });
-                let mut gains = Vec::new();
-                for v in [
-                    &m.norm_e,
-                    &m.norm_h,
-                    &m.attention_norm,
-                    &m.moe.shortcut_norm,
-                    &m.ffn_norm,
-                    &m.moe.norm,
-                    &m.norm,
-                ] {
-                    gains.extend(floats(v)?);
-                }
-                Some(DeviceMtp {
-                    at: crate::mtp::MtpPlacement {
-                        linear,
-                        gate,
-                        down,
-                        up,
-                        shared_w1,
-                        shared_w2,
-                        attn: attn_at,
-                        experts: placement,
-                    },
-                    gains,
-                    router_bias: floats(&m.moe.router_bias)?,
-                    attn_norms,
-                })
-            }
-            _ => None,
+        let threads = if opts.threads == 0 {
+            std::thread::available_parallelism().map_or(4, |n| n.get())
+        } else {
+            opts.threads
         };
-
-        // Allocate, then upload one tensor at a time.
-        let mut arena = Arena::create(gpu, planner.plan)?;
+        let es = lay.moe.experts_shape();
+        let mut arena = Arena::create(gpu, lay.planner.plan.clone())?;
         let up_start = Instant::now();
         let mut report = LoadReport {
-            embedding_bytes,
+            embedding_bytes: lay.embedding_bytes,
             ..LoadReport::default()
         };
+        let total = memory.weight_bytes;
+        let mut buf = Vec::new();
+        let jobs = std::mem::take(&mut lay.planner.jobs);
+        // An upload submission copies at most the staging size (64 MiB, a
+        // few milliseconds of device work); its wall clock includes the
+        // first use of fresh pages of the target buffer, which the driver
+        // provides at submission and which can take a second for a buffer
+        // of 4 GiB. The abort limit is meant for device work, so it is
+        // raised for the uploads and restored afterwards.
+        let (budget_s, abort_s) = (gpu.config().budget_s, gpu.config().abort_s);
+        gpu.set_limits(budget_s, abort_s.max(UPLOAD_ABORT_S));
         let result = (|| -> Result<()> {
-            for job in planner.pending.drain(..) {
-                let bytes = words_to_bytes(&job.matrix.words);
-                report.dense_bytes += bytes.len() as u64;
-                arena.upload(gpu, kernels, job.placement, &bytes, opts.upload)?;
-            }
-            let threads = if opts.threads == 0 {
-                std::thread::available_parallelism().map_or(4, |n| n.get())
-            } else {
-                opts.threads
-            };
-            let es = moe.experts_shape();
-            for job in &experts {
-                let t = Instant::now();
-                let words = expert_records(job.moe, es, threads)?;
-                report.expert_reorder_seconds += t.elapsed().as_secs_f64();
-                report.experts += job.moe.expert_w1.len() as u64;
-                let bytes = words_to_bytes(&words);
-                report.expert_bytes += bytes.len() as u64;
-                arena.upload(gpu, kernels, job.placement, &bytes, opts.upload)?;
+            let mut done = 0u64;
+            for job in &jobs {
+                let p = match job {
+                    Job::Matrix { placement, .. } | Job::Experts { placement, .. } => *placement,
+                };
+                run_job(
+                    &mut arena,
+                    gpu,
+                    kernels,
+                    job,
+                    opts.upload,
+                    threads,
+                    es,
+                    &mut buf,
+                    &mut report,
+                )?;
+                let pl = arena.plan().placement(p)?;
+                done += pl.bytes();
+                progress(&LoadProgress {
+                    done_bytes: done,
+                    total_bytes: total,
+                    seconds: up_start.elapsed().as_secs_f64(),
+                    name: pl.name.clone(),
+                });
             }
             Ok(())
         })();
+        gpu.set_limits(budget_s, abort_s);
         if let Err(e) = result {
-            arena.free(gpu);
+            if !gpu.is_lost() {
+                arena.free(gpu);
+            }
             return Err(e);
         }
-        report.dense_bytes -= embedding_bytes;
+        report.dense_bytes -= report.embedding_bytes;
         report.upload_seconds = up_start.elapsed().as_secs_f64();
         report.arena_buffers = arena.plan().chunk_bytes().len();
         report.seconds = start.elapsed().as_secs_f64();
         Ok(DeviceModel {
             desc,
             arena,
-            precision: p.clone(),
-            embedding,
-            output,
-            readout,
-            blocks,
-            mtp,
-            gdp,
-            moe,
-            plans,
+            precision: opts.precision.clone(),
+            embedding: lay.embedding,
+            output: lay.output,
+            readout: lay.readout,
+            blocks: lay.blocks,
+            mtp: lay.mtp,
+            gdp: lay.gdp,
+            moe: lay.moe,
+            plans: lay.plans,
             report,
+            memory,
         })
     }
 

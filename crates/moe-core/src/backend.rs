@@ -253,6 +253,15 @@ pub trait DraftPicker {
         position: Position,
         logits: &[f32],
     ) -> Option<DraftPick>;
+
+    /// The sampler and seed this picker draws with for `conversation`, if its choice is
+    /// exactly `moe_sample::sample(logits, params, seed, position)`. A backend that can draw
+    /// on its own device with the same keyed noise may then skip handing the logits to the
+    /// host; the token is the same. Default: `None` (the backend calls [`DraftPicker::pick`]).
+    fn sampling(&self, conversation: ConversationId) -> Option<(moe_sample::SamplerParams, u64)> {
+        let _ = conversation;
+        None
+    }
 }
 
 /// The result of [`Backend::mtp_draft_with`].

@@ -3,7 +3,7 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use moe_engine::{Engine, Event, Finish, Policy, Request, SamplerParams};
+use moe_engine::{Event, Finish, Policy, Request, SamplerParams};
 use moe_tokenizer::{ChatRequest, Message, PromptFormat, SpecialTokenPolicy};
 use serde_json::json;
 
@@ -51,6 +51,8 @@ pub struct Args {
     /// sampler settings and where they come from, usage, timings and the engine counters.
     #[arg(long)]
     json: bool,
+    #[command(flatten)]
+    backend: model::BackendArgs,
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
@@ -59,7 +61,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     } else {
         model::parse_draft(&args.draft)?
     };
-    let loaded = model::load(&args.model, None)?;
+    let loaded = model::load(&args.model, None, &args.backend)?;
     let config = model::engine_config(&loaded, draft);
     let model::Loaded {
         backend, tokenizer, ..
@@ -73,8 +75,9 @@ pub fn run(args: &Args) -> Result<String, String> {
         })
         .map_err(|e| format!("cannot encode the prompt: {e}"))?;
 
-    let engine =
-        Engine::start(backend, config).map_err(|e| format!("cannot start the engine: {e}"))?;
+    let engine = backend
+        .start(config)
+        .map_err(|e| format!("cannot start the engine: {e}"))?;
     let mut sampler = engine
         .recommended_sampling()
         .cloned()

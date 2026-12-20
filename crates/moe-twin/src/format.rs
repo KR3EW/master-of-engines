@@ -31,6 +31,14 @@ pub enum Scale {
     E8m0,
     /// One `f32` per block.
     F32,
+    /// One byte per block with four exponent and four mantissa bits, and
+    /// one word per row with the biased exponent `b` of the tensor: the
+    /// scale of byte `c` is the `f32` with exponent field `b + (c >> 4)` and
+    /// mantissa `(c & 15) << 19`, that is `(16 + (c & 15)) * 2^(b - 131 + (c
+    /// >> 4))`. The row record holds the word `b` first, then the bytes.
+    /// This is the 8-bit block scale of the packed integer formats with the
+    /// tensor's exponent offset `scale_exp = b - 131`.
+    E4m4,
 }
 
 /// Element code plus block scale.
@@ -67,6 +75,14 @@ impl WeightFormat {
         }
     }
 
+    /// Integer of `bits` bits with the 8-bit block scale ([`Scale::E4m4`]).
+    pub const fn int_e4m4(bits: u8) -> WeightFormat {
+        WeightFormat {
+            code: Code::Int(bits),
+            scale: Scale::E4m4,
+        }
+    }
+
     /// Bits per element, which is also the number of words per 32-column block.
     pub fn bits(&self) -> u32 {
         match self.code {
@@ -88,6 +104,7 @@ impl WeightFormat {
             Scale::None => 0,
             Scale::E8m0 => (cols / 32).div_ceil(4),
             Scale::F32 => cols / 32,
+            Scale::E4m4 => 1 + (cols / 32).div_ceil(4),
         }
     }
 
@@ -108,6 +125,7 @@ impl WeightFormat {
             Scale::None => "",
             Scale::E8m0 => "-e8m0",
             Scale::F32 => "-f32",
+            Scale::E4m4 => "-e4m4",
         };
         format!("{code}{scale}")
     }
@@ -197,6 +215,30 @@ pub enum ScaleData {
     E8m0(Vec<u8>),
     /// `f32` scales.
     F32(Vec<f32>),
+    /// Scale bytes of [`Scale::E4m4`] and the biased exponent of the tensor
+    /// (`scale_exp + 131`, in `1..=239` so that every scale is a normal
+    /// `f32`).
+    E4m4 {
+        /// One byte per block.
+        codes: Vec<u8>,
+        /// Biased exponent of the tensor.
+        base: u32,
+    },
+}
+
+impl ScaleData {
+    /// The biased exponent of [`Scale::E4m4`] for the exponent offset
+    /// `scale_exp` of the packed integer formats, if every scale of the
+    /// tensor is then a normal `f32`.
+    pub fn e4m4_base(scale_exp: i32) -> Option<u32> {
+        let b = scale_exp + 131;
+        (1..=239).contains(&b).then_some(b as u32)
+    }
+}
+
+/// The scale of byte `c` of [`Scale::E4m4`] with biased exponent `base`.
+pub fn e4m4(c: u8, base: u32) -> f32 {
+    f32::from_bits(((base + u32::from(c >> 4)) << 23) | (u32::from(c & 15) << 19))
 }
 
 /// A matrix packed into row records.
@@ -231,6 +273,9 @@ impl PackedMatrix {
             (Scale::None, ScaleData::None) => true,
             (Scale::E8m0, ScaleData::E8m0(s)) => s.len() == rows as usize * nblk,
             (Scale::F32, ScaleData::F32(s)) => s.len() == rows as usize * nblk,
+            (Scale::E4m4, ScaleData::E4m4 { codes, base }) => {
+                codes.len() == rows as usize * nblk && (1..=239).contains(base)
+            }
             _ => false,
         };
         if !scale_ok {
@@ -259,6 +304,11 @@ impl PackedMatrix {
                         rec[code_words + k / 4] |= u32::from(s[r * nblk + k]) << ((k % 4) * 8);
                     }
                     ScaleData::F32(s) => rec[code_words + k] = s[r * nblk + k].to_bits(),
+                    ScaleData::E4m4 { codes, base } => {
+                        rec[code_words] = *base;
+                        rec[code_words + 1 + k / 4] |=
+                            u32::from(codes[r * nblk + k]) << ((k % 4) * 8);
+                    }
                 }
             }
         }
@@ -314,6 +364,10 @@ impl PackedMatrix {
             Scale::None => 1.0,
             Scale::E8m0 => e8m0(((rec[cw + block / 4] >> ((block % 4) * 8)) & 255) as u8),
             Scale::F32 => f32::from_bits(rec[cw + block]),
+            Scale::E4m4 => e4m4(
+                ((rec[cw + 1 + block / 4] >> ((block % 4) * 8)) & 255) as u8,
+                rec[cw],
+            ),
         }
     }
 }
@@ -440,6 +494,9 @@ mod tests {
             WeightFormat::int(6),
             WeightFormat::int(5),
             WeightFormat::int(4),
+            WeightFormat::int_e4m4(8),
+            WeightFormat::int_e4m4(5),
+            WeightFormat::int_e4m4(4),
             WeightFormat::MXFP4,
             WeightFormat::BF16,
         ] {
@@ -453,6 +510,10 @@ mod tests {
                 Scale::None => ScaleData::None,
                 Scale::E8m0 => ScaleData::E8m0((0..nblk).map(|i| 120 + (i % 5) as u8).collect()),
                 Scale::F32 => ScaleData::F32((0..nblk).map(|i| 0.01 + i as f32 * 0.003).collect()),
+                Scale::E4m4 => ScaleData::E4m4 {
+                    codes: (0..nblk).map(|i| (i * 37 % 256) as u8).collect(),
+                    base: 100,
+                },
             };
             let m = PackedMatrix::pack(format, rows, cols, &codes, &scales).unwrap();
             assert_eq!(m.words.len(), (rows * format.row_words(cols)) as usize);
@@ -469,7 +530,29 @@ mod tests {
             if let ScaleData::E8m0(s) = &scales {
                 assert_eq!(m.scale(2, 1), e8m0(s[2 * 3 + 1]));
             }
+            if let ScaleData::E4m4 { codes, base } = &scales {
+                for r in 0..rows as usize {
+                    for k in 0..3 {
+                        assert_eq!(m.scale(r, k), e4m4(codes[r * 3 + k], *base));
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn e4m4_scales_are_the_eight_bit_scales_of_the_packed_formats() {
+        // (16 + m) * 2^(scale_exp + e), computed in f64 like the packer.
+        for scale_exp in [-130, -40, -20, 0, 7, 108] {
+            let base = ScaleData::e4m4_base(scale_exp).unwrap();
+            for c in 0..=255u8 {
+                let want =
+                    (f64::from(16 + (c & 15)) * 2f64.powi(scale_exp + i32::from(c >> 4))) as f32;
+                assert_eq!(e4m4(c, base).to_bits(), want.to_bits(), "{scale_exp} {c}");
+            }
+        }
+        assert!(ScaleData::e4m4_base(-131).is_none());
+        assert!(ScaleData::e4m4_base(109).is_none());
     }
 
     #[test]

@@ -238,6 +238,12 @@ impl DraftPicker for MtpPicker<'_> {
             },
         })
     }
+
+    fn sampling(&self, conversation: u64) -> Option<(moe_sample::SamplerParams, u64)> {
+        let picks = self.0.picks.borrow();
+        let entry = picks.get(&conversation)?;
+        Some((entry.params.clone(), entry.seed))
+    }
 }
 
 /// Log probability of `token` and of the `top` most likely tokens under the model distribution.

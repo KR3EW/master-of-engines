@@ -217,6 +217,19 @@ pub enum TrunkKey {
         /// Words of an indexer key.
         di: u32,
     },
+    /// Like `KvCommit` for stores whose pending slots hold more than the
+    /// record (FP8: the rounded values, then the encoded record): copies
+    /// `kvw` and `di` words from `slot * stride + offset`.
+    KvCommitAt {
+        /// Words of a key/value record.
+        kvw: u32,
+        /// Words of an indexer-key record.
+        di: u32,
+        /// Words of a pending KV slot and offset of the record in it.
+        kv_slot: (u32, u32),
+        /// Words of a pending indexer slot and offset of the record in it.
+        idx_slot: (u32, u32),
+    },
     /// Copies rows of width `d` between buffers by a table (the hidden
     /// states the MTP block pairs with its tokens).
     RowGather {
@@ -366,6 +379,15 @@ impl TrunkKey {
                 if k.store_update { "-upd" } else { "" }
             ),
             TrunkKey::KvCommit { kvw, di } => format!("kv-commit/kv{kvw}-i{di}"),
+            TrunkKey::KvCommitAt {
+                kvw,
+                di,
+                kv_slot,
+                idx_slot,
+            } => format!(
+                "kv-commit/kv{kvw}-i{di}-s{}+{}-{}+{}",
+                kv_slot.0, kv_slot.1, idx_slot.0, idx_slot.1
+            ),
             TrunkKey::RowGather { d } => format!("row-gather/d{d}"),
             TrunkKey::MathProbe => "mathfn-probe/ls64".into(),
         }
@@ -616,6 +638,28 @@ impl TrunkKey {
                 s.push_str(KV_COMMIT_BODY);
                 Ok(s)
             }
+            TrunkKey::KvCommitAt {
+                kvw,
+                di,
+                kv_slot,
+                idx_slot,
+            } => {
+                let mut s = header(64, true, &self.id());
+                def(&mut s, "KVW", *kvw);
+                def(&mut s, "DI", *di);
+                s.push_str(
+                    &KV_COMMIT_BODY
+                        .replace(
+                            "PK.v[slot * KVW + i]",
+                            &format!("PK.v[slot * {}u + {}u + i]", kv_slot.0, kv_slot.1),
+                        )
+                        .replace(
+                            "PI.v[slot * DI + i]",
+                            &format!("PI.v[slot * {}u + {}u + i]", idx_slot.0, idx_slot.1),
+                        ),
+                );
+                Ok(s)
+            }
             TrunkKey::MathProbe => {
                 let mut s = header(64, true, &self.id());
                 s.push_str(&mathfn::glsl());
@@ -632,6 +676,7 @@ fn named_decoder(format: WeightFormat, tag: &str) -> String {
         .replace("blk", &format!("blk{tag}"))
         .replace("DEC4", &format!("DEC4{tag}"))
         .replace("BLOCK_SCALE", &format!("BLOCK_SCALE{tag}"))
+        .replace("SCALE_BYTE", &format!("SCALE_BYTE{tag}"))
         .replace("int_at", &format!("int_at{tag}"))
         .replace("BITS", &format!("BITS{tag}"))
         .replace("W.w[", &format!("W{tag}.w["))

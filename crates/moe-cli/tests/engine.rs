@@ -34,10 +34,17 @@ fn moe() -> Command {
 }
 
 fn generate(model: &Path, extra: &[&str]) -> Output {
+    // The reference unless a test chooses: its numbers are the ones the tests know.
+    let backend: &[&str] = if extra.contains(&"--backend") {
+        &[]
+    } else {
+        &["--backend", "reference"]
+    };
     moe()
         .args(["generate", "--model"])
         .arg(model)
         .args(["--prompt", "Hello, who are you?"])
+        .args(backend)
         .args(extra)
         .output()
         .unwrap()
@@ -259,7 +266,7 @@ impl Served {
         command
             .args(["serve", "--model"])
             .arg(model)
-            .args(["--model-id", "tiny"])
+            .args(["--model-id", "tiny", "--backend", "reference"])
             .env("MOE_PORT", "0")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -764,4 +771,62 @@ fn closing_the_connection_cancels_the_generation_and_sigterm_stops_the_server() 
     let Served { ref log, .. } = served;
     while log.try_recv().is_ok() {}
     assert_eq!(served.terminate(), Some(0));
+}
+
+/// Whether a failed run on the Vulkan backend failed only for want of a device or a shader
+/// compiler (then the test cannot run here).
+fn no_vulkan_here(output: &Output) -> bool {
+    let err = String::from_utf8_lossy(&output.stderr);
+    !output.status.success()
+        && (err.contains("Vulkan device")
+            || err.contains("vulkan loader")
+            || err.contains("glslc")
+            || err.contains("no vulkan device"))
+}
+
+#[test]
+fn the_vulkan_backend_writes_the_tokens_of_the_reference() {
+    let Some(model) = model_dir() else { return };
+    for base in [
+        &["--seed", "7", "--max-tokens", "16", "--no-draft"][..],
+        &["--seed", "8", "--max-tokens", "16", "--draft", "2"][..],
+        &["--seed", "9", "--max-tokens", "12", "--temperature", "0"][..],
+    ] {
+        let reference = generate_json(&model, &[base, &["--backend", "reference"]].concat());
+        let output = generate(&model, &[base, &["--json", "--backend", "vulkan"]].concat());
+        if no_vulkan_here(&output) {
+            eprintln!(
+                "skipped: no Vulkan device or shader compiler here ({})",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return;
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let vulkan: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            vulkan["backend"].as_str().unwrap().starts_with("moe-vk"),
+            "{}",
+            vulkan["backend"]
+        );
+        assert_eq!(vulkan["tokens"], reference["tokens"], "{base:?}");
+        assert_eq!(vulkan["text"], reference["text"], "{base:?}");
+        // Without logprobs the engine reads no logit row from the device.
+        assert_eq!(vulkan["engine"]["logit_rows_read"], 0, "{base:?}");
+    }
+    // The tier fast-v0 on both backends: the same weights, the same tokens.
+    let base = ["--seed", "3", "--max-tokens", "12", "--tier", "fast-v0"];
+    let reference = generate_json(&model, &[&base[..], &["--backend", "reference"]].concat());
+    let vulkan = generate_json(&model, &[&base[..], &["--backend", "vulkan"]].concat());
+    assert_eq!(vulkan["tokens"], reference["tokens"]);
+    assert!(vulkan["backend"].as_str().unwrap().contains("fast-v0"));
+    // The default picks the Vulkan backend where it can run.
+    let auto = generate_json(
+        &model,
+        &["--seed", "7", "--max-tokens", "4", "--backend", "auto"],
+    );
+    assert!(auto["backend"].as_str().unwrap().starts_with("moe-vk"));
 }

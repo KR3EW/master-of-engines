@@ -48,7 +48,8 @@ pub use error::{CacheError, Error, Result};
 pub use format::{Layout, PackFormat};
 pub use key::{CacheKey, FORMAT_VERSION};
 pub use pack::{
-    PackOptions, PackOutcome, PackPlan, effective_weights, pack_checkpoint, recipe_format,
+    PackOptions, PackOutcome, PackPlan, effective_weights, pack_checkpoint, pack_tensor_planes,
+    recipe_format,
 };
 pub use recipe::{Recipe, Rule, Selector, TensorClass};
 pub use report::{ErrorStats, RecipeReport, TensorReport};

@@ -18,8 +18,13 @@
 //! * Pools grow by whole buffers; nothing is preallocated for a maximal
 //!   context.
 //!
-//! The storage precision is a parameter ([`StorePrecision`]); only `F32`
-//! (what the model specification states for the exact tier) is implemented.
+//! The storage precision is a parameter ([`StorePrecision`]): `F32` (what
+//! the model specification states for the exact tier) or `Fp8`, our own
+//! compact form: every key, value and indexer key as E4M3 codes with one
+//! power-of-two scale per vector, chosen from its largest magnitude when it
+//! is written ([`moe_twin::kvfp8`]). A pending slot then holds the rounded
+//! values as `f32` (what the rows of the same pass read) followed by the
+//! encoded record; committing copies the record as it is.
 
 use crate::device::{BufferId, Cmd, Gpu};
 use crate::error::{Error, Result};
@@ -32,6 +37,8 @@ pub(crate) mod prefill_kv;
 pub enum StorePrecision {
     /// IEEE binary32, as the exact tier specifies.
     F32,
+    /// E4M3 codes with a power-of-two scale per vector (3.9 times smaller).
+    Fp8,
 }
 
 /// Shape of a store.
@@ -52,9 +59,51 @@ pub struct StoreShape {
 }
 
 impl StoreShape {
-    /// Words of one KV record (key followed by value).
+    /// Whether the records are FP8.
+    pub fn fp8(&self) -> bool {
+        self.precision == StorePrecision::Fp8
+    }
+    /// Words of one KV record in a page (key followed by value; in FP8 the
+    /// codes of both, then the two scales).
     pub fn kv_row_words(&self) -> u32 {
-        2 * self.key_dim
+        if self.fp8() {
+            self.key_dim / 2 + 2
+        } else {
+            2 * self.key_dim
+        }
+    }
+    /// Words of one indexer-key record in a page.
+    pub fn idx_row_words(&self) -> u32 {
+        if self.fp8() {
+            self.idx_dim / 4 + 1
+        } else {
+            self.idx_dim
+        }
+    }
+    /// Words of one pending KV slot: the values as `f32`, in FP8 followed
+    /// by the encoded record (at [`StoreShape::pending_kv_record`]).
+    pub fn pending_kv_words(&self) -> u32 {
+        if self.fp8() {
+            2 * self.key_dim + self.kv_row_words()
+        } else {
+            2 * self.key_dim
+        }
+    }
+    /// Word offset of the record inside a pending KV slot.
+    pub fn pending_kv_record(&self) -> u32 {
+        if self.fp8() { 2 * self.key_dim } else { 0 }
+    }
+    /// Words of one pending indexer slot.
+    pub fn pending_idx_words(&self) -> u32 {
+        if self.fp8() {
+            self.idx_dim + self.idx_row_words()
+        } else {
+            self.idx_dim
+        }
+    }
+    /// Word offset of the record inside a pending indexer slot.
+    pub fn pending_idx_record(&self) -> u32 {
+        if self.fp8() { self.idx_dim } else { 0 }
     }
     /// Words of one KV page.
     pub fn kv_page_words(&self) -> u32 {
@@ -62,11 +111,11 @@ impl StoreShape {
     }
     /// Words of one indexer page.
     pub fn idx_page_words(&self) -> u32 {
-        self.page_tokens * self.idx_dim
+        self.page_tokens * self.idx_row_words()
     }
     /// Bytes one token occupies in both pools.
     pub fn bytes_per_token(&self) -> u64 {
-        u64::from(self.kv_row_words() + self.idx_dim) * 4
+        u64::from(self.kv_row_words() + self.idx_row_words()) * 4
     }
     fn check(&self) -> Result<()> {
         let ok = self.page_tokens.is_power_of_two()
@@ -217,8 +266,8 @@ impl KvStore {
     pub fn new(gpu: &mut Gpu, shape: StoreShape) -> Result<KvStore> {
         shape.check()?;
         let rows = u64::from(shape.max_rows);
-        let pend_kv = gpu.create_buffer(rows * u64::from(shape.kv_row_words()) * 4)?;
-        let pend_idx = gpu.create_buffer(rows * u64::from(shape.idx_dim) * 4)?;
+        let pend_kv = gpu.create_buffer(rows * u64::from(shape.pending_kv_words()) * 4)?;
+        let pend_idx = gpu.create_buffer(rows * u64::from(shape.pending_idx_words()) * 4)?;
         let stage_kv = gpu.create_buffer(u64::from(shape.kv_page_words()) * 4)?;
         let stage_idx = gpu.create_buffer(u64::from(shape.idx_page_words()) * 4)?;
         Ok(KvStore {
@@ -404,7 +453,7 @@ impl KvStore {
     fn idx_at(&self, page: PageId, token: u64) -> (BufferId, u64) {
         let (b, slot) = self.locate(page);
         let words = u64::from(slot) * u64::from(self.shape.idx_page_words())
-            + token * u64::from(self.shape.idx_dim);
+            + token * u64::from(self.shape.idx_row_words());
         (self.idx_bufs[b as usize], words)
     }
 
@@ -499,14 +548,16 @@ impl KvStore {
         for c in copies {
             cmds.push(copy(
                 self.pend_idx,
-                u64::from(c.slot) * u64::from(s.idx_dim),
+                u64::from(c.slot) * u64::from(s.pending_idx_words())
+                    + u64::from(s.pending_idx_record()),
                 self.idx_bufs[c.buffer as usize],
                 u64::from(c.idx_word),
-                u64::from(s.idx_dim) * 4,
+                u64::from(s.idx_row_words()) * 4,
             ));
             cmds.push(copy(
                 self.pend_kv,
-                u64::from(c.slot) * u64::from(s.kv_row_words()),
+                u64::from(c.slot) * u64::from(s.pending_kv_words())
+                    + u64::from(s.pending_kv_record()),
                 self.kv_bufs[c.buffer as usize],
                 u64::from(c.kv_word),
                 u64::from(s.kv_row_words()) * 4,
@@ -569,7 +620,7 @@ impl KvStore {
                     let (dst_i, new_i) = self.idx_at(new, 0);
                     let (src_k, off_k) = self.kv_at(old, 0);
                     let (dst_k, new_k) = self.kv_at(new, 0);
-                    let ib = within * u64::from(s.idx_dim) * 4;
+                    let ib = within * u64::from(s.idx_row_words()) * 4;
                     let kb = within * u64::from(s.kv_row_words()) * 4;
                     // Earlier row copies of this commit never target this
                     // page: it is the conversation's first append here.
@@ -627,11 +678,26 @@ impl KvStore {
             let n = left.min(u64::from(s.page_tokens)) as usize;
             let (ib, iw) = self.idx_at(*page, 0);
             let (kb, kw) = self.kv_at(*page, 0);
-            out.ki.extend(gpu.read_f32(ib, iw, n * di)?);
-            let kv = gpu.read_f32(kb, kw, n * 2 * da)?;
-            for rec in kv.chunks_exact(2 * da) {
-                out.k.extend_from_slice(&rec[..da]);
-                out.v.extend_from_slice(&rec[da..]);
+            if s.fp8() {
+                let iw_n = s.idx_row_words() as usize;
+                let kw_n = s.kv_row_words() as usize;
+                let ix = gpu.read_u32(ib, iw, n * iw_n)?;
+                for rec in ix.chunks_exact(iw_n) {
+                    out.ki.extend(fp8_vector(&rec[..di / 4], rec[di / 4]));
+                }
+                let kv = gpu.read_u32(kb, kw, n * kw_n)?;
+                for rec in kv.chunks_exact(kw_n) {
+                    out.k.extend(fp8_vector(&rec[..da / 4], rec[da / 2]));
+                    out.v
+                        .extend(fp8_vector(&rec[da / 4..da / 2], rec[da / 2 + 1]));
+                }
+            } else {
+                out.ki.extend(gpu.read_f32(ib, iw, n * di)?);
+                let kv = gpu.read_f32(kb, kw, n * 2 * da)?;
+                for rec in kv.chunks_exact(2 * da) {
+                    out.k.extend_from_slice(&rec[..da]);
+                    out.v.extend_from_slice(&rec[da..]);
+                }
             }
             left -= n as u64;
         }
@@ -665,13 +731,33 @@ impl KvStore {
             pages.push(page);
             let (ib, iw) = self.idx_at(page, 0);
             let (kb, kw) = self.kv_at(page, 0);
-            gpu.write_f32(ib, iw, &data.ki[first * di..(first + count) * di])?;
-            let mut kv = Vec::with_capacity(count * 2 * da);
-            for t in first..first + count {
-                kv.extend_from_slice(&data.k[t * da..(t + 1) * da]);
-                kv.extend_from_slice(&data.v[t * da..(t + 1) * da]);
+            if s.fp8() {
+                use moe_twin::kvfp8::{encode_vector, pack_words};
+                let mut ix = Vec::new();
+                let mut kv = Vec::new();
+                for t in first..first + count {
+                    let (c, k) = encode_vector(&data.ki[t * di..(t + 1) * di]);
+                    ix.extend(pack_words(&c, k));
+                    let (ck, kk) = encode_vector(&data.k[t * da..(t + 1) * da]);
+                    let (cv, kv_) = encode_vector(&data.v[t * da..(t + 1) * da]);
+                    let wk = pack_words(&ck, kk);
+                    let wv = pack_words(&cv, kv_);
+                    kv.extend_from_slice(&wk[..da / 4]);
+                    kv.extend_from_slice(&wv[..da / 4]);
+                    kv.push(wk[da / 4]);
+                    kv.push(wv[da / 4]);
+                }
+                gpu.write_u32(ib, iw, &ix)?;
+                gpu.write_u32(kb, kw, &kv)?;
+            } else {
+                gpu.write_f32(ib, iw, &data.ki[first * di..(first + count) * di])?;
+                let mut kv = Vec::with_capacity(count * 2 * da);
+                for t in first..first + count {
+                    kv.extend_from_slice(&data.k[t * da..(t + 1) * da]);
+                    kv.extend_from_slice(&data.v[t * da..(t + 1) * da]);
+                }
+                gpu.write_f32(kb, kw, &kv)?;
             }
-            gpu.write_f32(kb, kw, &kv)?;
         }
         let c = self
             .convs
@@ -688,12 +774,12 @@ impl KvStore {
         let da = s.key_dim as usize;
         let kv = gpu.read_f32(
             self.pend_kv,
-            u64::from(slot) * u64::from(s.kv_row_words()),
+            u64::from(slot) * u64::from(s.pending_kv_words()),
             2 * da,
         )?;
         let ki = gpu.read_f32(
             self.pend_idx,
-            u64::from(slot) * u64::from(s.idx_dim),
+            u64::from(slot) * u64::from(s.pending_idx_words()),
             s.idx_dim as usize,
         )?;
         Ok((kv[..da].to_vec(), kv[da..].to_vec(), ki))
@@ -724,6 +810,16 @@ fn copy(src: BufferId, src_word: u64, dst: BufferId, dst_word: u64, bytes: u64) 
         dst_offset: dst_word * 4,
         bytes,
     }
+}
+
+/// The values of one FP8 vector: packed codes and the scale bits.
+fn fp8_vector(words: &[u32], scale: u32) -> Vec<f32> {
+    let s = f32::from_bits(scale);
+    words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .map(|c| moe_twin::kvfp8::decode(c) * s)
+        .collect()
 }
 
 #[cfg(test)]

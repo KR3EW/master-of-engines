@@ -59,6 +59,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Whether the device stopped answering: lost (for example reset by the
+    /// driver's watchdog) or a submission that did not finish within the
+    /// fence timeout. Nothing more can run on that device.
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, Error::Vk { code, .. } if code.contains("DEVICE_LOST") || code == "TIMEOUT" || code.contains("was lost"))
+    }
+}
+
 impl From<moe_twin::Error> for Error {
     fn from(e: moe_twin::Error) -> Error {
         match e {

@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use moe_engine::Engine;
 use moe_server::{ChatCodec, Config, Server, TekkenCodec};
 use serde_json::json;
 
@@ -26,6 +25,8 @@ pub struct Args {
     /// Name the model is served under; default: the name of the directory.
     #[arg(long)]
     model_id: Option<String>,
+    #[command(flatten)]
+    backend: model::BackendArgs,
 }
 
 /// Which signal asked the server to stop.
@@ -75,7 +76,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut config = Config::from_env(OWN_VARIABLES).map_err(|e| e.to_string())?;
     let draft_text = std::env::var("MOE_DRAFT").unwrap_or_else(|_| "gate".to_owned());
     let draft = model::parse_draft(&draft_text).map_err(|e| format!("MOE_DRAFT: {e}"))?;
-    let loaded = model::load(&args.model, args.model_id.as_deref())?;
+    let loaded = model::load(&args.model, args.model_id.as_deref(), &args.backend)?;
     let engine_config = model::engine_config(&loaded, draft);
     let model::Loaded {
         backend, tokenizer, ..
@@ -88,7 +89,8 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.max_concurrent = engine_config.max_active;
     }
     let engine = Arc::new(
-        Engine::start(backend, engine_config)
+        backend
+            .start(engine_config)
             .map_err(|e| format!("cannot start the engine: {e}"))?,
     );
     let (host, port) = (config.host, config.port);

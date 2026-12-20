@@ -60,6 +60,11 @@ pub fn random_matrix(format: WeightFormat, rows: u32, cols: u32, seed: u64) -> P
                 .map(|_| 0.001 + 0.004 * rng.unit().abs())
                 .collect(),
         ),
+        // Scales of magnitude 2^-14 .. 2^-8 as the packer gives them.
+        Scale::E4m4 => ScaleData::E4m4 {
+            codes: (0..nblk).map(|_| rng.below(96) as u8).collect(),
+            base: 131 - 18,
+        },
     };
     PackedMatrix::pack(format, rows, cols, &codes, &scales)
         .expect("synthetic matrix has a valid shape")

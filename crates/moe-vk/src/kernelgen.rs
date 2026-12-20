@@ -393,6 +393,11 @@ int int_at(uint o, uint i) {
             "#define BLOCK_SCALE(sb, k) e8m0((W.w[(sb) + ((k) >> 2u)] >> (((k) & 3u) * 8u)) & 255u)\n",
         ),
         Scale::F32 => s.push_str("#define BLOCK_SCALE(sb, k) uintBitsToFloat(W.w[(sb) + (k)])\n"),
+        // Word `sb` holds the biased exponent of the tensor, the bytes follow.
+        Scale::E4m4 => s.push_str(
+            "#define SCALE_BYTE(sb, k) ((W.w[(sb) + 1u + ((k) >> 2u)] >> (((k) & 3u) * 8u)) & 255u)\n\
+             #define BLOCK_SCALE(sb, k) uintBitsToFloat(((W.w[(sb)] + (SCALE_BYTE(sb, k) >> 4u)) << 23u) | ((SCALE_BYTE(sb, k) & 15u) << 19u))\n",
+        ),
     }
     s
 }

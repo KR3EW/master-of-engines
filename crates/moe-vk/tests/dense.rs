@@ -78,12 +78,16 @@ fn run_dense(
     }
 }
 
-const FORMATS: [WeightFormat; 7] = [
+const FORMATS: [WeightFormat; 11] = [
     WeightFormat::FP8,
     WeightFormat::int(8),
     WeightFormat::int(6),
     WeightFormat::int(5),
     WeightFormat::int(4),
+    WeightFormat::int_e4m4(8),
+    WeightFormat::int_e4m4(6),
+    WeightFormat::int_e4m4(5),
+    WeightFormat::int_e4m4(4),
     WeightFormat::MXFP4,
     WeightFormat::BF16,
 ];

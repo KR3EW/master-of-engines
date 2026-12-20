@@ -654,6 +654,45 @@ pub fn effective_weights(
     codec::decode_tensor(&layout, &codes, &scales)
 }
 
+/// Packs one tensor of the checkpoint into `format` in memory, exactly as [`pack_checkpoint`]
+/// packs it: the code plane, the scale plane and the final layout (with the exponent offset of
+/// the integer formats). An engine that lays the planes out its own way (for example codes and
+/// scales of a row together) uses this instead of a cache file; the decoded values equal
+/// [`effective_weights`] value for value. Fails for [`PackFormat::Keep`] and for the formats a
+/// tensor cannot take (see [`effective_weights`]).
+pub fn pack_tensor_planes(
+    weight: &WeightView<'_>,
+    format: PackFormat,
+    search: ScaleSearch,
+) -> Result<(Vec<u8>, Vec<u8>, Layout)> {
+    let reject = |why: &str| {
+        Error::Recipe(format!(
+            "`{}` cannot be packed as {format}: {why}",
+            weight.name()
+        ))
+    };
+    match weight.format() {
+        WeightFormat::Bf16 | WeightFormat::F32 | WeightFormat::F16 => {
+            if format == PackFormat::Fp8E4m3 {
+                return Err(reject("the checkpoint has no FP8 block scales for it"));
+            }
+        }
+        WeightFormat::Bf16Fp8Grid { block } => {
+            if format == PackFormat::Fp8E4m3 && block != BLOCK {
+                return Err(reject("its FP8 scales do not cover 32 elements"));
+            }
+        }
+        _ => return Err(reject("its source format is never repacked")),
+    }
+    let layout = Layout::new(format, weight.shape())?;
+    let options = PackOptions {
+        measure: false,
+        ..PackOptions::default()
+    };
+    let (codes, scales, layout, _) = pack_planes(weight, layout, search, &options)?;
+    Ok((codes, scales, layout))
+}
+
 /// Code plane, scale plane, final layout and the error measures `(vs_stored, vs_normative)`.
 type PackedPlanes = (Vec<u8>, Vec<u8>, Layout, (ErrorStats, ErrorStats));
 

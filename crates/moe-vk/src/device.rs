@@ -54,6 +54,11 @@ pub struct DeviceConfig {
     pub budget_s: f64,
     /// Hard limit: a submission longer than this stops the run with an error.
     pub abort_s: f64,
+    /// Longest wait for a submission to finish, in seconds. A device that
+    /// does not finish in this time (a hang, or a reset by the driver's
+    /// watchdog) is marked lost: the run ends with an error instead of
+    /// waiting, and nothing is torn down on the device afterwards.
+    pub fence_timeout_s: f64,
 }
 
 impl Default for DeviceConfig {
@@ -68,6 +73,7 @@ impl Default for DeviceConfig {
             pipeline_cache_file: None,
             budget_s: 0.3,
             abort_s: 1.0,
+            fence_timeout_s: 20.0,
         }
     }
 }
@@ -159,6 +165,22 @@ pub struct CheckItem {
     pub ok: bool,
     /// What was found, and what is missing if not ok.
     pub detail: String,
+}
+
+/// One memory heap the device's buffers are allocated from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapState {
+    /// Index of the heap.
+    pub heap: u32,
+    /// Size the driver reports.
+    pub size: u64,
+    /// Whether the heap is device-local.
+    pub device_local: bool,
+    /// What this process may still allocate, if the driver reports it
+    /// (`VK_EXT_memory_budget`; includes what this process already holds).
+    pub budget: Option<u64>,
+    /// What this process uses, if the driver reports it.
+    pub usage: Option<u64>,
 }
 
 /// Largest buffer the engine ever creates (decision: below 4 GiB per buffer).
@@ -686,6 +708,9 @@ pub struct Gpu {
     fallback_type: Option<u32>,
     io_type: Option<u32>,
     fallbacks: u32,
+    pd: vk::PhysicalDevice,
+    memory_budget_ext: bool,
+    lost: bool,
     bufs: Vec<Option<Buf>>,
     pipes: Vec<vk::Pipeline>,
     pipe_keys: HashMap<String, PipelineId>,
@@ -721,6 +746,8 @@ impl Gpu {
                     mem_type,
                     fallback,
                     io_type,
+                    pd,
+                    memory_budget_ext,
                 ) = parts;
                 Ok(Gpu {
                     _entry: entry,
@@ -738,6 +765,9 @@ impl Gpu {
                     fallback_type: fallback,
                     io_type,
                     fallbacks: 0,
+                    pd,
+                    memory_budget_ext,
+                    lost: false,
                     bufs: Vec::new(),
                     pipes: Vec::new(),
                     pipe_keys: HashMap::new(),
@@ -769,6 +799,8 @@ impl Gpu {
         u32,
         Option<u32>,
         Option<u32>,
+        vk::PhysicalDevice,
+        bool,
     )> {
         // SAFETY: instance is valid.
         let pds = unsafe { instance.enumerate_physical_devices() }
@@ -867,6 +899,9 @@ impl Gpu {
             .max_by_key(|(i, t)| (heap_size(t), std::cmp::Reverse(*i)))
             .map(|(i, _)| i as u32);
 
+        let memory_budget_ext = dev_exts
+            .iter()
+            .any(|e| cstr(&e.extension_name) == "VK_EXT_memory_budget");
         let mut ext_names: Vec<*const c_char> = Vec::new();
         if dev_exts
             .iter()
@@ -956,8 +991,19 @@ impl Gpu {
             };
             match build() {
                 Ok((queue, pool, dsl, layout, dpool, pcache)) => Ok((
-                    device, queue, pool, dsl, layout, dpool, pcache, caps, mem_type, fallback,
+                    device,
+                    queue,
+                    pool,
+                    dsl,
+                    layout,
+                    dpool,
+                    pcache,
+                    caps,
+                    mem_type,
+                    fallback,
                     io_type,
+                    pd,
+                    memory_budget_ext,
                 )),
                 Err(e) => {
                     device.destroy_device(None);
@@ -987,6 +1033,66 @@ impl Gpu {
     /// Number of buffers that had to use the fallback memory type.
     pub fn fallback_allocations(&self) -> u32 {
         self.fallbacks
+    }
+
+    /// Bytes of all live buffers.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.bufs.iter().flatten().map(|b| b.size).sum()
+    }
+
+    /// Whether the device stopped answering (lost, or a submission did not
+    /// finish within [`DeviceConfig::fence_timeout_s`]). Nothing can run on
+    /// it any more.
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// Size, and where the driver reports them (`VK_EXT_memory_budget`),
+    /// budget and usage of the heaps the buffers of this device come from
+    /// (the memory types for device-side data and its fallback).
+    pub fn memory_heaps(&self) -> Vec<HeapState> {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.memory_budget_ext {
+            props = props.push_next(&mut budget);
+        }
+        // SAFETY: read-only query on the physical device this device was
+        // created from; the chained structure lives across the call.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.pd, &mut props)
+        };
+        let mem = props.memory_properties;
+        let has_budget = self.memory_budget_ext;
+        let mut heaps: Vec<u32> = Vec::new();
+        for t in std::iter::once(self.mem_type).chain(self.fallback_type) {
+            if let Some(ty) = mem.memory_types.get(t as usize)
+                && !heaps.contains(&ty.heap_index)
+            {
+                heaps.push(ty.heap_index);
+            }
+        }
+        heaps
+            .into_iter()
+            .map(|h| HeapState {
+                heap: h,
+                size: mem.memory_heaps[h as usize].size,
+                device_local: mem.memory_heaps[h as usize]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+                budget: has_budget.then(|| budget.heap_budget[h as usize]),
+                usage: has_budget.then(|| budget.heap_usage[h as usize]),
+            })
+            .collect()
+    }
+
+    /// Marks the device lost when a wait or a submission reports that it
+    /// stopped answering, and formats the error.
+    fn device_err(&mut self, what: &'static str, code: vk::Result) -> Error {
+        if matches!(code, vk::Result::ERROR_DEVICE_LOST | vk::Result::TIMEOUT) {
+            self.lost = true;
+        }
+        vk_err(what)(code)
     }
 
     /// Changes the per-submission limits (seconds).
@@ -1514,8 +1620,14 @@ impl Gpu {
             dispatches: rec.dispatches(),
             ..PassStats::default()
         };
+        if self.lost {
+            return Err(Error::Vk {
+                what: "run",
+                code: "the device was lost before".into(),
+            });
+        }
         let start = Instant::now();
-        const WAIT_NS: u64 = 120_000_000_000;
+        let wait_ns = (self.cfg.fence_timeout_s.max(0.001) * 1e9) as u64;
         // SAFETY: command buffers are fully recorded and not pending (the
         // previous run waited for all fences and reset them).
         unsafe {
@@ -1525,12 +1637,12 @@ impl Gpu {
                         let cbs = [*cb];
                         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
                         let t = Instant::now();
-                        self.device
-                            .queue_submit(self.queue, &si, *fence)
-                            .map_err(vk_err("queue submit"))?;
-                        self.device
-                            .wait_for_fences(&[*fence], true, WAIT_NS)
-                            .map_err(vk_err("wait for fence"))?;
+                        if let Err(e) = self.device.queue_submit(self.queue, &si, *fence) {
+                            return Err(self.device_err("queue submit", e));
+                        }
+                        if let Err(e) = self.device.wait_for_fences(&[*fence], true, wait_ns) {
+                            return Err(self.device_err("wait for fence", e));
+                        }
                         let s = t.elapsed().as_secs_f64();
                         self.device
                             .reset_fences(&[*fence])
@@ -1550,14 +1662,14 @@ impl Gpu {
                     for (cb, fence) in rec.cbs.iter().zip(&rec.fences) {
                         let cbs = [*cb];
                         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
-                        self.device
-                            .queue_submit(self.queue, &si, *fence)
-                            .map_err(vk_err("queue submit"))?;
+                        if let Err(e) = self.device.queue_submit(self.queue, &si, *fence) {
+                            return Err(self.device_err("queue submit", e));
+                        }
                     }
                     if !rec.fences.is_empty() {
-                        self.device
-                            .wait_for_fences(&rec.fences, true, WAIT_NS)
-                            .map_err(vk_err("wait for fences"))?;
+                        if let Err(e) = self.device.wait_for_fences(&rec.fences, true, wait_ns) {
+                            return Err(self.device_err("wait for fences", e));
+                        }
                         self.device
                             .reset_fences(&rec.fences)
                             .map_err(vk_err("reset fences"))?;
@@ -1590,6 +1702,11 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if self.lost {
+            // A device that stopped answering may still be running work that
+            // uses these objects: leave them to the process exit.
+            return;
+        }
         // SAFETY: orderly teardown of objects this struct owns; the device is
         // idle after wait_idle.
         unsafe {
