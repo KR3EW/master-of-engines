@@ -31,7 +31,8 @@ welcome. If you have read another engine's source closely, say so in your pull r
 ## No secrets, no private data
 
 Never commit API keys, tokens, passwords, private IP addresses, host names, user names or home directory paths.
-Benchmark submissions will come from the `moe bench` tool (planned), which is designed not to collect such data. Use
+Benchmark submissions come from the `moe-bench` tool, which is designed not to collect such data (see
+[docs/bench-privacy.md](docs/bench-privacy.md)). Use
 placeholders such as `<server-ip>` in documentation.
 
 ## Commits

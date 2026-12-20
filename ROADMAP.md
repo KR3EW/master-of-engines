@@ -21,15 +21,15 @@ from producing more than one token per pass.
 
 ## Milestones to 0.1.0
 
-| | Content | Done when |
-|---|---|---|
-| M1 | Foundations: checkpoint readers (safetensors, MXFP4 / FP8 / BF16), tokenizer and prompt format, model specification, CI, leaderboard schema | tests green; tokenizer matches the vendor library |
-| M2 | Reference: scalar forward pass, single-conversation state, sampler | a tiny model of the same architecture matches golden logits |
-| M3 | Device measurements: memory bandwidth, GPU kernel prototypes | numbers published, first GPU backend chosen |
-| M4 | GPU backend, tier `exact` | matches the reference within tolerance |
-| M5 | Tier `fast`: mixed-precision trunk with local cache and measured deviation, exact pre-sorted output head | deviation published, speed within the cost model |
-| M6 | Drafting: multi-token prediction with exact multi-row verification and state rollback, keyed sampling, cost gate, prompt lookup | faster than the fastest engine we can measure on the same device, same script, same night |
-| M7 | OpenAI-compatible server, `moe bench`, leaderboard page, release | **0.1.0** |
+| | Content | Done when | State |
+|---|---|---|---|
+| M1 | Foundations: checkpoint readers (safetensors, MXFP4 / FP8 / BF16), tokenizer and prompt format, model specification, CI, leaderboard schema | tests green; tokenizer matches the vendor library | done |
+| M2 | Reference: scalar forward pass, single-conversation state, sampler | a tiny model of the same architecture matches golden logits | done |
+| M3 | Device measurements: memory bandwidth, GPU kernel prototypes | numbers published, first GPU backend chosen | prototypes built, Vulkan chosen; no numbers published yet |
+| M4 | GPU backend, tier `exact` | matches the reference within tolerance | built; bit-equal to the kernel twins on macOS (MoltenVK) and on an AMD Radeon 8060S (RADV); with the published weights on the Radeon every discrete decision equals the scalar reference; no speed numbers published |
+| M5 | Tier `fast`: mixed-precision trunk with local cache and measured deviation, exact pre-sorted output head | deviation published, speed within the cost model | recipes, pack cache and the presorted head built; deviation on the real model not published yet |
+| M6 | Drafting: multi-token prediction with exact multi-row verification and state rollback, keyed sampling, cost gate, prompt lookup | faster than the fastest engine we can measure on the same device, same script, same night, compared on English tasks | built and tested on the tiny test models; no numbers from the device published |
+| M7 | OpenAI-compatible server, `moe-bench`, leaderboard page, release | **0.1.0** | server, `moe-bench` and the page built; no release |
 
 First model: Mistral 5 Nano. First device class: AMD Strix Halo, 128 GB.
 
@@ -55,6 +55,10 @@ First model: Mistral 5 Nano. First device class: AMD Strix Halo, 128 GB.
 
 ## Leaderboard
 
-Results are JSON files produced by `moe bench`, submitted by pull request and shown on a page built from this
+Results are JSON files produced by `moe-bench`, submitted by pull request and shown on a page built from this
 repository. A result counts as *confirmed* only after independent reproduction by other accounts on the same hardware
-class. Accuracy is a mandatory field. Details will be documented in `docs/` as the tool takes shape.
+class. Accuracy is a mandatory field. Rankings use English tasks, so that numbers compare with those of other
+engines; the same tasks in German are measured as an additional series. Next to each speed the page shows the
+bandwidth bound of the device and the best known value. Details: [docs/methodology.md](docs/methodology.md) and
+[leaderboard/README.md](leaderboard/README.md). The data formats behind it, model card and device profile, are in
+[docs/formats/](docs/formats/).
