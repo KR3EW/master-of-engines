@@ -1,0 +1,737 @@
+//! Runs scenarios against one endpoint, or against several endpoints in alternation.
+
+use std::collections::BTreeMap;
+use std::sync::Barrier;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::client::{
+    Health, Outcome, RequestOptions, StreamTiming, Target, chat_body, stream_chat, wait_until_idle,
+};
+use crate::stats::{Summary, median, percentile, summarise};
+use crate::suite::{Corpus, Kind, ScenarioDef, Suite};
+
+/// Settings of a session that are not part of the suite definition.
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    /// Counted runs per scenario.
+    pub runs: u32,
+    /// Warm-up runs per scenario.
+    pub warmup_runs: u32,
+    /// Time limit per request.
+    pub timeout: Duration,
+    /// How long to wait for a busy endpoint before a run starts anyway.
+    pub idle_wait: Duration,
+    /// Characters per token used to size the prompts.
+    pub chars_per_token: f64,
+    /// Print one progress line per run to standard error.
+    pub progress: bool,
+}
+
+/// One run of one scenario.
+#[derive(Debug, Clone)]
+pub struct RunRecord {
+    /// True if the run counts (complete, key metric present).
+    pub ok: bool,
+    /// How the request ended (worst outcome for runs with several requests).
+    pub outcome: String,
+    /// Everything measured in this run, by metric name.
+    pub metrics: BTreeMap<String, f64>,
+    /// Remarks such as `no-usage` or `foreign-load-at-start`.
+    pub flags: Vec<String>,
+}
+
+/// All runs of one scenario for one endpoint.
+#[derive(Debug, Clone)]
+pub struct ScenarioResult {
+    /// The scenario.
+    pub def: ScenarioDef,
+    /// Warm-up runs (not counted).
+    pub warmup: Vec<RunRecord>,
+    /// Counted runs that succeeded, in order.
+    pub runs: Vec<RunRecord>,
+    /// Attempts that failed and were repeated or given up.
+    pub failed: Vec<RunRecord>,
+}
+
+impl ScenarioResult {
+    /// Summary per metric over the counted runs.
+    #[must_use]
+    pub fn summaries(&self, suite: &Suite) -> BTreeMap<String, Summary> {
+        let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for run in &self.runs {
+            for (name, value) in &run.metrics {
+                values.entry(name.clone()).or_default().push(*value);
+            }
+        }
+        values
+            .into_iter()
+            .filter(|(_, runs)| runs.len() == self.runs.len())
+            .map(|(name, runs)| {
+                (
+                    name,
+                    summarise(&runs, suite.noisy_cv_pct, suite.outlier_pct),
+                )
+            })
+            .collect()
+    }
+
+    /// For agent scenarios: the cold read of the long system text, taken from the first
+    /// warm-up request. `(seconds to the first token, prompt tokens per second)`.
+    #[must_use]
+    pub fn cold_read(&self) -> Option<(f64, Option<f64>)> {
+        if self.def.kind != Kind::Agent {
+            return None;
+        }
+        let first = self.warmup.first().filter(|record| record.ok)?;
+        let seconds = first.metrics.get("ttft_ms")? / 1000.0;
+        Some((seconds, first.metrics.get("prefill_tok_s").copied()))
+    }
+
+    /// `ok`, `incomplete` (fewer counted runs than asked for) or `failed` (none).
+    #[must_use]
+    pub fn status(&self, wanted_runs: u32) -> &'static str {
+        if self.runs.is_empty() {
+            "failed"
+        } else if self.runs.len() < wanted_runs as usize {
+            "incomplete"
+        } else {
+            "ok"
+        }
+    }
+}
+
+/// Unit of a metric, derived from its name.
+#[must_use]
+pub fn unit_of(metric: &str) -> &'static str {
+    if metric.ends_with("_tok_s") {
+        "tok/s"
+    } else if metric.ends_with("_ms") {
+        "ms"
+    } else if metric.ends_with("_pct") {
+        "%"
+    } else if metric.ends_with("_tokens") {
+        "tokens"
+    } else if metric.ends_with("_s") {
+        "s"
+    } else {
+        ""
+    }
+}
+
+/// True if a larger value of the metric is the better one.
+#[must_use]
+pub fn higher_is_better(metric: &str) -> bool {
+    metric.ends_with("_tok_s") || metric.ends_with("_pct")
+}
+
+/// One endpoint with everything a session needs to remember about it.
+#[derive(Debug)]
+pub struct Session<'a> {
+    /// Name shown in tables and reports (never the address).
+    pub label: String,
+    /// The endpoint.
+    pub target: Target,
+    suite: &'a Suite,
+    corpus: &'a Corpus,
+    config: &'a RunConfig,
+    session_id: String,
+    counter: u32,
+    /// Runs that failed, over the whole session.
+    pub aborted_runs: u32,
+    /// True if the health route ever reported foreign work right before a run.
+    pub foreign_load_seen: bool,
+    /// Last state of the health route.
+    pub last_health: Health,
+    /// Characters per token used to size prompts (nominal, or measured by `calibrate`).
+    pub chars_per_token: f64,
+    /// Prompt tokens that surround the handbook part (template, instruction), if calibrated.
+    pub overhead_tokens: f64,
+    /// True after a successful calibration.
+    pub calibrated: bool,
+}
+
+impl<'a> Session<'a> {
+    /// Creates a session. `session_id` goes into the request identifiers only.
+    #[must_use]
+    pub fn new(
+        label: &str,
+        target: Target,
+        suite: &'a Suite,
+        corpus: &'a Corpus,
+        config: &'a RunConfig,
+        session_id: &str,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            target,
+            suite,
+            corpus,
+            config,
+            session_id: session_id.to_owned(),
+            counter: 0,
+            aborted_runs: 0,
+            foreign_load_seen: false,
+            last_health: Health::Unknown,
+            chars_per_token: config.chars_per_token,
+            overhead_tokens: 0.0,
+            calibrated: false,
+        }
+    }
+
+    fn sized_slice(&self, tokens: u64, rotation: usize) -> String {
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let net = (tokens as f64 - self.overhead_tokens).max(1.0).round() as u64;
+        self.corpus.slice(net, self.chars_per_token, rotation)
+    }
+
+    /// Measures how many characters of the handbook make one prompt token on this endpoint,
+    /// and how many tokens surround the handbook part, with two one-token requests of
+    /// different size. Afterwards prompts hit their nominal token count closely. Returns
+    /// false (and changes nothing) if the endpoint reports no token counts.
+    pub fn calibrate(&mut self) -> bool {
+        let Some(def) = self
+            .suite
+            .scenarios
+            .iter()
+            .find(|def| def.kind == Kind::Prefill)
+            .cloned()
+        else {
+            return false;
+        };
+        // Both requests start at the same place of the handbook, so the difference between
+        // them is a known stretch of text. The stretch is long, because the number of
+        // characters per token varies from passage to passage.
+        let mut points = Vec::new();
+        for nominal in [1024_u64, 8192] {
+            let (options, nonce) = self.next_request("calibrate");
+            let sized = ScenarioDef {
+                prompt_tokens: nominal,
+                ..def.clone()
+            };
+            let messages = self.handbook_prompt(&sized, &nonce, "prefill", 0);
+            let timing = self.send(&messages, &sized, 1, &options);
+            let Some(usage) = timing.usage.filter(|_| timing.is_complete()) else {
+                return false;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            points.push((
+                nominal as f64 * self.chars_per_token,
+                usage.prompt_tokens as f64,
+            ));
+        }
+        let (small, large) = (points[0], points[1]);
+        if large.1 <= small.1 {
+            return false;
+        }
+        let chars_per_token = (large.0 - small.0) / (large.1 - small.1);
+        if !(0.5..=20.0).contains(&chars_per_token) {
+            return false;
+        }
+        self.overhead_tokens = (small.1 - small.0 / chars_per_token).max(0.0);
+        self.chars_per_token = chars_per_token;
+        self.calibrated = true;
+        true
+    }
+
+    fn next_request(&mut self, scenario: &str) -> (RequestOptions, String) {
+        self.counter += 1;
+        let id = format!(
+            "moe-bench-{}-{}-{}",
+            self.session_id, scenario, self.counter
+        );
+        let options = RequestOptions {
+            request_id: id,
+            timeout: self.config.timeout,
+            abort_after_chunks: None,
+        };
+        // The nonce stands at the very start of the prompt, so no prefix cache can match.
+        (
+            options,
+            format!("[run {}-{}] ", self.session_id, self.counter),
+        )
+    }
+
+    fn sampling(&self, def: &ScenarioDef) -> Map<String, Value> {
+        self.suite
+            .sampling
+            .get(&def.sampling)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn send(
+        &self,
+        messages: &[Value],
+        def: &ScenarioDef,
+        max_tokens: u64,
+        options: &RequestOptions,
+    ) -> StreamTiming {
+        let body = chat_body(
+            &self.target,
+            messages,
+            max_tokens,
+            &self.sampling(def),
+            self.suite.seed,
+        );
+        stream_chat(&self.target, &body, options)
+    }
+
+    fn handbook_prompt(
+        &self,
+        def: &ScenarioDef,
+        nonce: &str,
+        task: &str,
+        rotation: usize,
+    ) -> Vec<Value> {
+        let part = self.sized_slice(def.prompt_tokens, rotation);
+        vec![
+            // The nonce is the very first text of the conversation: no prefix cache can match.
+            json!({"role": "system", "content": format!("{nonce}{}", self.corpus.task("system_short"))}),
+            json!({"role": "user", "content": format!("{part}\n\n{}", self.corpus.task(task))}),
+        ]
+    }
+
+    /// Runs the scenario once. `round` numbers the requests of one scenario, warm-up
+    /// included; agent scenarios read their system text cold only in round 0.
+    pub fn run_once(&mut self, def: &ScenarioDef, round: u32) -> RunRecord {
+        let mut flags = Vec::new();
+        self.last_health = wait_until_idle(&self.target, self.config.idle_wait);
+        if matches!(self.last_health, Health::Busy(_)) {
+            self.foreign_load_seen = true;
+            flags.push("foreign-load-at-start".to_owned());
+        }
+        let mut record = match def.kind {
+            Kind::Decode => self.single(def, "decode", def.max_tokens),
+            Kind::Prefill => self.single(def, "prefill", def.max_tokens),
+            Kind::Ttft => self.single(def, "ttft", def.max_tokens),
+            Kind::Agent => self.agent(def, round),
+            Kind::Followup => self.followup(def),
+            Kind::Parallel => self.parallel(def),
+            Kind::Abort => self.abort(def),
+        };
+        record.flags.splice(0..0, flags);
+        record.ok = record.ok && record.metrics.contains_key(def.kind.key_metric());
+        if !record.ok {
+            self.aborted_runs += 1;
+        }
+        if self.config.progress {
+            let key = def.kind.key_metric();
+            let value = record
+                .metrics
+                .get(key)
+                .map_or("-".to_owned(), |value| format!("{value:.2}"));
+            eprintln!(
+                "  {:<8} {:<16} {} {} {} {}",
+                self.label,
+                def.id,
+                record.outcome,
+                value,
+                unit_of(key),
+                record.flags.join(",")
+            );
+        }
+        record
+    }
+
+    fn single(&mut self, def: &ScenarioDef, task: &str, max_tokens: u64) -> RunRecord {
+        let (options, nonce) = self.next_request(&def.id);
+        let messages = self.handbook_prompt(def, &nonce, task, self.counter as usize);
+        let timing = self.send(&messages, def, max_tokens, &options);
+        let mut record = record_of(&timing, max_tokens);
+        // The prompt is sized by characters. If the endpoint counts far more or fewer tokens
+        // than the scenario names, say so (and see `calibrate`).
+        #[allow(clippy::cast_precision_loss)]
+        if let Some(usage) = timing.usage
+            && def.prompt_tokens > 0
+            && (usage.prompt_tokens as f64 / def.prompt_tokens as f64 - 1.0).abs() > 0.10
+        {
+            record.flags.push("prompt-size-off".to_owned());
+        }
+        record
+    }
+
+    fn agent(&mut self, def: &ScenarioDef, round: u32) -> RunRecord {
+        let (options, _) = self.next_request(&def.id);
+        // One nonce per scenario and session: the warm-up reads the handbook cold, the
+        // counted runs find it in the endpoint's prefix cache, as in everyday agent use.
+        let system = format!(
+            "[session {}-{}] {}",
+            self.session_id,
+            def.id,
+            self.corpus.system_text()
+        );
+        let task = self.corpus.task(def.task.as_deref().unwrap_or("prose"));
+        let messages = vec![
+            json!({"role": "system", "content": system}),
+            json!({"role": "user", "content": format!("{task} (request {round})")}),
+        ];
+        let timing = self.send(&messages, def, def.max_tokens, &options);
+        let mut record = record_of(&timing, def.max_tokens);
+        // Only the first request of the scenario reads the handbook cold. Later requests
+        // find it cached, so their reading rate gets a name of its own.
+        if round > 0
+            && let Some(rate) = record.metrics.remove("prefill_tok_s")
+        {
+            record
+                .metrics
+                .insert("cached_prefill_tok_s".to_owned(), rate);
+        }
+        record
+    }
+
+    fn followup(&mut self, def: &ScenarioDef) -> RunRecord {
+        let turns = def.turns.unwrap_or(4).max(2);
+        let questions = self.corpus.followups();
+        let (_, nonce) = self.next_request(&def.id);
+        let part = self.sized_slice(def.prompt_tokens, self.counter as usize);
+        let mut messages = vec![json!({"role": "system", "content": format!("{nonce}{part}")})];
+        let mut record = RunRecord {
+            ok: true,
+            outcome: "complete".into(),
+            metrics: BTreeMap::new(),
+            flags: vec![],
+        };
+        let (mut ttfts, mut rates, mut shares) = (Vec::new(), Vec::new(), Vec::new());
+        for turn in 0..turns {
+            let question = questions
+                .get(turn % questions.len().max(1))
+                .copied()
+                .unwrap_or("Continue.");
+            messages.push(json!({"role": "user", "content": question}));
+            let (options, _) = self.next_request(&def.id);
+            let timing = self.send(&messages, def, def.max_tokens, &options);
+            if !timing.is_complete() {
+                record.ok = false;
+                record.outcome = timing.outcome.label();
+                return record;
+            }
+            let Some(ttft) = timing.first_token_s() else {
+                record.ok = false;
+                record.outcome = "no-token".into();
+                return record;
+            };
+            if turn == 0 {
+                record.metrics.insert("first_ttft_ms".into(), ttft * 1000.0);
+            } else {
+                ttfts.push(ttft * 1000.0);
+                if let Some(rate) = timing.prefill_tok_s() {
+                    rates.push(rate);
+                }
+                if let Some(usage) = timing.usage
+                    && let Some(cached) = usage.cached_tokens
+                    && usage.prompt_tokens > 0
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    shares.push(cached as f64 / usage.prompt_tokens as f64 * 100.0);
+                }
+            }
+            if timing.usage.is_none() && !record.flags.iter().any(|flag| flag == "no-usage") {
+                record.flags.push("no-usage".into());
+            }
+            let answer = if timing.text.is_empty() {
+                ".".to_owned()
+            } else {
+                timing.text
+            };
+            messages.push(json!({"role": "assistant", "content": answer}));
+        }
+        record
+            .metrics
+            .insert("followup_ttft_ms".into(), median(&ttfts));
+        if rates.len() == ttfts.len() {
+            record
+                .metrics
+                .insert("followup_prefill_tok_s".into(), median(&rates));
+        }
+        if shares.len() == ttfts.len() {
+            record
+                .metrics
+                .insert("cached_share_pct".into(), median(&shares));
+        } else {
+            record.flags.push("no-cache-info".into());
+        }
+        record
+    }
+
+    fn parallel(&mut self, def: &ScenarioDef) -> RunRecord {
+        let count = def.parallel.unwrap_or(4).max(1);
+        let mut jobs = Vec::with_capacity(count);
+        for index in 0..count {
+            let (options, nonce) = self.next_request(&def.id);
+            let messages =
+                self.handbook_prompt(def, &nonce, "parallel", self.counter as usize + index);
+            let body = chat_body(
+                &self.target,
+                &messages,
+                def.max_tokens,
+                &self.sampling(def),
+                self.suite.seed,
+            );
+            jobs.push((options, body));
+        }
+        let barrier = Barrier::new(count);
+        let epoch = Instant::now();
+        let target = &self.target;
+        let results: Vec<(f64, StreamTiming)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|(options, body)| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let started = epoch.elapsed().as_secs_f64();
+                        (started, stream_chat(target, body, options))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+        let mut record = RunRecord {
+            ok: true,
+            outcome: "complete".into(),
+            metrics: BTreeMap::new(),
+            flags: vec![],
+        };
+        if results.len() != count {
+            record.ok = false;
+            record.outcome = "thread-failed".into();
+            return record;
+        }
+        if let Some((_, bad)) = results.iter().find(|(_, timing)| !timing.is_complete()) {
+            record.ok = false;
+            record.outcome = bad.outcome.label();
+            return record;
+        }
+        let ttfts: Vec<f64> = results
+            .iter()
+            .filter_map(|(_, timing)| timing.first_token_s())
+            .map(|s| s * 1000.0)
+            .collect();
+        let rates: Vec<f64> = results
+            .iter()
+            .filter_map(|(_, timing)| timing.decode_tok_s())
+            .collect();
+        let tokens: u64 = results
+            .iter()
+            .filter_map(|(_, timing)| timing.usage)
+            .map(|u| u.completion_tokens)
+            .sum();
+        let first_start = results
+            .iter()
+            .map(|(start, _)| *start)
+            .fold(f64::INFINITY, f64::min);
+        let last_end = results
+            .iter()
+            .filter_map(|(start, timing)| timing.last_token_s.map(|last| start + last))
+            .fold(0.0, f64::max);
+        if ttfts.len() == count {
+            record
+                .metrics
+                .insert("ttft_p95_ms".into(), percentile(&ttfts, 95.0));
+            record
+                .metrics
+                .insert("ttft_median_ms".into(), median(&ttfts));
+        }
+        if rates.len() == count && last_end > first_start {
+            #[allow(clippy::cast_precision_loss)]
+            record.metrics.insert(
+                "total_tok_s".into(),
+                tokens as f64 / (last_end - first_start),
+            );
+            record.metrics.insert("stream_tok_s".into(), median(&rates));
+        } else {
+            record.flags.push("no-usage".into());
+        }
+        record
+    }
+
+    fn abort(&mut self, def: &ScenarioDef) -> RunRecord {
+        let (mut options, nonce) = self.next_request(&def.id);
+        options.abort_after_chunks = Some(def.abort_after_chunks.unwrap_or(32));
+        let messages = self.handbook_prompt(def, &nonce, "abort", self.counter as usize);
+        let aborted = self.send(&messages, def, def.max_tokens, &options);
+        let mut record = RunRecord {
+            ok: true,
+            outcome: "complete".into(),
+            metrics: BTreeMap::new(),
+            flags: vec![],
+        };
+        if aborted.outcome != Outcome::Aborted {
+            record.ok = false;
+            record.outcome = format!("abort-{}", aborted.outcome.label());
+            return record;
+        }
+        record
+            .metrics
+            .insert("abort_after_s".into(), aborted.total_s);
+        let (options, nonce) = self.next_request(&def.id);
+        let messages = vec![
+            json!({"role": "user", "content": format!("{nonce}{}", self.corpus.task("after_abort"))}),
+        ];
+        let next = self.send(&messages, def, 8, &options);
+        match (next.is_complete(), next.first_token_s()) {
+            (true, Some(ttft)) => {
+                record
+                    .metrics
+                    .insert("recover_ttft_ms".into(), ttft * 1000.0);
+            }
+            _ => {
+                record.ok = false;
+                record.outcome = format!("after-abort-{}", next.outcome.label());
+            }
+        }
+        record
+    }
+}
+
+impl Session<'_> {
+    /// The deterministic run: fixed prompt plus challenge, greedy sampling, fixed seed. The
+    /// request is sent twice to see whether the endpoint repeats itself.
+    pub fn determinism(&mut self, challenge: &str) -> crate::report::Determinism {
+        let def = self.suite.determinism.clone();
+        let part = self.sized_slice(def.prompt_tokens, 0);
+        let task = self
+            .corpus
+            .task("determinism")
+            .replace("{challenge}", challenge);
+        let messages = vec![
+            json!({"role": "system", "content": self.corpus.task("system_short")}),
+            json!({"role": "user", "content": format!("{part}\n\n{task}")}),
+        ];
+        let sampling = self
+            .suite
+            .sampling
+            .get("greedy")
+            .cloned()
+            .unwrap_or_default();
+        let body = chat_body(
+            &self.target,
+            &messages,
+            def.max_tokens,
+            &sampling,
+            self.suite.seed,
+        );
+        let (options, _) = self.next_request("determinism");
+        let first = stream_chat(&self.target, &body, &options);
+        let (options, _) = self.next_request("determinism");
+        let second = stream_chat(&self.target, &body, &options);
+        let outcome = if first.is_complete() {
+            second.outcome.label()
+        } else {
+            first.outcome.label()
+        };
+        crate::report::Determinism {
+            prompt_id: def.prompt_id,
+            seed: self.suite.seed,
+            completion_tokens: first.usage.map(|usage| usage.completion_tokens),
+            text_sha256: crate::report::sha256_hex(first.text.as_bytes()),
+            repeatable: first.is_complete() && second.is_complete() && first.text == second.text,
+            token_ids: first.token_ids,
+            outcome,
+        }
+    }
+}
+
+/// Turns one stream into a run record with the common metrics.
+#[must_use]
+pub fn record_of(timing: &StreamTiming, max_tokens: u64) -> RunRecord {
+    let mut metrics = BTreeMap::new();
+    let mut flags = Vec::new();
+    if let Some(ttft) = timing.first_token_s() {
+        metrics.insert("ttft_ms".to_owned(), ttft * 1000.0);
+    }
+    if let Some(first) = timing.first_reasoning_s {
+        metrics.insert("ttft_reasoning_ms".to_owned(), first * 1000.0);
+    }
+    if let Some(first) = timing.first_content_s {
+        metrics.insert("ttft_content_ms".to_owned(), first * 1000.0);
+    }
+    metrics.insert("total_s".to_owned(), timing.total_s);
+    match timing.usage {
+        Some(usage) => {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                metrics.insert("prompt_tokens".to_owned(), usage.prompt_tokens as f64);
+                metrics.insert(
+                    "completion_tokens".to_owned(),
+                    usage.completion_tokens as f64,
+                );
+                if let Some(cached) = usage.cached_tokens {
+                    metrics.insert("cached_tokens".to_owned(), cached as f64);
+                }
+            }
+            if usage.completion_tokens < max_tokens {
+                flags.push("short-output".to_owned());
+            }
+        }
+        None => flags.push("no-usage".to_owned()),
+    }
+    if let Some(rate) = timing.decode_tok_s() {
+        metrics.insert("decode_tok_s".to_owned(), rate);
+    }
+    if let Some(rate) = timing.prefill_tok_s() {
+        metrics.insert("prefill_tok_s".to_owned(), rate);
+    }
+    RunRecord {
+        ok: timing.is_complete(),
+        outcome: timing.outcome.label(),
+        metrics,
+        flags,
+    }
+}
+
+/// Runs every scenario on every session, alternating between the sessions run by run
+/// (A B A B ...), so that drift and disturbances hit all of them alike. With one session
+/// this is the ordinary sequence: warm-up, then the counted runs.
+///
+/// A failed run is repeated once; the failure is kept and counted.
+pub fn run_interleaved(
+    sessions: &mut [Session<'_>],
+    scenarios: &[ScenarioDef],
+    config: &RunConfig,
+) -> Vec<Vec<ScenarioResult>> {
+    let mut all: Vec<Vec<ScenarioResult>> = sessions.iter().map(|_| Vec::new()).collect();
+    for def in scenarios {
+        let mut results: Vec<ScenarioResult> = sessions
+            .iter()
+            .map(|_| ScenarioResult {
+                def: def.clone(),
+                warmup: vec![],
+                runs: vec![],
+                failed: vec![],
+            })
+            .collect();
+        for round in 0..config.warmup_runs {
+            for (session, result) in sessions.iter_mut().zip(&mut results) {
+                result.warmup.push(session.run_once(def, round));
+            }
+        }
+        for round in 0..config.runs {
+            for (session, result) in sessions.iter_mut().zip(&mut results) {
+                let mut record = session.run_once(def, config.warmup_runs + round);
+                if !record.ok {
+                    result.failed.push(record);
+                    record = session.run_once(def, config.warmup_runs + round);
+                }
+                if record.ok {
+                    result.runs.push(record);
+                } else {
+                    result.failed.push(record);
+                }
+            }
+        }
+        for (list, result) in all.iter_mut().zip(results) {
+            list.push(result);
+        }
+    }
+    all
+}

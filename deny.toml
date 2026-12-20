@@ -1,0 +1,80 @@
+# cargo-deny configuration. Run locally with: cargo deny check
+#
+# The project is written from scratch and keeps its dependency tree small. This file
+# turns three project rules into checks:
+#   1. Only permissive licenses (MIT, Apache-2.0, BSD, ISC, Unicode, Zlib).
+#   2. No dependency with a known security advisory, none that was yanked.
+#   3. No machine-learning, tokenizer or model-format libraries, and no bindings to
+#      other inference engines: that code is ours to write (clean-room policy).
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+# Add an entry only with a reason and a date to look at it again.
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Zlib",
+]
+confidence-threshold = 0.93
+# The list is a policy, not an inventory: it is fine if an allowed license is unused.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# The workspace crates are not published, but they are checked like any other crate.
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between the workspace's own unpublished crates need no version.
+allow-wildcard-paths = true
+# Not exhaustive. The rule is the clean-room policy in CONTRIBUTING.md; this list only
+# catches the obvious cases automatically.
+deny = [
+  { crate = "candle-core", reason = "clean room: no machine-learning frameworks" },
+  { crate = "candle-nn", reason = "clean room: no machine-learning frameworks" },
+  { crate = "candle-transformers", reason = "clean room: no machine-learning frameworks" },
+  { crate = "burn", reason = "clean room: no machine-learning frameworks" },
+  { crate = "burn-core", reason = "clean room: no machine-learning frameworks" },
+  { crate = "tch", reason = "clean room: no machine-learning frameworks" },
+  { crate = "ort", reason = "clean room: no machine-learning runtimes" },
+  { crate = "onnxruntime", reason = "clean room: no machine-learning runtimes" },
+  { crate = "tract-core", reason = "clean room: no machine-learning runtimes" },
+  { crate = "rust-bert", reason = "clean room: no machine-learning frameworks" },
+  { crate = "mistralrs", reason = "clean room: no other inference engines" },
+  { crate = "mistralrs-core", reason = "clean room: no other inference engines" },
+  { crate = "kalosm", reason = "clean room: no other inference engines" },
+  { crate = "llm", reason = "clean room: no other inference engines" },
+  { crate = "llama_cpp", reason = "clean room: no bindings to other inference engines" },
+  { crate = "llama-cpp-2", reason = "clean room: no bindings to other inference engines" },
+  { crate = "llama-cpp-sys-2", reason = "clean room: no bindings to other inference engines" },
+  { crate = "llama_cpp_rs", reason = "clean room: no bindings to other inference engines" },
+  { crate = "ggml", reason = "clean room: no bindings to other inference engines" },
+  { crate = "tokenizers", reason = "clean room: the tokenizer is written here" },
+  { crate = "tiktoken-rs", reason = "clean room: the tokenizer is written here" },
+  { crate = "sentencepiece", reason = "clean room: the tokenizer is written here" },
+  { crate = "safetensors", reason = "clean room: checkpoint readers are written here" },
+  { crate = "gguf", reason = "clean room: checkpoint readers are written here" },
+  { crate = "gguf-rs", reason = "clean room: checkpoint readers are written here" },
+  { crate = "ggus", reason = "clean room: checkpoint readers are written here" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

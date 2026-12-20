@@ -1,0 +1,630 @@
+//! The cost gate: decides which proposed rows are worth computing.
+//!
+//! Model of a pass: `T(rows) = pass_base_s + rows * row_s`. A pass over the
+//! mandatory rows alone yields one token per conversation. A further row `k`
+//! yields a token with probability `P_k` (the probability that it is reached
+//! and accepted) and costs `row_s` (plus the cost of drafting it, if that
+//! cost is not spent yet). With `R` the tokens per second the pass is
+//! expected to deliver so far, row `k` pays off exactly if
+//!
+//! ```text
+//! P_k > cost_k * R
+//! ```
+//!
+//! Rows are added in descending order of `P_k`; every added row raises `R`,
+//! so the threshold tightens by itself with depth and with the number of
+//! active conversations. "No drafting when the acceptance rate is poor",
+//! "depth by confidence" and "no drafts above N conversations" are limit
+//! cases of this one rule.
+//!
+//! The gate learns acceptance per source and depth from every proposal,
+//! whether a row was spent on it or not: the next committed tokens show
+//! whether a proposed token would have been accepted. Learning therefore
+//! costs no rows and needs no probing phase.
+
+use std::collections::BinaryHeap;
+
+/// Number of depth buckets of the acceptance statistics; deeper tokens share
+/// the last bucket.
+pub const DEPTH_BUCKETS: usize = 16;
+
+/// Time model of a pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostTable {
+    /// Time of a pass that does not depend on the number of rows (dense
+    /// trunk, head, kernel launches), in seconds.
+    pub pass_base_s: f64,
+    /// Time per row (expert reads, per-row state), in seconds.
+    pub row_s: f64,
+}
+
+impl CostTable {
+    /// Planning values for one conversation of the reference model at
+    /// 240 GB/s: 53.2 tokens per second without drafts (18.8 ms per pass),
+    /// 4.13 ms per further row. Modelled, not measured.
+    pub const fn planning_baseline() -> Self {
+        Self {
+            pass_base_s: 0.014_667,
+            row_s: 0.004_13,
+        }
+    }
+
+    /// Planning value for one draft step of the model's own draft head.
+    pub const PLANNING_MODEL_DRAFT_STEP_S: f64 = 0.000_94;
+
+    /// Time of a pass over `rows` rows.
+    pub fn pass_seconds(&self, rows: usize) -> f64 {
+        self.pass_base_s + rows as f64 * self.row_s
+    }
+}
+
+impl Default for CostTable {
+    fn default() -> Self {
+        Self::planning_baseline()
+    }
+}
+
+/// Settings of the gate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateConfig {
+    /// Decay of the acceptance statistics per observation of a bucket
+    /// (0.98 is a window of about 50 observations).
+    pub decay: f64,
+    /// Weight of the starting assumption "the source's own estimate is
+    /// right", in observations.
+    pub prior_weight: f64,
+    /// A source with draft cost that the gate would not ask (or would ask
+    /// less deep) is asked one step deeper about every this many passes, so
+    /// that a source that got better is noticed. 0 turns this off. The only
+    /// price is that one draft step.
+    pub explore_every: u32,
+    /// Decay of the pass-time fit per observed pass.
+    pub cost_decay: f64,
+    /// Acceptance assumed for a source that has not been observed yet when
+    /// deciding how deep to ask it.
+    pub prior_accept: f64,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            decay: 0.98,
+            prior_weight: 2.0,
+            explore_every: 16,
+            cost_decay: 0.98,
+            prior_accept: 0.6,
+        }
+    }
+}
+
+/// A candidate row offered to [`Gate::select`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateCandidate {
+    /// Index of the candidate whose row precedes this one, or `None` if it
+    /// follows a mandatory row.
+    pub parent: Option<u32>,
+    /// Probability that the row is reached and its token accepted.
+    pub p_reach: f64,
+    /// Candidates that are not eligible are never selected.
+    pub eligible: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SourceState {
+    step_cost_s: f64,
+    trials: [f64; DEPTH_BUCKETS],
+    hits: [f64; DEPTH_BUCKETS],
+    claimed: [f64; DEPTH_BUCKETS],
+    asks: u64,
+}
+
+/// Learned acceptance of one source at one depth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcceptanceEstimate {
+    /// Weight of the observations behind the estimate.
+    pub weight: f64,
+    /// Observed acceptance rate (hits / trials); `prior_accept` without
+    /// observations.
+    pub rate: f64,
+    /// Factor applied to the probabilities the source claims.
+    pub calibration: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fit {
+    s0: f64,
+    s1: f64,
+    s2: f64,
+    t0: f64,
+    t1: f64,
+}
+
+/// The cost gate. One gate serves all conversations of a driver.
+#[derive(Debug, Clone)]
+pub struct Gate {
+    cfg: GateConfig,
+    cost: CostTable,
+    sources: Vec<SourceState>,
+    fit: Fit,
+    last_rate: f64,
+}
+
+#[derive(PartialEq)]
+struct HeapItem {
+    p: f64,
+    index: u32,
+}
+
+impl Eq for HeapItem {}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.p
+            .total_cmp(&other.p)
+            .then(other.index.cmp(&self.index))
+    }
+}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn bucket(depth: u32) -> usize {
+    (depth.max(1) as usize - 1).min(DEPTH_BUCKETS - 1)
+}
+
+impl Gate {
+    /// A gate with the given cost table and settings.
+    pub fn new(cost: CostTable, cfg: GateConfig) -> Self {
+        let mut gate = Self {
+            cfg,
+            cost,
+            sources: Vec::new(),
+            fit: Fit {
+                s0: 0.0,
+                s1: 0.0,
+                s2: 0.0,
+                t0: 0.0,
+                t1: 0.0,
+            },
+            last_rate: 0.0,
+        };
+        gate.set_cost_table(cost);
+        gate
+    }
+
+    /// Current cost table.
+    pub fn cost_table(&self) -> CostTable {
+        self.cost
+    }
+
+    /// Replaces the cost table (e.g. after a calibration at start-up). The
+    /// running fit restarts from the new values.
+    pub fn set_cost_table(&mut self, cost: CostTable) {
+        self.cost = cost;
+        // Two pseudo-observations (1 and 9 rows) that reproduce the table.
+        let (w, a, b) = (4.0, 1.0, 9.0);
+        let (ta, tb) = (cost.pass_seconds(1), cost.pass_seconds(9));
+        self.fit = Fit {
+            s0: 2.0 * w,
+            s1: w * (a + b),
+            s2: w * (a * a + b * b),
+            t0: w * (ta + tb),
+            t1: w * (a * ta + b * tb),
+        };
+    }
+
+    /// Registers a source and returns its index.
+    pub fn add_source(&mut self, step_cost_s: f64) -> usize {
+        self.sources.push(SourceState {
+            step_cost_s: sanitize_cost(step_cost_s),
+            trials: [0.0; DEPTH_BUCKETS],
+            hits: [0.0; DEPTH_BUCKETS],
+            claimed: [0.0; DEPTH_BUCKETS],
+            asks: 0,
+        });
+        self.sources.len() - 1
+    }
+
+    /// Sets the cost of one draft step of `source`.
+    pub fn set_step_cost(&mut self, source: usize, step_cost_s: f64) {
+        if let Some(s) = self.sources.get_mut(source) {
+            s.step_cost_s = sanitize_cost(step_cost_s);
+        }
+    }
+
+    /// Records that `source` reported `seconds` for a proposal of `steps`
+    /// tokens; the cost per step follows as a moving average.
+    pub fn observe_draft(&mut self, source: usize, steps: usize, seconds: f64) {
+        let Some(s) = self.sources.get_mut(source) else {
+            return;
+        };
+        if steps > 0 && seconds.is_finite() && seconds >= 0.0 {
+            s.step_cost_s += 0.1 * (seconds / steps as f64 - s.step_cost_s);
+        }
+    }
+
+    /// Cost of one draft step of `source`.
+    pub fn step_cost(&self, source: usize) -> f64 {
+        self.sources.get(source).map_or(0.0, |s| s.step_cost_s)
+    }
+
+    /// Tokens per second the last planned pass was expected to deliver.
+    pub fn expected_rate(&self) -> f64 {
+        self.last_rate
+    }
+
+    /// Records the measured time of a pass over `rows` rows and refits the
+    /// cost table (decayed least squares on `base + rows * row`).
+    pub fn observe_pass(&mut self, rows: usize, seconds: f64) {
+        if rows == 0 || !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let n = rows as f64;
+        let d = self.cfg.cost_decay.clamp(0.0, 1.0);
+        let f = &mut self.fit;
+        f.s0 = f.s0 * d + 1.0;
+        f.s1 = f.s1 * d + n;
+        f.s2 = f.s2 * d + n * n;
+        f.t0 = f.t0 * d + seconds;
+        f.t1 = f.t1 * d + n * seconds;
+        let det = f.s0 * f.s2 - f.s1 * f.s1;
+        // Without spread in the row counts only the level can be fitted.
+        if det > 1e-3 * f.s0 * f.s0 {
+            let row = (f.s0 * f.t1 - f.s1 * f.t0) / det;
+            if row.is_finite() && row > 0.0 {
+                self.cost.row_s = row;
+            }
+        }
+        let base = (f.t0 - self.cost.row_s * f.s1) / f.s0;
+        if base.is_finite() {
+            self.cost.pass_base_s = base.max(0.0);
+        }
+    }
+
+    /// Records whether a token proposed by `source` at `depth` with claimed
+    /// probability `claimed` was right, given that its predecessor was.
+    pub fn record(&mut self, source: usize, depth: u32, claimed: f64, hit: bool) {
+        let decay = self.cfg.decay.clamp(0.0, 1.0);
+        let Some(s) = self.sources.get_mut(source) else {
+            return;
+        };
+        let b = bucket(depth);
+        s.trials[b] = s.trials[b] * decay + 1.0;
+        s.hits[b] = s.hits[b] * decay + if hit { 1.0 } else { 0.0 };
+        s.claimed[b] = s.claimed[b] * decay + claimed.clamp(0.0, 1.0);
+    }
+
+    /// Probability that a token of `source` at `depth` is accepted, given
+    /// its predecessor was: the source's own claim, corrected by what was
+    /// observed for this source and depth. Depths with few observations
+    /// lean on the correction of the source as a whole.
+    pub fn p_accept(&self, source: usize, depth: u32, claimed: f64) -> f64 {
+        let claimed = if claimed.is_finite() {
+            claimed.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let Some(s) = self.sources.get(source) else {
+            return 0.0;
+        };
+        (claimed * self.calibration(s, bucket(depth))).clamp(0.0, 0.999)
+    }
+
+    fn calibration(&self, s: &SourceState, b: usize) -> f64 {
+        let w = self.cfg.prior_weight.max(1e-6);
+        let pool_h: f64 = s.hits.iter().sum();
+        let pool_c: f64 = s.claimed.iter().sum();
+        let pool = (pool_h + w) / (pool_c + w);
+        (s.hits[b] + w * pool) / (s.claimed[b] + w)
+    }
+
+    /// Learned acceptance of `source` at `depth`.
+    pub fn acceptance(&self, source: usize, depth: u32) -> Option<AcceptanceEstimate> {
+        let s = self.sources.get(source)?;
+        let b = bucket(depth);
+        let rate = if s.trials[b] > 0.0 {
+            s.hits[b] / s.trials[b]
+        } else {
+            self.cfg.prior_accept
+        };
+        Some(AcceptanceEstimate {
+            weight: s.trials[b],
+            rate,
+            calibration: self.calibration(s, b),
+        })
+    }
+
+    /// Typical probability of a token of `source` at `depth`, for deciding
+    /// how deep to ask before any proposal exists.
+    fn typical(&self, source: usize, depth: u32) -> f64 {
+        let Some(s) = self.sources.get(source) else {
+            return 0.0;
+        };
+        let b = bucket(depth);
+        let (pool_n, pool_c): (f64, f64) = (s.trials.iter().sum(), s.claimed.iter().sum());
+        let claimed = if s.trials[b] > 0.5 {
+            s.claimed[b] / s.trials[b]
+        } else if pool_n > 0.5 {
+            pool_c / pool_n
+        } else {
+            self.cfg.prior_accept
+        };
+        self.p_accept(source, depth, claimed)
+    }
+
+    /// How many tokens to ask `source` for, at most `max_depth`, when
+    /// `mandatory_rows` conversations are active. Free sources are always
+    /// asked for `max_depth` (the rows are decided later by
+    /// [`select`](Self::select)). For a source with draft cost, step `k` is
+    /// asked for while `P_k > (row_s + step_cost) * R`.
+    ///
+    /// `covered[k - 1]` is the probability that proposals which are already
+    /// there (from cheaper sources) reach depth `k`. If they reach every
+    /// depth the source would be asked for at least as likely as the source
+    /// itself, it is not asked: the cheaper stage has it covered.
+    pub fn draft_depth(
+        &mut self,
+        source: usize,
+        mandatory_rows: usize,
+        max_depth: usize,
+        covered: &[f64],
+    ) -> usize {
+        let Some(step) = self.sources.get(source).map(|s| s.step_cost_s) else {
+            return 0;
+        };
+        if step <= 0.0 || max_depth == 0 {
+            return max_depth;
+        }
+        let mut tokens = mandatory_rows.max(1) as f64;
+        let mut time = self.cost.pass_seconds(mandatory_rows.max(1));
+        let cost = self.cost.row_s + step;
+        let mut p = 1.0;
+        let mut depth = 0;
+        let mut adds = false;
+        for k in 1..=max_depth {
+            p *= self.typical(source, k as u32);
+            if p > cost * tokens / time {
+                tokens += p;
+                time += cost;
+                depth = k;
+                adds |= covered.get(k - 1).is_none_or(|&c| c < p);
+            } else {
+                break;
+            }
+        }
+        if !adds {
+            depth = 0;
+        }
+        // One exploring ask per `explore_every` passes, not per conversation.
+        let every = u64::from(self.cfg.explore_every) * mandatory_rows.max(1) as u64;
+        let s = &mut self.sources[source];
+        s.asks += 1;
+        if every > 0 && s.asks.is_multiple_of(every) {
+            depth = (depth + 1).min(max_depth);
+        }
+        depth
+    }
+
+    /// Chooses the candidates to compute in a pass that already contains
+    /// `mandatory_rows` rows and may contain `max_rows` rows in total.
+    /// Indices of the chosen candidates are appended to `out`, parents
+    /// before children.
+    pub fn select(
+        &mut self,
+        candidates: &[GateCandidate],
+        mandatory_rows: usize,
+        max_rows: usize,
+        out: &mut Vec<u32>,
+    ) {
+        let mut tokens = mandatory_rows.max(1) as f64;
+        let mut time = self.cost.pass_seconds(mandatory_rows.max(1));
+        let mut rows = mandatory_rows;
+        let mut heap = BinaryHeap::new();
+        for (i, c) in candidates.iter().enumerate() {
+            if c.parent.is_none() && c.eligible && c.p_reach.is_finite() {
+                heap.push(HeapItem {
+                    p: c.p_reach,
+                    index: i as u32,
+                });
+            }
+        }
+        while let Some(top) = heap.pop() {
+            if rows >= max_rows || top.p <= self.cost.row_s * tokens / time {
+                break;
+            }
+            out.push(top.index);
+            rows += 1;
+            tokens += top.p;
+            time += self.cost.row_s;
+            for (i, c) in candidates.iter().enumerate() {
+                if c.parent == Some(top.index) && c.eligible && c.p_reach.is_finite() {
+                    // A child is never more likely than its parent.
+                    heap.push(HeapItem {
+                        p: c.p_reach.min(top.p),
+                        index: i as u32,
+                    });
+                }
+            }
+        }
+        self.last_rate = tokens / time;
+    }
+}
+
+fn sanitize_cost(c: f64) -> f64 {
+    if c.is_finite() && c > 0.0 { c } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(ps: &[f64]) -> Vec<GateCandidate> {
+        let mut reach = 1.0;
+        ps.iter()
+            .enumerate()
+            .map(|(i, p)| {
+                reach *= p;
+                GateCandidate {
+                    parent: i.checked_sub(1).map(|x| x as u32),
+                    p_reach: reach,
+                    eligible: true,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn thresholds_match_planning_numbers() {
+        // First row without draft cost pays off above about 0.22.
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let mut out = Vec::new();
+        g.select(&chain(&[0.21]), 1, 16, &mut out);
+        assert!(out.is_empty());
+        g.select(&chain(&[0.23]), 1, 16, &mut out);
+        assert_eq!(out, vec![0]);
+        // With eight conversations the bar is at about 0.69.
+        out.clear();
+        g.select(&chain(&[0.65]), 8, 64, &mut out);
+        assert!(out.is_empty());
+        g.select(&chain(&[0.72]), 8, 64, &mut out);
+        assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn depth_grows_with_acceptance_and_respects_cap() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let mut depths = Vec::new();
+        for a in [0.3, 0.5, 0.7, 0.9, 0.97] {
+            let mut out = Vec::new();
+            g.select(&chain(&[a; 32]), 1, 64, &mut out);
+            depths.push(out.len());
+        }
+        assert!(depths.windows(2).all(|w| w[0] <= w[1]), "{depths:?}");
+        assert!(depths[0] <= 1 && depths[4] >= 8, "{depths:?}");
+        let mut out = Vec::new();
+        g.select(&chain(&[0.97; 32]), 1, 5, &mut out);
+        assert_eq!(out, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn tree_takes_second_branch_only_if_it_pays() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let cands = [
+            GateCandidate {
+                parent: None,
+                p_reach: 0.6,
+                eligible: true,
+            },
+            GateCandidate {
+                parent: None,
+                p_reach: 0.35,
+                eligible: true,
+            },
+            GateCandidate {
+                parent: None,
+                p_reach: 0.05,
+                eligible: true,
+            },
+            GateCandidate {
+                parent: Some(0),
+                p_reach: 0.5,
+                eligible: true,
+            },
+            GateCandidate {
+                parent: Some(1),
+                p_reach: 0.29,
+                eligible: false,
+            },
+        ];
+        let mut out = Vec::new();
+        g.select(&cands, 1, 16, &mut out);
+        assert_eq!(out, vec![0, 3, 1]);
+    }
+
+    #[test]
+    fn bad_source_is_shut_off_quickly_and_recovers() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let s = g.add_source(0.0);
+        assert!(g.p_accept(s, 1, 1.0) > 0.9);
+        for _ in 0..8 {
+            g.record(s, 1, 1.0, false);
+        }
+        assert!(g.p_accept(s, 1, 1.0) < 0.22);
+        for _ in 0..30 {
+            g.record(s, 1, 1.0, true);
+        }
+        assert!(g.p_accept(s, 1, 1.0) > 0.7);
+    }
+
+    #[test]
+    fn underconfident_source_is_corrected_upwards() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let s = g.add_source(0.0);
+        for i in 0..200 {
+            g.record(s, 1, 0.5, i % 10 != 0);
+        }
+        let p = g.p_accept(s, 1, 0.5);
+        assert!((0.8..0.97).contains(&p), "{p}");
+        // Unseen depths inherit the correction.
+        assert!(g.p_accept(s, 5, 0.5) > 0.8);
+    }
+
+    #[test]
+    fn cost_fit_follows_measurements() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        g.observe_pass(3, CostTable::planning_baseline().pass_seconds(3));
+        let c = g.cost_table();
+        assert!((c.row_s - 0.004_13).abs() < 1e-9 && (c.pass_base_s - 0.014_667).abs() < 1e-9);
+        for i in 0..600 {
+            let rows = 1 + i % 7;
+            g.observe_pass(rows, 0.020 + 0.005 * rows as f64);
+        }
+        let c = g.cost_table();
+        assert!(
+            (c.row_s - 0.005).abs() < 1e-4 && (c.pass_base_s - 0.020).abs() < 3e-4,
+            "{c:?}"
+        );
+        // Constant row count: only the level moves, nothing blows up.
+        for _ in 0..2000 {
+            g.observe_pass(1, 0.030);
+        }
+        let c = g.cost_table();
+        assert!(
+            (c.pass_seconds(1) - 0.030).abs() < 1e-4 && c.row_s > 0.0,
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn costly_source_is_asked_by_rate_and_explored() {
+        let cfg = GateConfig {
+            explore_every: 4,
+            ..GateConfig::default()
+        };
+        let mut g = Gate::new(CostTable::planning_baseline(), cfg);
+        let s = g.add_source(CostTable::PLANNING_MODEL_DRAFT_STEP_S);
+        for _ in 0..50 {
+            g.record(s, 1, 0.7, false);
+        }
+        let asked: Vec<usize> = (0..8).map(|_| g.draft_depth(s, 1, 8, &[])).collect();
+        assert_eq!(asked, vec![0, 0, 0, 1, 0, 0, 0, 1]);
+        for d in 1..=8 {
+            for _ in 0..100 {
+                g.record(s, d, 0.7, true);
+            }
+        }
+        assert!(g.draft_depth(s, 1, 8, &[]) >= 6);
+        assert!(
+            g.draft_depth(s, 1, 8, &[1.0; 3]) >= 6,
+            "covered only up to depth 3"
+        );
+        assert!(
+            g.draft_depth(s, 1, 8, &[1.0; 8]) <= 1,
+            "covered all the way"
+        );
+        assert!(g.draft_depth(s, 16, 8, &[]) <= 1);
+    }
+}

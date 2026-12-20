@@ -1,0 +1,84 @@
+name: Bug report
+description: Something in MoE crashes, gives wrong output or behaves differently from the documentation.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. A few things before you write:
+
+        - **Security problems do not belong here.** Use the private form under *Security → Report a vulnerability*.
+        - **Remove private data** from everything you paste: host names, IP addresses, user names, home-directory paths (write `/path/to/model` instead), tokens.
+        - Paste the few lines that show the problem, not a whole log.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The exact command and, if relevant, the request sent to the server. Replace paths and addresses with placeholders.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MoE version or commit
+      description: Output of `moe --version`, or the commit you built from.
+      placeholder: "0.1.0 or a commit hash"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Public repository name and revision of the checkpoint, and the SHA-256 of the file if you have it.
+      placeholder: "owner/model @ revision"
+    validations:
+      required: false
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware class and operating system
+      description: CPU or SoC model, memory size, GPU, operating system and driver version. No serial numbers, no host name.
+      placeholder: "AMD Strix Halo, 128 GB, Linux 6.x, Mesa 25.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Loading a model
+        - Tokenizer or prompt format
+        - Output is wrong or differs from the reference
+        - Speed
+        - Server (HTTP API)
+        - Benchmark tool
+        - Build or installation
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output
+      description: Error message or the shortest excerpt that shows the problem. Check it for private data first.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed host names, addresses, user names, home-directory paths and tokens from everything above.
+          required: true
+        - label: This is not a security problem.
+          required: true

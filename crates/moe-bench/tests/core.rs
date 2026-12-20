@@ -1,0 +1,299 @@
+//! The measurement core against the toy server: known timeline in, measured numbers out.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use moe_bench::client::{
+    Health, Outcome, RequestOptions, Target, chat_body, health, stream_chat, wait_until_idle,
+};
+use moe_bench::toy::{ToyConfig, ToyServer};
+use serde_json::{Map, json};
+
+/// Timing tests share the processor with each other when they run at the same time, and the
+/// toy server keeps its schedule by spinning. One at a time keeps them honest on small machines.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn target(server: &ToyServer) -> Target {
+    Target {
+        base_url: server.base_url(),
+        model: "toy".into(),
+        api_key: None,
+        extra_body: Map::new(),
+    }
+}
+
+fn options(id: &str) -> RequestOptions {
+    RequestOptions {
+        request_id: id.into(),
+        timeout: Duration::from_secs(20),
+        abort_after_chunks: None,
+    }
+}
+
+fn body(target: &Target, prompt: &str, max_tokens: u64) -> serde_json::Value {
+    chat_body(
+        target,
+        &[json!({"role": "user", "content": prompt})],
+        max_tokens,
+        &Map::new(),
+        7,
+    )
+}
+
+fn within(measured: f64, expected: f64, tolerance_pct: f64) -> bool {
+    (measured - expected).abs() / expected * 100.0 <= tolerance_pct
+}
+
+/// What the server really did for its most recent finished stream: (first token, last token)
+/// in seconds after the request was complete. A sleeping server thread can wake up late, so
+/// the measurement is compared with this and not only with the configured schedule.
+fn truth(server: &ToyServer) -> (f64, f64) {
+    *server
+        .stats
+        .timelines
+        .lock()
+        .expect("timelines")
+        .last()
+        .expect("one stream")
+}
+
+#[test]
+fn measures_ttft_and_decode_rate_within_a_few_percent() {
+    let _serial = serial();
+    let config = ToyConfig {
+        first_token_delay: Duration::from_millis(300),
+        tok_per_s: 100.0,
+        ..ToyConfig::default()
+    };
+    let server = ToyServer::start(config, 0).expect("toy server");
+    let target = target(&server);
+    let timing = stream_chat(
+        &target,
+        &body(&target, "one two three four", 101),
+        &options("t-1"),
+    );
+    assert_eq!(timing.outcome, Outcome::Complete);
+    let usage = timing.usage.expect("usage");
+    assert_eq!(usage.prompt_tokens, 4);
+    assert_eq!(usage.completion_tokens, 101);
+    let (true_first, true_last) = truth(&server);
+    let ttft = timing.first_token_s().expect("ttft");
+    assert!(ttft >= 0.300, "ttft {ttft} is below the configured delay");
+    assert!(
+        within(ttft, true_first, 5.0),
+        "ttft {ttft}, server sent at {true_first}"
+    );
+    let rate = timing.decode_tok_s().expect("rate");
+    let true_rate = 100.0 / (true_last - true_first);
+    assert!(
+        within(rate, true_rate, 3.0),
+        "rate {rate}, server did {true_rate}"
+    );
+    assert!(within(rate, 100.0, 10.0), "rate {rate}, configured 100");
+    assert!(timing.first_reasoning_s.is_none());
+    assert_eq!(timing.chunk_times_s.len(), 101);
+    assert!(timing.total_s >= timing.last_token_s.expect("last"));
+    assert_eq!(
+        server.stats.request_ids.lock().expect("ids").as_slice(),
+        ["t-1"]
+    );
+}
+
+#[test]
+fn separates_reasoning_and_content_and_measures_prefill() {
+    let _serial = serial();
+    let config = ToyConfig {
+        first_token_delay: Duration::from_millis(20),
+        prefill_tok_per_s: Some(2000.0),
+        tok_per_s: 200.0,
+        reasoning_tokens: 40,
+        ..ToyConfig::default()
+    };
+    let server = ToyServer::start(config, 0).expect("toy server");
+    let target = target(&server);
+    let prompt = vec!["word"; 800].join(" ");
+    let timing = stream_chat(&target, &body(&target, &prompt, 80), &options("t-2"));
+    assert_eq!(timing.outcome, Outcome::Complete);
+    // 800 tokens at 2000 tok/s = 0.4 s, plus 20 ms fixed delay.
+    let (true_first, true_last) = truth(&server);
+    let first_reasoning = timing.first_reasoning_s.expect("reasoning");
+    assert!(first_reasoning >= 0.420, "{first_reasoning}");
+    assert!(
+        within(first_reasoning, true_first, 5.0),
+        "{first_reasoning} vs {true_first}"
+    );
+    // 40 reasoning tokens at 200 tok/s: the content starts 0.2 s after the reasoning.
+    let first_content = timing.first_content_s.expect("content");
+    let gap = first_content - first_reasoning;
+    assert!(within(gap, 0.200, 12.0), "gap {gap}");
+    let prefill = timing.prefill_tok_s().expect("prefill");
+    assert!(within(prefill, 800.0 / true_first, 5.0), "{prefill}");
+    assert_eq!(timing.usage.expect("usage").reasoning_tokens, Some(40));
+    let rate = timing.decode_tok_s().expect("rate");
+    assert!(
+        within(rate, 79.0 / (true_last - true_first), 3.0),
+        "rate {rate}"
+    );
+}
+
+#[test]
+fn missing_usage_gives_no_rate_instead_of_an_estimate() {
+    let _serial = serial();
+    let config = ToyConfig {
+        with_usage: false,
+        ..ToyConfig::default()
+    };
+    let server = ToyServer::start(config, 0).expect("toy server");
+    let target = target(&server);
+    let timing = stream_chat(&target, &body(&target, "a b c", 20), &options("t-3"));
+    assert_eq!(timing.outcome, Outcome::Complete);
+    assert!(timing.usage.is_none());
+    assert!(timing.decode_tok_s().is_none());
+    assert!(timing.prefill_tok_s().is_none());
+    assert!(timing.first_token_s().is_some());
+}
+
+#[test]
+fn reports_http_errors_and_truncated_streams() {
+    let _serial = serial();
+    let failing = ToyServer::start(
+        ToyConfig {
+            fail_status: Some(503),
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy server");
+    let target_failing = target(&failing);
+    let timing = stream_chat(
+        &target_failing,
+        &body(&target_failing, "a", 5),
+        &options("t-4"),
+    );
+    assert_eq!(timing.outcome, Outcome::HttpStatus(503));
+
+    let dropping = ToyServer::start(
+        ToyConfig {
+            drop_after_tokens: Some(5),
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy server");
+    let target_dropping = target(&dropping);
+    let timing = stream_chat(
+        &target_dropping,
+        &body(&target_dropping, "a", 50),
+        &options("t-5"),
+    );
+    assert!(
+        matches!(timing.outcome, Outcome::Truncated | Outcome::Transport(_)),
+        "{:?}",
+        timing.outcome
+    );
+    assert_eq!(timing.chunk_times_s.len(), 5);
+    assert!(timing.usage.is_none());
+}
+
+#[test]
+fn refused_connection_is_a_transport_outcome() {
+    let _serial = serial();
+    // Bind and drop to get a port nobody listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("port")
+        .port();
+    let target = Target {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "none".into(),
+        api_key: None,
+        extra_body: Map::new(),
+    };
+    let timing = stream_chat(&target, &body(&target, "a", 5), &options("t-6"));
+    assert!(
+        matches!(timing.outcome, Outcome::Transport(_)),
+        "{:?}",
+        timing.outcome
+    );
+    assert_eq!(health(&target), Health::Unknown);
+}
+
+#[test]
+fn abort_closes_the_connection_and_time_limit_stops_the_request() {
+    let _serial = serial();
+    let config = ToyConfig {
+        tok_per_s: 50.0,
+        ..ToyConfig::default()
+    };
+    let server = ToyServer::start(config, 0).expect("toy server");
+    let target = target(&server);
+    let mut abort = options("t-7");
+    abort.abort_after_chunks = Some(10);
+    let timing = stream_chat(&target, &body(&target, "a", 500), &abort);
+    assert_eq!(timing.outcome, Outcome::Aborted);
+    assert_eq!(timing.chunk_times_s.len(), 10);
+    // The server notices on one of its next writes.
+    let mut noticed = false;
+    for _ in 0..100 {
+        if server.stats.client_aborts.load(Ordering::Relaxed) == 1 {
+            noticed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(noticed, "server did not see the abort");
+    assert_eq!(
+        wait_until_idle(&target, Duration::from_secs(5)),
+        Health::Idle
+    );
+
+    let mut limited = options("t-8");
+    limited.timeout = Duration::from_millis(600);
+    let timing = stream_chat(&target, &body(&target, "a", 500), &limited);
+    assert_eq!(timing.outcome, Outcome::TimedOut);
+    assert!(timing.total_s < 2.0, "{}", timing.total_s);
+}
+
+#[test]
+fn health_reports_foreign_load() {
+    let _serial = serial();
+    let busy = ToyServer::start(
+        ToyConfig {
+            foreign_in_flight: 2,
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy server");
+    assert_eq!(health(&target(&busy)), Health::Busy(2));
+    let silent = ToyServer::start(
+        ToyConfig {
+            health: false,
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy server");
+    assert_eq!(health(&target(&silent)), Health::Unknown);
+}
+
+#[test]
+fn stream_without_terminating_event_counts_if_a_finish_reason_was_seen() {
+    let _serial = serial();
+    let config = ToyConfig {
+        send_done: false,
+        ..ToyConfig::default()
+    };
+    let server = ToyServer::start(config, 0).expect("toy server");
+    let target = target(&server);
+    let timing = stream_chat(&target, &body(&target, "a b", 12), &options("t-9"));
+    assert_eq!(timing.outcome, Outcome::Complete);
+    assert_eq!(timing.finish_reason.as_deref(), Some("length"));
+    assert_eq!(timing.usage.expect("usage").completion_tokens, 12);
+}

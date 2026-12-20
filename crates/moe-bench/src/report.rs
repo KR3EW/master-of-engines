@@ -1,0 +1,524 @@
+//! Turns measured runs into files: the detail report (everything that was measured) and the
+//! leaderboard result of format 0.1 (only what that format knows, and only if complete).
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::Error;
+use crate::client::Health;
+use crate::machine::MachineInfo;
+use crate::runner::{RunConfig, RunRecord, ScenarioResult, Session, unit_of};
+use crate::suite::{Lang, Suite};
+
+/// Version of this crate.
+pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Commit the tool was built from, if the build could determine it.
+pub const TOOL_COMMIT: Option<&str> = option_env!("MOE_BENCH_COMMIT");
+
+/// Lower-case hexadecimal SHA-256.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// SHA-256 over the token ids as decimal numbers joined by commas (see leaderboard/README.md).
+#[must_use]
+pub fn sequence_sha256(token_ids: &[u64]) -> String {
+    let joined = token_ids
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    sha256_hex(joined.as_bytes())
+}
+
+/// Current time in UTC, truncated to the full hour, as `YYYY-MM-DDTHH:00:00Z`.
+#[must_use]
+pub fn created_utc_now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    created_utc(seconds)
+}
+
+/// Formats seconds since the Unix epoch, truncated to the hour.
+#[must_use]
+pub fn created_utc(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hour = (seconds % 86_400) / 3600;
+    // Civil date from a day count (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:00:00Z")
+}
+
+/// Result of the deterministic run.
+#[derive(Debug, Clone)]
+pub struct Determinism {
+    /// Identifier of the fixed prompt.
+    pub prompt_id: String,
+    /// Seed that was sent.
+    pub seed: u64,
+    /// Generated tokens according to the endpoint.
+    pub completion_tokens: Option<u64>,
+    /// SHA-256 of the generated text.
+    pub text_sha256: String,
+    /// True if a second identical request produced the identical text.
+    pub repeatable: bool,
+    /// Token ids, if the endpoint streamed them.
+    pub token_ids: Vec<u64>,
+    /// How the two requests ended.
+    pub outcome: String,
+}
+
+impl Determinism {
+    fn to_report(&self) -> Value {
+        json!({
+            "prompt_id": self.prompt_id,
+            "seed": self.seed,
+            "sampler": "greedy",
+            "outcome": self.outcome,
+            "completion_tokens": self.completion_tokens,
+            "text_sha256": self.text_sha256,
+            "repeatable": self.repeatable,
+            "ids_streamed": self.token_ids.len(),
+            "sequence_sha256": if self.token_ids.is_empty() { Value::Null } else { json!(sequence_sha256(&self.token_ids)) },
+        })
+    }
+}
+
+fn record_json(record: &RunRecord) -> Value {
+    let metrics: Map<String, Value> = record
+        .metrics
+        .iter()
+        .map(|(name, value)| (name.clone(), json!(crate::stats::round3(*value))))
+        .collect();
+    json!({"outcome": record.outcome, "flags": record.flags, "metrics": metrics})
+}
+
+fn health_label(health: Health) -> &'static str {
+    match health {
+        Health::Unknown => "no-health-route",
+        Health::Idle => "idle",
+        Health::Busy(_) => "busy",
+        Health::UpNoActivityInfo => "up-no-activity-info",
+    }
+}
+
+/// Everything one session produced.
+#[derive(Debug)]
+pub struct SessionOutput<'a> {
+    /// The session (label, counters).
+    pub session: &'a Session<'a>,
+    /// Results per scenario.
+    pub results: &'a [ScenarioResult],
+    /// The deterministic run, if it was made.
+    pub determinism: Option<&'a Determinism>,
+    /// The machine description, if the engine runs on this machine.
+    pub machine: Option<&'a MachineInfo>,
+}
+
+/// Builds the detail report: every scenario, every metric, every raw run.
+#[must_use]
+pub fn detail_report(
+    output: &SessionOutput<'_>,
+    suite: &Suite,
+    config: &RunConfig,
+    lang: Lang,
+    created: &str,
+) -> Value {
+    let scenarios: Vec<Value> = output
+        .results
+        .iter()
+        .map(|result| {
+            let summaries = result.summaries(suite);
+            let mut flags: Vec<String> = Vec::new();
+            for run in result.runs.iter().chain(&result.failed) {
+                for flag in &run.flags {
+                    if !flags.contains(flag) {
+                        flags.push(flag.clone());
+                    }
+                }
+            }
+            let key = result.def.kind.key_metric();
+            if summaries.get(key).is_some_and(|summary| summary.noisy) {
+                flags.push("noisy".into());
+            }
+            if summaries
+                .get(key)
+                .is_some_and(|summary| !summary.outliers.is_empty())
+            {
+                flags.push("outlier-runs".into());
+            }
+            let metrics: Map<String, Value> = summaries
+                .iter()
+                .map(|(name, summary)| {
+                    let mut value = serde_json::to_value(summary).unwrap_or(Value::Null);
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("unit".into(), json!(unit_of(name)));
+                    }
+                    (name.clone(), value)
+                })
+                .collect();
+            let cold_read = result.cold_read().map_or(Value::Null, |(seconds, rate)| {
+                json!({
+                    "seconds": crate::stats::round3(seconds),
+                    "prefill_tok_s": rate.map(crate::stats::round3),
+                    "samples": 1,
+                })
+            });
+            json!({
+                "id": result.def.id,
+                "kind": result.def.kind.name(),
+                "cold_read": cold_read,
+                "status": result.status(config.runs),
+                "key_metric": key,
+                "nominal_prompt_tokens": result.def.prompt_tokens,
+                "max_tokens": result.def.max_tokens,
+                "sampling": result.def.sampling,
+                "flags": flags,
+                "metrics": metrics,
+                "warmup": result.warmup.iter().map(record_json).collect::<Vec<_>>(),
+                "raw": result.runs.iter().map(record_json).collect::<Vec<_>>(),
+                "failed": result.failed.iter().map(record_json).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let machine = output.machine.map_or(Value::Null, |info| {
+        json!({"hardware": info.hardware, "software": info.software, "idle_cpu_pct": info.idle_cpu_pct})
+    });
+    json!({
+        "format": "moe-bench-report",
+        "format_version": "0.1",
+        "created_utc": created,
+        "tool": {"name": "moe-bench", "version": TOOL_VERSION, "commit": TOOL_COMMIT, "suite_version": suite.suite_version},
+        "label": output.session.label,
+        "language": lang.code(),
+        "run_settings": {
+            "runs": config.runs,
+            "warmup_runs": config.warmup_runs,
+            "seed": suite.seed,
+            "chars_per_token": crate::stats::round3(output.session.chars_per_token),
+            "prompt_size_calibrated": output.session.calibrated,
+            "timeout_s": config.timeout.as_secs(),
+            "sampling": suite.sampling,
+            "extra_body_fields": output.session.target.extra_body.keys().collect::<Vec<_>>(),
+        },
+        "endpoint_health": health_label(output.session.last_health),
+        "foreign_load_seen": output.session.foreign_load_seen,
+        "session": {"aborted_runs": output.session.aborted_runs},
+        "machine": machine,
+        "scenarios": scenarios,
+        "determinism": output.determinism.map_or(Value::Null, Determinism::to_report),
+        "accuracy": {"status": "not-measured", "reason": "accuracy is measured by the engine itself and passed in through the manifest"},
+    })
+}
+
+/// What the tool cannot find out through an HTTP address and the submitter must state.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// The `engine` object of the result format.
+    pub engine: Map<String, Value>,
+    /// The `model` object of the result format.
+    pub model: Map<String, Value>,
+    /// The `settings` object of the result format (`prompt_cache` is always written as false).
+    pub settings: Map<String, Value>,
+    /// Hardware class, for example `amd-strix-halo-128g`.
+    pub class_id: String,
+    /// Declared hardware properties merged over the detected ones (memory type, form, ...).
+    #[serde(default)]
+    pub hardware: Map<String, Value>,
+    /// Declared software properties merged over the detected ones.
+    #[serde(default)]
+    pub software: Map<String, Value>,
+    /// The `accuracy` object, as measured by the engine's own tooling.
+    #[serde(default)]
+    pub accuracy: Option<Map<String, Value>>,
+    /// Optional note.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+impl Manifest {
+    /// Parses a manifest.
+    ///
+    /// # Errors
+    /// Fails if the text is not a manifest.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        serde_json::from_str(text).map_err(|error| Error::Input {
+            what: "manifest",
+            problem: error.to_string(),
+        })
+    }
+
+    /// A template with placeholders to fill in.
+    #[must_use]
+    pub fn template() -> Value {
+        json!({
+            "class_id": "vendor-chip-128g",
+            "engine": {
+                "name": "engine-name", "version": "0.0.0",
+                "commit": "0000000000000000000000000000000000000000",
+                "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "adapter": "openai-http",
+                "build": {"official": false, "features": []}
+            },
+            "model": {
+                "name": "model-name", "source_repo": "owner/name",
+                "revision": "0000000000000000000000000000000000000000", "format": "safetensors",
+                "files": [{"name": "model.safetensors", "bytes": 1, "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}]
+            },
+            "settings": {"tier": "fast", "backend": "vulkan", "threads": 1, "context": 32768, "tuned": false, "flags": []},
+            "hardware": {"memory": {"type": "LPDDR5X", "speed_mts": 8000, "channels": 4, "source": "declared"}, "form": "mini-pc"},
+            "accuracy": {
+                "reference_tier": "exact", "reference_id": "reference-name",
+                "reference_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "corpus_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "positions": 32768, "kld_mean": 0.0, "top1_agreement_pct": 100.0
+            }
+        })
+    }
+}
+
+/// What the submitter passes on the command line for a leaderboard file.
+#[derive(Debug, Clone)]
+pub struct Submission {
+    /// GitHub account name.
+    pub github: String,
+    /// Commit of the main branch (40 hexadecimal digits).
+    pub challenge: String,
+    /// Commit of the tool, if the build did not record one.
+    pub tool_commit: Option<String>,
+    /// Number of this attempt within the session.
+    pub attempt_index: u32,
+    /// True if the session was forced to run although the system was not quiet.
+    pub forced: bool,
+}
+
+fn merge(base: &mut Map<String, Value>, over: &Map<String, Value>) {
+    for (key, value) in over {
+        match (base.get_mut(key), value) {
+            (Some(Value::Object(existing)), Value::Object(incoming)) => merge(existing, incoming),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+fn is_gitsha(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Builds the leaderboard result of format 0.1.
+///
+/// # Errors
+/// Returns [`Error::Incomplete`] naming everything that is missing: the format has no way
+/// to say "not measured", so an incomplete session gets no leaderboard file at all.
+pub fn leaderboard_result(
+    output: &SessionOutput<'_>,
+    suite: &Suite,
+    config: &RunConfig,
+    manifest: &Manifest,
+    submission: &Submission,
+    created: &str,
+) -> Result<Value, Error> {
+    let mut missing: Vec<String> = Vec::new();
+    let tool_commit = submission
+        .tool_commit
+        .as_deref()
+        .or(TOOL_COMMIT)
+        .unwrap_or("");
+    if !is_gitsha(tool_commit) {
+        missing.push("tool commit (pass --tool-commit)".into());
+    }
+    if !is_gitsha(&submission.challenge) {
+        missing.push("challenge (pass --challenge with a commit of the main branch)".into());
+    }
+    let Some(machine) = output.machine else {
+        return Err(Error::Incomplete(
+            "machine description (run on the engine's machine or pass --machine-file)".into(),
+        ));
+    };
+    let accuracy = manifest.accuracy.clone().unwrap_or_else(|| {
+        missing.push(
+            "accuracy (not measured; the engine's own measurement goes into the manifest)".into(),
+        );
+        Map::new()
+    });
+
+    let mut scenarios = Vec::new();
+    for result in output.results {
+        if result.def.schema.is_empty() {
+            continue;
+        }
+        let summaries = result.summaries(suite);
+        for (schema_id, metric) in &result.def.schema {
+            match summaries.get(metric) {
+                Some(summary) if summary.runs.len() >= 5 && result.status(config.runs) == "ok" => {
+                    scenarios.push(json!({
+                        "id": schema_id,
+                        "unit": match unit_of(metric) { "tok/s" => "tok/s", "ms" => "ms", _ => "MiB" },
+                        "warmup_runs": config.warmup_runs,
+                        "runs": summary.runs,
+                        "median": summary.median,
+                        "min": summary.min,
+                        "max": summary.max,
+                        "cv_pct": summary.cv_pct,
+                    }));
+                }
+                _ => missing.push(format!(
+                    "scenario {schema_id} (needs at least five counted runs with token counts)"
+                )),
+            }
+        }
+    }
+    for required in ["decode-short", "decode-long", "prefill-512", "prefill-8k"] {
+        let present = scenarios.iter().any(|s| s["id"] == required);
+        if !present && !missing.iter().any(|m| m.contains(required)) {
+            missing.push(format!(
+                "mandatory scenario {required} (run the set leaderboard)"
+            ));
+        }
+    }
+    if config.warmup_runs < 1 {
+        missing.push("warm-up run".into());
+    }
+    let token_ids = output
+        .determinism
+        .map(|d| d.token_ids.clone())
+        .unwrap_or_default();
+    if token_ids.len() != 256 {
+        missing.push(
+            "deterministic run with 256 token ids (the endpoint must stream token ids)".into(),
+        );
+    }
+    if !missing.is_empty() {
+        return Err(Error::Incomplete(missing.join("; ")));
+    }
+
+    let mut hardware = machine.hardware.clone();
+    merge(&mut hardware, &manifest.hardware);
+    hardware.insert("class_id".into(), json!(manifest.class_id));
+    let mut software = machine.software.clone();
+    merge(&mut software, &manifest.software);
+    let mut settings = manifest.settings.clone();
+    settings.insert("prompt_cache".into(), json!(false));
+    let determinism = output.determinism.map_or(Value::Null, |d| {
+        json!({
+            "prompt_id": d.prompt_id,
+            "seed": d.seed,
+            "sampler": "greedy",
+            "n_tokens": 256,
+            "sequence_sha256": sequence_sha256(&d.token_ids),
+            "token_ids": d.token_ids,
+        })
+    });
+    let quiet =
+        !submission.forced && !output.session.foreign_load_seen && machine.idle_cpu_pct <= 5.0;
+    let mut document = json!({
+        "schema_version": "0.1",
+        "result_id": "000000000000",
+        "created_utc": created,
+        "submission": {"github": submission.github, "state": "submitted", "license": "CC0-1.0"},
+        "tool": {"name": "moe-bench", "version": TOOL_VERSION, "commit": tool_commit, "suite_version": suite.suite_version},
+        "challenge": {"source": "git-main-commit", "value": submission.challenge},
+        "engine": manifest.engine,
+        "model": manifest.model,
+        "hardware": hardware,
+        "software": software,
+        "settings": settings,
+        "conditions": {"quiet": quiet, "idle_cpu_pct": machine.idle_cpu_pct, "throttled": false},
+        "session": {"attempt_index": submission.attempt_index, "aborted_runs": output.session.aborted_runs},
+        "scenarios": scenarios,
+        "accuracy": accuracy,
+        "determinism": determinism,
+    });
+    if let Some(notes) = &manifest.notes {
+        document["notes"] = json!(notes);
+    }
+    let id = result_id(&document)
+        .ok_or_else(|| Error::Incomplete("manifest lacks engine or model fields".into()))?;
+    document["result_id"] = json!(id);
+    Ok(document)
+}
+
+/// The identifier derived from the content, as defined in leaderboard/README.md.
+#[must_use]
+pub fn result_id(document: &Value) -> Option<String> {
+    let text = |pointer: &str| document.pointer(pointer).and_then(Value::as_str);
+    let mut parts: Vec<String> = vec![
+        "moe-result".into(),
+        text("/schema_version")?.into(),
+        text("/created_utc")?.into(),
+        text("/submission/github")?.to_lowercase(),
+        text("/challenge/value")?.into(),
+        text("/engine/name")?.into(),
+        text("/engine/version")?.into(),
+        text("/engine/binary_sha256")?.into(),
+    ];
+    for file in document.pointer("/model/files")?.as_array()? {
+        parts.push(file.get("sha256")?.as_str()?.into());
+    }
+    parts.push(text("/hardware/class_id")?.into());
+    parts.push(text("/settings/tier")?.into());
+    parts.push(text("/determinism/sequence_sha256")?.into());
+    Some(sha256_hex(parts.join("\n").as_bytes())[..12].to_owned())
+}
+
+/// File name of a leaderboard result: `<YYYYMMDD>-<result_id>.json`.
+#[must_use]
+pub fn result_file_name(document: &Value) -> String {
+    let day: String = document["created_utc"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .filter(|c| *c != '-')
+        .collect();
+    format!(
+        "{day}-{}.json",
+        document["result_id"].as_str().unwrap_or("unknown")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_match_the_validator_definitions() {
+        // python3: hashlib.sha256(b"17,4021,9").hexdigest()
+        assert_eq!(sequence_sha256(&[17, 4021, 9]), sha256_hex(b"17,4021,9"));
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn time_is_truncated_to_the_hour() {
+        assert_eq!(created_utc(0), "1970-01-01T00:00:00Z");
+        // 2026-12-20 13:47:11 UTC
+        assert_eq!(created_utc(1_797_774_431), "2026-12-20T13:00:00Z");
+        // 2028-02-29 23:59:59 UTC (leap day)
+        assert_eq!(created_utc(1_835_481_599), "2028-02-29T23:00:00Z");
+    }
+}

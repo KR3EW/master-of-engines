@@ -1,0 +1,1605 @@
+{
+ "format": 1,
+ "model": "tiny-x32",
+ "checkpoint_sha256": "45418834fe3608d5a3240c643edbaf9b1ab1c75de273e5b1a43a9ff64af81f5a",
+ "byte_order": "little",
+ "oracle": {
+  "port": "mrfakename/NemoChonk-Nano-95B-A7B-Preview-HF@bf4e3848db3bf9b91d37859f7667d2b4d107429e",
+  "torch": "2.8.0",
+  "activations": "float32"
+ },
+ "weight_modes": {
+  "fp8": "weights with a qscale_weight sidecar rounded to FP8-E4M3 on their 1x32 block grid (normative)",
+  "bf16": "BF16 values used as stored, scales ignored (what the port does)"
+ },
+ "sequences": {
+  "s3": {
+   "seed": 3,
+   "length": 3,
+   "continuation_splits": [
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  "s8": {
+   "seed": 8,
+   "length": 8,
+   "continuation_splits": [
+    [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7
+    ]
+   ]
+  },
+  "s64": {
+   "seed": 64,
+   "length": 64,
+   "continuation_splits": [
+    [
+     40
+    ]
+   ]
+  },
+  "s2304": {
+   "seed": 2304,
+   "length": 2304,
+   "continuation_splits": [
+    [
+     2100
+    ]
+   ]
+  }
+ },
+ "report": {
+  "model": "tiny-x32",
+  "runs": {
+   "fp8.s3": {
+    "tokens": 3,
+    "router": {
+     "4": {
+      "distinct_expert_sets": 3,
+      "boundary_ties": 0
+     },
+     "6": {
+      "distinct_expert_sets": 2,
+      "boundary_ties": 0
+     }
+    },
+    "indexer": {},
+    "continuation": [
+     {
+      "split": [
+       1,
+       2
+      ],
+      "max_abs_diff_hidden": 4.649162292480469e-06
+     }
+    ]
+   },
+   "fp8.s8": {
+    "tokens": 8,
+    "router": {
+     "4": {
+      "distinct_expert_sets": 8,
+      "boundary_ties": 0
+     },
+     "6": {
+      "distinct_expert_sets": 8,
+      "boundary_ties": 0
+     }
+    },
+    "indexer": {},
+    "continuation": [
+     {
+      "split": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "max_abs_diff_hidden": 5.125999450683594e-06
+     }
+    ]
+   },
+   "fp8.s64": {
+    "tokens": 64,
+    "router": {
+     "4": {
+      "distinct_expert_sets": 60,
+      "boundary_ties": 0
+     },
+     "6": {
+      "distinct_expert_sets": 59,
+      "boundary_ties": 0
+     }
+    },
+    "indexer": {},
+    "continuation": [
+     {
+      "split": [
+       40
+      ],
+      "max_abs_diff_hidden": 3.129243850708008e-06
+     }
+    ]
+   },
+   "fp8.s2304": {
+    "tokens": 2304,
+    "router": {
+     "4": {
+      "distinct_expert_sets": 910,
+      "boundary_ties": 0
+     },
+     "6": {
+      "distinct_expert_sets": 762,
+      "boundary_ties": 0
+     }
+    },
+    "indexer": {
+     "3": {
+      "rows_with_selection": 256,
+      "boundary_exact_ties": 4,
+      "boundary_near_ties_below_1e-4": 16
+     }
+    },
+    "continuation": [
+     {
+      "split": [
+       2100
+      ],
+      "max_abs_diff_hidden": 5.997717380523682e-06
+     }
+    ]
+   },
+   "bf16.s8": {
+    "tokens": 8,
+    "router": {
+     "4": {
+      "distinct_expert_sets": 8,
+      "boundary_ties": 0
+     },
+     "6": {
+      "distinct_expert_sets": 7,
+      "boundary_ties": 0
+     }
+    },
+    "indexer": {},
+    "continuation": [
+     {
+      "split": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "max_abs_diff_hidden": 3.814697265625e-06
+     }
+    ]
+   },
+   "bf16.s64": {
+    "tokens": 64,
+    "router": {
+     "4": {
+      "distinct_expert_sets": 59,
+      "boundary_ties": 0
+     },
+     "6": {
+      "distinct_expert_sets": 56,
+      "boundary_ties": 0
+     }
+    },
+    "indexer": {},
+    "continuation": [
+     {
+      "split": [
+       40
+      ],
+      "max_abs_diff_hidden": 5.602836608886719e-06
+     }
+    ]
+   }
+  }
+ },
+ "files": [
+  {
+   "name": "vocab_cols",
+   "file": "vocab_cols.i32",
+   "dtype": "i32",
+   "shape": [
+    512
+   ],
+   "sha256": "ec7c611ee26e7f42e505eee756e1bc49399049ca0fb877e775d8441c217f31f1",
+   "desc": "vocabulary IDs of the columns in *.logits_cols"
+  },
+  {
+   "name": "s3.tokens",
+   "file": "s3.tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    3
+   ],
+   "sha256": "bcd28b6925250788ddfc82049db6a18389cf5d313f44aa49006d34de5a273a74",
+   "desc": "input token IDs"
+  },
+  {
+   "name": "s8.tokens",
+   "file": "s8.tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    8
+   ],
+   "sha256": "2dbba9b63db3caf8f367ffbe91bc8604e2761f80db85c1c1a5839ac96fd071d2",
+   "desc": "input token IDs"
+  },
+  {
+   "name": "s64.tokens",
+   "file": "s64.tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    64
+   ],
+   "sha256": "c13b27a2086cfefda86479caf939edb37761c46e2c6f13381d0e42908d281704",
+   "desc": "input token IDs"
+  },
+  {
+   "name": "s2304.tokens",
+   "file": "s2304.tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    2304
+   ],
+   "sha256": "e1b9d111d32e4bcb14ce45b0a0fd98174dee9e12efb57e5cc62cbb23c086ca4f",
+   "desc": "input token IDs"
+  },
+  {
+   "name": "fp8.s3.hidden",
+   "file": "fp8.s3.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    32
+   ],
+   "sha256": "5660e60cfaef47e2edf9cd6d262f2ad191aeb2c1a6a1f1b2a34fefab64371dfe",
+   "desc": "final normed hidden state h[t] (logits = output.weight @ h)"
+  },
+  {
+   "name": "fp8.s3.logsumexp",
+   "file": "fp8.s3.logsumexp.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "d1f0ee29b05e4ee9cdb801ed57b83847714ae4deb712365b9c6aa4c9336720f9",
+   "desc": "log(sum(exp(logits))) over the whole vocabulary per position"
+  },
+  {
+   "name": "fp8.s3.top16_ids",
+   "file": "fp8.s3.top16_ids.i32",
+   "dtype": "i32",
+   "shape": [
+    3,
+    16
+   ],
+   "sha256": "ffee954f6666dc36c0a5503e5bcc83d8cc6004b102419a6a3536f0ecd1fe48d8",
+   "desc": "IDs of the 16 largest logits (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s3.top16_logits",
+   "file": "fp8.s3.top16_logits.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    16
+   ],
+   "sha256": "ccb11fdad912eb3f3dfee9ce79a24120900dfc7eee086c9694d8c185ae322cc0",
+   "desc": "values of the 16 largest logits (rows as top16_ids)"
+  },
+  {
+   "name": "fp8.s3.logits_cols",
+   "file": "fp8.s3.logits_cols.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    512
+   ],
+   "sha256": "b6615e6bbf184bb39d1682db7659cf133a7ea3a9765b7fc674074b3d5bafd4dd",
+   "desc": "logits at the columns listed in vocab_cols (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s3.router_keys.4",
+   "file": "fp8.s3.router_keys.4.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    16
+   ],
+   "sha256": "7c1150cc2a40e096dc59e4cc1e687c1532d611eb5c6824203e16984091aeaac8",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "fp8.s3.router_topk.4",
+   "file": "fp8.s3.router_topk.4.i32",
+   "dtype": "i32",
+   "shape": [
+    3,
+    10
+   ],
+   "sha256": "cbc941069016099fa67300e736cefcb8363d23f57401076802895816c73eac83",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "fp8.s3.router_keys.6",
+   "file": "fp8.s3.router_keys.6.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    16
+   ],
+   "sha256": "42eec9ac937af457685465e570df83739e4fbe34a05c9b787f572eec20b8541e",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "fp8.s3.router_topk.6",
+   "file": "fp8.s3.router_topk.6.i32",
+   "dtype": "i32",
+   "shape": [
+    3,
+    10
+   ],
+   "sha256": "e8563125b803151f1df5f96e80e31c4e9a02ec81438f69ca970219308caa09ba",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "fp8.s3.gdp_conv.0",
+   "file": "fp8.s3.gdp_conv.0.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "56154a560a2e014d5e7968c45633f66f70088c5bf4237e80771c8102f93089e6",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s3.gdp_conv.2",
+   "file": "fp8.s3.gdp_conv.2.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "f6bc3e225211eb1a6565ee86086ab528f7ecb9e3462af7999545c09cc6579110",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s3.gdp_conv.5",
+   "file": "fp8.s3.gdp_conv.5.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "214cad1483ca0847d960cf5968039741a128315d2e731050976be7b526e69541",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s3.gdp_conv.7",
+   "file": "fp8.s3.gdp_conv.7.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "91660daf50ebfa955d0c1c5e15e7977a5ee2ae43e008ebf96f8d8d56e4b484dc",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s3.mtp.context_hidden",
+   "file": "fp8.s3.mtp.context_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    32
+   ],
+   "sha256": "c5cfe595bd06989e3662beabcb39dc916cefb8ac985f0e8d2f1238c975780a8c",
+   "desc": "MTP output for the context pairs (embedding(x[i+1]), h[i]), i = 0..T-2",
+   "derived": true
+  },
+  {
+   "name": "fp8.s3.mtp.draft_tokens",
+   "file": "fp8.s3.mtp.draft_tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    4
+   ],
+   "sha256": "77ddd051329962549720695e4e5ebcd2e469f2b912c0315f06b3d5adf914c1bd",
+   "desc": "greedy token of the main model after the last position, then the greedy draft tokens of MTP steps 1..depth",
+   "derived": true
+  },
+  {
+   "name": "fp8.s3.mtp.draft_hidden",
+   "file": "fp8.s3.mtp.draft_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    32
+   ],
+   "sha256": "4247d1d75430a47b7e7ff468dcffd9eaaa8eaece383406f6f4c33ad1098fa35b",
+   "desc": "MTP output hidden state of draft steps 1..depth (logits = output.weight @ row)",
+   "derived": true
+  },
+  {
+   "name": "fp8.s8.hidden",
+   "file": "fp8.s8.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    32
+   ],
+   "sha256": "8b5fa1fbdad3080e3965ac6570b4ba62e259b3daacf577ba6a9e7a667251f0c6",
+   "desc": "final normed hidden state h[t] (logits = output.weight @ h)"
+  },
+  {
+   "name": "fp8.s8.logsumexp",
+   "file": "fp8.s8.logsumexp.f32",
+   "dtype": "f32",
+   "shape": [
+    8
+   ],
+   "sha256": "7b54e1c3d70f4c5d32354c625d7f465f2dc1f39f25297075baa020d0ff4398b7",
+   "desc": "log(sum(exp(logits))) over the whole vocabulary per position"
+  },
+  {
+   "name": "fp8.s8.top16_ids",
+   "file": "fp8.s8.top16_ids.i32",
+   "dtype": "i32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "2c90536b3318b6517cfc58bfa9fd5498795f09213d68f71410650986b388474b",
+   "desc": "IDs of the 16 largest logits (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s8.top16_logits",
+   "file": "fp8.s8.top16_logits.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "463a858d69eaf2e313401c6c608ee793e69385c6ff6013c5a811d9e917db94c4",
+   "desc": "values of the 16 largest logits (rows as top16_ids)"
+  },
+  {
+   "name": "fp8.s8.logits_cols",
+   "file": "fp8.s8.logits_cols.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    512
+   ],
+   "sha256": "b0d530e68f24b2668b3afa0e5389625803138c881aacf89dfcbe9b56ba8ea74b",
+   "desc": "logits at the columns listed in vocab_cols (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s8.router_keys.4",
+   "file": "fp8.s8.router_keys.4.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "cfa95eaea0a9419807a71c2d7973358cdfb66a6457cfa5b60ae505c22fbccda5",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "fp8.s8.router_topk.4",
+   "file": "fp8.s8.router_topk.4.i32",
+   "dtype": "i32",
+   "shape": [
+    8,
+    10
+   ],
+   "sha256": "369372729eab59a97530278c5a6902ad40f733f97431be785118bd1df1915c69",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "fp8.s8.router_keys.6",
+   "file": "fp8.s8.router_keys.6.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "c5d4473490d03240a66e4b41c938a106433100845dffa03ed233b060d0fcccb2",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "fp8.s8.router_topk.6",
+   "file": "fp8.s8.router_topk.6.i32",
+   "dtype": "i32",
+   "shape": [
+    8,
+    10
+   ],
+   "sha256": "f6184ab9b7c41232fa144dd833a2a07272727689fcb1d900685008e71d93f139",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "fp8.s8.mtp.context_hidden",
+   "file": "fp8.s8.mtp.context_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    7,
+    32
+   ],
+   "sha256": "728f383c79ee564c70bf74814325ca4bc257cc827bfaaaae98f2231afa62aedc",
+   "desc": "MTP output for the context pairs (embedding(x[i+1]), h[i]), i = 0..T-2",
+   "derived": true
+  },
+  {
+   "name": "fp8.s8.mtp.draft_tokens",
+   "file": "fp8.s8.mtp.draft_tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    4
+   ],
+   "sha256": "792f3be84f9322041579fba1bca7bfb186ea707c4b6df975d7c9369c0f2fc724",
+   "desc": "greedy token of the main model after the last position, then the greedy draft tokens of MTP steps 1..depth",
+   "derived": true
+  },
+  {
+   "name": "fp8.s8.mtp.draft_hidden",
+   "file": "fp8.s8.mtp.draft_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    32
+   ],
+   "sha256": "1af073f1b42d006bdc175b781c52c11350efd12a773fe2bde7dc1811ffb7dfd3",
+   "desc": "MTP output hidden state of draft steps 1..depth (logits = output.weight @ row)",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.hidden",
+   "file": "fp8.s64.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "4d7edf4a2b886f938b560576f670e30571a54ef3119569a5a63b48c4c43b8ba6",
+   "desc": "final normed hidden state h[t] (logits = output.weight @ h)"
+  },
+  {
+   "name": "fp8.s64.logsumexp",
+   "file": "fp8.s64.logsumexp.f32",
+   "dtype": "f32",
+   "shape": [
+    64
+   ],
+   "sha256": "016d82c061958543e731ed6136f656351aac6c4049f5b2bcb107d675f4af0d4e",
+   "desc": "log(sum(exp(logits))) over the whole vocabulary per position"
+  },
+  {
+   "name": "fp8.s64.top16_ids",
+   "file": "fp8.s64.top16_ids.i32",
+   "dtype": "i32",
+   "shape": [
+    64,
+    16
+   ],
+   "sha256": "751fda49937698ae13eb48e7a37fc075f5d8c7d2ee7861e95c4307daef824ead",
+   "desc": "IDs of the 16 largest logits (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s64.top16_logits",
+   "file": "fp8.s64.top16_logits.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    16
+   ],
+   "sha256": "bf3d01c144664e444bfb222d135d69d7ed04c8cf1f842fe3419e7efc9a6ff77c",
+   "desc": "values of the 16 largest logits (rows as top16_ids)"
+  },
+  {
+   "name": "fp8.s64.logits_cols",
+   "file": "fp8.s64.logits_cols.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    512
+   ],
+   "sha256": "606c6e000207a8d1b4af79f3aa94e6cf15b57dda4237d16e0c9f898e83a7529d",
+   "desc": "logits at the columns listed in vocab_cols (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s64.router_keys.4",
+   "file": "fp8.s64.router_keys.4.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    16
+   ],
+   "sha256": "a25fc12cb98256af214ffcad63a4c5c209622567d7c461e63f4cc0682d13ce8e",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "fp8.s64.router_topk.4",
+   "file": "fp8.s64.router_topk.4.i32",
+   "dtype": "i32",
+   "shape": [
+    64,
+    10
+   ],
+   "sha256": "2631faf1ae3bb31d9134312f2288426bab03ac45c1601f3f50bc61f01613792b",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "fp8.s64.router_keys.6",
+   "file": "fp8.s64.router_keys.6.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    16
+   ],
+   "sha256": "7cc1d5dd999b8645f6c8e8033882df8bd170c8fdc12bf4a756637cf799010302",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "fp8.s64.router_topk.6",
+   "file": "fp8.s64.router_topk.6.i32",
+   "dtype": "i32",
+   "shape": [
+    64,
+    10
+   ],
+   "sha256": "7e66717d7100b66208288daa6f358e171439de7e0fd66244d3ce24c9c16cab10",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "fp8.s64.embedding",
+   "file": "fp8.s64.embedding.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "a9f58e786aa3e73acf0f3d649425e031f5b6a18e679899bf6c9f25fb1d88c27a",
+   "desc": "token embeddings = initial value of every residual stream, [T, d]"
+  },
+  {
+   "name": "fp8.s64.read.0",
+   "file": "fp8.s64.read.0.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "3a042274fb68cff96654df6fe6671f0ceb452cdffdb0a6d4316e280b66736dd1",
+   "desc": "normed stream read that feeds sublayer 0, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.0",
+   "file": "fp8.s64.update.0.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "d750e77e8145381c2b8b229c95142edd9b965837d98812a1de50fe85410dedd2",
+   "desc": "output of sublayer 0 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.0",
+   "file": "fp8.s64.streams.0.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "27d295c583ee9f26f04ac51048966322de6a36a60394dd213f3b2116dfc9720e",
+   "desc": "residual streams after the write of sublayer 0, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.read.1",
+   "file": "fp8.s64.read.1.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "c3456b87cf942373fcce817685f222155e5b3654e86187a6e6b0e2e5e39aa0b7",
+   "desc": "normed stream read that feeds sublayer 1, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.1",
+   "file": "fp8.s64.update.1.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "35ebc397e74e8db22a3c12c1c16ec7f7715858c97a29ea53e31a98517efbd846",
+   "desc": "output of sublayer 1 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.1",
+   "file": "fp8.s64.streams.1.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "2321c56b150cd6898349d3dda90ca4db2f662e56720f70ad0b809552e7bec0a8",
+   "desc": "residual streams after the write of sublayer 1, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.read.2",
+   "file": "fp8.s64.read.2.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "b5655892b58d07ff77be6413c1ba9cefa95ab4fab657b187fc4dd8502c524e6e",
+   "desc": "normed stream read that feeds sublayer 2, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.2",
+   "file": "fp8.s64.update.2.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "06514dfda34e11efcc4379d3b2230bd9d249a0d8040551cd58a7cf5a2bb6a547",
+   "desc": "output of sublayer 2 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.2",
+   "file": "fp8.s64.streams.2.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "235d650aaec966f875759ea6267d8243824bc4bfc68324da99d2186e79fbe4ad",
+   "desc": "residual streams after the write of sublayer 2, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.read.3",
+   "file": "fp8.s64.read.3.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "14c9b23361fbd9f4bfee7968c01ad599b04e5da10ec2812ef919a212be4b0b80",
+   "desc": "normed stream read that feeds sublayer 3, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.3",
+   "file": "fp8.s64.update.3.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "0cbe95d1de0f08fc9a799ebab205d3d33dfe45737a3c82fb39fea15b9c4f2551",
+   "desc": "output of sublayer 3 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.3",
+   "file": "fp8.s64.streams.3.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "0454d54c835f50c00cce98ed14fe1e012a0d484da210aa7cc14ea6888ccb1f19",
+   "desc": "residual streams after the write of sublayer 3, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.read.4",
+   "file": "fp8.s64.read.4.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "98adfab3e3a7673d17fb53e2cefdae5a78670cb8947e7c088dfc3d181068b9c9",
+   "desc": "normed stream read that feeds sublayer 4, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.4",
+   "file": "fp8.s64.update.4.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "86cfb3cb37c06d73b43fbd87401e78c6f5006a354da4c7da5cdec779b6494ddb",
+   "desc": "output of sublayer 4 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.4",
+   "file": "fp8.s64.streams.4.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "a3bf2c14b59e9201916ca382d857800754ed6604ebfb13f428d3cd512965c8cc",
+   "desc": "residual streams after the write of sublayer 4, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.shortcut_read.4",
+   "file": "fp8.s64.shortcut_read.4.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "523e2a7df63b2389473dd0b60b01363db49ddfba4e580e92b481da4c6e6433d9",
+   "desc": "normed shortcut read (router and routed-expert input), [T, d]"
+  },
+  {
+   "name": "fp8.s64.routed_latent_normed.4",
+   "file": "fp8.s64.routed_latent_normed.4.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "87058bb03bf48f460325c89db771fde47a342715810d858fe46fa5376253ef0f",
+   "desc": "normed weighted sum of the routed experts in latent space, [T, latent]"
+  },
+  {
+   "name": "fp8.s64.read.5",
+   "file": "fp8.s64.read.5.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "575086404d749d72b269063cc0dd7301f313285d27c3337346f0e0397e78deb8",
+   "desc": "normed stream read that feeds sublayer 5, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.5",
+   "file": "fp8.s64.update.5.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "79f0257dc8603b70d786dc1bdcb5edd0de2543db3e401945bc37813e3c055e42",
+   "desc": "output of sublayer 5 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.5",
+   "file": "fp8.s64.streams.5.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "748a9154acb68dbf65988e0ba55265f60e16b85c6b9ac632abaa41863f98aa95",
+   "desc": "residual streams after the write of sublayer 5, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.read.6",
+   "file": "fp8.s64.read.6.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "b02171f6a5ed3c1a3d9e308229bead2793bf3c9be5cf45e88e935f356d814662",
+   "desc": "normed stream read that feeds sublayer 6, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.6",
+   "file": "fp8.s64.update.6.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "5de18b6d694ba4555abf23acd90313e71b2e511d75d99b9913d8e9c58dec10a6",
+   "desc": "output of sublayer 6 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.6",
+   "file": "fp8.s64.streams.6.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "271360704f9ee5b99103e50979dff9467539f5054e5f98242a82148caf913aa2",
+   "desc": "residual streams after the write of sublayer 6, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.shortcut_read.6",
+   "file": "fp8.s64.shortcut_read.6.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "8729a2062a2e2301d5d9d900f0568288b8dd4e5d7919acb343315f36181daac1",
+   "desc": "normed shortcut read (router and routed-expert input), [T, d]"
+  },
+  {
+   "name": "fp8.s64.routed_latent_normed.6",
+   "file": "fp8.s64.routed_latent_normed.6.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "4b78349bc1b0d10f29c6a80ca17ebd5d321be0135f74496b2891876001c2ed05",
+   "desc": "normed weighted sum of the routed experts in latent space, [T, latent]"
+  },
+  {
+   "name": "fp8.s64.read.7",
+   "file": "fp8.s64.read.7.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "f5fa1cb55ceda825fb771dfd3fbc8fa48d37eb34a0ee3388de1fdde1f1e0f189",
+   "desc": "normed stream read that feeds sublayer 7, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.7",
+   "file": "fp8.s64.update.7.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "cfc8233e23a9d6d52385baa8a1e363e0134183dfed20ba4b5580c0ed5edfa7ad",
+   "desc": "output of sublayer 7 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.7",
+   "file": "fp8.s64.streams.7.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "700935a8b4e4e28880356f34d7a8c83d3cbfdc39a4e9b098c56a7ef563cc33e6",
+   "desc": "residual streams after the write of sublayer 7, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.read.8",
+   "file": "fp8.s64.read.8.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "e7250f209e416c46feaa53a159bcbb3beea7fba0491fa51c07d523ba98a27bc5",
+   "desc": "normed stream read that feeds sublayer 8, [T, d]"
+  },
+  {
+   "name": "fp8.s64.update.8",
+   "file": "fp8.s64.update.8.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "eba5f38f355d1cb8ecd6606d1b8c7f0a96911cc2d06b828e4456a6d7fad6baa8",
+   "desc": "output of sublayer 8 before it is written, [T, d]"
+  },
+  {
+   "name": "fp8.s64.streams.8",
+   "file": "fp8.s64.streams.8.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    3,
+    32
+   ],
+   "sha256": "bff68d638429788ae0837b5fd7373b68d852baef2108fe469639ee4b48faf892",
+   "desc": "residual streams after the write of sublayer 8, [T, streams, d]"
+  },
+  {
+   "name": "fp8.s64.gdp_state.0",
+   "file": "fp8.s64.gdp_state.0.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "396fd1038d7671bb631c812ab32d24a20468204c1bfd3987b101730a73ae8fff",
+   "desc": "GDP matrix state S after the last token, [heads, v_dim, k_dim]"
+  },
+  {
+   "name": "fp8.s64.gdp_conv.0",
+   "file": "fp8.s64.gdp_conv.0.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "bbcedf71e6187426302b6677cbdee63657d70ad25e7f33be8078ff4b3e8893fd",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s64.gdp_state.2",
+   "file": "fp8.s64.gdp_state.2.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "1d10777642a90cb7b2cdd3d1898e00e8d8ae4853b039cd5dc692d7d6dcf7ec72",
+   "desc": "GDP matrix state S after the last token, [heads, v_dim, k_dim]"
+  },
+  {
+   "name": "fp8.s64.gdp_conv.2",
+   "file": "fp8.s64.gdp_conv.2.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "712b2996d0c0ebcaec6a01834aca02ade893b99cf8ac82538644d158fd2d29a9",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s64.kv_k.3",
+   "file": "fp8.s64.kv_k.3.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    256
+   ],
+   "sha256": "7e92d6f42617292a27e9a1ac2992b81535547ccdbfbc5dd256cc8de599fa61b6",
+   "desc": "attention keys of all tokens, [T, head_dim]"
+  },
+  {
+   "name": "fp8.s64.kv_v.3",
+   "file": "fp8.s64.kv_v.3.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    256
+   ],
+   "sha256": "e0bcb776790b7d9a858046cdb6480b916d6ca0f2fbd2b555ec6f534af80f9c52",
+   "desc": "attention values of all tokens, [T, head_dim]"
+  },
+  {
+   "name": "fp8.s64.indexer_k.3",
+   "file": "fp8.s64.indexer_k.3.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    128
+   ],
+   "sha256": "db6c3737f40bea957d2a46bed03909aed1b89f8701872ac204cae992840de143",
+   "desc": "normed indexer keys of all tokens, [T, index_dim]"
+  },
+  {
+   "name": "fp8.s64.gdp_state.5",
+   "file": "fp8.s64.gdp_state.5.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "4487f2cbb59a79acf0d87f84f9adc8ca40830b5522aab83e2738ccc821847b7d",
+   "desc": "GDP matrix state S after the last token, [heads, v_dim, k_dim]"
+  },
+  {
+   "name": "fp8.s64.gdp_conv.5",
+   "file": "fp8.s64.gdp_conv.5.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "49dc26ab97c7cf08bc5ab905a4924201206293c6eb25980335a8534dd3ee2ca4",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s64.gdp_state.7",
+   "file": "fp8.s64.gdp_state.7.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "086b6c15479c57b239ef2a21385f03ed23319f1c696a123a32baf14594f51886",
+   "desc": "GDP matrix state S after the last token, [heads, v_dim, k_dim]"
+  },
+  {
+   "name": "fp8.s64.gdp_conv.7",
+   "file": "fp8.s64.gdp_conv.7.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "eb0efbfa9d20aadf40c50fec59bf355f0828e23e30626f4ce09fd73283d3b874",
+   "desc": "last kernel-1 unconvolved [q|k|v] projections, oldest first, [kernel-1, channels]"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_state.0",
+   "file": "fp8.s64.at40.gdp_state.0.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "57b9154a59827d04bd6f8d77409ef321934ed97d204d9986e27cb346655128f7",
+   "desc": "GDP matrix state after the first 40 tokens"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_conv.0",
+   "file": "fp8.s64.at40.gdp_conv.0.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "6e973d1ceba020d3825a3c2b356cd9c9fa2bac6fbfddb45abf5d041839366c7e",
+   "desc": "GDP convolution window after the first 40 tokens, oldest first"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_state.2",
+   "file": "fp8.s64.at40.gdp_state.2.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "1e0a5134d11f3dffd870d05b10fc658c62b503d2ad3af98558afa60aaefa13f5",
+   "desc": "GDP matrix state after the first 40 tokens"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_conv.2",
+   "file": "fp8.s64.at40.gdp_conv.2.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "5bc9536e39faee03bc628af4ee926230ddcfaa17735383c0ae2869541b13cf6e",
+   "desc": "GDP convolution window after the first 40 tokens, oldest first"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_state.5",
+   "file": "fp8.s64.at40.gdp_state.5.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "3d5da4d086ebf47db8d50020baa2979b92bfaf273d235d6bdb027c498d589821",
+   "desc": "GDP matrix state after the first 40 tokens"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_conv.5",
+   "file": "fp8.s64.at40.gdp_conv.5.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "3ec24c63e4bf8575a2c99bd4ef0b44d0deb0dce783e8fe464e24d3e0d92b9639",
+   "desc": "GDP convolution window after the first 40 tokens, oldest first"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_state.7",
+   "file": "fp8.s64.at40.gdp_state.7.f32",
+   "dtype": "f32",
+   "shape": [
+    2,
+    64,
+    128
+   ],
+   "sha256": "4350ef43948b27c1003126169826695f2517b3469a12d5aeafed64c9a383fc11",
+   "desc": "GDP matrix state after the first 40 tokens"
+  },
+  {
+   "name": "fp8.s64.at40.gdp_conv.7",
+   "file": "fp8.s64.at40.gdp_conv.7.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1408
+   ],
+   "sha256": "67945c51706a8c05bc1eeb04aefb9f2514f3de8370493e65f1b466fc491b65b7",
+   "desc": "GDP convolution window after the first 40 tokens, oldest first"
+  },
+  {
+   "name": "fp8.s64.mtp.context_hidden",
+   "file": "fp8.s64.mtp.context_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    63,
+    32
+   ],
+   "sha256": "5923d061a109438d8ecef651fd0c7cdaf8cf2b01183c3d60068c52821c2052fa",
+   "desc": "MTP output for the context pairs (embedding(x[i+1]), h[i]), i = 0..T-2",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.mtp.draft_tokens",
+   "file": "fp8.s64.mtp.draft_tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    4
+   ],
+   "sha256": "ddccde75d9467f4e7aa7bd6c41da7c9763b66f5f81b9a041633c139673e66654",
+   "desc": "greedy token of the main model after the last position, then the greedy draft tokens of MTP steps 1..depth",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.mtp.draft_hidden",
+   "file": "fp8.s64.mtp.draft_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    32
+   ],
+   "sha256": "9ebf2d8e0fd0cf312759367782eb70f9e7f9b534dfe21db3ddf6132f9fc1fa5c",
+   "desc": "MTP output hidden state of draft steps 1..depth (logits = output.weight @ row)",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.mtp.x0",
+   "file": "fp8.s64.mtp.x0.f32",
+   "dtype": "f32",
+   "shape": [
+    63,
+    32
+   ],
+   "sha256": "82f668bf10b2d63d3db012e7420ee19d3d24e0ce50b7efe9a4abe88ecab63d6f",
+   "desc": "MTP block input mtp_linear([norm_e(emb); norm_h(h)]) for the context pairs",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.mtp.after_attention",
+   "file": "fp8.s64.mtp.after_attention.f32",
+   "dtype": "f32",
+   "shape": [
+    63,
+    32
+   ],
+   "sha256": "7de32c7586a34a3f8d332109e55e3f5f583b65956bd90bbf3886cbaebe69294b",
+   "desc": "x0 + attention output for the context pairs",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.mtp.ffn_out",
+   "file": "fp8.s64.mtp.ffn_out.f32",
+   "dtype": "f32",
+   "shape": [
+    63,
+    32
+   ],
+   "sha256": "6414d9a455025ec13428e552c81565f36b00a0dc3db40dad1d21d9f527d9c254",
+   "desc": "shared + routed MoE output for the context pairs",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.mtp.router_keys",
+   "file": "fp8.s64.mtp.router_keys.f32",
+   "dtype": "f32",
+   "shape": [
+    63,
+    16
+   ],
+   "sha256": "0b002cd5b9245ddc2afc8ccb74198eb2d55f2ca7aa6d16fbe2d3590fedc362b1",
+   "desc": "MTP router keys for the context pairs",
+   "derived": true
+  },
+  {
+   "name": "fp8.s64.mtp.router_topk",
+   "file": "fp8.s64.mtp.router_topk.i32",
+   "dtype": "i32",
+   "shape": [
+    63,
+    10
+   ],
+   "sha256": "950b731d1b9ddf8a63c48dd1e36d73a4ae9f91daa0fa510e8dfd32bba4e806e3",
+   "desc": "MTP selected experts for the context pairs",
+   "derived": true
+  },
+  {
+   "name": "fp8.s2304.hidden",
+   "file": "fp8.s2304.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    2304,
+    32
+   ],
+   "sha256": "ddc3b82e1662ec4185530e7af441f68782242059687318634a0f33acc9391ade",
+   "desc": "final normed hidden state h[t] (logits = output.weight @ h)"
+  },
+  {
+   "name": "fp8.s2304.logsumexp",
+   "file": "fp8.s2304.logsumexp.f32",
+   "dtype": "f32",
+   "shape": [
+    2304
+   ],
+   "sha256": "2c5dd7bacdeee50ec49c7f3f917c6910086a4b3c4d7276e1932bf664bb02d92e",
+   "desc": "log(sum(exp(logits))) over the whole vocabulary per position"
+  },
+  {
+   "name": "fp8.s2304.logits_positions",
+   "file": "fp8.s2304.logits_positions.i32",
+   "dtype": "i32",
+   "shape": [
+    128
+   ],
+   "sha256": "1751cd356b41882a11939367d0c10d872875e8a1627a2329eb3b61ad9b9eb100",
+   "desc": "positions of the rows in logits_cols and top16_*"
+  },
+  {
+   "name": "fp8.s2304.top16_ids",
+   "file": "fp8.s2304.top16_ids.i32",
+   "dtype": "i32",
+   "shape": [
+    128,
+    16
+   ],
+   "sha256": "a03ccf160f3f443b0eff955cf778e0e4a613ebf97707581d17f69a7cbb10c73b",
+   "desc": "IDs of the 16 largest logits (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s2304.top16_logits",
+   "file": "fp8.s2304.top16_logits.f32",
+   "dtype": "f32",
+   "shape": [
+    128,
+    16
+   ],
+   "sha256": "4bce367c1f4de729d35c7b233c5ed30798bfa307fb2a0a7f3c984d98a2c581e5",
+   "desc": "values of the 16 largest logits (rows as top16_ids)"
+  },
+  {
+   "name": "fp8.s2304.logits_cols",
+   "file": "fp8.s2304.logits_cols.f32",
+   "dtype": "f32",
+   "shape": [
+    128,
+    512
+   ],
+   "sha256": "66bb26dfb8b5f43bcd62c3999a48fba56a635c9d0480ad451619079ba4ca26c6",
+   "desc": "logits at the columns listed in vocab_cols (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "fp8.s2304.indexer_boundary_gap.3",
+   "file": "fp8.s2304.indexer_boundary_gap.3.f32",
+   "dtype": "f32",
+   "shape": [
+    256
+   ],
+   "sha256": "2043d61cfa3e8cc4be28f11724551ede9650b2d51360359ec0ad74b5b0274106",
+   "desc": "per query position: (k-th largest score - (k+1)-th) / rms(scores of the row); 0 = exact tie (lower position wins), tiny values = selection depends on rounding"
+  },
+  {
+   "name": "fp8.s2304.indexer_excluded_counts.3",
+   "file": "fp8.s2304.indexer_excluded_counts.3.i32",
+   "dtype": "i32",
+   "shape": [
+    256
+   ],
+   "sha256": "80fa0f6d1caca9aad2b012051399b33bcd1976b145f3f3eea0f7ba10637761b0",
+   "desc": "for query positions 2048..T-1: number of context positions NOT selected"
+  },
+  {
+   "name": "fp8.s2304.indexer_excluded.3",
+   "file": "fp8.s2304.indexer_excluded.3.i32",
+   "dtype": "i32",
+   "shape": [
+    32896
+   ],
+   "sha256": "7f5607142b8df59a58176829ed026098b1d798cb28e68167c262270e77be5954",
+   "desc": "concatenated ascending lists of the excluded context positions"
+  },
+  {
+   "name": "fp8.s2304.indexer_scores_last.3",
+   "file": "fp8.s2304.indexer_scores_last.3.f32",
+   "dtype": "f32",
+   "shape": [
+    2304
+   ],
+   "sha256": "2a17d2db3b670c0f8bd1014c0167d5115597070eeaa2af85ca30fe1b21807304",
+   "desc": "indexer scores of the last query position against all positions"
+  },
+  {
+   "name": "bf16.s8.hidden",
+   "file": "bf16.s8.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    32
+   ],
+   "sha256": "5a502c963f3032526b30884babf6953726e0d98dbdc5e73e56524a5b695318f6",
+   "desc": "final normed hidden state h[t] (logits = output.weight @ h)"
+  },
+  {
+   "name": "bf16.s8.logsumexp",
+   "file": "bf16.s8.logsumexp.f32",
+   "dtype": "f32",
+   "shape": [
+    8
+   ],
+   "sha256": "0fd892c3c9cbf11191013744cfe3ef19126a3bb6567f743fde1b2ee0a66188d9",
+   "desc": "log(sum(exp(logits))) over the whole vocabulary per position"
+  },
+  {
+   "name": "bf16.s8.top16_ids",
+   "file": "bf16.s8.top16_ids.i32",
+   "dtype": "i32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "fe507cfac2d14e02d0086e9879e37555c6975f2c34b56f3a075ee27617056cc7",
+   "desc": "IDs of the 16 largest logits (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "bf16.s8.top16_logits",
+   "file": "bf16.s8.top16_logits.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "b53daeb861a2596e397da4af1a098ac2926d7179769a64da697d161fc8164e45",
+   "desc": "values of the 16 largest logits (rows as top16_ids)"
+  },
+  {
+   "name": "bf16.s8.logits_cols",
+   "file": "bf16.s8.logits_cols.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    512
+   ],
+   "sha256": "0a569978e706d2b1f6b51c57960ac8353af6d01066e3bd254aade3730817e9c2",
+   "desc": "logits at the columns listed in vocab_cols (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "bf16.s8.router_keys.4",
+   "file": "bf16.s8.router_keys.4.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "a927443a789f3b41f2075108deaedc240700449b7c3a4978a4411cb403cdc7b7",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "bf16.s8.router_topk.4",
+   "file": "bf16.s8.router_topk.4.i32",
+   "dtype": "i32",
+   "shape": [
+    8,
+    10
+   ],
+   "sha256": "865beb315b01bd8e7ef342100c78c090871b174f27132f92cb6ae3f99710584e",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "bf16.s8.router_keys.6",
+   "file": "bf16.s8.router_keys.6.f32",
+   "dtype": "f32",
+   "shape": [
+    8,
+    16
+   ],
+   "sha256": "d1c8a20609a54c40fcb6512b5b3ed53ed4e85790655fd75deb7a1deb9afb7e91",
+   "desc": "router selection keys sigmoid(logit) + bias, [T, experts]"
+  },
+  {
+   "name": "bf16.s8.router_topk.6",
+   "file": "bf16.s8.router_topk.6.i32",
+   "dtype": "i32",
+   "shape": [
+    8,
+    10
+   ],
+   "sha256": "8437481f22724dbdfa994c557a524bdfa33cb890aaab9b9ac40298cd7fd98bcb",
+   "desc": "selected experts per token in descending key order, [T, k]"
+  },
+  {
+   "name": "bf16.s64.hidden",
+   "file": "bf16.s64.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    32
+   ],
+   "sha256": "cf4fc5ff2d0ca77d0c528d03343d58b21a28514f56f48f3504b78e746d659fda",
+   "desc": "final normed hidden state h[t] (logits = output.weight @ h)"
+  },
+  {
+   "name": "bf16.s64.logsumexp",
+   "file": "bf16.s64.logsumexp.f32",
+   "dtype": "f32",
+   "shape": [
+    64
+   ],
+   "sha256": "e3b9801fbf8334bdc1fb2f6cc3337aa642a55eab94747bdc713dce1469d57010",
+   "desc": "log(sum(exp(logits))) over the whole vocabulary per position"
+  },
+  {
+   "name": "bf16.s64.top16_ids",
+   "file": "bf16.s64.top16_ids.i32",
+   "dtype": "i32",
+   "shape": [
+    64,
+    16
+   ],
+   "sha256": "36fb9ec955e7e7666bdc7caf2d0790f43b9a2b6aa6bbe4781732a10934b1e6a6",
+   "desc": "IDs of the 16 largest logits (rows: all positions, or logits_positions)"
+  },
+  {
+   "name": "bf16.s64.top16_logits",
+   "file": "bf16.s64.top16_logits.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    16
+   ],
+   "sha256": "0ea0f19fd003ef0be6e58492588a61e1b670d7cf5d7fbf5b3a02c740659c88da",
+   "desc": "values of the 16 largest logits (rows as top16_ids)"
+  },
+  {
+   "name": "bf16.s64.logits_cols",
+   "file": "bf16.s64.logits_cols.f32",
+   "dtype": "f32",
+   "shape": [
+    64,
+    512
+   ],
+   "sha256": "996ce769de289ddd068b977e819f60585537f17ff93fcc52bead8f1902bd6b87",
+   "desc": "logits at the columns listed in vocab_cols (rows: all positions, or logits_positions)"
+  }
+ ]
+}

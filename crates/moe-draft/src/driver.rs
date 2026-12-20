@@ -1,0 +1,956 @@
+//! The driver loop: gather proposals, plan rows, run a pass, accept the
+//! longest correct prefix, commit, repeat.
+//!
+//! # Why the output is exact
+//!
+//! With committed tokens `t[0..n]`, the mandatory row of a conversation
+//! feeds `t[n - 1]` and yields the true `t[n]`. A draft row feeds a guess
+//! `d` for `t[n]`; it is valid if and only if `d == t[n]`, and then its own
+//! output is the true `t[n + 1]`, because the picker is a pure function of
+//! logits and position and the logits only depend on the tokens fed. The
+//! driver walks from the mandatory row along the one child whose token
+//! equals the parent's output. Every output on that path is a true token;
+//! the first wrong guess is simply not on the path, and the true token at
+//! its position is the output of its parent. Stop conditions see the
+//! accepted tokens one by one in order and cut the path where generation
+//! without drafts would have stopped.
+
+use std::time::Instant;
+
+use crate::gate::{CostTable, Gate, GateCandidate, GateConfig};
+use crate::model::{
+    ConversationId, DraftRequest, DraftSource, DraftToken, ModelDraft, Proposal, Row, RowModel,
+    Token, TokenPicker,
+};
+use crate::stats::{SourceStats, Stats, bump};
+use crate::stop::{FinishReason, StopRules, StopState};
+
+/// Largest number of nodes read from one proposal.
+pub const MAX_PROPOSAL_NODES: usize = 64;
+/// Largest number of candidate rows kept per conversation and pass.
+pub const MAX_CANDIDATES: usize = 64;
+/// Largest number of draft sources of a driver (besides the model).
+pub const MAX_SOURCES: usize = 31;
+
+const NONE: u32 = u32::MAX;
+
+/// How rows are chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Policy {
+    /// The cost gate decides (default).
+    #[default]
+    Gate,
+    /// Always the best chain up to this depth, whatever it costs.
+    FixedDepth(usize),
+    /// Every proposed row, most likely first, up to the row limit.
+    All,
+    /// No drafts.
+    Off,
+}
+
+/// Settings of a driver.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DriverConfig {
+    /// How rows are chosen.
+    pub policy: Policy,
+    /// Upper limit of rows per pass. Every active conversation always gets
+    /// its mandatory row; the limit only caps draft rows.
+    pub max_rows_per_pass: usize,
+    /// Upper limit of the depth asked from a source.
+    pub max_draft_len: usize,
+    /// Allow several alternatives for the same position (tree). Without it
+    /// only the most likely chain is considered.
+    pub tree: bool,
+    /// Measure the wall time of every pass and let the gate refit its cost
+    /// table from it.
+    pub measure_pass_time: bool,
+    /// Initial cost table of the gate.
+    pub cost: CostTable,
+    /// Settings of the gate.
+    pub gate: GateConfig,
+}
+
+impl Default for DriverConfig {
+    fn default() -> Self {
+        Self {
+            policy: Policy::Gate,
+            max_rows_per_pass: 16,
+            max_draft_len: 16,
+            tree: true,
+            measure_pass_time: false,
+            cost: CostTable::planning_baseline(),
+            gate: GateConfig::default(),
+        }
+    }
+}
+
+/// Errors of the driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error<E> {
+    /// The model failed.
+    Model(E),
+    /// A conversation needs at least one prompt token.
+    EmptyPrompt,
+    /// The conversation id is already in use.
+    DuplicateConversation(ConversationId),
+    /// The conversation id is unknown.
+    UnknownConversation(ConversationId),
+    /// More than [`MAX_SOURCES`] sources.
+    TooManySources,
+    /// The model returned a different number of tokens than rows.
+    ModelOutput {
+        /// Rows in the pass.
+        expected: usize,
+        /// Tokens returned.
+        got: usize,
+    },
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Model(e) => write!(f, "model error: {e}"),
+            Self::EmptyPrompt => write!(f, "the prompt is empty"),
+            Self::DuplicateConversation(c) => write!(f, "conversation {c} already exists"),
+            Self::UnknownConversation(c) => write!(f, "conversation {c} is unknown"),
+            Self::TooManySources => write!(f, "too many draft sources"),
+            Self::ModelOutput { expected, got } => {
+                write!(f, "model returned {got} tokens for {expected} rows")
+            }
+        }
+    }
+}
+
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for Error<E> {}
+
+/// What one pass produced.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PassReport {
+    /// Rows computed in the pass (0 if no conversation was active).
+    pub rows: usize,
+    /// New committed tokens, in order per conversation.
+    pub tokens: Vec<(ConversationId, Token)>,
+    /// Conversations that ended in this pass.
+    pub finished: Vec<(ConversationId, FinishReason)>,
+}
+
+const UNKNOWN: u8 = 0;
+const HIT: u8 = 1;
+const MISS: u8 = 2;
+const DEAD: u8 = 3;
+
+struct PendingNode {
+    token: Token,
+    parent: u32,
+    depth: u32,
+    claimed: f32,
+    state: u8,
+}
+
+/// A proposal waiting for the committed tokens that show how good it was.
+struct Pending {
+    source: usize,
+    base: usize,
+    nodes: Vec<PendingNode>,
+}
+
+struct Conversation {
+    id: ConversationId,
+    tokens: Vec<Token>,
+    prompt_len: usize,
+    stop: StopState,
+    finish: Option<FinishReason>,
+    model_draft: Vec<DraftToken>,
+    pending: Vec<Pending>,
+}
+
+#[derive(Debug, Clone)]
+struct Cand {
+    slot: u32,
+    token: Token,
+    parent: Option<u32>,
+    depth: u32,
+    p_cond: f64,
+    p_reach: f64,
+    primary: u32,
+    child_sum: f64,
+    best_child: u32,
+    chain: bool,
+    row: u32,
+}
+
+#[derive(Default)]
+struct Scratch {
+    active: Vec<usize>,
+    cands: Vec<Cand>,
+    gcands: Vec<GateCandidate>,
+    selected: Vec<u32>,
+    rows: Vec<Row>,
+    picked: Vec<Token>,
+    accepted: Vec<u32>,
+    requests: Vec<DraftRequest>,
+    request_slots: Vec<usize>,
+    drafts: Vec<ModelDraft>,
+    proposal: Proposal,
+    map: Vec<u32>,
+    covered: Vec<f64>,
+    row_cand: Vec<u32>,
+}
+
+/// Generates tokens for any number of conversations against a
+/// [`RowModel`], with drafts from the model and from [`DraftSource`]s.
+pub struct Driver<M: RowModel, P: TokenPicker> {
+    model: M,
+    picker: P,
+    cfg: DriverConfig,
+    gate: Gate,
+    sources: Vec<Box<dyn DraftSource>>,
+    conversations: Vec<Conversation>,
+    stats: Stats,
+    scratch: Scratch,
+    report: PassReport,
+}
+
+impl<M: RowModel, P: TokenPicker> Driver<M, P> {
+    /// A driver without external draft sources. Source index 0 is the
+    /// model's own draft head.
+    pub fn new(model: M, picker: P, cfg: DriverConfig) -> Self {
+        let mut gate = Gate::new(cfg.cost, cfg.gate);
+        gate.add_source(model.draft_step_cost_s());
+        let stats = Stats {
+            sources: vec![SourceStats {
+                name: "model".to_owned(),
+                ..SourceStats::default()
+            }],
+            ..Stats::default()
+        };
+        Self {
+            model,
+            picker,
+            cfg,
+            gate,
+            sources: Vec::new(),
+            conversations: Vec::new(),
+            stats,
+            scratch: Scratch::default(),
+            report: PassReport::default(),
+        }
+    }
+
+    /// Adds a draft source and returns its index in the counters and in the
+    /// gate. Add sources before starting conversations: a source only sees
+    /// tokens committed after it was added.
+    pub fn add_source(&mut self, source: Box<dyn DraftSource>) -> Result<usize, Error<M::Error>> {
+        if self.sources.len() >= MAX_SOURCES {
+            return Err(Error::TooManySources);
+        }
+        let index = self.gate.add_source(source.step_cost_s());
+        self.stats.sources.push(SourceStats {
+            name: source.name().to_owned(),
+            ..SourceStats::default()
+        });
+        self.sources.push(source);
+        Ok(index)
+    }
+
+    /// Starts a conversation: the prompt is ingested, generation begins with
+    /// the next [`step`](Self::step).
+    pub fn start(
+        &mut self,
+        conversation: ConversationId,
+        prompt: &[Token],
+        stop: StopRules,
+    ) -> Result<(), Error<M::Error>> {
+        let Some((_, head)) = prompt.split_last() else {
+            return Err(Error::EmptyPrompt);
+        };
+        if self.index_of(conversation).is_some() {
+            return Err(Error::DuplicateConversation(conversation));
+        }
+        let stop = StopState::new(stop);
+        let finish = (stop.remaining() == 0).then_some(FinishReason::Length);
+        if finish.is_none() {
+            self.model
+                .prefill(conversation, head)
+                .map_err(Error::Model)?;
+            for s in &mut self.sources {
+                s.observe(conversation, prompt);
+            }
+        }
+        self.conversations.push(Conversation {
+            id: conversation,
+            tokens: prompt.to_vec(),
+            prompt_len: prompt.len(),
+            stop,
+            finish,
+            model_draft: Vec::new(),
+            pending: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn index_of(&self, conversation: ConversationId) -> Option<usize> {
+        self.conversations.iter().position(|c| c.id == conversation)
+    }
+
+    /// All tokens of a conversation, prompt included.
+    pub fn tokens(&self, conversation: ConversationId) -> Option<&[Token]> {
+        self.index_of(conversation)
+            .map(|i| self.conversations[i].tokens.as_slice())
+    }
+
+    /// The generated tokens of a conversation.
+    pub fn generated(&self, conversation: ConversationId) -> Option<&[Token]> {
+        self.index_of(conversation).map(|i| {
+            let c = &self.conversations[i];
+            &c.tokens[c.prompt_len..]
+        })
+    }
+
+    /// Why the conversation ended, or `None` while it is running.
+    pub fn finish_reason(&self, conversation: ConversationId) -> Option<FinishReason> {
+        self.index_of(conversation)
+            .and_then(|i| self.conversations[i].finish)
+    }
+
+    /// Removes a conversation and returns its generated tokens. A running
+    /// conversation is aborted.
+    pub fn remove(&mut self, conversation: ConversationId) -> Option<Vec<Token>> {
+        let i = self.index_of(conversation)?;
+        let mut c = self.conversations.remove(i);
+        if c.finish.is_none() {
+            self.model.release(c.id);
+            for s in &mut self.sources {
+                s.forget(c.id);
+            }
+        }
+        Some(c.tokens.split_off(c.prompt_len))
+    }
+
+    /// Number of running conversations.
+    pub fn active(&self) -> usize {
+        self.conversations
+            .iter()
+            .filter(|c| c.finish.is_none())
+            .count()
+    }
+
+    /// Counters.
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// The gate (cost table, learned acceptance).
+    pub fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    /// The gate, e.g. to set a calibrated cost table.
+    pub fn gate_mut(&mut self) -> &mut Gate {
+        &mut self.gate
+    }
+
+    /// The model.
+    pub fn model(&self) -> &M {
+        &self.model
+    }
+
+    /// Settings.
+    pub fn config(&self) -> &DriverConfig {
+        &self.cfg
+    }
+
+    /// Runs passes until no conversation is active.
+    pub fn run(&mut self) -> Result<(), Error<M::Error>> {
+        while self.active() > 0 {
+            self.step()?;
+        }
+        Ok(())
+    }
+
+    /// Runs one pass over all active conversations.
+    pub fn step(&mut self) -> Result<&PassReport, Error<M::Error>> {
+        let Self {
+            model,
+            picker,
+            cfg,
+            gate,
+            sources,
+            conversations,
+            stats,
+            scratch: s,
+            report,
+        } = self;
+        report.rows = 0;
+        report.tokens.clear();
+        report.finished.clear();
+        s.active.clear();
+        s.active.extend(
+            conversations
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.finish.is_none())
+                .map(|(i, _)| i),
+        );
+        if s.active.is_empty() {
+            return Ok(report);
+        }
+        let n_active = s.active.len();
+        let vocab = model.vocab_size();
+
+        // 1. Proposals of all sources, merged into one tree per conversation.
+        s.cands.clear();
+        for (slot, &ci) in s.active.iter().enumerate() {
+            let conv = &mut conversations[ci];
+            let budget = usize::try_from(conv.stop.remaining().saturating_sub(1))
+                .unwrap_or(usize::MAX)
+                .min(cfg.max_draft_len);
+            let start = s.cands.len();
+            if cfg.policy == Policy::Off || budget == 0 {
+                conv.model_draft.clear();
+                continue;
+            }
+            if !conv.model_draft.is_empty() {
+                s.proposal.clear();
+                for d in conv.model_draft.drain(..) {
+                    s.proposal.push_chain(d.token, d.confidence);
+                }
+                absorb(
+                    &mut s.cands,
+                    start,
+                    slot as u32,
+                    0,
+                    &s.proposal,
+                    gate,
+                    vocab,
+                    budget,
+                    conv,
+                    &mut s.map,
+                );
+            }
+            // Free sources first; a source with draft cost is only asked for
+            // what the cheaper ones do not cover already.
+            let count = sources.len();
+            let order = [false, true]
+                .into_iter()
+                .flat_map(|c| (0..count).map(move |si| (si, c)));
+            for (si, costly) in order {
+                let id = si + 1;
+                if (gate.step_cost(id) > 0.0) != costly {
+                    continue;
+                }
+                let source = &mut sources[si];
+                s.covered.clear();
+                if costly {
+                    best_chain(&s.cands, start, &mut s.covered);
+                }
+                let ask = match cfg.policy {
+                    Policy::Gate => gate.draft_depth(id, n_active, budget, &s.covered),
+                    Policy::FixedDepth(d) => d.min(budget),
+                    Policy::All => budget,
+                    Policy::Off => 0,
+                };
+                if ask == 0 {
+                    continue;
+                }
+                s.proposal.clear();
+                source.propose(conv.id, &conv.tokens, ask, &mut s.proposal);
+                if s.proposal.nodes.is_empty() {
+                    continue;
+                }
+                let st = &mut stats.sources[id];
+                st.proposals += 1;
+                st.proposed_tokens += s.proposal.nodes.len() as u64;
+                if s.proposal.cost_s.is_finite() && s.proposal.cost_s > 0.0 {
+                    st.draft_cost_s += s.proposal.cost_s;
+                }
+                if gate.step_cost(id) > 0.0 {
+                    gate.observe_draft(id, s.proposal.nodes.len(), s.proposal.cost_s);
+                }
+                absorb(
+                    &mut s.cands,
+                    start,
+                    slot as u32,
+                    id,
+                    &s.proposal,
+                    gate,
+                    vocab,
+                    budget,
+                    conv,
+                    &mut s.map,
+                );
+            }
+            finalize(&mut s.cands, start);
+        }
+
+        // 2. Choose the rows.
+        s.selected.clear();
+        match cfg.policy {
+            Policy::Off => {}
+            Policy::Gate => {
+                s.gcands.clear();
+                s.gcands.extend(s.cands.iter().map(|c| GateCandidate {
+                    parent: c.parent,
+                    p_reach: c.p_reach,
+                    eligible: cfg.tree || c.chain,
+                }));
+                gate.select(&s.gcands, n_active, cfg.max_rows_per_pass, &mut s.selected);
+            }
+            Policy::FixedDepth(d) => {
+                s.selected.extend((0..s.cands.len() as u32).filter(|&i| {
+                    s.cands[i as usize].chain && s.cands[i as usize].depth as usize <= d
+                }));
+                s.selected.sort_by_key(|&i| (s.cands[i as usize].depth, i));
+                s.selected
+                    .truncate(cfg.max_rows_per_pass.saturating_sub(n_active));
+            }
+            Policy::All => {
+                s.selected.extend(
+                    (0..s.cands.len() as u32).filter(|&i| cfg.tree || s.cands[i as usize].chain),
+                );
+                s.selected.sort_by(|&a, &b| {
+                    let (ca, cb) = (&s.cands[a as usize], &s.cands[b as usize]);
+                    cb.p_reach
+                        .total_cmp(&ca.p_reach)
+                        .then(ca.depth.cmp(&cb.depth))
+                        .then(a.cmp(&b))
+                });
+                s.selected
+                    .truncate(cfg.max_rows_per_pass.saturating_sub(n_active));
+            }
+        }
+
+        // 3. Lay out the rows: mandatory rows first, then drafts.
+        s.rows.clear();
+        for &ci in &s.active {
+            let conv = &conversations[ci];
+            let last = conv.tokens.len() - 1;
+            s.rows.push(Row {
+                conversation: conv.id,
+                position: last as u64,
+                token: conv.tokens[last],
+                parent: None,
+            });
+        }
+        s.row_cand.clear();
+        s.row_cand.resize(n_active, NONE);
+        for &c in &s.selected {
+            let cand = &s.cands[c as usize];
+            let parent_row = match cand.parent {
+                None => cand.slot,
+                Some(p) => s.cands[p as usize].row,
+            };
+            if parent_row == NONE {
+                // The parent was cut off by a limit; the row would be useless.
+                continue;
+            }
+            let conv = &conversations[s.active[cand.slot as usize]];
+            let row = s.rows.len() as u32;
+            s.rows.push(Row {
+                conversation: conv.id,
+                position: (conv.tokens.len() - 1) as u64 + u64::from(cand.depth),
+                token: cand.token,
+                parent: Some(parent_row),
+            });
+            bump(
+                &mut stats.sources[cand.primary as usize].rows_by_depth,
+                cand.depth,
+            );
+            s.cands[c as usize].row = row;
+            s.row_cand.push(c);
+        }
+
+        // 4. The pass.
+        s.picked.clear();
+        let started = cfg.measure_pass_time.then(Instant::now);
+        model
+            .run_pass(&s.rows, picker, &mut s.picked)
+            .map_err(Error::Model)?;
+        if let Some(t) = started {
+            gate.observe_pass(s.rows.len(), t.elapsed().as_secs_f64());
+        }
+        if s.picked.len() != s.rows.len() {
+            return Err(Error::ModelOutput {
+                expected: s.rows.len(),
+                got: s.picked.len(),
+            });
+        }
+
+        // 5. Accept along the one correct path; stop rules cut it.
+        s.accepted.clear();
+        s.requests.clear();
+        s.request_slots.clear();
+        let active_after = n_active; // upper bound, good enough for the draft decision
+        for (slot, &ci) in s.active.iter().enumerate() {
+            let conv = &mut conversations[ci];
+            let first_new = conv.tokens.len();
+            let mut row = slot as u32;
+            let mut free_rows = 0;
+            loop {
+                let token = s.picked[row as usize];
+                s.accepted.push(row);
+                conv.tokens.push(token);
+                report.tokens.push((conv.id, token));
+                if let Some(reason) = conv.stop.push(token) {
+                    conv.finish = Some(reason);
+                    report.finished.push((conv.id, reason));
+                    break;
+                }
+                let Some(next) = next_accepted(&s.rows, &s.picked, row) else {
+                    break;
+                };
+                let cand = &s.cands[s.row_cand[next as usize] as usize];
+                if gate.step_cost(cand.primary as usize) <= 0.0 {
+                    free_rows += 1;
+                }
+                bump(
+                    &mut stats.sources[cand.primary as usize].accepted_by_depth,
+                    cand.depth,
+                );
+                stats.accepted_draft_rows += 1;
+                row = next;
+            }
+            stats.tokens += (conv.tokens.len() - first_new) as u64;
+
+            // Learn from every proposal, computed or not.
+            score(conv, gate, stats);
+            for source in sources.iter_mut() {
+                source.observe(conv.id, &conv.tokens[first_new..]);
+            }
+            if conv.finish.is_some() {
+                conv.pending.clear();
+                continue;
+            }
+            let max = (model.max_draft_depth() as usize)
+                .min(cfg.max_draft_len)
+                .min(
+                    usize::try_from(conv.stop.remaining().saturating_sub(1)).unwrap_or(usize::MAX),
+                );
+            // If free sources carried the pass to the end of their chain, they
+            // will most likely carry the next one as far: the model's draft
+            // head is only asked if it would go deeper than that.
+            let used_up = !s.rows.iter().any(|r| r.parent == Some(row));
+            s.covered.clear();
+            if used_up {
+                s.covered.resize(free_rows, 1.0);
+            }
+            let depth = match cfg.policy {
+                Policy::Gate => gate.draft_depth(0, active_after, max, &s.covered),
+                Policy::FixedDepth(d) => d.min(max),
+                Policy::All => max,
+                Policy::Off => 0,
+            };
+            if depth > 0 {
+                s.requests.push(DraftRequest {
+                    row,
+                    depth: depth as u32,
+                });
+                s.request_slots.push(ci);
+            }
+        }
+
+        // 6. Commit; the model drafts from the last accepted rows.
+        s.accepted.sort_unstable();
+        s.drafts.clear();
+        model
+            .commit(&s.accepted, &s.requests, &mut s.drafts)
+            .map_err(Error::Model)?;
+        for draft in s.drafts.drain(..) {
+            let Some(i) = s.requests.iter().position(|r| r.row == draft.row) else {
+                continue;
+            };
+            let conv = &mut conversations[s.request_slots[i]];
+            if draft.tokens.is_empty() || !conv.model_draft.is_empty() {
+                continue;
+            }
+            let st = &mut stats.sources[0];
+            st.proposals += 1;
+            st.proposed_tokens += draft.tokens.len() as u64;
+            st.draft_cost_s += gate.step_cost(0) * draft.tokens.len() as f64;
+            conv.model_draft = draft.tokens;
+        }
+        for &ci in &s.active {
+            let conv = &conversations[ci];
+            if conv.finish.is_some() {
+                model.release(conv.id);
+                for source in sources.iter_mut() {
+                    source.forget(conv.id);
+                }
+            }
+        }
+
+        stats.passes += 1;
+        stats.rows += s.rows.len() as u64;
+        stats.mandatory_rows += n_active as u64;
+        stats.draft_rows += (s.rows.len() - n_active) as u64;
+        stats.discarded_rows += (s.rows.len() - s.accepted.len()) as u64;
+        report.rows = s.rows.len();
+        Ok(report)
+    }
+}
+
+/// The acceptance rule: the row that follows `row` on the accepted path of a
+/// pass, or `None` if the path ends at `row`.
+///
+/// `row` must itself be accepted (a mandatory row, or a row returned by
+/// this function). Its output `picked[row]` is then the true next token, and
+/// a row that hangs off `row` is valid exactly if it fed that token. The
+/// rule only needs the rows of the pass and the chosen tokens, so it can
+/// run wherever the pass runs.
+///
+/// ```
+/// use moe_draft::{Row, next_accepted};
+/// let row = |position, token, parent| Row { conversation: 1, position, token, parent };
+/// // Mandatory row, two guesses for the next token, one guess after the second.
+/// let rows = [row(4, 10, None), row(5, 20, Some(0)), row(5, 21, Some(0)), row(6, 30, Some(2))];
+/// let picked = [21, 99, 30, 31];
+/// assert_eq!(next_accepted(&rows, &picked, 0), Some(2));
+/// assert_eq!(next_accepted(&rows, &picked, 2), Some(3));
+/// assert_eq!(next_accepted(&rows, &picked, 3), None);
+/// ```
+pub fn next_accepted(rows: &[Row], picked: &[Token], row: u32) -> Option<u32> {
+    let token = *picked.get(row as usize)?;
+    (row as usize + 1..rows.len())
+        .find(|&i| rows[i].parent == Some(row) && rows[i].token == token)
+        .map(|i| i as u32)
+}
+
+/// Merges one proposal into the candidate tree of a conversation and files
+/// it for scoring.
+#[allow(clippy::too_many_arguments)]
+fn absorb(
+    cands: &mut Vec<Cand>,
+    start: usize,
+    slot: u32,
+    source: usize,
+    proposal: &Proposal,
+    gate: &Gate,
+    vocab: u32,
+    budget: usize,
+    conv: &mut Conversation,
+    map: &mut Vec<u32>,
+) {
+    map.clear();
+    let mut nodes: Vec<PendingNode> =
+        Vec::with_capacity(proposal.nodes.len().min(MAX_PROPOSAL_NODES));
+    for (i, node) in proposal.nodes.iter().take(MAX_PROPOSAL_NODES).enumerate() {
+        let claimed = if node.p_accept.is_finite() {
+            node.p_accept.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Parents must come first; anything else is ignored with its subtree.
+        let place = match node.parent {
+            None => Some((NONE, 1)),
+            Some(p) if (p as usize) < i && nodes[p as usize].state != DEAD => {
+                Some((p, nodes[p as usize].depth + 1))
+            }
+            Some(_) => None,
+        };
+        let Some((parent, depth)) = place else {
+            nodes.push(PendingNode {
+                token: node.token,
+                parent: NONE,
+                depth: 0,
+                claimed,
+                state: DEAD,
+            });
+            map.push(NONE);
+            continue;
+        };
+        nodes.push(PendingNode {
+            token: node.token,
+            parent,
+            depth,
+            claimed,
+            state: UNKNOWN,
+        });
+        let parent_cand = if parent == NONE {
+            None
+        } else {
+            Some(map[parent as usize])
+        };
+        if parent_cand == Some(NONE) || node.token >= vocab || depth as usize > budget {
+            map.push(NONE);
+            continue;
+        }
+        let p = gate.p_accept(source, depth, f64::from(claimed));
+        let found = cands[start..]
+            .iter()
+            .position(|c| c.parent == parent_cand && c.token == node.token)
+            .map(|k| start + k);
+        match found {
+            Some(k) => {
+                // The same token from two sources is one row.
+                if p > cands[k].p_cond {
+                    cands[k].p_cond = p;
+                    cands[k].primary = source as u32;
+                }
+                map.push(k as u32);
+            }
+            None if cands.len() - start < MAX_CANDIDATES => {
+                map.push(cands.len() as u32);
+                cands.push(Cand {
+                    slot,
+                    token: node.token,
+                    parent: parent_cand,
+                    depth,
+                    p_cond: p,
+                    p_reach: 0.0,
+                    primary: source as u32,
+                    child_sum: 0.0,
+                    best_child: NONE,
+                    chain: false,
+                    row: NONE,
+                });
+            }
+            None => map.push(NONE),
+        }
+    }
+    if conv.pending.len() >= MAX_CANDIDATES {
+        conv.pending.remove(0);
+    }
+    conv.pending.push(Pending {
+        source,
+        base: conv.tokens.len(),
+        nodes,
+    });
+}
+
+/// Reach probabilities along the most likely chain of `cands[start..]`,
+/// by depth.
+fn best_chain(cands: &[Cand], start: usize, out: &mut Vec<f64>) {
+    let mut at: Option<u32> = None;
+    let mut reach = 1.0;
+    loop {
+        let best = cands[start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.parent == at)
+            .max_by(|a, b| a.1.p_cond.total_cmp(&b.1.p_cond));
+        let Some((i, c)) = best else { break };
+        reach *= c.p_cond;
+        out.push(reach);
+        at = Some((start + i) as u32);
+    }
+}
+
+/// Completes the candidates of one conversation (`cands[start..]`):
+/// alternatives for the same position share at most probability 1, reach
+/// probabilities are products along the path, and the most likely chain is
+/// marked.
+fn finalize(cands: &mut [Cand], start: usize) {
+    let mut root_sum = 0.0;
+    let mut root_best = NONE;
+    for i in start..cands.len() {
+        let p = cands[i].p_cond;
+        match cands[i].parent {
+            None => {
+                root_sum += p;
+                if root_best == NONE || p > cands[root_best as usize].p_cond {
+                    root_best = i as u32;
+                }
+            }
+            Some(parent) => {
+                let parent = parent as usize;
+                cands[parent].child_sum += p;
+                let best = cands[parent].best_child;
+                if best == NONE || p > cands[best as usize].p_cond {
+                    cands[parent].best_child = i as u32;
+                }
+            }
+        }
+    }
+    for i in start..cands.len() {
+        let (sum, parent_reach, chain) = match cands[i].parent {
+            None => (root_sum, 1.0, root_best == i as u32),
+            Some(parent) => {
+                let parent = &cands[parent as usize];
+                (
+                    parent.child_sum,
+                    parent.p_reach,
+                    parent.chain && parent.best_child == i as u32,
+                )
+            }
+        };
+        let p = if sum > 1.0 {
+            cands[i].p_cond / sum
+        } else {
+            cands[i].p_cond
+        };
+        cands[i].p_reach = parent_reach * p;
+        cands[i].chain = chain;
+    }
+}
+
+/// Compares the filed proposals of a conversation with the tokens committed
+/// since and reports every decided token to the gate.
+fn score(conv: &mut Conversation, gate: &mut Gate, stats: &mut Stats) {
+    let known = conv.tokens.len();
+    let tokens = &conv.tokens;
+    conv.pending.retain_mut(|pending| {
+        let mut open = false;
+        for i in 0..pending.nodes.len() {
+            if pending.nodes[i].state != UNKNOWN {
+                continue;
+            }
+            let parent = pending.nodes[i].parent;
+            if parent != NONE {
+                match pending.nodes[parent as usize].state {
+                    HIT => {}
+                    UNKNOWN => {
+                        open = true;
+                        continue;
+                    }
+                    _ => {
+                        pending.nodes[i].state = DEAD;
+                        continue;
+                    }
+                }
+            }
+            let node = &mut pending.nodes[i];
+            let position = pending.base + node.depth as usize - 1;
+            if position >= known {
+                open = true;
+                continue;
+            }
+            let hit = tokens[position] == node.token;
+            node.state = if hit { HIT } else { MISS };
+            gate.record(pending.source, node.depth, f64::from(node.claimed), hit);
+            let st = &mut stats.sources[pending.source];
+            bump(&mut st.scored_by_depth, node.depth);
+            if hit {
+                bump(&mut st.scored_hits_by_depth, node.depth);
+            }
+        }
+        open
+    });
+}
+
+/// Generates the continuation of one prompt and returns the new tokens, the
+/// reason for the end and the counters.
+pub fn generate<M: RowModel, P: TokenPicker>(
+    model: M,
+    picker: P,
+    cfg: DriverConfig,
+    sources: Vec<Box<dyn DraftSource>>,
+    conversation: ConversationId,
+    prompt: &[Token],
+    stop: StopRules,
+) -> Result<(Vec<Token>, FinishReason, Stats), Error<M::Error>> {
+    let mut driver = Driver::new(model, picker, cfg);
+    for s in sources {
+        driver.add_source(s)?;
+    }
+    driver.start(conversation, prompt, stop)?;
+    driver.run()?;
+    let reason = driver
+        .finish_reason(conversation)
+        .unwrap_or(FinishReason::Length);
+    let stats = driver.stats().clone();
+    Ok((
+        driver.remove(conversation).unwrap_or_default(),
+        reason,
+        stats,
+    ))
+}

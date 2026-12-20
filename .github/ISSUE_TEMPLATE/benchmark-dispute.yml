@@ -1,0 +1,57 @@
+name: Benchmark dispute
+description: A result on the leaderboard cannot be reproduced or looks implausible.
+title: "[dispute] "
+labels: ["leaderboard:dispute"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Disputes keep the leaderboard honest, and they are welcome for every engine, including MoE itself.
+
+        - The strongest argument is your own result file from the same hardware class, engine version and model files.
+        - A disputed result stays visible and is marked as `disputed`. The submitter has 14 days to answer with a fresh run.
+        - Please stay factual. A number that cannot be reproduced is not an accusation; unrecorded differences in memory speed, firmware or drivers are the usual cause.
+        - No host names, addresses, paths or logs. Only result files written by the benchmark tool.
+  - type: input
+    id: result-id
+    attributes:
+      label: Result identifier
+      description: Twelve characters, shown on the leaderboard and in the file name.
+      placeholder: "3f9a1c0b7d2e"
+    validations:
+      required: true
+  - type: dropdown
+    id: reason
+    attributes:
+      label: Reason
+      options:
+        - Speed cannot be reproduced
+        - Accuracy differs
+        - Output of the deterministic run differs
+        - Hardware or configuration looks implausible
+        - Result does not follow the rules for a valid run
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: explanation
+    attributes:
+      label: Explanation
+      description: What did you observe, and how does it differ from the published result?
+    validations:
+      required: true
+  - type: textarea
+    id: own-result
+    attributes:
+      label: Your own result file
+      description: The complete content of your own JSON file, if you have one. It is treated as data and validated like any submission.
+      render: json
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: This issue contains no private data (host names, addresses, user names, paths, tokens).
+          required: true

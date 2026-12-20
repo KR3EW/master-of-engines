@@ -1,0 +1,47 @@
+{
+  "_comment": "Task texts of the moe-bench suite. Written for this project, no third-party text. Licensed like the rest of the repository.",
+  "en": {
+    "system_short": "You are a careful technical writer. Follow the instruction exactly and do not ask questions.",
+    "decode": "Above is a part of an operating handbook. Continue it with new sections in the same style: more procedures, more notes, more questions and answers. Do not repeat sections that already exist. Keep writing until you are stopped.",
+    "prefill": "Above is a part of an operating handbook. Answer with the single word: read.",
+    "ttft": "Above is a part of an operating handbook. In one sentence: what is this handbook for?",
+    "parallel": "Above is a part of an operating handbook. Write a friendly summary of it for a new member, about 200 words.",
+    "prose": "Explain to a new member in simple words what the workshop is for and why the house rules are strict about machines of class C. About 250 words, friendly, without technical terms.",
+    "code": "Write a Python script (standard library only) that reads a list of bookings as JSON from standard input and prints one line per machine: number of bookings, total minutes, first and last start time. Add short comments.",
+    "extract": "Name the five most important house rules as a numbered list and quote for each rule the sentence from the handbook that you rely on.",
+    "copy": "Repeat the section 'House rules' from the handbook word for word and completely, character by character, without an introduction and without a comment.",
+    "followups": [
+      "Which house rule applies when a guest wants to use the band saw? Answer in two sentences.",
+      "And what changes if a member stands next to the guest?",
+      "Summarise both answers in one sentence for the notice board.",
+      "Translate that sentence into plain words a child would understand.",
+      "Now list the three rules a guest should read first.",
+      "Which of them is broken most easily, and why?"
+    ],
+    "abort": "Write a very long story about a day in the workshop, at least 3000 words.",
+    "after_abort": "Answer with the single word: ready.",
+    "determinism": "Describe in exactly ten numbered steps how a member books a machine, using only the handbook. Reference code of this run: {challenge}."
+  },
+  "de": {
+    "system_short": "Du bist eine sorgfältige technische Redakteurin. Befolge die Anweisung genau und stelle keine Rückfragen.",
+    "decode": "Oben steht ein Teil eines Betriebshandbuchs. Setze es mit neuen Abschnitten im selben Stil fort: weitere Abläufe, weitere Hinweise, weitere Fragen und Antworten. Wiederhole keine vorhandenen Abschnitte. Schreibe weiter, bis du gestoppt wirst.",
+    "prefill": "Oben steht ein Teil eines Betriebshandbuchs. Antworte mit dem einen Wort: gelesen.",
+    "ttft": "Oben steht ein Teil eines Betriebshandbuchs. In einem Satz: Wozu dient dieses Handbuch?",
+    "parallel": "Oben steht ein Teil eines Betriebshandbuchs. Schreibe eine freundliche Zusammenfassung für ein neues Mitglied, etwa 200 Wörter.",
+    "prose": "Erkläre einem neuen Mitglied in einfachen Worten, wozu die Werkstatt da ist und warum die Hausregeln bei Maschinen der Klasse C so streng sind. Etwa 250 Wörter, freundlich, ohne Fachbegriffe.",
+    "code": "Schreibe ein Python-Skript (nur Standardbibliothek), das eine Liste von Buchungen als JSON von der Standardeingabe liest und je Maschine eine Zeile ausgibt: Zahl der Buchungen, Minuten gesamt, erste und letzte Startzeit. Mit kurzen Kommentaren.",
+    "extract": "Nenne die fünf wichtigsten Hausregeln als nummerierte Liste und zitiere zu jeder Regel den Satz aus dem Handbuch, auf den du dich stützt.",
+    "copy": "Gib den Abschnitt 'Hausregeln' aus dem Handbuch wörtlich und vollständig wieder, Zeichen für Zeichen, ohne Einleitung und ohne Kommentar.",
+    "followups": [
+      "Welche Hausregel gilt, wenn ein Gast an die Bandsäge möchte? Antworte in zwei Sätzen.",
+      "Und was ändert sich, wenn ein Mitglied neben dem Gast steht?",
+      "Fasse beide Antworten in einem Satz für den Aushang zusammen.",
+      "Übersetze diesen Satz in einfache Worte, die ein Kind versteht.",
+      "Nenne jetzt die drei Regeln, die ein Gast zuerst lesen sollte.",
+      "Welche davon wird am leichtesten gebrochen, und warum?"
+    ],
+    "abort": "Schreibe eine sehr lange Geschichte über einen Tag in der Werkstatt, mindestens 3000 Wörter.",
+    "after_abort": "Antworte mit dem einen Wort: bereit.",
+    "determinism": "Beschreibe in genau zehn nummerierten Schritten, wie ein Mitglied eine Maschine bucht, nur anhand des Handbuchs. Kennung dieses Laufs: {challenge}."
+  }
+}

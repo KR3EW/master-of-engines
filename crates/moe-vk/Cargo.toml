@@ -1,0 +1,17 @@
+[package]
+name = "moe-vk"
+description = "Vulkan compute foundation for MoE: device, arenas, recorded sequences, generated kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
+moe-format = { path = "../moe-format" }
+serde_json = "1"
+
+[lints]
+workspace = true

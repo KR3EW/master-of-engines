@@ -1,0 +1,231 @@
+{
+  "_comment": "Scenario definitions of moe-bench. Data, not code: sizes, sampling and the mapping to leaderboard scenario ids. prompt_tokens is nominal; the real count comes from the endpoint. Agent scenarios always send the complete system text.",
+  "suite_version": "0.1",
+  "seed": 20261220,
+  "chars_per_token": 4.0,
+  "noisy_cv_pct": 5.0,
+  "outlier_pct": 15.0,
+  "warmup_runs": 1,
+  "runs": 5,
+  "sampling": {
+    "greedy": {
+      "temperature": 0
+    },
+    "vendor": {
+      "temperature": 1.0,
+      "top_p": 0.95
+    }
+  },
+  "determinism": {
+    "prompt_id": "handbook-ten-steps-v1",
+    "prompt_tokens": 512,
+    "max_tokens": 256
+  },
+  "scenarios": [
+    {
+      "id": "decode-short",
+      "kind": "decode",
+      "prompt_tokens": 512,
+      "max_tokens": 128,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "quick",
+        "all"
+      ],
+      "schema": {
+        "decode-short": "decode_tok_s"
+      }
+    },
+    {
+      "id": "decode-long",
+      "kind": "decode",
+      "prompt_tokens": 512,
+      "max_tokens": 2048,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "all"
+      ],
+      "schema": {
+        "decode-long": "decode_tok_s"
+      }
+    },
+    {
+      "id": "prefill-512",
+      "kind": "prefill",
+      "prompt_tokens": 512,
+      "max_tokens": 1,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "quick",
+        "all"
+      ],
+      "schema": {
+        "prefill-512": "prefill_tok_s"
+      }
+    },
+    {
+      "id": "prefill-2k",
+      "kind": "prefill",
+      "prompt_tokens": 2048,
+      "max_tokens": 1,
+      "sampling": "greedy",
+      "sets": [
+        "all"
+      ]
+    },
+    {
+      "id": "prefill-8k",
+      "kind": "prefill",
+      "prompt_tokens": 8192,
+      "max_tokens": 1,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "all"
+      ],
+      "schema": {
+        "prefill-8k": "prefill_tok_s"
+      }
+    },
+    {
+      "id": "prefill-18k",
+      "kind": "prefill",
+      "prompt_tokens": 18000,
+      "max_tokens": 1,
+      "sampling": "greedy",
+      "sets": [
+        "everyday",
+        "all"
+      ]
+    },
+    {
+      "id": "ttft-chat",
+      "kind": "ttft",
+      "prompt_tokens": 1024,
+      "max_tokens": 16,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "quick",
+        "all"
+      ],
+      "schema": {
+        "ttft-chat": "ttft_ms"
+      }
+    },
+    {
+      "id": "agent-prose",
+      "kind": "agent",
+      "prompt_tokens": 18000,
+      "task": "prose",
+      "max_tokens": 600,
+      "sampling": "vendor",
+      "sets": [
+        "everyday",
+        "acceptance",
+        "all"
+      ]
+    },
+    {
+      "id": "agent-code",
+      "kind": "agent",
+      "prompt_tokens": 18000,
+      "task": "code",
+      "max_tokens": 600,
+      "sampling": "vendor",
+      "sets": [
+        "everyday",
+        "acceptance",
+        "all"
+      ]
+    },
+    {
+      "id": "agent-extract",
+      "kind": "agent",
+      "prompt_tokens": 18000,
+      "task": "extract",
+      "max_tokens": 600,
+      "sampling": "vendor",
+      "sets": [
+        "everyday",
+        "acceptance",
+        "all"
+      ]
+    },
+    {
+      "id": "agent-copy",
+      "kind": "agent",
+      "prompt_tokens": 18000,
+      "task": "copy",
+      "max_tokens": 1500,
+      "sampling": "greedy",
+      "sets": [
+        "everyday",
+        "all"
+      ]
+    },
+    {
+      "id": "followup",
+      "kind": "followup",
+      "prompt_tokens": 4096,
+      "max_tokens": 160,
+      "turns": 4,
+      "sampling": "greedy",
+      "sets": [
+        "everyday",
+        "quick",
+        "all"
+      ]
+    },
+    {
+      "id": "parallel-4",
+      "kind": "parallel",
+      "prompt_tokens": 256,
+      "max_tokens": 256,
+      "parallel": 4,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "quick",
+        "all"
+      ],
+      "schema": {
+        "parallel-4-total": "total_tok_s",
+        "parallel-4-stream": "stream_tok_s",
+        "parallel-4-ttft-p95": "ttft_p95_ms"
+      }
+    },
+    {
+      "id": "parallel-16",
+      "kind": "parallel",
+      "prompt_tokens": 256,
+      "max_tokens": 256,
+      "parallel": 16,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "all"
+      ],
+      "schema": {
+        "parallel-16-total": "total_tok_s",
+        "parallel-16-stream": "stream_tok_s",
+        "parallel-16-ttft-p95": "ttft_p95_ms"
+      }
+    },
+    {
+      "id": "abort-recovery",
+      "kind": "abort",
+      "prompt_tokens": 512,
+      "max_tokens": 2048,
+      "abort_after_chunks": 32,
+      "sampling": "greedy",
+      "sets": [
+        "everyday",
+        "all"
+      ]
+    }
+  ]
+}

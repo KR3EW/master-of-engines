@@ -1,0 +1,367 @@
+//! Server configuration, read once from `MOE_*` environment variables.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+/// A value that must never be printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Sampling values used for fields a request leaves out. A value in the
+/// request always wins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Defaults {
+    /// `temperature`
+    pub temperature: f32,
+    /// `top_p`
+    pub top_p: f32,
+    /// `top_k` (0 = off)
+    pub top_k: u32,
+    /// `min_p` (0 = off)
+    pub min_p: f32,
+    /// `max_tokens`; `None` means "until the context is full".
+    pub max_tokens: Option<u32>,
+    /// `reasoning_effort`; `None` means the default of the tokenizer file.
+    pub reasoning_effort: Option<String>,
+}
+
+/// Everything the server reads from the environment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    /// Address to bind to.
+    pub host: IpAddr,
+    /// Port to bind to (0 = any free port).
+    pub port: u16,
+    /// Bearer key clients must send; `None` disables the check.
+    pub api_key: Option<Secret>,
+    /// Largest accepted request body in bytes.
+    pub max_body_bytes: usize,
+    /// Generations that run at the same time.
+    pub max_concurrent: usize,
+    /// Requests that may wait for a free slot.
+    pub max_queue: usize,
+    /// Longest wait for a free slot.
+    pub queue_timeout: Duration,
+    /// Longest silence of the engine between two events; `None` = no limit.
+    pub idle_timeout: Option<Duration>,
+    /// Write log lines.
+    pub log: bool,
+    /// Sampling defaults.
+    pub defaults: Defaults,
+    /// `MOE_*` variables that were set but are not known.
+    pub unknown_env: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            host: IpAddr::from([127, 0, 0, 1]),
+            port: 8080,
+            api_key: None,
+            max_body_bytes: 16 * 1024 * 1024,
+            max_concurrent: 1,
+            max_queue: 16,
+            queue_timeout: Duration::from_secs(60),
+            idle_timeout: None,
+            log: true,
+            defaults: Defaults {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0.0,
+                max_tokens: None,
+                reasoning_effort: None,
+            },
+            unknown_env: Vec::new(),
+        }
+    }
+}
+
+/// A variable with a value that cannot be used; the text names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// The variables the server reads: name, default, whether changing it can
+/// change the generated output, meaning.
+pub const VARIABLES: &[(&str, &str, bool, &str)] = &[
+    ("MOE_HOST", "127.0.0.1", false, "address to bind to"),
+    ("MOE_PORT", "8080", false, "port to bind to"),
+    (
+        "MOE_API_KEY",
+        "(unset)",
+        false,
+        "bearer key clients must send",
+    ),
+    (
+        "MOE_MAX_BODY_BYTES",
+        "16777216",
+        false,
+        "largest request body",
+    ),
+    (
+        "MOE_MAX_CONCURRENT",
+        "1",
+        false,
+        "generations running at the same time",
+    ),
+    (
+        "MOE_MAX_QUEUE",
+        "16",
+        false,
+        "requests that may wait for a slot",
+    ),
+    (
+        "MOE_QUEUE_TIMEOUT_S",
+        "60",
+        false,
+        "longest wait for a slot",
+    ),
+    (
+        "MOE_IDLE_TIMEOUT_S",
+        "0",
+        false,
+        "longest engine silence, 0 = off",
+    ),
+    ("MOE_LOG", "on", false, "log lines on stderr: on or off"),
+    (
+        "MOE_DEFAULT_TEMPERATURE",
+        "1.0",
+        true,
+        "temperature if the request has none",
+    ),
+    (
+        "MOE_DEFAULT_TOP_P",
+        "1.0",
+        true,
+        "top_p if the request has none",
+    ),
+    (
+        "MOE_DEFAULT_TOP_K",
+        "0",
+        true,
+        "top_k if the request has none",
+    ),
+    (
+        "MOE_DEFAULT_MIN_P",
+        "0.0",
+        true,
+        "min_p if the request has none",
+    ),
+    (
+        "MOE_DEFAULT_MAX_TOKENS",
+        "(unset)",
+        true,
+        "max_tokens if the request has none",
+    ),
+    (
+        "MOE_DEFAULT_REASONING_EFFORT",
+        "(unset)",
+        true,
+        "reasoning_effort if the request has none",
+    ),
+];
+
+fn parse<T: std::str::FromStr>(name: &str, value: &str, expected: &str) -> Result<T, ConfigError> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| ConfigError(format!("{name}: expected {expected}")))
+}
+
+fn check(ok: bool, name: &str, expected: &str) -> Result<(), ConfigError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(ConfigError(format!("{name}: expected {expected}")))
+    }
+}
+
+impl Config {
+    /// Reads the configuration from the process environment. `also_known`
+    /// lists `MOE_*` variables that belong to other parts of the program and
+    /// must not be reported as unknown.
+    pub fn from_env(also_known: &[&str]) -> Result<Self, ConfigError> {
+        Self::from_vars(
+            std::env::vars_os().filter_map(|(name, value)| {
+                Some((
+                    name.into_string().ok()?,
+                    value.to_string_lossy().into_owned(),
+                ))
+            }),
+            also_known,
+        )
+    }
+
+    /// Reads the configuration from name and value pairs. Names without the
+    /// prefix `MOE_` are skipped. Error texts name the variable and never
+    /// contain its value.
+    pub fn from_vars(
+        vars: impl IntoIterator<Item = (String, String)>,
+        also_known: &[&str],
+    ) -> Result<Self, ConfigError> {
+        let mut config = Config::default();
+        for (name, value) in vars {
+            if !name.starts_with("MOE_") {
+                continue;
+            }
+            let n = name.as_str();
+            match n {
+                "MOE_HOST" => config.host = parse(n, &value, "an IP address")?,
+                "MOE_PORT" => config.port = parse(n, &value, "a port number")?,
+                "MOE_API_KEY" => {
+                    check(!value.is_empty(), n, "a non-empty key")?;
+                    config.api_key = Some(Secret(value));
+                }
+                "MOE_MAX_BODY_BYTES" => {
+                    config.max_body_bytes = parse(n, &value, "a number of bytes")?;
+                    check(config.max_body_bytes > 0, n, "a number above 0")?;
+                }
+                "MOE_MAX_CONCURRENT" => {
+                    config.max_concurrent = parse(n, &value, "a number from 1 to 1024")?;
+                    check(
+                        (1..=1024).contains(&config.max_concurrent),
+                        n,
+                        "a number from 1 to 1024",
+                    )?;
+                }
+                "MOE_MAX_QUEUE" => config.max_queue = parse(n, &value, "a number")?,
+                "MOE_QUEUE_TIMEOUT_S" => {
+                    let seconds: f64 = parse(n, &value, "seconds")?;
+                    check(
+                        seconds.is_finite() && (0.0..=86400.0).contains(&seconds),
+                        n,
+                        "seconds from 0 to 86400",
+                    )?;
+                    config.queue_timeout = Duration::from_secs_f64(seconds);
+                }
+                "MOE_IDLE_TIMEOUT_S" => {
+                    let seconds: f64 = parse(n, &value, "seconds")?;
+                    check(
+                        seconds.is_finite() && (0.0..=86400.0).contains(&seconds),
+                        n,
+                        "seconds from 0 to 86400",
+                    )?;
+                    config.idle_timeout = (seconds > 0.0).then(|| Duration::from_secs_f64(seconds));
+                }
+                "MOE_LOG" => {
+                    config.log = match value.trim() {
+                        "on" | "1" | "true" => true,
+                        "off" | "0" | "false" => false,
+                        _ => return Err(ConfigError(format!("{n}: expected on or off"))),
+                    }
+                }
+                "MOE_DEFAULT_TEMPERATURE" => {
+                    let v: f32 = parse(n, &value, "a number")?;
+                    check(v.is_finite() && v >= 0.0, n, "a number of at least 0")?;
+                    config.defaults.temperature = v;
+                }
+                "MOE_DEFAULT_TOP_P" => {
+                    let v: f32 = parse(n, &value, "a number")?;
+                    check(v > 0.0 && v <= 1.0, n, "a number above 0 up to 1")?;
+                    config.defaults.top_p = v;
+                }
+                "MOE_DEFAULT_TOP_K" => config.defaults.top_k = parse(n, &value, "a number")?,
+                "MOE_DEFAULT_MIN_P" => {
+                    let v: f32 = parse(n, &value, "a number")?;
+                    check((0.0..=1.0).contains(&v), n, "a number from 0 to 1")?;
+                    config.defaults.min_p = v;
+                }
+                "MOE_DEFAULT_MAX_TOKENS" => {
+                    let v: u32 = parse(n, &value, "a number above 0")?;
+                    check(v > 0, n, "a number above 0")?;
+                    config.defaults.max_tokens = Some(v);
+                }
+                "MOE_DEFAULT_REASONING_EFFORT" => {
+                    check(!value.trim().is_empty(), n, "a reasoning effort name")?;
+                    config.defaults.reasoning_effort = Some(value.trim().to_owned());
+                }
+                _ => {
+                    if !also_known.contains(&n) {
+                        config.unknown_env.push(name);
+                    }
+                }
+            }
+        }
+        config.unknown_env.sort();
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn defaults_bind_to_loopback() {
+        let config = Config::from_vars(vars(&[("PATH", "/bin")]), &[]).unwrap();
+        assert!(config.host.is_loopback());
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn reads_values_and_reports_unknown_names() {
+        let config = Config::from_vars(
+            vars(&[
+                ("MOE_PORT", "9000"),
+                ("MOE_DEFAULT_TOP_K", "20"),
+                ("MOE_TYPO", "1"),
+                ("MOE_TINY_MODEL_DIR", "/x"),
+                ("MOE_API_KEY", "s3cret"),
+            ]),
+            &["MOE_TINY_MODEL_DIR"],
+        )
+        .unwrap();
+        assert_eq!(config.port, 9000);
+        assert_eq!(config.defaults.top_k, 20);
+        assert_eq!(config.unknown_env, vec!["MOE_TYPO".to_owned()]);
+        assert!(!format!("{config:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn invalid_values_name_the_variable_without_the_value() {
+        for (name, value) in [
+            ("MOE_PORT", "99999"),
+            ("MOE_HOST", "localhost!"),
+            ("MOE_MAX_CONCURRENT", "99999"),
+            ("MOE_DEFAULT_TOP_P", "1.5"),
+            ("MOE_DEFAULT_TEMPERATURE", "NaN"),
+            ("MOE_LOG", "maybe"),
+            ("MOE_API_KEY", ""),
+        ] {
+            let error = Config::from_vars(vars(&[(name, value)]), &[]).unwrap_err();
+            assert!(error.0.starts_with(name), "{error}");
+            assert!(value.is_empty() || !error.0.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn every_documented_variable_is_parsed() {
+        for (name, ..) in VARIABLES {
+            let config = Config::from_vars(vars(&[(name, "1")]), &[]);
+            if let Ok(config) = config {
+                assert!(config.unknown_env.is_empty(), "{name} is not parsed");
+            }
+        }
+    }
+}

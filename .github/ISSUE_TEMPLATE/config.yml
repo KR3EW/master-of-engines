@@ -1,0 +1,12 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem (private)
+    url: https://github.com/KR3EW/master-of-engines/security/advisories/new
+    about: >-
+      Vulnerabilities, leaked credentials and private data found in this repository go
+      here, never into a public issue.
+  - name: Questions, methodology and hardware classes
+    url: https://github.com/KR3EW/master-of-engines/discussions
+    about: >-
+      Usage questions and open-ended discussion about benchmark scenarios, tolerances and
+      new hardware classes belong in Discussions.

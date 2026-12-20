@@ -1,0 +1,23 @@
+[package]
+name = "moe-tokenizer"
+description = "Tokenizers and prompt formats for MoE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = ["regex-fallback"]
+# Compiles pre-tokenizer patterns that are not built in with `fancy-regex`.
+# Without it, loading a tokenizer file with an unknown pattern is an error.
+regex-fallback = ["dep:fancy-regex"]
+
+[dependencies]
+fancy-regex = { version = "0.21", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,1434 @@
+//! Integration tests against the real HTTP server in this process, with the
+//! toy engine and the toy tokenizer. They need no model file.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use common::{MODEL, capabilities, joined, say, start, start_with, test_config};
+use moe_server::{Capabilities, Config, Grammar, Secret, ToyCodec, ToyScript};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+
+fn user(text: &str) -> Value {
+    json!({"model": MODEL, "messages": [{"role": "user", "content": text}]})
+}
+
+fn with(mut body: Value, extra: Value) -> Value {
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    body
+}
+
+/// Tokens of an answer with reasoning, text and optionally tool calls.
+fn script_tokens(thinking: &str, text: &str, calls: &[(&str, &str)]) -> Vec<u32> {
+    let mut tokens = Vec::new();
+    if !thinking.is_empty() {
+        tokens.push(ToyCodec::THINK);
+        tokens.extend(ToyCodec::text(thinking));
+        tokens.push(ToyCodec::END_THINK);
+    }
+    tokens.extend(ToyCodec::text(text));
+    for (name, arguments) in calls {
+        tokens.push(ToyCodec::TOOL_CALLS);
+        tokens.extend(ToyCodec::text(name));
+        tokens.push(ToyCodec::ARGS);
+        tokens.extend(ToyCodec::text(arguments));
+    }
+    tokens.push(ToyCodec::EOS);
+    tokens
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_answer_has_the_openai_shape() {
+    let server = start(ToyScript {
+        cached_tokens: 3,
+        ..say("Grüße aus Köln")
+    })
+    .await;
+    let response = server
+        .send(
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Client-Request-Id", "req-42")],
+            user("Hallo").to_string().as_bytes(),
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert_eq!(response.header("x-request-id"), Some("req-42"));
+    assert_eq!(response.header("x-moe-ignored"), None);
+    let body = response.json();
+    assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["model"], MODEL);
+    assert!(body["created"].as_u64().unwrap() > 1_700_000_000);
+    let choice = &body["choices"][0];
+    assert_eq!(body["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(choice["index"], 0);
+    assert_eq!(choice["finish_reason"], "stop");
+    assert_eq!(choice["logprobs"], Value::Null);
+    assert_eq!(choice["message"]["role"], "assistant");
+    assert_eq!(choice["message"]["content"], "Grüße aus Köln");
+    assert!(choice["message"].get("reasoning_content").is_none());
+    assert!(choice["message"].get("tool_calls").is_none());
+
+    let prompt = server.engine.last_request().unwrap().prompt;
+    let usage = &body["usage"];
+    assert_eq!(usage["prompt_tokens"], prompt.len());
+    assert_eq!(usage["completion_tokens"], "Grüße aus Köln".len());
+    assert_eq!(
+        usage["total_tokens"].as_u64().unwrap(),
+        (prompt.len() + "Grüße aus Köln".len()) as u64
+    );
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3);
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 0);
+    assert_eq!(body["timings"]["cache_n"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_tokens_ends_with_length() {
+    let server = start(say("abcdefghij")).await;
+    for field in ["max_tokens", "max_completion_tokens"] {
+        let body = server
+            .post(&with(user("x"), json!({field: 4})))
+            .await
+            .json();
+        assert_eq!(body["choices"][0]["finish_reason"], "length");
+        assert_eq!(body["choices"][0]["message"]["content"], "abcd");
+        assert_eq!(body["usage"]["completion_tokens"], 4);
+        assert_eq!(server.engine.last_request().unwrap().sampling.max_tokens, 4);
+    }
+    // Equal values are fine, different values are not.
+    let both = json!({"max_tokens": 4, "max_completion_tokens": 4});
+    assert_eq!(server.post(&with(user("x"), both)).await.status, 200);
+    let both = json!({"max_tokens": 4, "max_completion_tokens": 5});
+    let response = server.post(&with(user("x"), both)).await;
+    assert_eq!(response.status, 400);
+
+    // More than the context has room for: lowered, and said so.
+    let response = server
+        .post(&with(user("x"), json!({"max_tokens": 1_000_000})))
+        .await;
+    assert_eq!(response.status, 200);
+    assert!(
+        response
+            .header("x-moe-adjusted")
+            .unwrap()
+            .contains("max_tokens lowered from 1000000"),
+    );
+    let sent = server.engine.last_request().unwrap();
+    assert_eq!(sent.sampling.max_tokens as usize + sent.prompt.len(), 4096);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_chunks_end_with_finish_usage_and_done() {
+    let server = start(ToyScript {
+        cached_tokens: 2,
+        ..say("Hallo Welt")
+    })
+    .await;
+    let request = with(
+        user("x"),
+        json!({"stream": true, "stream_options": {"include_usage": true}}),
+    );
+    let response = server.post(&request).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-type"), Some("text/event-stream"));
+    let events = response.events();
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    let chunks = &events[..events.len() - 1];
+    let id = chunks[0]["id"].as_str().unwrap();
+    for chunk in chunks {
+        assert_eq!(chunk["object"], "chat.completion.chunk");
+        assert_eq!(chunk["id"], id);
+        assert_eq!(chunk["model"], MODEL);
+        assert!(chunk["created"].is_u64());
+    }
+    // First chunk: the role. Then text. Then the finish reason with an
+    // empty delta. Then usage with no choices.
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(chunks[0]["choices"][0]["finish_reason"], Value::Null);
+    let (reasoning, content) = joined(chunks);
+    assert_eq!(content, "Hallo Welt");
+    assert_eq!(reasoning, "");
+    let finish = &chunks[chunks.len() - 2];
+    assert_eq!(finish["choices"][0]["finish_reason"], "stop");
+    assert_eq!(finish["choices"][0]["delta"], json!({}));
+    assert_eq!(finish["usage"], Value::Null);
+    let last = &chunks[chunks.len() - 1];
+    assert_eq!(last["choices"], json!([]));
+    assert_eq!(last["usage"]["completion_tokens"], 10);
+    assert_eq!(last["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+    let reasons: Vec<&Value> = chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"].get(0))
+        .map(|choice| &choice["finish_reason"])
+        .filter(|reason| !reason.is_null())
+        .collect();
+    assert_eq!(reasons.len(), 1, "exactly one chunk carries the reason");
+
+    // Without include_usage: no usage chunk and no usage key.
+    let events = server
+        .post(&with(user("x"), json!({"stream": true})))
+        .await
+        .events();
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    let chunks = &events[..events.len() - 1];
+    assert!(chunks.iter().all(|chunk| chunk.get("usage").is_none()));
+    assert_eq!(
+        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "stop"
+    );
+
+    // Length in a stream.
+    let events = server
+        .post(&with(user("x"), json!({"stream": true, "max_tokens": 3})))
+        .await
+        .events();
+    assert_eq!(
+        events[events.len() - 2]["choices"][0]["finish_reason"],
+        "length"
+    );
+    assert_eq!(joined(&events).1, "Hal");
+
+    // stream_options without stream is an error, as with OpenAI.
+    let response = server
+        .post(&with(
+            user("x"),
+            json!({"stream_options": {"include_usage": true}}),
+        ))
+        .await;
+    assert_eq!(response.status, 400);
+    assert_eq!(response.json()["error"]["param"], "stream_options");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reasoning_is_separated_from_the_answer() {
+    let server = start(ToyScript {
+        tokens: script_tokens("Erst denken.", "Dann antworten.", &[]),
+        ..ToyScript::default()
+    })
+    .await;
+    let body = server.post(&user("x")).await.json();
+    let message = &body["choices"][0]["message"];
+    assert_eq!(message["reasoning_content"], "Erst denken.");
+    assert_eq!(message["content"], "Dann antworten.");
+    assert_eq!(
+        body["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        "Erst denken.".len() + 1
+    );
+
+    let events = server
+        .post(&with(user("x"), json!({"stream": true})))
+        .await
+        .events();
+    let (reasoning, content) = joined(&events);
+    assert_eq!(reasoning, "Erst denken.");
+    assert_eq!(content, "Dann antworten.");
+    // No chunk mixes both kinds.
+    for event in &events {
+        let delta = &event["choices"][0]["delta"];
+        assert!(
+            delta.get("reasoning_content").is_none()
+                || delta.get("content").is_none_or(|c| c == "")
+        );
+    }
+
+    // Reasoning off: nothing in the field. The effort reaches the prompt.
+    server.engine.set_script(say("Nur Antwort."));
+    let body = server
+        .post(&with(user("x"), json!({"reasoning_effort": "low"})))
+        .await
+        .json();
+    assert!(
+        body["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none()
+    );
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("<15>low<16>"), "{prompt}");
+    server.post(&user("x")).await;
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("<15>high<16>"), "{prompt}");
+
+    // The nested form that some agents send means the same.
+    let nested = json!({"reasoning": {"enabled": true, "effort": "max"}});
+    assert_eq!(server.post(&with(user("x"), nested)).await.status, 200);
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("<15>max<16>"), "{prompt}");
+    for (reasoning, param) in [
+        (json!({"enabled": false}), "reasoning.enabled"),
+        (
+            json!({"enabled": true, "effort": "none"}),
+            "reasoning.effort",
+        ),
+        (json!({"effort": "medium"}), "reasoning.effort"),
+        (
+            json!({"effort": "low", "max_tokens": 100}),
+            "reasoning.max_tokens",
+        ),
+        (json!("high"), "reasoning"),
+    ] {
+        let response = server
+            .post(&with(user("x"), json!({"reasoning": reasoning})))
+            .await;
+        assert_eq!(response.status, 400, "{reasoning}");
+        assert_eq!(response.json()["error"]["param"], param, "{reasoning}");
+    }
+    let clash = json!({"reasoning_effort": "low", "reasoning": {"effort": "high"}});
+    assert_eq!(server.post(&with(user("x"), clash)).await.status, 400);
+
+    // An effort the model does not have is rejected with the valid names.
+    let response = server
+        .post(&with(user("x"), json!({"reasoning_effort": "medium"})))
+        .await;
+    assert_eq!(response.status, 400);
+    let error = &response.json()["error"];
+    assert_eq!(error["param"], "reasoning_effort");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("low, high, max")
+    );
+
+    // Cut off inside the reasoning: content is empty, reason is length.
+    server.engine.set_script(ToyScript {
+        tokens: script_tokens("Sehr langes Denken", "nie erreicht", &[]),
+        ..ToyScript::default()
+    });
+    let body = server
+        .post(&with(user("x"), json!({"max_tokens": 6})))
+        .await
+        .json();
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+    assert_eq!(body["choices"][0]["message"]["content"], "");
+    assert_eq!(body["choices"][0]["message"]["reasoning_content"], "Sehr ");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_with_an_empty_assistant_message_is_accepted() {
+    let server = start(say("ok")).await;
+    for empty in [
+        json!({"role": "assistant", "content": ""}),
+        json!({"role": "assistant", "content": null}),
+        json!({"role": "assistant"}),
+        json!({"role": "assistant", "content": null, "tool_calls": null, "refusal": null}),
+        json!({"role": "assistant", "content": [], "tool_calls": []}),
+        json!({"role": "assistant", "content": "", "reasoning_content": "abgeschnitten"}),
+    ] {
+        let request = json!({"model": MODEL, "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "eins"},
+            empty,
+            {"role": "user", "content": "zwei"},
+        ]});
+        let response = server.post(&request).await;
+        assert_eq!(response.status, 200, "{empty}: {}", response.text());
+        let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+        assert!(
+            prompt.contains("eins") && prompt.contains("zwei"),
+            "{prompt}"
+        );
+        // A turn with nothing in it is left out, and the answer says so; a
+        // turn that still has its reasoning stays in the prompt.
+        let kept = empty.get("reasoning_content").is_some();
+        assert_eq!(
+            prompt.contains("<13>abgeschnitten<14><2>"),
+            kept,
+            "{prompt}"
+        );
+        assert_eq!(response.header("x-moe-adjusted").is_none(), kept);
+    }
+    // Earlier reasoning is written back into the prompt (cache reuse).
+    let request = json!({"model": MODEL, "messages": [
+        {"role": "user", "content": "eins"},
+        {"role": "assistant", "content": "A", "reasoning_content": "R"},
+        {"role": "user", "content": "zwei"},
+    ]});
+    assert_eq!(server.post(&request).await.status, 200);
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("<13>R<14>A<2>"), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tool_calls_round_trip() {
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "wetter",
+            "description": "Wetter an einem Ort",
+            "parameters": {"type": "object", "zeta": 1, "alpha": 2,
+                "properties": {"ort": {"type": "string"}}, "required": ["ort"]},
+        },
+    }]);
+    let server = start(ToyScript {
+        tokens: script_tokens(
+            "",
+            "",
+            &[
+                ("wetter", r#"{"ort": "Köln"}"#),
+                ("wetter", r#"{"ort": "Bonn"}"#),
+            ],
+        ),
+        ..ToyScript::default()
+    })
+    .await;
+    let request = with(user("Wie ist das Wetter?"), json!({"tools": tools}));
+    let body = server.post(&request).await.json();
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["message"]["content"], Value::Null);
+    let calls = choice["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (call, place) in calls.iter().zip(["Köln", "Bonn"]) {
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["function"]["name"], "wetter");
+        let arguments: Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments, json!({"ort": place}));
+        let id = call["id"].as_str().unwrap();
+        assert!(id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
+    assert_ne!(calls[0]["id"], calls[1]["id"]);
+    // The tool list is in the prompt with the key order of the request
+    // (sent as text: `json!` would sort the keys before sending).
+    let raw = r#"{"model":"toy-model","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","zeta":1,"alpha":2}}}]}"#;
+    let response = server
+        .send("POST", "/v1/chat/completions", &[], raw.as_bytes())
+        .await;
+    assert_eq!(response.status, 200);
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(
+        prompt.contains(r#"f{"type":"object","zeta":1,"alpha":2}"#),
+        "{prompt}"
+    );
+
+    // Stream: name first, then the arguments in pieces.
+    let events = server
+        .post(&with(request.clone(), json!({"stream": true})))
+        .await
+        .events();
+    let mut names = Vec::new();
+    let mut arguments = [String::new(), String::new()];
+    for event in &events {
+        let Some(deltas) = event["choices"][0]["delta"]["tool_calls"].as_array() else {
+            continue;
+        };
+        for delta in deltas {
+            let index = delta["index"].as_u64().unwrap() as usize;
+            if let Some(name) = delta["function"]["name"].as_str() {
+                assert!(delta["id"].is_string());
+                assert_eq!(delta["type"], "function");
+                names.push((index, name.to_owned()));
+            }
+            arguments[index].push_str(delta["function"]["arguments"].as_str().unwrap());
+        }
+    }
+    assert_eq!(
+        names,
+        vec![(0, "wetter".to_owned()), (1, "wetter".to_owned())]
+    );
+    assert_eq!(arguments[0], r#"{"ort": "Köln"}"#);
+    assert_eq!(arguments[1], r#"{"ort": "Bonn"}"#);
+    assert_eq!(
+        events[events.len() - 2]["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+
+    // Second turn: the calls and their results go back in.
+    server.engine.set_script(say("In Köln regnet es."));
+    let mut messages = vec![
+        json!({"role": "user", "content": "Wie ist das Wetter?"}),
+        choice["message"].clone(),
+    ];
+    for (call, result) in calls.iter().zip(["Regen", "Sonne"]) {
+        messages.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
+    }
+    let second = json!({"model": MODEL, "messages": messages, "tools": tools});
+    let response = server.post(&second).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "In Köln regnet es."
+    );
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("<9>Regen<10><9>Sonne<10>"), "{prompt}");
+    assert!(prompt.contains("<11>wetter<12>"), "{prompt}");
+
+    // tool_choice: none leaves the tools out, forcing is refused by name.
+    server
+        .post(&with(request.clone(), json!({"tool_choice": "none"})))
+        .await;
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(!prompt.contains("wetter"), "{prompt}");
+    for choice in [
+        json!("required"),
+        json!({"type": "function", "function": {"name": "wetter"}}),
+    ] {
+        let response = server
+            .post(&with(request.clone(), json!({"tool_choice": choice})))
+            .await;
+        assert_eq!(response.status, 400);
+        assert_eq!(response.json()["error"]["param"], "tool_choice");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_and_unsupported_parameters_are_named() {
+    let server = start(say("ok")).await;
+    let rejected = [
+        (json!({"frobnicate": true}), "frobnicate"),
+        (json!({"n": 2}), "n"),
+        (json!({"frequency_penalty": 0.5}), "frequency_penalty"),
+        (json!({"presence_penalty": -1}), "presence_penalty"),
+        (json!({"repetition_penalty": 1.1}), "repetition_penalty"),
+        (json!({"logit_bias": {"5": 10}}), "logit_bias"),
+        (json!({"functions": []}), "functions"),
+        (json!({"function_call": "auto"}), "function_call"),
+        (json!({"parallel_tool_calls": false}), "parallel_tool_calls"),
+        (json!({"enable_thinking": false}), "enable_thinking"),
+        (json!({"modalities": ["text", "audio"]}), "modalities"),
+        (json!({"audio": {"voice": "x"}}), "audio"),
+        (json!({"top_logprobs": 3}), "top_logprobs"),
+        (json!({"temperature": -1}), "temperature"),
+        (json!({"temperature": "hot"}), "temperature"),
+        (json!({"top_p": 0}), "top_p"),
+        (json!({"top_k": -3}), "top_k"),
+        (json!({"min_p": 2}), "min_p"),
+        (json!({"seed": 1.5}), "seed"),
+        (json!({"max_tokens": 0}), "max_tokens"),
+        (json!({"stop": [1]}), "stop[0]"),
+        (json!({"stop": ""}), "stop"),
+        (json!({"stream": "yes"}), "stream"),
+        (
+            json!({"stream": true, "stream_options": {"foo": 1}}),
+            "stream_options.foo",
+        ),
+        (
+            json!({"tools": [{"type": "retrieval", "function": {"name": "x"}}]}),
+            "tools[0].type",
+        ),
+        (
+            json!({"tools": [{"type": "function", "function": {"name": "x", "strict": true}}]}),
+            "tools[0].function.strict",
+        ),
+        (
+            json!({"tools": [{"type": "function", "function": {"name": "x"}, "extra": 1}]}),
+            "tools",
+        ),
+    ];
+    for (extra, param) in rejected {
+        let response = server.post(&with(user("x"), extra.clone())).await;
+        assert_eq!(response.status, 400, "{extra}");
+        let error = &response.json()["error"];
+        assert_eq!(error["param"], param, "{extra}");
+        assert_eq!(error["type"], "invalid_request_error");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains(param.split('[').next().unwrap())
+        );
+        assert!(error["code"].is_string());
+    }
+    assert_eq!(server.engine.counters().started.load(Ordering::SeqCst), 0);
+
+    // Message-level fields.
+    for (message, param) in [
+        (
+            json!({"role": "user", "content": "x", "weird": 1}),
+            "messages[0].weird",
+        ),
+        (
+            json!({"role": "wizard", "content": "x"}),
+            "messages[0].role",
+        ),
+        (json!({"role": "user", "content": 5}), "messages[0].content"),
+        (json!({"content": "x"}), "messages[0].role"),
+        (
+            json!({"role": "user", "content": [{"type": "text", "text": "a"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
+            "messages[0].content[1]",
+        ),
+        (
+            json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}),
+            "messages[0].content[0]",
+        ),
+    ] {
+        let request = json!({"model": MODEL, "messages": [message]});
+        let response = server.post(&request).await;
+        assert_eq!(response.status, 400, "{request}");
+        assert_eq!(response.json()["error"]["param"], param, "{request}");
+    }
+    let image = server
+        .post(
+            &json!({"model": MODEL, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]}),
+        )
+        .await
+        .json();
+    assert_eq!(image["error"]["code"], "unsupported_content");
+    assert!(
+        image["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Image input")
+    );
+
+    // Neutral values and null are fine and change nothing.
+    let neutral = json!({
+        "n": 1, "frequency_penalty": 0, "presence_penalty": 0.0, "repetition_penalty": 1,
+        "logit_bias": {}, "parallel_tool_calls": true, "modalities": ["text"],
+        "tools": null, "stop": null, "seed": null, "audio": null, "frobnicate": null,
+    });
+    let response = server.post(&with(user("x"), neutral)).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.header("x-moe-ignored"), None);
+
+    // Harmless fields are accepted and named in a header and in the log.
+    let harmless = json!({"user": "u1", "metadata": {"a": "b"}, "store": false});
+    let mut request = with(user("x"), harmless);
+    request["messages"][0]["name"] = json!("someone");
+    let response = server
+        .send(
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Client-Request-Id", "ign-1")],
+            request.to_string().as_bytes(),
+        )
+        .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.header("x-moe-ignored"),
+        Some("messages[].name, metadata, store, user")
+    );
+    let line = server.chat_log("ign-1").await;
+    assert_eq!(
+        line["ignored"],
+        json!(["messages[].name", "metadata", "store", "user"])
+    );
+
+    // Unknown model.
+    let response = server
+        .post(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "x"}]}))
+        .await;
+    assert_eq!(response.status, 404);
+    assert_eq!(response.json()["error"]["code"], "model_not_found");
+    // No model given: the default one.
+    let response = server
+        .post(&json!({"messages": [{"role": "user", "content": "x"}]}))
+        .await;
+    assert_eq!(response.json()["model"], MODEL);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_output_is_refused_without_grammar_masking() {
+    let schema = json!({"type": "json_schema", "json_schema": {"name": "antwort", "strict": true,
+        "schema": {"type": "object", "zeta": 1, "alpha": 2}}});
+    let server = start(say("{}")).await;
+    for format in [schema.clone(), json!({"type": "json_object"})] {
+        let response = server
+            .post(&with(user("x"), json!({"response_format": format})))
+            .await;
+        assert_eq!(response.status, 400);
+        let error = &response.json()["error"];
+        assert_eq!(error["param"], "response_format");
+        assert_eq!(error["code"], "unsupported_response_format");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("grammar masking")
+        );
+    }
+    assert_eq!(server.engine.counters().started.load(Ordering::SeqCst), 0);
+    let text = json!({"response_format": {"type": "text"}});
+    assert_eq!(server.post(&with(user("x"), text)).await.status, 200);
+    assert_eq!(server.engine.last_request().unwrap().grammar, None);
+
+    // An engine that reports the capability gets the schema, in the key
+    // order of the request.
+    let masking = Capabilities {
+        grammar: true,
+        ..capabilities()
+    };
+    let server = start_with(say("{}"), test_config(), masking, Arc::new(ToyCodec)).await;
+    let raw = r#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"antwort","strict":true,"schema":{"type":"object","zeta":1,"alpha":2}}}}"#;
+    let response = server
+        .send("POST", "/v1/chat/completions", &[], raw.as_bytes())
+        .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let sent = server.engine.last_request().unwrap();
+    assert_eq!(
+        sent.grammar,
+        Some(Grammar::JsonSchema(
+            r#"{"type":"object","zeta":1,"alpha":2}"#.to_owned()
+        ))
+    );
+    let object = json!({"response_format": {"type": "json_object"}});
+    assert_eq!(server.post(&with(user("x"), object)).await.status, 200);
+    assert_eq!(
+        server.engine.last_request().unwrap().grammar,
+        Some(Grammar::JsonObject)
+    );
+    let missing = json!({"response_format": {"type": "json_schema"}});
+    let response = server.post(&with(user("x"), missing)).await;
+    assert_eq!(response.status, 400);
+    assert_eq!(
+        response.json()["error"]["param"],
+        "response_format.json_schema.schema"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sampling_values_reach_the_engine() {
+    let mut config = test_config();
+    config.defaults.top_k = 20;
+    config.defaults.top_p = 0.95;
+    let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+    server.post(&user("x")).await;
+    let sampling = server.engine.last_request().unwrap().sampling;
+    assert_eq!(sampling.temperature, 1.0);
+    assert_eq!(sampling.top_p, 0.95);
+    assert_eq!(sampling.top_k, 20);
+    assert_eq!(sampling.min_p, 0.0);
+    assert_eq!(sampling.seed, None);
+    assert_eq!(server.engine.last_request().unwrap().conversation, None);
+
+    let request = with(
+        user("x"),
+        json!({"temperature": 0, "top_p": 0.5, "top_k": 0, "min_p": 0.05, "seed": 7,
+            "stop": ["ENDE", "\n\n"], "prompt_cache_key": "sitzung-1"}),
+    );
+    assert_eq!(server.post(&request).await.status, 200);
+    let sent = server.engine.last_request().unwrap();
+    assert_eq!(sent.sampling.temperature, 0.0);
+    assert_eq!(sent.sampling.top_p, 0.5);
+    assert_eq!(sent.sampling.top_k, 0);
+    assert_eq!(sent.sampling.min_p, 0.05);
+    assert_eq!(sent.sampling.seed, Some(7));
+    assert_eq!(
+        sent.sampling.stop,
+        vec!["ENDE".to_owned(), "\n\n".to_owned()]
+    );
+    let first = sent.conversation.unwrap();
+    server.post(&request).await;
+    assert_eq!(
+        server.engine.last_request().unwrap().conversation,
+        Some(first)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_strings_cut_the_answer_and_cancel_the_engine() {
+    let server = start(ToyScript {
+        delay: Duration::from_millis(2),
+        ..say("Eins, zwei, drei, vier, fünf, sechs, sieben, acht, neun, zehn")
+    })
+    .await;
+    let request = with(user("x"), json!({"stop": ["vier", "zwölf"]}));
+    let body = server.post(&request).await.json();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "Eins, zwei, drei, "
+    );
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    server.wait_cancelled(1).await;
+
+    let events = server
+        .post(&with(
+            request,
+            json!({"stream": true, "stream_options": {"include_usage": true}}),
+        ))
+        .await
+        .events();
+    assert_eq!(joined(&events).1, "Eins, zwei, drei, ");
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    assert_eq!(
+        events[events.len() - 3]["choices"][0]["finish_reason"],
+        "stop"
+    );
+    server.wait_cancelled(2).await;
+
+    // A partial match is not lost: "zw" is held back, then released.
+    let request = with(user("x"), json!({"stop": "zwölf", "stream": true}));
+    let events = server.post(&request).await.events();
+    assert!(joined(&events).1.ends_with("neun, zehn"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_the_connection_cancels_the_generation() {
+    let slow = ToyScript {
+        delay: Duration::from_millis(20),
+        tokens: ToyCodec::text(&"x".repeat(3000)),
+        ..ToyScript::default()
+    };
+    let server = start(slow.clone()).await;
+    let counters = server.engine.counters();
+
+    // Stream: read the beginning, then hang up.
+    let body = with(user("x"), json!({"stream": true})).to_string();
+    let mut stream = server
+        .open(
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Client-Request-Id", "weg-1")],
+            body.as_bytes(),
+        )
+        .await;
+    let mut seen = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while !String::from_utf8_lossy(&seen).contains("\"content\":\"x\"") {
+        let read = stream.read(&mut buffer).await.unwrap();
+        assert!(read > 0, "stream ended early");
+        seen.extend_from_slice(&buffer[..read]);
+    }
+    let hung_up = Instant::now();
+    drop(stream);
+    server.wait_cancelled(1).await;
+    assert!(hung_up.elapsed() < Duration::from_secs(1));
+    assert!(counters.tokens_sent.load(Ordering::SeqCst) < 200);
+    let line = server.chat_log("weg-1").await;
+    assert_eq!(line["end"], "cancelled");
+
+    // No stream: hang up while the answer is being collected.
+    let stream = server
+        .open(
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            user("x").to_string().as_bytes(),
+        )
+        .await;
+    while counters.started.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(stream);
+    server.wait_cancelled(2).await;
+
+    // Hang up while the engine still reads the prompt.
+    server.engine.set_script(ToyScript {
+        prompt_delay: Duration::from_secs(600),
+        ..slow
+    });
+    let stream = server
+        .open("POST", "/v1/chat/completions", &[], body.as_bytes())
+        .await;
+    while counters.started.load(Ordering::SeqCst) < 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(stream);
+    server.wait_cancelled(3).await;
+    assert_eq!(counters.finished.load(Ordering::SeqCst), 0);
+
+    // The slots are free again.
+    let health = server.get("/health").await.json();
+    assert_eq!(health["requests"]["active"], 0);
+    let stats = server.get("/v1/moe/stats").await.json();
+    assert_eq!(stats["chat_cancelled_total"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limits_answer_with_413_429_and_503() {
+    let config = Config {
+        max_body_bytes: 2000,
+        max_concurrent: 1,
+        max_queue: 1,
+        queue_timeout: Duration::from_millis(300),
+        ..test_config()
+    };
+    let slow = ToyScript {
+        delay: Duration::from_millis(30),
+        ..say(&"y".repeat(40))
+    };
+    let server = Arc::new(start_with(slow, config, capabilities(), Arc::new(ToyCodec)).await);
+
+    let big = user(&"a".repeat(5000));
+    let response = server.post(&big).await;
+    assert_eq!(response.status, 413);
+    assert_eq!(response.json()["error"]["code"], "request_too_large");
+
+    // One runs (1.2 s), one waits, the third finds the queue full.
+    let first = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { server.post(&user("1")).await })
+    };
+    while server.engine.counters().started.load(Ordering::SeqCst) < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { server.post(&user("2")).await })
+    };
+    loop {
+        let health = server.get("/health").await.json();
+        assert_eq!(health["requests"]["active"], 1);
+        if health["requests"]["queued"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let third = server.post(&user("3")).await;
+    assert_eq!(third.status, 429);
+    assert_eq!(third.json()["error"]["code"], "queue_full");
+    assert_eq!(third.json()["error"]["type"], "rate_limit_error");
+    assert!(third.header("retry-after").is_some());
+
+    // The waiting one gives up after the queue time with 503.
+    let second = second.await.unwrap();
+    assert_eq!(second.status, 503);
+    assert_eq!(second.json()["error"]["code"], "engine_busy");
+    assert_eq!(first.await.unwrap().status, 200);
+    let stats = server.get("/v1/moe/stats").await.json();
+    assert_eq!(stats["busy_total"], 2);
+    assert_eq!(stats["chat_completed_total"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_requests_all_complete() {
+    let config = Config {
+        max_concurrent: 3,
+        max_queue: 64,
+        ..test_config()
+    };
+    let script = ToyScript {
+        delay: Duration::from_millis(3),
+        ..say("parallele Antwort")
+    };
+    let server = Arc::new(start_with(script, config, capabilities(), Arc::new(ToyCodec)).await);
+    let mut tasks = Vec::new();
+    for index in 0..24 {
+        let server = Arc::clone(&server);
+        tasks.push(tokio::spawn(async move {
+            let stream = index % 2 == 0;
+            let response = server
+                .post(&with(
+                    user(&format!("Frage {index}")),
+                    json!({"stream": stream}),
+                ))
+                .await;
+            assert_eq!(response.status, 200);
+            if stream {
+                let events = response.events();
+                assert_eq!(events.last().unwrap(), "[DONE]");
+                joined(&events).1
+            } else {
+                response.json()["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        }));
+    }
+    let watcher = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            let mut most = 0;
+            for _ in 0..20 {
+                let health = server.get("/health").await.json();
+                most = most.max(health["requests"]["active"].as_u64().unwrap());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            most
+        })
+    };
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), "parallele Antwort");
+    }
+    let most = watcher.await.unwrap();
+    assert!((1..=3).contains(&most), "active was {most}");
+    let stats = server.get("/v1/moe/stats").await.json();
+    assert_eq!(stats["chat_completed_total"], 24);
+    assert_eq!(stats["active"], 0);
+    assert_eq!(stats["queued"], 0);
+    assert_eq!(
+        stats["completion_tokens_total"],
+        24 * "parallele Antwort".len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn models_health_stats_and_unknown_routes() {
+    let server = start(say("ok")).await;
+    let models = server.get("/v1/models").await;
+    assert_eq!(models.status, 200);
+    let models = models.json();
+    assert_eq!(models["object"], "list");
+    assert_eq!(models["data"][0]["id"], MODEL);
+    assert_eq!(models["data"][0]["object"], "model");
+    assert_eq!(models["data"][0]["context_length"], 4096);
+    assert_eq!(models["data"][0]["capabilities"]["grammar"], false);
+
+    let health = server.get("/health").await;
+    assert_eq!(health.status, 200);
+    let health = health.json();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(health["model"], MODEL);
+    assert_eq!(health["requests"]["active"], 0);
+    assert_eq!(health["requests"]["queued"], 0);
+    assert_eq!(health["requests"]["max_concurrent"], 4);
+    assert_eq!(health["defaults"]["temperature"], 1.0);
+    assert_eq!(health["defaults"]["reasoning_effort"], "high");
+    assert_eq!(health["reasoning_efforts"], json!(["low", "high", "max"]));
+    assert_eq!(health["auth"], false);
+    assert!(
+        health["parameters"]["supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("min_p"))
+    );
+
+    let stats = server.get("/v1/moe/stats").await.json();
+    assert!(stats["requests_total"].as_u64().unwrap() >= 2);
+
+    let missing = server.get("/v1/completions").await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.json()["error"]["code"], "unknown_route");
+    let wrong = server.get("/v1/chat/completions").await;
+    assert_eq!(wrong.status, 405);
+    assert_eq!(wrong.json()["error"]["code"], "method_not_allowed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bearer_key_is_checked_and_never_logged() {
+    // Put together at run time so that secret scanners do not take the
+    // test value for a real key.
+    let key = ["made", "up", "bearer", "value"].join("-");
+    let key = key.as_str();
+    let config = Config {
+        api_key: Some(Secret(key.to_owned())),
+        unknown_env: vec!["MOE_TYPO".to_owned()],
+        ..test_config()
+    };
+    let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+    let body = user("x").to_string();
+    let attempt = |authorization: Option<String>| {
+        let server = &server;
+        let body = body.clone();
+        async move {
+            let value = authorization.unwrap_or_default();
+            let headers: Vec<(&str, &str)> = if value.is_empty() {
+                Vec::new()
+            } else {
+                vec![("Authorization", value.as_str())]
+            };
+            server
+                .send("POST", "/v1/chat/completions", &headers, body.as_bytes())
+                .await
+        }
+    };
+    for wrong in [
+        None,
+        Some("Bearer falsch".to_owned()),
+        Some(format!("Bearer {key}x")),
+        Some(format!("Bearer {}", &key[..key.len() - 1])),
+        Some(format!("Basic {key}")),
+        Some(key.to_owned()),
+    ] {
+        let response = attempt(wrong.clone()).await;
+        assert_eq!(response.status, 401, "{wrong:?}");
+        assert_eq!(response.json()["error"]["type"], "authentication_error");
+    }
+    assert_eq!(attempt(Some(format!("Bearer {key}"))).await.status, 200);
+    assert_eq!(server.get("/v1/models").await.status, 401);
+    assert_eq!(server.get("/health").await.status, 200);
+    assert_eq!(server.get("/health").await.json()["auth"], true);
+
+    let lines = server.log_lines();
+    assert!(lines.iter().any(|line| line["event"] == "start"
+        && line["auth"] == true
+        && line["model"] == MODEL
+        && line["max_concurrent"] == 4));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["event"] == "unknown_env" && line["name"] == "MOE_TYPO")
+    );
+    for line in server.logs.lock().unwrap().iter() {
+        assert!(!line.contains(key) && !line.contains("falsch"), "{line}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_log_line_per_request_without_content() {
+    // A marker that must not show up in any log line.
+    let secret = ["PROMPT", "TEXT", "MARKER"].join("-");
+    let secret = secret.as_str();
+    let server = start(ToyScript {
+        cached_tokens: 5,
+        tokens: script_tokens(
+            &format!("Denken {secret}"),
+            &format!("Antwort {secret}"),
+            &[("werkzeug", &format!(r#"{{"a": "{secret}"}}"#))],
+        ),
+        ..ToyScript::default()
+    })
+    .await;
+    let request = json!({"model": MODEL, "user": secret, "stop": [secret.repeat(2)],
+        "prompt_cache_key": secret,
+        "messages": [
+            {"role": "system", "content": secret},
+            {"role": "user", "content": secret, "name": secret},
+        ],
+        "tools": [{"type": "function", "function": {"name": "werkzeug", "description": secret}}],
+    });
+    for (id, stream) in [("log-1", false), ("log-2", true)] {
+        let response = server
+            .send(
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Client-Request-Id", id)],
+                with(request.clone(), json!({"stream": stream}))
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        assert_eq!(response.status, 200, "{}", response.text());
+        assert_eq!(response.header("x-request-id"), Some(id));
+        let line = server.chat_log(id).await;
+        assert_eq!(line["status"], 200);
+        assert_eq!(line["stream"], stream);
+        assert_eq!(line["model"], MODEL);
+        assert_eq!(line["end"], "tool_calls");
+        assert_eq!(line["cached_tokens"], 5);
+        assert!(line["prompt_tokens"].as_u64().unwrap() > 20);
+        assert!(line["completion_tokens"].as_u64().unwrap() > 20);
+        assert!(line["reasoning_tokens"].as_u64().unwrap() > 5);
+        assert_eq!(line["reasoning_effort"], "high");
+        for field in [
+            "ts",
+            "queue_ms",
+            "total_ms",
+            "ttft_ms",
+            "gen_ms",
+            "prompt_ms",
+        ] {
+            assert!(line[field].is_number(), "{field} in {line}");
+        }
+    }
+    // Rejected requests are logged with the reason, not with the content.
+    let bad = with(request.clone(), json!({secret: 1}));
+    let response = server
+        .send(
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Client-Request-Id", "log-3")],
+            bad.to_string().as_bytes(),
+        )
+        .await;
+    assert_eq!(response.status, 400);
+    let line = server.chat_log("log-3").await;
+    assert_eq!(line["end"], "rejected");
+    assert_eq!(line["code"], "unsupported_parameter");
+    // A request id that is not plain is replaced.
+    let response = server
+        .send(
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Client-Request-Id", "a b\"c")],
+            request.to_string().as_bytes(),
+        )
+        .await;
+    assert!(response.header("x-request-id").unwrap().starts_with("moe-"));
+    server.get("/health").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let lines = server.log_lines();
+    let chats = lines.iter().filter(|line| line["event"] == "chat").count();
+    assert_eq!(chats, 4, "one line per chat request");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line["event"] == "request")
+            .count(),
+        1,
+        "one line for the health request"
+    );
+    for line in server.logs.lock().unwrap().iter() {
+        if line.contains("\"log-3\"") {
+            // The unknown field name is the one thing that is reported.
+            assert_eq!(line.matches(secret).count(), 1, "{line}");
+        } else {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_failures_become_errors() {
+    let server = start(ToyScript {
+        fail: Some("device lost".to_owned()),
+        ..say("halb")
+    })
+    .await;
+    let response = server.post(&user("x")).await;
+    assert_eq!(response.status, 500);
+    assert_eq!(response.json()["error"]["code"], "engine_error");
+    assert!(
+        response.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("device lost")
+    );
+    let events = server
+        .post(&with(user("x"), json!({"stream": true})))
+        .await
+        .events();
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    assert_eq!(events[events.len() - 2]["error"]["code"], "engine_error");
+
+    server.engine.set_script(ToyScript {
+        drop_without_end: true,
+        ..say("halb")
+    });
+    let response = server.post(&user("x")).await;
+    assert_eq!(response.status, 500);
+
+    // A token outside of the vocabulary must not take the server down.
+    server.engine.set_script(ToyScript {
+        tokens: vec![ToyCodec::BYTE_BASE + 65, 999_999],
+        ..ToyScript::default()
+    });
+    assert_eq!(server.post(&user("x")).await.status, 500);
+
+    // Silence of the engine is cut off by the idle limit.
+    let config = Config {
+        idle_timeout: Some(Duration::from_millis(100)),
+        ..test_config()
+    };
+    let silent = ToyScript {
+        prompt_delay: Duration::from_secs(600),
+        ..say("nie")
+    };
+    let server = start_with(silent, config, capabilities(), Arc::new(ToyCodec)).await;
+    let response = server.post(&user("x")).await;
+    assert_eq!(response.status, 504);
+    assert_eq!(response.json()["error"]["code"], "engine_timeout");
+    server.wait_cancelled(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logprobs_and_progress() {
+    let server = start(say("ab")).await;
+    let request = with(user("x"), json!({"logprobs": true, "top_logprobs": 2}));
+    let body = server.post(&request).await.json();
+    let entries = body["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["token"], "a");
+    assert_eq!(entries[0]["bytes"], json!([97]));
+    assert_eq!(entries[0]["logprob"], -0.25);
+    assert_eq!(entries[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    assert_eq!(entries[0]["top_logprobs"][1]["token"], "b");
+    assert_eq!(server.engine.last_request().unwrap().logprobs, Some(2));
+
+    let events = server
+        .post(&with(request.clone(), json!({"stream": true})))
+        .await
+        .events();
+    let streamed: Vec<&Value> = events
+        .iter()
+        .filter_map(|event| event["choices"][0]["logprobs"]["content"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(streamed.len(), 2);
+
+    let response = server
+        .post(&with(
+            user("x"),
+            json!({"logprobs": true, "top_logprobs": 6}),
+        ))
+        .await;
+    assert_eq!(response.status, 400);
+    assert_eq!(response.json()["error"]["param"], "top_logprobs");
+    let none = Capabilities::default();
+    let plain = start_with(say("ab"), test_config(), none, Arc::new(ToyCodec)).await;
+    let response = plain.post(&request).await;
+    assert_eq!(response.status, 400);
+    assert_eq!(response.json()["error"]["param"], "logprobs");
+
+    // Progress while the prompt is read: only on request, as SSE comments.
+    let quiet = server.post(&with(user("x"), json!({"stream": true}))).await;
+    assert!(!quiet.text().contains("prompt_progress"));
+    let loud = server
+        .post(&with(
+            user("x"),
+            json!({"stream": true, "return_progress": true}),
+        ))
+        .await;
+    assert!(loud.text().contains(": prompt_progress processed="));
+    assert_eq!(joined(&loud.events()).1, "ab");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn utf8_is_never_split_in_a_stream() {
+    let text = "Größe: 😀 日本語 ✓";
+    let server = start(say(text)).await;
+    let response = server.post(&with(user("x"), json!({"stream": true}))).await;
+    // Every chunk parsed as JSON, so no chunk held half a character.
+    let events = response.events();
+    assert_eq!(joined(&events).1, text);
+    assert!(!response.text().contains('\u{fffd}'));
+}
+
+/// A small deterministic generator for the fuzz-like test.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broken_input_never_takes_the_server_down() {
+    let config = Config {
+        max_body_bytes: 300_000,
+        ..test_config()
+    };
+    let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+    let valid = json!({
+        "model": MODEL, "stream": false, "max_tokens": 5, "temperature": 0.7, "top_p": 0.9,
+        "top_k": 20, "min_p": 0.1, "seed": 3, "stop": ["x"], "reasoning_effort": "low",
+        "logprobs": true, "top_logprobs": 1, "tool_choice": "auto",
+        "response_format": {"type": "text"},
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": [{"type": "text", "text": "u"}]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "abc123def", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "abc123def", "content": "r"},
+        ],
+    });
+    assert_eq!(server.post(&valid).await.status, 200);
+
+    let mut bodies: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"{".to_vec(),
+        b"null".to_vec(),
+        b"[]".to_vec(),
+        b"\"text\"".to_vec(),
+        b"{\"messages\": [}".to_vec(),
+        b"{\"messages\": []}".to_vec(),
+        b"{\"messages\": {}}".to_vec(),
+        b"{\"messages\": [null]}".to_vec(),
+        b"{\"messages\": [[]]}".to_vec(),
+        b"{\"messages\": [{\"role\": \"assistant\", \"content\": \"only\"}]}".to_vec(),
+        b"{\"messages\": [{\"role\": \"tool\", \"content\": \"orphan\"}]}".to_vec(),
+        b"{\"messages\": [{\"role\": \"user\", \"content\": \"\\ud800\"}]}".to_vec(),
+        vec![0xff, 0xfe, 0x00, 0x01],
+        "{\"model\": \"toy-model\", \"messages\": [{\"role\": \"user\", \"content\": \"a\"}], \"max_tokens\": 99999999999999999999999}".into(),
+        "{\"model\": \"toy-model\", \"messages\": [{\"role\": \"user\", \"content\": \"a\"}], \"temperature\": 1e999}".into(),
+        "{\"model\": \"toy-model\", \"messages\": [{\"role\": \"user\", \"content\": \"a\"}], \"seed\": -1}".into(),
+        format!("{}1{}", "[".repeat(5000), "]".repeat(5000)).into_bytes(),
+        format!("{{\"messages\": {}1{}}}", "[".repeat(5000), "]".repeat(5000)).into_bytes(),
+        format!("{{\"{}\": 1}}", "k".repeat(100_000)).into_bytes(),
+        user(&"€".repeat(60_000)).to_string().into_bytes(),
+        with(user("x"), json!({"stop": vec!["s"; 5000]})).to_string().into_bytes(),
+        with(user("x"), json!({"model": "m".repeat(100_000)})).to_string().into_bytes(),
+    ];
+    // Every field with every wrong type.
+    let wrong = [
+        json!(null),
+        json!(true),
+        json!(-1),
+        json!(1.5),
+        json!("x"),
+        json!([]),
+        json!([[1]]),
+        json!({}),
+        json!({"type": 5}),
+        json!([{"type": "function"}]),
+        json!(1e300),
+    ];
+    for key in valid.as_object().unwrap().keys() {
+        for value in &wrong {
+            let mut body = valid.clone();
+            body[key] = value.clone();
+            bodies.push(body.to_string().into_bytes());
+        }
+    }
+    // Random damage to a valid body: bytes changed, removed, doubled, cut.
+    let text = valid.to_string().into_bytes();
+    let mut random = Random(0x2026_1220);
+    for _ in 0..400 {
+        let mut body = text.clone();
+        for _ in 0..1 + random.below(4) {
+            let at = random.below(body.len());
+            match random.below(5) {
+                0 => body[at] = (random.next() & 0xff) as u8,
+                1 => {
+                    body.remove(at);
+                }
+                2 => body.insert(at, b"\"{}[]:,0-9 \\"[random.below(12)]),
+                3 => body.truncate(at.max(1)),
+                _ => {
+                    let end = (at + random.below(40)).min(body.len());
+                    let piece = body[at..end].to_vec();
+                    body.splice(at..at, piece);
+                }
+            }
+        }
+        bodies.push(body);
+    }
+
+    let mut statuses = std::collections::BTreeMap::new();
+    for body in &bodies {
+        let response = server.send("POST", "/v1/chat/completions", &[], body).await;
+        *statuses.entry(response.status).or_insert(0u32) += 1;
+        assert!(
+            [200, 400, 404, 413].contains(&response.status),
+            "status {} for {:?}",
+            response.status,
+            String::from_utf8_lossy(&body[..body.len().min(300)])
+        );
+        if response.status != 200 {
+            let error = &response.json()["error"];
+            assert!(error["message"].is_string() && error["type"].is_string());
+        }
+    }
+    eprintln!(
+        "fuzz-like test: {} bodies, statuses {statuses:?}",
+        bodies.len()
+    );
+    assert!(statuses[&400] > 100);
+
+    // Odd requests on the wire.
+    for raw in [
+        &b"GARBAGE\r\n\r\n"[..],
+        b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: 999999999999\r\nConnection: close\r\n\r\n{}",
+        b"GET /health HTTP/1.1\r\nHost: t\r\nX-Client-Request-Id: \xff\xfe\r\nConnection: close\r\n\r\n",
+    ] {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        let _ = stream.write_all(raw).await;
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut answer)).await;
+    }
+
+    // Still alive and nothing is stuck.
+    assert_eq!(server.post(&valid).await.status, 200);
+    let health = server.get("/health").await.json();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["requests"]["active"], 0);
+    assert_eq!(health["requests"]["queued"], 0);
+}

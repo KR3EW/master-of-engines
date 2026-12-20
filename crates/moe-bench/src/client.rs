@@ -1,0 +1,476 @@
+//! Measurement core: one streamed chat completion with a time stamp per chunk.
+//!
+//! All times come from the monotonic clock (`std::time::Instant`) and are relative to the
+//! moment right before the request is handed to the HTTP client. Token counts are never
+//! estimated: they come from the `usage` object of the endpoint, and a response without it
+//! is reported as incomplete.
+
+use std::io::{BufRead, BufReader};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+/// An OpenAI-compatible endpoint. Nothing in here is ever written to a result file.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// Base address, with or without a trailing `/v1`.
+    pub base_url: String,
+    /// Model name sent in the request body.
+    pub model: String,
+    /// Optional bearer key (read from a file by the command line, never from the environment).
+    pub api_key: Option<String>,
+    /// Extra fields merged into every request body (for example reasoning switches).
+    pub extra_body: Map<String, Value>,
+}
+
+impl Target {
+    /// Address of the chat completions route.
+    #[must_use]
+    pub fn chat_url(&self) -> String {
+        format!("{}/v1/chat/completions", self.root())
+    }
+
+    /// Address of the health route (not part of the OpenAI interface, optional).
+    #[must_use]
+    pub fn health_url(&self) -> String {
+        format!("{}/health", self.root())
+    }
+
+    fn root(&self) -> &str {
+        let trimmed = self.base_url.trim_end_matches('/');
+        trimmed.strip_suffix("/v1").unwrap_or(trimmed)
+    }
+}
+
+/// Limits and identification of one request.
+#[derive(Debug, Clone)]
+pub struct RequestOptions {
+    /// Value of the `X-Client-Request-Id` header.
+    pub request_id: String,
+    /// Hard limit for the whole request including the stream.
+    pub timeout: Duration,
+    /// Close the connection after this many token chunks (abort test).
+    pub abort_after_chunks: Option<usize>,
+}
+
+/// Token counts as reported by the endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Tokens of the prompt.
+    pub prompt_tokens: u64,
+    /// Generated tokens (reasoning included).
+    pub completion_tokens: u64,
+    /// Prompt tokens served from a cache, if the endpoint says so.
+    pub cached_tokens: Option<u64>,
+    /// Reasoning tokens, if the endpoint says so.
+    pub reasoning_tokens: Option<u64>,
+}
+
+/// How a request ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The stream ended normally.
+    Complete,
+    /// This tool closed the connection on purpose.
+    Aborted,
+    /// The time limit was reached.
+    TimedOut,
+    /// The endpoint answered with an HTTP error status.
+    HttpStatus(u16),
+    /// Connection problem; the text is a category, never an address.
+    Transport(&'static str),
+    /// The stream ended without a terminating event or contained broken data.
+    Truncated,
+}
+
+impl Outcome {
+    /// Short machine-readable label.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Complete => "complete".into(),
+            Self::Aborted => "aborted".into(),
+            Self::TimedOut => "timeout".into(),
+            Self::HttpStatus(code) => format!("http-{code}"),
+            Self::Transport(kind) => format!("transport-{kind}"),
+            Self::Truncated => "truncated".into(),
+        }
+    }
+}
+
+/// Everything measured for one streamed request. Seconds since the request was sent.
+#[derive(Debug, Clone)]
+pub struct StreamTiming {
+    /// How the request ended.
+    pub outcome: Outcome,
+    /// Response headers received.
+    pub headers_s: Option<f64>,
+    /// First reasoning ("thinking") token.
+    pub first_reasoning_s: Option<f64>,
+    /// First content token (or tool call).
+    pub first_content_s: Option<f64>,
+    /// Last chunk that carried generated text.
+    pub last_token_s: Option<f64>,
+    /// End of the stream.
+    pub total_s: f64,
+    /// Arrival time of every chunk that carried generated text.
+    pub chunk_times_s: Vec<f64>,
+    /// Token counts from the endpoint, if it sent any.
+    pub usage: Option<Usage>,
+    /// Finish reason of the first choice.
+    pub finish_reason: Option<String>,
+    /// Generated content (kept in memory for follow-up turns and hashing, never written).
+    pub text: String,
+    /// Number of reasoning characters received.
+    pub reasoning_chars: usize,
+    /// Token ids, if the endpoint streams them.
+    pub token_ids: Vec<u64>,
+}
+
+impl StreamTiming {
+    fn empty(outcome: Outcome, total_s: f64) -> Self {
+        Self {
+            outcome,
+            headers_s: None,
+            first_reasoning_s: None,
+            first_content_s: None,
+            last_token_s: None,
+            total_s,
+            chunk_times_s: Vec::new(),
+            usage: None,
+            finish_reason: None,
+            text: String::new(),
+            reasoning_chars: 0,
+            token_ids: Vec::new(),
+        }
+    }
+
+    /// Time to the first generated token of any kind.
+    #[must_use]
+    pub fn first_token_s(&self) -> Option<f64> {
+        match (self.first_reasoning_s, self.first_content_s) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Generation rate over the stable window: tokens after the first one divided by the
+    /// time from the first to the last token. `None` without `usage`.
+    #[must_use]
+    pub fn decode_tok_s(&self) -> Option<f64> {
+        let usage = self.usage?;
+        let window = self.last_token_s? - self.first_token_s()?;
+        if usage.completion_tokens < 2 || window <= 0.0 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        Some((usage.completion_tokens - 1) as f64 / window)
+    }
+
+    /// Prompt tokens divided by the time to the first token. `None` without `usage`.
+    #[must_use]
+    pub fn prefill_tok_s(&self) -> Option<f64> {
+        let usage = self.usage?;
+        let ttft = self.first_token_s()?;
+        if usage.prompt_tokens == 0 || ttft <= 0.0 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        Some(usage.prompt_tokens as f64 / ttft)
+    }
+
+    /// True if the stream ended normally.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.outcome == Outcome::Complete
+    }
+}
+
+/// Builds the request body for a streamed chat completion.
+#[must_use]
+pub fn chat_body(
+    target: &Target,
+    messages: &[Value],
+    max_tokens: u64,
+    sampling: &Map<String, Value>,
+    seed: u64,
+) -> Value {
+    let mut body = Map::new();
+    body.insert("model".into(), json!(target.model));
+    body.insert("messages".into(), Value::Array(messages.to_vec()));
+    body.insert("max_tokens".into(), json!(max_tokens));
+    body.insert("stream".into(), json!(true));
+    body.insert("stream_options".into(), json!({"include_usage": true}));
+    body.insert("seed".into(), json!(seed));
+    for (key, value) in sampling {
+        body.insert(key.clone(), value.clone());
+    }
+    for (key, value) in &target.extra_body {
+        body.insert(key.clone(), value.clone());
+    }
+    Value::Object(body)
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        // Explicitly no proxy: the default would read proxy settings from the environment.
+        .proxy(None)
+        .max_idle_connections(0)
+        .build()
+        .into()
+}
+
+fn classify(error: &ureq::Error) -> Outcome {
+    match error {
+        ureq::Error::Timeout(_) => Outcome::TimedOut,
+        ureq::Error::Io(io) => classify_io(io),
+        ureq::Error::ConnectionFailed => Outcome::Transport("connect"),
+        ureq::Error::HostNotFound => Outcome::Transport("resolve"),
+        _ => Outcome::Transport("other"),
+    }
+}
+
+fn classify_io(error: &std::io::Error) -> Outcome {
+    use std::io::ErrorKind as K;
+    match error.kind() {
+        K::TimedOut | K::WouldBlock => Outcome::TimedOut,
+        K::ConnectionRefused => Outcome::Transport("refused"),
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof => {
+            Outcome::Transport("closed")
+        }
+        _ => {
+            // ureq wraps its own timeout in an io::Error while a body is being read.
+            if error.to_string().contains("timeout") {
+                Outcome::TimedOut
+            } else {
+                Outcome::Transport("io")
+            }
+        }
+    }
+}
+
+/// Sends one streamed chat completion and records the arrival time of every chunk.
+///
+/// Never panics and never returns an error: every failure is an [`Outcome`], with whatever
+/// was measured up to that point.
+#[must_use]
+pub fn stream_chat(target: &Target, body: &Value, options: &RequestOptions) -> StreamTiming {
+    let payload = body.to_string();
+    let mut request = agent(options.timeout)
+        .post(target.chat_url())
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .header("X-Client-Request-Id", options.request_id.as_str());
+    if let Some(key) = &target.api_key {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    let start = Instant::now();
+    let response = match request.send(payload.as_str()) {
+        Ok(response) => response,
+        Err(error) => return StreamTiming::empty(classify(&error), start.elapsed().as_secs_f64()),
+    };
+    let mut timing = StreamTiming::empty(Outcome::Truncated, 0.0);
+    timing.headers_s = Some(start.elapsed().as_secs_f64());
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        timing.outcome = Outcome::HttpStatus(status);
+        timing.total_s = start.elapsed().as_secs_f64();
+        return timing;
+    }
+
+    let mut reader = BufReader::new(response.into_body().into_reader());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                // Some servers close the stream after the final chunk without the
+                // terminating event. With a finish reason seen, that is a complete answer.
+                if timing.finish_reason.is_some() {
+                    timing.outcome = Outcome::Complete;
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                timing.outcome = classify_io(&error);
+                break;
+            }
+        }
+        let now = start.elapsed().as_secs_f64();
+        if now > options.timeout.as_secs_f64() {
+            timing.outcome = Outcome::TimedOut;
+            break;
+        }
+        let Some(data) = line.trim_end().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim_start();
+        if data == "[DONE]" {
+            timing.outcome = Outcome::Complete;
+            break;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else {
+            timing.outcome = Outcome::Truncated;
+            break;
+        };
+        absorb_event(&event, now, &mut timing);
+        if let Some(limit) = options.abort_after_chunks
+            && timing.chunk_times_s.len() >= limit
+        {
+            timing.outcome = Outcome::Aborted;
+            break;
+        }
+    }
+    // Dropping the reader closes the connection; that is how an abort reaches the endpoint.
+    drop(reader);
+    timing.total_s = start.elapsed().as_secs_f64();
+    timing
+}
+
+fn non_empty(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+fn absorb_ids(value: Option<&Value>, out: &mut Vec<u64>) {
+    if let Some(items) = value.and_then(Value::as_array) {
+        out.extend(items.iter().filter_map(Value::as_u64));
+    }
+}
+
+fn absorb_event(event: &Value, now: f64, timing: &mut StreamTiming) {
+    if let Some(usage) = event.get("usage").filter(|usage| usage.is_object()) {
+        let number = |name: &str| usage.get(name).and_then(Value::as_u64);
+        let detail = |group: &str, name: &str| {
+            usage
+                .get(group)
+                .and_then(|details| details.get(name))
+                .and_then(Value::as_u64)
+        };
+        if let (Some(prompt_tokens), Some(completion_tokens)) =
+            (number("prompt_tokens"), number("completion_tokens"))
+        {
+            timing.usage = Some(Usage {
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens: detail("prompt_tokens_details", "cached_tokens"),
+                reasoning_tokens: detail("completion_tokens_details", "reasoning_tokens"),
+            });
+        }
+    }
+    absorb_ids(event.get("token_ids"), &mut timing.token_ids);
+    let Some(choice) = event.get("choices").and_then(|choices| choices.get(0)) else {
+        return;
+    };
+    if let Some(reason) = non_empty(choice.get("finish_reason")) {
+        timing.finish_reason = Some(reason.to_owned());
+    }
+    absorb_ids(choice.get("token_ids"), &mut timing.token_ids);
+    let Some(delta) = choice.get("delta") else {
+        return;
+    };
+    absorb_ids(delta.get("token_ids"), &mut timing.token_ids);
+    let reasoning =
+        non_empty(delta.get("reasoning_content")).or_else(|| non_empty(delta.get("reasoning")));
+    let content = non_empty(delta.get("content"));
+    let tool_call = delta
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    if let Some(text) = reasoning {
+        timing.first_reasoning_s.get_or_insert(now);
+        timing.reasoning_chars += text.chars().count();
+    }
+    if let Some(text) = content {
+        timing.first_content_s.get_or_insert(now);
+        timing.text.push_str(text);
+    }
+    if tool_call {
+        timing.first_content_s.get_or_insert(now);
+    }
+    if reasoning.is_some() || content.is_some() || tool_call {
+        timing.last_token_s = Some(now);
+        timing.chunk_times_s.push(now);
+    }
+}
+
+/// What the optional `/health` route says about other work on the endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    /// No health route, or it does not answer with JSON.
+    Unknown,
+    /// The route answers and reports no active or queued request.
+    Idle,
+    /// The route answers and reports this many active or queued requests.
+    Busy(u64),
+    /// The route answers but says nothing about activity.
+    UpNoActivityInfo,
+}
+
+const ACTIVITY_FIELDS: [&str; 8] = [
+    "in_flight",
+    "queued",
+    "active",
+    "active_requests",
+    "requests_processing",
+    "requests_deferred",
+    "slots_processing",
+    "busy",
+];
+
+/// Asks the health route whether the endpoint is busy with something else.
+#[must_use]
+pub fn health(target: &Target) -> Health {
+    let Ok(mut response) = agent(Duration::from_secs(5))
+        .get(target.health_url())
+        .call()
+    else {
+        return Health::Unknown;
+    };
+    if response.status().as_u16() != 200 {
+        return Health::Unknown;
+    }
+    let Ok(text) = response.body_mut().read_to_string() else {
+        return Health::Unknown;
+    };
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&text) else {
+        return Health::UpNoActivityInfo;
+    };
+    let mut known = false;
+    let mut busy = 0;
+    for name in ACTIVITY_FIELDS {
+        match fields.get(name) {
+            Some(Value::Number(count)) => {
+                known = true;
+                busy += count.as_u64().unwrap_or(0);
+            }
+            Some(Value::Bool(flag)) => {
+                known = true;
+                busy += u64::from(*flag);
+            }
+            _ => {}
+        }
+    }
+    match (known, busy) {
+        (false, _) => Health::UpNoActivityInfo,
+        (true, 0) => Health::Idle,
+        (true, count) => Health::Busy(count),
+    }
+}
+
+/// Waits until the health route reports no foreign activity. Returns the last state seen.
+#[must_use]
+pub fn wait_until_idle(target: &Target, max_wait: Duration) -> Health {
+    let start = Instant::now();
+    loop {
+        let state = health(target);
+        if !matches!(state, Health::Busy(_)) || start.elapsed() >= max_wait {
+            return state;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}

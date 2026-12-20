@@ -1,0 +1,376 @@
+//! Shared test support: model directories, the derived `tiny-x32` checkpoint, golden files.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use moe_format::numeric::bf16;
+use moe_format::{Dtype, SafetensorsFile};
+use moe_ref::{RefModel, WeightMode};
+
+/// The two test checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checkpoint {
+    /// The published tiny checkpoint (`MOE_TINY_MODEL_DIR`).
+    Tiny,
+    /// The rescaled variant (`MOE_TINY_X32_MODEL_DIR`, or derived from the tiny one).
+    TinyX32,
+}
+
+impl Checkpoint {
+    pub fn name(self) -> &'static str {
+        match self {
+            Checkpoint::Tiny => "tiny",
+            Checkpoint::TinyX32 => "tiny-x32",
+        }
+    }
+
+    /// The checkpoint directory, or `None` (with a note on stderr) if the environment does not
+    /// provide it.
+    pub fn dir(self) -> Option<PathBuf> {
+        let tiny = std::env::var_os("MOE_TINY_MODEL_DIR").map(PathBuf::from);
+        match self {
+            Checkpoint::Tiny => {
+                if tiny.is_none() {
+                    eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+                }
+                tiny
+            }
+            Checkpoint::TinyX32 => {
+                if let Some(dir) = std::env::var_os("MOE_TINY_X32_MODEL_DIR") {
+                    return Some(PathBuf::from(dir));
+                }
+                let Some(tiny) = tiny else {
+                    eprintln!(
+                        "skipped: neither MOE_TINY_X32_MODEL_DIR nor MOE_TINY_MODEL_DIR is set"
+                    );
+                    return None;
+                };
+                static DERIVED: OnceLock<PathBuf> = OnceLock::new();
+                Some(DERIVED.get_or_init(|| derive_x32(&tiny)).clone())
+            }
+        }
+    }
+
+    pub fn load(self, mode: WeightMode) -> Option<RefModel> {
+        let dir = self.dir()?;
+        Some(RefModel::load(&dir, mode).unwrap_or_else(|e| panic!("{}: {e}", dir.display())))
+    }
+}
+
+const NORM_GAIN_SUFFIXES: [&str; 4] = [
+    "norm.weight",
+    "norm_e.weight",
+    "norm_h.weight",
+    "ln_pre.weight",
+];
+
+/// The rule of the rescaled variant for one tensor.
+fn stress_transform(name: &str, dtype: Dtype, raw: &[u8]) -> Vec<u8> {
+    match dtype {
+        Dtype::U8 if name.ends_with(".weight_scale") => raw
+            .iter()
+            .map(|e| e.checked_add(5).expect("MXFP4 exponent overflow"))
+            .collect(),
+        Dtype::U8 => raw.to_vec(),
+        Dtype::F32 => {
+            let factor = if name.ends_with("router_biases") {
+                8.0
+            } else {
+                32.0
+            };
+            let quads = raw.as_chunks::<4>().0;
+            quads
+                .iter()
+                .flat_map(|b| (f32::from_le_bytes(*b) * factor).to_le_bytes())
+                .collect()
+        }
+        Dtype::Bf16 => {
+            if name.ends_with("decay.A_log") || name.ends_with("decay.dt_bias") {
+                return raw.to_vec();
+            }
+            let gain = NORM_GAIN_SUFFIXES.iter().any(|s| name.ends_with(s));
+            let pairs = raw.as_chunks::<2>().0;
+            pairs
+                .iter()
+                .flat_map(|b| {
+                    let value = bf16::to_f32(u16::from_le_bytes(*b));
+                    let new = if gain { 1.0 + value } else { value * 32.0 };
+                    bf16::from_f32(new).to_le_bytes()
+                })
+                .collect()
+        }
+        other => panic!("unexpected dtype {other:?} for {name}"),
+    }
+}
+
+/// Derives `tiny-x32` from the tiny checkpoint into the test temp directory (once; later runs
+/// reuse the files).
+fn derive_x32(tiny: &Path) -> PathBuf {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tiny-x32");
+    let source = tiny.join("consolidated.safetensors");
+    let bytes = std::fs::read(&source).expect("read tiny checkpoint");
+    let done = target.join("consolidated.safetensors");
+    if std::fs::metadata(&done).is_ok_and(|m| m.len() == bytes.len() as u64)
+        && target.join("params.json").exists()
+    {
+        return target;
+    }
+    let file = SafetensorsFile::open(&source).expect("open tiny checkpoint");
+    let base = (file.file_len() - file.data_len()) as usize;
+    let mut out = bytes.clone();
+    for info in file.tensors() {
+        let range = base + info.begin as usize..base + info.end as usize;
+        let new = stress_transform(&info.name, info.dtype, &bytes[range.clone()]);
+        assert_eq!(new.len(), range.len());
+        out[range].copy_from_slice(&new);
+    }
+    // Write beside the target and rename, so that test binaries running at the same time
+    // never see a half-written file.
+    let staging = target.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&staging).expect("create staging directory");
+    std::fs::write(staging.join("consolidated.safetensors"), &out).expect("write tiny-x32");
+    std::fs::copy(tiny.join("params.json"), staging.join("params.json")).expect("copy params");
+    if std::fs::rename(&staging, &target).is_err() {
+        // Another process was faster (or an older, incomplete directory is in the way).
+        if !done.exists() {
+            std::fs::create_dir_all(&target).expect("create target directory");
+            std::fs::copy(staging.join("params.json"), target.join("params.json")).expect("copy");
+            std::fs::copy(staging.join("consolidated.safetensors"), &done).expect("copy");
+        }
+    }
+    target
+}
+
+/// One golden array.
+pub enum Array {
+    F32(Vec<f32>),
+    I32(Vec<i32>),
+}
+
+/// The golden values of one checkpoint.
+pub struct Golden {
+    dir: PathBuf,
+    files: BTreeMap<String, (String, String, usize)>,
+    pub index: serde_json::Value,
+    used: BTreeSet<String>,
+}
+
+impl Golden {
+    pub fn open(checkpoint: Checkpoint) -> Self {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/golden/mistral5-nano")
+            .join(checkpoint.name());
+        let text = std::fs::read_to_string(dir.join("index.json")).expect("index.json");
+        let index: serde_json::Value = serde_json::from_str(&text).expect("index.json");
+        let mut files = BTreeMap::new();
+        for entry in index["files"].as_array().expect("files") {
+            let count: usize = entry["shape"]
+                .as_array()
+                .expect("shape")
+                .iter()
+                .map(|v| v.as_u64().expect("dimension") as usize)
+                .product();
+            files.insert(
+                entry["name"].as_str().expect("name").to_string(),
+                (
+                    entry["file"].as_str().expect("file").to_string(),
+                    entry["dtype"].as_str().expect("dtype").to_string(),
+                    count,
+                ),
+            );
+        }
+        Golden {
+            dir,
+            files,
+            index,
+            used: BTreeSet::new(),
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.files.contains_key(name)
+    }
+
+    fn bytes(&mut self, name: &str, dtype: &str) -> Vec<u8> {
+        let (file, found, count) = self
+            .files
+            .get(name)
+            .unwrap_or_else(|| panic!("no golden file {name}"));
+        assert_eq!(found, dtype, "{name}");
+        let bytes = std::fs::read(self.dir.join(file)).expect("golden file");
+        assert_eq!(
+            bytes.len(),
+            count * 4,
+            "{name}: size differs from index.json"
+        );
+        self.used.insert(name.to_string());
+        bytes
+    }
+
+    pub fn f32(&mut self, name: &str) -> Vec<f32> {
+        let bytes = self.bytes(name, "f32");
+        let quads = bytes.as_chunks::<4>().0;
+        quads.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    }
+
+    pub fn i32(&mut self, name: &str) -> Vec<i32> {
+        let bytes = self.bytes(name, "i32");
+        let quads = bytes.as_chunks::<4>().0;
+        quads.iter().map(|b| i32::from_le_bytes(*b)).collect()
+    }
+
+    pub fn tokens(&mut self, sequence: &str) -> Vec<u32> {
+        self.i32(&format!("{sequence}.tokens"))
+            .into_iter()
+            .map(|t| t as u32)
+            .collect()
+    }
+
+    /// Golden files that no comparison has read.
+    pub fn unused(&self) -> Vec<String> {
+        self.files
+            .keys()
+            .filter(|name| !self.used.contains(*name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// One comparison.
+pub struct Line {
+    pub name: String,
+    pub stage: &'static str,
+    pub ok: bool,
+    /// Largest absolute difference (floats) or number of mismatches (integers).
+    pub max_abs: f64,
+    /// `max_abs / rms(golden)` for floats, 0 for integers.
+    pub scaled: f64,
+}
+
+/// Collects comparisons and prints the largest deviation per stage.
+#[derive(Default)]
+pub struct Report {
+    pub lines: Vec<Line>,
+}
+
+/// Relative bound of section 10.2 for every float golden file.
+pub const TOLERANCE: f64 = 2e-4;
+
+impl Report {
+    /// `max|x − golden| / rms(golden) ≤ tolerance`.
+    pub fn floats(&mut self, name: &str, stage: &'static str, mine: &[f32], golden: &[f32]) {
+        self.floats_with(name, stage, mine, golden, TOLERANCE, f64::INFINITY);
+    }
+
+    pub fn floats_with(
+        &mut self,
+        name: &str,
+        stage: &'static str,
+        mine: &[f32],
+        golden: &[f32],
+        relative: f64,
+        absolute: f64,
+    ) {
+        if mine.len() != golden.len() {
+            eprintln!("{name}: {} values, golden has {}", mine.len(), golden.len());
+            self.lines.push(Line {
+                name: name.to_string(),
+                stage,
+                ok: false,
+                max_abs: f64::NAN,
+                scaled: f64::NAN,
+            });
+            return;
+        }
+        let mut max_abs = 0f64;
+        let mut square = 0f64;
+        for (a, b) in mine.iter().zip(golden) {
+            let diff = (*a as f64 - *b as f64).abs();
+            // A NaN on either side must fail.
+            max_abs = if diff.is_nan() {
+                f64::NAN
+            } else {
+                max_abs.max(diff)
+            };
+            square += *b as f64 * *b as f64;
+        }
+        let rms = (square / golden.len().max(1) as f64).sqrt();
+        let scaled = if rms > 0.0 { max_abs / rms } else { max_abs };
+        self.lines.push(Line {
+            name: name.to_string(),
+            stage,
+            ok: scaled <= relative && max_abs <= absolute,
+            max_abs,
+            scaled,
+        });
+    }
+
+    /// Integer quantities must be equal.
+    pub fn ints(&mut self, name: &str, stage: &'static str, mine: &[i32], golden: &[i32]) {
+        let mismatches = if mine.len() == golden.len() {
+            mine.iter().zip(golden).filter(|(a, b)| a != b).count()
+        } else {
+            mine.len().max(golden.len())
+        };
+        self.lines.push(Line {
+            name: name.to_string(),
+            stage,
+            ok: mismatches == 0,
+            max_abs: mismatches as f64,
+            scaled: 0.0,
+        });
+    }
+
+    /// A check with its own measure.
+    pub fn custom(&mut self, name: &str, stage: &'static str, ok: bool, value: f64) {
+        self.lines.push(Line {
+            name: name.to_string(),
+            stage,
+            ok,
+            max_abs: value,
+            scaled: 0.0,
+        });
+    }
+
+    /// Prints a table per stage and panics if a comparison failed.
+    pub fn finish(&self, title: &str) {
+        let mut stages: Vec<&'static str> = Vec::new();
+        for line in &self.lines {
+            if !stages.contains(&line.stage) {
+                stages.push(line.stage);
+            }
+        }
+        let mut text = format!("\n== {title}: {} comparisons\n", self.lines.len());
+        text += &format!(
+            "{:<52} {:>5} {:>6} {:>11} {:>11}\n",
+            "stage", "files", "failed", "max abs", "max scaled"
+        );
+        for stage in stages {
+            let lines: Vec<&Line> = self.lines.iter().filter(|l| l.stage == stage).collect();
+            let fold = |f: fn(&Line) -> f64| lines.iter().map(|l| f(l)).fold(0.0, f64::max);
+            text += &format!(
+                "{:<52} {:>5} {:>6} {:>11.3e} {:>11.3e}\n",
+                stage,
+                lines.len(),
+                lines.iter().filter(|l| !l.ok).count(),
+                fold(|l| l.max_abs),
+                fold(|l| l.scaled),
+            );
+        }
+        let failed: Vec<&Line> = self.lines.iter().filter(|l| !l.ok).collect();
+        for line in &failed {
+            text += &format!(
+                "FAILED {} ({}): max abs {:.3e}, scaled {:.3e}\n",
+                line.name, line.stage, line.max_abs, line.scaled
+            );
+        }
+        println!("{text}");
+        assert!(
+            failed.is_empty(),
+            "{title}: {} comparisons failed",
+            failed.len()
+        );
+    }
+}

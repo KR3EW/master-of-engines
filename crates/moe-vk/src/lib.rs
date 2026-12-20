@@ -1,0 +1,45 @@
+//! Vulkan compute foundation of the MoE engine.
+//!
+//! * [`device`]: device selection, capability check list, buffers, pipelines,
+//!   replay of recorded command sequences with time measurement.
+//! * [`arena`]: buffers below 4 GiB with a layout plan that can spread one
+//!   logical tensor over several buffers; upload modes that keep the hot path
+//!   away from pages last written by the CPU.
+//! * [`seq`]: planning of pre-recorded sequences: one submission is a short
+//!   list of dispatches, split automatically at the time budget; dispatches
+//!   run against the live count through a control buffer.
+//! * [`kernelgen`], [`compile`], [`kernels`]: kernels generated from building
+//!   blocks (format decoders, product skeletons, plan parameters), translated
+//!   at run time and cached by key.
+//! * [`dense`], [`expert`]: the host side of the first kernels.
+//! * [`pack`], [`expert_ref`]: storage schemes and scalar CPU references.
+//! * [`tune`]: grid search over plan parameters with a persistent store.
+//! * [`selftest`], [`synth`]: self test against the references, short
+//!   measurements, synthetic data.
+//! * [`counters`]: weight bytes, dispatches, submissions and durations.
+//!
+//! Building needs neither a Vulkan device nor a shader compiler. At run
+//! time, kernels need `glslc` (or a filled cache directory) and a device.
+
+pub mod arena;
+pub mod compile;
+pub mod counters;
+pub mod dense;
+pub mod device;
+pub mod error;
+pub mod expert;
+pub mod expert_ref;
+pub mod kernelgen;
+pub mod kernels;
+pub mod pack;
+pub mod selftest;
+pub mod seq;
+pub mod synth;
+pub mod tune;
+
+pub use arena::{Arena, ArenaPlan, UploadMode};
+pub use counters::{Counters, PassStats};
+pub use device::{BufferId, Capabilities, DeviceConfig, Gpu, RunMode};
+pub use error::{Error, Result};
+pub use kernelgen::{KernelKey, RowPlan, WeightFormat};
+pub use kernels::{CostModel, Kernels};

@@ -1,0 +1,11 @@
+{
+  "name": "exact",
+  "description": "Vendor behaviour: weights with FP8 block scales on their FP8 grid, everything else as stored.",
+  "scale_search": "mse",
+  "rules": [
+    {
+      "select": "fp8-scales",
+      "format": "fp8-e4m3"
+    }
+  ]
+}

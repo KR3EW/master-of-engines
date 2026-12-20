@@ -1,0 +1,23 @@
+[package]
+name = "moe-server"
+description = "OpenAI-compatible HTTP interface for MoE engines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-core = "0.3"
+moe-tokenizer = { path = "../moe-tokenizer" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
+
+[lints]
+workspace = true

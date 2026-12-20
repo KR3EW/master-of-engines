@@ -1,0 +1,285 @@
+# moe-server
+
+`moe-server` is the HTTP interface of MoE: an OpenAI-compatible chat completions server in front of
+an inference engine. The crate contains no model code. It talks to an engine through the `Engine`
+trait and to the tokenizer through the `ChatCodec` trait, and ships a toy engine for tests.
+
+Design rules:
+
+- **Nothing is dropped silently.** Every request field is used, rejected by name (HTTP 400), or, if
+  it is harmless, accepted and named in the `X-MoE-Ignored` response header and in the log.
+- **Reject rather than answer wrongly.** If the engine cannot guarantee something (for example
+  JSON that follows a schema), the request is refused with a reason.
+- **Configuration only through `MOE_*` environment variables**, read once at start.
+- **Loopback by default.** The server binds to `127.0.0.1` unless told otherwise.
+- **No prompt or answer text in the log.**
+
+## Trying it
+
+```sh
+cargo run -p moe-server --example toy_server
+curl -s http://127.0.0.1:8080/health
+curl -sN http://127.0.0.1:8080/v1/chat/completions \
+  -d '{"messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+The example answers every request with the same text. `MOE_TOY_TEKKEN=/path/to/model/tekken.json`
+makes it use the real tokenizer and prompt format, `MOE_TOY_DELAY_MS` sets the pause between tokens.
+
+## Routes
+
+| Route | Purpose |
+|---|---|
+| `POST /v1/chat/completions` | Chat completion, with or without `stream` |
+| `GET /v1/models` | The models of the engine with context length and capabilities |
+| `GET /health` | Self-description: status, version, model, active and waiting requests, default sampling, limits, the parameter lists below. Always open, also when a key is set. HTTP 503 with `"status": "no_model"` if the engine serves no model |
+| `GET /v1/moe/stats` | Counters as JSON: requests, completed, cancelled, rejected, busy, errors, token totals, active, queued |
+
+Any other path answers 404 (`unknown_route`), a wrong method 405 (`method_not_allowed`), both in
+the error format below.
+
+## Request fields of `POST /v1/chat/completions`
+
+A field with the value `null` counts as absent.
+
+### Used
+
+| Field | Notes |
+|---|---|
+| `model` | Must be an id from `/v1/models`, else 404 `model_not_found`. Absent: the first model |
+| `messages` | See "Messages" |
+| `stream` | `true` answers with server-sent events |
+| `stream_options.include_usage` | Adds the usage chunk; only allowed with `stream: true` |
+| `max_tokens`, `max_completion_tokens` | The same thing; if both are sent they must be equal. A value above the room left in the context is lowered and reported in `X-MoE-Adjusted` |
+| `stop` | A string or up to 16 strings. Applied by the server to the answer text (not to reasoning or tool arguments); the stop string is not part of the answer; the generation is cancelled |
+| `seed` | Integer |
+| `temperature` | 0 to 100; 0 is greedy |
+| `top_p` | Above 0, at most 1 |
+| `top_k` | Integer, 0 = off |
+| `min_p` | 0 to 1, 0 = off |
+| `reasoning_effort` | One of the efforts the tokenizer file lists (`low`, `high`, `max` for Mistral 5 Nano; default `high`). Other names are rejected with the list |
+| `reasoning` | Nested form of the same: `{"effort": "high", "enabled": true}`. `enabled: false` is rejected: the model has no setting without reasoning |
+| `logprobs`, `top_logprobs` | Only if the engine reports the capability; `top_logprobs` up to the engine's limit (at most 20) |
+| `tools` | Functions (`type: "function"`). The JSON text of `parameters` goes into the prompt with the key order of the request |
+| `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt) |
+| `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only if the engine reports grammar masking, else 400 `unsupported_response_format` |
+| `prompt_cache_key` | Hashed (FNV-1a, 64 bit) into the conversation id the engine uses to place its cache |
+| `return_progress` | With `stream: true`: prompt reading progress as SSE comment lines (`: prompt_progress processed=… total=… cached=…`) |
+| `continue_final_message` | The last message, an assistant message, is the start of the answer (same as `prefix: true` on that message) |
+
+### Accepted and ignored (named in `X-MoE-Ignored` and in the log)
+
+`user`, `metadata`, `store`, `service_tier`, `safety_identifier`, `stream_options.include_obfuscation`,
+and in messages `name`, `refusal`, `annotations`, `audio`, `reasoning_details`.
+
+### Accepted only with the value that changes nothing
+
+`n: 1`, `frequency_penalty: 0`, `presence_penalty: 0`, `repetition_penalty: 1`, `repeat_penalty: 1`,
+`parallel_tool_calls: true`, `logit_bias: {}`, `modalities: ["text"]`. Any other value is a 400 that
+names the field.
+
+### Rejected (HTTP 400, `unsupported_parameter`, with the name in `error.param`)
+
+Every other field, known or not. Among them: `functions`, `function_call` (use `tools`),
+`tool_choice: "required"` or a forced function, `tools[].function.strict: true` (both need grammar
+masking of tool arguments), `enable_thinking`, `thinking`, `max_thinking_tokens` (use
+`reasoning_effort`), `audio`, `prediction`, `web_search_options`, non-neutral penalties and
+`logit_bias`, `n` above 1, unknown fields inside `stream_options`, `reasoning`, messages, tool calls
+and tools.
+
+## Messages
+
+- Roles: `system`, `developer` (treated as `system`), `user`, `assistant`, `tool`.
+- `content`: a string, `null`, or a list of `{"type": "text", "text": …}` parts.
+- **Images and other part types are rejected** (400 `unsupported_content`, `error.param` names the
+  part, for example `messages[3].content[1]`).
+- Assistant messages may carry `tool_calls` (OpenAI shape; `arguments` is JSON text),
+  `reasoning_content` or `reasoning` (earlier reasoning; it is written back into the prompt as a
+  closed reasoning block, so the prompt matches what the model generated and the cache can be
+  reused), and `prefix: true` on the last message.
+- Tool messages need `tool_call_id`; results are matched to calls by id.
+- **An assistant message with no content, no reasoning and no tool calls is accepted.** This is what
+  a client holds after an answer was cut off inside its reasoning. The prompt format has no empty
+  assistant turn, so the message is left out of the prompt and this is reported in
+  `X-MoE-Adjusted` (for example `messages[2] left out (assistant message without content or tool
+  calls)`). The neighbouring user messages are then merged by the prompt format.
+- What the prompt format itself refuses (a tool result without a call, an assistant message at the
+  end without `prefix`, …) comes back as 400 `invalid_conversation` with the reason.
+- A prompt that fills the whole context is refused with 400 `context_length_exceeded`.
+
+## Answers
+
+Without `stream`:
+
+```json
+{
+  "id": "chatcmpl-…", "object": "chat.completion", "created": 1797774158, "model": "…",
+  "choices": [{
+    "index": 0,
+    "message": {"role": "assistant", "content": "…", "reasoning_content": "…", "tool_calls": [ … ]},
+    "logprobs": null,
+    "finish_reason": "stop"
+  }],
+  "usage": {
+    "prompt_tokens": 22, "completion_tokens": 12, "total_tokens": 34,
+    "prompt_tokens_details": {"cached_tokens": 0},
+    "completion_tokens_details": {"reasoning_tokens": 6}
+  },
+  "timings": {"prompt_n": 22, "cache_n": 0, "predicted_n": 12, "prompt_ms": …, "predicted_ms": …,
+              "prompt_per_second": …, "predicted_per_second": …, "queue_ms": …, "ttft_ms": …}
+}
+```
+
+- `reasoning_content` and `tool_calls` are only present if there is something in them. With tool
+  calls and no text, `content` is `null`.
+- `finish_reason`: `stop` (the model ended its turn, or a stop string matched), `length`
+  (`max_tokens` or the context was reached), `tool_calls` (the model ended its turn and called at
+  least one tool).
+- Tool call ids are nine letters and digits.
+- `logprobs.content` lists every generated text token (reasoning included, control tokens not) with
+  `token`, `logprob`, `bytes` and `top_logprobs`. A token that is part of a character shows as
+  U+FFFD in `token`; `bytes` is exact.
+- `timings` is an extension. Times measured by the engine are `null` if the server ended the
+  generation itself (stop string).
+
+With `stream: true` the answer is `text/event-stream`, each event a `data:` line with a
+`chat.completion.chunk`:
+
+1. a chunk with `delta: {"role": "assistant", "content": ""}`;
+2. chunks with `delta.reasoning_content`, `delta.content` or `delta.tool_calls` (first the call with
+   `index`, `id`, `type`, `function.name` and empty `arguments`, then pieces of
+   `function.arguments`); text is only sent in whole characters;
+3. one chunk with an empty `delta` and the `finish_reason`;
+4. with `stream_options.include_usage`: one chunk with `choices: []`, `usage` and `timings` (all
+   earlier chunks then carry `"usage": null`);
+5. `data: [DONE]`.
+
+If the engine fails after the stream began, an event `data: {"error": {…}}` is sent, followed by
+`data: [DONE]`.
+
+Response headers: `X-Request-Id` (the value of the request header `X-Client-Request-Id` if it is 1
+to 128 characters of letters, digits and `-_.:`, else a generated id), `X-MoE-Ignored`,
+`X-MoE-Adjusted`.
+
+## Errors
+
+```json
+{"error": {"message": "…", "type": "invalid_request_error", "param": "top_p", "code": "invalid_value"}}
+```
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_json`, `invalid_value`, `unsupported_parameter`, `unsupported_response_format`, `unsupported_content`, `invalid_conversation`, `context_length_exceeded` | The request cannot be served as sent |
+| 401 | `invalid_api_key` | A key is configured and the request has none or a wrong one |
+| 404 | `model_not_found`, `unknown_route` | |
+| 405 | `method_not_allowed` | |
+| 413 | `request_too_large` | Body above `MOE_MAX_BODY_BYTES` |
+| 429 | `queue_full` | All slots busy and the queue is full; `Retry-After` is set |
+| 503 | `engine_busy`, `no_model` | No slot became free within `MOE_QUEUE_TIMEOUT_S`; `Retry-After` is set |
+| 500 | `engine_error`, `tokenizer_error` | The engine failed |
+| 504 | `engine_timeout` | The engine was silent for longer than `MOE_IDLE_TIMEOUT_S` |
+
+## Cancelling
+
+Closing the connection cancels the generation at once, during prompt reading as well as during
+generation, with and without `stream`. The server drops the engine's event stream; the engine must
+stop when that happens. The request is logged with `"end": "cancelled"`.
+
+## Limits and the queue
+
+At most `MOE_MAX_CONCURRENT` generations run at the same time. Further requests wait, at most
+`MOE_MAX_QUEUE` of them, each for at most `MOE_QUEUE_TIMEOUT_S`. A request is parsed and checked
+before it waits, so a bad request is refused immediately. `/health` shows `requests.active` and
+`requests.queued`.
+
+## Configuration
+
+All settings are environment variables with the prefix `MOE_`, read once at start. A value that
+cannot be used stops the start with a message that names the variable (and never shows the value).
+`MOE_*` variables the program does not know are reported by name in the start-up log
+(`"event": "unknown_env"`); they do not stop the start.
+
+"Changes output" says whether the variable can change the text a model generates for the same
+request. Values in a request always win over defaults.
+
+| Variable | Default | Changes output | Meaning |
+|---|---|---|---|
+| `MOE_HOST` | `127.0.0.1` | no | Address to bind to. A non-loopback address is reported at start (`non_loopback_bind`) |
+| `MOE_PORT` | `8080` | no | Port; `0` picks a free one |
+| `MOE_API_KEY` | unset | no | If set, every route except `/health` needs `Authorization: Bearer <key>`. Compared in constant time, never logged |
+| `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
+| `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024) |
+| `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
+| `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
+| `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
+| `MOE_LOG` | `on` | no | `on` or `off`: JSON log lines on stderr |
+| `MOE_DEFAULT_TEMPERATURE` | `1.0` | **yes** | `temperature` for requests without one |
+| `MOE_DEFAULT_TOP_P` | `1.0` | **yes** | `top_p` for requests without one |
+| `MOE_DEFAULT_TOP_K` | `0` | **yes** | `top_k` for requests without one |
+| `MOE_DEFAULT_MIN_P` | `0.0` | **yes** | `min_p` for requests without one |
+| `MOE_DEFAULT_MAX_TOKENS` | unset | **yes** | `max_tokens` for requests without one; unset = until the context is full |
+| `MOE_DEFAULT_REASONING_EFFORT` | unset | **yes** | `reasoning_effort` for requests without one; unset = the default of the tokenizer file |
+
+The table is also in the code (`moe_server::config::VARIABLES`); a test checks that every variable
+listed there is parsed.
+
+## Log
+
+One JSON object per line on stderr.
+
+At start: `unknown_env` (one per unknown variable), `non_loopback_bind` if it applies, then `start`
+with version, bind address, model, context length, limits, whether a key is set, and the sampling
+defaults. At the end: `stop`.
+
+Per chat request exactly one line, also when it is rejected or cancelled:
+
+```json
+{"event":"chat","id":"smoke-1","status":200,"stream":true,"model":"…","end":"length","code":null,
+ "param":null,"prompt_tokens":22,"cached_tokens":0,"completion_tokens":12,"reasoning_tokens":6,
+ "reasoning_effort":"high","queue_ms":0.001,"prompt_ms":0.002,"ttft_ms":6.907,"gen_ms":89.734,
+ "total_ms":90.051,"tok_s":133.73,"ignored":["user"],"adjusted":[],"ts":1797774158.12}
+```
+
+`end` is `stop`, `length`, `tool_calls`, `cancelled`, `rejected` (4xx), `busy` (429, 503) or
+`error`. `id` is the request id (see `X-Request-Id`). Other routes get a short line with method,
+path, status and time (`"event": "request"`).
+
+The log never contains message text, tool definitions, tool arguments, answers, stop strings, the
+cache key or the API key. From the request it only holds the request id, the model id, and names of
+request fields (`param`, `ignored`), cut to 80 characters.
+
+## For engine authors
+
+```rust
+pub trait Engine: Send + Sync + 'static {
+    /// The models this engine serves; the first one is the default.
+    fn models(&self) -> Vec<ModelInfo>;            // id, context_length, capabilities
+    /// Starts a generation; must return quickly. Dropping the stream cancels it.
+    fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError>;
+}
+```
+
+- `GenerateRequest`: `model`, `prompt: Vec<u32>`, `sampling: SamplingParams` (`temperature`,
+  `top_p`, `top_k`, `min_p`, `seed: Option<u64>`, `max_tokens`, `stop`), `conversation: Option<u64>`,
+  `logprobs: Option<u32>`, `grammar: Option<Grammar>`.
+- `Capabilities`: `grammar` (JSON masking), `logprobs`, `max_top_logprobs`.
+- `EventStream::channel(capacity)` gives the engine an `EventSender` (`send`, `blocking_send`,
+  `is_cancelled`, `cancelled`) and the server the stream.
+- Events: `PromptProgress { processed, total, cached }` (at least once before the first token),
+  `Token { id, logprob }`, and last `End(Finish)` with the reason (`Stop`, `Length`,
+  `Error(text)`), `prompt_tokens`, `cached_tokens`, `completion_tokens`, `prompt_time`,
+  `generation_time`.
+- The engine enforces `max_tokens` and the end-of-sequence token. Stop strings are enforced by the
+  server; an engine may ignore `sampling.stop`.
+- `ToyEngine` plays a scripted token sequence with a delay; `ToyCodec` is a tokenizer that needs no
+  file. Both are for tests.
+
+## Tests
+
+```sh
+cargo test -p moe-server                                   # toy tokenizer only
+MOE_TINY_MODEL_DIR=/path/to/tiny-model cargo test -p moe-server   # also with the real tekken.json
+```
+
+The tests start the real HTTP server inside the test process with the toy engine and talk to it
+over TCP.

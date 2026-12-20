@@ -1,0 +1,1519 @@
+//! The HTTP server: routes, limits, streaming and logging.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::serve::ListenerExt;
+use moe_tokenizer::OutputEvent;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+
+use crate::api::{ApiError, ChatParams, ParseContext, RawBody};
+use crate::codec::{ChatCodec, CodecError, OutputSplitter};
+use crate::config::Config;
+use crate::engine::{
+    Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest, ModelInfo,
+    SamplingParams,
+};
+
+/// Receives finished log lines (JSON objects without a newline).
+pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Header a client may set to name its request; echoed as `X-Request-Id`.
+const CLIENT_REQUEST_ID: &str = "x-client-request-id";
+
+#[derive(Default)]
+struct Stats {
+    requests: AtomicU64,
+    chat_requests: AtomicU64,
+    completed: AtomicU64,
+    cancelled: AtomicU64,
+    rejected: AtomicU64,
+    busy: AtomicU64,
+    errors: AtomicU64,
+    prompt_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+}
+
+struct Inner {
+    engine: Arc<dyn Engine>,
+    codec: Arc<dyn ChatCodec>,
+    config: Config,
+    log: LogSink,
+    stats: Stats,
+    slots: Arc<Semaphore>,
+    queued: AtomicUsize,
+    counter: AtomicU64,
+    started: Instant,
+    started_unix: u64,
+}
+
+/// The server: an engine, a codec and a configuration.
+#[derive(Clone)]
+pub struct Server {
+    inner: Arc<Inner>,
+}
+
+fn unix_now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn millis(duration: Duration) -> f64 {
+    (duration.as_secs_f64() * 1e6).round() / 1e3
+}
+
+impl Inner {
+    fn log(&self, mut line: Value) {
+        if !self.config.log {
+            return;
+        }
+        if let Some(object) = line.as_object_mut() {
+            object.insert(
+                "ts".to_owned(),
+                json!((unix_now().as_secs_f64() * 1e3).round() / 1e3),
+            );
+        }
+        (self.log)(&line.to_string());
+    }
+
+    fn active(&self) -> usize {
+        self.config
+            .max_concurrent
+            .saturating_sub(self.slots.available_permits())
+    }
+}
+
+impl Server {
+    /// A server that logs to stderr.
+    pub fn new(engine: Arc<dyn Engine>, codec: Arc<dyn ChatCodec>, config: Config) -> Self {
+        Self::with_log(engine, codec, config, Arc::new(|line| eprintln!("{line}")))
+    }
+
+    /// A server that hands its log lines to `log`.
+    pub fn with_log(
+        engine: Arc<dyn Engine>,
+        codec: Arc<dyn ChatCodec>,
+        config: Config,
+        log: LogSink,
+    ) -> Self {
+        let slots = Arc::new(Semaphore::new(config.max_concurrent));
+        Server {
+            inner: Arc::new(Inner {
+                engine,
+                codec,
+                config,
+                log,
+                stats: Stats::default(),
+                slots,
+                queued: AtomicUsize::new(0),
+                counter: AtomicU64::new(0),
+                started: Instant::now(),
+                started_unix: unix_now().as_secs(),
+            }),
+        }
+    }
+
+    /// The configuration in use.
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    /// The routes, for embedding into another axum application.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/models", get(models))
+            .route("/health", get(health))
+            .route("/v1/moe/stats", get(stats))
+            .fallback(not_found)
+            .method_not_allowed_fallback(method_not_allowed)
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&self.inner),
+                front_door,
+            ))
+            .with_state(Arc::clone(&self.inner))
+    }
+
+    /// Binds to the configured address.
+    pub async fn bind(&self) -> std::io::Result<TcpListener> {
+        TcpListener::bind((self.inner.config.host, self.inner.config.port)).await
+    }
+
+    /// Writes the start-up lines and serves until `shutdown` completes.
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let inner = &self.inner;
+        let config = &inner.config;
+        let address = listener.local_addr()?;
+        let models = inner.engine.models();
+        for name in &config.unknown_env {
+            inner.log(
+                json!({"event": "unknown_env", "level": "warn", "name": name,
+                "message": "this MOE_ variable is not known and has no effect"}),
+            );
+        }
+        if !address.ip().is_loopback() {
+            inner.log(json!({"event": "non_loopback_bind", "level": "warn",
+                "auth": config.api_key.is_some(),
+                "message": "the server is reachable from other machines"}));
+        }
+        inner.log(json!({
+            "event": "start",
+            "version": env!("CARGO_PKG_VERSION"),
+            "bind": address.to_string(),
+            "model": models.first().map(|model| model.id.clone()),
+            "context_length": models.first().map(|model| model.context_length),
+            "auth": config.api_key.is_some(),
+            "max_body_bytes": config.max_body_bytes,
+            "max_concurrent": config.max_concurrent,
+            "max_queue": config.max_queue,
+            "queue_timeout_s": config.queue_timeout.as_secs_f64(),
+            "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
+            "defaults": defaults_json(inner),
+        }));
+        // Small chunks must leave at once, not wait for more data.
+        let listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
+        axum::serve(listener, self.router())
+            .with_graceful_shutdown(shutdown)
+            .await?;
+        self.inner.log(json!({"event": "stop"}));
+        Ok(())
+    }
+}
+
+fn defaults_json(inner: &Inner) -> Value {
+    let defaults = &inner.config.defaults;
+    json!({
+        "temperature": defaults.temperature,
+        "top_p": defaults.top_p,
+        "top_k": defaults.top_k,
+        "min_p": defaults.min_p,
+        "max_tokens": defaults.max_tokens,
+        "reasoning_effort": defaults.reasoning_effort.clone()
+            .or_else(|| inner.codec.default_reasoning_effort()),
+    })
+}
+
+fn json_response(status: StatusCode, value: &Value) -> Response {
+    let mut response = Response::new(Body::from(value.to_string()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn error_response(error: &ApiError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = json_response(status, &error.to_json());
+    if let Some(seconds) = error.retry_after {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
+}
+
+/// Compares without an early exit, so the time does not tell how many
+/// leading bytes match. `expected` must not be empty.
+fn constant_time_eq(given: &[u8], expected: &[u8]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let mut difference = given.len() ^ expected.len();
+    for (index, &byte) in given.iter().enumerate() {
+        difference |= usize::from(byte ^ expected[index % expected.len()]);
+    }
+    std::hint::black_box(difference) == 0
+}
+
+/// The request id: the client's, if it is short and plain, else our own.
+#[derive(Clone)]
+struct RequestId(String);
+
+/// Marks a response whose log line was already written by the handler.
+#[derive(Clone)]
+struct Logged;
+
+fn request_id(inner: &Inner, headers: &HeaderMap) -> String {
+    let given = headers
+        .get(CLIENT_REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| {
+            (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        });
+    match given {
+        Some(id) => id.to_owned(),
+        None => format!(
+            "moe-{:x}-{:x}",
+            unix_now().as_millis(),
+            inner.counter.fetch_add(1, Ordering::Relaxed)
+        ),
+    }
+}
+
+/// Runs in front of every route: request id, key check, log line.
+async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let id = request_id(&inner, request.headers());
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    inner.stats.requests.fetch_add(1, Ordering::Relaxed);
+    request.extensions_mut().insert(RequestId(id.clone()));
+
+    let authorized = match &inner.config.api_key {
+        Some(key) if path != "/health" => request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+            .is_some_and(|given| constant_time_eq(given, key.0.as_bytes())),
+        _ => true,
+    };
+    let mut response = if authorized {
+        next.run(request).await
+    } else {
+        let mut response = error_response(&ApiError::new(
+            401,
+            "authentication_error",
+            "invalid_api_key",
+            "Missing or wrong API key. Send it as 'Authorization: Bearer <key>'.",
+        ));
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        response
+    };
+    if let Ok(value) = HeaderValue::from_str(&id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), value);
+    }
+    if response.extensions().get::<Logged>().is_none() {
+        let status = response.status().as_u16();
+        if status >= 500 {
+            inner.stats.errors.fetch_add(1, Ordering::Relaxed);
+        } else if status >= 400 {
+            inner.stats.rejected.fetch_add(1, Ordering::Relaxed);
+        }
+        // The path is cut: it is chosen by the client.
+        let path: String = path.chars().take(64).collect();
+        inner.log(json!({
+            "event": "request", "id": id, "method": method, "path": path,
+            "status": status, "total_ms": millis(started.elapsed()),
+        }));
+    }
+    response
+}
+
+async fn not_found() -> Response {
+    error_response(&ApiError::new(
+        404,
+        "invalid_request_error",
+        "unknown_route",
+        "Unknown route. Available: POST /v1/chat/completions, GET /v1/models, GET /health, GET /v1/moe/stats.",
+    ))
+}
+
+async fn method_not_allowed() -> Response {
+    error_response(&ApiError::new(
+        405,
+        "invalid_request_error",
+        "method_not_allowed",
+        "This route does not accept the request method.",
+    ))
+}
+
+fn model_json(inner: &Inner, model: &ModelInfo) -> Value {
+    json!({
+        "id": model.id,
+        "object": "model",
+        "created": inner.started_unix,
+        "owned_by": "moe",
+        "context_length": model.context_length,
+        "capabilities": {
+            "grammar": model.capabilities.grammar,
+            "logprobs": model.capabilities.logprobs,
+            "max_top_logprobs": model.capabilities.max_top_logprobs,
+            "tools": true,
+            "reasoning": true,
+            "images": false,
+        },
+    })
+}
+
+async fn models(State(inner): State<Arc<Inner>>) -> Response {
+    let data: Vec<Value> = inner
+        .engine
+        .models()
+        .iter()
+        .map(|model| model_json(&inner, model))
+        .collect();
+    json_response(StatusCode::OK, &json!({"object": "list", "data": data}))
+}
+
+async fn health(State(inner): State<Arc<Inner>>) -> Response {
+    let models = inner.engine.models();
+    let config = &inner.config;
+    let ready = !models.is_empty();
+    let body = json!({
+        "status": if ready { "ok" } else { "no_model" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "model": models.first().map(|model| model.id.clone()),
+        "models": models.iter().map(|model| model_json(&inner, model)).collect::<Vec<_>>(),
+        "requests": {
+            "active": inner.active(),
+            "queued": inner.queued.load(Ordering::Relaxed),
+            "max_concurrent": config.max_concurrent,
+            "max_queue": config.max_queue,
+        },
+        "defaults": defaults_json(&inner),
+        "reasoning_efforts": inner.codec.reasoning_efforts(),
+        "limits": {
+            "max_body_bytes": config.max_body_bytes,
+            "queue_timeout_s": config.queue_timeout.as_secs_f64(),
+            "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
+        },
+        "auth": config.api_key.is_some(),
+        "parameters": {
+            "supported": crate::api::SUPPORTED,
+            "accepted_and_ignored": crate::api::IGNORED,
+            "neutral_value_only": crate::api::NEUTRAL_ONLY,
+        },
+        "uptime_s": inner.started.elapsed().as_secs(),
+    });
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    json_response(status, &body)
+}
+
+async fn stats(State(inner): State<Arc<Inner>>) -> Response {
+    let stats = &inner.stats;
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "uptime_s": inner.started.elapsed().as_secs(),
+            "requests_total": load(&stats.requests),
+            "chat_requests_total": load(&stats.chat_requests),
+            "chat_completed_total": load(&stats.completed),
+            "chat_cancelled_total": load(&stats.cancelled),
+            "rejected_total": load(&stats.rejected),
+            "busy_total": load(&stats.busy),
+            "errors_total": load(&stats.errors),
+            "prompt_tokens_total": load(&stats.prompt_tokens),
+            "cached_tokens_total": load(&stats.cached_tokens),
+            "completion_tokens_total": load(&stats.completion_tokens),
+            "active": inner.active(),
+            "queued": inner.queued.load(Ordering::Relaxed),
+        }),
+    )
+}
+
+/// Collects what the log line of one chat request needs and writes the line
+/// when dropped, so that cancelled requests are logged too. It never holds
+/// message content.
+struct RequestLog {
+    inner: Arc<Inner>,
+    id: String,
+    started: Instant,
+    status: u16,
+    stream: bool,
+    model: Option<String>,
+    end: &'static str,
+    code: Option<&'static str>,
+    param: Option<String>,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    reasoning_effort: Option<String>,
+    queue: Duration,
+    first_token: Option<Duration>,
+    engine_prompt: Option<Duration>,
+    engine_generation: Option<Duration>,
+    ignored: Vec<String>,
+    adjusted: Vec<String>,
+}
+
+impl RequestLog {
+    fn new(inner: Arc<Inner>, id: String) -> Self {
+        inner.stats.chat_requests.fetch_add(1, Ordering::Relaxed);
+        RequestLog {
+            inner,
+            id,
+            started: Instant::now(),
+            status: 0,
+            stream: false,
+            model: None,
+            end: "cancelled",
+            code: None,
+            param: None,
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            reasoning_effort: None,
+            queue: Duration::ZERO,
+            first_token: None,
+            engine_prompt: None,
+            engine_generation: None,
+            ignored: Vec::new(),
+            adjusted: Vec::new(),
+        }
+    }
+
+    fn fail(&mut self, error: &ApiError) {
+        self.status = error.status;
+        self.end = match error.status {
+            429 | 503 => "busy",
+            400..=499 => "rejected",
+            _ => "error",
+        };
+        self.code = Some(error.code);
+        // Field names come from the client: keep them short.
+        self.param = error
+            .param
+            .as_ref()
+            .map(|param| param.chars().take(80).collect());
+    }
+}
+
+impl Drop for RequestLog {
+    fn drop(&mut self) {
+        let stats = &self.inner.stats;
+        let counter = match self.end {
+            "cancelled" => &stats.cancelled,
+            "busy" => &stats.busy,
+            "rejected" => &stats.rejected,
+            "error" => &stats.errors,
+            _ => &stats.completed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        stats
+            .prompt_tokens
+            .fetch_add(u64::from(self.prompt_tokens), Ordering::Relaxed);
+        stats
+            .cached_tokens
+            .fetch_add(u64::from(self.cached_tokens), Ordering::Relaxed);
+        stats
+            .completion_tokens
+            .fetch_add(u64::from(self.completion_tokens), Ordering::Relaxed);
+        let total = self.started.elapsed();
+        let generation = self.engine_generation.or_else(|| {
+            self.first_token
+                .map(|first| total.saturating_sub(first + self.queue))
+        });
+        let rate = generation
+            .filter(|time| !time.is_zero() && self.completion_tokens > 0)
+            .map(|time| {
+                (f64::from(self.completion_tokens) / time.as_secs_f64() * 100.0).round() / 100.0
+            });
+        self.inner.log(json!({
+            "event": "chat",
+            "id": self.id,
+            "status": self.status,
+            "stream": self.stream,
+            "model": self.model,
+            "end": self.end,
+            "code": self.code,
+            "param": self.param,
+            "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
+            "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "reasoning_effort": self.reasoning_effort,
+            "queue_ms": millis(self.queue),
+            "prompt_ms": self.engine_prompt.map(millis),
+            "ttft_ms": self.first_token.map(millis),
+            "gen_ms": generation.map(millis),
+            "total_ms": millis(total),
+            "tok_s": rate,
+            "ignored": self.ignored,
+            "adjusted": self.adjusted,
+        }));
+    }
+}
+
+/// Counts a waiting request for as long as it lives.
+struct Queued<'a>(&'a AtomicUsize);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn acquire_slot(inner: &Inner) -> Result<OwnedSemaphorePermit, ApiError> {
+    if let Ok(permit) = Arc::clone(&inner.slots).try_acquire_owned() {
+        return Ok(permit);
+    }
+    let waiting = inner.queued.fetch_add(1, Ordering::SeqCst);
+    let _queued = Queued(&inner.queued);
+    if waiting >= inner.config.max_queue {
+        return Err(ApiError {
+            retry_after: Some(1),
+            ..ApiError::new(
+                429,
+                "rate_limit_error",
+                "queue_full",
+                format!(
+                    "All {} slots are in use and {} requests are already waiting.",
+                    inner.config.max_concurrent, inner.config.max_queue
+                ),
+            )
+        });
+    }
+    let wait = Arc::clone(&inner.slots).acquire_owned();
+    match tokio::time::timeout(inner.config.queue_timeout, wait).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(ApiError {
+            retry_after: Some(1),
+            ..ApiError::new(
+                503,
+                "server_error",
+                "engine_busy",
+                format!(
+                    "No slot became free within {} s.",
+                    inner.config.queue_timeout.as_secs_f64()
+                ),
+            )
+        }),
+    }
+}
+
+fn engine_error(error: EngineError) -> ApiError {
+    match error {
+        EngineError::UnknownModel(model) => ApiError {
+            param: Some("model".to_owned()),
+            ..ApiError::new(
+                404,
+                "invalid_request_error",
+                "model_not_found",
+                format!("The model '{model}' does not exist."),
+            )
+        },
+        EngineError::Invalid(message) => {
+            ApiError::new(400, "invalid_request_error", "invalid_request", message)
+        }
+        EngineError::Busy(message) => ApiError {
+            retry_after: Some(1),
+            ..ApiError::new(503, "server_error", "engine_busy", message)
+        },
+        EngineError::Internal(message) => {
+            ApiError::new(500, "server_error", "engine_error", message)
+        }
+    }
+}
+
+/// A response body fed through a channel; dropping it (client gone) closes
+/// the channel, which the generation task notices.
+struct ChannelBody(mpsc::Receiver<Bytes>);
+
+impl futures_core::Stream for ChannelBody {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|item| item.map(Ok))
+    }
+}
+
+/// Everything a generation needs after the request was accepted.
+struct Job {
+    events: EventStream,
+    params: ChatParams,
+    model: String,
+    chat_id: String,
+    created: u64,
+    prompt_tokens: u32,
+    max_tokens: u32,
+    ends_in_thinking: bool,
+    _permit: OwnedSemaphorePermit,
+}
+
+/// A piece of the answer.
+enum Delta {
+    Reasoning(String),
+    Content(String),
+    ToolStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolArguments {
+        index: usize,
+        text: String,
+    },
+}
+
+/// The client went away.
+struct Gone;
+
+/// Where the pieces go: into one JSON answer or out as SSE chunks.
+enum Sink {
+    Collect {
+        reasoning: String,
+        content: String,
+        tool_calls: Vec<Value>,
+        logprobs: Vec<Value>,
+    },
+    Stream {
+        tx: mpsc::Sender<Bytes>,
+        /// `id`, `object`, `created`, `model` of every chunk.
+        base: Value,
+        include_usage: bool,
+    },
+}
+
+impl Sink {
+    /// Completes when the client is gone (never for a collected answer,
+    /// whose future is dropped instead).
+    async fn closed(&self) {
+        match self {
+            Sink::Collect { .. } => std::future::pending().await,
+            Sink::Stream { tx, .. } => tx.closed().await,
+        }
+    }
+
+    async fn send_raw(&self, text: String) -> Result<(), Gone> {
+        match self {
+            Sink::Collect { .. } => Ok(()),
+            Sink::Stream { tx, .. } => tx.send(Bytes::from(text)).await.map_err(|_| Gone),
+        }
+    }
+
+    async fn chunk(
+        &self,
+        delta: Value,
+        finish_reason: Option<&str>,
+        logprobs: &mut Vec<Value>,
+    ) -> Result<(), Gone> {
+        let Sink::Stream {
+            base,
+            include_usage,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let mut chunk = base.clone();
+        let logprobs = if logprobs.is_empty() {
+            Value::Null
+        } else {
+            json!({"content": std::mem::take(logprobs)})
+        };
+        chunk["choices"] = json!([{
+            "index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish_reason,
+        }]);
+        if *include_usage {
+            chunk["usage"] = Value::Null;
+        }
+        self.send_raw(format!("data: {chunk}\n\n")).await
+    }
+
+    async fn delta(&mut self, delta: Delta, pending_logprobs: &mut Vec<Value>) -> Result<(), Gone> {
+        match self {
+            Sink::Collect {
+                reasoning,
+                content,
+                tool_calls,
+                logprobs,
+            } => {
+                logprobs.append(pending_logprobs);
+                match delta {
+                    Delta::Reasoning(text) => reasoning.push_str(&text),
+                    Delta::Content(text) => content.push_str(&text),
+                    Delta::ToolStart { id, name, .. } => tool_calls.push(json!({
+                        "id": id, "type": "function",
+                        "function": {"name": name, "arguments": ""},
+                    })),
+                    Delta::ToolArguments { index, text } => {
+                        if let Some(Value::String(arguments)) = tool_calls
+                            .get_mut(index)
+                            .map(|call| &mut call["function"]["arguments"])
+                        {
+                            arguments.push_str(&text);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Sink::Stream { .. } => {
+                let delta = match delta {
+                    Delta::Reasoning(text) => json!({"reasoning_content": text}),
+                    Delta::Content(text) => json!({"content": text}),
+                    Delta::ToolStart { index, id, name } => json!({"tool_calls": [{
+                        "index": index, "id": id, "type": "function",
+                        "function": {"name": name, "arguments": ""},
+                    }]}),
+                    Delta::ToolArguments { index, text } => json!({"tool_calls": [{
+                        "index": index, "function": {"arguments": text},
+                    }]}),
+                };
+                self.chunk(delta, None, pending_logprobs).await
+            }
+        }
+    }
+}
+
+/// How a generation ended.
+enum Outcome {
+    Finished {
+        reason: &'static str,
+        finish: Option<Finish>,
+    },
+    Failed(ApiError),
+    Gone,
+}
+
+/// Holds back the end of the answer text while it could be the beginning of
+/// a stop string.
+struct StopFilter {
+    stops: Vec<String>,
+    held: String,
+}
+
+impl StopFilter {
+    /// Adds text; returns what may be emitted and whether a stop string was
+    /// found (the text before it is returned, the rest is dropped).
+    fn push(&mut self, text: &str) -> (String, bool) {
+        if self.stops.is_empty() {
+            return (text.to_owned(), false);
+        }
+        self.held.push_str(text);
+        let found = self
+            .stops
+            .iter()
+            .filter_map(|stop| self.held.find(stop.as_str()))
+            .min();
+        if let Some(position) = found {
+            self.held.truncate(position);
+            return (std::mem::take(&mut self.held), true);
+        }
+        let mut keep = 0;
+        for stop in &self.stops {
+            for length in (1..stop.len()).rev() {
+                if length > keep
+                    && stop.is_char_boundary(length)
+                    && self.held.ends_with(&stop[..length])
+                {
+                    keep = length;
+                    break;
+                }
+            }
+        }
+        let cut = self.held.len() - keep;
+        let rest = self.held.split_off(cut);
+        (std::mem::replace(&mut self.held, rest), false)
+    }
+}
+
+/// Nine letters and digits, the shape Mistral models were trained with.
+fn tool_call_id(inner: &Inner) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    // splitmix64 over time and a counter: unique enough to pair a call
+    // with its result within one conversation.
+    let mut x = (unix_now().as_nanos() as u64)
+        ^ inner
+            .counter
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (0..9)
+        .map(|_| {
+            let letter = ALPHABET[(x % 62) as usize];
+            x /= 62;
+            char::from(letter)
+        })
+        .collect()
+}
+
+fn logprob_entry(codec: &dyn ChatCodec, id: u32, logprob: f32) -> Option<Value> {
+    let bytes = codec.token_bytes(id)?;
+    Some(json!({
+        "token": String::from_utf8_lossy(&bytes),
+        "logprob": logprob,
+        "bytes": bytes,
+    }))
+}
+
+/// Reads the engine events and feeds the sink until the generation ends.
+async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestLog) -> Outcome {
+    let codec: &dyn ChatCodec = inner.codec.as_ref();
+    let mut splitter: Box<dyn OutputSplitter + '_> = codec.splitter(job.ends_in_thinking);
+    let mut parsed: Vec<OutputEvent> = Vec::new();
+    let mut logprobs: Vec<Value> = Vec::new();
+    let mut stop = StopFilter {
+        stops: std::mem::take(&mut job.params.stop),
+        held: String::new(),
+    };
+    let mut tool_calls = 0usize;
+    let request_started = log.started;
+
+    let (reason, finish) = loop {
+        let wait = async {
+            match inner.config.idle_timeout {
+                Some(limit) => tokio::time::timeout(limit, job.events.next()).await.ok(),
+                None => Some(job.events.next().await),
+            }
+        };
+        let event = tokio::select! {
+            biased;
+            () = sink.closed() => return Outcome::Gone,
+            event = wait => event,
+        };
+        let (id, logprob) = match event {
+            None => {
+                return Outcome::Failed(ApiError::new(
+                    504,
+                    "server_error",
+                    "engine_timeout",
+                    "The engine was silent for longer than the idle limit.",
+                ));
+            }
+            Some(None) => {
+                return Outcome::Failed(ApiError::new(
+                    500,
+                    "server_error",
+                    "engine_error",
+                    "The engine ended the generation without a result.",
+                ));
+            }
+            Some(Some(Event::PromptProgress {
+                processed,
+                total,
+                cached,
+            })) => {
+                log.cached_tokens = cached;
+                if job.params.return_progress {
+                    let line = format!(
+                        ": prompt_progress processed={processed} total={total} cached={cached}\n\n"
+                    );
+                    if sink.send_raw(line).await.is_err() {
+                        return Outcome::Gone;
+                    }
+                }
+                continue;
+            }
+            Some(Some(Event::End(finish))) => {
+                let reason = match &finish.reason {
+                    FinishReason::Stop => "stop",
+                    FinishReason::Length => "length",
+                    FinishReason::Error(message) => {
+                        return Outcome::Failed(ApiError::new(
+                            500,
+                            "server_error",
+                            "engine_error",
+                            message.clone(),
+                        ));
+                    }
+                };
+                break (reason, Some(finish));
+            }
+            Some(Some(Event::Token { id, logprob })) => (id, logprob),
+        };
+
+        if log.completion_tokens >= job.max_tokens {
+            // The engine ran past the limit; the extra token is not used.
+            break ("length", None);
+        }
+        log.completion_tokens += 1;
+        if splitter.in_thinking() {
+            log.reasoning_tokens += 1;
+        }
+        if log.first_token.is_none() {
+            log.first_token = Some(request_started.elapsed());
+        }
+        if job.params.logprobs.is_some()
+            && let Some(logprob) = logprob
+            && let Some(mut entry) = logprob_entry(codec, id, logprob.logprob)
+        {
+            entry["top_logprobs"] = logprob
+                .top
+                .iter()
+                .filter_map(|&(id, value)| logprob_entry(codec, id, value))
+                .collect();
+            logprobs.push(entry);
+        }
+        if let Err(error) = splitter.push(id, &mut parsed) {
+            return Outcome::Failed(ApiError::new(
+                500,
+                "server_error",
+                "engine_error",
+                format!("The engine produced a token that cannot be decoded: {error}"),
+            ));
+        }
+        match forward(
+            inner,
+            &mut parsed,
+            sink,
+            &mut stop,
+            &mut logprobs,
+            &mut tool_calls,
+        )
+        .await
+        {
+            Err(Gone) => return Outcome::Gone,
+            Ok(true) => break ("stop", None),
+            Ok(false) => {}
+        }
+    };
+
+    // A stop string cuts the answer; otherwise flush what is held back.
+    let stopped_by_string = finish.is_none() && reason == "stop";
+    if !stopped_by_string {
+        splitter.finish(&mut parsed);
+        match forward(
+            inner,
+            &mut parsed,
+            sink,
+            &mut stop,
+            &mut logprobs,
+            &mut tool_calls,
+        )
+        .await
+        {
+            Err(Gone) => return Outcome::Gone,
+            Ok(true) => {}
+            Ok(false) => {
+                let rest = std::mem::take(&mut stop.held);
+                if !rest.is_empty()
+                    && sink
+                        .delta(Delta::Content(rest), &mut logprobs)
+                        .await
+                        .is_err()
+                {
+                    return Outcome::Gone;
+                }
+            }
+        }
+    }
+    let reason = if reason == "stop" && tool_calls > 0 {
+        "tool_calls"
+    } else {
+        reason
+    };
+    if sink
+        .chunk(json!({}), Some(reason), &mut logprobs)
+        .await
+        .is_err()
+    {
+        return Outcome::Gone;
+    }
+    if let Sink::Collect { logprobs: all, .. } = sink {
+        all.append(&mut logprobs);
+    }
+    Outcome::Finished { reason, finish }
+}
+
+/// Turns parser events into deltas. `Ok(true)` means a stop string ended
+/// the answer.
+async fn forward(
+    inner: &Inner,
+    parsed: &mut Vec<OutputEvent>,
+    sink: &mut Sink,
+    stop: &mut StopFilter,
+    logprobs: &mut Vec<Value>,
+    tool_calls: &mut usize,
+) -> Result<bool, Gone> {
+    for event in parsed.drain(..) {
+        let delta = match event {
+            OutputEvent::Thinking(text) => Delta::Reasoning(text),
+            OutputEvent::Text(text) => {
+                let (text, stopped) = stop.push(&text);
+                if !text.is_empty() {
+                    sink.delta(Delta::Content(text), logprobs).await?;
+                }
+                if stopped {
+                    return Ok(true);
+                }
+                continue;
+            }
+            OutputEvent::ToolCallStart { index, name } => {
+                let held = std::mem::take(&mut stop.held);
+                if !held.is_empty() {
+                    sink.delta(Delta::Content(held), logprobs).await?;
+                }
+                *tool_calls += 1;
+                Delta::ToolStart {
+                    index,
+                    id: tool_call_id(inner),
+                    name,
+                }
+            }
+            OutputEvent::ToolCallArguments { index, delta } => {
+                Delta::ToolArguments { index, text: delta }
+            }
+            OutputEvent::ToolCallEnd { .. } | OutputEvent::End => continue,
+        };
+        let empty = matches!(&delta, Delta::Reasoning(text) | Delta::ToolArguments { text, .. } if text.is_empty());
+        if !empty {
+            sink.delta(delta, logprobs).await?;
+        }
+    }
+    Ok(false)
+}
+
+/// Usage and timings of a finished generation; also fills the log.
+fn usage_json(job: &Job, finish: Option<&Finish>, log: &mut RequestLog) -> (Value, Value) {
+    if let Some(finish) = finish {
+        log.prompt_tokens = finish.prompt_tokens;
+        log.cached_tokens = finish.cached_tokens;
+        log.completion_tokens = finish.completion_tokens.max(log.completion_tokens);
+        log.engine_prompt = Some(finish.prompt_time);
+        log.engine_generation = Some(finish.generation_time);
+    } else {
+        log.prompt_tokens = job.prompt_tokens;
+    }
+    log.cached_tokens = log.cached_tokens.min(log.prompt_tokens);
+    let usage = json!({
+        "prompt_tokens": log.prompt_tokens,
+        "completion_tokens": log.completion_tokens,
+        "total_tokens": u64::from(log.prompt_tokens) + u64::from(log.completion_tokens),
+        "prompt_tokens_details": {"cached_tokens": log.cached_tokens},
+        "completion_tokens_details": {"reasoning_tokens": log.reasoning_tokens},
+    });
+    let per_second = |tokens: u32, time: Option<Duration>| {
+        time.filter(|time| !time.is_zero())
+            .map(|time| f64::from(tokens) / time.as_secs_f64())
+    };
+    let timings = json!({
+        "prompt_n": log.prompt_tokens - log.cached_tokens,
+        "cache_n": log.cached_tokens,
+        "predicted_n": log.completion_tokens,
+        "prompt_ms": log.engine_prompt.map(millis),
+        "predicted_ms": log.engine_generation.map(millis),
+        "prompt_per_second": per_second(log.prompt_tokens - log.cached_tokens, log.engine_prompt),
+        "predicted_per_second": per_second(log.completion_tokens, log.engine_generation),
+        "queue_ms": millis(log.queue),
+        "ttft_ms": log.first_token.map(millis),
+    });
+    (usage, timings)
+}
+
+fn note_headers(response: &mut Response, log: &RequestLog) {
+    for (name, values) in [
+        ("x-moe-ignored", &log.ignored),
+        ("x-moe-adjusted", &log.adjusted),
+    ] {
+        if values.is_empty() {
+            continue;
+        }
+        // Names with characters that cannot go into a header are left out
+        // of the header; they are still in the log.
+        if let Ok(value) = HeaderValue::from_str(&values.join(", ")) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(name), value);
+        }
+    }
+}
+
+/// `POST /v1/chat/completions`
+async fn chat(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let id = request
+        .extensions()
+        .get::<RequestId>()
+        .map_or_else(|| request_id(&inner, request.headers()), |id| id.0.clone());
+    let mut log = RequestLog::new(Arc::clone(&inner), id);
+    let mut response = match chat_inner(&inner, request, &mut log).await {
+        Ok(Reply::Json(response)) => response,
+        Ok(Reply::Stream(job, mut sink, rx)) => {
+            let mut response = Response::new(Body::from_stream(ChannelBody(rx)));
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            headers.insert(
+                HeaderName::from_static("x-accel-buffering"),
+                HeaderValue::from_static("no"),
+            );
+            note_headers(&mut response, &log);
+            log.status = 200;
+            response.extensions_mut().insert(Logged);
+            let inner = Arc::clone(&inner);
+            tokio::spawn(async move {
+                let mut job = job;
+                let mut log = log;
+                stream_job(&inner, &mut job, &mut sink, &mut log).await;
+            });
+            return response;
+        }
+        Err(error) => {
+            log.fail(&error);
+            error_response(&error)
+        }
+    };
+    note_headers(&mut response, &log);
+    response.extensions_mut().insert(Logged);
+    response
+}
+
+enum Reply {
+    Json(Response),
+    Stream(Box<Job>, Sink, mpsc::Receiver<Bytes>),
+}
+
+async fn stream_job(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestLog) {
+    let first = json!({"role": "assistant", "content": ""});
+    if sink.chunk(first, None, &mut Vec::new()).await.is_err() {
+        return;
+    }
+    match drive(inner, job, sink, log).await {
+        Outcome::Gone => {}
+        Outcome::Failed(error) => {
+            log.fail(&error);
+            // The status line is long gone; the error travels as an event.
+            let _ = sink
+                .send_raw(format!("data: {}\n\n", error.to_json()))
+                .await;
+            let _ = sink.send_raw("data: [DONE]\n\n".to_owned()).await;
+        }
+        Outcome::Finished { reason, finish } => {
+            let (usage, timings) = usage_json(job, finish.as_ref(), log);
+            if let Sink::Stream {
+                base,
+                include_usage: true,
+                ..
+            } = &*sink
+            {
+                let mut chunk = base.clone();
+                chunk["choices"] = json!([]);
+                chunk["usage"] = usage;
+                chunk["timings"] = timings;
+                if sink.send_raw(format!("data: {chunk}\n\n")).await.is_err() {
+                    return;
+                }
+            }
+            if sink.send_raw("data: [DONE]\n\n".to_owned()).await.is_ok() {
+                log.end = reason;
+            }
+        }
+    }
+}
+
+async fn chat_inner(
+    inner: &Arc<Inner>,
+    request: Request,
+    log: &mut RequestLog,
+) -> Result<Reply, ApiError> {
+    let limit = inner.config.max_body_bytes;
+    let too_large = || {
+        ApiError::new(
+            413,
+            "invalid_request_error",
+            "request_too_large",
+            format!("The request body is larger than the limit of {limit} bytes."),
+        )
+    };
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > limit as u64) {
+        return Err(too_large());
+    }
+    let body = axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| too_large())?;
+
+    let raw = RawBody::parse(&body)?;
+    let models = inner.engine.models();
+    let model = match raw.model()? {
+        Some(id) => models.iter().find(|model| model.id == id).ok_or_else(|| {
+            let known: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+            ApiError {
+                param: Some("model".to_owned()),
+                ..ApiError::new(
+                    404,
+                    "invalid_request_error",
+                    "model_not_found",
+                    format!(
+                        "The model '{}' does not exist. Available: {}.",
+                        id.chars().take(80).collect::<String>(),
+                        known.join(", ")
+                    ),
+                )
+            }
+        })?,
+        None => models
+            .first()
+            .ok_or_else(|| ApiError::new(503, "server_error", "no_model", "No model is loaded."))?,
+    };
+    log.model = Some(model.id.clone());
+
+    let efforts = inner.codec.reasoning_efforts();
+    let params = raw.into_params(&ParseContext {
+        capabilities: model.capabilities,
+        reasoning_efforts: &efforts,
+        defaults: &inner.config.defaults,
+    })?;
+    log.stream = params.stream;
+    log.ignored.clone_from(&params.ignored);
+    log.adjusted.clone_from(&params.adjusted);
+    log.reasoning_effort = params
+        .reasoning_effort
+        .clone()
+        .or_else(|| inner.codec.default_reasoning_effort());
+
+    let prompt = inner.codec.encode_chat(&params.chat).map_err(|error| {
+        let (status, kind, code) = match &error {
+            CodecError::Invalid(_) => (400, "invalid_request_error", "invalid_conversation"),
+            CodecError::Unsupported(_) => (400, "invalid_request_error", "unsupported_content"),
+            CodecError::Internal(_) => (500, "server_error", "tokenizer_error"),
+        };
+        ApiError {
+            param: (status == 400).then(|| "messages".to_owned()),
+            ..ApiError::new(status, kind, code, error.to_string())
+        }
+    })?;
+    let prompt_tokens = u32::try_from(prompt.tokens.len()).unwrap_or(u32::MAX);
+    log.prompt_tokens = prompt_tokens;
+    if prompt_tokens >= model.context_length {
+        return Err(ApiError {
+            param: Some("messages".to_owned()),
+            ..ApiError::new(
+                400,
+                "invalid_request_error",
+                "context_length_exceeded",
+                format!(
+                    "The prompt has {prompt_tokens} tokens; the context length of the model is {} tokens, which leaves no room for an answer.",
+                    model.context_length
+                ),
+            )
+        });
+    }
+    let room = model.context_length - prompt_tokens;
+    let wanted = params.max_tokens.or(inner.config.defaults.max_tokens);
+    let max_tokens = wanted.map_or(room, |wanted| wanted.min(room));
+    if let Some(wanted) = params.max_tokens
+        && wanted > room
+    {
+        log.adjusted.push(format!(
+            "max_tokens lowered from {wanted} to {room} (context length)"
+        ));
+    }
+
+    let waiting = Instant::now();
+    let permit = acquire_slot(inner).await?;
+    log.queue = waiting.elapsed();
+
+    let events = inner
+        .engine
+        .generate(GenerateRequest {
+            model: model.id.clone(),
+            prompt: prompt.tokens,
+            sampling: SamplingParams {
+                temperature: params.temperature,
+                top_p: params.top_p,
+                top_k: params.top_k,
+                min_p: params.min_p,
+                seed: params.seed,
+                max_tokens,
+                stop: params.stop.clone(),
+            },
+            conversation: params.conversation,
+            logprobs: params.logprobs,
+            grammar: params.grammar.clone(),
+        })
+        .map_err(engine_error)?;
+
+    let chat_id = format!("chatcmpl-{}", tool_call_id(inner));
+    let created = unix_now().as_secs();
+    let mut job = Job {
+        events,
+        model: model.id.clone(),
+        chat_id,
+        created,
+        prompt_tokens,
+        max_tokens,
+        ends_in_thinking: prompt.ends_in_thinking,
+        params,
+        _permit: permit,
+    };
+
+    if job.params.stream {
+        let (tx, rx) = mpsc::channel(64);
+        let sink = Sink::Stream {
+            tx,
+            base: json!({
+                "id": job.chat_id, "object": "chat.completion.chunk",
+                "created": job.created, "model": job.model,
+            }),
+            include_usage: job.params.include_usage,
+        };
+        return Ok(Reply::Stream(Box::new(job), sink, rx));
+    }
+
+    let mut sink = Sink::Collect {
+        reasoning: String::new(),
+        content: String::new(),
+        tool_calls: Vec::new(),
+        logprobs: Vec::new(),
+    };
+    match drive(inner, &mut job, &mut sink, log).await {
+        // Not reachable for a collected answer: its future is dropped.
+        Outcome::Gone => Err(ApiError::new(
+            499,
+            "invalid_request_error",
+            "client_closed_request",
+            "The client closed the connection.",
+        )),
+        Outcome::Failed(error) => Err(error),
+        Outcome::Finished { reason, finish } => {
+            let (usage, timings) = usage_json(&job, finish.as_ref(), log);
+            let Sink::Collect {
+                reasoning,
+                content,
+                tool_calls,
+                logprobs,
+            } = sink
+            else {
+                return Err(ApiError::new(500, "server_error", "internal", "wrong sink"));
+            };
+            let mut message = json!({"role": "assistant", "content": content});
+            if !tool_calls.is_empty() {
+                if content.is_empty() {
+                    message["content"] = Value::Null;
+                }
+                message["tool_calls"] = Value::Array(tool_calls);
+            }
+            if !reasoning.is_empty() {
+                message["reasoning_content"] = Value::String(reasoning);
+            }
+            let logprobs = if job.params.logprobs.is_some() {
+                json!({"content": logprobs})
+            } else {
+                Value::Null
+            };
+            let body = json!({
+                "id": job.chat_id,
+                "object": "chat.completion",
+                "created": job.created,
+                "model": job.model,
+                "choices": [{
+                    "index": 0, "message": message, "logprobs": logprobs,
+                    "finish_reason": reason,
+                }],
+                "usage": usage,
+                "timings": timings,
+            });
+            log.status = 200;
+            log.end = reason;
+            Ok(Reply::Json(json_response(StatusCode::OK, &body)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `text` through the filter in pieces of `step` bytes (moved to
+    /// character boundaries) and returns what came out and whether it
+    /// stopped.
+    fn filtered(stops: &[&str], text: &str, step: usize) -> (String, bool) {
+        let mut filter = StopFilter {
+            stops: stops.iter().map(|stop| (*stop).to_owned()).collect(),
+            held: String::new(),
+        };
+        let mut out = String::new();
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + step).min(text.len());
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            let (piece, stopped) = filter.push(&text[start..end]);
+            out.push_str(&piece);
+            if stopped {
+                return (out, true);
+            }
+            start = end;
+        }
+        out.push_str(&filter.held);
+        (out, false)
+    }
+
+    #[test]
+    fn stop_filter_equals_a_plain_search_for_every_piece_size() {
+        let texts = [
+            "Eins, zwei, drei",
+            "Größe: 😀 日本語 ✓ ende",
+            "aaaaab",
+            "ööööö!",
+            "",
+            "x",
+        ];
+        let stop_sets: [&[&str]; 7] = [
+            &[],
+            &["zwei"],
+            &["ö!", "日本"],
+            &["aab"],
+            &["😀 日", "✓"],
+            &["nie da", "ende!"],
+            &["x"],
+        ];
+        for text in texts {
+            for stops in stop_sets {
+                let cut = stops.iter().filter_map(|stop| text.find(stop)).min();
+                let expected = (&text[..cut.unwrap_or(text.len())], cut.is_some());
+                for step in 1..=text.len().max(1) {
+                    let (out, stopped) = filtered(stops, text, step);
+                    assert_eq!(
+                        (out.as_str(), stopped),
+                        expected,
+                        "{text:?} {stops:?} {step}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_comparison() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        for (given, expected) in [
+            (&b"abd"[..], &b"abc"[..]),
+            (b"ab", b"abc"),
+            (b"abcabc", b"abc"),
+            (b"", b"abc"),
+            (b"", b""),
+            (b"abc", b""),
+        ] {
+            assert!(!constant_time_eq(given, expected), "{given:?} {expected:?}");
+        }
+    }
+}

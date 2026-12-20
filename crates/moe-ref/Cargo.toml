@@ -1,0 +1,19 @@
+[package]
+name = "moe-ref"
+description = "Scalar reference backend: the ground truth every other backend is checked against"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+moe-core = { path = "../moe-core" }
+moe-format = { path = "../moe-format" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

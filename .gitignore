@@ -1,0 +1,54 @@
+# Build output
+/target/
+/build/
+/dist/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# Model weights and caches never belong in the repository
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.npy
+*.npz
+/models/
+/cache/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets.*
+credentials.*
+
+# Raw measurement logs (sanitised results go to leaderboard/ as JSON)
+*.log
+/runs/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# The secret-scanning workflow is not a secret (the "secrets.*" rule above would hide it)
+!/.github/workflows/secrets.yml
+
+# Benchmark result files written into the working directory are work in progress.
+# A result becomes public only by placing it under leaderboard/results/ on purpose.
+/moe-result-*.json
+
+# Python caches from the leaderboard tools
+__pycache__/
+*.pyc
+
+# Site output of the leaderboard page
+/_site/

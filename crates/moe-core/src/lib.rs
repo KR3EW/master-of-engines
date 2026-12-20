@@ -1,0 +1,30 @@
+//! Model description, weight binding, rows, conversation state and the backend interface.
+//!
+//! This crate holds everything a backend needs to agree on with the rest of the engine, and
+//! nothing that computes:
+//!
+//! - [`desc`]: the model as data, derived from `params.json` (sublayer sequence, kinds, sizes);
+//! - [`weights`]: the tensors of a checkpoint bound to their roles, with every shape checked
+//!   before anything is computed;
+//! - [`row`]: the basic types (token, position, conversation, row) and the rules a pass obeys;
+//! - [`state`]: what a conversation carries between passes, as a unit that can be copied and
+//!   rolled back;
+//! - [`backend`]: the trait every backend implements ("one pass computes R rows", then "commit
+//!   rows").
+//!
+//! The mathematics lives in the model specification; the scalar reference that evaluates
+//! it is the crate `moe-ref`.
+
+pub mod backend;
+pub mod desc;
+pub mod error;
+pub mod row;
+pub mod state;
+pub mod weights;
+
+pub use backend::{Backend, MtpDraft, PassOptions, PassOutput, RowRequest};
+pub use desc::{ModelDesc, Sublayer, SublayerKind};
+pub use error::{Error, Result};
+pub use row::{ConversationId, Position, Row, RowError, TokenId};
+pub use state::{AttnRows, ConversationState, GdpLayerState, StateCheckpoint};
+pub use weights::ModelWeights;

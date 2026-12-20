@@ -1,0 +1,26 @@
+MoE - Master of Engines
+Copyright 2026 The MoE - Master of Engines authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Benchmark result files under leaderboard/results/ are dedicated to the public domain
+under CC0 1.0 Universal (see leaderboard/LICENSE).
+
+MoE is written from scratch. It contains no source code from other inference engines.
+Third-party Rust crates that MoE depends on are listed in Cargo.lock and remain under
+their own licenses.
+
+The Code of Conduct is adapted from the Contributor Covenant, version 2.1
+(https://www.contributor-covenant.org), licensed under CC BY 4.0.
+
+Third-party data included for testing:
+
+- crates/moe-format/tests/data/*.json are unmodified configuration files of the models
+  mistralai/NemoChonk-Nano-95B-A7B-Preview and tiny-random/nemochonk-nano-95b-a7b-preview,
+  distributed under the "Mistral 5 Ecosystem Open-Weight License" (attribution notice:
+  2026 - Mistral). The license text is in crates/moe-format/tests/data/LICENSE-MISTRAL.md.
+- tests/golden/ holds reference outputs computed from the public test model
+  tiny-random/nemochonk-nano-95b-a7b-preview (same license). No model weights are included.
+- crates/moe-tokenizer carries a character-class table derived from the Unicode Character
+  Database, version 16.0.0, under the Unicode License v3
+  (crates/moe-tokenizer/LICENSE-UNICODE).

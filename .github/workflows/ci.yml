@@ -1,0 +1,161 @@
+# Build, lint and test the Rust workspace.
+#
+# Security notes (apply to every workflow in this repository):
+# - No `pull_request_target`, no `workflow_run`. Pull requests from forks run with a
+#   read-only token and without secrets, and this repository defines no secrets anyway.
+# - `permissions: {}` at the top; each job asks only for what it needs.
+# - Third-party actions are pinned to a full commit SHA. Dependabot keeps them current.
+# - Values from the event payload never appear inside `run:` scripts.
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - "pre/**"
+  pull_request:
+  schedule:
+    # Mondays 04:23 UTC: catches new advisories and new stable toolchains without a push.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the stable toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the stable toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
+
+      # The cache only saves the download. The fetch script verifies every file against
+      # its pinned SHA-256 on each run, so a stale or tampered cache entry is rejected.
+      - name: Restore the tiny test model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/moe-tiny-model
+          key: tiny-model-${{ runner.os }}-${{ hashFiles('.github/scripts/fetch-tiny-model.sh') }}
+
+      - name: Fetch and verify the tiny test model
+        run: |
+          bash .github/scripts/fetch-tiny-model.sh "$HOME/.cache/moe-tiny-model"
+          echo "MOE_TINY_MODEL_DIR=$HOME/.cache/moe-tiny-model" >> "$GITHUB_ENV"
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  build-linux-x86_64:
+    name: build (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the stable toolchain and target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup target add x86_64-unknown-linux-gnu
+
+      - name: cargo build --release
+        run: cargo build --workspace --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Show the binary
+        run: ls -l target/x86_64-unknown-linux-gnu/release/moe
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Licenses, security advisories, banned crates and crate sources, see deny.toml.
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features --locked
+
+  # One stable name for branch rules: green only if every job above succeeded.
+  ci:
+    name: ci
+    if: ${{ always() }}
+    needs:
+      - fmt
+      - test
+      - build-linux-x86_64
+      - deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              echo "::error::a required job ended with '$result'"
+              exit 1
+            fi
+          done

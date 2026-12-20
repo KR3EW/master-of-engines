@@ -1,0 +1,1129 @@
+//! Command line of the benchmark tool.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Map, Value, json};
+
+use moe_bench::Error;
+use moe_bench::client::{Health, RequestOptions, Target, chat_body, health, stream_chat};
+use moe_bench::machine::{CaptureOptions, MachineInfo, capture};
+use moe_bench::privacy::{OwnNames, ensure_clean};
+use moe_bench::report::{
+    Determinism, Manifest, SessionOutput, Submission, created_utc_now, detail_report,
+    leaderboard_result, result_file_name, sha256_hex,
+};
+use moe_bench::runner::{
+    RunConfig, ScenarioResult, Session, higher_is_better, run_interleaved, unit_of,
+};
+use moe_bench::suite::{Corpus, Lang, Suite};
+use moe_bench::toy::{ToyConfig, ToyServer};
+
+const ABOUT: &str = "Measures any OpenAI-compatible endpoint: generation rate, prompt reading rate, time to \
+first token, follow-up turns, parallel conversations. Writes a detail report and, when everything the \
+leaderboard asks for is present, a result file of format 0.1.";
+
+const AFTER: &str = "\
+WHAT IS MEASURED (per request, monotonic clock, one time stamp per stream chunk)
+  ttft_ms            request sent -> first generated token (reasoning or content)
+  ttft_reasoning_ms  ... -> first reasoning token;  ttft_content_ms: ... -> first content token
+  decode_tok_s       (completion tokens - 1) / (first token -> last token); reasoning counts
+  prefill_tok_s      prompt tokens / time to first token (cold: every prompt starts with a nonce)
+  followup_*         turns 2..n of one conversation, where a prefix cache can help
+  total_tok_s, stream_tok_s, ttft_p95_ms   N simultaneous conversations
+  Token counts come from the endpoint's `usage`. Without it the rates are missing and the
+  run is flagged `no-usage`; nothing is estimated.
+
+RULES
+  Per scenario: wait until /health reports no foreign request (if the endpoint offers it),
+  one warm-up, five counted runs, median with all raw values, fixed seed, sampling fixed per
+  scenario (greedy or the vendor preset). A spread above 5 % marks a metric `noisy`; single
+  runs far from the median are marked `outlier-runs`. A failed run is repeated once and counted.
+
+SCENARIO SETS (--scenarios takes sets and ids, comma-separated; see `moe-bench list`)
+  quick        short check of all kinds
+  leaderboard  everything the result format 0.1 knows
+  everyday     agent-style: tasks behind an 18k-token system text, copying, follow-ups, abort
+  acceptance   the three tasks prose, code, extract (for comparing two engines)
+  all          everything
+
+FILES (written to --out-dir; only file names are printed, never directories)
+  moe-bench-report-<label>.json   everything that was measured
+  <YYYYMMDD>-<result_id>.json     leaderboard result; only with --manifest, --github-user,
+                                  --challenge, the leaderboard set, measured accuracy in the
+                                  manifest and an endpoint that streams token ids
+
+PRIVACY
+  Never read or written: addresses of the endpoint, host name, user name, paths, network
+  data, serial numbers, environment variables. `moe-bench machine` shows what is captured and
+  from which source. Before anything is written, every string is checked against private
+  address ranges, home and system paths, local host names, MAC and mail addresses, URLs and
+  the host and user name of this machine; on a match the tool stops and names the field.
+
+EXAMPLES
+  moe-bench run --url http://<server-ip>:8080 --model <name> --label my-engine --scenarios quick --remote
+      (--remote: the engine runs on another machine, so this one is neither described nor checked for load)
+  moe-bench compare --a-url http://<a> --a-model <m> --a-label moe --b-url http://<b> --b-model <m> \\
+      --b-label other --scenarios acceptance --lang de
+  moe-bench run --toy --scenarios quick          (built-in toy server, no engine needed)
+  python3 leaderboard/tools/validate.py <YYYYMMDD>-<result_id>.json";
+
+#[derive(Parser)]
+#[command(name = "moe-bench", version, about = ABOUT, after_long_help = AFTER)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Measure one endpoint.
+    Run(RunArgs),
+    /// Measure two endpoints in alternation (A B A B) and print a comparison table.
+    Compare(CompareArgs),
+    /// Show what would be recorded about this machine, with the source of every value.
+    Machine(MachineArgs),
+    /// List scenarios and sets.
+    List,
+    /// Print a manifest template (engine, model, settings, accuracy) to fill in.
+    ManifestTemplate,
+    /// Print name, size and SHA-256 of files, in the form the manifest needs (no directories).
+    Hash {
+        /// Files to hash (model files, the engine binary).
+        files: Vec<PathBuf>,
+    },
+    /// Measure the time until an endpoint that is starting up answers a one-token request.
+    Ready(ReadyArgs),
+    /// Run the built-in toy server (known timeline, generates filler) for trying the tool.
+    ToyServer(ToyArgs),
+}
+
+#[derive(Args, Clone)]
+struct EndpointArgs {
+    /// Base address of the endpoint, with or without /v1.
+    #[arg(long)]
+    url: Option<String>,
+    /// Model name sent in the request.
+    #[arg(long, default_value = "default")]
+    model: String,
+    /// Name of the engine in tables and reports (lower case, digits, . _ -).
+    #[arg(long, default_value = "endpoint")]
+    label: String,
+    /// JSON object merged into every request body, for example reasoning switches.
+    #[arg(long)]
+    extra_body: Option<String>,
+    /// Manifest with engine, model, settings and accuracy (needed for a leaderboard file).
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+}
+
+#[derive(Args, Clone)]
+struct CommonArgs {
+    /// Sets and scenario ids, comma-separated.
+    #[arg(long, default_value = "quick")]
+    scenarios: String,
+    /// Language of the task texts.
+    #[arg(long, value_enum, default_value = "en")]
+    lang: Lang,
+    /// Counted runs per scenario (the leaderboard needs at least 5).
+    #[arg(long)]
+    runs: Option<u32>,
+    /// Warm-up runs per scenario.
+    #[arg(long)]
+    warmup: Option<u32>,
+    /// Time limit per request in seconds.
+    #[arg(long, default_value_t = 900)]
+    timeout_s: u64,
+    /// How long to wait for a busy endpoint before a run, in seconds.
+    #[arg(long, default_value_t = 120)]
+    idle_wait_s: u64,
+    /// Characters per token used to size prompts; the real token count comes from the endpoint.
+    #[arg(long)]
+    chars_per_token: Option<f64>,
+    /// Replace the vendor sampling preset, as a JSON object of request fields, for example
+    /// {"temperature":1.0,"top_p":1.0,"min_p":0.005}. Recorded in the detail report.
+    #[arg(long)]
+    vendor_sampling: Option<String>,
+    /// Measure characters per token with two one-token requests first, so that prompts hit
+    /// their nominal token count (recommended for leaderboard runs).
+    #[arg(long)]
+    calibrate: bool,
+    /// File with a bearer key for the endpoint (the key is never stored or printed).
+    #[arg(long)]
+    api_key_file: Option<PathBuf>,
+    /// Directory for the output files.
+    #[arg(long, default_value = ".")]
+    out_dir: PathBuf,
+    /// The engine runs on another machine: do not describe this one.
+    #[arg(long)]
+    remote: bool,
+    /// Machine description written by `moe-bench machine --out` on the engine's machine.
+    #[arg(long)]
+    machine_file: Option<PathBuf>,
+    /// Leave out the product or board model name.
+    #[arg(long)]
+    no_board: bool,
+    /// Seconds the base load of this machine is observed before the session.
+    #[arg(long, default_value_t = 10)]
+    idle_seconds: u64,
+    /// Continue although this machine is not quiet (the result can then never be confirmed).
+    #[arg(long)]
+    force: bool,
+    /// GitHub account of the submitter (the only personal identifier in a result file).
+    #[arg(long)]
+    github_user: Option<String>,
+    /// Current commit of the main branch (40 hex digits); get it with `git ls-remote`.
+    #[arg(long)]
+    challenge: Option<String>,
+    /// Commit this tool was built from, if the build could not record it.
+    #[arg(long)]
+    tool_commit: Option<String>,
+    /// Number of this attempt within the session.
+    #[arg(long, default_value_t = 1)]
+    attempt: u32,
+    /// Skip the deterministic run.
+    #[arg(long)]
+    no_determinism: bool,
+    /// Send nothing and write nothing: show the plan and what would be recorded.
+    #[arg(long)]
+    dry_run: bool,
+    /// No progress lines.
+    #[arg(long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[command(flatten)]
+    endpoint: EndpointArgs,
+    /// Measure the built-in toy server instead of --url (numbers are not measurements of anything).
+    #[arg(long)]
+    toy: bool,
+    /// Generation rate of the toy server.
+    #[arg(long, default_value_t = 400.0)]
+    toy_tok_per_s: f64,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    /// Address of endpoint A.
+    #[arg(long)]
+    a_url: String,
+    /// Model name for A.
+    #[arg(long, default_value = "default")]
+    a_model: String,
+    /// Label of A.
+    #[arg(long, default_value = "a")]
+    a_label: String,
+    /// Extra request fields for A (JSON object).
+    #[arg(long)]
+    a_extra_body: Option<String>,
+    /// Manifest for A.
+    #[arg(long)]
+    a_manifest: Option<PathBuf>,
+    /// Address of endpoint B.
+    #[arg(long)]
+    b_url: String,
+    /// Model name for B.
+    #[arg(long, default_value = "default")]
+    b_model: String,
+    /// Label of B.
+    #[arg(long, default_value = "b")]
+    b_label: String,
+    /// Extra request fields for B (JSON object).
+    #[arg(long)]
+    b_extra_body: Option<String>,
+    /// Manifest for B.
+    #[arg(long)]
+    b_manifest: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(Args)]
+struct MachineArgs {
+    /// Write the description to this file (for --machine-file on another machine).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Leave out the product or board model name.
+    #[arg(long)]
+    no_board: bool,
+    /// Seconds the base load is observed.
+    #[arg(long, default_value_t = 10)]
+    idle_seconds: u64,
+}
+
+#[derive(Args)]
+struct ReadyArgs {
+    /// Base address of the endpoint.
+    #[arg(long)]
+    url: String,
+    /// Model name.
+    #[arg(long, default_value = "default")]
+    model: String,
+    /// Give up after this many seconds.
+    #[arg(long, default_value_t = 600)]
+    timeout_s: u64,
+}
+
+#[derive(Args)]
+struct ToyArgs {
+    /// Port on the loopback interface.
+    #[arg(long, default_value_t = 8089)]
+    port: u16,
+    /// Generation rate.
+    #[arg(long, default_value_t = 50.0)]
+    tok_per_s: f64,
+    /// Fixed delay before the first token, in milliseconds.
+    #[arg(long, default_value_t = 100)]
+    first_token_ms: u64,
+    /// Prompt reading rate (delay per uncached prompt token).
+    #[arg(long)]
+    prefill_tok_per_s: Option<f64>,
+    /// Emit this many reasoning tokens before the content.
+    #[arg(long, default_value_t = 0)]
+    reasoning_tokens: u64,
+    /// Do not send `usage`.
+    #[arg(long)]
+    no_usage: bool,
+    /// Stream token ids.
+    #[arg(long)]
+    token_ids: bool,
+}
+
+fn io_error(what: &'static str) -> impl Fn(std::io::Error) -> Error {
+    move |error| Error::Io {
+        what,
+        kind: error.kind(),
+    }
+}
+
+fn read_text(path: &Path, what: &'static str) -> Result<String, Error> {
+    std::fs::read_to_string(path).map_err(io_error(what))
+}
+
+fn parse_extra(text: Option<&str>) -> Result<Map<String, Value>, Error> {
+    match text {
+        None => Ok(Map::new()),
+        Some(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(fields)) => Ok(fields),
+            _ => Err(Error::Input {
+                what: "extra body",
+                problem: "must be a JSON object".into(),
+            }),
+        },
+    }
+}
+
+fn session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    sha256_hex(format!("{nanos}-{}", std::process::id()).as_bytes())[..6].to_owned()
+}
+
+fn write_document(
+    dir: &Path,
+    name: &str,
+    document: &Value,
+    own: &OwnNames,
+    exempt: &[&str],
+) -> Result<(), Error> {
+    ensure_clean(document, own, exempt)?;
+    let text = serde_json::to_string_pretty(document).map_err(|error| Error::Input {
+        what: "document",
+        problem: error.to_string(),
+    })?;
+    std::fs::create_dir_all(dir).map_err(io_error("output directory"))?;
+    std::fs::write(dir.join(name), text + "\n").map_err(io_error("output file"))?;
+    println!("wrote {name}");
+    Ok(())
+}
+
+fn machine_document(info: &MachineInfo) -> Value {
+    json!({"hardware": info.hardware, "software": info.software, "idle_cpu_pct": info.idle_cpu_pct})
+}
+
+fn machine_from_file(path: &Path) -> Result<MachineInfo, Error> {
+    let bad = |problem: &str| Error::Input {
+        what: "machine file",
+        problem: problem.into(),
+    };
+    let value: Value = serde_json::from_str(&read_text(path, "machine file")?)
+        .map_err(|error| bad(&error.to_string()))?;
+    let object = |name: &str| {
+        value
+            .get(name)
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| bad("field missing"))
+    };
+    Ok(MachineInfo {
+        hardware: object("hardware")?,
+        software: object("software")?,
+        idle_cpu_pct: value
+            .get("idle_cpu_pct")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        captured: Vec::new(),
+    })
+}
+
+fn print_captured(info: &MachineInfo) {
+    println!("Recorded about this machine (value <- source):");
+    for item in &info.captured {
+        println!("  {:<28} {:<44} <- {}", item.field, item.value, item.source);
+    }
+    println!(
+        "Never read: host name, user name, addresses, serial numbers, environment variables, process list."
+    );
+}
+
+fn summary_line(result: &ScenarioResult, suite: &Suite, runs: u32) -> String {
+    let key = result.def.kind.key_metric();
+    let summaries = result.summaries(suite);
+    match summaries.get(key) {
+        Some(s) => format!(
+            "{:<16} {:<22} median {:>10.2} {:<5} (min {:.2}, max {:.2}, cv {:.1} %){}{}",
+            result.def.id,
+            key,
+            s.median,
+            unit_of(key),
+            s.min,
+            s.max,
+            s.cv_pct,
+            if s.noisy { "  NOISY" } else { "" },
+            if result.status(runs) == "ok" {
+                ""
+            } else {
+                "  INCOMPLETE"
+            },
+        ),
+        None => format!(
+            "{:<16} {:<22} no counted run ({})",
+            result.def.id,
+            key,
+            result
+                .failed
+                .first()
+                .map_or("-", |record| record.outcome.as_str())
+        ),
+    }
+}
+
+struct Prepared {
+    suite: Suite,
+    corpus: Corpus,
+    config: RunConfig,
+    machine: Option<MachineInfo>,
+    own: OwnNames,
+    api_key: Option<String>,
+}
+
+fn prepare(common: &CommonArgs) -> Result<Prepared, Error> {
+    let mut suite = Suite::builtin()?;
+    if let Some(text) = &common.vendor_sampling {
+        suite
+            .sampling
+            .insert("vendor".to_owned(), parse_extra(Some(text))?);
+    }
+    let corpus = Corpus::builtin(common.lang)?;
+    let config = RunConfig {
+        runs: common.runs.unwrap_or(suite.runs),
+        warmup_runs: common.warmup.unwrap_or(suite.warmup_runs),
+        timeout: Duration::from_secs(common.timeout_s),
+        idle_wait: Duration::from_secs(common.idle_wait_s),
+        chars_per_token: common.chars_per_token.unwrap_or(suite.chars_per_token),
+        progress: !common.quiet,
+    };
+    let machine = if let Some(path) = &common.machine_file {
+        Some(machine_from_file(path)?)
+    } else if common.remote {
+        None
+    } else {
+        Some(capture(CaptureOptions {
+            no_board: common.no_board,
+            idle_window: Duration::from_secs(common.idle_seconds),
+        }))
+    };
+    let api_key = match &common.api_key_file {
+        Some(path) => Some(read_text(path, "key file")?.trim().to_owned()),
+        None => None,
+    };
+    Ok(Prepared {
+        suite,
+        corpus,
+        config,
+        machine,
+        own: OwnNames::detect(),
+        api_key,
+    })
+}
+
+fn dry_run(prepared: &Prepared, common: &CommonArgs) -> Result<(), Error> {
+    println!("Dry run: nothing is sent, nothing is written.\n");
+    println!(
+        "Plan ({} warm-up, {} counted runs per scenario):",
+        prepared.config.warmup_runs, prepared.config.runs
+    );
+    for def in prepared.suite.select(&common.scenarios)? {
+        println!(
+            "  {:<16} {:<9} prompt ~{:>6} tokens, up to {:>5} generated, sampling {}",
+            def.id,
+            def.kind.name(),
+            def.prompt_tokens,
+            def.max_tokens,
+            def.sampling
+        );
+    }
+    println!();
+    match &prepared.machine {
+        Some(info) => {
+            print_captured(info);
+            let document = machine_document(info);
+            ensure_clean(&document, &prepared.own, &[])?;
+            println!(
+                "\nAs it would appear in a file:\n{}",
+                serde_json::to_string_pretty(&document).unwrap_or_default()
+            );
+        }
+        None => println!(
+            "Machine description: none (--remote). A leaderboard file needs --machine-file."
+        ),
+    }
+    println!(
+        "\nPer run the report keeps: outcome, flags and the metrics listed under --help. No prompt, no output text, no address."
+    );
+    Ok(())
+}
+
+struct Finished {
+    results: Vec<ScenarioResult>,
+    determinism: Option<Determinism>,
+}
+
+fn write_outputs(
+    prepared: &Prepared,
+    common: &CommonArgs,
+    session: &Session<'_>,
+    finished: &Finished,
+    manifest_path: Option<&PathBuf>,
+    created: &str,
+) -> Result<(), Error> {
+    let output = SessionOutput {
+        session,
+        results: &finished.results,
+        determinism: finished.determinism.as_ref(),
+        machine: prepared.machine.as_ref(),
+    };
+    let report = detail_report(
+        &output,
+        &prepared.suite,
+        &prepared.config,
+        common.lang,
+        created,
+    );
+    let name = format!("moe-bench-report-{}.json", session.label);
+    write_document(&common.out_dir, &name, &report, &prepared.own, &[])?;
+    let Some(manifest_path) = manifest_path else {
+        println!(
+            "no leaderboard file for {}: no --manifest given",
+            session.label
+        );
+        return Ok(());
+    };
+    let manifest = Manifest::parse(&read_text(manifest_path, "manifest")?)?;
+    let submission = Submission {
+        github: common.github_user.clone().unwrap_or_default(),
+        challenge: common.challenge.clone().unwrap_or_default(),
+        tool_commit: common.tool_commit.clone(),
+        attempt_index: common.attempt,
+        forced: common.force,
+    };
+    if submission.github.is_empty() {
+        return Err(Error::Incomplete("--github-user is missing".into()));
+    }
+    let document = leaderboard_result(
+        &output,
+        &prepared.suite,
+        &prepared.config,
+        &manifest,
+        &submission,
+        created,
+    )?;
+    write_document(
+        &common.out_dir,
+        &result_file_name(&document),
+        &document,
+        &prepared.own,
+        &["/submission/github"],
+    )
+}
+
+fn check_quiet(prepared: &Prepared, common: &CommonArgs) -> Result<(), Error> {
+    if let Some(info) = &prepared.machine
+        && info.idle_cpu_pct > 5.0
+        && !common.force
+    {
+        return Err(Error::Stopped(format!(
+            "not measuring: this machine is not quiet (base load {:.1} %, limit 5 %). Close other programs, or pass --force (the result can then never be confirmed), or --remote if the engine runs elsewhere",
+            info.idle_cpu_pct
+        )));
+    }
+    Ok(())
+}
+
+fn calibrate(sessions: &mut [Session<'_>], common: &CommonArgs) {
+    if !common.calibrate {
+        return;
+    }
+    for session in sessions {
+        if session.calibrate() {
+            println!(
+                "{}: prompt size calibrated, {:.2} characters per token, {:.0} tokens around the text",
+                session.label, session.chars_per_token, session.overhead_tokens
+            );
+        } else {
+            println!(
+                "{}: calibration not possible (no token counts), prompt sizes stay nominal",
+                session.label
+            );
+        }
+    }
+}
+
+/// After the files are written: a session with scenarios that did not get all their counted
+/// runs ends with a failure status, so that scripts notice.
+fn check_complete(results: &[&[ScenarioResult]], runs: u32) -> Result<(), Error> {
+    let total: usize = results.iter().map(|list| list.len()).sum();
+    let bad = results
+        .iter()
+        .flat_map(|list| list.iter())
+        .filter(|result| result.status(runs) != "ok")
+        .count();
+    if bad == 0 {
+        Ok(())
+    } else {
+        Err(Error::Stopped(format!(
+            "{bad} of {total} scenarios did not get all their counted runs; see the detail report"
+        )))
+    }
+}
+
+fn label_of(text: &str) -> String {
+    let label = moe_bench::machine::clean_slug(text);
+    if label.is_empty() {
+        "endpoint".into()
+    } else {
+        label
+    }
+}
+
+fn run(args: &RunArgs) -> Result<(), Error> {
+    let common = &args.common;
+    let prepared = prepare(common)?;
+    if common.dry_run {
+        return dry_run(&prepared, common);
+    }
+    check_quiet(&prepared, common)?;
+    let toy = if args.toy {
+        let config = ToyConfig {
+            prefill_tok_per_s: Some(20_000.0),
+            prefix_cache: true,
+            tok_per_s: args.toy_tok_per_s,
+            with_token_ids: true,
+            ..ToyConfig::default()
+        };
+        Some(ToyServer::start(config, 0).map_err(io_error("toy server"))?)
+    } else {
+        None
+    };
+    let base_url = match (&toy, &args.endpoint.url) {
+        (Some(server), _) => server.base_url(),
+        (None, Some(url)) => url.clone(),
+        (None, None) => {
+            return Err(Error::Input {
+                what: "endpoint",
+                problem: "pass --url or --toy".into(),
+            });
+        }
+    };
+    let target = Target {
+        base_url,
+        model: args.endpoint.model.clone(),
+        api_key: prepared.api_key.clone(),
+        extra_body: parse_extra(args.endpoint.extra_body.as_deref())?,
+    };
+    let scenarios = prepared.suite.select(&common.scenarios)?;
+    let created = created_utc_now();
+    let label = label_of(if args.toy {
+        "toy"
+    } else {
+        &args.endpoint.label
+    });
+    let mut sessions = vec![Session::new(
+        &label,
+        target,
+        &prepared.suite,
+        &prepared.corpus,
+        &prepared.config,
+        &session_id(),
+    )];
+    calibrate(&mut sessions, common);
+    let mut all = run_interleaved(&mut sessions, &scenarios, &prepared.config);
+    let results = all.pop().unwrap_or_default();
+    let determinism = if common.no_determinism {
+        None
+    } else {
+        Some(sessions[0].determinism(common.challenge.as_deref().unwrap_or("none")))
+    };
+    println!();
+    for result in &results {
+        println!(
+            "{}",
+            summary_line(result, &prepared.suite, prepared.config.runs)
+        );
+    }
+    if let Some(d) = &determinism {
+        println!(
+            "deterministic run: {}, repeatable: {}, token ids streamed: {}",
+            d.outcome,
+            d.repeatable,
+            d.token_ids.len()
+        );
+    }
+    println!("accuracy: not measured by this tool (comes from the engine, through the manifest)\n");
+    let finished = Finished {
+        results,
+        determinism,
+    };
+    write_outputs(
+        &prepared,
+        common,
+        &sessions[0],
+        &finished,
+        args.endpoint.manifest.as_ref(),
+        &created,
+    )?;
+    check_complete(&[&finished.results], prepared.config.runs)
+}
+
+fn compare(args: &CompareArgs) -> Result<(), Error> {
+    let common = &args.common;
+    let prepared = prepare(common)?;
+    if common.dry_run {
+        return dry_run(&prepared, common);
+    }
+    check_quiet(&prepared, common)?;
+    let scenarios = prepared.suite.select(&common.scenarios)?;
+    let created = created_utc_now();
+    let id = session_id();
+    let target = |url: &str, model: &str, extra: Option<&str>| -> Result<Target, Error> {
+        Ok(Target {
+            base_url: url.to_owned(),
+            model: model.to_owned(),
+            api_key: prepared.api_key.clone(),
+            extra_body: parse_extra(extra)?,
+        })
+    };
+    let (label_a, mut label_b) = (label_of(&args.a_label), label_of(&args.b_label));
+    if label_a == label_b {
+        label_b.push_str("-b");
+    }
+    let mut sessions = vec![
+        Session::new(
+            &label_a,
+            target(&args.a_url, &args.a_model, args.a_extra_body.as_deref())?,
+            &prepared.suite,
+            &prepared.corpus,
+            &prepared.config,
+            &format!("{id}a"),
+        ),
+        Session::new(
+            &label_b,
+            target(&args.b_url, &args.b_model, args.b_extra_body.as_deref())?,
+            &prepared.suite,
+            &prepared.corpus,
+            &prepared.config,
+            &format!("{id}b"),
+        ),
+    ];
+    calibrate(&mut sessions, common);
+    let mut all = run_interleaved(&mut sessions, &scenarios, &prepared.config);
+    let results_b = all.pop().unwrap_or_default();
+    let results_a = all.pop().unwrap_or_default();
+    let challenge = common.challenge.as_deref().unwrap_or("none");
+    let (det_a, det_b) = if common.no_determinism {
+        (None, None)
+    } else {
+        (
+            Some(sessions[0].determinism(challenge)),
+            Some(sessions[1].determinism(challenge)),
+        )
+    };
+
+    let (table, rows) = comparison(&results_a, &results_b, &prepared.suite, &label_a, &label_b);
+    println!("\n{table}\n");
+    let document = json!({
+        "format": "moe-bench-comparison", "format_version": "0.1", "created_utc": created,
+        "order": "alternating, run by run", "a": label_a, "b": label_b, "rows": rows,
+    });
+    write_document(
+        &common.out_dir,
+        "moe-bench-comparison.json",
+        &document,
+        &prepared.own,
+        &[],
+    )?;
+    let finished_a = Finished {
+        results: results_a,
+        determinism: det_a,
+    };
+    let finished_b = Finished {
+        results: results_b,
+        determinism: det_b,
+    };
+    let first = write_outputs(
+        &prepared,
+        common,
+        &sessions[0],
+        &finished_a,
+        args.a_manifest.as_ref(),
+        &created,
+    );
+    let second = write_outputs(
+        &prepared,
+        common,
+        &sessions[1],
+        &finished_b,
+        args.b_manifest.as_ref(),
+        &created,
+    );
+    first.and(second)?;
+    check_complete(
+        &[&finished_a.results, &finished_b.results],
+        prepared.config.runs,
+    )
+}
+
+fn comparison(
+    a: &[ScenarioResult],
+    b: &[ScenarioResult],
+    suite: &Suite,
+    label_a: &str,
+    label_b: &str,
+) -> (String, Vec<Value>) {
+    let mut lines = vec![
+        format!(
+            "Comparison, runs alternating {label_a} / {label_b}. Median (min .. max) of the counted runs."
+        ),
+        format!(
+            "{:<15} {:<26} {:>32} {:>32} {:>7}  better",
+            "scenario", "metric", label_a, label_b, "A/B"
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (result_a, result_b) in a.iter().zip(b) {
+        let (sum_a, sum_b) = (result_a.summaries(suite), result_b.summaries(suite));
+        let key = result_a.def.kind.key_metric();
+        let mut metrics = vec![key];
+        for extra in [
+            "ttft_ms",
+            "prefill_tok_s",
+            "stream_tok_s",
+            "ttft_p95_ms",
+            "first_ttft_ms",
+        ] {
+            if extra != key && sum_a.contains_key(extra) && sum_b.contains_key(extra) {
+                metrics.push(extra);
+            }
+        }
+        if let (Some((read_a, rate_a)), Some((read_b, rate_b))) =
+            (result_a.cold_read(), result_b.cold_read())
+        {
+            let ratio = if read_b > 0.0 {
+                Some(read_a / read_b)
+            } else {
+                None
+            };
+            let better = match ratio {
+                Some(r) if r < 1.0 => label_a,
+                Some(r) if r > 1.0 => label_b,
+                _ => "-",
+            };
+            lines.push(format!(
+                "{:<15} {:<26} {:>32} {:>32} {:>7}  {} (one cold read each)",
+                result_a.def.id,
+                "cold_read_s [s]",
+                format!("{read_a:.3}"),
+                format!("{read_b:.3}"),
+                ratio.map_or("-".to_owned(), |r| format!("{r:.3}")),
+                better
+            ));
+            rows.push(json!({
+                "scenario": result_a.def.id, "metric": "cold_read_s", "unit": "s",
+                "a": {"runs": [moe_bench::stats::round3(read_a)], "prefill_tok_s": rate_a.map(moe_bench::stats::round3)},
+                "b": {"runs": [moe_bench::stats::round3(read_b)], "prefill_tok_s": rate_b.map(moe_bench::stats::round3)},
+                "ratio_a_over_b": ratio.map(moe_bench::stats::round3), "better": better,
+            }));
+        }
+        for metric in metrics {
+            let cell = |summary: Option<&moe_bench::stats::Summary>| {
+                summary.map_or("no counted run".to_owned(), |s| {
+                    format!(
+                        "{:.2} ({:.2} .. {:.2}){}",
+                        s.median,
+                        s.min,
+                        s.max,
+                        if s.noisy { " ~" } else { "" }
+                    )
+                })
+            };
+            let (one, two) = (sum_a.get(metric), sum_b.get(metric));
+            let (ratio, better) = match (one, two) {
+                (Some(x), Some(y)) if y.median > 0.0 && x.median > 0.0 => {
+                    let ratio = x.median / y.median;
+                    let a_wins = if higher_is_better(metric) {
+                        ratio > 1.0
+                    } else {
+                        ratio < 1.0
+                    };
+                    let overlap = x.min <= y.max && y.min <= x.max;
+                    let name = if (ratio - 1.0).abs() < 1e-9 {
+                        "tie"
+                    } else if a_wins {
+                        label_a
+                    } else {
+                        label_b
+                    };
+                    (
+                        Some(ratio),
+                        format!("{name}{}", if overlap { " (ranges overlap)" } else { "" }),
+                    )
+                }
+                _ => (None, "-".to_owned()),
+            };
+            lines.push(format!(
+                "{:<15} {:<26} {:>32} {:>32} {:>7}  {}",
+                result_a.def.id,
+                format!("{metric} [{}]", unit_of(metric)),
+                cell(one),
+                cell(two),
+                ratio.map_or("-".to_owned(), |r| format!("{r:.3}")),
+                better
+            ));
+            rows.push(json!({
+                "scenario": result_a.def.id, "metric": metric, "unit": unit_of(metric),
+                "a": one, "b": two, "ratio_a_over_b": ratio.map(moe_bench::stats::round3), "better": better,
+            }));
+        }
+    }
+    lines.push("~ marks a metric whose spread is above the noise limit.".into());
+    let (mut compared, mut a_better, mut a_clear) = (0, 0, 0);
+    for (result_a, result_b) in a.iter().zip(b) {
+        let key = result_a.def.kind.key_metric();
+        let (sum_a, sum_b) = (result_a.summaries(suite), result_b.summaries(suite));
+        if let (Some(x), Some(y)) = (sum_a.get(key), sum_b.get(key)) {
+            compared += 1;
+            let higher = higher_is_better(key);
+            if (higher && x.median > y.median) || (!higher && x.median < y.median) {
+                a_better += 1;
+            }
+            if (higher && x.min > y.max) || (!higher && x.max < y.min) {
+                a_clear += 1;
+            }
+        }
+    }
+    lines.push(format!(
+        "Key metric: {label_a} is better in {a_better} of {compared} scenarios; in {a_clear} of them every run of {label_a} beats every run of {label_b}."
+    ));
+    rows.push(json!({
+        "summary": {"scenarios_compared": compared, "a_better": a_better, "a_better_in_every_run": a_clear},
+    }));
+    (lines.join("\n"), rows)
+}
+
+fn machine(args: &MachineArgs) -> Result<(), Error> {
+    let info = capture(CaptureOptions {
+        no_board: args.no_board,
+        idle_window: Duration::from_secs(args.idle_seconds),
+    });
+    print_captured(&info);
+    let document = machine_document(&info);
+    let own = OwnNames::detect();
+    ensure_clean(&document, &own, &[])?;
+    match &args.out {
+        Some(path) => {
+            let text = serde_json::to_string_pretty(&document).unwrap_or_default();
+            std::fs::write(path, text + "\n").map_err(io_error("machine file"))?;
+            println!("wrote the machine description");
+        }
+        None => println!(
+            "\n{}",
+            serde_json::to_string_pretty(&document).unwrap_or_default()
+        ),
+    }
+    Ok(())
+}
+
+fn hash(files: &[PathBuf]) -> Result<(), Error> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut entries = Vec::new();
+    for path in files {
+        let mut file = std::fs::File::open(path).map_err(io_error("file to hash"))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 1 << 20];
+        let mut bytes = 0_u64;
+        loop {
+            let read = file.read(&mut buffer).map_err(io_error("file to hash"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            bytes += read as u64;
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        entries.push(json!({"name": name, "bytes": bytes, "sha256": digest}));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&Value::Array(entries)).unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn ready(args: &ReadyArgs) -> Result<(), Error> {
+    let target = Target {
+        base_url: args.url.clone(),
+        model: args.model.clone(),
+        api_key: None,
+        extra_body: Map::new(),
+    };
+    let start = Instant::now();
+    let limit = Duration::from_secs(args.timeout_s);
+    let mut health_at = None;
+    while start.elapsed() < limit {
+        if health_at.is_none() && health(&target) != Health::Unknown {
+            health_at = Some(start.elapsed());
+        }
+        let body = chat_body(
+            &target,
+            &[json!({"role": "user", "content": "Say: ready"})],
+            1,
+            &Map::new(),
+            1,
+        );
+        let options = RequestOptions {
+            request_id: format!("moe-bench-ready-{}", session_id()),
+            timeout: Duration::from_secs(60),
+            abort_after_chunks: None,
+        };
+        if stream_chat(&target, &body, &options)
+            .first_token_s()
+            .is_some()
+        {
+            if let Some(at) = health_at {
+                println!(
+                    "health route answered after {:.0} ms",
+                    at.as_secs_f64() * 1000.0
+                );
+            }
+            println!(
+                "first one-token answer after {:.0} ms (counted from the start of this command)",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(Error::Stopped(
+        "the endpoint did not answer within the time limit".into(),
+    ))
+}
+
+fn toy_server(args: &ToyArgs) -> Result<(), Error> {
+    let config = ToyConfig {
+        first_token_delay: Duration::from_millis(args.first_token_ms),
+        prefill_tok_per_s: args.prefill_tok_per_s,
+        prefix_cache: true,
+        tok_per_s: args.tok_per_s,
+        reasoning_tokens: args.reasoning_tokens,
+        with_usage: !args.no_usage,
+        with_token_ids: args.token_ids,
+        ..ToyConfig::default()
+    };
+    let _server = ToyServer::start(config, args.port).map_err(io_error("toy server"))?;
+    println!(
+        "toy server listening on the loopback interface, port {}. Stop with Ctrl-C.",
+        args.port
+    );
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn list() -> Result<(), Error> {
+    let suite = Suite::builtin()?;
+    println!(
+        "suite {} (seed {}, {} warm-up, {} runs)",
+        suite.suite_version, suite.seed, suite.warmup_runs, suite.runs
+    );
+    for def in &suite.scenarios {
+        let schema: Vec<&str> = def.schema.keys().map(String::as_str).collect();
+        println!(
+            "  {:<16} {:<9} prompt ~{:>6} tok, max {:>5} tok, {:<7} sets: {:<32} leaderboard: {}",
+            def.id,
+            def.kind.name(),
+            def.prompt_tokens,
+            def.max_tokens,
+            def.sampling,
+            def.sets.join(","),
+            if schema.is_empty() {
+                "-".to_owned()
+            } else {
+                schema.join(",")
+            }
+        );
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let outcome = match &cli.command {
+        Command::Run(args) => run(args),
+        Command::Compare(args) => compare(args),
+        Command::Machine(args) => machine(args),
+        Command::List => list(),
+        Command::ManifestTemplate => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Manifest::template()).unwrap_or_default()
+            );
+            Ok(())
+        }
+        Command::Hash { files } => hash(files),
+        Command::Ready(args) => ready(args),
+        Command::ToyServer(args) => toy_server(args),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("moe-bench: {error}");
+            ExitCode::from(1)
+        }
+    }
+}

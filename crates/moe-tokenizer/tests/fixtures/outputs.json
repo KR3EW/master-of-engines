@@ -1,0 +1,18 @@
+{
+"meta": {"generator":"generate_golden.py","mistral_common":"2.0.0rc1","tiktoken":"0.14.0","python":"3.14.9","tekken_sha256":"27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"},
+"cases": [
+{"name":"text","ids":[7164,40628,2764,1032,4100,1046,2],"thinking":"","text":"Die Antwort ist 42.","tool_calls":[]},
+{"name":"text-unicode","ids":[20187,38310,194890,71301,1139,138216,1189,3870,66794,3206,72127,54456,18729,20364,6648,1362,2],"thinking":"","text":"Sch\u00f6ne Gr\u00fc\u00dfe \ud83d\udc4b\ud83c\udffd aus K\u00f6ln \u2014 \u65e5\u672c\u8a9e\u3082\u5c11\u3057\u3002","tool_calls":[]},
+{"name":"thinking-and-text","ids":[34,220023,159211,1058,1032,1054,1549,1032,1055,1354,1032,4100,1046,35,4100,2],"thinking":"Erst rechnen: 6 * 7 = 42.","text":"42","tool_calls":[]},
+{"name":"thinking-only","ids":[34,93059,2298,76583,1922,1044,13832,40628,1046,35,2],"thinking":"Nur ein Gedanke, keine Antwort.","text":"","tool_calls":[]},
+{"name":"thinking-unicode","ids":[34,79349,61850,1058,2323,1662,2096,10600,1263,138784,1063,137438,1148,35,40260,1046,2],"thinking":"\u00dcberlegung: \u00ab\u00e4\u00bb \u2260 a\u0308? \ud83e\udd14","text":"Ja.","tool_calls":[]},
+{"name":"tool-call","ids":[9,1751,1095,45333,32,3745,27348,1557,1418,151706,4719,23665,2],"thinking":"","text":"","tool_calls":[{"name":"get_weather","arguments":"{\"city\": \"K\u00f6ln\"}"}]},
+{"name":"two-tool-calls","ids":[9,1751,1095,45333,32,3745,27348,1557,1418,151706,4719,23665,9,10735,32,25742,2],"thinking":"","text":"","tool_calls":[{"name":"get_weather","arguments":"{\"city\": \"K\u00f6ln\"}"},{"name":"now","arguments":"{}"}]},
+{"name":"text-and-tool-call","ids":[27144,113134,5233,1046,9,5714,119867,11167,1050,32,3745,5376,1557,1418,1097,1308,1588,1418,10608,1557,1032,1051,1125,2],"thinking":"","text":"Ich sehe nach.","tool_calls":[{"name":"search-files_v2","arguments":"{\"query\": \"a b\", \"limit\": 3}"}]},
+{"name":"thinking-text-and-tool-calls","ids":[34,228258,188475,118042,1046,35,1069,8281,60355,1046,9,1751,1095,45333,32,3745,27348,1557,1418,1066,9466,1588,1418,10860,1557,1418,1099,97368,23665,9,10735,32,3745,36217,1557,1418,39329,16192,1258,4120,23665,2],"thinking":"Zwei Werkzeuge n\u00f6tig.","text":"Einen Moment.","tool_calls":[{"name":"get_weather","arguments":"{\"city\": \"Bonn\", \"unit\": \"celsius\"}"},{"name":"now","arguments":"{\"tz\": \"Europe/Berlin\"}"}]},
+{"name":"tool-call-nested-arguments","ids":[9,1102,32,3745,1097,1557,1638,1049,1044,1032,1050,1046,1053,1044,6333,1098,1557,3165,1125,3681,1418,1910,1557,1418,42016,1728,2246,1893,1122,34254,1893,116324,23665,2],"thinking":"","text":"","tool_calls":[{"name":"f","arguments":"{\"a\": [1, 2.5, {\"b\": null}], \"text\": \"Zeile\\n\\\"zwei\\\" \ud83d\ude42\"}"}]},
+{"name":"thinking-interleaved","ids":[34,1069,2162,1046,35,1065,34,228258,1046,35,1066,2],"thinking":"Eins.Zwei.","text":"AB","tool_calls":[]},
+{"name":"empty-thinking","ids":[34,35,33686,15037,2],"thinking":"","text":"Antwort","tool_calls":[]},
+{"name":"text-with-special-token-text","ids":[1091,10339,46300,1093,84559,6882,40002,10339,46300,1093,1918,1638,6360,4450,91696,1083,1093,4760,2],"thinking":"","text":"[THINK]nur Text[/THINK] und [TOOL_CALLS] auch","tool_calls":[]}
+]
+}

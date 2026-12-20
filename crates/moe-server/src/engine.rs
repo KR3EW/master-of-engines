@@ -1,0 +1,419 @@
+//! The boundary between the HTTP server and an inference engine.
+//!
+//! The server knows nothing about models, backends or caches. It turns a
+//! request into prompt tokens and hands them to an [`Engine`], which answers
+//! with a stream of [`Event`]s. Dropping the [`EventStream`] cancels the
+//! generation; an engine must notice that (a failed
+//! [`EventSender::send`] or [`EventSender::is_cancelled`]) and stop working.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+/// What an engine can do for one model; the server rejects requests that
+/// need a capability the engine does not report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// The engine can mask tokens so that the output follows a JSON grammar
+    /// ([`Grammar`]). Without it `response_format` other than `text` is
+    /// rejected instead of answered with possibly invalid JSON.
+    pub grammar: bool,
+    /// The engine can report log probabilities of the generated tokens.
+    pub logprobs: bool,
+    /// Largest number of alternatives per token the engine can report.
+    pub max_top_logprobs: u32,
+}
+
+/// A model the engine serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// Identifier used in the `model` field of requests.
+    pub id: String,
+    /// Context length in tokens (prompt plus generated tokens).
+    pub context_length: u32,
+    /// What the engine supports for this model.
+    pub capabilities: Capabilities,
+}
+
+/// Sampling parameters of one generation, already merged with the server
+/// defaults: every field has its final value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplingParams {
+    /// Temperature; `0.0` means greedy decoding.
+    pub temperature: f32,
+    /// Nucleus sampling threshold; `1.0` disables it.
+    pub top_p: f32,
+    /// Keep only the `top_k` most likely tokens; `0` disables it.
+    pub top_k: u32,
+    /// Drop tokens less likely than `min_p` times the most likely one; `0.0`
+    /// disables it.
+    pub min_p: f32,
+    /// Seed of the request; `None` lets the engine choose.
+    pub seed: Option<u64>,
+    /// Largest number of tokens to generate; the engine ends with
+    /// [`FinishReason::Length`] when it is reached.
+    pub max_tokens: u32,
+    /// Stop strings of the request. The server enforces them itself on the
+    /// answer text and cancels the stream; an engine may ignore them.
+    pub stop: Vec<String>,
+}
+
+/// Shape the output must have; only sent to engines that report
+/// [`Capabilities::grammar`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Grammar {
+    /// Any JSON object or array.
+    JsonObject,
+    /// JSON that follows this JSON Schema (JSON text of an object).
+    JsonSchema(String),
+}
+
+/// One generation to run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenerateRequest {
+    /// [`ModelInfo::id`] of the model to use.
+    pub model: String,
+    /// The whole prompt as token ids; generation continues after the last.
+    pub prompt: Vec<u32>,
+    /// Sampling parameters.
+    pub sampling: SamplingParams,
+    /// Identifier of the conversation for cache placement (derived from the
+    /// request field `prompt_cache_key`); `None` if the client gave none.
+    pub conversation: Option<u64>,
+    /// Number of alternatives to report per token; `None` if the request did
+    /// not ask for log probabilities.
+    pub logprobs: Option<u32>,
+    /// Output grammar, if the request asked for one.
+    pub grammar: Option<Grammar>,
+}
+
+/// Log probability of a generated token and of its alternatives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    /// Natural log of the probability of the chosen token.
+    pub logprob: f32,
+    /// The most likely tokens at this position with their log probabilities.
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Why a generation ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    /// The model ended its turn (end-of-sequence token).
+    Stop,
+    /// [`SamplingParams::max_tokens`] or the context length was reached.
+    Length,
+    /// The engine failed; the text is reported to the client.
+    Error(String),
+}
+
+/// Counters and times reported at the end of a generation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finish {
+    /// Why the generation ended.
+    pub reason: FinishReason,
+    /// Number of prompt tokens.
+    pub prompt_tokens: u32,
+    /// How many of the prompt tokens came from a cache.
+    pub cached_tokens: u32,
+    /// Number of generated tokens.
+    pub completion_tokens: u32,
+    /// Time spent reading the prompt.
+    pub prompt_time: Duration,
+    /// Time spent generating.
+    pub generation_time: Duration,
+}
+
+/// One step of a generation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Progress while reading the prompt. Engines should send it at least
+    /// once before the first token, so that the server knows the cache hit
+    /// even if it cancels the stream early.
+    PromptProgress {
+        /// Prompt tokens read so far, including cached ones.
+        processed: u32,
+        /// Number of prompt tokens.
+        total: u32,
+        /// Prompt tokens taken from a cache.
+        cached: u32,
+    },
+    /// A generated token. The end-of-sequence token may be sent or left out.
+    Token {
+        /// The token id.
+        id: u32,
+        /// Log probabilities, if the request asked for them.
+        logprob: Option<TokenLogprob>,
+    },
+    /// The last event of every generation that was not cancelled.
+    End(Finish),
+}
+
+/// A request the engine refuses before it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineError {
+    /// The model id is not served by this engine.
+    UnknownModel(String),
+    /// The request is not valid for the engine; the text is shown to the
+    /// client with HTTP 400.
+    Invalid(String),
+    /// The engine cannot take the request right now (HTTP 503).
+    Busy(String),
+    /// The engine is broken (HTTP 500).
+    Internal(String),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::UnknownModel(m) => write!(f, "unknown model {m:?}"),
+            EngineError::Invalid(m) => write!(f, "invalid request: {m}"),
+            EngineError::Busy(m) => write!(f, "engine busy: {m}"),
+            EngineError::Internal(m) => write!(f, "engine error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+/// Receiving end of a generation. Dropping it cancels the generation.
+#[derive(Debug)]
+pub struct EventStream {
+    rx: mpsc::Receiver<Event>,
+}
+
+/// Sending end of a generation, held by the engine.
+#[derive(Clone, Debug)]
+pub struct EventSender {
+    tx: mpsc::Sender<Event>,
+}
+
+/// The receiver was dropped: the generation is cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl EventStream {
+    /// Creates a connected sender and stream. `capacity` is the number of
+    /// events the engine may be ahead of the server (at least 1).
+    pub fn channel(capacity: usize) -> (EventSender, EventStream) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        (EventSender { tx }, EventStream { rx })
+    }
+
+    /// The next event; `None` once the engine dropped its sender.
+    pub async fn next(&mut self) -> Option<Event> {
+        self.rx.recv().await
+    }
+}
+
+impl EventSender {
+    /// Sends an event from async code; waits while the server is behind.
+    pub async fn send(&self, event: Event) -> Result<(), Cancelled> {
+        self.tx.send(event).await.map_err(|_| Cancelled)
+    }
+
+    /// Sends an event from a plain thread (must not be called from async
+    /// code).
+    pub fn blocking_send(&self, event: Event) -> Result<(), Cancelled> {
+        self.tx.blocking_send(event).map_err(|_| Cancelled)
+    }
+
+    /// `true` once the stream was dropped; the engine should stop.
+    pub fn is_cancelled(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Completes when the stream is dropped.
+    pub async fn cancelled(&self) {
+        self.tx.closed().await;
+    }
+}
+
+/// An inference engine as the server sees it.
+pub trait Engine: Send + Sync + 'static {
+    /// The models this engine serves; the first one is the default.
+    fn models(&self) -> Vec<ModelInfo>;
+
+    /// Starts a generation. Must return quickly: the work happens while the
+    /// stream is read. The generation stops when the stream is dropped.
+    fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError>;
+}
+
+/// What the [`ToyEngine`] does for the next requests.
+#[derive(Clone, Debug)]
+pub struct ToyScript {
+    /// Tokens to generate, in order.
+    pub tokens: Vec<u32>,
+    /// Pause before every token.
+    pub delay: Duration,
+    /// Pause before the first token (reading the prompt).
+    pub prompt_delay: Duration,
+    /// Reported as cached prompt tokens (capped at the prompt length).
+    pub cached_tokens: u32,
+    /// End with this error instead of a normal finish.
+    pub fail: Option<String>,
+    /// Never send [`Event::End`]: drop the sender after the tokens.
+    pub drop_without_end: bool,
+}
+
+impl Default for ToyScript {
+    fn default() -> Self {
+        ToyScript {
+            tokens: Vec::new(),
+            delay: Duration::ZERO,
+            prompt_delay: Duration::ZERO,
+            cached_tokens: 0,
+            fail: None,
+            drop_without_end: false,
+        }
+    }
+}
+
+/// Counters of the [`ToyEngine`], for tests.
+#[derive(Debug, Default)]
+pub struct ToyCounters {
+    /// Generations started.
+    pub started: AtomicU64,
+    /// Generations that sent their `End` event.
+    pub finished: AtomicU64,
+    /// Generations that noticed a dropped stream.
+    pub cancelled: AtomicU64,
+    /// Tokens sent over all generations.
+    pub tokens_sent: AtomicU64,
+}
+
+/// An engine for tests: answers every request with a scripted token
+/// sequence. It needs a tokio runtime.
+#[derive(Debug)]
+pub struct ToyEngine {
+    model: ModelInfo,
+    script: Mutex<ToyScript>,
+    last_request: Mutex<Option<GenerateRequest>>,
+    counters: Arc<ToyCounters>,
+}
+
+impl ToyEngine {
+    /// A toy engine serving one model.
+    pub fn new(model: ModelInfo, script: ToyScript) -> Self {
+        ToyEngine {
+            model,
+            script: Mutex::new(script),
+            last_request: Mutex::new(None),
+            counters: Arc::new(ToyCounters::default()),
+        }
+    }
+
+    /// Replaces the script for the following requests.
+    pub fn set_script(&self, script: ToyScript) {
+        *lock(&self.script) = script;
+    }
+
+    /// The most recent request passed to [`Engine::generate`].
+    pub fn last_request(&self) -> Option<GenerateRequest> {
+        lock(&self.last_request).clone()
+    }
+
+    /// The counters.
+    pub fn counters(&self) -> Arc<ToyCounters> {
+        Arc::clone(&self.counters)
+    }
+}
+
+/// Locks a mutex; a poisoned lock is still usable for these plain values.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Engine for ToyEngine {
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![self.model.clone()]
+    }
+
+    fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError> {
+        if request.model != self.model.id {
+            return Err(EngineError::UnknownModel(request.model));
+        }
+        let script = lock(&self.script).clone();
+        *lock(&self.last_request) = Some(request.clone());
+        let counters = Arc::clone(&self.counters);
+        counters.started.fetch_add(1, Ordering::SeqCst);
+        let (tx, stream) = EventStream::channel(8);
+        tokio::spawn(async move {
+            if run_script(&tx, &script, &request, &counters).await.is_err() {
+                counters.cancelled.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Ok(stream)
+    }
+}
+
+/// Waits for `delay`, or returns early with `Cancelled`.
+async fn pause(tx: &EventSender, delay: Duration) -> Result<(), Cancelled> {
+    if delay.is_zero() {
+        return if tx.is_cancelled() {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        };
+    }
+    tokio::select! {
+        () = tx.cancelled() => Err(Cancelled),
+        () = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+async fn run_script(
+    tx: &EventSender,
+    script: &ToyScript,
+    request: &GenerateRequest,
+    counters: &ToyCounters,
+) -> Result<(), Cancelled> {
+    let started = std::time::Instant::now();
+    let total = u32::try_from(request.prompt.len()).unwrap_or(u32::MAX);
+    let cached = script.cached_tokens.min(total);
+    pause(tx, script.prompt_delay).await?;
+    tx.send(Event::PromptProgress {
+        processed: total,
+        total,
+        cached,
+    })
+    .await?;
+    let prompt_time = started.elapsed();
+    let generation_started = std::time::Instant::now();
+    let mut sent = 0u32;
+    let mut reason = FinishReason::Stop;
+    for &id in &script.tokens {
+        if sent >= request.sampling.max_tokens {
+            reason = FinishReason::Length;
+            break;
+        }
+        pause(tx, script.delay).await?;
+        let logprob = request.logprobs.map(|top| TokenLogprob {
+            logprob: -0.25,
+            top: (0..top).map(|k| (id + k, -0.25 - k as f32)).collect(),
+        });
+        tx.send(Event::Token { id, logprob }).await?;
+        counters.tokens_sent.fetch_add(1, Ordering::SeqCst);
+        sent += 1;
+    }
+    if script.drop_without_end {
+        return Ok(());
+    }
+    if let Some(message) = &script.fail {
+        reason = FinishReason::Error(message.clone());
+    }
+    tx.send(Event::End(Finish {
+        reason,
+        prompt_tokens: total,
+        cached_tokens: cached,
+        completion_tokens: sent,
+        prompt_time,
+        generation_time: generation_started.elapsed(),
+    }))
+    .await?;
+    counters.finished.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}

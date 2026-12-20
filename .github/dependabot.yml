@@ -1,0 +1,40 @@
+# Dependabot keeps pinned GitHub Actions and Rust crates current.
+#
+# Not covered, update by hand together with their checksums:
+# - the gitleaks and actionlint release archives in .github/workflows/
+# - the TruffleHog image tag and digest in .github/workflows/secrets.yml
+# - the zizmor version in .github/workflows/workflows-lint.yml
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # Wait a week before proposing a new release, so that a compromised release is
+    # likely to have been noticed and withdrawn. Security updates are not delayed.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      cargo:
+        patterns:
+          - "*"

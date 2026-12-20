@@ -1,0 +1,70 @@
+//! Error type of the crate.
+
+use std::fmt;
+
+/// Everything that can go wrong in this crate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// The Vulkan loader library could not be loaded.
+    Loader(String),
+    /// No usable Vulkan device (none present, or none with a compute queue).
+    NoDevice(String),
+    /// A Vulkan call failed.
+    Vk {
+        /// What the crate was doing.
+        what: &'static str,
+        /// The Vulkan result code, formatted.
+        code: String,
+    },
+    /// The device lacks something the engine requires.
+    Missing(String),
+    /// A plan is impossible (arena layout, sequence split, kernel parameters).
+    Plan(String),
+    /// GLSL to SPIR-V translation failed or no compiler is available.
+    Compile(String),
+    /// File system error (kernel cache, tuning store).
+    Io(String),
+    /// Argument out of range.
+    Range(String),
+    /// A submission ran longer than the abort limit; nothing else was submitted.
+    SafetyStop {
+        /// Measured duration of the offending submission in seconds.
+        seconds: f64,
+        /// The abort limit in seconds.
+        limit: f64,
+    },
+    /// A numerical self check failed.
+    Check(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Loader(m) => write!(f, "vulkan loader: {m}"),
+            Error::NoDevice(m) => write!(f, "no vulkan device: {m}"),
+            Error::Vk { what, code } => write!(f, "vulkan: {what}: {code}"),
+            Error::Missing(m) => write!(f, "device capability missing: {m}"),
+            Error::Plan(m) => write!(f, "plan: {m}"),
+            Error::Compile(m) => write!(f, "kernel compile: {m}"),
+            Error::Io(m) => write!(f, "io: {m}"),
+            Error::Range(m) => write!(f, "out of range: {m}"),
+            Error::SafetyStop { seconds, limit } => write!(
+                f,
+                "safety stop: a submission took {seconds:.3} s (abort limit {limit:.3} s)"
+            ),
+            Error::Check(m) => write!(f, "check failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Result alias of the crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn vk_err(what: &'static str) -> impl Fn(ash::vk::Result) -> Error {
+    move |code| Error::Vk {
+        what,
+        code: format!("{code:?}"),
+    }
+}

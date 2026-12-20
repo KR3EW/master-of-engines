@@ -1,0 +1,94 @@
+# Check leaderboard result files.
+#
+# Submissions are data, never code:
+# - The `submission` job runs the validator from the base branch (trusted) against the
+#   files of the pull request (untrusted). Nothing from the pull request is executed,
+#   imported or installed. The validator uses only the Python standard library.
+# - The job has a read-only token and no secrets.
+#
+# This check is feedback for honest submitters, not a security boundary: a pull request
+# can change this very workflow file. The boundary is the maintainer's own check before
+# merging (only new files under leaderboard/results/, validated again with the validator
+# from main) and the re-validation of every file on main.
+name: leaderboard-check
+
+on:
+  pull_request:
+    paths:
+      - "leaderboard/**"
+      - ".github/workflows/leaderboard-check.yml"
+  push:
+    branches:
+      - main
+      - "pre/**"
+    paths:
+      - "leaderboard/**"
+      - ".github/workflows/leaderboard-check.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: leaderboard-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  submission:
+    name: submission
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # Trusted: the validator and schema as they are on the base branch. Full history so
+      # that challenge commits can be looked up.
+      - name: Check out the base branch (validator)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Untrusted: the pull request merged into the base branch. Depth 2 gives the merge
+      # commit and its first parent, which is all the validator needs to list the changes.
+      - name: Check out the pull request (data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: submission
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Validate added result files
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          python3 -I trusted/leaderboard/tools/validate.py \
+            --repo submission \
+            --diff "HEAD^1" \
+            --submission \
+            --expect-submitter "$PR_AUTHOR" \
+            --challenge-repo trusted
+
+  validator:
+    name: validator
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validator self-tests
+        run: python3 -I -m unittest discover -s leaderboard/tools/tests -t leaderboard/tools -v
+
+      - name: Validate every result file in the tree
+        run: python3 -I leaderboard/tools/validate.py --all

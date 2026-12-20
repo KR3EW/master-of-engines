@@ -1,0 +1,101 @@
+# Lint the workflows themselves: syntax and expressions (actionlint), shell scripts
+# (shellcheck) and security patterns such as template injection, excessive permissions
+# and unpinned actions (zizmor).
+name: workflows-lint
+
+on:
+  push:
+    branches:
+      - main
+      - "pre/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: workflows-lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint (pinned release, checksum verified)
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          curl --proto '=https' --tlsv1.2 --silent --show-error --fail --location \
+            --retry 3 --output "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/actionlint.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+
+      # actionlint also runs shellcheck over every `run:` block when shellcheck is on the
+      # PATH, which is the case on GitHub-hosted Ubuntu runners.
+      - name: actionlint
+        run: |
+          "$RUNNER_TEMP/actionlint" -color
+
+      - name: shellcheck (scripts used by workflows)
+        run: shellcheck .github/scripts/*.sh
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Findings appear as annotations and fail the job. Uploading to code scanning is
+      # switched off on purpose: it would need `security-events: write`, which pull
+      # requests from forks do not get.
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: "1.33.1"
+          persona: pedantic
+          advanced-security: false
+          annotations: true
+
+  # One stable name for branch rules.
+  workflows-lint:
+    name: workflows-lint
+    if: ${{ always() }}
+    needs:
+      - actionlint
+      - zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require both linters to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              echo "::error::a linter ended with '$result'"
+              exit 1
+            fi
+          done

@@ -1,0 +1,1606 @@
+//! Device selection, capability check list, buffers, pipelines and the
+//! execution of pre-recorded command sequences.
+//!
+//! Only core Vulkan 1.2 is used (SPIR-V is built for Vulkan 1.1), so the same
+//! code runs on RADV, on software Vulkan (lavapipe) and on MoltenVK.
+
+use crate::counters::{Counters, PassStats};
+use crate::error::{Error, Result, vk_err};
+use ash::{Device, Entry, Instance, vk};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Number of storage-buffer bindings every kernel sees (set 0, bindings 0..6).
+pub const BINDINGS: usize = 6;
+/// Number of 32-bit push-constant words every kernel sees.
+pub const PC_WORDS: usize = 16;
+
+/// Handle of a device buffer. Handles are never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BufferId(pub u32);
+
+/// Handle of a compute pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PipelineId(pub u32);
+
+/// Where host-visible buffers are allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPreference {
+    /// Host-visible memory of the device-local heap (default; where weights belong).
+    DeviceLocal,
+    /// Host-visible, CPU-cached memory outside the device-local heap.
+    Host,
+}
+
+/// Options for [`Gpu::new`].
+#[derive(Debug, Clone)]
+pub struct DeviceConfig {
+    /// Index into the enumeration; `None` picks the first non-CPU device.
+    pub device_index: Option<usize>,
+    /// Memory type preference.
+    pub memory: MemoryPreference,
+    /// Prefer a queue family with compute but without graphics.
+    pub dedicated_compute_queue: bool,
+    /// Put small buffers the host reads and writes every pass (control,
+    /// tables, results) into CPU-cached host memory where the device offers
+    /// it, instead of write-combined memory of the device-local heap.
+    pub io_host_cached: bool,
+    /// File the Vulkan pipeline cache is loaded from and saved to.
+    pub pipeline_cache_file: Option<PathBuf>,
+    /// Soft limit per submission in seconds (planning target and report).
+    pub budget_s: f64,
+    /// Hard limit: a submission longer than this stops the run with an error.
+    pub abort_s: f64,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        DeviceConfig {
+            device_index: std::env::var("MOE_VK_DEVICE")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            memory: MemoryPreference::DeviceLocal,
+            dedicated_compute_queue: false,
+            io_host_cached: true,
+            pipeline_cache_file: None,
+            budget_s: 0.3,
+            abort_s: 1.0,
+        }
+    }
+}
+
+/// One memory type as the device reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryTypeInfo {
+    /// Index of the type.
+    pub index: u32,
+    /// Heap it allocates from.
+    pub heap: u32,
+    /// Size of that heap in bytes.
+    pub heap_bytes: u64,
+    /// Property flags, formatted.
+    pub flags: String,
+    /// Mappable by the host and coherent (no explicit flush needed).
+    pub host_visible: bool,
+    /// On the device-local heap.
+    pub device_local: bool,
+    /// CPU-cached mapping.
+    pub host_cached: bool,
+}
+
+/// What the device can do, as far as the engine cares.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Capabilities {
+    /// Device name as reported by the driver.
+    pub device_name: String,
+    /// PCI vendor id.
+    pub vendor_id: u32,
+    /// PCI device id.
+    pub device_id: u32,
+    /// Device type, formatted.
+    pub device_type: String,
+    /// Vulkan version of the device (major, minor, patch).
+    pub api_version: (u32, u32, u32),
+    /// Raw driver version.
+    pub driver_version: u32,
+    /// Driver name (for example `radv`).
+    pub driver_name: String,
+    /// Driver info string (for example the Mesa version).
+    pub driver_info: String,
+    /// `maxStorageBufferRange`.
+    pub max_storage_buffer_range: u64,
+    /// `maxMemoryAllocationSize`.
+    pub max_memory_allocation_size: u64,
+    /// `maxPushConstantsSize`.
+    pub max_push_constants_size: u32,
+    /// `maxComputeWorkGroupCount`.
+    pub max_work_group_count: [u32; 3],
+    /// `maxComputeWorkGroupSize`.
+    pub max_work_group_size: [u32; 3],
+    /// `maxComputeWorkGroupInvocations`.
+    pub max_work_group_invocations: u32,
+    /// `maxComputeSharedMemorySize`.
+    pub max_shared_memory_size: u32,
+    /// Subgroup (wave) size.
+    pub subgroup_size: u32,
+    /// `storageBuffer8BitAccess`.
+    pub storage_buffer_8bit: bool,
+    /// `storageBuffer16BitAccess`.
+    pub storage_buffer_16bit: bool,
+    /// `shaderInt8`.
+    pub shader_int8: bool,
+    /// `shaderInt16`.
+    pub shader_int16: bool,
+    /// `shaderFloat16`.
+    pub shader_float16: bool,
+    /// `shaderInt64`.
+    pub shader_int64: bool,
+    /// `VK_KHR_cooperative_matrix` present.
+    pub cooperative_matrix: bool,
+    /// `VK_KHR_shader_bfloat16` present.
+    pub shader_bfloat16: bool,
+    /// Memory types.
+    pub memory_types: Vec<MemoryTypeInfo>,
+    /// Has a queue family with compute.
+    pub compute_queue: bool,
+}
+
+/// One line of the capability check list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckItem {
+    /// Short name of the requirement.
+    pub name: &'static str,
+    /// `true`: the engine cannot run without it; `false`: wanted for speed.
+    pub required: bool,
+    /// Whether the device satisfies it.
+    pub ok: bool,
+    /// What was found, and what is missing if not ok.
+    pub detail: String,
+}
+
+/// Largest buffer the engine ever creates (decision: below 4 GiB per buffer).
+pub const BUFFER_LIMIT: u64 = (1 << 32) - (1 << 16);
+
+impl Capabilities {
+    /// Largest buffer usable on this device, capped at [`BUFFER_LIMIT`].
+    pub fn max_buffer_bytes(&self) -> u64 {
+        self.max_storage_buffer_range
+            .min(self.max_memory_allocation_size)
+            .min(BUFFER_LIMIT)
+            & !0xFFFF
+    }
+
+    /// The check list: what the engine needs, what it found, what is missing.
+    pub fn checklist(&self) -> Vec<CheckItem> {
+        let (maj, min, _) = self.api_version;
+        let flag = |name: &'static str, required: bool, ok: bool, what: &str| CheckItem {
+            name,
+            required,
+            ok,
+            detail: if ok {
+                format!("{what}: yes")
+            } else {
+                format!("{what}: missing")
+            },
+        };
+        let host_visible = self.memory_types.iter().any(|t| t.host_visible);
+        let host_local = self
+            .memory_types
+            .iter()
+            .any(|t| t.host_visible && t.device_local);
+        vec![
+            CheckItem {
+                name: "vulkan-1.2",
+                required: true,
+                ok: (maj, min) >= (1, 2),
+                detail: format!("device reports Vulkan {maj}.{min}, need 1.2 or newer"),
+            },
+            flag(
+                "compute-queue",
+                true,
+                self.compute_queue,
+                "queue family with compute",
+            ),
+            flag(
+                "host-visible-memory",
+                true,
+                host_visible,
+                "mappable memory type",
+            ),
+            flag(
+                "host-visible-device-local-memory",
+                false,
+                host_local,
+                "mappable memory on the device-local heap",
+            ),
+            CheckItem {
+                name: "buffer-256-mib",
+                required: true,
+                ok: self.max_buffer_bytes() >= 256 << 20,
+                detail: format!(
+                    "largest buffer {} bytes (storage range {}, allocation {}), need 256 MiB",
+                    self.max_buffer_bytes(),
+                    self.max_storage_buffer_range,
+                    self.max_memory_allocation_size
+                ),
+            },
+            CheckItem {
+                name: "buffer-near-4-gib",
+                required: false,
+                ok: self.max_buffer_bytes() >= 3 << 30,
+                detail: format!(
+                    "largest buffer {} bytes; smaller buffers mean more arena chunks",
+                    self.max_buffer_bytes()
+                ),
+            },
+            CheckItem {
+                name: "push-constants-64",
+                required: true,
+                ok: self.max_push_constants_size >= (PC_WORDS * 4) as u32,
+                detail: format!("maxPushConstantsSize {}", self.max_push_constants_size),
+            },
+            CheckItem {
+                name: "work-group-128",
+                required: true,
+                ok: self.max_work_group_size[0] >= 128 && self.max_work_group_invocations >= 128,
+                detail: format!(
+                    "maxComputeWorkGroupSize.x {}, invocations {}",
+                    self.max_work_group_size[0], self.max_work_group_invocations
+                ),
+            },
+            CheckItem {
+                name: "shared-memory-16k",
+                required: true,
+                ok: self.max_shared_memory_size >= 16384,
+                detail: format!("maxComputeSharedMemorySize {}", self.max_shared_memory_size),
+            },
+            CheckItem {
+                name: "subgroup-size",
+                required: false,
+                ok: self.subgroup_size >= 32,
+                detail: format!(
+                    "subgroup size {} (kernels are planned for 32 or 64)",
+                    self.subgroup_size
+                ),
+            },
+            flag(
+                "storage-8bit",
+                false,
+                self.storage_buffer_8bit,
+                "storageBuffer8BitAccess",
+            ),
+            flag(
+                "storage-16bit",
+                false,
+                self.storage_buffer_16bit,
+                "storageBuffer16BitAccess",
+            ),
+            flag("shader-int8", false, self.shader_int8, "shaderInt8"),
+            flag("shader-int16", false, self.shader_int16, "shaderInt16"),
+            flag(
+                "shader-float16",
+                false,
+                self.shader_float16,
+                "shaderFloat16",
+            ),
+            flag(
+                "cooperative-matrix",
+                false,
+                self.cooperative_matrix,
+                "VK_KHR_cooperative_matrix (prefill kernels)",
+            ),
+            flag(
+                "shader-bfloat16",
+                false,
+                self.shader_bfloat16,
+                "VK_KHR_shader_bfloat16 (not needed: BF16 is widened in the kernel)",
+            ),
+        ]
+    }
+
+    /// Names and details of the required items the device lacks.
+    pub fn missing_required(&self) -> Vec<String> {
+        self.checklist()
+            .into_iter()
+            .filter(|c| c.required && !c.ok)
+            .map(|c| format!("{}: {}", c.name, c.detail))
+            .collect()
+    }
+
+    /// Key for stored tuning results: device, driver and driver version.
+    pub fn tuning_key(&self) -> String {
+        format!(
+            "{:04x}:{:04x}|{}|{}|{}|{}",
+            self.vendor_id,
+            self.device_id,
+            self.device_name,
+            self.driver_name,
+            self.driver_info,
+            self.driver_version
+        )
+    }
+
+    /// The capabilities as JSON (no host names, paths or addresses).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "device_name": self.device_name,
+            "vendor_id": format!("0x{:04x}", self.vendor_id),
+            "device_id": format!("0x{:04x}", self.device_id),
+            "device_type": self.device_type,
+            "api_version": format!("{}.{}.{}", self.api_version.0, self.api_version.1, self.api_version.2),
+            "driver_version_raw": self.driver_version,
+            "driver_name": self.driver_name,
+            "driver_info": self.driver_info,
+            "max_storage_buffer_range": self.max_storage_buffer_range,
+            "max_memory_allocation_size": self.max_memory_allocation_size,
+            "max_buffer_bytes_used": self.max_buffer_bytes(),
+            "max_work_group_count": self.max_work_group_count,
+            "max_work_group_size": self.max_work_group_size,
+            "max_shared_memory_size": self.max_shared_memory_size,
+            "subgroup_size": self.subgroup_size,
+            "storage_buffer_8bit": self.storage_buffer_8bit,
+            "storage_buffer_16bit": self.storage_buffer_16bit,
+            "shader_int8": self.shader_int8,
+            "shader_int16": self.shader_int16,
+            "shader_float16": self.shader_float16,
+            "shader_int64": self.shader_int64,
+            "cooperative_matrix": self.cooperative_matrix,
+            "shader_bfloat16": self.shader_bfloat16,
+            "memory_types": self.memory_types.iter().map(|t| json!({
+                "index": t.index, "heap": t.heap, "heap_bytes": t.heap_bytes, "flags": t.flags,
+            })).collect::<Vec<_>>(),
+            "checklist": self.checklist().iter().map(|c| json!({
+                "name": c.name, "required": c.required, "ok": c.ok, "detail": c.detail,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn cstr(raw: &[c_char]) -> String {
+    // SAFETY: Vulkan guarantees these fixed-size name arrays are NUL-terminated.
+    unsafe { CStr::from_ptr(raw.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn load_entry() -> Result<Entry> {
+    // SAFETY: loading the system Vulkan loader; its initialisers are trusted.
+    unsafe {
+        if let Ok(path) = std::env::var("MOE_VULKAN_LIB") {
+            return Entry::load_from(path).map_err(|e| Error::Loader(e.to_string()));
+        }
+        let first = Entry::load();
+        if let Ok(e) = first {
+            return Ok(e);
+        }
+        // Package managers on macOS install the loader outside the default search path.
+        for path in [
+            "/opt/homebrew/lib/libvulkan.dylib",
+            "/usr/local/lib/libvulkan.dylib",
+        ] {
+            if std::path::Path::new(path).exists()
+                && let Ok(e) = Entry::load_from(path)
+            {
+                return Ok(e);
+            }
+        }
+        first.map_err(|e| Error::Loader(e.to_string()))
+    }
+}
+
+fn make_instance(entry: &Entry) -> Result<Instance> {
+    // SAFETY: plain query on a loaded entry.
+    let exts = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .map_err(vk_err("instance extensions"))?;
+    let portability = exts
+        .iter()
+        .any(|e| cstr(&e.extension_name) == "VK_KHR_portability_enumeration");
+    let mut names: Vec<*const c_char> = Vec::new();
+    let mut flags = vk::InstanceCreateFlags::empty();
+    if portability {
+        names.push(c"VK_KHR_portability_enumeration".as_ptr());
+        flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+    }
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"moe-vk")
+        .api_version(vk::make_api_version(0, 1, 2, 0));
+    let ci = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_extension_names(&names)
+        .flags(flags);
+    // SAFETY: `ci` and everything it points to outlive the call.
+    unsafe { entry.create_instance(&ci, None) }.map_err(vk_err("create instance"))
+}
+
+fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilities> {
+    // SAFETY: `pd` belongs to `instance`; all queries are read-only.
+    let (props, qf, mem, exts) = unsafe {
+        (
+            instance.get_physical_device_properties(pd),
+            instance.get_physical_device_queue_family_properties(pd),
+            instance.get_physical_device_memory_properties(pd),
+            instance
+                .enumerate_device_extension_properties(pd)
+                .map_err(vk_err("device extensions"))?,
+        )
+    };
+    let api = (
+        vk::api_version_major(props.api_version),
+        vk::api_version_minor(props.api_version),
+        vk::api_version_patch(props.api_version),
+    );
+    let has_ext = |name: &str| exts.iter().any(|e| cstr(&e.extension_name) == name);
+    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut maint3 = vk::PhysicalDeviceMaintenance3Properties::default();
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut base = vk::PhysicalDeviceFeatures::default();
+    if (api.0, api.1) >= (1, 2) {
+        let mut p2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut subgroup)
+            .push_next(&mut maint3)
+            .push_next(&mut driver);
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut f11)
+            .push_next(&mut f12);
+        // SAFETY: the chained structures are core in Vulkan 1.2, which the
+        // device reports; they live until the calls return.
+        unsafe {
+            instance.get_physical_device_properties2(pd, &mut p2);
+            instance.get_physical_device_features2(pd, &mut f2);
+        }
+        base = f2.features;
+    }
+    let types = &mem.memory_types[..mem.memory_type_count as usize];
+    let memory_types = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| MemoryTypeInfo {
+            index: i as u32,
+            heap: t.heap_index,
+            heap_bytes: mem.memory_heaps[t.heap_index as usize].size,
+            flags: format!("{:?}", t.property_flags),
+            host_visible: t.property_flags.contains(
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ),
+            device_local: t
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            host_cached: t
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_CACHED),
+        })
+        .collect();
+    let l = &props.limits;
+    Ok(Capabilities {
+        device_name: cstr(&props.device_name),
+        vendor_id: props.vendor_id,
+        device_id: props.device_id,
+        device_type: format!("{:?}", props.device_type),
+        api_version: api,
+        driver_version: props.driver_version,
+        driver_name: cstr(&driver.driver_name),
+        driver_info: cstr(&driver.driver_info),
+        max_storage_buffer_range: u64::from(l.max_storage_buffer_range),
+        max_memory_allocation_size: if maint3.max_memory_allocation_size == 0 {
+            1 << 30
+        } else {
+            maint3.max_memory_allocation_size
+        },
+        max_push_constants_size: l.max_push_constants_size,
+        max_work_group_count: l.max_compute_work_group_count,
+        max_work_group_size: l.max_compute_work_group_size,
+        max_work_group_invocations: l.max_compute_work_group_invocations,
+        max_shared_memory_size: l.max_compute_shared_memory_size,
+        subgroup_size: subgroup.subgroup_size,
+        storage_buffer_8bit: f12.storage_buffer8_bit_access == vk::TRUE,
+        storage_buffer_16bit: f11.storage_buffer16_bit_access == vk::TRUE,
+        shader_int8: f12.shader_int8 == vk::TRUE,
+        shader_int16: base.shader_int16 == vk::TRUE,
+        shader_float16: f12.shader_float16 == vk::TRUE,
+        shader_int64: base.shader_int64 == vk::TRUE,
+        cooperative_matrix: has_ext("VK_KHR_cooperative_matrix"),
+        shader_bfloat16: has_ext("VK_KHR_shader_bfloat16"),
+        memory_types,
+        compute_queue: qf
+            .iter()
+            .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)),
+    })
+}
+
+/// State of the host memory that matters for bandwidth-bound kernels:
+/// fragmented memory makes them slower. Linux only; `None` elsewhere.
+///
+/// Reports available memory, transparent huge page setting and the number of
+/// free blocks of at least 2 MiB (buddy order 9 and above).
+pub fn host_memory_state() -> Option<Value> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = |name: &str| {
+        meminfo
+            .lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let free_2mib_blocks = std::fs::read_to_string("/proc/buddyinfo").ok().map(|b| {
+        b.lines()
+            .map(|l| {
+                // "Node 0, zone Normal  c0 c1 ... c10": counts per order.
+                l.split_whitespace()
+                    .skip(4)
+                    .enumerate()
+                    .filter(|(order, _)| *order >= 9)
+                    .filter_map(|(order, c)| Some(c.parse::<u64>().ok()? << (order - 9)))
+                    .sum::<u64>()
+            })
+            .sum::<u64>()
+    });
+    let thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .ok()
+        .map(|s| s.trim().to_string());
+    let available = kib("MemAvailable:");
+    let warning = match (free_2mib_blocks, available) {
+        (Some(blocks), Some(avail)) if blocks * 2048 < avail / 4 => Some(
+            "less than a quarter of the available memory is free in blocks of 2 MiB: memory is fragmented, bandwidth-bound kernels may run 20 to 50 % slower",
+        ),
+        _ => None,
+    };
+    Some(json!({
+        "mem_total_kib": kib("MemTotal:"),
+        "mem_available_kib": available,
+        "free_2mib_blocks": free_2mib_blocks,
+        "transparent_hugepage": thp,
+        "warning": warning,
+    }))
+}
+
+/// Lists the capabilities of every Vulkan device without creating a logical device.
+pub fn probe() -> Result<Vec<Capabilities>> {
+    let entry = load_entry()?;
+    let instance = make_instance(&entry)?;
+    // SAFETY: instance is valid; destroyed below on every path.
+    let pds = unsafe { instance.enumerate_physical_devices() };
+    let out = pds
+        .map_err(vk_err("enumerate devices"))
+        .and_then(|pds| pds.iter().map(|pd| query_caps(&instance, *pd)).collect());
+    // SAFETY: nothing created from the instance is alive.
+    unsafe { instance.destroy_instance(None) };
+    out
+}
+
+struct Buf {
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    ptr: *mut u8,
+    size: u64,
+}
+
+/// Where a dispatch takes its workgroup counts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridSrc {
+    /// Counts fixed at recording time.
+    Fixed([u32; 3]),
+    /// Three `u32` counts read from a buffer when the dispatch executes.
+    Indirect {
+        /// Buffer holding the counts.
+        buffer: BufferId,
+        /// Byte offset of the three counts.
+        offset: u64,
+    },
+}
+
+/// One recorded command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    /// A compute dispatch.
+    Dispatch {
+        /// Pipeline to run.
+        pipeline: PipelineId,
+        /// Buffers for bindings 0..[`BINDINGS`].
+        buffers: [BufferId; BINDINGS],
+        /// Push constants.
+        pc: [u32; PC_WORDS],
+        /// Workgroup counts.
+        grid: GridSrc,
+    },
+    /// Makes earlier writes visible to later commands.
+    Barrier,
+    /// Fills a byte range of a buffer with a 32-bit value.
+    Fill {
+        /// Target buffer.
+        buffer: BufferId,
+        /// Byte offset (multiple of 4).
+        offset: u64,
+        /// Byte count (multiple of 4).
+        bytes: u64,
+        /// Value written to every word.
+        value: u32,
+    },
+    /// Copies a byte range between buffers on the device.
+    Copy {
+        /// Source buffer.
+        src: BufferId,
+        /// Source byte offset.
+        src_offset: u64,
+        /// Destination buffer.
+        dst: BufferId,
+        /// Destination byte offset.
+        dst_offset: u64,
+        /// Byte count.
+        bytes: u64,
+    },
+}
+
+/// A sequence of submissions recorded once and replayed any number of times.
+#[derive(Debug)]
+pub struct Recorded {
+    cbs: Vec<vk::CommandBuffer>,
+    fences: Vec<vk::Fence>,
+    dispatches: Vec<u32>,
+    buffers: Vec<BufferId>,
+}
+
+impl Recorded {
+    /// Number of submissions one replay makes.
+    pub fn submissions(&self) -> usize {
+        self.cbs.len()
+    }
+
+    /// Number of dispatch commands recorded over all submissions.
+    pub fn dispatches(&self) -> u32 {
+        self.dispatches.iter().sum()
+    }
+}
+
+/// How [`Gpu::run`] waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    /// Submit and wait one submission at a time; every duration is measured.
+    Measured,
+    /// Submit everything, wait once; only the total is measured (hot path).
+    Batched,
+}
+
+/// A logical device with one compute queue.
+///
+/// All methods that change state take `&mut self`; the device may be moved
+/// to another thread but is used by one thread at a time.
+pub struct Gpu {
+    _entry: Entry,
+    instance: Instance,
+    device: Device,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    dsl: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    dpool: vk::DescriptorPool,
+    pcache: vk::PipelineCache,
+    caps: Capabilities,
+    cfg: DeviceConfig,
+    mem_type: u32,
+    fallback_type: Option<u32>,
+    io_type: Option<u32>,
+    fallbacks: u32,
+    bufs: Vec<Option<Buf>>,
+    pipes: Vec<vk::Pipeline>,
+    pipe_keys: HashMap<String, PipelineId>,
+    sets: HashMap<[BufferId; BINDINGS], vk::DescriptorSet>,
+    /// Counters over everything this device ran.
+    pub counters: Counters,
+}
+
+// SAFETY: every Vulkan object in here is owned by this value and only reached
+// through it; Vulkan allows using objects from any thread as long as access
+// is externally synchronised, which `&mut self` guarantees. The raw pointers
+// are host mappings of memory owned by this value.
+unsafe impl Send for Gpu {}
+
+const MAX_SETS: u32 = 4096;
+
+impl Gpu {
+    /// Opens the device chosen by `cfg` and checks the required capabilities.
+    pub fn new(cfg: DeviceConfig) -> Result<Gpu> {
+        let entry = load_entry()?;
+        let instance = make_instance(&entry)?;
+        match Self::open(&instance, &cfg) {
+            Ok(parts) => {
+                let (
+                    device,
+                    queue,
+                    pool,
+                    dsl,
+                    layout,
+                    dpool,
+                    pcache,
+                    caps,
+                    mem_type,
+                    fallback,
+                    io_type,
+                ) = parts;
+                Ok(Gpu {
+                    _entry: entry,
+                    instance,
+                    device,
+                    queue,
+                    pool,
+                    dsl,
+                    layout,
+                    dpool,
+                    pcache,
+                    caps,
+                    cfg,
+                    mem_type,
+                    fallback_type: fallback,
+                    io_type,
+                    fallbacks: 0,
+                    bufs: Vec::new(),
+                    pipes: Vec::new(),
+                    pipe_keys: HashMap::new(),
+                    sets: HashMap::new(),
+                    counters: Counters::default(),
+                })
+            }
+            Err(e) => {
+                // SAFETY: no logical device exists on this path.
+                unsafe { instance.destroy_instance(None) };
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn open(
+        instance: &Instance,
+        cfg: &DeviceConfig,
+    ) -> Result<(
+        Device,
+        vk::Queue,
+        vk::CommandPool,
+        vk::DescriptorSetLayout,
+        vk::PipelineLayout,
+        vk::DescriptorPool,
+        vk::PipelineCache,
+        Capabilities,
+        u32,
+        Option<u32>,
+        Option<u32>,
+    )> {
+        // SAFETY: instance is valid.
+        let pds = unsafe { instance.enumerate_physical_devices() }
+            .map_err(vk_err("enumerate devices"))?;
+        if pds.is_empty() {
+            return Err(Error::NoDevice(
+                "the loader lists no physical device".into(),
+            ));
+        }
+        let pd = match cfg.device_index {
+            Some(i) => *pds
+                .get(i)
+                .ok_or_else(|| Error::NoDevice(format!("no device with index {i}")))?,
+            None => pds
+                .iter()
+                .copied()
+                .find(|pd| {
+                    // SAFETY: handle from the enumeration above.
+                    unsafe { instance.get_physical_device_properties(*pd) }.device_type
+                        != vk::PhysicalDeviceType::CPU
+                })
+                .unwrap_or(pds[0]),
+        };
+        let caps = query_caps(instance, pd)?;
+        let missing = caps.missing_required();
+        if !missing.is_empty() {
+            return Err(Error::Missing(missing.join("; ")));
+        }
+        // SAFETY: read-only queries on a valid physical device.
+        let (qf, mem, dev_exts) = unsafe {
+            (
+                instance.get_physical_device_queue_family_properties(pd),
+                instance.get_physical_device_memory_properties(pd),
+                instance
+                    .enumerate_device_extension_properties(pd)
+                    .map_err(vk_err("device extensions"))?,
+            )
+        };
+        let compute =
+            |q: &vk::QueueFamilyProperties| q.queue_flags.contains(vk::QueueFlags::COMPUTE);
+        let dedicated = qf
+            .iter()
+            .position(|q| compute(q) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS));
+        let qfi = match (cfg.dedicated_compute_queue, dedicated) {
+            (true, Some(i)) => i,
+            _ => qf
+                .iter()
+                .position(compute)
+                .ok_or_else(|| Error::NoDevice("no compute queue".into()))?,
+        } as u32;
+
+        let types = &mem.memory_types[..mem.memory_type_count as usize];
+        let heap_size = |t: &vk::MemoryType| mem.memory_heaps[t.heap_index as usize].size;
+        // Types with AMD's uncached flags bypass the GPU caches and are never
+        // chosen; of several equal types the first wins.
+        let usable = |t: &vk::MemoryType| {
+            let f = t.property_flags;
+            // Coherent: host writes and reads need no explicit flush.
+            f.contains(
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ) && !f.intersects(
+                vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD
+                    | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD,
+            )
+        };
+        let want_local = cfg.memory == MemoryPreference::DeviceLocal;
+        let pick = |local_first: bool| {
+            types
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| usable(t))
+                .max_by_key(|(i, t)| {
+                    let f = t.property_flags;
+                    let local = f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+                    let cached = f.contains(vk::MemoryPropertyFlags::HOST_CACHED);
+                    (
+                        local == local_first,
+                        cached,
+                        heap_size(t),
+                        std::cmp::Reverse(*i),
+                    )
+                })
+                .map(|(i, _)| i as u32)
+        };
+        let mem_type =
+            pick(want_local).ok_or_else(|| Error::Missing("no host-visible memory type".into()))?;
+        let fallback = pick(!want_local).filter(|f| *f != mem_type);
+        let io_type = types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                usable(t)
+                    && t.property_flags
+                        .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+            })
+            .max_by_key(|(i, t)| (heap_size(t), std::cmp::Reverse(*i)))
+            .map(|(i, _)| i as u32);
+
+        let mut ext_names: Vec<*const c_char> = Vec::new();
+        if dev_exts
+            .iter()
+            .any(|e| cstr(&e.extension_name) == "VK_KHR_portability_subset")
+        {
+            ext_names.push(c"VK_KHR_portability_subset".as_ptr());
+        }
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(qfi)
+            .queue_priorities(&prio)];
+        let dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&qci)
+            .enabled_extension_names(&ext_names);
+        let cache_data = cfg
+            .pipeline_cache_file
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default();
+        // SAFETY: create-info structures outlive the calls; on an error the
+        // device (and with it every object created from it) is destroyed.
+        unsafe {
+            let device = instance
+                .create_device(pd, &dci, None)
+                .map_err(vk_err("create device"))?;
+            let build = || -> Result<_> {
+                let queue = device.get_device_queue(qfi, 0);
+                let pool = device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(qfi)
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                        None,
+                    )
+                    .map_err(vk_err("command pool"))?;
+                let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..BINDINGS as u32)
+                    .map(|i| {
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(i)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .descriptor_count(1)
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    })
+                    .collect();
+                let dsl = device
+                    .create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                        None,
+                    )
+                    .map_err(vk_err("set layout"))?;
+                let pcr = [vk::PushConstantRange::default()
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    .offset(0)
+                    .size((PC_WORDS * 4) as u32)];
+                let dsls = [dsl];
+                let layout = device
+                    .create_pipeline_layout(
+                        &vk::PipelineLayoutCreateInfo::default()
+                            .set_layouts(&dsls)
+                            .push_constant_ranges(&pcr),
+                        None,
+                    )
+                    .map_err(vk_err("pipeline layout"))?;
+                let sizes = [vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(BINDINGS as u32 * MAX_SETS)];
+                let dpool = device
+                    .create_descriptor_pool(
+                        &vk::DescriptorPoolCreateInfo::default()
+                            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                            .max_sets(MAX_SETS)
+                            .pool_sizes(&sizes),
+                        None,
+                    )
+                    .map_err(vk_err("descriptor pool"))?;
+                let pcache = match device.create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&cache_data),
+                    None,
+                ) {
+                    Ok(c) => c,
+                    // Stale or foreign cache data: start empty.
+                    Err(_) => device
+                        .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                        .map_err(vk_err("pipeline cache"))?,
+                };
+                Ok((queue, pool, dsl, layout, dpool, pcache))
+            };
+            match build() {
+                Ok((queue, pool, dsl, layout, dpool, pcache)) => Ok((
+                    device, queue, pool, dsl, layout, dpool, pcache, caps, mem_type, fallback,
+                    io_type,
+                )),
+                Err(e) => {
+                    device.destroy_device(None);
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Capabilities of the opened device.
+    pub fn caps(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    /// The configuration this device was opened with.
+    pub fn config(&self) -> &DeviceConfig {
+        &self.cfg
+    }
+
+    /// Memory type indices in use: for weights and device-side work, the
+    /// fallback when an allocation there fails, and for host-exchanged data.
+    pub fn memory_types_used(&self) -> (u32, Option<u32>, Option<u32>) {
+        let io = self.io_type.filter(|_| self.cfg.io_host_cached);
+        (self.mem_type, self.fallback_type, io)
+    }
+
+    /// Number of buffers that had to use the fallback memory type.
+    pub fn fallback_allocations(&self) -> u32 {
+        self.fallbacks
+    }
+
+    /// Changes the per-submission limits (seconds).
+    pub fn set_limits(&mut self, budget_s: f64, abort_s: f64) {
+        self.cfg.budget_s = budget_s;
+        self.cfg.abort_s = abort_s;
+    }
+
+    fn buf(&self, b: BufferId) -> Result<&Buf> {
+        self.bufs
+            .get(b.0 as usize)
+            .and_then(|x| x.as_ref())
+            .ok_or_else(|| Error::Range(format!("invalid buffer {}", b.0)))
+    }
+
+    /// Size of a buffer in bytes.
+    pub fn buffer_bytes(&self, b: BufferId) -> Result<u64> {
+        Ok(self.buf(b)?.size)
+    }
+
+    /// Creates a zero-initialised, host-visible storage buffer in the
+    /// memory type chosen for weights and device-side work.
+    pub fn create_buffer(&mut self, bytes: u64) -> Result<BufferId> {
+        self.alloc(bytes, true, false)
+    }
+
+    /// Like [`Gpu::create_buffer`], but the host does not touch the pages:
+    /// the content is undefined until something is uploaded. For arena chunks,
+    /// so that the CPU never writes pages the device will read at full rate.
+    pub fn create_buffer_uninit(&mut self, bytes: u64) -> Result<BufferId> {
+        self.alloc(bytes, false, false)
+    }
+
+    /// Creates a zero-initialised buffer for data the host exchanges with the
+    /// device every pass (see [`DeviceConfig::io_host_cached`]).
+    pub fn create_io_buffer(&mut self, bytes: u64) -> Result<BufferId> {
+        self.alloc(bytes, true, true)
+    }
+
+    fn alloc(&mut self, bytes: u64, zero: bool, io: bool) -> Result<BufferId> {
+        let size = bytes.max(16).next_multiple_of(16);
+        if size > self.caps.max_buffer_bytes() {
+            return Err(Error::Range(format!(
+                "buffer of {size} bytes exceeds the device limit {}",
+                self.caps.max_buffer_bytes()
+            )));
+        }
+        // SAFETY: standard buffer creation; every handle is checked before use
+        // and released again on the error paths.
+        let vb = unsafe {
+            let buf = self
+                .device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(size)
+                        .usage(
+                            vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::TRANSFER_SRC
+                                | vk::BufferUsageFlags::TRANSFER_DST
+                                | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .map_err(vk_err("create buffer"))?;
+            let req = self.device.get_buffer_memory_requirements(buf);
+            let mut mem = Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+            if let (true, true, Some(t)) = (io, self.cfg.io_host_cached, self.io_type)
+                && req.memory_type_bits & (1 << t) != 0
+            {
+                mem = self.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(t),
+                    None,
+                );
+            }
+            if mem.is_err() && req.memory_type_bits & (1 << self.mem_type) != 0 {
+                mem = self.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(self.mem_type),
+                    None,
+                );
+            }
+            if let (Err(_), Some(fb)) = (&mem, self.fallback_type)
+                && req.memory_type_bits & (1 << fb) != 0
+            {
+                mem = self.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(fb),
+                    None,
+                );
+                if mem.is_ok() {
+                    self.fallbacks += 1;
+                }
+            }
+            let mem = match mem {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_buffer(buf, None);
+                    return Err(vk_err("allocate buffer memory")(e));
+                }
+            };
+            let bound = self.device.bind_buffer_memory(buf, mem, 0);
+            let mapped =
+                self.device
+                    .map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty());
+            match (bound, mapped) {
+                (Ok(()), Ok(p)) => {
+                    let ptr = p.cast::<u8>();
+                    if zero {
+                        // Fresh memory has undefined content; work buffers rely on zeros.
+                        std::ptr::write_bytes(ptr, 0, size as usize);
+                    }
+                    Buf {
+                        buf,
+                        mem,
+                        ptr,
+                        size,
+                    }
+                }
+                (b, m) => {
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                    return Err(vk_err("bind or map buffer")(
+                        b.err().or(m.err()).unwrap_or(vk::Result::ERROR_UNKNOWN),
+                    ));
+                }
+            }
+        };
+        self.bufs.push(Some(vb));
+        Ok(BufferId(self.bufs.len() as u32 - 1))
+    }
+
+    /// Destroys a buffer. Recorded sequences that use it become unusable.
+    pub fn destroy_buffer(&mut self, b: BufferId) {
+        let stale: Vec<[BufferId; BINDINGS]> = self
+            .sets
+            .keys()
+            .filter(|k| k.contains(&b))
+            .copied()
+            .collect();
+        // SAFETY: every run waits for its fences, so nothing is pending that
+        // could still reference the sets or the buffer.
+        unsafe {
+            for k in stale {
+                if let Some(set) = self.sets.remove(&k) {
+                    let _ = self.device.free_descriptor_sets(self.dpool, &[set]);
+                }
+            }
+            if let Some(vb) = self.bufs.get_mut(b.0 as usize).and_then(Option::take) {
+                self.device.unmap_memory(vb.mem);
+                self.device.destroy_buffer(vb.buf, None);
+                self.device.free_memory(vb.mem, None);
+            }
+        }
+    }
+
+    /// Writes bytes into a buffer through the host mapping.
+    pub fn write_bytes(&mut self, b: BufferId, offset: u64, data: &[u8]) -> Result<()> {
+        let vb = self.buf(b)?;
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > vb.size)
+        {
+            return Err(Error::Range(format!(
+                "write of {} bytes at {offset} into buffer of {}",
+                data.len(),
+                vb.size
+            )));
+        }
+        // SAFETY: range checked above; the mapping covers the whole buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), vb.ptr.add(offset as usize), data.len())
+        };
+        Ok(())
+    }
+
+    /// Reads bytes from a buffer through the host mapping.
+    pub fn read_bytes(&self, b: BufferId, offset: u64, out: &mut [u8]) -> Result<()> {
+        let vb = self.buf(b)?;
+        if offset
+            .checked_add(out.len() as u64)
+            .is_none_or(|end| end > vb.size)
+        {
+            return Err(Error::Range(format!(
+                "read of {} bytes at {offset} from buffer of {}",
+                out.len(),
+                vb.size
+            )));
+        }
+        // SAFETY: range checked above; the mapping covers the whole buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(vb.ptr.add(offset as usize), out.as_mut_ptr(), out.len())
+        };
+        Ok(())
+    }
+
+    /// Writes 32-bit words at a word offset.
+    pub fn write_u32(&mut self, b: BufferId, word: u64, data: &[u32]) -> Result<()> {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.write_bytes(b, word * 4, &bytes)
+    }
+
+    /// Reads 32-bit words at a word offset.
+    pub fn read_u32(&self, b: BufferId, word: u64, count: usize) -> Result<Vec<u32>> {
+        let mut bytes = vec![0u8; count * 4];
+        self.read_bytes(b, word * 4, &mut bytes)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// Writes floats at a word offset.
+    pub fn write_f32(&mut self, b: BufferId, word: u64, data: &[f32]) -> Result<()> {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.write_bytes(b, word * 4, &bytes)
+    }
+
+    /// Reads floats at a word offset.
+    pub fn read_f32(&self, b: BufferId, word: u64, count: usize) -> Result<Vec<f32>> {
+        Ok(self
+            .read_u32(b, word, count)?
+            .into_iter()
+            .map(f32::from_bits)
+            .collect())
+    }
+
+    /// Returns the pipeline for `key`, creating it from `spirv` on first use.
+    /// The key must identify the SPIR-V uniquely.
+    pub fn pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
+        if let Some(id) = self.pipe_keys.get(key) {
+            return Ok(*id);
+        }
+        // SAFETY: `spirv` is a complete SPIR-V module produced by the kernel
+        // compiler; module and create-info live until the calls return.
+        let pipe = unsafe {
+            let module = self
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None)
+                .map_err(vk_err("shader module"))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(self.layout)];
+            let r = self.device.create_compute_pipelines(self.pcache, &ci, None);
+            self.device.destroy_shader_module(module, None);
+            r.map_err(|(_, e)| vk_err("create compute pipeline")(e))?[0]
+        };
+        self.pipes.push(pipe);
+        let id = PipelineId(self.pipes.len() as u32 - 1);
+        self.pipe_keys.insert(key.to_string(), id);
+        Ok(id)
+    }
+
+    /// Number of pipelines created so far.
+    pub fn pipeline_count(&self) -> usize {
+        self.pipes.len()
+    }
+
+    /// Writes the Vulkan pipeline cache to the configured file, if any.
+    pub fn save_pipeline_cache(&self) -> Result<usize> {
+        let Some(path) = &self.cfg.pipeline_cache_file else {
+            return Ok(0);
+        };
+        // SAFETY: the cache is a live object of this device.
+        let data = unsafe { self.device.get_pipeline_cache_data(self.pcache) }
+            .map_err(vk_err("pipeline cache data"))?;
+        std::fs::write(path, &data).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(data.len())
+    }
+
+    fn set_for(&mut self, bufs: [BufferId; BINDINGS]) -> Result<vk::DescriptorSet> {
+        if let Some(s) = self.sets.get(&bufs) {
+            return Ok(*s);
+        }
+        let dsls = [self.dsl];
+        let mut infos = [[vk::DescriptorBufferInfo::default()]; BINDINGS];
+        for (i, b) in bufs.iter().enumerate() {
+            infos[i] = [vk::DescriptorBufferInfo::default()
+                .buffer(self.buf(*b)?.buf)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)];
+        }
+        // SAFETY: pool, layout and buffers are live objects of this device.
+        let set = unsafe {
+            let set = self
+                .device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.dpool)
+                        .set_layouts(&dsls),
+                )
+                .map_err(vk_err("allocate descriptor set"))?[0];
+            let writes: Vec<vk::WriteDescriptorSet> = (0..BINDINGS)
+                .map(|i| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&infos[i])
+                })
+                .collect();
+            self.device.update_descriptor_sets(&writes, &[]);
+            set
+        };
+        self.sets.insert(bufs, set);
+        Ok(set)
+    }
+
+    /// Records one command buffer per submission. Nothing is executed.
+    pub fn record(&mut self, submissions: &[Vec<Cmd>]) -> Result<Recorded> {
+        let mut rec = Recorded {
+            cbs: Vec::new(),
+            fences: Vec::new(),
+            dispatches: Vec::new(),
+            buffers: Vec::new(),
+        };
+        let r = self.record_into(submissions, &mut rec);
+        if let Err(e) = r {
+            self.free_recorded(rec);
+            return Err(e);
+        }
+        Ok(rec)
+    }
+
+    fn record_into(&mut self, submissions: &[Vec<Cmd>], rec: &mut Recorded) -> Result<()> {
+        if submissions.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: the pool is a live object of this device.
+        rec.cbs = unsafe {
+            self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(submissions.len() as u32),
+            )
+        }
+        .map_err(vk_err("allocate command buffers"))?;
+        for (cmds, cb) in submissions.iter().zip(rec.cbs.clone()) {
+            // SAFETY: plain object creation.
+            let fence = unsafe {
+                self.device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            }
+            .map_err(vk_err("create fence"))?;
+            rec.fences.push(fence);
+            // SAFETY: `cb` was just allocated and is in the initial state.
+            unsafe {
+                self.device
+                    .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+            }
+            .map_err(vk_err("begin command buffer"))?;
+            let mut n = 0u32;
+            for cmd in cmds {
+                match cmd {
+                    Cmd::Dispatch {
+                        pipeline,
+                        buffers,
+                        pc,
+                        grid,
+                    } => {
+                        let pipe = *self.pipes.get(pipeline.0 as usize).ok_or_else(|| {
+                            Error::Range(format!("invalid pipeline {}", pipeline.0))
+                        })?;
+                        let set = self.set_for(*buffers)?;
+                        rec.buffers.extend_from_slice(buffers);
+                        let mut bytes = [0u8; PC_WORDS * 4];
+                        for (i, p) in pc.iter().enumerate() {
+                            bytes[i * 4..i * 4 + 4].copy_from_slice(&p.to_ne_bytes());
+                        }
+                        let indirect = match grid {
+                            GridSrc::Fixed(_) => None,
+                            GridSrc::Indirect { buffer, offset } => {
+                                rec.buffers.push(*buffer);
+                                Some((self.buf(*buffer)?.buf, *offset))
+                            }
+                        };
+                        // SAFETY: recording into our own command buffer with live objects.
+                        unsafe {
+                            self.device
+                                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                            self.device.cmd_bind_descriptor_sets(
+                                cb,
+                                vk::PipelineBindPoint::COMPUTE,
+                                self.layout,
+                                0,
+                                &[set],
+                                &[],
+                            );
+                            self.device.cmd_push_constants(
+                                cb,
+                                self.layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                &bytes,
+                            );
+                            match (grid, indirect) {
+                                (GridSrc::Fixed(g), _) => {
+                                    self.device.cmd_dispatch(cb, g[0], g[1], g[2]);
+                                }
+                                (_, Some((buf, offset))) => {
+                                    self.device.cmd_dispatch_indirect(cb, buf, offset);
+                                }
+                                _ => {}
+                            }
+                        }
+                        n += 1;
+                    }
+                    Cmd::Barrier => {
+                        let mb = [vk::MemoryBarrier::default()
+                            .src_access_mask(
+                                vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                            )
+                            .dst_access_mask(
+                                vk::AccessFlags::SHADER_READ
+                                    | vk::AccessFlags::SHADER_WRITE
+                                    | vk::AccessFlags::TRANSFER_READ
+                                    | vk::AccessFlags::TRANSFER_WRITE,
+                            )];
+                        // SAFETY: recording into our own command buffer.
+                        unsafe {
+                            self.device.cmd_pipeline_barrier(
+                                cb,
+                                vk::PipelineStageFlags::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &mb,
+                                &[],
+                                &[],
+                            );
+                        }
+                    }
+                    Cmd::Fill {
+                        buffer,
+                        offset,
+                        bytes,
+                        value,
+                    } => {
+                        let vb = self.buf(*buffer)?;
+                        if offset % 4 != 0 || bytes % 4 != 0 || offset + bytes > vb.size {
+                            return Err(Error::Range("fill range".into()));
+                        }
+                        rec.buffers.push(*buffer);
+                        // SAFETY: range checked; buffer has TRANSFER_DST usage.
+                        unsafe {
+                            self.device
+                                .cmd_fill_buffer(cb, vb.buf, *offset, *bytes, *value)
+                        };
+                    }
+                    Cmd::Copy {
+                        src,
+                        src_offset,
+                        dst,
+                        dst_offset,
+                        bytes,
+                    } => {
+                        let (s, d) = (self.buf(*src)?, self.buf(*dst)?);
+                        if src_offset + bytes > s.size || dst_offset + bytes > d.size || src == dst
+                        {
+                            return Err(Error::Range("copy range".into()));
+                        }
+                        rec.buffers.extend_from_slice(&[*src, *dst]);
+                        let region = [vk::BufferCopy::default()
+                            .src_offset(*src_offset)
+                            .dst_offset(*dst_offset)
+                            .size(*bytes)];
+                        // SAFETY: ranges checked; usages allow transfer.
+                        unsafe { self.device.cmd_copy_buffer(cb, s.buf, d.buf, &region) };
+                    }
+                }
+            }
+            // SAFETY: `cb` is in the recording state.
+            unsafe { self.device.end_command_buffer(cb) }.map_err(vk_err("end command buffer"))?;
+            rec.dispatches.push(n);
+        }
+        rec.buffers.sort_by_key(|b| b.0);
+        rec.buffers.dedup();
+        Ok(())
+    }
+
+    /// Releases a recorded sequence.
+    pub fn free_recorded(&mut self, rec: Recorded) {
+        // SAFETY: `run` always waits for completion, so nothing is pending.
+        unsafe {
+            for f in rec.fences {
+                self.device.destroy_fence(f, None);
+            }
+            if !rec.cbs.is_empty() {
+                self.device.free_command_buffers(self.pool, &rec.cbs);
+            }
+        }
+    }
+
+    /// Replays a recorded sequence and waits until it is complete.
+    ///
+    /// The time measurement is host wall clock around submit and fence wait;
+    /// it adds no commands to the sequence. A submission that exceeds the
+    /// abort limit ends the run with [`Error::SafetyStop`] (in
+    /// [`RunMode::Measured`] the remaining submissions are not sent).
+    pub fn run(&mut self, rec: &Recorded, mode: RunMode) -> Result<PassStats> {
+        for b in &rec.buffers {
+            self.buf(*b)?;
+        }
+        let mut stats = PassStats {
+            submissions: rec.cbs.len() as u32,
+            dispatches: rec.dispatches(),
+            ..PassStats::default()
+        };
+        let start = Instant::now();
+        const WAIT_NS: u64 = 120_000_000_000;
+        // SAFETY: command buffers are fully recorded and not pending (the
+        // previous run waited for all fences and reset them).
+        unsafe {
+            match mode {
+                RunMode::Measured => {
+                    for (cb, fence) in rec.cbs.iter().zip(&rec.fences) {
+                        let cbs = [*cb];
+                        let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                        let t = Instant::now();
+                        self.device
+                            .queue_submit(self.queue, &si, *fence)
+                            .map_err(vk_err("queue submit"))?;
+                        self.device
+                            .wait_for_fences(&[*fence], true, WAIT_NS)
+                            .map_err(vk_err("wait for fence"))?;
+                        let s = t.elapsed().as_secs_f64();
+                        self.device
+                            .reset_fences(&[*fence])
+                            .map_err(vk_err("reset fence"))?;
+                        stats.seconds.push(s);
+                        if s > self.cfg.abort_s {
+                            stats.finish(start.elapsed().as_secs_f64(), self.cfg.budget_s);
+                            self.counters.add_pass(&stats);
+                            return Err(Error::SafetyStop {
+                                seconds: s,
+                                limit: self.cfg.abort_s,
+                            });
+                        }
+                    }
+                }
+                RunMode::Batched => {
+                    for (cb, fence) in rec.cbs.iter().zip(&rec.fences) {
+                        let cbs = [*cb];
+                        let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                        self.device
+                            .queue_submit(self.queue, &si, *fence)
+                            .map_err(vk_err("queue submit"))?;
+                    }
+                    if !rec.fences.is_empty() {
+                        self.device
+                            .wait_for_fences(&rec.fences, true, WAIT_NS)
+                            .map_err(vk_err("wait for fences"))?;
+                        self.device
+                            .reset_fences(&rec.fences)
+                            .map_err(vk_err("reset fences"))?;
+                    }
+                }
+            }
+        }
+        stats.finish(start.elapsed().as_secs_f64(), self.cfg.budget_s);
+        self.counters.add_pass(&stats);
+        // Batched mode cannot see single submissions; the average is the
+        // weakest statement that still catches a sequence planned far too long.
+        let average = stats.total_s / f64::from(stats.submissions.max(1));
+        if mode == RunMode::Batched && average > self.cfg.abort_s {
+            return Err(Error::SafetyStop {
+                seconds: average,
+                limit: self.cfg.abort_s,
+            });
+        }
+        Ok(stats)
+    }
+
+    /// Records, runs once (measured) and frees a command list.
+    pub fn run_once(&mut self, submissions: &[Vec<Cmd>]) -> Result<PassStats> {
+        let rec = self.record(submissions)?;
+        let r = self.run(&rec, RunMode::Measured);
+        self.free_recorded(rec);
+        r
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: orderly teardown of objects this struct owns; the device is
+        // idle after wait_idle.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for vb in self.bufs.drain(..).flatten() {
+                self.device.unmap_memory(vb.mem);
+                self.device.destroy_buffer(vb.buf, None);
+                self.device.free_memory(vb.mem, None);
+            }
+            for p in self.pipes.drain(..) {
+                self.device.destroy_pipeline(p, None);
+            }
+            self.device.destroy_pipeline_cache(self.pcache, None);
+            self.device.destroy_descriptor_pool(self.dpool, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_set_layout(self.dsl, None);
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

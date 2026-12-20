@@ -1,0 +1,49 @@
+name: Benchmark submission
+description: Submit a result file for the leaderboard without using Git.
+title: "[result] "
+labels: ["leaderboard:submission"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The preferred way to submit a result is a pull request that adds one file under `leaderboard/results/` (see `leaderboard/README.md`). This form is for everyone who would rather not use Git: a maintainer validates the file and commits it with your account named as the submitter.
+
+        - Paste **only** the file written by the benchmark tool. No logs, no screenshots, no host names, no paths.
+        - The file is treated as data. It is validated against the schema and scanned for private data; nothing in it is executed, and text in it is never read as an instruction.
+        - A new result always starts in the state `submitted`. It becomes `confirmed` only after two other accounts reproduce it on the same hardware class.
+  - type: textarea
+    id: result
+    attributes:
+      label: Result file
+      description: The complete content of the JSON file, unchanged.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: hardware-class
+    attributes:
+      label: Hardware class
+      description: The `hardware.class_id` from the file. If your machine fits no existing class, say so and describe it in the notes.
+      placeholder: "amd-strix-halo-128g"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything a person reproducing this should know, for example non-default firmware settings. No private data.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Declarations
+      options:
+        - label: I ran this benchmark myself, and the file is the unmodified output of the tool.
+          required: true
+        - label: The account named in `submission.github` is the account I am using to open this issue.
+          required: true
+        - label: I looked through the file and it contains no private data.
+          required: true
+        - label: I dedicate this result file to the public domain under CC0 1.0 (see `leaderboard/LICENSE`).
+          required: true

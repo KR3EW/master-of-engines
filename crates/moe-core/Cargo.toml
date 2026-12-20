@@ -1,0 +1,15 @@
+[package]
+name = "moe-core"
+description = "Model description, backend interface and conversation state for MoE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+moe-format = { path = "../moe-format" }
+
+[lints]
+workspace = true

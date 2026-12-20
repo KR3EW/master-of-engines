@@ -1,0 +1,79 @@
+{
+  "name": "fast-v0",
+  "description": "First proposal for the fast tier: 4 to 8 bits per tensor class, routed experts unchanged. Deviation from `exact` not yet measured.",
+  "scale_search": "mse",
+  "rules": [
+    {
+      "select": {
+        "class": "routed-expert"
+      },
+      "format": "keep"
+    },
+    {
+      "select": {
+        "class": "embedding"
+      },
+      "format": "keep"
+    },
+    {
+      "select": {
+        "class": "gdp-input"
+      },
+      "format": "int4"
+    },
+    {
+      "select": {
+        "class": "dense-ffn"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "class": "shared-expert"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "class": "latent-projection"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "class": "gdp-output"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "attention"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "output-head"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "router"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "indexer"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "mtp-linear"
+      },
+      "format": "int8"
+    }
+  ]
+}

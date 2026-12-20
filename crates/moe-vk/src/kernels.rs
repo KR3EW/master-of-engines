@@ -1,0 +1,79 @@
+//! Kernel cache: from a [`KernelKey`] to a ready pipeline.
+
+use crate::compile::Compiler;
+use crate::device::{Gpu, PipelineId};
+use crate::error::Result;
+use crate::kernelgen::KernelKey;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Generates, translates and caches kernels for one device.
+///
+/// Every kernel is unique per key: asking twice for the same key returns the
+/// same pipeline without generating or translating anything.
+#[derive(Debug)]
+pub struct Kernels {
+    /// The GLSL translator with its SPIR-V cache.
+    pub compiler: Compiler,
+    ids: HashMap<KernelKey, PipelineId>,
+}
+
+impl Kernels {
+    /// Creates an empty cache; `cache_dir` enables the SPIR-V disk cache.
+    pub fn new(cache_dir: Option<PathBuf>) -> Kernels {
+        Kernels {
+            compiler: Compiler::new(cache_dir),
+            ids: HashMap::new(),
+        }
+    }
+
+    /// Returns the pipeline of `key`, building it on first use.
+    pub fn pipeline(&mut self, gpu: &mut Gpu, key: &KernelKey) -> Result<PipelineId> {
+        if let Some(id) = self.ids.get(key) {
+            return Ok(*id);
+        }
+        let glsl = key.glsl()?;
+        let spirv = self.compiler.spirv(&glsl)?;
+        let id = gpu.pipeline(&key.id(), &spirv)?;
+        self.ids.insert(*key, id);
+        Ok(id)
+    }
+
+    /// Number of distinct kernels built so far.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether no kernel has been built yet.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
+/// Device values the planner estimates durations from. They are measured
+/// values of a device, never constants of the engine; the defaults are
+/// deliberately pessimistic so that an unmeasured device gets short
+/// submissions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostModel {
+    /// Weight bytes a kernel reads per second.
+    pub weight_bytes_per_s: f64,
+    /// Fixed cost of one dispatch in seconds.
+    pub seconds_per_dispatch: f64,
+}
+
+impl Default for CostModel {
+    fn default() -> Self {
+        CostModel {
+            weight_bytes_per_s: 10e9,
+            seconds_per_dispatch: 20e-6,
+        }
+    }
+}
+
+impl CostModel {
+    /// Estimated seconds to read `bytes` of weights.
+    pub fn seconds(&self, bytes: u64) -> f64 {
+        bytes as f64 / self.weight_bytes_per_s
+    }
+}

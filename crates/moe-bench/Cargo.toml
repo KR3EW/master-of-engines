@@ -1,0 +1,28 @@
+[package]
+name = "moe-bench"
+description = "Benchmark tool for any OpenAI-compatible endpoint, writes leaderboard result files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "moe_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moe-bench"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+ureq = { version = "3", default-features = false }
+
+[lints]
+workspace = true

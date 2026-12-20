@@ -1,0 +1,57 @@
+name: Idea or feature request
+description: Propose a feature, a technique, a model or a hardware target.
+title: "[idea] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ideas are welcome, especially ones that make token generation faster on real hardware.
+
+        - **Describe the technique, do not paste code from other engines.** MoE is written from scratch (clean-room policy, see CONTRIBUTING.md). Links to papers, specifications and public documentation are perfect.
+        - If you want to implement something yourself, say so here first. Code contributions are discussed in an issue before a pull request is opened.
+        - Open-ended questions fit better in Discussions.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What should be possible that is not possible today?
+      description: The goal, in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: How could it work? Describe the idea or technique. No source code from other projects.
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Speed technique
+        - Model support
+        - Hardware or backend support
+        - Server or API
+        - Benchmark or leaderboard
+        - Documentation
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence and references
+      description: Papers, specifications, public measurements. For speed claims, numbers and how they were measured.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: This issue contains no code copied or translated from another inference engine or library.
+          required: true
+        - label: This issue contains no private data (host names, addresses, user names, paths, tokens).
+          required: true
