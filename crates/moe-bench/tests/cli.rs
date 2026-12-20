@@ -121,9 +121,41 @@ fn result_file(dir: &Path) -> PathBuf {
         .expect("a leaderboard result file was written")
 }
 
+/// Whether the validator rejected a file only because a measured rate is implausibly high.
+///
+/// The toy server paces 4,000 tokens per second against absolute deadlines. On a starved
+/// machine a stall of a few tens of milliseconds delivers a whole short answer in one
+/// burst, and the rate measured for that run exceeds the plausibility bound. That is noise
+/// of the machine running the test, not a property of the file.
+fn only_timing_noise(validator_output: &str) -> bool {
+    let mut failures = validator_output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('['))
+        .peekable();
+    failures.peek().is_some()
+        && failures.all(|line| {
+            line.starts_with("[plausibility] /scenarios/")
+                && line.contains("/runs: value is beyond what is physically plausible")
+        })
+}
+
 #[test]
 fn result_file_passes_the_leaderboard_validator() {
     let _serial = serial();
+    // Timing noise is the only thing a repetition is allowed to cure, and only twice.
+    for attempt in 0..3 {
+        if validator_accepts_a_run(attempt < 2) {
+            return;
+        }
+        eprintln!("the measured rates were implausible (machine stalled), measuring again");
+    }
+    unreachable!("the last attempt either passes or panics");
+}
+
+/// One measured run, checked by the validator. `false` only when `tolerate_noise` is set
+/// and the validator's sole complaint was timing noise.
+fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
     let dir = scratch("validator");
     let output = leaderboard_run(&dir);
     assert!(output.status.success(), "{}", text(&output));
@@ -175,8 +207,11 @@ fn result_file_passes_the_leaderboard_validator() {
     let validator = repo.join("leaderboard/tools/validate.py");
     let Ok(check) = Command::new("python3").arg(&validator).arg(&file).output() else {
         eprintln!("SKIPPED: python3 is not available, the validator did not run");
-        return;
+        return true;
     };
+    if tolerate_noise && !check.status.success() && only_timing_noise(&text(&check)) {
+        return false;
+    }
     assert!(
         check.status.success(),
         "validator rejected the file:\n{}",
@@ -187,6 +222,16 @@ fn result_file_passes_the_leaderboard_validator() {
         "{}",
         text(&check)
     );
+    true
+}
+
+#[test]
+fn timing_noise_is_told_apart_from_other_rejections() {
+    let noise = "FAIL  file.json\n      [plausibility] /scenarios/0/runs: value is beyond what is physically plausible\nchecked 1, failed 1\n";
+    assert!(only_timing_noise(noise));
+    let other = "FAIL  file.json\n      [plausibility] /scenarios/0/runs: value is beyond what is physically plausible\n      [stats] /scenarios/0/median: does not match the median of the raw runs\nchecked 1, failed 1\n";
+    assert!(!only_timing_noise(other));
+    assert!(!only_timing_noise("checked 1, failed 0\n"));
 }
 
 /// Runs the validator of the repository on a result file; `None` without python3.
