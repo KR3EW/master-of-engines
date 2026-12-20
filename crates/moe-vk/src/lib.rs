@@ -44,6 +44,8 @@ pub mod moe_block;
 pub mod mtp;
 pub mod norm;
 pub mod pack;
+#[path = "prefill_mod.rs"]
+pub mod prefill;
 pub mod selftest;
 pub mod seq;
 pub mod synth;

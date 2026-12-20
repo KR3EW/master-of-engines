@@ -24,6 +24,8 @@
 use crate::device::{BufferId, Cmd, Gpu};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
+#[path = "prefill_kv.rs"]
+pub(crate) mod prefill_kv;
 
 /// Number format of the stored rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

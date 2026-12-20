@@ -420,6 +420,7 @@ fn main() -> ExitCode {
         }
     }
 
+    report["prefill"] = moe_vk::prefill::bench::selftest(&mut gpu, &mut kernels, args.measure);
     if let Err(e) = gpu.save_pipeline_cache() {
         report["pipeline_cache_error"] = json!(e.to_string());
     }
