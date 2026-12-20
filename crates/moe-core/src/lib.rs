@@ -11,6 +11,7 @@
 //!   rolled back;
 //! - [`backend`]: the trait every backend implements ("one pass computes R rows", then "commit
 //!   rows");
+//! - [`prefill`]: reading a prompt step by step, with room for other passes in between;
 //! - [`family`]: what the vendor publishes about a model family beyond `params.json` (the
 //!   recommended sampling settings).
 //!
@@ -21,17 +22,22 @@ pub mod backend;
 pub mod desc;
 pub mod error;
 pub mod family;
+pub mod prefill;
 pub mod row;
 pub mod state;
 pub mod weights;
 
 pub use backend::{
     Backend, DraftPick, DraftPicker, HeadMethod, MtpDraft, PassOptions, PassOutput, PickSpec,
-    PickedDraft, PickedPass, RowPick, RowRequest, pick_from_logits,
+    PickedDraft, PickedPass, RowPick, RowRequest, StateSize, pick_from_logits,
 };
 pub use desc::{ModelDesc, Sublayer, SublayerKind};
 pub use error::{Error, Result};
 pub use family::{ModelFamily, VendorSampling};
+pub use prefill::{
+    DEFAULT_PREFILL_CHUNK, PrefillOutput, PrefillRequest, PrefillRowOutput, PrefillStep,
+    PrefillTask,
+};
 pub use row::{ConversationId, Position, Row, RowError, TokenId};
 pub use state::{AttnRows, ConversationState, GdpLayerState, StateCheckpoint};
 pub use weights::ModelWeights;

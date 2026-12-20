@@ -44,12 +44,26 @@
 //! [`Backend::forward`] and draws on the host with [`pick_from_logits`], so every backend gives
 //! the same tokens either way.
 //!
+//! # Reading prompts
+//!
+//! [`Backend::prefill_begin`], [`Backend::prefill_step`] and [`Backend::prefill_abort`] read a
+//! prompt in steps, so that a caller can run passes of other conversations in between (see
+//! [`crate::prefill`]). [`Backend::prefill_chunk`] names the chunk size the backend reads
+//! prompts in best. The default implementations read in chunks through [`Backend::forward`]
+//! and [`Backend::commit`].
+//!
+//! # Memory
+//!
+//! [`Backend::state_size`] and [`Backend::checkpoint_bytes`] report what a conversation and a
+//! checkpoint hold, so that a caller can keep idle conversations within a memory limit.
+//!
 //! Nothing here says where the numbers live (host memory, a GPU), in which order rows are
 //! computed or how wide a kernel is. The only promise about numbers is the definition of
 //! "correct" in the model specification (agreement with the vendor's reference within stated
 //! tolerances; discrete choices equal).
 
 use crate::desc::ModelDesc;
+use crate::prefill::{PrefillRequest, PrefillStep, PrefillTask};
 use crate::row::{ConversationId, Position, Row, TokenId};
 use crate::state::ConversationState;
 
@@ -285,6 +299,25 @@ impl PickedDraft {
     }
 }
 
+/// Bytes a backend holds for the committed state of one conversation
+/// ([`Backend::state_size`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateSize {
+    /// Bytes only this conversation holds; closing it frees them.
+    pub exclusive: u64,
+    /// Its part of storage shared with other conversations (after [`Backend::fork`]): every
+    /// shared block divided by the number of conversations holding it, so that the sizes of
+    /// all conversations add up to what the backend holds.
+    pub shared: u64,
+}
+
+impl StateSize {
+    /// `exclusive + shared`.
+    pub fn total(&self) -> u64 {
+        self.exclusive + self.shared
+    }
+}
+
 /// A backend: weights plus the state of its conversations.
 pub trait Backend {
     /// Error type of the backend.
@@ -438,6 +471,61 @@ pub trait Backend {
             tokens: draft.tokens,
             probabilities: Vec::new(),
         })
+    }
+
+    /// Rows per chunk this backend reads prompts in best, if it has a preference. A backend
+    /// whose cost per chunk is dominated by reading weights prefers large chunks; one whose
+    /// rows hold much memory until they are committed prefers small ones. `None` (the
+    /// default): the caller's choice.
+    fn prefill_chunk(&self) -> Option<usize> {
+        None
+    }
+
+    /// Begins reading `request.tokens` into a conversation after its committed end, step by
+    /// step ([`Backend::prefill_step`]). Until the prefill is done or aborted the
+    /// conversation must not be used otherwise; other conversations may.
+    ///
+    /// The default implementation prepares chunks of `request.chunk` rows (else
+    /// [`Backend::prefill_chunk`], else [`crate::prefill::DEFAULT_PREFILL_CHUNK`]) that
+    /// [`Backend::prefill_step`] computes and commits one by one through
+    /// [`Backend::forward_picked`] and [`Backend::commit`].
+    fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask, Self::Error> {
+        Ok(crate::prefill::prefill_begin_default(self, request))
+    }
+
+    /// Runs the next step of a prefill. A step is short (one chunk in the default
+    /// implementation; one device submission on backends with a prefill path of their own).
+    /// Once it reports [`PrefillStep::done`], the whole prompt is committed. Checkpoints at
+    /// the lengths the request names are handed out as soon as they exist.
+    ///
+    /// The tokens, hidden states and logits are the same as if the prompt were read with
+    /// [`Backend::forward`] and [`Backend::commit`].
+    fn prefill_step(
+        &mut self,
+        task: &mut PrefillTask,
+    ) -> Result<PrefillStep<Self::Checkpoint>, Self::Error> {
+        crate::prefill::prefill_step_default(self, task)
+    }
+
+    /// Ends a prefill before it is done (or releases one that is). The conversation keeps the
+    /// state of the last checkpoint length of the request the prefill reached (the default
+    /// implementation: the end of its last step), or of its start; returns that committed
+    /// length. Reading the rest later gives the same state as reading it at once.
+    fn prefill_abort(&mut self, task: PrefillTask) -> Result<Position, Self::Error> {
+        Ok(self.committed_len(task.conversation()).unwrap_or(0))
+    }
+
+    /// Bytes the backend holds for the committed state of a conversation (checkpoints not
+    /// included), or `None` if it cannot tell or the conversation does not exist.
+    fn state_size(&self, conversation: ConversationId) -> Option<StateSize> {
+        let _ = conversation;
+        None
+    }
+
+    /// Bytes a checkpoint holds, or `None` if the backend cannot tell.
+    fn checkpoint_bytes(&self, checkpoint: &Self::Checkpoint) -> Option<u64> {
+        let _ = checkpoint;
+        None
     }
 
     /// Creates conversation `to` as a copy of conversation `from`: at the position of

@@ -9,7 +9,7 @@ use moe_core::desc::SublayerKind;
 use moe_core::row::{validate_commit, validate_rows};
 use moe_core::{
     Backend, ConversationId, ConversationState, ModelDesc, PassOptions, PassOutput, Position, Row,
-    RowError, RowRequest, StateCheckpoint, TokenId,
+    RowError, RowRequest, StateCheckpoint, StateSize, TokenId,
 };
 
 use crate::error::{Error, Result};
@@ -483,6 +483,25 @@ impl Backend for RefBackend {
         }
         self.conversations.insert(to, state);
         Ok(())
+    }
+
+    /// Small chunks: every row of a pass holds a private copy of the GDP state until it is
+    /// committed ([`RefBackend::pending_row_bytes`]), and a chunk reads no weights more
+    /// cheaply than single rows.
+    fn prefill_chunk(&self) -> Option<usize> {
+        Some(moe_core::DEFAULT_PREFILL_CHUNK)
+    }
+
+    fn state_size(&self, conversation: ConversationId) -> Option<StateSize> {
+        // A fork is a full copy: nothing is shared.
+        self.conversations.get(&conversation).map(|s| StateSize {
+            exclusive: s.bytes(),
+            shared: 0,
+        })
+    }
+
+    fn checkpoint_bytes(&self, checkpoint: &StateCheckpoint) -> Option<u64> {
+        Some(checkpoint.bytes())
     }
 }
 

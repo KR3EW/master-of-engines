@@ -142,9 +142,35 @@ impl StateCheckpoint {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Bytes of the values it holds (GDP states, convolution windows, last hidden state).
+    pub fn bytes(&self) -> u64 {
+        let values: usize = self
+            .gdp
+            .iter()
+            .map(|g| g.z.len() + g.window.len())
+            .sum::<usize>()
+            + self.last_hidden.len();
+        values as u64 * 4
+    }
 }
 
 impl ConversationState {
+    /// Bytes of the values and tokens it holds (capacity not counted).
+    pub fn bytes(&self) -> u64 {
+        let rows = |r: &AttnRows| r.k.len() + r.v.len() + r.ki.len();
+        let values: usize = self
+            .gdp
+            .iter()
+            .map(|g| g.z.len() + g.window.len())
+            .sum::<usize>()
+            + self.attn.iter().map(rows).sum::<usize>()
+            + self.mtp.as_ref().map_or(0, rows)
+            + self.last_hidden.len()
+            + self.tokens.len();
+        values as u64 * 4
+    }
+
     /// The state before the first token: zero GDP states, no rows.
     pub fn new(desc: &ModelDesc) -> Self {
         let gdp = GdpLayerState {
