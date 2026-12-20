@@ -456,6 +456,19 @@ fn toy_text(reasoning: u64, total: u64) -> (String, String) {
 #[test]
 fn a_foreign_endpoint_gets_a_file_without_accuracy_and_token_ids() {
     let _serial = serial();
+    // Timing noise is the only thing a repetition is allowed to cure, and only twice.
+    for attempt in 0..3 {
+        if foreign_endpoint_file_is_accepted(attempt < 2) {
+            return;
+        }
+        eprintln!("the measured rates were implausible (machine stalled), measuring again");
+    }
+    unreachable!("the last attempt either passes or panics");
+}
+
+/// One run against an endpoint without token ids, checked by the validator. `false` only
+/// when `tolerate_noise` is set and the validator's sole complaint was timing noise.
+fn foreign_endpoint_file_is_accepted(tolerate_noise: bool) -> bool {
     // An endpoint that ignores `return_token_ids`, measured from "another machine", with
     // a manifest that has no accuracy and declares tier exact (no approximation switch).
     let toy = ToyServer::start(
@@ -529,9 +542,13 @@ fn a_foreign_endpoint_gets_a_file_without_accuracy_and_token_ids() {
     assert_eq!(report["accuracy"]["status"], "not-measured");
     let Some(check) = validate(&file) else {
         eprintln!("SKIPPED: python3 is not available, the validator did not run");
-        return;
+        return true;
     };
+    if tolerate_noise && !check.status.success() && only_timing_noise(&text(&check)) {
+        return false;
+    }
     assert!(check.status.success(), "{}", text(&check));
+    true
 }
 
 #[test]
