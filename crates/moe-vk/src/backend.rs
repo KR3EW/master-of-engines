@@ -44,11 +44,12 @@ use std::time::Instant;
 use moe_core::backend::{
     DraftPick, DraftPicker, HeadMethod, MtpDraft, PickSpec, PickedDraft, PickedPass, RowPick,
 };
+use moe_core::prefill::{PrefillRequest, PrefillStep, PrefillTask};
 use moe_core::row::{Row, validate_commit, validate_rows};
 use moe_core::state::{AttnRows, GdpLayerState};
 use moe_core::{
     Backend, ConversationId, ConversationState, ModelDesc, PassOptions, PassOutput, Position,
-    RowRequest, TokenId,
+    RowRequest, StateSize, TokenId,
 };
 
 use crate::arena::Arena;
@@ -58,7 +59,7 @@ use crate::device::{BINDINGS, BufferId, DeviceConfig, Gpu, PC_WORDS, RunMode};
 use crate::error::{Error, Result};
 use crate::ffn::DenseFfn;
 use crate::gdp::{GdpLayerData, GdpMixer, GdpStatePool};
-use crate::head::{Head, HeadChoice, HeadSpec, SampleSpec};
+use crate::head::{Head, HeadChoice, HeadMethod as HeadMethodVk, HeadSpec, SampleSpec};
 use crate::kernelgen::{RowPlan, stage_for};
 use crate::kernels::{CostModel, Kernels};
 use crate::kvstore::{CommitCopy, KvStore, StorePrecision, StoreRow, StoreShape};
@@ -76,6 +77,9 @@ use crate::trunkgen::{Epilogue, RT_NONE, RT_WORDS, TrunkKey};
 #[path = "backend_prefill.rs"]
 mod prefill_glue;
 pub use prefill_glue::{BackendHook, PrefillDone};
+
+/// Most tokens of a draft short list (the capacity of the MTP head's list).
+const DRAFT_SHORTLIST_CAP: usize = 2048;
 
 /// Marks a row without a GDP slot of its own (inside a prefill chain).
 const NO_SLOT: u32 = u32::MAX;
@@ -140,6 +144,12 @@ pub struct VkOptions {
     /// Plan and rates of the prefill path (`max_rows` and `max_context`
     /// follow from `prefill_chunk` and `max_context`).
     pub prefill: crate::prefill::run::PrefillOptions,
+    /// Draw MTP draft tokens from the draft short list of a conversation
+    /// when there is one ([`Backend::set_draft_shortlist`]); `false`: always
+    /// from the whole vocabulary. Off by default: a list that holds only
+    /// the tokens of the conversation makes drafts cheaper but far less
+    /// often right, so it only pays with a list of frequent tokens.
+    pub draft_shortlist: bool,
 }
 
 impl Default for VkOptions {
@@ -163,6 +173,7 @@ impl Default for VkOptions {
             prefill_threshold: 32,
             prefill_chunk: 2048,
             prefill: crate::prefill::run::PrefillOptions::default(),
+            draft_shortlist: false,
         }
     }
 }
@@ -216,6 +227,13 @@ pub struct PassCounters {
     pub prefill_longest_s: f64,
     /// Rows read again after a commit that kept only part of a prefill chain.
     pub prefill_recomputed_rows: u32,
+    /// Draft steps of the MTP block.
+    pub draft_steps: u32,
+    /// Of those, steps whose token the head drew from the draft short list of the
+    /// conversation ([`Backend::set_draft_shortlist`]) instead of the whole vocabulary.
+    pub draft_shortlist_steps: u32,
+    /// Bytes of the output matrix the draft steps read (also counted in `head_bytes`).
+    pub draft_head_bytes: u64,
 }
 
 impl PassCounters {
@@ -253,6 +271,11 @@ impl PassCounters {
                 "seconds": self.prefill_seconds,
                 "longest_submission_s": self.prefill_longest_s,
                 "recomputed_rows": self.prefill_recomputed_rows,
+            },
+            "draft": {
+                "steps": self.draft_steps,
+                "shortlist_steps": self.draft_shortlist_steps,
+                "head_bytes": self.draft_head_bytes,
             },
         })
     }
@@ -575,6 +598,10 @@ pub struct VkBackend {
     /// The conversation a stepwise prefill is reading (see
     /// [`VkBackend::prefill_conversation`]); nothing else may touch it.
     prefill_busy: Option<ConversationId>,
+    /// The stepwise prefill in progress ([`Backend::prefill_step`]).
+    stepping: Option<Box<prefill_glue::Stepping>>,
+    /// Draft short lists by conversation ([`Backend::set_draft_shortlist`]).
+    draft_lists: HashMap<ConversationId, Vec<TokenId>>,
 }
 
 impl std::fmt::Debug for VkBackend {
@@ -864,6 +891,8 @@ impl VkBackend {
             last: PassCounters::default(),
             prefill: None,
             prefill_busy: None,
+            stepping: None,
+            draft_lists: HashMap::new(),
         })
     }
 
@@ -902,6 +931,13 @@ impl VkBackend {
     /// limit to every following run.
     pub fn set_submission_limits(&mut self, budget_s: f64, abort_s: f64) {
         self.gpu.set_limits(budget_s, abort_s);
+    }
+
+    /// The per-submission limits of the device in seconds: the planning
+    /// target and the abort limit ([`VkBackend::set_submission_limits`]).
+    pub fn submission_limits(&self) -> (f64, f64) {
+        let c = self.gpu.config();
+        (c.budget_s, c.abort_s)
     }
 
     /// The submissions of the recorded program of a row stage: per
@@ -2444,7 +2480,7 @@ impl VkBackend {
                     lowres: None,
                     eps: Vec::new(),
                     stage: 1,
-                    cap: 2048,
+                    cap: DRAFT_SHORTLIST_CAP as u32,
                     strict: self.opts.strict,
                     x: buf,
                     x_base: base,
@@ -2536,14 +2572,17 @@ impl VkBackend {
         counts[sec.attn_base..sec.attn_base + sec.src.sources].copy_from_slice(&prep.counts);
         let head = m
             .head
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| Error::Plan("MTP head".into()))?;
         let draw = [spec.unwrap_or_else(SampleSpec::greedy)];
+        // A draw from the short list: the program's head stage does nothing, the head then
+        // reads only the rows of the listed tokens.
+        let list = self.draft_lists.get(&conversation).filter(|_| !want_logits);
         let hc = head.pass_counts(
             &mut self.gpu,
             1,
             want_logits,
-            (!want_logits).then_some(&draw[..]),
+            (!want_logits && list.is_none()).then_some(&draw[..]),
         )?;
         counts[prog.head_base..prog.head_base + prog.head_sources].copy_from_slice(&hc);
         let stats = prog.program.run(&mut self.gpu, &counts, 1, mode)?;
@@ -2553,10 +2592,29 @@ impl VkBackend {
         }
         m.deferred.clear();
         let h = m.op.read(&self.gpu, MtpRegion::HiddenOut, 0)?;
-        let (choice, logits) = if want_logits {
-            (None, Some(head.read_logits(&self.gpu, 0)?))
-        } else {
-            (head.read_draws(&self.gpu, 1)?.into_iter().next(), None)
+        self.last.draft_steps += 1;
+        let (choice, logits) = match list {
+            Some(list) => {
+                let (choices, pass) =
+                    head.sample(&mut self.gpu, HeadMethodVk::Shortlist, &draw, list, mode)?;
+                self.last.submissions += pass.stats.submissions;
+                self.last.dispatches += pass.stats.dispatches;
+                self.last.seconds.extend_from_slice(&pass.stats.seconds);
+                self.last.head_bytes += pass.exact_bytes;
+                self.last.draft_head_bytes += pass.exact_bytes;
+                self.last.draft_shortlist_steps += 1;
+                (choices.into_iter().next(), None)
+            }
+            None => {
+                let bytes = head.matrix_bytes();
+                self.last.head_bytes += bytes;
+                self.last.draft_head_bytes += bytes;
+                if want_logits {
+                    (None, Some(head.read_logits(&self.gpu, 0)?))
+                } else {
+                    (head.read_draws(&self.gpu, 1)?.into_iter().next(), None)
+                }
+            }
         };
         // The row joins the block's store for the next step.
         let copies = m.store.commit_deferred(&mut self.gpu, &[0])?;
@@ -2886,6 +2944,7 @@ impl Backend for VkBackend {
             .convs
             .remove(&conversation)
             .ok_or_else(|| Error::Range(format!("no conversation {conversation}")))?;
+        self.draft_lists.remove(&conversation);
         self.pool.release(c.slot);
         for a in &mut self.attn {
             a.store.close(conversation)?;
@@ -3214,6 +3273,112 @@ impl Backend for VkBackend {
         picker: &mut dyn DraftPicker,
     ) -> Result<PickedDraft> {
         self.draft_impl(conversation, first_token, steps, Some(picker))
+    }
+
+    /// The MTP head draws draft tokens of the conversation from these tokens
+    /// only (reading their rows of the output matrix instead of all), when
+    /// it draws on the device. A list longer than the head's capacity (2,048
+    /// tokens) or an empty one switches the short list off. The verification
+    /// is unchanged, so the output is the same either way.
+    fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
+        let vocab = self.model.desc.vocab;
+        if !self.opts.draft_shortlist
+            || tokens.is_empty()
+            || tokens.len() > DRAFT_SHORTLIST_CAP
+            || tokens.iter().any(|t| *t as usize >= vocab)
+        {
+            self.draft_lists.remove(&conversation);
+        } else {
+            let mut list = tokens.to_vec();
+            list.sort_unstable();
+            list.dedup();
+            self.draft_lists.insert(conversation, list);
+        }
+    }
+
+    /// [`VkOptions::prefill_chunk`] while the prefill path is on (every
+    /// chunk reads the experts its rows choose once), else
+    /// [`VkOptions::max_pass_rows`].
+    fn prefill_chunk(&self) -> Option<usize> {
+        let path =
+            self.opts.prefill_threshold > 0 && self.opts.store_precision == StorePrecision::F32;
+        Some(if path {
+            self.opts.prefill_chunk as usize
+        } else {
+            self.opts.max_pass_rows as usize
+        })
+    }
+
+    /// A prompt of at least [`VkOptions::prefill_threshold`] tokens goes
+    /// through the prefill path, one submission per step (the planner cuts
+    /// submissions at half the budget of the device). Only one prompt at a
+    /// time can be on that path; another one (and every prompt the path
+    /// cannot take: FP8 stores, tracing, short prompts) is read in chunks of
+    /// at most [`VkOptions::max_pass_rows`] rows through the write path.
+    fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask> {
+        self.check_idle(request.conversation)?;
+        let base = self.conv(request.conversation)?.tokens.len() as u64;
+        let native = self.prefill_usable(&request.options)
+            && self.stepping.is_none()
+            && request.tokens.len() >= self.opts.prefill_threshold as usize
+            && base + request.tokens.len() as u64 <= u64::from(self.opts.max_context);
+        if native {
+            return self.begin_native(request, false);
+        }
+        let task = moe_core::prefill::prefill_begin_default(self, request);
+        let chunk = task.chunk().min(self.opts.max_pass_rows.max(1) as usize);
+        Ok(PrefillTask::new(task.request().clone(), base, chunk))
+    }
+
+    fn prefill_step(&mut self, task: &mut PrefillTask) -> Result<PrefillStep<VkCheckpoint>> {
+        if task.is_native() {
+            return self.step_native(task).map(|(step, _)| step);
+        }
+        self.check_idle(task.conversation())?;
+        moe_core::prefill::prefill_step_default(self, task)
+    }
+
+    /// Keeps the state of the last checkpoint the prefill handed out.
+    fn prefill_abort(&mut self, task: PrefillTask) -> Result<Position> {
+        let running = self
+            .stepping
+            .as_ref()
+            .is_some_and(|s| s.conversation() == task.conversation());
+        if task.is_native() && running {
+            return self.abort_native(true);
+        }
+        Ok(self.committed_len(task.conversation()).unwrap_or(0))
+    }
+
+    /// The GDP slot and the last hidden state are the conversation's own;
+    /// pages of the stores shared after [`Backend::fork`] count with their
+    /// share.
+    fn state_size(&self, conversation: ConversationId) -> Option<StateSize> {
+        let c = self.convs.get(&conversation)?;
+        let mut size = StateSize {
+            exclusive: self.pool.slot_bytes() + c.last_hidden.len() as u64 * 4,
+            shared: 0,
+        };
+        let stores = self
+            .attn
+            .iter()
+            .map(|a| &a.store)
+            .chain(self.mtp.as_ref().map(|m| &m.store));
+        for store in stores {
+            let shape = store.shape();
+            let page = u64::from(shape.kv_page_words() + shape.idx_page_words()) * 4;
+            for p in store.pages(conversation).unwrap_or(&[]) {
+                match store.page_refs(*p) {
+                    0 | 1 => size.exclusive += page,
+                    n => size.shared += page / u64::from(n),
+                }
+            }
+        }
+        Some(size)
+    }
+
+    fn checkpoint_bytes(&self, _checkpoint: &VkCheckpoint) -> Option<u64> {
+        Some(self.pool.slot_bytes())
     }
 }
 

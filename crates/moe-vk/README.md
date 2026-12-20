@@ -43,8 +43,11 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
 ## Rules built in
 
 * No submission is planned above 0.3 s (configurable); longer work is split
-  along its unit axis. A submission measured above the abort limit (1 s)
-  stops the run with an error.
+  along its unit axis. A submission measured above the abort limit (1 s,
+  configurable: `DeviceConfig::abort_s`, `vk_generate --abort-after`,
+  `moe --abort-after`) stops the run with an error. `vk_generate` exempts
+  the first use of every program (fresh pages, new kernels) and names both
+  limits in its report.
 * Buffers stay below 4 GiB.
 * A pass is recorded once per shape and replayed; it runs against the live
   number of rows and items, never against the capacity.
@@ -118,9 +121,15 @@ final read, MTP rows (pair of norms, linear, attention keys)
 
 Every expert chosen in a chunk is read once per chunk. A planner cuts a
 chunk into submissions below the time budget (along tiles or rows) and
-follows the measured times. `VkBackend::prefill_conversation` reads a prompt
-one submission at a time and runs a hook in between, where write passes of
-other conversations may run. A second kernel family with cooperative
+follows the measured times. Through the backend interface
+(`prefill_begin`, `prefill_step`, `prefill_abort`) a prompt is read one step
+at a time: recording a chunk is one step, every submission another, and the
+caller runs write passes of other conversations in between (one prompt at a
+time takes the prefill path; another one meanwhile reads through the write
+path). Checkpoints at the lengths the caller names come out as soon as their
+chunk is done; an aborted prefill keeps the state of the last one. The
+prompt is committed at its end. `VkBackend::prefill_conversation` does the
+same with a hook. A second kernel family with cooperative
 matrices (FP16 inputs, FP32 sums) is translated and checked, but not used:
 it computes with a different rounding.
 
@@ -165,6 +174,21 @@ The noise of a token is a pure function of seed, position and token id and
 is evaluated with emulated binary64 arithmetic, so a device without 64-bit
 floats returns the token the host sampler returns. `top_p` and
 log-probabilities need the logit rows on the host.
+
+Draft tokens of the MTP block can come from a short list per conversation
+(`Backend::set_draft_shortlist`, up to 2,048 tokens): the head then reads
+only the rows of the listed tokens of the output matrix. The verification
+does not change, so the output is the same with and without the list. The
+list is off by default (`VkOptions::draft_shortlist`): without a list of
+frequent tokens it holds only the tokens of the conversation, and drafts
+drawn from it are accepted far less often, which costs more than the smaller
+head saves.
+
+With a precision recipe, the packed dense weights can come from a cache file
+of `moe-pack` instead of being packed while loading
+(`LoadOptions::pack_cache`; the file is found by its key: recipe hash, format
+and codec revision, fingerprints of the checkpoint files). The row records
+are the same bits.
 
 ## Build and test
 

@@ -45,6 +45,11 @@
 //! process S + 120 seconds after the start whatever it is doing),
 //! `--fence-timeout S` (longest wait for one submission; default 20),
 //! `--budget S` (planning target per submission, default 0.3),
+//! `--abort-after S` (a submission that runs longer stops the run with a
+//! safety stop; default max(1, 3 × budget), that is 1 s at the default
+//! budget; at least the budget). Exempt are the first use of every program
+//! (fresh pages and new kernels; 30 s) and `--warm-cache` (30 s); the report
+//! names both under `settings`.
 //! `--plan-gbps G` (bandwidth the planner assumes, default 10).
 //!
 //! Exit code: 0 done, 1 an error or a mismatch with the reference, 2 no
@@ -85,6 +90,7 @@ struct Args {
     time_limit: Option<f64>,
     fence_timeout: f64,
     budget: f64,
+    abort_after: Option<f64>,
     plan_gbps: f64,
     quiet: bool,
     kv_fp8: bool,
@@ -94,7 +100,7 @@ struct Args {
     chunk_given: bool,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -127,6 +133,7 @@ fn parse() -> Result<Args, String> {
         time_limit: None,
         fence_timeout: 20.0,
         budget: 0.3,
+        abort_after: None,
         plan_gbps: 10.0,
         quiet: false,
         kv_fp8: false,
@@ -172,6 +179,7 @@ fn parse() -> Result<Args, String> {
             "--time-limit" => a.time_limit = Some(num(val(&mut it, &name)?, &name)?),
             "--fence-timeout" => a.fence_timeout = num(val(&mut it, &name)?, &name)?,
             "--budget" => a.budget = num(val(&mut it, &name)?, &name)?,
+            "--abort-after" => a.abort_after = Some(num(val(&mut it, &name)?, &name)?),
             "--plan-gbps" => a.plan_gbps = num(val(&mut it, &name)?, &name)?,
             "--sampled" => a.sampled = true,
             "--mtp" => a.mtp = true,
@@ -208,6 +216,11 @@ fn parse() -> Result<Args, String> {
     }
     if !(0.01..=1.5).contains(&a.budget) {
         return Err("--budget must be in 0.01..=1.5 seconds".into());
+    }
+    if let Some(s) = a.abort_after
+        && !(s >= a.budget && s <= 60.0)
+    {
+        return Err("--abort-after must be in budget..=60 seconds".into());
     }
     if a.plan_gbps <= 0.0 {
         return Err("--plan-gbps must be positive".into());
@@ -444,6 +457,18 @@ fn vk_options(args: &Args, load: LoadOptions, device: DeviceConfig) -> VkOptions
     }
 }
 
+/// Abort limit of a submission during the first use of a program and while
+/// warming the kernel cache: some drivers translate kernels and map fresh
+/// pages on first use, which can take seconds without long device work.
+const FIRST_USE_ABORT_S: f64 = 30.0;
+
+impl Args {
+    /// The abort limit per submission of the timed run.
+    fn abort_s(&self) -> f64 {
+        self.abort_after.unwrap_or((self.budget * 3.0).max(1.0))
+    }
+}
+
 fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
     let mut load = match load_options(args) {
         Ok(l) => l,
@@ -470,9 +495,9 @@ fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
         // translate kernels on their first use, so its first submissions
         // may take seconds without long device work.
         abort_s: if args.warm {
-            30.0
+            FIRST_USE_ABORT_S
         } else {
-            (args.budget * 3.0).max(1.0)
+            args.abort_s()
         },
         fence_timeout_s: args.fence_timeout,
         ..DeviceConfig::default()
@@ -614,6 +639,13 @@ fn generate(
         "zero_skipping_expert_down": true,
         "plan_bytes_per_s": args.plan_gbps * 1e9,
         "budget_s": args.budget,
+        "abort_after_s": args.abort_s(),
+        "abort_after_given": args.abort_after.is_some(),
+        "abort_exempt": {
+            "first_use_s": FIRST_USE_ABORT_S,
+            "warm_cache_s": FIRST_USE_ABORT_S,
+            "note": "the first pass of every write program, a first chunk of the prefill path and --warm-cache run under this limit",
+        },
         "max_context": args.max_context,
         "measured": args.measured,
         "kv_store": if args.kv_fp8 { "fp8" } else { "f32" },
@@ -672,7 +704,7 @@ fn generate(
     // so it runs under a generous abort limit.
     {
         let (budget, abort) = (vk.gpu().config().budget_s, vk.gpu().config().abort_s);
-        vk.set_submission_limits(budget, abort.max(30.0));
+        vk.set_submission_limits(budget, abort.max(FIRST_USE_ABORT_S));
         let t = Instant::now();
         vk.open(9)?;
         let toks = random_tokens(3, 9, desc.vocab);
@@ -685,6 +717,15 @@ fn generate(
         )?;
         vk.commit(&[0])?;
         vk.close(9)?;
+        // The kernels of the prefill path too (one short chunk).
+        let rows = vk.prefill_threshold() as usize;
+        if rows > 0 && !args.kv_fp8 && rows <= args.max_context as usize {
+            vk.open(9)?;
+            let toks = random_tokens(4, rows, desc.vocab);
+            vk.forward_draw(&chain(9, 0, &toks, false), &options, &[])?;
+            vk.commit(&[])?;
+            vk.close(9)?;
+        }
         vk.set_submission_limits(budget, abort);
         report["first_use_seconds"] = json!(t.elapsed().as_secs_f64());
     }

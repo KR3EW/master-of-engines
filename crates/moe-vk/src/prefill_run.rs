@@ -232,6 +232,21 @@ impl PromptRun {
             .as_ref()
             .map(|c| (c.next, c.rec.len(), c.rec.label(c.next).to_string()))
     }
+    /// The chunk the next step begins (first position, rows), if no chunk
+    /// runs and rows are left.
+    pub fn next_chunk(&self) -> Option<(u64, usize)> {
+        if self.current.is_some() || self.done >= self.tokens.len() {
+            return None;
+        }
+        let n = self.chunk_rows.min(self.tokens.len() - self.done);
+        Some((self.base + self.done as u64, n))
+    }
+    /// Adds a snapshot of the state after absolute position `position`
+    /// into `slot`; it is taken if the chunk that holds the position has
+    /// not begun yet.
+    pub fn add_snapshot(&mut self, position: u64, slot: u32) {
+        self.snapshots.push((position, slot));
+    }
 }
 
 /// Regions of the work buffer (word offsets and strides), sized for
@@ -1396,6 +1411,55 @@ impl Prefill {
         }
     }
 
+    /// Begins the next chunk of a prompt if none runs and rows are left
+    /// (records its submissions; runs none of them). `true` if it began one.
+    /// [`Prefill::prompt_step`] does this itself; calling it first makes the
+    /// recording a step of its own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prompt_begin(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        model: &DeviceModel,
+        pool: &GdpStatePool,
+        stores: &mut [&mut KvStore],
+        mtp_store: Option<&mut KvStore>,
+        run: &mut PromptRun,
+    ) -> Result<bool> {
+        if run.current.is_some() || run.done >= run.tokens.len() {
+            return Ok(false);
+        }
+        if run.mtp && mtp_store.is_none() {
+            return Err(region_err("the MTP rows need the block's store"));
+        }
+        let first = run.base + run.done as u64;
+        let n = run.chunk_rows.min(run.tokens.len() - run.done);
+        let snaps: Vec<(u32, u32)> = run
+            .snapshots
+            .iter()
+            .filter(|(pos, _)| *pos >= first && *pos < first + n as u64)
+            .map(|(pos, slot)| ((*pos - first) as u32, *slot))
+            .collect();
+        let mut st = ChunkState {
+            pool,
+            src_slot: run.src,
+            dst_slot: run.dst,
+            snapshots: &snaps,
+            stores,
+            conversation: run.conversation,
+            mtp: match (run.mtp, mtp_store) {
+                (true, Some(store)) => Some(MtpChunk {
+                    store,
+                    hidden_before: &run.prev_hidden,
+                }),
+                _ => None,
+            },
+        };
+        let chunk = &run.tokens[run.done..run.done + n];
+        run.current = Some(self.begin_chunk(gpu, kernels, model, &mut st, first, chunk)?);
+        Ok(true)
+    }
+
     /// One step of a prompt: starts the next chunk if none runs, runs one
     /// submission, ends the chunk after its last one. `true` once the whole
     /// prompt is in. Between two steps the device is free for other work,
@@ -1415,37 +1479,9 @@ impl Prefill {
         if run.done >= run.tokens.len() {
             return Ok(true);
         }
-        if run.mtp && mtp_store.is_none() {
-            return Err(region_err("the MTP rows need the block's store"));
-        }
         let d = model.desc.dim;
-        if run.current.is_none() {
-            let first = run.base + run.done as u64;
-            let n = run.chunk_rows.min(run.tokens.len() - run.done);
-            let snaps: Vec<(u32, u32)> = run
-                .snapshots
-                .iter()
-                .filter(|(pos, _)| *pos >= first && *pos < first + n as u64)
-                .map(|(pos, slot)| ((*pos - first) as u32, *slot))
-                .collect();
-            let mut st = ChunkState {
-                pool,
-                src_slot: run.src,
-                dst_slot: run.dst,
-                snapshots: &snaps,
-                stores,
-                conversation: run.conversation,
-                mtp: match (run.mtp, mtp_store) {
-                    (true, Some(store)) => Some(MtpChunk {
-                        store,
-                        hidden_before: &run.prev_hidden,
-                    }),
-                    _ => None,
-                },
-            };
-            let chunk = &run.tokens[run.done..run.done + n];
-            run.current = Some(self.begin_chunk(gpu, kernels, model, &mut st, first, chunk)?);
-        }
+        self.prompt_begin(gpu, kernels, model, pool, stores, mtp_store, run)?;
+
         let Some(cur) = run.current.as_mut() else {
             return Err(region_err("prompt: no chunk"));
         };
@@ -1508,6 +1544,14 @@ impl Prefill {
             && m.len(run.conversation).is_some_and(|l| l > before)
         {
             let _ = m.truncate(run.conversation, before);
+        }
+    }
+
+    /// Drops the running chunk of a prompt (its programs), if one runs; the
+    /// stores are left as they are.
+    pub fn drop_chunk(&self, gpu: &mut Gpu, run: &mut PromptRun) {
+        if let Some(c) = run.current.take() {
+            self.abort_chunk(gpu, c);
         }
     }
 

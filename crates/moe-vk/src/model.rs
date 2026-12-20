@@ -183,6 +183,16 @@ pub struct LoadOptions {
     /// every dense tensor (and [`LoadOptions::precision`] only names the
     /// tier).
     pub recipe: Option<moe_pack::Recipe>,
+    /// A directory of `moe-pack` cache files. With a recipe, the packed
+    /// tensors come from the cache file of this checkpoint and recipe there
+    /// (checked through its header: recipe hash, format and codec revision,
+    /// fingerprints of `params.json` and the weight files) instead of being
+    /// packed while loading; the bits are the same. Without a matching file
+    /// the tensors are packed as without a cache.
+    pub pack_cache: Option<std::path::PathBuf>,
+    /// With [`LoadOptions::pack_cache`]: if no matching cache file is there,
+    /// pack the checkpoint into one first (and load from it).
+    pub write_pack_cache: bool,
 }
 
 impl Default for LoadOptions {
@@ -195,6 +205,8 @@ impl Default for LoadOptions {
             max_device_bytes: None,
             reserve_bytes: 0,
             recipe: None,
+            pack_cache: None,
+            write_pack_cache: false,
         }
     }
 }
@@ -304,6 +316,14 @@ pub struct LoadReport {
     pub arena_buffers: usize,
     /// Bytes uploaded straight from the mapping of the files.
     pub streamed_bytes: u64,
+    /// The first part of the `moe-pack` cache the packed tensors came from.
+    pub pack_cache: Option<std::path::PathBuf>,
+    /// The cache was written by this load ([`LoadOptions::write_pack_cache`]).
+    pub pack_cache_written: bool,
+    /// Seconds spent finding (and writing) the cache.
+    pub pack_cache_seconds: f64,
+    /// Tensors taken from the cache.
+    pub pack_cache_tensors: u64,
 }
 
 /// A model in the arena of a device.
@@ -622,14 +642,34 @@ fn pack_recipe_with(
     rows: usize,
     cols: usize,
 ) -> Result<PackedMatrix> {
-    use moe_pack::PackFormat as P;
     let (codes, scales, layout) = moe_pack::pack_tensor_planes(view, format, search)
         .map_err(|e| Error::Range(format!("`{}`: {e}", view.name())))?;
+    matrix_from_planes(view, format, search, rows, cols, &codes, &scales, &layout)
+}
+
+/// The row records of a matrix of the device from the code and scale planes
+/// of `moe-pack` (packed in memory or read from a cache file).
+#[allow(clippy::too_many_arguments)]
+fn matrix_from_planes(
+    view: &WeightView<'_>,
+    format: moe_pack::PackFormat,
+    search: moe_pack::ScaleSearch,
+    rows: usize,
+    cols: usize,
+    codes: &[u8],
+    scales: &[u8],
+    layout: &moe_pack::Layout,
+) -> Result<PackedMatrix> {
+    use moe_pack::PackFormat as P;
     let wf = planned_format(view, Storage::Packed(format, search));
     let nblk = cols / 32;
     let row_words = wf.row_words(cols as u32) as usize;
     let code_words = wf.code_words(cols as u32) as usize;
-    if layout.code_row_bytes != code_words * 4 || layout.rows != rows {
+    if layout.code_row_bytes != code_words * 4
+        || layout.rows != rows
+        || codes.len() < (rows.max(1) - 1) * layout.code_row_stride + layout.code_row_bytes
+        || scales.len() < (rows.max(1) - 1) * layout.scale_row_stride + nblk
+    {
         return Err(Error::Check(format!(
             "`{}`: packed rows of {} bytes, the records hold {}",
             view.name(),
@@ -673,6 +713,77 @@ fn pack_recipe_with(
         cols: cols as u32,
         words,
     })
+}
+
+/// The row records of a matrix in the storage `storage` from a `moe-pack`
+/// cache: `Some` if the storage is a packed format the cache holds for this
+/// tensor (same format), with the same bits as [`pack_view`]; `None` if the
+/// tensor has to be packed (or read) as without a cache.
+pub fn pack_view_from_cache(
+    view: &WeightView<'_>,
+    storage: Storage,
+    cache: &moe_pack::PackCache,
+) -> Result<Option<PackedMatrix>> {
+    use moe_pack::PackFormat as P;
+    let Storage::Packed(format, search) = storage else {
+        return Ok(None);
+    };
+    if matches!(format, P::Keep | P::Fp8E4m3) {
+        return Ok(None);
+    }
+    let Some(t) = cache.tensor(view.name()) else {
+        return Ok(None);
+    };
+    let [rows, cols] = view.shape() else {
+        return Ok(None);
+    };
+    if t.format() != format || t.shape() != view.shape() || !cols.is_multiple_of(32) {
+        return Ok(None);
+    }
+    matrix_from_planes(
+        view,
+        format,
+        search,
+        *rows,
+        *cols,
+        t.codes(),
+        t.scales(),
+        t.layout(),
+    )
+    .map(Some)
+}
+
+/// Opens the `moe-pack` cache of `recipe` for the checkpoint in `dir`, or
+/// with `write` packs the checkpoint into one there first. `Ok(None)` if
+/// there is none and none is to be written. The cache is checked against
+/// the checkpoint through the key in its file name and header (recipe hash,
+/// format and codec revision, quick fingerprints of `params.json` and the
+/// weight files); the checksums of the planes are not read again, which
+/// would cost about as long as packing (`moe_pack::PackCache::verify`).
+pub fn open_pack_cache(
+    checkpoint: &MistralCheckpoint,
+    recipe: &moe_pack::Recipe,
+    dir: &Path,
+    write: bool,
+) -> Result<Option<(moe_pack::PackCache, bool)>> {
+    let err = |e: moe_pack::Error| Error::Range(format!("pack cache {}: {e}", dir.display()));
+    let key =
+        moe_pack::CacheKey::for_checkpoint(checkpoint, recipe, moe_pack::FingerprintMode::Quick)
+            .map_err(err)?;
+    if let Some(cache) = moe_pack::PackCache::find(dir, recipe, &key).map_err(err)? {
+        return Ok(Some((cache, false)));
+    }
+    if !write {
+        return Ok(None);
+    }
+    let options = moe_pack::PackOptions {
+        measure: false,
+        fingerprint: moe_pack::FingerprintMode::Quick,
+        ..moe_pack::PackOptions::default()
+    };
+    moe_pack::pack_checkpoint(checkpoint, recipe, dir, &options).map_err(err)?;
+    let cache = moe_pack::PackCache::open(dir, recipe, &key).map_err(err)?;
+    Ok(Some((cache, true)))
 }
 
 /// Whether the row records of a matrix are its stored bytes.
@@ -1344,6 +1455,7 @@ fn run_job(
     shape: ExpertShape,
     buf: &mut Vec<u8>,
     report: &mut LoadReport,
+    cache: Option<&moe_pack::PackCache>,
 ) -> Result<()> {
     match job {
         Job::Matrix {
@@ -1402,7 +1514,17 @@ fn run_job(
                         r += n;
                     }
                 } else {
-                    let m = pack_view(view, part.storage)?;
+                    let cached = match cache {
+                        Some(c) => pack_view_from_cache(view, part.storage, c)?,
+                        None => None,
+                    };
+                    let m = match cached {
+                        Some(m) => {
+                            report.pack_cache_tensors += 1;
+                            m
+                        }
+                        None => pack_view(view, part.storage)?,
+                    };
                     if m.format != *format || m.rows as usize != rows {
                         return Err(Error::Check(format!(
                             "`{}`: packed as {:?} x {}, planned {:?} x {rows}",
@@ -1546,10 +1668,23 @@ impl DeviceModel {
             opts.threads
         };
         let es = lay.moe.experts_shape();
+        let cache_start = Instant::now();
+        let cache = match (&opts.recipe, &opts.pack_cache) {
+            (Some(recipe), Some(cdir)) => {
+                open_pack_cache(&checkpoint, recipe, cdir, opts.write_pack_cache)?
+            }
+            _ => None,
+        };
+        let cache_seconds = cache_start.elapsed().as_secs_f64();
         let mut arena = Arena::create(gpu, lay.planner.plan.clone())?;
         let up_start = Instant::now();
         let mut report = LoadReport {
             embedding_bytes: lay.embedding_bytes,
+            pack_cache: cache
+                .as_ref()
+                .and_then(|(c, _)| c.paths().next().map(Path::to_path_buf)),
+            pack_cache_written: cache.as_ref().is_some_and(|(_, w)| *w),
+            pack_cache_seconds: cache_seconds,
             ..LoadReport::default()
         };
         let total = memory.weight_bytes;
@@ -1579,6 +1714,7 @@ impl DeviceModel {
                     es,
                     &mut buf,
                     &mut report,
+                    cache.as_ref().map(|(c, _)| c),
                 )?;
                 let pl = arena.plan().placement(p)?;
                 done += pl.bytes();
