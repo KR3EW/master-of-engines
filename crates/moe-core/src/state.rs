@@ -1,4 +1,4 @@
-//! What a conversation carries between passes (section 7 of the model document).
+//! What a conversation carries between passes.
 //!
 //! | Item | Per | Growth |
 //! |---|---|---|
@@ -8,9 +8,8 @@
 //! | token IDs | conversation | one per token |
 //! | final hidden state of the last token | conversation | fixed size |
 //!
-//! The last item is not model state in the sense of section 7; it is kept because the MTP block
-//! pairs the *next* token with the hidden state of the *previous* position, which may have been
-//! computed in an earlier pass.
+//! The last item is only needed for drafting: the MTP block pairs the *next* token with the
+//! hidden state of the *previous* position, which may have been computed in an earlier pass.
 //!
 //! # Copying and going back
 //!

@@ -12,16 +12,20 @@
 //!   the same handle implements [`moe_server::Engine`] for the HTTP server.
 //! - [`EngineConfig`], [`Request`], [`Event`], [`Summary`]: the plain data around it.
 //! - [`EngineStats`]: counters (passes, rows, accepted tokens per draft source, times).
+//! - [`DraftShortlist`]: the token list of a cheap draft head (frequent tokens plus those of the
+//!   conversation), handed to the backend.
 //! - [`toy`]: a backend without weights, for tests.
 
 mod engine;
 mod serve;
+pub mod shortlist;
 mod stats;
 pub mod toy;
 mod types;
 mod worker;
 
 pub use engine::{Engine, Generation, SubmitError};
+pub use shortlist::DraftShortlist;
 pub use stats::{EngineStats, SourceCounters};
 pub use types::{EngineConfig, Event, Finish, Request, Summary, TokenLogprob};
 

@@ -103,15 +103,23 @@ jobs:
       # Here that must not happen: the wrapper fails the job if the output has such a
       # hint. --show-output is needed because the harness hides the output of passing
       # tests. Two variables are provided by jobs of their own further down
-      # (nano-headers, vulkan) and are therefore allowed to be missing here. Two more
-      # name optional local setups that CI does not provide: the rescaled test
-      # checkpoint as a directory (the reference tests derive it themselves) and a
-      # Python for an optional cross-check.
+      # (nano-headers, vulkan) and are therefore allowed to be missing here. One more
+      # names an optional local setup that CI does not provide: the rescaled test
+      # checkpoint as a directory (the reference tests derive it themselves).
       - name: cargo test (a test that skips itself fails the job)
         env:
-          ALLOW_MISSING: MOE_NANO_HEADERS_DIR MOE_VK_CACHE_DIR MOE_TINY_X32_MODEL_DIR MOE_REFPY_PYTHON
+          ALLOW_MISSING: MOE_NANO_HEADERS_DIR MOE_VK_CACHE_DIR MOE_TINY_X32_MODEL_DIR
           FORBID: "SKIPPED: python3 is not available"
         run: bash .github/scripts/test-no-skips.sh cargo test --workspace --locked -- --show-output
+
+      # The accuracy tool's bindings to the reference backend sit behind a feature so that
+      # the crate builds without them; lint and test that feature here.
+      - name: cargo clippy and test (moe-eval with the reference feature)
+        env:
+          ALLOW_MISSING: MOE_TINY_X32_MODEL_DIR
+        run: |
+          cargo clippy -p moe-eval --features reference --all-targets --locked -- -D warnings
+          bash .github/scripts/test-no-skips.sh cargo test -p moe-eval --features reference --locked -- --show-output
 
   build-linux-x86_64:
     name: build (x86_64-unknown-linux-gnu)

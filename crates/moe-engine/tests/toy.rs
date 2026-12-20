@@ -30,6 +30,7 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         stop_sequences: Vec::new(),
         logprobs: None,
         prediction: Vec::new(),
+        cache_key: None,
     }
 }
 
@@ -102,8 +103,11 @@ fn drafts_never_change_the_output() {
         assert_eq!(stats.draft_rows, 0);
         for policy in policies {
             for (lookup, mtp) in [(true, true), (true, false), (false, true)] {
+                // A perfect draft head for greedy decoding; a poor one when sampling, so that
+                // drafts are also thrown away.
+                let error = if sampler.temperature == 0.0 { 0.0 } else { 1.5 };
                 let drafting = Engine::start(
-                    ToyBackend::new(VOCAB, 3),
+                    ToyBackend::new(VOCAB, 3).with_mtp_error(error),
                     EngineConfig {
                         draft: policy,
                         lookup,
@@ -263,8 +267,11 @@ fn a_shared_prefix_is_not_read_again() {
         &held,
         request(&third_prompt, 30, SamplerParams::default(), 3),
     );
+    // Without a cache key the held conversation is not rolled back (its owner may continue
+    // it): the common part is copied into a new conversation.
     assert_eq!(summary.cached_tokens, 149);
-    assert_eq!(counters.rollbacks.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.rollbacks.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.forks.load(Ordering::Relaxed), 1);
     let fresh = run(
         &engine(Policy::Gate),
         request(&third_prompt, 30, SamplerParams::default(), 3),
@@ -283,13 +290,26 @@ fn a_shared_prefix_is_not_read_again() {
     let other = prompt(9, 40);
     let (_, summary) = run(&held, request(&other, 5, SamplerParams::default(), 4));
     assert_eq!(summary.cached_tokens, 0);
+    // The repeated prompt was copied too (its first copy may still be continued by its
+    // owner): four conversations are held.
     let stats = held.stats();
-    assert_eq!(stats.held, 2);
+    assert_eq!(stats.held, 4);
     assert_eq!(
         stats.cached_tokens,
         179 + 149 + third_prompt.len() as u64 - 1
     );
     assert_eq!(stats.requests, 5);
+    assert_eq!((stats.cache_hits, stats.forks, stats.rollbacks), (3, 2, 0));
+
+    // The first conversation kept its whole state through all of this.
+    let mut fourth_prompt = second_prompt.clone();
+    fourth_prompt.extend_from_slice(&second);
+    fourth_prompt.extend_from_slice(&[4, 4]);
+    let (_, summary) = run(
+        &held,
+        request(&fourth_prompt, 5, SamplerParams::default(), 5),
+    );
+    assert_eq!(summary.cached_tokens as usize, 184 + 30 - 1);
 }
 
 #[test]
@@ -653,4 +673,532 @@ fn shutting_down_ends_running_generations() {
         e.generate(request(&[1], 1, SamplerParams::default(), 1)),
         Err(SubmitError::Stopped)
     ));
+}
+
+fn keyed(mut request: Request, key: u64) -> Request {
+    request.cache_key = Some(key);
+    request
+}
+
+/// The next turn the way the engine sees it: the previous prompt, the answer, a new message.
+fn next_turn(prompt: &[u32], answer: &[u32], message: &[u32]) -> Vec<u32> {
+    let mut next = prompt.to_vec();
+    next.extend_from_slice(answer);
+    next.extend_from_slice(message);
+    next
+}
+
+/// Two chats that share a long system text, alternating, with and without cache keys: each
+/// keeps its own state, and every turn reuses everything but the last generated token.
+#[test]
+fn two_chats_with_the_same_system_text_keep_their_cache() {
+    let system = prompt(77, 100);
+    for keys in [false, true] {
+        let held = Engine::start(ToyBackend::new(VOCAB, 3), config(Policy::Gate)).unwrap();
+        let mut chats: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+        for (turn, chat) in [0usize, 1, 0, 1, 0, 1].into_iter().enumerate() {
+            let message = [10 + chat as u32, 20 + turn as u32, 30, 31];
+            let prompt = match chats.get(chat) {
+                Some((last_prompt, last_answer)) => next_turn(last_prompt, last_answer, &message),
+                None => next_turn(&system, &[], &message),
+            };
+            let mut request = request(&prompt, 12, SamplerParams::default(), turn as u64);
+            if keys {
+                request = keyed(request, 1000 + chat as u64);
+            }
+            let (answer, summary) = run(&held, request.clone());
+            // Same tokens as a fresh engine.
+            let fresh = run(&engine(Policy::Gate), request);
+            assert_eq!(answer, fresh.0, "keys {keys}, turn {turn}");
+            let expected = match chats.get(chat) {
+                Some((last_prompt, last_answer)) => last_prompt.len() + last_answer.len() - 1,
+                // The first chat reads everything; the second one starts from a copy of the
+                // first at its last checkpoint inside the system text (a chunk boundary).
+                None if chat == 0 => 0,
+                None => 64,
+            };
+            assert_eq!(
+                summary.cached_tokens as usize, expected,
+                "keys {keys}, turn {turn}"
+            );
+            if chat < chats.len() {
+                chats[chat] = (prompt, answer);
+            } else {
+                chats.push((prompt, answer));
+            }
+        }
+        let stats = held.stats();
+        assert_eq!(stats.forks, 1, "keys {keys}");
+        assert_eq!(stats.rollbacks, 0, "keys {keys}");
+        assert_eq!(stats.held, 2, "keys {keys}");
+        assert_eq!(stats.cache_hits, 5, "keys {keys}");
+        assert_eq!(stats.keyed_hits, if keys { 4 } else { 0 }, "keys {keys}");
+    }
+}
+
+/// The same key with a prompt that leaves the held conversation (an edited turn, or another
+/// chat under the same `user`): the common part is copied, the held one stays. Only a backend
+/// that cannot copy rolls the conversation of the same key back in place; one of another key
+/// is never taken.
+#[test]
+fn the_same_key_copies_and_rolls_back_only_without_fork() {
+    for failing in [false, true] {
+        let backend = if failing {
+            ToyBackend::new(VOCAB, 3).with_failing_fork()
+        } else {
+            ToyBackend::new(VOCAB, 3)
+        };
+        let counters = backend.counters();
+        let held = Engine::start(backend, config(Policy::Gate)).unwrap();
+        let first_prompt = prompt(6, 150);
+        let (first, _) = run(
+            &held,
+            keyed(request(&first_prompt, 20, SamplerParams::default(), 1), 9),
+        );
+        let edited = next_turn(&first_prompt, &first[..3], &[5, 5]);
+        let (again, summary) = run(
+            &held,
+            keyed(request(&edited, 20, SamplerParams::default(), 2), 9),
+        );
+        assert_eq!(summary.cached_tokens, 149, "failing fork {failing}");
+        let fresh = run(
+            &engine(Policy::Gate),
+            request(&edited, 20, SamplerParams::default(), 2),
+        );
+        assert_eq!(again, fresh.0);
+        let stats = held.stats();
+        if failing {
+            assert_eq!(counters.rollbacks.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                (
+                    stats.held,
+                    stats.keyed_hits,
+                    stats.rollbacks,
+                    stats.fork_errors
+                ),
+                (1, 1, 1, 1)
+            );
+            // Another key finds nothing it may take: it reads from the start.
+            let (_, summary) = run(
+                &held,
+                keyed(request(&edited, 5, SamplerParams::default(), 3), 10),
+            );
+            assert_eq!(summary.cached_tokens, 0);
+        } else {
+            assert_eq!(counters.rollbacks.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.forks.load(Ordering::Relaxed), 1);
+            assert_eq!((stats.held, stats.keyed_hits, stats.forks), (2, 1, 1));
+        }
+    }
+}
+
+/// A held conversation under another key is never taken over, even if the new prompt
+/// continues all of it: it is copied, and its owner finds it unchanged.
+#[test]
+fn a_conversation_of_another_key_is_copied_not_taken() {
+    let held = Engine::start(ToyBackend::new(VOCAB, 3), config(Policy::Off)).unwrap();
+    let base = prompt(8, 90);
+    let (answer, _) = run(
+        &held,
+        keyed(request(&base, 10, SamplerParams::default(), 1), 1),
+    );
+    let theirs = next_turn(&base, &answer, &[3, 3, 3]);
+    let (_, summary) = run(
+        &held,
+        keyed(request(&theirs, 10, SamplerParams::default(), 2), 2),
+    );
+    assert_eq!(summary.cached_tokens as usize, 90 + 10 - 1);
+    let mine = next_turn(&base, &answer, &[4, 4, 4]);
+    let (_, summary) = run(
+        &held,
+        keyed(request(&mine, 10, SamplerParams::default(), 3), 1),
+    );
+    assert_eq!(summary.cached_tokens as usize, 90 + 10 - 1);
+    let stats = held.stats();
+    assert_eq!((stats.forks, stats.keyed_hits, stats.held), (1, 1, 2));
+}
+
+/// Over the limit the least valuable idle conversation goes: a long one outlives a short one
+/// that was used later. Nothing is dropped for being idle.
+#[test]
+fn eviction_weighs_size_against_age_and_never_happens_in_idle_time() {
+    let held = Engine::start(
+        ToyBackend::new(VOCAB, 0),
+        EngineConfig {
+            max_held: 2,
+            ..config(Policy::Off)
+        },
+    )
+    .unwrap();
+    let long = prompt(60, 300);
+    let short_a = prompt(61, 20);
+    let short_b = prompt(62, 20);
+    for p in [&long, &short_a, &short_b] {
+        run(&held, request(p, 4, SamplerParams::greedy(), 1));
+    }
+    let stats = held.stats();
+    assert_eq!((stats.held, stats.evictions), (2, 1));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(held.stats().held, 2);
+    let (_, summary) = run(&held, request(&long, 4, SamplerParams::greedy(), 1));
+    assert_eq!(
+        summary.cached_tokens, 299,
+        "the long conversation was dropped"
+    );
+    let (_, summary) = run(&held, request(&short_a, 4, SamplerParams::greedy(), 1));
+    assert_eq!(
+        summary.cached_tokens, 0,
+        "the older short conversation was kept"
+    );
+}
+
+/// Mean acceptance of the MTP draft rows (source 0) of an engine.
+fn mtp_acceptance(engine: &Engine) -> (u64, u64) {
+    let stats = engine.stats();
+    let source = &stats.sources[0];
+    assert_eq!(source.name, "model");
+    (source.accepted, source.rows)
+}
+
+/// A draft head that matches the model well: drawn with the same keyed noise as the
+/// verification it is accepted almost always, also at temperature 1; drawn greedily only when
+/// the target happens to draw its most likely token. The output is the same either way.
+#[test]
+fn coupled_mtp_drafts_are_accepted_far_more_often_when_sampling() {
+    let vocab = 64;
+    let run_with = |coupled: Option<bool>, sampler: &SamplerParams, seed: u64, p: &[u32]| {
+        let engine = Engine::start(
+            ToyBackend::new(vocab, 3).with_mtp_error(0.25),
+            EngineConfig {
+                draft: if coupled.is_some() {
+                    Policy::FixedDepth(3)
+                } else {
+                    Policy::Off
+                },
+                lookup: false,
+                mtp_coupled: coupled.unwrap_or(true),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (tokens, _) = run(&engine, request(p, 150, sampler.clone(), seed));
+        let counts = if coupled.is_some() {
+            mtp_acceptance(&engine)
+        } else {
+            (0, 0)
+        };
+        (tokens, counts, engine.stats())
+    };
+    // A draft head identical to the target: every coupled draft is accepted, also at T 1.0.
+    let exact = Engine::start(
+        ToyBackend::new(vocab, 3),
+        EngineConfig {
+            draft: Policy::FixedDepth(3),
+            lookup: false,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let p: Vec<u32> = prompt(95, 12).iter().map(|t| t % vocab as u32).collect();
+    run(&exact, request(&p, 150, SamplerParams::default(), 1));
+    let (accepted, rows) = mtp_acceptance(&exact);
+    assert!(rows > 100);
+    assert_eq!(accepted, rows, "identical draft head");
+    for sampler in [SamplerParams::default(), SamplerParams::greedy()] {
+        let mut coupled_total = (0, 0);
+        let mut greedy_total = (0, 0);
+        for seed in 0..4u64 {
+            let p: Vec<u32> = prompt(seed as u32 + 90, 12)
+                .iter()
+                .map(|t| t % vocab as u32)
+                .collect();
+            let (plain, _, _) = run_with(None, &sampler, seed, &p);
+            let (coupled, counts, stats) = run_with(Some(true), &sampler, seed, &p);
+            assert_eq!(coupled, plain, "coupled, seed {seed}");
+            assert!(stats.mtp_coupled);
+            assert_eq!(stats.mtp_picked_steps, stats.mtp_steps);
+            coupled_total = (coupled_total.0 + counts.0, coupled_total.1 + counts.1);
+            let (greedy, counts, stats) = run_with(Some(false), &sampler, seed, &p);
+            assert_eq!(greedy, plain, "greedy draft, seed {seed}");
+            assert_eq!(stats.mtp_picked_steps, 0);
+            greedy_total = (greedy_total.0 + counts.0, greedy_total.1 + counts.1);
+        }
+        let rate = |(accepted, rows): (u64, u64)| accepted as f64 / rows.max(1) as f64;
+        eprintln!(
+            "toy, MTP error 0.25, temperature {}: coupled {}/{} = {:.3}, greedy {}/{} = {:.3}",
+            sampler.temperature,
+            coupled_total.0,
+            coupled_total.1,
+            rate(coupled_total),
+            greedy_total.0,
+            greedy_total.1,
+            rate(greedy_total)
+        );
+        if sampler.temperature == 0.0 {
+            // Greedy decoding: both ways draft the argmax of the draft logits.
+            assert_eq!(coupled_total, greedy_total);
+            assert!(rate(coupled_total) > 0.2);
+        } else {
+            assert!(rate(coupled_total) > 0.6, "coupled {coupled_total:?}");
+            assert!(rate(greedy_total) < 0.4, "greedy {greedy_total:?}");
+            assert!(rate(coupled_total) > 2.0 * rate(greedy_total));
+        }
+    }
+}
+
+/// Drawing in the backend: without log probabilities no row of logits reaches the engine, and
+/// the tokens are those of reading the logits and drawing in the engine (every sampler, every
+/// policy).
+#[test]
+fn the_engine_reads_no_logits_without_logprobs() {
+    for (case, sampler) in samplers().into_iter().enumerate() {
+        let p = prompt(case as u32 + 40, 20);
+        for policy in [
+            Policy::Off,
+            Policy::Gate,
+            Policy::FixedDepth(1),
+            Policy::FixedDepth(3),
+            Policy::All,
+        ] {
+            let run_with = |backend_picks: bool, logprobs: Option<u32>| {
+                let backend = ToyBackend::new(VOCAB, 3).with_mtp_error(0.5);
+                let counters = backend.counters();
+                let engine = Engine::start(
+                    backend,
+                    EngineConfig {
+                        draft: policy,
+                        backend_picks,
+                        ..EngineConfig::default()
+                    },
+                )
+                .unwrap();
+                let mut r = request(&p, 80, sampler.clone(), 3);
+                r.logprobs = logprobs;
+                let (tokens, _) = run(&engine, r);
+                (tokens, engine.stats(), counters)
+            };
+            let (host, host_stats, _) = run_with(false, None);
+            assert_eq!(host_stats.logit_rows_read, host_stats.rows);
+            assert_eq!(host_stats.picked_rows, 0);
+            let (drawn, stats, counters) = run_with(true, None);
+            assert_eq!(drawn, host, "sampler {case}, {policy:?}");
+            assert_eq!(stats.logit_rows_read, 0, "sampler {case}, {policy:?}");
+            assert_eq!(counters.logit_rows_returned.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.picked_rows, stats.rows);
+            assert_eq!(counters.rows_drawn.load(Ordering::Relaxed), stats.rows);
+            // With log probabilities the rows come back, and the answer is still the same.
+            let (with_logprobs, stats, counters) = run_with(true, Some(2));
+            assert_eq!(with_logprobs, host);
+            assert_eq!(stats.logit_rows_read, stats.rows);
+            assert_eq!(
+                counters.logit_rows_returned.load(Ordering::Relaxed),
+                stats.rows
+            );
+        }
+    }
+}
+
+/// The tokens are those of a plain loop that reads the logits and samples them, without the
+/// engine: the result before the backend drew tokens itself.
+#[test]
+fn drawn_tokens_equal_a_plain_sampling_loop() {
+    for (case, sampler) in samplers().into_iter().enumerate() {
+        let p = prompt(case as u32 + 60, 15);
+        let mut context = p.clone();
+        let mut expected = Vec::new();
+        for _ in 0..50 {
+            let logits = ToyBackend::logits_after(VOCAB, &context);
+            let position = context.len() as u64;
+            let token = moe_sample::sample(&logits, &sampler, 5, position)
+                .unwrap()
+                .token;
+            expected.push(token);
+            context.push(token);
+        }
+        for policy in [Policy::Off, Policy::Gate, Policy::FixedDepth(3)] {
+            let (tokens, _) = run(&engine(policy), request(&p, 50, sampler.clone(), 5));
+            assert_eq!(tokens, expected, "sampler {case}, {policy:?}");
+        }
+    }
+}
+
+/// A backend that implements only the required methods: the default implementations of
+/// `forward_picked` (logits on the host side of the trait), `mtp_draft_with` (greedy) and
+/// `fork` (export and import, which the toy does not have) are used.
+struct OnlyRequired(ToyBackend);
+
+impl moe_core::Backend for OnlyRequired {
+    type Error = moe_engine::toy::ToyError;
+    type Checkpoint = usize;
+
+    fn desc(&self) -> &moe_core::ModelDesc {
+        self.0.desc()
+    }
+    fn open(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.0.open(c)
+    }
+    fn close(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.0.close(c)
+    }
+    fn committed_len(&self, c: u64) -> Option<u64> {
+        self.0.committed_len(c)
+    }
+    fn forward(
+        &mut self,
+        rows: &[moe_core::RowRequest],
+        options: &moe_core::PassOptions,
+    ) -> Result<moe_core::PassOutput, Self::Error> {
+        self.0.forward(rows, options)
+    }
+    fn commit(&mut self, rows: &[u32]) -> Result<(), Self::Error> {
+        self.0.commit(rows)
+    }
+    fn checkpoint(&mut self, c: u64) -> Result<usize, Self::Error> {
+        self.0.checkpoint(c)
+    }
+    fn rollback(&mut self, c: u64, checkpoint: &usize) -> Result<(), Self::Error> {
+        self.0.rollback(c, checkpoint)
+    }
+    fn export_state(&self, c: u64) -> Result<moe_core::ConversationState, Self::Error> {
+        self.0.export_state(c)
+    }
+    fn import_state(
+        &mut self,
+        c: u64,
+        state: moe_core::ConversationState,
+    ) -> Result<(), Self::Error> {
+        self.0.import_state(c, state)
+    }
+    fn mtp_draft(
+        &mut self,
+        c: u64,
+        first: u32,
+        steps: usize,
+    ) -> Result<moe_core::MtpDraft, Self::Error> {
+        self.0.mtp_draft(c, first, steps)
+    }
+}
+
+#[test]
+fn a_backend_with_only_the_required_methods_gives_the_same_tokens() {
+    use moe_core::Backend as _;
+    for (case, sampler) in samplers().into_iter().enumerate() {
+        let p = prompt(case as u32 + 70, 20);
+        let native = run(
+            &engine(Policy::FixedDepth(2)),
+            request(&p, 60, sampler.clone(), 8),
+        );
+        let backend = ToyBackend::new(VOCAB, 3);
+        let counters = backend.counters();
+        let plain = Engine::start(OnlyRequired(backend), config(Policy::FixedDepth(2))).unwrap();
+        let (tokens, _) = run(&plain, request(&p, 60, sampler.clone(), 8));
+        assert_eq!(tokens, native.0, "sampler {case}");
+        let stats = plain.stats();
+        // The default implementation reads the logits inside the trait, not in the engine.
+        assert_eq!(stats.logit_rows_read, 0);
+        assert_eq!(stats.picked_rows, stats.rows);
+        assert_eq!(
+            counters.logit_rows_returned.load(Ordering::Relaxed),
+            stats.rows
+        );
+        // Greedy drafts without probabilities.
+        assert!(stats.mtp_steps > 0);
+        assert_eq!(stats.mtp_picked_steps, 0);
+        // The default fork needs export and import, which the toy lacks: a prompt that leaves a
+        // held conversation starts from nothing instead of taking it.
+        let mut edited = p[..19].to_vec();
+        edited.push((p[19] + 1) % VOCAB as u32);
+        let (_, summary) = run(&plain, request(&edited, 4, sampler.clone(), 1));
+        assert_eq!(summary.cached_tokens, 0);
+        assert_eq!(plain.stats().fork_errors, 1);
+    }
+    // The defaults are really the trait's: the toy itself overrides them.
+    let mut toy = OnlyRequired(ToyBackend::new(VOCAB, 3));
+    toy.open(1).unwrap();
+    assert!(toy.fork(1, 2, None).is_err());
+}
+
+#[test]
+fn the_draft_shortlist_reaches_the_backend_and_its_coverage_is_counted() {
+    let backend = ToyBackend::new(VOCAB, 3);
+    let counters = backend.counters();
+    let engine = Engine::start(
+        backend,
+        EngineConfig {
+            shortlist_frequent: vec![1, 2, 3, 2],
+            ..config(Policy::Gate)
+        },
+    )
+    .unwrap();
+    let p = prompt(80, 30);
+    let (tokens, _) = run(&engine, request(&p, 40, SamplerParams::default(), 2));
+    let stats = engine.stats();
+    let (hits, misses) = stats.shortlist_coverage;
+    assert_eq!(hits + misses, tokens.len() as u64);
+    // The toy vocabulary is small and the conversation soon repeats itself.
+    assert!(hits > misses, "{hits} hits, {misses} misses");
+    assert!(stats.shortlists_sent > 0);
+    assert_eq!(
+        counters.shortlists.load(Ordering::Relaxed),
+        stats.shortlists_sent
+    );
+    let distinct: std::collections::BTreeSet<u32> =
+        p.iter().chain(&tokens).copied().chain([1, 2, 3]).collect();
+    assert!(counters.shortlist_len.load(Ordering::Relaxed) as usize <= distinct.len());
+    assert!(counters.shortlist_len.load(Ordering::Relaxed) >= 3);
+}
+
+/// Coupling with the same keyed noise, on synthetic rows: a draft identical to the target
+/// always agrees; a disturbed one agrees about as often as the coupling theory says, between
+/// (1 - TV) / (1 + TV) and 1 - TV (TV: total variation distance of the two sampling
+/// distributions).
+#[test]
+fn coupled_drawing_agrees_within_the_bounds_of_the_theory() {
+    use moe_sample::LogprobSpace;
+    let vocab = 64;
+    let params = SamplerParams::default();
+    let probabilities = |logits: &[f32]| -> Vec<f64> {
+        let all = moe_sample::logprobs(logits, &params, 0, vocab, LogprobSpace::Sampling).unwrap();
+        let mut p = vec![0.0; vocab];
+        for t in all.top {
+            p[t.token as usize] = t.logprob.exp();
+        }
+        p
+    };
+    for scale in [0.0f32, 0.1, 0.5, 1.0, 2.0] {
+        let (mut agree, mut low, mut high) = (0.0, 0.0, 0.0);
+        let positions = 3000u64;
+        for position in 0..positions {
+            let target = ToyBackend::logits_after(vocab, &[position as u32, 7]);
+            let noise = ToyBackend::logits_after(vocab, &[position as u32, 8]);
+            let draft: Vec<f32> = target
+                .iter()
+                .zip(&noise)
+                .map(|(t, n)| t + scale * n / 4.0)
+                .collect();
+            let a = moe_sample::sample(&target, &params, 11, position)
+                .unwrap()
+                .token;
+            let b = moe_sample::sample(&draft, &params, 11, position)
+                .unwrap()
+                .token;
+            agree += f64::from(u8::from(a == b));
+            let (p, q) = (probabilities(&target), probabilities(&draft));
+            let tv = 0.5 * p.iter().zip(&q).map(|(x, y)| (x - y).abs()).sum::<f64>();
+            low += (1.0 - tv) / (1.0 + tv);
+            high += 1.0 - tv;
+        }
+        let n = positions as f64;
+        let (agree, low, high) = (agree / n, low / n, high / n);
+        eprintln!("disturbance {scale}: agreement {agree:.3}, bounds {low:.3} to {high:.3}");
+        if scale == 0.0 {
+            assert_eq!(agree, 1.0);
+        } else {
+            // Three standard errors of a rate from 3000 positions.
+            assert!(
+                agree >= low - 0.03 && agree <= high + 0.03,
+                "{scale}: {agree} {low} {high}"
+            );
+        }
+    }
 }

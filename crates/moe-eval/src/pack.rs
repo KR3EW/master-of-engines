@@ -62,6 +62,7 @@ use crate::metrics::log_sum_exp;
 use crate::read::{
     BackendSource, PositionSelect, ReadConfig, ReadReport, RowSource, compare_sources,
 };
+use crate::write::{Writer, WriterError};
 
 const MAGIC: &[u8; 8] = b"MOEREFPK";
 const END_MAGIC: &[u8; 8] = b"MOEREFEN";
@@ -103,6 +104,51 @@ pub struct PackText {
     pub rows: usize,
     /// SHA-256 over the tokens as little-endian `u32`.
     pub token_sha256: String,
+    /// First position that can have a row (absent: 0). Used by write packs, which hold rows
+    /// only for the written part of a text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_from: Option<usize>,
+    /// End of the positions that can have a row (absent: the number of tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_to: Option<usize>,
+}
+
+impl PackText {
+    /// The positions `[from, to)` that can have a row.
+    pub fn row_range(&self) -> (usize, usize) {
+        (
+            self.rows_from.unwrap_or(0),
+            self.rows_to.unwrap_or(self.tokens),
+        )
+    }
+
+    /// Whether position `p` has a row under `select`.
+    pub fn has_row(&self, select: &PositionSelect, p: usize) -> bool {
+        let (from, to) = self.row_range();
+        p >= from && p < to && select.selects(p)
+    }
+
+    /// Number of rows under `select`.
+    pub fn row_count(&self, select: &PositionSelect) -> usize {
+        let (from, to) = self.row_range();
+        select.count(to).saturating_sub(select.count(from))
+    }
+}
+
+/// What a write pack says about how its texts were written.
+///
+/// A write pack holds, per prompt, the text the reference wrote after it (prompt plus
+/// written tokens) and the rows of logits each written token was chosen from. It replaces the
+/// reference on the write path ([`ReplayWriter`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WritePackInfo {
+    /// How tokens were chosen (the [`crate::write::Chooser::id`]).
+    pub chooser: String,
+    /// Tokens of every text that served as its prompt (texts that are shorter are used
+    /// whole).
+    pub prompt_tokens: usize,
+    /// Tokens written after every prompt.
+    pub new_tokens: usize,
 }
 
 /// The header of a reference pack.
@@ -126,8 +172,46 @@ pub struct PackHeader {
     pub select: PositionSelect,
     /// The texts in body order.
     pub texts: Vec<PackText>,
+    /// Present in a write pack: how the texts were written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<WritePackInfo>,
     /// Hash over what determines the content (see the module documentation).
     pub key_sha256: String,
+}
+
+impl PackHeader {
+    /// The key of this header's content (see [`pack_key`]); what `key_sha256` must hold.
+    pub fn computed_key(&self) -> String {
+        let mut key = pack_key(
+            &self.model,
+            &self.reference,
+            &self.corpus,
+            self.vocab,
+            self.select,
+        );
+        let ranges: Vec<String> = self
+            .texts
+            .iter()
+            .filter(|t| t.rows_from.is_some() || t.rows_to.is_some())
+            .map(|t| {
+                let (from, to) = t.row_range();
+                format!("{}:{from}-{to}", t.id)
+            })
+            .collect();
+        if !ranges.is_empty() || self.write.is_some() {
+            // Only packs that use the newer fields get the longer key, so the keys of all
+            // earlier packs stay valid.
+            let mut text = format!("{key}\nranges {}\n", ranges.join(","));
+            if let Some(write) = &self.write {
+                text.push_str(&format!(
+                    "write {} {} {}\n",
+                    write.chooser, write.prompt_tokens, write.new_tokens
+                ));
+            }
+            key = sha256_hex(text.as_bytes());
+        }
+        key
+    }
 }
 
 /// What a caller says about a pack it is about to write.
@@ -335,8 +419,11 @@ pub fn write_reference_pack<B: Backend>(
                 tokens: text.tokens.len(),
                 rows: select.count(text.tokens.len()),
                 token_sha256: text.token_sha256(),
+                rows_from: None,
+                rows_to: None,
             })
             .collect(),
+        write: None,
         key_sha256: key.clone(),
     };
     let json = serde_json::to_vec(&header).map_err(|e| Error::json("pack header", e))?;
@@ -443,6 +530,7 @@ impl PackSource {
                 corpus: CorpusInfo::default(),
                 select: PositionSelect::default(),
                 texts: Vec::new(),
+                write: None,
                 key_sha256: String::new(),
             },
             next_text: 0,
@@ -487,7 +575,8 @@ impl PackSource {
             .map_err(|_| Error::Pack("invalid position selection".into()))?;
         let mut body = 0u64;
         for text in &header.texts {
-            if text.rows != header.select.count(text.tokens) {
+            let (from, to) = text.row_range();
+            if from > to || to > text.tokens || text.rows != text.row_count(&header.select) {
                 return Err(Error::Pack(format!("{}: row count does not fit", text.id)));
             }
             body = u64::try_from(text.tokens)
@@ -506,14 +595,7 @@ impl PackSource {
                 "file has {file_len} bytes, the header describes {expected} (truncated or damaged)"
             )));
         }
-        let key = pack_key(
-            &header.model,
-            &header.reference,
-            &header.corpus,
-            header.vocab,
-            header.select,
-        );
-        if key != header.key_sha256 {
+        if header.computed_key() != header.key_sha256 {
             return Err(Error::Pack(
                 "key does not match the header it sits in".into(),
             ));
@@ -525,6 +607,60 @@ impl PackSource {
     /// The header of the pack.
     pub fn header(&self) -> &PackHeader {
         &self.header
+    }
+
+    /// Starts the next text of the pack and returns its entry and its stored tokens. The
+    /// rows follow through [`RowSource::rows`] with the text's ID.
+    pub fn begin_stored_text(&mut self) -> Result<(PackText, Vec<u32>)> {
+        let (entry, bytes) = self.read_stored_tokens()?;
+        if sha256_hex(&bytes) != entry.token_sha256 {
+            return Err(Error::Pack(format!(
+                "{}: stored tokens do not match their hash",
+                entry.id
+            )));
+        }
+        let tokens = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| u32::from_le_bytes(chunk))
+            .collect();
+        Ok((entry, tokens))
+    }
+
+    /// Reads the token bytes of the next text and moves to its rows.
+    fn read_stored_tokens(&mut self) -> Result<(PackText, Vec<u8>)> {
+        if self.rows_left != 0 {
+            return Err(Error::Pack("previous text was not read to its end".into()));
+        }
+        let entry = self
+            .header
+            .texts
+            .get(self.next_text)
+            .ok_or_else(|| Error::Pack("the pack has no further text".into()))?
+            .clone();
+        let mut bytes = vec![0u8; entry.tokens * 4];
+        self.take(&mut bytes)?;
+        self.next_text += 1;
+        self.rows_left = entry.rows;
+        self.position = 0;
+        Ok((entry, bytes))
+    }
+
+    /// Reads the next text without using it (its bytes still count for the content hash).
+    /// Returns its ID.
+    pub fn skip_text(&mut self) -> Result<String> {
+        let (entry, _) = self.begin_stored_text()?;
+        let row_bytes = self.header.vocab * self.header.encoding.bytes_per_value();
+        let mut buffer = std::mem::take(&mut self.bytes);
+        buffer.resize(row_bytes, 0);
+        while self.rows_left > 0 {
+            self.take(&mut buffer)?;
+            self.rows_left -= 1;
+        }
+        self.bytes = buffer;
+        self.position = entry.tokens;
+        Ok(entry.id)
     }
 
     fn take(&mut self, buffer: &mut [u8]) -> Result<()> {
@@ -575,16 +711,14 @@ impl RowSource for PackSource {
             .header
             .texts
             .get(self.next_text)
-            .ok_or_else(|| Error::Pack(format!("{}: the pack has no further text", text.id)))?
-            .clone();
+            .ok_or_else(|| Error::Pack(format!("{}: the pack has no further text", text.id)))?;
         if entry.id != text.id {
             return Err(Error::Pack(format!(
                 "texts out of order: the pack continues with `{}`, the corpus with `{}`",
                 entry.id, text.id
             )));
         }
-        let mut bytes = vec![0u8; entry.tokens * 4];
-        self.take(&mut bytes)?;
+        let (entry, bytes) = self.read_stored_tokens()?;
         let same = entry.tokens == text.tokens.len()
             && bytes
                 .as_chunks::<4>()
@@ -598,9 +732,6 @@ impl RowSource for PackSource {
                 text.id
             )));
         }
-        self.next_text += 1;
-        self.rows_left = entry.rows;
-        self.position = 0;
         Ok(())
     }
 
@@ -618,10 +749,16 @@ impl RowSource for PackSource {
             )));
         }
         let row_bytes = self.header.vocab * self.header.encoding.bytes_per_value();
+        let entry = self
+            .next_text
+            .checked_sub(1)
+            .and_then(|i| self.header.texts.get(i))
+            .ok_or_else(|| Error::Pack("rows requested before a text was begun".into()))?
+            .clone();
         let mut buffer = std::mem::take(&mut self.bytes);
         buffer.resize(row_bytes, 0);
         for (index, &wanted) in want.iter().enumerate() {
-            if wanted != self.header.select.selects(start + index) {
+            if wanted != entry.has_row(&self.header.select, start + index) {
                 return Err(Error::Pack(
                     "the requested positions are not the positions the pack stores".into(),
                 ));
@@ -685,6 +822,521 @@ pub fn compare_read_pack<C: Backend>(
     let header = source.header.clone();
     let content = source.finish()?;
     Ok((report, header, content))
+}
+
+/// Identity of a pack under construction; a resumed build must have the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BuildPlan {
+    format: String,
+    vocab: usize,
+    encoding: Encoding,
+    model: ModelInfo,
+    reference: SideInfo,
+    corpus: CorpusInfo,
+    select: PositionSelect,
+    write: Option<WritePackInfo>,
+}
+
+/// Writes a reference pack text by text, so that a long computation survives an interruption.
+///
+/// Every finished text is kept as a part file in the directory `<pack>.parts/` beside the
+/// pack. Opening a builder for the same pack again finds the parts and continues after the
+/// last finished text (the plan, i.e. model files, reference side, corpus, encoding and
+/// selection, must be the same). [`PackBuilder::finish`] writes the pack from the parts in one
+/// sequential pass and removes the part directory.
+///
+/// The corpus record of the finished pack (number of texts and tokens, token digest) is
+/// computed from the texts that were actually stored; for a write pack these are the prompts
+/// with what the reference wrote after them.
+pub struct PackBuilder {
+    path: std::path::PathBuf,
+    parts: std::path::PathBuf,
+    plan: BuildPlan,
+    done: Vec<PackText>,
+}
+
+/// One text being written by a [`PackBuilder`].
+pub struct TextPart<'a> {
+    builder: &'a mut PackBuilder,
+    entry: PackText,
+    file: BufWriter<File>,
+    temp: std::path::PathBuf,
+    expected_rows: usize,
+    rows: usize,
+    bytes: Vec<u8>,
+}
+
+/// The directory in which a [`PackBuilder`] keeps the finished texts of `pack`.
+pub fn parts_dir(pack: &Path) -> std::path::PathBuf {
+    let mut name = pack.as_os_str().to_owned();
+    name.push(".parts");
+    std::path::PathBuf::from(name)
+}
+
+fn part_name(index: usize) -> String {
+    format!("text-{index:05}")
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, bytes).map_err(|e| Error::io("writing pack part", e))?;
+    std::fs::rename(&temp, path).map_err(|e| Error::io("writing pack part", e))
+}
+
+impl PackBuilder {
+    /// Starts a pack, or resumes one whose part directory already exists.
+    pub fn open(
+        path: &Path,
+        vocab: usize,
+        encoding: Encoding,
+        meta: &PackMeta,
+        select: PositionSelect,
+        write: Option<WritePackInfo>,
+    ) -> Result<Self> {
+        select.validate()?;
+        if vocab == 0 || vocab > MAX_VOCAB {
+            return Err(Error::Pack(format!("unsupported vocabulary size {vocab}")));
+        }
+        let parts = parts_dir(path);
+        let plan = BuildPlan {
+            format: PACK_FORMAT.to_string(),
+            vocab,
+            encoding,
+            model: meta.model.clone(),
+            reference: meta.reference.clone(),
+            corpus: meta.corpus.clone(),
+            select,
+            write,
+        };
+        let plan_path = parts.join("plan.json");
+        let mut done = Vec::new();
+        if plan_path.exists() {
+            let bytes = std::fs::read(&plan_path).map_err(|e| Error::io("reading pack plan", e))?;
+            let found: BuildPlan =
+                serde_json::from_slice(&bytes).map_err(|e| Error::json("pack plan", e))?;
+            if found != plan {
+                return Err(Error::Pack(format!(
+                    "{} belongs to another pack (model, reference, corpus, encoding or selection differ); move it away to start over",
+                    parts.display()
+                )));
+            }
+            loop {
+                let entry_path = parts.join(format!("{}.json", part_name(done.len())));
+                if !entry_path.exists() {
+                    break;
+                }
+                let bytes =
+                    std::fs::read(&entry_path).map_err(|e| Error::io("reading pack part", e))?;
+                let entry: PackText =
+                    serde_json::from_slice(&bytes).map_err(|e| Error::json("pack part", e))?;
+                let data = parts.join(format!("{}.bin", part_name(done.len())));
+                let expected =
+                    pack_body_bytes(vocab, entry.tokens as u64, entry.rows as u64, encoding);
+                let found = std::fs::metadata(&data)
+                    .map_err(|e| Error::io("reading pack part", e))?
+                    .len();
+                if found != expected {
+                    return Err(Error::Pack(format!(
+                        "{}: {found} bytes, expected {expected}",
+                        data.display()
+                    )));
+                }
+                done.push(entry);
+            }
+        } else {
+            std::fs::create_dir_all(&parts).map_err(|e| Error::io("creating pack parts", e))?;
+            let json = serde_json::to_vec_pretty(&plan).map_err(|e| Error::json("pack plan", e))?;
+            write_atomic(&plan_path, &json)?;
+        }
+        Ok(PackBuilder {
+            path: path.to_path_buf(),
+            parts,
+            plan,
+            done,
+        })
+    }
+
+    /// The texts that are finished, in order.
+    pub fn done(&self) -> &[PackText] {
+        &self.done
+    }
+
+    /// Size of the vocabulary: values per row.
+    pub fn vocab(&self) -> usize {
+        self.plan.vocab
+    }
+
+    /// Starts the next text. `rows_from` and `rows_to` limit the positions that get a row
+    /// (`None`: from the start, to the end).
+    pub fn begin_text(
+        &mut self,
+        id: &str,
+        tokens: &[u32],
+        rows_from: Option<usize>,
+        rows_to: Option<usize>,
+    ) -> Result<TextPart<'_>> {
+        if let Some(&token) = tokens.iter().find(|&&t| t as usize >= self.plan.vocab) {
+            return Err(Error::TargetOutOfRange {
+                target: token,
+                vocab: self.plan.vocab,
+            });
+        }
+        let mut entry = PackText {
+            id: id.to_string(),
+            tokens: tokens.len(),
+            rows: 0,
+            token_sha256: TokenizedText {
+                id: id.to_string(),
+                tokens: tokens.to_vec(),
+            }
+            .token_sha256(),
+            rows_from,
+            rows_to,
+        };
+        let (from, to) = entry.row_range();
+        if from > to || to > tokens.len() {
+            return Err(Error::Pack(format!(
+                "{id}: row range {from}..{to} is outside the text"
+            )));
+        }
+        entry.rows = entry.row_count(&self.plan.select);
+        let temp = self
+            .parts
+            .join(format!("{}.bin.tmp", part_name(self.done.len())));
+        let file = File::create(&temp).map_err(|e| Error::io("creating pack part", e))?;
+        let mut file = BufWriter::with_capacity(1 << 20, file);
+        let mut bytes = Vec::with_capacity(tokens.len() * 4);
+        for token in tokens {
+            bytes.extend_from_slice(&token.to_le_bytes());
+        }
+        file.write_all(&bytes)
+            .map_err(|e| Error::io("writing pack part", e))?;
+        let expected_rows = entry.rows;
+        Ok(TextPart {
+            builder: self,
+            entry,
+            file,
+            temp,
+            expected_rows,
+            rows: 0,
+            bytes,
+        })
+    }
+
+    /// Writes the pack from its parts and removes the part directory.
+    pub fn finish(self) -> Result<PackInfo> {
+        let texts: Vec<TokenizedTextRef<'_>> = self
+            .done
+            .iter()
+            .map(|t| TokenizedTextRef {
+                id: &t.id,
+                token_sha256: &t.token_sha256,
+            })
+            .collect();
+        let mut corpus = self.plan.corpus.clone();
+        corpus.texts = self.done.len();
+        corpus.tokens = self.done.iter().map(|t| t.tokens).sum();
+        corpus.tokens_sha256 = digest_of_refs(&texts);
+        let mut header = PackHeader {
+            format: PACK_FORMAT.to_string(),
+            version: LAYOUT_VERSION,
+            vocab: self.plan.vocab,
+            encoding: self.plan.encoding,
+            model: self.plan.model.clone(),
+            reference: self.plan.reference.clone(),
+            corpus,
+            select: self.plan.select,
+            texts: self.done.clone(),
+            write: self.plan.write.clone(),
+            key_sha256: String::new(),
+        };
+        header.key_sha256 = header.computed_key();
+        let json = serde_json::to_vec(&header).map_err(|e| Error::json("pack header", e))?;
+        let header_len = u32::try_from(json.len())
+            .ok()
+            .filter(|&n| n <= MAX_HEADER_BYTES)
+            .ok_or_else(|| Error::Pack("header too large".into()))?;
+        let temp = self.path.with_extension("refpack.tmp");
+        let file = File::create(&temp).map_err(|e| Error::io("creating reference pack", e))?;
+        let mut out = HashingWriter {
+            inner: BufWriter::with_capacity(1 << 20, file),
+            hasher: Sha256::new(),
+            written: 0,
+        };
+        out.put(MAGIC)?;
+        out.put(&LAYOUT_VERSION.to_le_bytes())?;
+        out.put(&header_len.to_le_bytes())?;
+        out.put(&json)?;
+        out.put(&[0u8; 8][..(8 - json.len() % 8) % 8])?;
+        let mut buffer = vec![0u8; 1 << 20];
+        let mut rows = 0u64;
+        for (index, entry) in self.done.iter().enumerate() {
+            let data = self.parts.join(format!("{}.bin", part_name(index)));
+            let mut part = File::open(&data).map_err(|e| Error::io("reading pack part", e))?;
+            loop {
+                let got = part
+                    .read(&mut buffer)
+                    .map_err(|e| Error::io("reading pack part", e))?;
+                if got == 0 {
+                    break;
+                }
+                out.put(&buffer[..got])?;
+            }
+            rows += entry.rows as u64;
+        }
+        out.put(END_MAGIC)?;
+        let content = out.hasher.clone().finalize();
+        out.inner
+            .write_all(&content)
+            .and_then(|()| out.inner.flush())
+            .map_err(|e| Error::io("writing reference pack", e))?;
+        drop(out.inner);
+        std::fs::rename(&temp, &self.path).map_err(|e| Error::io("writing reference pack", e))?;
+        std::fs::remove_dir_all(&self.parts).map_err(|e| Error::io("removing pack parts", e))?;
+        Ok(PackInfo {
+            content_sha256: hex(&content),
+            key_sha256: header.key_sha256,
+            encoding: self.plan.encoding,
+            bytes: out.written + 32,
+            rows,
+        })
+    }
+}
+
+struct TokenizedTextRef<'a> {
+    id: &'a str,
+    token_sha256: &'a str,
+}
+
+/// The token digest of [`crate::describe::tokens_digest`] from stored hashes.
+fn digest_of_refs(texts: &[TokenizedTextRef<'_>]) -> String {
+    let mut hasher = Sha256::new();
+    for text in texts {
+        hasher.update(text.token_sha256.as_bytes());
+        hasher.update(b"  ");
+        hasher.update(text.id.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex(&hasher.finalize())
+}
+
+impl TextPart<'_> {
+    /// Number of rows the text needs.
+    pub fn expected_rows(&self) -> usize {
+        self.expected_rows
+    }
+
+    /// Whether position `p` gets a row.
+    pub fn wants(&self, p: usize) -> bool {
+        self.entry.has_row(&self.builder.plan.select, p)
+    }
+
+    /// Appends the row of the next position that has one.
+    pub fn push_row(&mut self, row: &[f32]) -> Result<()> {
+        if row.len() != self.builder.plan.vocab {
+            return Err(Error::RowLength {
+                reference: self.builder.plan.vocab,
+                candidate: row.len(),
+            });
+        }
+        if self.rows >= self.expected_rows {
+            return Err(Error::Pack(format!(
+                "{}: more rows than positions",
+                self.entry.id
+            )));
+        }
+        if let Some(index) = row.iter().position(|v| !v.is_finite()) {
+            return Err(Error::NonFinite {
+                side: Side::Reference,
+                index,
+            });
+        }
+        encode_row(row, self.builder.plan.encoding, &mut self.bytes);
+        self.file
+            .write_all(&self.bytes)
+            .map_err(|e| Error::io("writing pack part", e))?;
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Ends the text; from now on it counts as done, also for a resumed build.
+    pub fn finish(mut self) -> Result<()> {
+        if self.rows != self.expected_rows {
+            return Err(Error::Pack(format!(
+                "{}: {} rows written, {} expected",
+                self.entry.id, self.rows, self.expected_rows
+            )));
+        }
+        self.file
+            .flush()
+            .map_err(|e| Error::io("writing pack part", e))?;
+        self.file
+            .get_ref()
+            .sync_all()
+            .map_err(|e| Error::io("writing pack part", e))?;
+        let index = self.builder.done.len();
+        let data = self.builder.parts.join(format!("{}.bin", part_name(index)));
+        std::fs::rename(&self.temp, &data).map_err(|e| Error::io("writing pack part", e))?;
+        let json =
+            serde_json::to_vec_pretty(&self.entry).map_err(|e| Error::json("pack part", e))?;
+        write_atomic(
+            &self
+                .builder
+                .parts
+                .join(format!("{}.json", part_name(index))),
+            &json,
+        )?;
+        self.builder.done.push(self.entry.clone());
+        Ok(())
+    }
+}
+
+/// The reference on the write path, replayed from a write pack (see [`WritePackInfo`]).
+///
+/// Prompts must come in the order of the pack. A replayed reference delivers one token per
+/// round, with the row it was chosen from, and is never forced.
+pub struct ReplayWriter {
+    source: PackSource,
+    info: WritePackInfo,
+    current: Option<Replay>,
+}
+
+struct Replay {
+    text: TokenizedText,
+    next: usize,
+    end: usize,
+}
+
+impl ReplayWriter {
+    /// Opens a write pack.
+    pub fn open(path: &Path) -> Result<Self> {
+        let source = PackSource::open(path)?;
+        let info = source.header().write.clone().ok_or_else(|| {
+            Error::Pack(format!(
+                "{} is a read pack, not a write pack",
+                path.display()
+            ))
+        })?;
+        Ok(ReplayWriter {
+            source,
+            info,
+            current: None,
+        })
+    }
+
+    /// The header of the pack.
+    pub fn header(&self) -> &PackHeader {
+        self.source.header()
+    }
+
+    /// How the pack was written.
+    pub fn info(&self) -> &WritePackInfo {
+        &self.info
+    }
+
+    fn end_current(&mut self) -> Result<()> {
+        if let Some(replay) = self.current.take() {
+            // Rows a comparison did not ask for still count for the content hash.
+            let mut rest = Vec::new();
+            let remaining = replay.end - replay.next;
+            if remaining > 0 {
+                let want = vec![true; remaining];
+                self.source
+                    .rows(&replay.text, replay.next, &want, &mut rest)?;
+            }
+            self.source.end_text()?;
+        }
+        Ok(())
+    }
+
+    /// Skips the next text of the pack (for a resumed comparison).
+    pub fn skip(&mut self) -> Result<()> {
+        self.end_current()?;
+        self.source.skip_text().map(|_| ())
+    }
+
+    /// Checks the end of the pack and its content hash; returns the hash.
+    pub fn finish(mut self) -> Result<String> {
+        self.end_current()?;
+        self.source.finish()
+    }
+
+    fn start_text(&mut self, prompt: &[u32]) -> Result<()> {
+        self.end_current()?;
+        let (entry, tokens) = self.source.begin_stored_text()?;
+        let (from, to) = entry.row_range();
+        let select = self.source.header().select;
+        if prompt.is_empty()
+            || tokens.len() < prompt.len()
+            || tokens[..prompt.len()] != *prompt
+            || from + 1 != prompt.len()
+            || select.stride != 1
+        {
+            return Err(Error::Pack(format!(
+                "{}: the write pack does not continue this prompt",
+                entry.id
+            )));
+        }
+        let text = TokenizedText {
+            id: entry.id.clone(),
+            tokens,
+        };
+        // Move to the first row without reading anything.
+        let skip = vec![false; from];
+        let mut none = Vec::new();
+        self.source.rows(&text, 0, &skip, &mut none)?;
+        self.current = Some(Replay {
+            text,
+            next: from,
+            end: to,
+        });
+        Ok(())
+    }
+}
+
+impl Writer for ReplayWriter {
+    type Error = WriterError;
+
+    fn vocab(&self) -> usize {
+        self.source.header().vocab
+    }
+
+    fn start(&mut self, prompt: &[u32]) -> std::result::Result<(), WriterError> {
+        self.start_text(prompt)
+            .map_err(|e| WriterError::Backend(e.to_string()))
+    }
+
+    fn round(
+        &mut self,
+        max: usize,
+        tokens: &mut Vec<u32>,
+        logits: &mut Vec<f32>,
+    ) -> std::result::Result<(), WriterError> {
+        if max == 0 {
+            return Err(WriterError::Unsupported("a round needs room for one token"));
+        }
+        let replay = self
+            .current
+            .as_mut()
+            .ok_or(WriterError::Unsupported("round before start"))?;
+        if replay.next >= replay.end {
+            return Err(WriterError::Unsupported(
+                "the write pack holds fewer written tokens than asked for",
+            ));
+        }
+        self.source
+            .rows(&replay.text, replay.next, &[true], logits)
+            .map_err(|e| WriterError::Backend(e.to_string()))?;
+        tokens.push(replay.text.tokens[replay.next + 1]);
+        replay.next += 1;
+        Ok(())
+    }
+
+    fn force(&mut self, _keep: usize, _token: u32) -> std::result::Result<(), WriterError> {
+        Err(WriterError::Unsupported(
+            "a replayed reference is never forced",
+        ))
+    }
 }
 
 #[cfg(test)]

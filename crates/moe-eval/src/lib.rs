@@ -26,38 +26,53 @@
 //!   log-probabilities, labelled as such;
 //! - `tekken` (feature `tekken`): the corpus tokenized with a tekken tokenizer file;
 //! - [`toy`]: a deterministic toy backend and a disturbed copy, for tests and the example;
+//! - [`choose`]: the production sampler of `moe-sample` as the token choice of both sides;
+//! - [`draft`]: the write path of the engine, the draft driver of `moe-draft` on a backend;
+//! - `reference` (feature `reference`): the scalar reference backend with a weight source
+//!   (checkpoint, precision recipe, pack cache) as one side of a comparison;
+//! - `run` (feature `reference`): the measurements of the program `moe-eval`, resumable
+//!   text by text;
 //! - [`error`]: the error type of the crate.
 
+pub mod choose;
 pub mod corpus;
 pub mod describe;
+pub mod draft;
 pub mod error;
 pub mod http;
 pub mod manifest;
 pub mod metrics;
 pub mod pack;
 pub mod read;
+#[cfg(feature = "reference")]
+pub mod reference;
+#[cfg(feature = "reference")]
+pub mod run;
 pub mod stats;
 #[cfg(feature = "tekken")]
 pub mod tekken;
 pub mod toy;
 pub mod write;
 
+pub use choose::SampleChooser;
 pub use corpus::{
     ByteTokenizer, CorpusManifest, CorpusSet, CorpusText, TokenizedText, Tokenizer, load_corpus,
 };
 pub use describe::{Approximation, CorpusInfo, FileRef, ModelInfo, SideInfo};
+pub use draft::{DraftSettings, DriverWriter};
 pub use error::{Error, Result, Side};
 pub use manifest::{AccuracyManifest, WriteSection};
 pub use metrics::{MetricConfig, PositionMetrics, Scratch, compare_rows};
 pub use pack::{
-    Encoding, PackHeader, PackInfo, PackMeta, PackSource, compare_read_pack, write_reference_pack,
+    Encoding, PackBuilder, PackHeader, PackInfo, PackMeta, PackSource, ReplayWriter, WritePackInfo,
+    compare_read_pack, write_reference_pack,
 };
 pub use read::{
     BackendSource, PositionSelect, ReadConfig, ReadReport, RowSource, TextResult, compare_read,
-    compare_sources,
+    compare_sources, compare_text,
 };
 pub use stats::{BootstrapConfig, ConfidenceIntervals, Interval, Summary, summarize};
 pub use write::{
     ChooseFn, Chooser, DraftSource, DraftWriter, Greedy, StepWriter, WriteConfig, WriteReport,
-    Writer, compare_write, prompts_from,
+    WriteTextOutcome, Writer, WriterError, compare_write, prompts_from, write_text,
 };

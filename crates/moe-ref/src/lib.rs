@@ -13,10 +13,10 @@
 //! - [`ActivationStats`], [`RowStats`]: how many inner feed-forward activations are exactly
 //!   zero, in total and per row with the chosen experts.
 //!
-//! Precision: weights exact (section 3 of the model document), activations and state `f32`,
-//! no quantised caches. This is the "exact" tier of section 10.3. With a lossy recipe only the
-//! weights change; the computation is the same, which makes the difference of the logits the
-//! measured cost of that recipe.
+//! Precision: weights exact (as the vendor's reference reads them at load time), activations
+//! and state `f32`, no quantised caches. This is the engine's "exact" tier. With a lossy recipe
+//! only the weights change; the computation is the same, which makes the difference of the
+//! logits the measured cost of that recipe.
 //!
 //! Memory: the dense weights are held as `f32` (15.9 GiB for Mistral 5 Nano). The routed
 //! experts and the embedding table are never copied: products are computed from the packed

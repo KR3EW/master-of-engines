@@ -13,8 +13,7 @@ use moe_pack::{PackCache, PackFormat, Recipe, ScaleSearch};
 use crate::error::{Error, Result};
 use crate::math::{Mat, Mxfp4Mat, Par, sigmoid};
 
-/// Which reading of the linear weights with a `qscale_weight` sidecar is used (section 3.2 of
-/// the model document).
+/// Which reading of the linear weights with a `qscale_weight` sidecar is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WeightMode {
     /// Rounded to the FP8-E4M3 grid of their block scales at load time. Normative.

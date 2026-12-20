@@ -39,8 +39,10 @@ enum Command {
     /// Serve the OpenAI-compatible HTTP interface.
     ///
     /// Configured with the MOE_* environment variables of the server (see docs/server.md);
-    /// binds to the loopback interface unless MOE_HOST says otherwise. Stops cleanly on
-    /// SIGINT and SIGTERM.
+    /// binds to the loopback interface unless MOE_HOST says otherwise. On SIGINT or SIGTERM it
+    /// takes no new requests and lets running answers finish for MOE_SHUTDOWN_GRACE_S seconds
+    /// (default 30); a second signal stops at once. Refuses to start, naming the missing files,
+    /// if the model directory is incomplete.
     Serve(serve::Args),
 }
 

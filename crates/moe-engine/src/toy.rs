@@ -2,13 +2,16 @@
 //!
 //! The logits of a row are a hash of the last three tokens on its path, so the "model" is a
 //! deterministic function of the conversation like a real one, and greedy output soon runs
-//! into a cycle (which gives the lookup source something to find). Its "MTP block" drafts the
-//! greedy continuation.
+//! into a cycle (which gives the lookup source something to find). Its "MTP block" sees the
+//! true logits of the continuation, optionally disturbed ([`ToyBackend::with_mtp_error`]), so
+//! tests can give it any quality from perfect to useless.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use moe_core::backend::MtpDraft;
+use moe_core::backend::{
+    DraftPicker, MtpDraft, PickSpec, PickedDraft, PickedPass, pick_from_logits,
+};
 use moe_core::desc::MtpDesc;
 use moe_core::{
     Backend, ConversationId, ConversationState, ModelDesc, PassOptions, PassOutput, Position, Row,
@@ -80,8 +83,18 @@ pub struct ToyCounters {
     pub rows: std::sync::atomic::AtomicU64,
     /// Rows computed without logits (prompt rows).
     pub rows_without_logits: std::sync::atomic::AtomicU64,
+    /// Rows whose full logits were handed out (asked for with `RowRequest::logits`).
+    pub logit_rows_returned: std::sync::atomic::AtomicU64,
+    /// Rows whose token the backend drew itself (`forward_picked`).
+    pub rows_drawn: std::sync::atomic::AtomicU64,
+    /// Draft short lists received (`set_draft_shortlist`).
+    pub shortlists: std::sync::atomic::AtomicU64,
+    /// Length of the last short list received.
+    pub shortlist_len: std::sync::atomic::AtomicU64,
     /// Calls of `rollback`.
     pub rollbacks: std::sync::atomic::AtomicU64,
+    /// Calls of `fork`.
+    pub forks: std::sync::atomic::AtomicU64,
 }
 
 /// A backend whose logits are a hash of the last three tokens.
@@ -93,6 +106,8 @@ pub struct ToyBackend {
     pending: Vec<(Row, TokenId)>,
     pass_delay: Duration,
     fail_after_passes: Option<u64>,
+    mtp_error: f32,
+    fork_fails: bool,
     counters: std::sync::Arc<ToyCounters>,
 }
 
@@ -124,6 +139,8 @@ impl ToyBackend {
             pending: Vec::new(),
             pass_delay: Duration::ZERO,
             fail_after_passes: None,
+            mtp_error: 0.0,
+            fork_fails: false,
             counters: std::sync::Arc::default(),
         }
     }
@@ -132,6 +149,21 @@ impl ToyBackend {
     #[must_use]
     pub fn with_pass_delay(mut self, delay: Duration) -> Self {
         self.pass_delay = delay;
+        self
+    }
+
+    /// Disturbs the logits the "MTP block" drafts from: every logit moves by a fixed
+    /// pseudo-random amount in `[-error, error)`. `0` (the default) is a perfect draft head.
+    #[must_use]
+    pub fn with_mtp_error(mut self, error: f32) -> Self {
+        self.mtp_error = error;
+        self
+    }
+
+    /// Lets every `fork` fail, like a backend that cannot copy a conversation.
+    #[must_use]
+    pub fn with_failing_fork(mut self) -> Self {
+        self.fork_fails = true;
         self
     }
 
@@ -160,6 +192,127 @@ impl ToyBackend {
                 (bits >> 40) as f32 / (1u64 << 24) as f32 * 8.0 - 4.0
             })
             .collect()
+    }
+
+    /// The draft logits after `context`: the true ones, disturbed by `mtp_error`.
+    fn draft_logits(&self, context: &[TokenId]) -> Vec<f32> {
+        let mut logits = Self::logits_after(self.desc.vocab, context);
+        if self.mtp_error != 0.0 {
+            let start = context.len().saturating_sub(3);
+            let key = context[start..]
+                .iter()
+                .fold(0x6d_74_70u64, |acc, &t| mix(acc ^ u64::from(t)));
+            for (token, logit) in logits.iter_mut().enumerate() {
+                let bits = mix(key ^ (token as u64).wrapping_mul(0x9e37_79b9));
+                let unit = (bits >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+                *logit += unit * self.mtp_error;
+            }
+        }
+        logits
+    }
+
+    /// The draft loop: the context is the last committed tokens and `first_token`; `choose`
+    /// picks the token of every step from the draft logits.
+    fn draft(
+        &self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+        mut choose: impl FnMut(Position, &[f32]) -> Option<(TokenId, f32)>,
+    ) -> Result<PickedDraft, ToyError> {
+        let committed = self
+            .conversations
+            .get(&conversation)
+            .ok_or(ToyError::UnknownConversation(conversation))?;
+        let keep = committed.len().saturating_sub(3);
+        let mut context = committed[keep..].to_vec();
+        context.push(first_token);
+        let mut draft = PickedDraft::default();
+        for position in (committed.len() as Position + 1..).take(steps) {
+            let logits = self.draft_logits(&context);
+            let Some((token, probability)) = choose(position, &logits) else {
+                break;
+            };
+            if token as usize >= self.desc.vocab {
+                return Err(ToyError::Token(token));
+            }
+            draft.tokens.push(token);
+            draft.probabilities.push(probability);
+            draft.hidden.extend(std::iter::repeat_n(0.0, self.desc.dim));
+            context.push(token);
+        }
+        Ok(draft)
+    }
+
+    /// One pass; with `specs`, also draws the tokens of the rows that have one.
+    fn pass(
+        &mut self,
+        rows: &[RowRequest],
+        specs: Option<&[Option<PickSpec<'_>>]>,
+    ) -> Result<PickedPass, ToyError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pending.clear();
+        let passes = self.counters.passes.fetch_add(1, Relaxed);
+        if self.fail_after_passes.is_some_and(|limit| passes >= limit) {
+            return Err(ToyError::Injected);
+        }
+        if !self.pass_delay.is_zero() {
+            std::thread::sleep(self.pass_delay);
+        }
+        let mut output = PassOutput::new(self.desc.dim, self.desc.vocab);
+        let hidden = vec![0.0f32; self.desc.dim];
+        let mut picks = Vec::with_capacity(rows.len());
+        for (index, request) in rows.iter().enumerate() {
+            let row = request.row;
+            if request.token as usize >= self.desc.vocab {
+                return Err(ToyError::Token(request.token));
+            }
+            let committed = self
+                .committed_len(row.conversation)
+                .ok_or(ToyError::UnknownConversation(row.conversation))?;
+            let expected = match row.parent {
+                None => committed,
+                Some(p) => {
+                    let Some((parent, _)) = self.pending.get(p as usize) else {
+                        return Err(ToyError::Rows(format!("row {index} has a later parent")));
+                    };
+                    if parent.conversation != row.conversation {
+                        return Err(ToyError::Rows(format!(
+                            "row {index} hangs on another conversation"
+                        )));
+                    }
+                    parent.position + 1
+                }
+            };
+            if row.position != expected {
+                return Err(ToyError::Rows(format!(
+                    "row {index} is at position {}, expected {expected}",
+                    row.position
+                )));
+            }
+            self.pending.push((row, request.token));
+            self.counters.rows.fetch_add(1, Relaxed);
+            let spec = specs.and_then(|specs| specs[index].as_ref());
+            if request.logits || spec.is_some() {
+                // Computed here; handed out only if asked for.
+                let logits = Self::logits_after(self.desc.vocab, &self.path(index)?);
+                picks.push(spec.map(|spec| pick_from_logits(&logits, spec)));
+                if spec.is_some() {
+                    self.counters.rows_drawn.fetch_add(1, Relaxed);
+                }
+                if request.logits {
+                    self.counters.logit_rows_returned.fetch_add(1, Relaxed);
+                    output.push_row(&hidden, Some(&logits), None);
+                } else {
+                    output.push_row(&hidden, None, None);
+                }
+            } else {
+                self.counters.rows_without_logits.fetch_add(1, Relaxed);
+                picks.push(None);
+                output.push_row(&hidden, None, None);
+            }
+        }
+        Ok(PickedPass { output, picks })
     }
 
     fn path(&self, index: usize) -> Result<Vec<TokenId>, ToyError> {
@@ -217,56 +370,17 @@ impl Backend for ToyBackend {
         rows: &[RowRequest],
         _options: &PassOptions,
     ) -> Result<PassOutput, ToyError> {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.pending.clear();
-        let passes = self.counters.passes.fetch_add(1, Relaxed);
-        if self.fail_after_passes.is_some_and(|limit| passes >= limit) {
-            return Err(ToyError::Injected);
-        }
-        if !self.pass_delay.is_zero() {
-            std::thread::sleep(self.pass_delay);
-        }
-        let mut output = PassOutput::new(self.desc.dim, self.desc.vocab);
-        let hidden = vec![0.0f32; self.desc.dim];
-        for (index, request) in rows.iter().enumerate() {
-            let row = request.row;
-            if request.token as usize >= self.desc.vocab {
-                return Err(ToyError::Token(request.token));
-            }
-            let committed = self
-                .committed_len(row.conversation)
-                .ok_or(ToyError::UnknownConversation(row.conversation))?;
-            let expected = match row.parent {
-                None => committed,
-                Some(p) => {
-                    let Some((parent, _)) = self.pending.get(p as usize) else {
-                        return Err(ToyError::Rows(format!("row {index} has a later parent")));
-                    };
-                    if parent.conversation != row.conversation {
-                        return Err(ToyError::Rows(format!(
-                            "row {index} hangs on another conversation"
-                        )));
-                    }
-                    parent.position + 1
-                }
-            };
-            if row.position != expected {
-                return Err(ToyError::Rows(format!(
-                    "row {index} is at position {}, expected {expected}",
-                    row.position
-                )));
-            }
-            self.pending.push((row, request.token));
-            self.counters.rows.fetch_add(1, Relaxed);
-            if request.logits {
-                let logits = Self::logits_after(self.desc.vocab, &self.path(index)?);
-                output.push_row(&hidden, Some(&logits), None);
-            } else {
-                self.counters.rows_without_logits.fetch_add(1, Relaxed);
-                output.push_row(&hidden, None, None);
-            }
-        }
-        Ok(output)
+        Ok(self.pass(rows, None)?.output)
+    }
+
+    fn forward_picked(
+        &mut self,
+        rows: &[RowRequest],
+        specs: &[Option<PickSpec<'_>>],
+        _options: &PassOptions,
+    ) -> Result<PickedPass, ToyError> {
+        assert_eq!(rows.len(), specs.len(), "one draw specification per row");
+        self.pass(rows, Some(specs))
     }
 
     fn commit(&mut self, rows: &[u32]) -> Result<(), ToyError> {
@@ -336,26 +450,71 @@ impl Backend for ToyBackend {
         first_token: TokenId,
         steps: usize,
     ) -> Result<MtpDraft, ToyError> {
-        let committed = self
-            .conversations
-            .get(&conversation)
-            .ok_or(ToyError::UnknownConversation(conversation))?;
-        let keep = committed.len().saturating_sub(3);
-        let mut context = committed[keep..].to_vec();
-        context.push(first_token);
-        let mut draft = MtpDraft::default();
-        for _ in 0..steps {
-            let logits = Self::logits_after(self.desc.vocab, &context);
+        let draft = self.draft(conversation, first_token, steps, |_, logits| {
             let mut best = 0;
             for (token, &value) in logits.iter().enumerate() {
                 if value > logits[best] {
                     best = token;
                 }
             }
-            draft.tokens.push(best as TokenId);
-            draft.hidden.extend(std::iter::repeat_n(0.0, self.desc.dim));
-            context.push(best as TokenId);
+            Some((best as TokenId, f32::NAN))
+        })?;
+        Ok(MtpDraft {
+            hidden: draft.hidden,
+            tokens: draft.tokens,
+        })
+    }
+
+    fn mtp_draft_with(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+        picker: &mut dyn DraftPicker,
+    ) -> Result<PickedDraft, ToyError> {
+        self.draft(conversation, first_token, steps, |position, logits| {
+            picker
+                .pick(conversation, position, logits)
+                .map(|pick| (pick.token, pick.probability))
+        })
+    }
+
+    fn set_draft_shortlist(&mut self, _conversation: ConversationId, tokens: &[TokenId]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        debug_assert!(tokens.windows(2).all(|w| w[0] < w[1]));
+        self.counters.shortlists.fetch_add(1, Relaxed);
+        self.counters
+            .shortlist_len
+            .store(tokens.len() as u64, Relaxed);
+    }
+
+    fn fork(
+        &mut self,
+        from: ConversationId,
+        to: ConversationId,
+        checkpoint: Option<&usize>,
+    ) -> Result<(), ToyError> {
+        if self.fork_fails {
+            return Err(ToyError::Unsupported("fork"));
         }
-        Ok(draft)
+        if self.conversations.contains_key(&to) {
+            return Err(ToyError::ConversationExists(to));
+        }
+        let mut tokens = self
+            .conversations
+            .get(&from)
+            .ok_or(ToyError::UnknownConversation(from))?
+            .clone();
+        if let Some(&length) = checkpoint {
+            if length > tokens.len() {
+                return Err(ToyError::Rows("fork forwards".to_owned()));
+            }
+            tokens.truncate(length);
+        }
+        self.conversations.insert(to, tokens);
+        self.counters
+            .forks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 }

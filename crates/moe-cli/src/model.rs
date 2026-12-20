@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use moe_engine::{EngineConfig, Policy, SamplerParams};
+use moe_engine::{EngineConfig, Policy};
 use moe_ref::{RefBackend, RefModel, WeightMode};
 use moe_tokenizer::Tekken;
 
@@ -17,14 +17,45 @@ pub struct Loaded {
     pub model_id: String,
 }
 
-/// Opens the checkpoint and the tokenizer in `dir`. Every failure names the path.
-pub fn load(dir: &Path, model_id: Option<&str>) -> Result<Loaded, String> {
+/// Checks that `dir` holds every file a model needs before anything is loaded, and names all
+/// that are missing: `params.json`, `tekken.json` and the weights (`consolidated*.safetensors`
+/// or other `.safetensors` files; with shard names, every shard).
+pub fn check_dir(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!(
             "model directory {} does not exist or is not a directory",
             dir.display()
         ));
     }
+    let mut missing = Vec::new();
+    for name in ["params.json", "tekken.json"] {
+        if !dir.join(name).is_file() {
+            missing.push(name.to_owned());
+        }
+    }
+    if let Err(error) = moe_format::catalog::find_weight_files(dir) {
+        missing.push(match error {
+            moe_format::Error::Layout { message, .. } if message.contains("no .safetensors") => {
+                "the weights (consolidated*.safetensors)".to_owned()
+            }
+            moe_format::Error::Layout { message, .. } => format!("weights: {message}"),
+            other => format!("weights: {other}"),
+        });
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "model directory {} is incomplete, missing: {}",
+            dir.display(),
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Opens the checkpoint and the tokenizer in `dir`. Every failure names the path.
+pub fn load(dir: &Path, model_id: Option<&str>) -> Result<Loaded, String> {
+    check_dir(dir)?;
     let model = RefModel::load(dir, WeightMode::Fp8)
         .map_err(|e| format!("cannot load the model in {}: {e}", dir.display()))?;
     let tekken = dir.join("tekken.json");
@@ -71,9 +102,9 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         context_length: loaded.context_length,
         eos: loaded.tokenizer.eos_id().into_iter().collect(),
         draft,
-        // The default of the sampler crate is the vendor's recommendation for this model
-        // family; `generate` and `serve` start from the same values.
-        recommended_sampling: Some(SamplerParams::default()),
+        backend_name: "moe-ref (scalar CPU reference)".to_owned(),
+        // The engine takes the vendor's recommendation from the model description.
+        recommended_sampling: None,
         ..EngineConfig::default()
     }
 }

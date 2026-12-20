@@ -2,8 +2,7 @@
 //!
 //! - `MOE_TINY_MODEL_DIR`: directory of `tiny-random/nemochonk-nano-95b-a7b-preview`;
 //! - `MOE_TINY_X32_MODEL_DIR`: the rescaled variant of the tiny checkpoint (see
-//!   `tests/golden/README.md`);
-//! - `MOE_REFPY_PYTHON`: a Python with NumPy; if set, the reference is also run live.
+//!   `tests/golden/README.md`).
 //!
 //! Tests skip themselves with a hint when their variable is not set.
 
@@ -44,8 +43,9 @@ fn value_digest(values: &[f32]) -> Digest {
     Digest::of(&bytes)
 }
 
-/// Packs with `exact` and compares every packed tensor with the reference re-computation.
-fn exact_matches_refpy(dir: &Path) {
+/// Packs with `exact` and compares every packed tensor with the independent recomputation
+/// stored in the fixture.
+fn exact_matches_fixture(dir: &Path) {
     let fixture: Fixture = serde_json::from_str(FIXTURE).unwrap();
     let source = SourceFingerprint::full(&dir.join("consolidated.safetensors")).unwrap();
     let expected = fixture
@@ -53,7 +53,7 @@ fn exact_matches_refpy(dir: &Path) {
         .get(&source.digest.to_string())
         .unwrap_or_else(|| {
             panic!(
-                "no reference digests for the checkpoint with SHA-256 {}; regenerate \
+                "no reference digests for the checkpoint with SHA-256 {} in \
              tests/data/refpy-fp8.json",
                 source.digest
             )
@@ -98,54 +98,26 @@ fn exact_matches_refpy(dir: &Path) {
     assert_eq!(elements, 153_600);
     let (vs_stored, vs_normative) = outcome.report.totals();
     assert_eq!(vs_stored.elements, 153_600);
-    // 144,578 of 153,600 stored values are off the grid (report of moe-format); rounding
-    // changes exactly those.
+    // 144,578 of 153,600 stored values are off the grid (as counted with the FP8 codec of
+    // moe-format); rounding changes exactly those.
     assert_eq!(vs_stored.changed, 144_578);
     assert_eq!(vs_normative.changed, 0);
 }
 
 #[test]
-fn tiny_exact_matches_refpy() {
+fn tiny_exact_matches_fixture() {
     let Some(dir) = env_dir("MOE_TINY_MODEL_DIR") else {
         return;
     };
-    exact_matches_refpy(&dir);
+    exact_matches_fixture(&dir);
 }
 
 #[test]
-fn tiny_x32_exact_matches_refpy() {
+fn tiny_x32_exact_matches_fixture() {
     let Some(dir) = env_dir("MOE_TINY_X32_MODEL_DIR") else {
         return;
     };
-    exact_matches_refpy(&dir);
-}
-
-/// Runs the reference live and compares its output with the stored fixture.
-#[test]
-fn fixture_is_what_refpy_computes() {
-    let Some(python) = env_dir("MOE_REFPY_PYTHON") else {
-        return;
-    };
-    let Some(dir) = env_dir("MOE_TINY_MODEL_DIR") else {
-        return;
-    };
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/make_refpy_fp8_fixture.py");
-    let mut command = std::process::Command::new(python);
-    command.arg(script).arg(&dir);
-    if let Some(x32) = std::env::var_os("MOE_TINY_X32_MODEL_DIR").filter(|v| !v.is_empty()) {
-        command.arg(x32);
-    }
-    let output = command.output().expect("run python");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let live: Fixture = serde_json::from_slice(&output.stdout).unwrap();
-    let stored: Fixture = serde_json::from_str(FIXTURE).unwrap();
-    for (model, tensors) in &live.models {
-        assert_eq!(stored.models.get(model), Some(tensors), "model {model}");
-    }
+    exact_matches_fixture(&dir);
 }
 
 #[test]

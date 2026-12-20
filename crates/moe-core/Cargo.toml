@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 moe-format = { path = "../moe-format" }
+moe-sample = { path = "../moe-sample" }
 
 [lints]
 workspace = true

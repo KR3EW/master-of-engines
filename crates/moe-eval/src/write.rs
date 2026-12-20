@@ -571,6 +571,226 @@ fn writer_error(side: Side, error: impl fmt::Display) -> Error {
     Error::backend(side, error)
 }
 
+/// What [`write_text`] measured on one prompt: the unit of work of [`compare_write`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteTextOutcome {
+    /// The metrics of every compared position, in order.
+    pub positions: Vec<PositionMetrics>,
+    /// Whether the candidate wrote the reference token at each position.
+    pub matched: Vec<bool>,
+    /// Rounds the candidate needed.
+    pub rounds: usize,
+    /// Tokens the candidate delivered (the discarded ones included).
+    pub delivered: usize,
+    /// Tokens delivered after a mismatch within the same round.
+    pub discarded: usize,
+    /// The numbers of the text for the report.
+    pub result: WriteTextResult,
+}
+
+fn check_write_config(config: &WriteConfig) -> Result<()> {
+    config.metric.validate()?;
+    if let Some(bootstrap) = &config.bootstrap {
+        bootstrap.validate()?;
+    }
+    if config.new_tokens == 0 {
+        return Err(Error::Config("new_tokens must be at least 1".into()));
+    }
+    Ok(())
+}
+
+/// Lets both writers write after one prompt and compares every position (see the module
+/// documentation).
+pub fn write_text<R: Writer, C: Writer>(
+    reference: &mut R,
+    candidate: &mut C,
+    prompt: &TokenizedText,
+    config: &WriteConfig,
+    scratch: &mut Scratch,
+) -> Result<WriteTextOutcome> {
+    check_write_config(config)?;
+    let vocab = reference.vocab();
+    if vocab == 0 || vocab != candidate.vocab() {
+        return Err(Error::RowLength {
+            reference: vocab,
+            candidate: candidate.vocab(),
+        });
+    }
+    let n = config.new_tokens;
+    let (mut rounds, mut delivered, mut discarded) = (0usize, 0usize, 0usize);
+    let mut cand_tokens: Vec<u32> = Vec::new();
+    let mut cand_rows: Vec<f32> = Vec::new();
+    let mut ref_new: Vec<u32> = Vec::new();
+    let mut ref_new_rows: Vec<f32> = Vec::new();
+
+    if prompt.tokens.is_empty() {
+        return Err(Error::Config(format!("{}: empty prompt", prompt.id)));
+    }
+    reference
+        .start(&prompt.tokens)
+        .map_err(|e| writer_error(Side::Reference, e))?;
+    candidate
+        .start(&prompt.tokens)
+        .map_err(|e| writer_error(Side::Candidate, e))?;
+    let mut ref_tokens: Vec<u32> = Vec::with_capacity(n);
+    // Reference rows of the positions that are not compared yet; the front is `compared`.
+    let mut ref_rows: VecDeque<Vec<f32>> = VecDeque::new();
+    let mut positions: Vec<PositionMetrics> = Vec::with_capacity(n);
+    let mut matched: Vec<bool> = Vec::with_capacity(n);
+    let mut compared = 0usize;
+
+    while compared < n {
+        cand_tokens.clear();
+        cand_rows.clear();
+        candidate
+            .round(n - compared, &mut cand_tokens, &mut cand_rows)
+            .map_err(|e| writer_error(Side::Candidate, e))?;
+        let got = cand_tokens.len();
+        if got == 0 || got > n - compared || cand_rows.len() != got * vocab {
+            return Err(Error::Protocol(format!(
+                "{}: candidate round delivered {got} tokens and {} logits (room for {})",
+                prompt.id,
+                cand_rows.len(),
+                n - compared
+            )));
+        }
+        rounds += 1;
+        delivered += got;
+
+        while ref_tokens.len() < compared + got {
+            ref_new.clear();
+            ref_new_rows.clear();
+            reference
+                .round(n - ref_tokens.len(), &mut ref_new, &mut ref_new_rows)
+                .map_err(|e| writer_error(Side::Reference, e))?;
+            let fresh = ref_new.len();
+            if fresh == 0 || fresh > n - ref_tokens.len() || ref_new_rows.len() != fresh * vocab {
+                return Err(Error::Protocol(format!(
+                    "{}: reference round delivered {fresh} tokens and {} logits",
+                    prompt.id,
+                    ref_new_rows.len()
+                )));
+            }
+            ref_tokens.extend_from_slice(&ref_new);
+            ref_rows.extend(ref_new_rows.chunks_exact(vocab).map(<[f32]>::to_vec));
+        }
+
+        for (index, &token) in cand_tokens.iter().enumerate() {
+            let position = compared;
+            let ref_row = ref_rows
+                .pop_front()
+                .ok_or_else(|| Error::Protocol("reference rows ran out".into()))?;
+            let wanted = ref_tokens[position];
+            positions.push(compare_rows(
+                &ref_row,
+                &cand_rows[index * vocab..(index + 1) * vocab],
+                Some(wanted),
+                &config.metric,
+                scratch,
+            )?);
+            matched.push(token == wanted);
+            compared += 1;
+            if token != wanted {
+                discarded += got - index - 1;
+                candidate
+                    .force(position, wanted)
+                    .map_err(|e| writer_error(Side::Candidate, e))?;
+                break;
+            }
+        }
+    }
+
+    let mismatches = matched.iter().filter(|&&m| !m).count();
+    let reference_text = TokenizedText {
+        id: prompt.id.clone(),
+        tokens: ref_tokens,
+    };
+    let result = WriteTextResult {
+        id: prompt.id.clone(),
+        prompt_tokens: prompt.tokens.len(),
+        positions: positions.len(),
+        mismatches,
+        first_mismatch: matched.iter().position(|&m| !m),
+        kl_mean: positions.iter().map(|m| m.kl).sum::<f64>() / positions.len() as f64,
+        reference_text_sha256: reference_text.token_sha256(),
+    };
+    Ok(WriteTextOutcome {
+        positions,
+        matched,
+        rounds,
+        delivered,
+        discarded,
+        result,
+    })
+}
+
+impl WriteReport {
+    /// The report from the per-text outcomes of [`write_text`], in prompt order.
+    pub fn from_texts(
+        chooser: &str,
+        outcomes: &[WriteTextOutcome],
+        config: &WriteConfig,
+    ) -> Result<WriteReport> {
+        check_write_config(config)?;
+        let n = config.new_tokens;
+        let all: Vec<Vec<PositionMetrics>> = outcomes.iter().map(|o| o.positions.clone()).collect();
+        let matches: Vec<&Vec<bool>> = outcomes.iter().map(|o| &o.matched).collect();
+        let rounds: usize = outcomes.iter().map(|o| o.rounds).sum();
+        let delivered: usize = outcomes.iter().map(|o| o.delivered).sum();
+        let discarded: usize = outcomes.iter().map(|o| o.discarded).sum();
+        let per_text: Vec<WriteTextResult> = outcomes.iter().map(|o| o.result.clone()).collect();
+
+        let summary = summarize(&all, &config.metric, config.bootstrap.as_ref())?;
+        let flat = || {
+            all.iter()
+                .flatten()
+                .zip(matches.iter().flat_map(|m| m.iter()))
+        };
+        let mean_where = |want: bool| {
+            let (sum, count) = flat()
+                .filter(|&(_, &m)| m == want)
+                .fold((0.0, 0usize), |(s, c), (p, _)| (s + p.kl, c + 1));
+            (count > 0).then(|| sum / count as f64)
+        };
+        let token_mismatches = flat().filter(|&(_, &m)| !m).count();
+        let per_text_counts: Vec<(usize, usize)> = matches
+            .iter()
+            .map(|m| (m.iter().filter(|&&x| !x).count(), m.len()))
+            .collect();
+        let token_mismatch_rate_ci = config.bootstrap.as_ref().and_then(|bootstrap| {
+            bootstrap_interval(outcomes.len(), bootstrap, |draw| {
+                let (bad, total) = draw.iter().fold((0usize, 0usize), |(b, t), &i| {
+                    (b + per_text_counts[i].0, t + per_text_counts[i].1)
+                });
+                (total > 0).then(|| bad as f64 / total as f64)
+            })
+        });
+
+        Ok(WriteReport {
+            chooser: chooser.to_string(),
+            new_tokens: n,
+            token_mismatches,
+            token_mismatch_rate: token_mismatches as f64 / summary.positions as f64,
+            token_mismatch_rate_ci,
+            kl_at_mismatch_mean: mean_where(false),
+            kl_at_mismatch_max: flat()
+                .filter(|&(_, &m)| !m)
+                .map(|(p, _)| p.kl)
+                .reduce(f64::max),
+            kl_at_match_mean: mean_where(true),
+            mismatches_near_tie: flat()
+                .filter(|&(p, &m)| !m && p.near_tie(config.metric.near_tie_margin))
+                .count(),
+            identical_texts: per_text.iter().filter(|t| t.mismatches == 0).count(),
+            candidate_rounds: rounds,
+            candidate_tokens_per_round: delivered as f64 / rounds.max(1) as f64,
+            candidate_tokens_discarded: discarded,
+            summary,
+            per_text,
+        })
+    }
+}
+
 /// Compares a candidate writer with a reference writer (see the module documentation).
 ///
 /// `prompts` are the token sequences the texts start from. Both writers must use the same
@@ -582,13 +802,7 @@ pub fn compare_write<R: Writer, C: Writer>(
     chooser: &str,
     config: &WriteConfig,
 ) -> Result<WriteReport> {
-    config.metric.validate()?;
-    if let Some(bootstrap) = &config.bootstrap {
-        bootstrap.validate()?;
-    }
-    if config.new_tokens == 0 {
-        return Err(Error::Config("new_tokens must be at least 1".into()));
-    }
+    check_write_config(config)?;
     let vocab = reference.vocab();
     if vocab == 0 || vocab != candidate.vocab() {
         return Err(Error::RowLength {
@@ -596,158 +810,18 @@ pub fn compare_write<R: Writer, C: Writer>(
             candidate: candidate.vocab(),
         });
     }
-    let n = config.new_tokens;
     let mut scratch = Scratch::default();
-    let mut all: Vec<Vec<PositionMetrics>> = Vec::with_capacity(prompts.len());
-    let mut matches: Vec<Vec<bool>> = Vec::with_capacity(prompts.len());
-    let mut per_text = Vec::with_capacity(prompts.len());
-    let (mut rounds, mut delivered, mut discarded) = (0usize, 0usize, 0usize);
-    let mut cand_tokens: Vec<u32> = Vec::new();
-    let mut cand_rows: Vec<f32> = Vec::new();
-    let mut ref_new: Vec<u32> = Vec::new();
-    let mut ref_new_rows: Vec<f32> = Vec::new();
-
+    let mut outcomes = Vec::with_capacity(prompts.len());
     for prompt in prompts {
-        if prompt.tokens.is_empty() {
-            return Err(Error::Config(format!("{}: empty prompt", prompt.id)));
-        }
-        reference
-            .start(&prompt.tokens)
-            .map_err(|e| writer_error(Side::Reference, e))?;
-        candidate
-            .start(&prompt.tokens)
-            .map_err(|e| writer_error(Side::Candidate, e))?;
-        let mut ref_tokens: Vec<u32> = Vec::with_capacity(n);
-        // Reference rows of the positions that are not compared yet; the front is `compared`.
-        let mut ref_rows: VecDeque<Vec<f32>> = VecDeque::new();
-        let mut positions: Vec<PositionMetrics> = Vec::with_capacity(n);
-        let mut matched: Vec<bool> = Vec::with_capacity(n);
-        let mut compared = 0usize;
-
-        while compared < n {
-            cand_tokens.clear();
-            cand_rows.clear();
-            candidate
-                .round(n - compared, &mut cand_tokens, &mut cand_rows)
-                .map_err(|e| writer_error(Side::Candidate, e))?;
-            let got = cand_tokens.len();
-            if got == 0 || got > n - compared || cand_rows.len() != got * vocab {
-                return Err(Error::Protocol(format!(
-                    "{}: candidate round delivered {got} tokens and {} logits (room for {})",
-                    prompt.id,
-                    cand_rows.len(),
-                    n - compared
-                )));
-            }
-            rounds += 1;
-            delivered += got;
-
-            while ref_tokens.len() < compared + got {
-                ref_new.clear();
-                ref_new_rows.clear();
-                reference
-                    .round(n - ref_tokens.len(), &mut ref_new, &mut ref_new_rows)
-                    .map_err(|e| writer_error(Side::Reference, e))?;
-                let fresh = ref_new.len();
-                if fresh == 0 || fresh > n - ref_tokens.len() || ref_new_rows.len() != fresh * vocab
-                {
-                    return Err(Error::Protocol(format!(
-                        "{}: reference round delivered {fresh} tokens and {} logits",
-                        prompt.id,
-                        ref_new_rows.len()
-                    )));
-                }
-                ref_tokens.extend_from_slice(&ref_new);
-                ref_rows.extend(ref_new_rows.chunks_exact(vocab).map(<[f32]>::to_vec));
-            }
-
-            for (index, &token) in cand_tokens.iter().enumerate() {
-                let position = compared;
-                let ref_row = ref_rows
-                    .pop_front()
-                    .ok_or_else(|| Error::Protocol("reference rows ran out".into()))?;
-                let wanted = ref_tokens[position];
-                positions.push(compare_rows(
-                    &ref_row,
-                    &cand_rows[index * vocab..(index + 1) * vocab],
-                    Some(wanted),
-                    &config.metric,
-                    &mut scratch,
-                )?);
-                matched.push(token == wanted);
-                compared += 1;
-                if token != wanted {
-                    discarded += got - index - 1;
-                    candidate
-                        .force(position, wanted)
-                        .map_err(|e| writer_error(Side::Candidate, e))?;
-                    break;
-                }
-            }
-        }
-
-        let mismatches = matched.iter().filter(|&&m| !m).count();
-        let reference_text = TokenizedText {
-            id: prompt.id.clone(),
-            tokens: ref_tokens,
-        };
-        per_text.push(WriteTextResult {
-            id: prompt.id.clone(),
-            prompt_tokens: prompt.tokens.len(),
-            positions: positions.len(),
-            mismatches,
-            first_mismatch: matched.iter().position(|&m| !m),
-            kl_mean: positions.iter().map(|m| m.kl).sum::<f64>() / positions.len() as f64,
-            reference_text_sha256: reference_text.token_sha256(),
-        });
-        all.push(positions);
-        matches.push(matched);
+        outcomes.push(write_text(
+            reference,
+            candidate,
+            prompt,
+            config,
+            &mut scratch,
+        )?);
     }
-
-    let summary = summarize(&all, &config.metric, config.bootstrap.as_ref())?;
-    let flat = || all.iter().flatten().zip(matches.iter().flatten());
-    let mean_where = |want: bool| {
-        let (sum, count) = flat()
-            .filter(|&(_, &m)| m == want)
-            .fold((0.0, 0usize), |(s, c), (p, _)| (s + p.kl, c + 1));
-        (count > 0).then(|| sum / count as f64)
-    };
-    let token_mismatches = flat().filter(|&(_, &m)| !m).count();
-    let per_text_counts: Vec<(usize, usize)> = matches
-        .iter()
-        .map(|m| (m.iter().filter(|&&x| !x).count(), m.len()))
-        .collect();
-    let token_mismatch_rate_ci = config.bootstrap.as_ref().and_then(|bootstrap| {
-        bootstrap_interval(prompts.len(), bootstrap, |draw| {
-            let (bad, total) = draw.iter().fold((0usize, 0usize), |(b, t), &i| {
-                (b + per_text_counts[i].0, t + per_text_counts[i].1)
-            });
-            (total > 0).then(|| bad as f64 / total as f64)
-        })
-    });
-
-    Ok(WriteReport {
-        chooser: chooser.to_string(),
-        new_tokens: n,
-        token_mismatches,
-        token_mismatch_rate: token_mismatches as f64 / summary.positions as f64,
-        token_mismatch_rate_ci,
-        kl_at_mismatch_mean: mean_where(false),
-        kl_at_mismatch_max: flat()
-            .filter(|&(_, &m)| !m)
-            .map(|(p, _)| p.kl)
-            .reduce(f64::max),
-        kl_at_match_mean: mean_where(true),
-        mismatches_near_tie: flat()
-            .filter(|&(p, &m)| !m && p.near_tie(config.metric.near_tie_margin))
-            .count(),
-        identical_texts: per_text.iter().filter(|t| t.mismatches == 0).count(),
-        candidate_rounds: rounds,
-        candidate_tokens_per_round: delivered as f64 / rounds.max(1) as f64,
-        candidate_tokens_discarded: discarded,
-        summary,
-        per_text,
-    })
+    WriteReport::from_texts(chooser, &outcomes, config)
 }
 
 /// The first `prompt_tokens` tokens of every text as prompts for the write path. Texts that

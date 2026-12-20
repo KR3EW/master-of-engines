@@ -258,7 +258,7 @@ async fn reasoning_is_separated_from_the_answer() {
     let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
     assert!(prompt.contains("<15>high<16>"), "{prompt}");
 
-    // The nested form that some agents send means the same.
+    // The nested form that some clients send means the same.
     let nested = json!({"reasoning": {"enabled": true, "effort": "max"}});
     assert_eq!(server.post(&with(user("x"), nested)).await.status, 200);
     let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
@@ -673,7 +673,8 @@ async fn unknown_and_unsupported_parameters_are_named() {
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(response.header("x-moe-ignored"), None);
 
-    // Harmless fields are accepted and named in a header and in the log.
+    // Harmless fields are accepted and named in a header and in the log. (`user` is used: it
+    // places the cache when there is no `prompt_cache_key`.)
     let harmless = json!({"user": "u1", "metadata": {"a": "b"}, "store": false});
     let mut request = with(user("x"), harmless);
     request["messages"][0]["name"] = json!("someone");
@@ -688,12 +689,12 @@ async fn unknown_and_unsupported_parameters_are_named() {
     assert_eq!(response.status, 200);
     assert_eq!(
         response.header("x-moe-ignored"),
-        Some("messages[].name, metadata, store, user")
+        Some("messages[].name, metadata, store")
     );
     let line = server.chat_log("ign-1").await;
     assert_eq!(
         line["ignored"],
-        json!(["messages[].name", "metadata", "store", "user"])
+        json!(["messages[].name", "metadata", "store"])
     );
 
     // Unknown model.
@@ -1544,7 +1545,14 @@ async fn vendor_sampling_is_the_default_and_shown_in_health() {
     let defaults = &health["defaults"];
     assert!((defaults["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-6);
     assert_eq!(defaults["top_p"], 1.0);
-    assert!((defaults["min_p"].as_f64().unwrap() - 0.005).abs() < 1e-7);
+    // Shown as the decimal the vendor wrote, not as the nearest double of the f32.
+    assert_eq!(defaults["min_p"], json!(0.005));
+    assert!(
+        defaults["sampling_origin"]
+            .as_str()
+            .unwrap()
+            .contains("ToyEngine::set_recommended_sampling")
+    );
     assert_eq!(defaults["sampling_source"]["temperature"], "model");
     assert_eq!(defaults["sampling_source"]["top_p"], "model");
     assert_eq!(defaults["sampling_source"]["min_p"], "model");
@@ -1790,4 +1798,281 @@ async fn a_bind_outside_loopback_needs_a_key_or_the_explicit_switch() {
         ..Config::default()
     };
     assert!(server(local).bind().await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_counters_and_description_are_shown() {
+    let server = start(say("ok")).await;
+    let stats = server.get("/v1/moe/stats").await.json();
+    assert_eq!(stats["engine"], Value::Null);
+    server
+        .engine
+        .set_stats(Some(json!({"passes": 3, "draft_sources": []})));
+    let stats = server.get("/v1/moe/stats").await.json();
+    assert_eq!(stats["engine"]["passes"], 3);
+    let health = server.get("/health").await.json();
+    assert_eq!(health["engine"]["name"], "toy");
+    assert_eq!(health["limits"]["read_timeout_s"], 30.0);
+    assert_eq!(health["limits"]["shutdown_grace_s"], 30.0);
+    let start = server
+        .log_lines()
+        .into_iter()
+        .find(|line| line["event"] == "start")
+        .unwrap();
+    assert_eq!(start["engine"]["name"], "toy");
+    assert!(start["defaults"].is_object());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prediction_and_cache_keys_reach_the_engine() {
+    let server = start(say("ok")).await;
+    // A predicted output as text and as a list of text parts.
+    for prediction in [
+        json!({"type": "content", "content": "Hallo Welt"}),
+        json!({"type": "content", "content": [{"type": "text", "text": "Hallo "},
+            {"type": "text", "text": "Welt"}]}),
+    ] {
+        let response = server
+            .post(&with(user("x"), json!({"prediction": prediction})))
+            .await;
+        assert_eq!(response.status, 200, "{}", response.text());
+        assert_eq!(response.header("x-moe-ignored"), None);
+        let sent = server.engine.last_request().unwrap();
+        assert_eq!(sent.prediction, ToyCodec::text("Hallo Welt"));
+    }
+    assert_eq!(server.post(&user("x")).await.status, 200);
+    assert!(server.engine.last_request().unwrap().prediction.is_empty());
+    for (bad, param) in [
+        (json!({"type": "image", "content": "x"}), "prediction.type"),
+        (json!({"type": "content", "content": 5}), "prediction"),
+        (
+            json!({"type": "content", "content": [{"type": "image_url", "text": "x"}]}),
+            "prediction.content",
+        ),
+    ] {
+        let response = server
+            .post(&with(user("x"), json!({"prediction": bad})))
+            .await;
+        assert_eq!(response.status, 400, "{}", response.text());
+        assert_eq!(response.json()["error"]["param"], param);
+    }
+
+    // `prompt_cache_key` first, then `user`; never the request id header.
+    let key = |body: Value, headers: &[(&str, &str)]| {
+        let server = &server;
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect();
+        async move {
+            let headers: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_str()))
+                .collect();
+            let response = server
+                .send(
+                    "POST",
+                    "/v1/chat/completions",
+                    &headers,
+                    body.to_string().as_bytes(),
+                )
+                .await;
+            assert_eq!(response.status, 200, "{}", response.text());
+            server.engine.last_request().unwrap().conversation
+        }
+    };
+    let none = key(user("x"), &[("X-Client-Request-Id", "abc-1")]).await;
+    assert_eq!(none, None);
+    let by_user = key(with(user("x"), json!({"user": "anna"})), &[]).await;
+    let by_user_again = key(with(user("y"), json!({"user": "anna"})), &[]).await;
+    let other_user = key(with(user("x"), json!({"user": "ben"})), &[]).await;
+    let by_key = key(
+        with(
+            user("x"),
+            json!({"user": "anna", "prompt_cache_key": "chat-7"}),
+        ),
+        &[],
+    )
+    .await;
+    let by_key_alone = key(with(user("x"), json!({"prompt_cache_key": "chat-7"})), &[]).await;
+    let key_named_like_user = key(with(user("x"), json!({"prompt_cache_key": "anna"})), &[]).await;
+    assert!(by_user.is_some());
+    assert_eq!(by_user, by_user_again);
+    assert_ne!(by_user, other_user);
+    assert_eq!(by_key, by_key_alone);
+    assert_ne!(by_key, by_user);
+    assert_ne!(key_named_like_user, by_user);
+}
+
+/// Reads until the peer closes or `limit` passes; returns the bytes and whether it closed.
+async fn read_until_closed(stream: &mut tokio::net::TcpStream, limit: Duration) -> (Vec<u8>, bool) {
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, stream.read(&mut buffer)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return (raw, true),
+            Ok(Ok(n)) => raw.extend_from_slice(&buffer[..n]),
+            Err(_) => return (raw, false),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_clients_are_cut_off() {
+    use tokio::io::AsyncWriteExt;
+    let config = Config {
+        read_timeout: Some(Duration::from_millis(300)),
+        ..test_config()
+    };
+    let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+
+    // A head that never ends: the connection is closed.
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    stream
+        .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\n")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let (_, closed) = read_until_closed(&mut stream, Duration::from_secs(5)).await;
+    assert!(closed, "the connection stayed open");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // A body that never ends: 408.
+    let body = user("x").to_string();
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len() + 50
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let (raw, closed) = read_until_closed(&mut stream, Duration::from_secs(5)).await;
+    assert!(closed);
+    let response = String::from_utf8_lossy(&raw);
+    assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+    assert!(response.contains("request_timeout"), "{response}");
+    assert_eq!(server.engine.counters().started.load(Ordering::SeqCst), 0);
+
+    // A normal client is not affected.
+    assert_eq!(server.post(&user("x")).await.status, 200);
+}
+
+/// Starts a server whose shutdown the test triggers; returns the address, the trigger, the
+/// log and the task that serves.
+async fn stoppable(
+    script: ToyScript,
+    grace: Duration,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let engine = Arc::new(ToyEngine::new(
+        ModelInfo {
+            id: MODEL.to_owned(),
+            context_length: 4096,
+            capabilities: capabilities(),
+        },
+        script,
+    ));
+    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&logs);
+    let server = Server::with_log(
+        engine,
+        Arc::new(ToyCodec),
+        Config {
+            shutdown_grace: grace,
+            ..test_config()
+        },
+        Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_owned())),
+    );
+    let listener = server.bind().await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(server.serve(listener, async {
+        let _ = stopped.await;
+    }));
+    (addr, stop, logs, task)
+}
+
+/// Opens a streaming chat request and waits for the first bytes of the answer.
+async fn open_stream(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let body = with(user("x"), json!({"stream": true})).to_string();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first).await.unwrap();
+    stream
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_lets_running_answers_finish_within_the_grace_period() {
+    let script = ToyScript {
+        tokens: ToyCodec::text("0123456789"),
+        delay: Duration::from_millis(40),
+        ..ToyScript::default()
+    };
+    // Enough time: the answer ends normally, then the server stops.
+    let (addr, stop, logs, task) = stoppable(script.clone(), Duration::from_secs(10)).await;
+    let mut stream = open_stream(addr).await;
+    stop.send(()).unwrap();
+    let (raw, closed) = read_until_closed(&mut stream, Duration::from_secs(5)).await;
+    assert!(closed);
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("[DONE]"), "{text}");
+    assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the server did not stop")
+        .unwrap()
+        .unwrap();
+    // No new connections after the stop.
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    let events: Vec<String> = logs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].to_string())
+        .collect();
+    assert!(events.contains(&"\"stopping\"".to_owned()), "{events:?}");
+    assert!(
+        !events.contains(&"\"shutdown_timeout\"".to_owned()),
+        "{events:?}"
+    );
+
+    // Too little time: the answer is cut off after the grace period.
+    let slow = ToyScript {
+        tokens: ToyCodec::text(&"x".repeat(200)),
+        delay: Duration::from_millis(20),
+        ..ToyScript::default()
+    };
+    let (addr, stop, logs, task) = stoppable(slow, Duration::from_millis(300)).await;
+    let mut stream = open_stream(addr).await;
+    let stopped_at = Instant::now();
+    stop.send(()).unwrap();
+    let (raw, closed) = read_until_closed(&mut stream, Duration::from_secs(5)).await;
+    assert!(closed);
+    assert!(!String::from_utf8_lossy(&raw).contains("[DONE]"));
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the server did not stop")
+        .unwrap()
+        .unwrap();
+    let took = stopped_at.elapsed();
+    assert!(
+        took >= Duration::from_millis(250) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+    let lines = logs.lock().unwrap().join("\n");
+    assert!(lines.contains("shutdown_timeout"), "{lines}");
 }

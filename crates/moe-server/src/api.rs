@@ -114,6 +114,8 @@ pub const SUPPORTED: &[&str] = &[
     "tool_choice",
     "response_format",
     "prompt_cache_key",
+    "user",
+    "prediction",
     "return_progress",
     "return_token_ids",
     "continue_final_message",
@@ -121,7 +123,6 @@ pub const SUPPORTED: &[&str] = &[
 
 /// Request fields that are accepted without effect and reported as ignored.
 pub const IGNORED: &[&str] = &[
-    "user",
     "metadata",
     "store",
     "service_tier",
@@ -176,8 +177,10 @@ pub struct ChatParams {
     pub logprobs: Option<u32>,
     /// Grammar from `response_format`
     pub grammar: Option<Grammar>,
-    /// Hash of `prompt_cache_key`
+    /// Hash of `prompt_cache_key`, or of `user` without it
     pub conversation: Option<u64>,
+    /// Text of `prediction` (the predicted output)
+    pub prediction: Option<String>,
     /// Name of the reasoning effort in use
     pub reasoning_effort: Option<String>,
     /// `return_token_ids`: send the ids of the generated tokens along
@@ -702,9 +705,38 @@ impl RawBody {
         }
 
         chat.continue_final_message = self.flag("continue_final_message")?;
-        let conversation = match self.value("prompt_cache_key")? {
-            Some(value) => Some(fnv1a64(as_str("prompt_cache_key", &value)?.as_bytes())),
+        let conversation = match (self.value("prompt_cache_key")?, self.value("user")?) {
+            (Some(value), _) => Some(fnv1a64(as_str("prompt_cache_key", &value)?.as_bytes())),
+            // Another name space, so that a user name never collides with a cache key.
+            (None, Some(value)) => {
+                let user = as_str("user", &value)?;
+                Some(fnv1a64(format!("user:{user}").as_bytes()))
+            }
+            (None, None) => None,
+        };
+        let prediction = match self.typed::<RawPrediction>("prediction")? {
             None => None,
+            Some(prediction) => {
+                if prediction.kind != "content" {
+                    return Err(ApiError::invalid("prediction.type", "expected \"content\""));
+                }
+                Some(match prediction.content {
+                    RawPredictionContent::Text(text) => text,
+                    RawPredictionContent::Parts(parts) => {
+                        let mut text = String::new();
+                        for part in parts {
+                            if part.kind != "text" {
+                                return Err(ApiError::invalid(
+                                    "prediction.content",
+                                    "expected parts of type \"text\"",
+                                ));
+                            }
+                            text.push_str(&part.text);
+                        }
+                        text
+                    }
+                })
+            }
         };
         ignored.sort();
         ignored.dedup();
@@ -724,6 +756,7 @@ impl RawBody {
             logprobs,
             grammar,
             conversation,
+            prediction,
             reasoning_effort: effort_name,
             token_ids: self.flag("return_token_ids")?,
             ignored,
@@ -772,10 +805,12 @@ impl RawBody {
             | "tool_choice"
             | "response_format"
             | "prompt_cache_key"
+            | "user"
+            | "prediction"
             | "return_progress"
             | "return_token_ids"
             | "continue_final_message" => Ok(()),
-            "user" | "metadata" | "store" | "service_tier" | "safety_identifier" => {
+            "metadata" | "store" | "service_tier" | "safety_identifier" => {
                 ignored.push(name.to_owned());
                 Ok(())
             }
@@ -844,6 +879,30 @@ struct RawFunction {
     parameters: Option<Box<RawValue>>,
     #[serde(default)]
     strict: Option<bool>,
+}
+
+/// `prediction`: `{"type": "content", "content": text or a list of text parts}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrediction {
+    #[serde(rename = "type")]
+    kind: String,
+    content: RawPredictionContent,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPredictionContent {
+    Text(String),
+    Parts(Vec<RawTextPart>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTextPart {
+    #[serde(rename = "type")]
+    kind: String,
+    text: String,
 }
 
 #[derive(Deserialize)]

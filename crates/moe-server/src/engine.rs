@@ -96,14 +96,20 @@ pub struct GenerateRequest {
     pub prompt: Vec<u32>,
     /// Sampling parameters.
     pub sampling: SamplingParams,
-    /// Identifier of the conversation for cache placement (derived from the
-    /// request field `prompt_cache_key`); `None` if the client gave none.
+    /// Identifier of the conversation for cache placement, derived from the
+    /// request field `prompt_cache_key` or, without it, from `user`; `None` if
+    /// the client gave neither. The header `X-Client-Request-Id` is not used:
+    /// it changes with every request.
     pub conversation: Option<u64>,
     /// Number of alternatives to report per token; `None` if the request did
     /// not ask for log probabilities.
     pub logprobs: Option<u32>,
     /// Output grammar, if the request asked for one.
     pub grammar: Option<Grammar>,
+    /// The output the client predicted (request field `prediction`), as
+    /// tokens. An engine may use it as a draft source; it must not change the
+    /// output. Empty if the request had none.
+    pub prediction: Vec<u32>,
 }
 
 /// Log probability of a generated token and of its alternatives, in the
@@ -267,6 +273,28 @@ pub trait Engine: Send + Sync + 'static {
         let _ = model;
         None
     }
+
+    /// Where [`Engine::recommended_sampling`] comes from, in words (for
+    /// example the model family whose vendor recommends the values); shown in
+    /// `/health` as `defaults.sampling_origin`. The default is `None`.
+    fn recommended_sampling_origin(&self, model: &str) -> Option<String> {
+        let _ = model;
+        None
+    }
+
+    /// Counters of the engine as a JSON object, shown under `engine` in
+    /// `/v1/moe/stats`. Called for every request of that route, so it should
+    /// be cheap. The default is `None` (no `engine` field).
+    fn stats(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// A short self-description of the engine as a JSON object (backend,
+    /// draft settings, ...), shown under `engine` in the start-up log line and
+    /// in `/health`. The default is `None`.
+    fn describe(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// What the [`ToyEngine`] does for the next requests.
@@ -320,6 +348,7 @@ pub struct ToyEngine {
     script: Mutex<ToyScript>,
     last_request: Mutex<Option<GenerateRequest>>,
     recommended: Mutex<Option<RecommendedSampling>>,
+    stats: Mutex<Option<serde_json::Value>>,
     counters: Arc<ToyCounters>,
 }
 
@@ -331,6 +360,7 @@ impl ToyEngine {
             script: Mutex::new(script),
             last_request: Mutex::new(None),
             recommended: Mutex::new(None),
+            stats: Mutex::new(None),
             counters: Arc::new(ToyCounters::default()),
         }
     }
@@ -338,6 +368,11 @@ impl ToyEngine {
     /// Sets what [`Engine::recommended_sampling`] answers.
     pub fn set_recommended_sampling(&self, recommended: Option<RecommendedSampling>) {
         *lock(&self.recommended) = recommended;
+    }
+
+    /// Sets what [`Engine::stats`] answers.
+    pub fn set_stats(&self, stats: Option<serde_json::Value>) {
+        *lock(&self.stats) = stats;
     }
 
     /// Replaces the script for the following requests.
@@ -389,6 +424,19 @@ impl Engine for ToyEngine {
         } else {
             None
         }
+    }
+
+    fn recommended_sampling_origin(&self, model: &str) -> Option<String> {
+        self.recommended_sampling(model)
+            .map(|_| "set by the test with ToyEngine::set_recommended_sampling".to_owned())
+    }
+
+    fn stats(&self) -> Option<serde_json::Value> {
+        lock(&self.stats).clone()
+    }
+
+    fn describe(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"name": "toy", "tokens": lock(&self.script).tokens.len()}))
     }
 }
 

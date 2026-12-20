@@ -267,6 +267,98 @@ pub struct ReadReport {
     pub per_text: Vec<TextResult>,
 }
 
+/// Compares one text on two sources of rows and returns the metrics of its scored positions,
+/// in order.
+///
+/// This is the unit of work of [`compare_sources`]: a long measurement can keep the result of
+/// every finished text and resume after an interruption, then build the report with
+/// [`ReadReport::from_texts`].
+pub fn compare_text(
+    reference: &mut dyn RowSource,
+    candidate: &mut dyn RowSource,
+    text: &TokenizedText,
+    config: &ReadConfig,
+    scratch: &mut Scratch,
+) -> Result<Vec<PositionMetrics>> {
+    config.validate()?;
+    let vocab = reference.vocab();
+    if vocab == 0 || vocab != candidate.vocab() {
+        return Err(Error::RowLength {
+            reference: vocab,
+            candidate: candidate.vocab(),
+        });
+    }
+    if let Some(&token) = text.tokens.iter().find(|&&t| t as usize >= vocab) {
+        return Err(Error::TargetOutOfRange {
+            target: token,
+            vocab,
+        });
+    }
+    let mut ref_rows: Vec<f32> = Vec::new();
+    let mut cand_rows: Vec<f32> = Vec::new();
+    let mut want: Vec<bool> = Vec::new();
+    reference.begin_text(text)?;
+    candidate.begin_text(text)?;
+    let mut positions = Vec::with_capacity(config.select.count(text.tokens.len()));
+    for start in (0..text.tokens.len()).step_by(config.chunk) {
+        let end = (start + config.chunk).min(text.tokens.len());
+        want.clear();
+        want.extend((start..end).map(|p| config.select.selects(p)));
+        ref_rows.clear();
+        cand_rows.clear();
+        reference.rows(text, start, &want, &mut ref_rows)?;
+        candidate.rows(text, start, &want, &mut cand_rows)?;
+        let wanted = want.iter().filter(|&&w| w).count();
+        if ref_rows.len() != wanted * vocab || cand_rows.len() != wanted * vocab {
+            return Err(Error::Protocol(format!(
+                "{}: a source returned the wrong number of rows",
+                text.id
+            )));
+        }
+        let scored = (start..end).filter(|&p| config.select.selects(p));
+        for (slot, position) in scored.enumerate() {
+            positions.push(compare_rows(
+                &ref_rows[slot * vocab..(slot + 1) * vocab],
+                &cand_rows[slot * vocab..(slot + 1) * vocab],
+                text.tokens.get(position + 1).copied(),
+                &config.metric,
+                scratch,
+            )?);
+        }
+    }
+    reference.end_text()?;
+    candidate.end_text()?;
+    Ok(positions)
+}
+
+impl ReadReport {
+    /// The report from the per-text results of [`compare_text`]; `positions[i]` belongs to
+    /// `texts[i]`.
+    pub fn from_texts(
+        texts: &[TokenizedText],
+        positions: &[Vec<PositionMetrics>],
+        config: &ReadConfig,
+    ) -> Result<ReadReport> {
+        if texts.len() != positions.len() {
+            return Err(Error::Protocol(format!(
+                "{} texts but {} results",
+                texts.len(),
+                positions.len()
+            )));
+        }
+        Ok(ReadReport {
+            summary: summarize(positions, &config.metric, config.bootstrap.as_ref())?,
+            select: config.select,
+            tokens: texts.iter().map(|t| t.tokens.len()).sum(),
+            per_text: texts
+                .iter()
+                .zip(positions)
+                .map(|(text, p)| TextResult::of(&text.id, text.tokens.len(), p))
+                .collect(),
+        })
+    }
+}
+
 /// Compares two sources of rows over a list of texts.
 pub fn compare_sources(
     reference: &mut dyn RowSource,
@@ -283,62 +375,17 @@ pub fn compare_sources(
         });
     }
     let mut scratch = Scratch::default();
-    let mut ref_rows: Vec<f32> = Vec::new();
-    let mut cand_rows: Vec<f32> = Vec::new();
-    let mut want: Vec<bool> = Vec::new();
     let mut all: Vec<Vec<PositionMetrics>> = Vec::with_capacity(texts.len());
-    let mut per_text = Vec::with_capacity(texts.len());
-    let mut tokens_read = 0usize;
-
     for text in texts {
-        if let Some(&token) = text.tokens.iter().find(|&&t| t as usize >= vocab) {
-            return Err(Error::TargetOutOfRange {
-                target: token,
-                vocab,
-            });
-        }
-        reference.begin_text(text)?;
-        candidate.begin_text(text)?;
-        let mut positions = Vec::with_capacity(config.select.count(text.tokens.len()));
-        for start in (0..text.tokens.len()).step_by(config.chunk) {
-            let end = (start + config.chunk).min(text.tokens.len());
-            want.clear();
-            want.extend((start..end).map(|p| config.select.selects(p)));
-            ref_rows.clear();
-            cand_rows.clear();
-            reference.rows(text, start, &want, &mut ref_rows)?;
-            candidate.rows(text, start, &want, &mut cand_rows)?;
-            let wanted = want.iter().filter(|&&w| w).count();
-            if ref_rows.len() != wanted * vocab || cand_rows.len() != wanted * vocab {
-                return Err(Error::Protocol(format!(
-                    "{}: a source returned the wrong number of rows",
-                    text.id
-                )));
-            }
-            let scored = (start..end).filter(|&p| config.select.selects(p));
-            for (slot, position) in scored.enumerate() {
-                positions.push(compare_rows(
-                    &ref_rows[slot * vocab..(slot + 1) * vocab],
-                    &cand_rows[slot * vocab..(slot + 1) * vocab],
-                    text.tokens.get(position + 1).copied(),
-                    &config.metric,
-                    &mut scratch,
-                )?);
-            }
-        }
-        reference.end_text()?;
-        candidate.end_text()?;
-        tokens_read += text.tokens.len();
-        per_text.push(TextResult::of(&text.id, text.tokens.len(), &positions));
-        all.push(positions);
+        all.push(compare_text(
+            reference,
+            candidate,
+            text,
+            config,
+            &mut scratch,
+        )?);
     }
-
-    Ok(ReadReport {
-        summary: summarize(&all, &config.metric, config.bootstrap.as_ref())?,
-        select: config.select,
-        tokens: tokens_read,
-        per_text,
-    })
+    ReadReport::from_texts(texts, &all, config)
 }
 
 /// Compares two live backends on the read path, in step.

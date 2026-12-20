@@ -80,13 +80,39 @@ impl moe_server::Engine for Engine {
         if model != self.config().model_id {
             return None;
         }
-        let sampler = self.config().recommended_sampling.as_ref()?;
+        let sampler = Engine::recommended_sampling(self)?;
         Some(RecommendedSampling {
             temperature: Some(sampler.temperature),
             top_p: Some(sampler.top_p),
             top_k: Some(sampler.top_k),
             min_p: Some(sampler.min_p),
         })
+    }
+
+    fn recommended_sampling_origin(&self, model: &str) -> Option<String> {
+        if model != self.config().model_id {
+            return None;
+        }
+        self.recommended_sampling_source().map(str::to_owned)
+    }
+
+    fn stats(&self) -> Option<serde_json::Value> {
+        Some(Engine::stats(self).to_json())
+    }
+
+    fn describe(&self) -> Option<serde_json::Value> {
+        let config = self.config();
+        Some(serde_json::json!({
+            "backend": self.backend_name(),
+            "draft": format!("{:?}", config.draft),
+            "lookup": config.lookup,
+            "mtp": config.mtp,
+            "mtp_coupled": config.mtp_coupled,
+            "max_active": config.max_active,
+            "max_held": config.max_held,
+            "max_rows_per_pass": config.max_rows_per_pass,
+            "prefill_chunk": config.prefill_chunk,
+        }))
     }
 
     fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError> {
@@ -113,8 +139,8 @@ impl moe_server::Engine for Engine {
             // Stop strings are enforced by the server on the text.
             stop_sequences: Vec::new(),
             logprobs: request.logprobs.map(|n| n.min(MAX_TOP_LOGPROBS)),
-            // The server has no field for a predicted output yet.
-            prediction: Vec::new(),
+            prediction: request.prediction,
+            cache_key: request.conversation,
         };
         let (tx, stream) = EventStream::channel(STREAM_CAPACITY);
         self.submit(engine_request, Box::new(ServerSink(tx)))

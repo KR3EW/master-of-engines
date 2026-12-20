@@ -117,9 +117,9 @@ impl CorpusText {
     /// The text as it is fed to a tokenizer.
     ///
     /// Everything except chats is used as stored. A chat (`format == "chat"`) is a JSON
-    /// document; it is flattened by [`render_chat`] into a neutral transcript. To measure
-    /// with the real prompt format of a model, take [`CorpusText::content`], parse the
-    /// messages and apply the model's own chat template instead.
+    /// document; it is flattened by [`render_chat`] into a neutral transcript. A tokenizer
+    /// that knows the chat template of its model encodes [`CorpusText::content`] with it
+    /// instead ([`Tokenizer::encode_text`]; for tekken files the prompt format v15).
     pub fn plain_text(&self) -> Result<String> {
         if self.format == "chat" {
             render_chat(&self.content).map_err(|e| Error::Corpus(format!("{}: {e}", self.id)))
@@ -185,6 +185,12 @@ pub trait Tokenizer {
 
     /// Encodes a text. The error is a plain message.
     fn encode(&self, text: &str) -> std::result::Result<Vec<u32>, String>;
+
+    /// Encodes a text of the corpus. The default encodes [`CorpusText::plain_text`]; a
+    /// tokenizer that knows the chat template of its model encodes chats with it.
+    fn encode_text(&self, text: &CorpusText) -> std::result::Result<Vec<u32>, String> {
+        self.encode(&text.plain_text().map_err(|e| e.to_string())?)
+    }
 }
 
 /// One token per UTF-8 byte (IDs 0 to 255). For tests and the toy backend.
@@ -233,7 +239,7 @@ impl CorpusSet {
             .iter()
             .map(|text| {
                 let mut tokens = tokenizer
-                    .encode(&text.plain_text()?)
+                    .encode_text(text)
                     .map_err(|e| Error::Corpus(format!("{}: tokenizer: {e}", text.id)))?;
                 if let Some(max) = max_tokens {
                     tokens.truncate(max);

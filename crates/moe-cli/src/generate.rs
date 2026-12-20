@@ -24,16 +24,20 @@ pub struct Args {
     /// Seed of the sampler; without it the engine chooses one and reports it.
     #[arg(long)]
     seed: Option<u64>,
-    /// Temperature; 0 is greedy. Default: 1.0.
+    /// Temperature; 0 is greedy. Default: the vendor's recommendation for the model (1.0 for
+    /// Mistral 5 Nano).
     #[arg(long, allow_negative_numbers = true)]
     temperature: Option<f32>,
-    /// Nucleus mass in (0, 1]; 1 turns the filter off. Default: off.
+    /// Nucleus mass in (0, 1]; 1 turns the filter off. Default: the vendor's recommendation
+    /// (off for Mistral 5 Nano).
     #[arg(long)]
     top_p: Option<f32>,
-    /// Keep the k most likely tokens; 0 turns the filter off. Default: off.
+    /// Keep the k most likely tokens; 0 turns the filter off. Default: the vendor's
+    /// recommendation (off for Mistral 5 Nano).
     #[arg(long)]
     top_k: Option<u32>,
-    /// Keep tokens at least this likely relative to the most likely one. Default: 0.005.
+    /// Keep tokens at least this likely relative to the most likely one. Default: the vendor's
+    /// recommendation (0.005 for Mistral 5 Nano).
     #[arg(long)]
     min_p: Option<f32>,
     /// Write one token per pass, without drafts.
@@ -43,7 +47,8 @@ pub struct Args {
     /// every setting.
     #[arg(long, default_value = "gate", conflicts_with = "no_draft")]
     draft: String,
-    /// Print one JSON object (text, tokens, counters) instead of streaming text.
+    /// Print one JSON object instead of streaming text: text, tokens, finish reason, seed, the
+    /// sampler settings and where they come from, usage, timings and the engine counters.
     #[arg(long)]
     json: bool,
 }
@@ -68,7 +73,16 @@ pub fn run(args: &Args) -> Result<String, String> {
         })
         .map_err(|e| format!("cannot encode the prompt: {e}"))?;
 
-    let mut sampler = SamplerParams::default();
+    let engine =
+        Engine::start(backend, config).map_err(|e| format!("cannot start the engine: {e}"))?;
+    let mut sampler = engine
+        .recommended_sampling()
+        .cloned()
+        .unwrap_or_else(SamplerParams::default);
+    let sampling_source = engine
+        .recommended_sampling_source()
+        .unwrap_or("sampler defaults")
+        .to_owned();
     if let Some(temperature) = args.temperature {
         sampler.temperature = temperature;
     }
@@ -82,17 +96,16 @@ pub fn run(args: &Args) -> Result<String, String> {
         sampler.min_p = min_p;
     }
 
-    let engine =
-        Engine::start(backend, config).map_err(|e| format!("cannot start the engine: {e}"))?;
     let generation = engine
         .generate(Request {
             prompt: prompt.tokens,
-            sampler,
+            sampler: sampler.clone(),
             seed: args.seed,
             max_tokens: args.max_tokens,
             stop_sequences: Vec::new(),
             logprobs: None,
             prediction: Vec::new(),
+            cache_key: None,
         })
         .map_err(|e| e.to_string())?;
 
@@ -147,11 +160,34 @@ pub fn run(args: &Args) -> Result<String, String> {
     };
 
     if args.json {
+        let given = |set: bool| {
+            if set {
+                "command line"
+            } else {
+                sampling_source.as_str()
+            }
+        };
         let object = json!({
+            "model": engine.config().model_id,
+            "backend": engine.backend_name(),
+            "draft": draft_name(draft),
             "text": text,
             "tokens": tokens,
             "finish_reason": finish,
             "seed": summary.seed,
+            "seed_chosen_by_engine": args.seed.is_none(),
+            "sampler": {
+                "temperature": shortest(sampler.temperature),
+                "top_p": shortest(sampler.top_p),
+                "top_k": sampler.top_k,
+                "min_p": shortest(sampler.min_p),
+                "source": {
+                    "temperature": given(args.temperature.is_some()),
+                    "top_p": given(args.top_p.is_some()),
+                    "top_k": given(args.top_k.is_some()),
+                    "min_p": given(args.min_p.is_some()),
+                },
+            },
             "usage": {
                 "prompt_tokens": summary.prompt_tokens,
                 "cached_tokens": summary.cached_tokens,
@@ -199,4 +235,20 @@ pub fn run(args: &Args) -> Result<String, String> {
         );
     }
     Ok(String::new())
+}
+
+/// The draft setting as the command line spells it.
+fn draft_name(policy: Policy) -> String {
+    match policy {
+        Policy::Gate => "gate".to_owned(),
+        Policy::Off => "off".to_owned(),
+        Policy::All => "all".to_owned(),
+        Policy::FixedDepth(depth) => depth.to_string(),
+    }
+}
+
+/// An `f32` as the `f64` with the same shortest decimal form (`0.005`, not
+/// `0.004999999888241291`).
+fn shortest(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or(f64::from(value))
 }

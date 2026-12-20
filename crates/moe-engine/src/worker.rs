@@ -8,7 +8,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use moe_core::{Backend, PassOptions, Row, RowRequest};
+use moe_core::{
+    Backend, DraftPick, DraftPicker, HeadMethod, PassOptions, PickSpec, Row, RowRequest,
+};
 use moe_draft::{
     CostTable, DraftRequest, DraftSource, DraftToken, Driver, DriverConfig, FinishReason,
     LookupConfig, LookupSource, ModelDraft, Policy, Proposal, RowModel, StopRules, TokenPicker,
@@ -35,9 +37,14 @@ pub(crate) enum Command {
 /// Checkpoints kept per conversation.
 const MAX_CHECKPOINTS: usize = 8;
 
-/// Acceptance the MTP block claims for each of its tokens. The backend returns greedy draft
-/// tokens without probabilities; the gate corrects this claim from what it observes.
+/// Acceptance the MTP block claims for each of its tokens when the backend drafts greedily
+/// and reports no probabilities; the gate corrects this claim from what it observes.
 const MTP_CONFIDENCE: f32 = 0.5;
+
+/// Lower bound of the confidence of a picked MTP token. A token the picker drew from a flat
+/// distribution is still often right (the draft sees the same noise as the verification), and
+/// the gate corrects the level from what it observes.
+const MTP_MIN_CONFIDENCE: f32 = 0.05;
 
 /// A conversation the backend holds.
 struct ConvRec<C> {
@@ -49,6 +56,8 @@ struct ConvRec<C> {
     busy: bool,
     /// Logical time of the last use.
     last_used: u64,
+    /// The cache key of the request that used it last (`prompt_cache_key` or `user`).
+    key: Option<u64>,
 }
 
 #[derive(Default)]
@@ -57,10 +66,22 @@ struct Counters {
     prefill_rows: u64,
     mtp_calls: u64,
     mtp_steps: u64,
+    mtp_picked_steps: u64,
+    mtp_confidence_sum: f64,
     mtp_errors: u64,
     prefill_seconds: f64,
     pass_seconds: f64,
     mtp_seconds: f64,
+    cache_hits: u64,
+    keyed_hits: u64,
+    forks: u64,
+    fork_errors: u64,
+    rollbacks: u64,
+    evictions: u64,
+    logit_rows_read: u64,
+    picked_rows: u64,
+    head_shortcuts: u64,
+    shortlists_sent: u64,
 }
 
 /// The backend and everything that mirrors its state.
@@ -84,7 +105,6 @@ struct PickEntry {
 }
 
 /// State shared between the picker, the adapter and the worker (one thread).
-#[derive(Default)]
 struct Shared {
     picks: RefCell<HashMap<u64, PickEntry>>,
     /// Log probabilities of the rows of the running pass, in the order of the picker calls.
@@ -93,17 +113,77 @@ struct Shared {
     logprobs: RefCell<HashMap<(u64, u64), TokenLogprob>>,
     /// First failure of the picker in the running pass.
     error: RefCell<Option<String>>,
-    /// Predicted outputs by conversation: (prompt length, predicted tokens).
-    predictions: RefCell<HashMap<u64, (usize, Vec<u32>)>>,
+    /// Predicted outputs by conversation.
+    predictions: RefCell<HashMap<u64, Prediction>>,
+    /// Token list of a cheap draft head per conversation.
+    shortlist: RefCell<crate::shortlist::DraftShortlist>,
+}
+
+/// The output a request predicted, and where the real output stands in it.
+struct Prediction {
+    /// Prompt length of the conversation; the output starts there.
+    prompt_len: usize,
+    /// The predicted tokens.
+    tokens: Vec<u32>,
+    /// Index into `tokens` where the output continued at the last proposal.
+    cursor: usize,
+    /// Number of generated tokens at the last proposal.
+    cursor_done: usize,
+}
+
+impl Prediction {
+    fn new(prompt_len: usize, tokens: Vec<u32>) -> Self {
+        Prediction {
+            prompt_len,
+            tokens,
+            cursor: 0,
+            cursor_done: 0,
+        }
+    }
+
+    /// Where in `tokens` the output `generated` continues, if anywhere: first where the
+    /// previous proposal expected it, else at a place whose preceding tokens equal the end of
+    /// the output (at least [`PREDICTION_MIN_ANCHOR`] of them). A prediction that is
+    /// right except for a few tokens, or that starts after a reasoning block, is picked up
+    /// again this way.
+    fn locate(&self, generated: &[u32]) -> Option<usize> {
+        let done = generated.len();
+        let anchor = done.min(PREDICTION_ANCHOR);
+        let tail = &generated[done - anchor..];
+        let follows = |at: usize| {
+            at >= anchor && at <= self.tokens.len() && self.tokens[at - anchor..at] == *tail
+        };
+        let expected = self.cursor + done.saturating_sub(self.cursor_done);
+        if done >= self.cursor_done && follows(expected) {
+            return Some(expected);
+        }
+        if done < PREDICTION_ANCHOR && follows(done) {
+            return Some(done);
+        }
+        // Prefer the first match after the last known place, then the first one before it.
+        for length in (PREDICTION_MIN_ANCHOR..=anchor).rev() {
+            let tail = &generated[done - length..];
+            let matches = |at: &usize| self.tokens[*at - length..*at] == *tail;
+            let after = (self.cursor.max(length)..=self.tokens.len()).find(matches);
+            let found = after.or_else(|| (length..self.cursor.max(length)).find(matches));
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
 }
 
 /// Acceptance the prediction source claims for its tokens; the gate corrects it.
 const PREDICTION_CONFIDENCE: f32 = 0.9;
 
-/// Tokens that must agree with the prediction before it is proposed further.
+/// Tokens compared to find where the output stands in the prediction.
 const PREDICTION_ANCHOR: usize = 8;
 
-/// Draft source: the output the caller predicted, for as long as the real output follows it.
+/// Fewest tokens that must agree to pick the prediction up again elsewhere.
+const PREDICTION_MIN_ANCHOR: usize = 3;
+
+/// Draft source: the output the caller predicted, wherever the real output follows it.
 struct PredictionSource(Rc<Shared>);
 
 impl DraftSource for PredictionSource {
@@ -112,24 +192,73 @@ impl DraftSource for PredictionSource {
     }
 
     fn propose(&mut self, conversation: u64, history: &[u32], max_len: usize, out: &mut Proposal) {
-        let predictions = self.0.predictions.borrow();
-        let Some((prompt_len, tokens)) = predictions.get(&conversation) else {
+        let mut predictions = self.0.predictions.borrow_mut();
+        let Some(prediction) = predictions.get_mut(&conversation) else {
             return;
         };
-        let Some(done) = history.len().checked_sub(*prompt_len) else {
+        let Some(generated) = history.get(prediction.prompt_len..) else {
             return;
         };
-        if done >= tokens.len() {
+        let Some(at) = prediction.locate(generated) else {
             return;
-        }
-        let anchor = done.min(PREDICTION_ANCHOR);
-        if history[history.len() - anchor..] != tokens[done - anchor..done] {
-            return;
-        }
-        for &token in tokens[done..].iter().take(max_len) {
+        };
+        prediction.cursor = at;
+        prediction.cursor_done = generated.len();
+        for &token in prediction.tokens[at..].iter().take(max_len) {
             out.push_chain(token, PREDICTION_CONFIDENCE);
         }
     }
+}
+
+/// Picks the tokens of MTP draft steps with the sampler of the conversation: the same keyed
+/// noise as the verification at that position, so draft and target are coupled.
+struct MtpPicker<'a>(&'a Shared);
+
+impl DraftPicker for MtpPicker<'_> {
+    fn pick(&mut self, conversation: u64, position: u64, logits: &[f32]) -> Option<DraftPick> {
+        let picks = self.0.picks.borrow();
+        let entry = picks.get(&conversation)?;
+        // Greedy decoding draws from a point mass; the softmax of the draft logits says more
+        // about how sure the draft head is.
+        let space = if entry.params.temperature == 0.0 {
+            LogprobSpace::Model
+        } else {
+            LogprobSpace::Sampling
+        };
+        let (choice, logprobs) =
+            moe_sample::sample_with_logprobs(logits, &entry.params, entry.seed, position, 0, space)
+                .ok()?;
+        let probability = logprobs.chosen.logprob.exp();
+        Some(DraftPick {
+            token: choice.token,
+            probability: if probability.is_finite() {
+                probability as f32
+            } else {
+                0.0
+            },
+        })
+    }
+}
+
+/// Log probability of `token` and of the `top` most likely tokens under the model distribution.
+fn model_logprob(
+    logits: &[f32],
+    entry: &PickEntry,
+    token: u32,
+    top: u32,
+) -> Result<TokenLogprob, ModelError> {
+    let l = moe_sample::logprobs(
+        logits,
+        &entry.params,
+        token,
+        top as usize,
+        LogprobSpace::Model,
+    )
+    .map_err(|error| ModelError::Sample(format!("log probabilities failed: {error}")))?;
+    Ok(TokenLogprob {
+        logprob: l.chosen.logprob as f32,
+        top: l.top.iter().map(|t| (t.token, t.logprob as f32)).collect(),
+    })
 }
 
 /// The sampler of `moe-sample` with seed and filters per conversation.
@@ -205,6 +334,10 @@ struct Adapter<B: Backend> {
     shared: Rc<Shared>,
     vocab: u32,
     mtp_depth: u32,
+    /// Draw MTP draft tokens with the sampler of the conversation (else greedily).
+    mtp_coupled: bool,
+    /// Let the backend draw the tokens of writing rows (else read the logits and draw here).
+    backend_picks: bool,
 }
 
 impl<B: Backend> RowModel for Adapter<B> {
@@ -238,34 +371,95 @@ impl<B: Backend> RowModel for Adapter<B> {
     ) -> Result<(), ModelError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        let requests: Vec<RowRequest> = rows
-            .iter()
-            .map(|r| RowRequest {
-                row: Row {
-                    conversation: r.conversation,
-                    position: r.position,
-                    parent: r.parent,
-                },
-                token: r.token,
-                logits: true,
-            })
-            .collect();
         let started = Instant::now();
-        let output = core
-            .backend
-            .forward(&requests, &core.options)
-            .map_err(backend_error)?;
         self.shared.row_logprobs.borrow_mut().clear();
         self.shared.error.borrow_mut().take();
         picked.clear();
-        for (index, row) in rows.iter().enumerate() {
-            let logits = output.logits(index).ok_or_else(|| {
-                ModelError::Backend(format!("the pass returned no logits for row {index}"))
-            })?;
-            picked.push(picker.pick(row.conversation, row.position + 1, logits));
-        }
-        if let Some(message) = self.shared.error.borrow_mut().take() {
-            return Err(ModelError::Sample(message));
+        let as_request = |r: &moe_draft::Row, logits: bool| RowRequest {
+            row: Row {
+                conversation: r.conversation,
+                position: r.position,
+                parent: r.parent,
+            },
+            token: r.token,
+            logits,
+        };
+        if self.backend_picks {
+            // The backend draws every token itself; full logits only for log probabilities.
+            let picks = self.shared.picks.borrow();
+            let mut requests = Vec::with_capacity(rows.len());
+            let mut specs = Vec::with_capacity(rows.len());
+            for r in rows {
+                let entry = picks.get(&r.conversation).ok_or_else(|| {
+                    ModelError::State(format!("conversation {} has no sampler", r.conversation))
+                })?;
+                requests.push(as_request(r, entry.logprobs.is_some()));
+                specs.push(Some(PickSpec {
+                    params: &entry.params,
+                    seed: entry.seed,
+                    position: r.position + 1,
+                }));
+            }
+            let pass = core
+                .backend
+                .forward_picked(&requests, &specs, &core.options)
+                .map_err(backend_error)?;
+            let mut row_logprobs = self.shared.row_logprobs.borrow_mut();
+            for (index, r) in rows.iter().enumerate() {
+                let pick = match pass.picks.get(index) {
+                    Some(Some(Ok(pick))) => *pick,
+                    Some(Some(Err(error))) => {
+                        return Err(ModelError::Sample(format!("sampling failed: {error}")));
+                    }
+                    _ => {
+                        return Err(ModelError::Backend(format!(
+                            "the pass drew no token for row {index}"
+                        )));
+                    }
+                };
+                if pick.token >= self.vocab {
+                    return Err(ModelError::Backend(format!(
+                        "the backend drew token {} outside the vocabulary",
+                        pick.token
+                    )));
+                }
+                core.counters.picked_rows += 1;
+                if !matches!(pick.method, HeadMethod::FullLogits) {
+                    core.counters.head_shortcuts += 1;
+                }
+                let entry = &picks[&r.conversation];
+                let logprob = match entry.logprobs {
+                    None => None,
+                    Some(top) => {
+                        let logits = pass.output.logits(index).ok_or_else(|| {
+                            ModelError::Backend(format!(
+                                "the pass returned no logits for row {index}"
+                            ))
+                        })?;
+                        core.counters.logit_rows_read += 1;
+                        Some(model_logprob(logits, entry, pick.token, top)?)
+                    }
+                };
+                row_logprobs.push(logprob);
+                picked.push(pick.token);
+            }
+        } else {
+            // The logits of every row come to the host and the picker draws from them.
+            let requests: Vec<RowRequest> = rows.iter().map(|r| as_request(r, true)).collect();
+            let output = core
+                .backend
+                .forward(&requests, &core.options)
+                .map_err(backend_error)?;
+            for (index, row) in rows.iter().enumerate() {
+                let logits = output.logits(index).ok_or_else(|| {
+                    ModelError::Backend(format!("the pass returned no logits for row {index}"))
+                })?;
+                core.counters.logit_rows_read += 1;
+                picked.push(picker.pick(row.conversation, row.position + 1, logits));
+            }
+            if let Some(message) = self.shared.error.borrow_mut().take() {
+                return Err(ModelError::Sample(message));
+            }
         }
         core.counters.pass_seconds += started.elapsed().as_secs_f64();
         core.rows.clear();
@@ -320,23 +514,43 @@ impl<B: Backend> RowModel for Adapter<B> {
             }
             let steps = request.depth.min(self.mtp_depth) as usize;
             let started = Instant::now();
-            match core.backend.mtp_draft(row.conversation, first, steps) {
-                Ok(draft) => {
+            let result = if self.mtp_coupled {
+                let mut picker = MtpPicker(&self.shared);
+                core.backend
+                    .mtp_draft_with(row.conversation, first, steps, &mut picker)
+                    .map(|draft| (draft.picked().then_some(draft.probabilities), draft.tokens))
+            } else {
+                core.backend
+                    .mtp_draft(row.conversation, first, steps)
+                    .map(|draft| (None, draft.tokens))
+            };
+            match result {
+                Ok((probabilities, tokens)) => {
                     let seconds = started.elapsed().as_secs_f64();
                     core.counters.mtp_calls += 1;
-                    core.counters.mtp_steps += draft.tokens.len() as u64;
+                    core.counters.mtp_steps += tokens.len() as u64;
                     core.counters.mtp_seconds += seconds;
-                    core.mtp_observed.push((draft.tokens.len(), seconds));
+                    core.mtp_observed.push((tokens.len(), seconds));
+                    let confidence = |index: usize| match &probabilities {
+                        Some(p) => p[index].clamp(MTP_MIN_CONFIDENCE, 1.0),
+                        None => MTP_CONFIDENCE,
+                    };
+                    if probabilities.is_some() {
+                        core.counters.mtp_picked_steps += tokens.len() as u64;
+                    }
+                    let tokens: Vec<DraftToken> = tokens
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &token)| DraftToken {
+                            token,
+                            confidence: confidence(index),
+                        })
+                        .collect();
+                    core.counters.mtp_confidence_sum +=
+                        tokens.iter().map(|t| f64::from(t.confidence)).sum::<f64>();
                     drafts.push(ModelDraft {
                         row: request.row,
-                        tokens: draft
-                            .tokens
-                            .iter()
-                            .map(|&token| DraftToken {
-                                token,
-                                confidence: MTP_CONFIDENCE,
-                            })
-                            .collect(),
+                        tokens,
                     });
                 }
                 // A failed draft costs speed, not correctness: write on without it.
@@ -443,25 +657,67 @@ fn save_checkpoint<B: Backend>(
     Ok(())
 }
 
-/// Closes idle conversations, least recently used first, until at most `keep` are left.
-fn evict<B: Backend>(core: &mut Core<B>, keep: usize) {
+/// How much keeping an idle conversation is worth: the tokens it saves when reused, divided
+/// by how long ago it was used (in requests). The least valuable one is closed first, so a
+/// long conversation survives a few short ones, but not forever.
+fn keep_value<C>(rec: &ConvRec<C>, clock: u64) -> f64 {
+    (rec.tokens.len() as f64 + 1.0) / (clock.saturating_sub(rec.last_used) as f64 + 1.0)
+}
+
+/// Closes idle conversations, least valuable first ([`keep_value`]), until at most `keep` are
+/// left. Called only when a conversation becomes idle; nothing is closed for being idle.
+fn evict<B: Backend>(core: &mut Core<B>, keep: usize, clock: u64) {
     loop {
         let idle = core.convs.values().filter(|rec| !rec.busy).count();
         if idle <= keep {
             return;
         }
-        let Some(oldest) = core
+        let Some(victim) = core
             .convs
             .iter()
             .filter(|(_, rec)| !rec.busy)
-            .min_by_key(|(_, rec)| rec.last_used)
+            .min_by(|(a_id, a), (b_id, b)| {
+                keep_value(a, clock)
+                    .total_cmp(&keep_value(b, clock))
+                    .then(a.last_used.cmp(&b.last_used))
+                    .then(a_id.cmp(b_id))
+            })
             .map(|(&id, _)| id)
         else {
             return;
         };
-        core.convs.remove(&oldest);
-        let _ = core.backend.close(oldest);
+        core.convs.remove(&victim);
+        let _ = core.backend.close(victim);
+        core.counters.evictions += 1;
     }
+}
+
+/// A held conversation and what a new prompt could reuse of it.
+struct Candidate {
+    id: u64,
+    /// Prompt tokens that can be kept.
+    reuse: usize,
+    /// Index of the checkpoint to return to; `None` if the whole conversation is a prefix of
+    /// the prompt.
+    checkpoint: Option<usize>,
+    /// The conversation was last used under the key of the new request.
+    same_key: bool,
+    last_used: u64,
+}
+
+/// The candidate with the longest reuse (only those under the request's key with `keyed`); on
+/// a tie the one used most recently, then the lowest id. Returns (id, reuse, checkpoint).
+fn best_candidate(candidates: &[Candidate], keyed: bool) -> Option<(u64, usize, Option<usize>)> {
+    candidates
+        .iter()
+        .filter(|c| !keyed || c.same_key)
+        .max_by(|a, b| {
+            a.reuse
+                .cmp(&b.reuse)
+                .then(a.last_used.cmp(&b.last_used))
+                .then(b.id.cmp(&a.id))
+        })
+        .map(|c| (c.id, c.reuse, c.checkpoint))
 }
 
 impl<B: Backend> Worker<B> {
@@ -489,12 +745,25 @@ impl<B: Backend> Worker<B> {
             counters: Counters::default(),
             mtp_observed: Vec::new(),
         }));
-        let shared = Rc::new(Shared::default());
+        let shared = Rc::new(Shared {
+            picks: RefCell::default(),
+            row_logprobs: RefCell::default(),
+            logprobs: RefCell::default(),
+            error: RefCell::default(),
+            predictions: RefCell::default(),
+            shortlist: RefCell::new(crate::shortlist::DraftShortlist::new(
+                &config.shortlist_frequent,
+                crate::shortlist::DEFAULT_FREQUENT,
+                crate::shortlist::DEFAULT_CONTEXT,
+            )),
+        });
         let adapter = Adapter {
             core: Rc::clone(&core),
             shared: Rc::clone(&shared),
             vocab,
             mtp_depth,
+            mtp_coupled: config.mtp_coupled,
+            backend_picks: config.backend_picks,
         };
         let mut driver = Driver::new(
             adapter,
@@ -532,15 +801,27 @@ impl<B: Backend> Worker<B> {
         self.jobs.is_empty() && self.waiting.is_empty()
     }
 
-    /// Finds the conversation a prompt is read into: the idle conversation that shares the
-    /// longest reusable prefix with it, or a new one. Returns the conversation and the number
-    /// of prompt tokens that are already committed.
-    fn place(&mut self, prompt: &[u32]) -> Result<(u64, usize), String> {
+    /// Finds the conversation a prompt is read into and returns it with the number of prompt
+    /// tokens that are already committed.
+    ///
+    /// 1. The source is the held conversation with the longest reusable prefix among those
+    ///    last used under the same cache key (`prompt_cache_key` or `user`), else among all.
+    /// 2. If all of the source is a prefix of the prompt and it belongs to no other key, it is
+    ///    continued (this is its next turn).
+    /// 3. Otherwise the source is forked: the new conversation starts from a copy of the common
+    ///    part and the source keeps its state. Two chats that share only a system prompt, or
+    ///    several chats under one `user`, never take each other's cache away. Only if the
+    ///    backend cannot fork, a source under the same key is rolled back in place.
+    /// 4. Without a source a new conversation is opened.
+    fn place(&mut self, prompt: &[u32], key: Option<u64>) -> Result<(u64, usize), String> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
+        self.clock += 1;
+        let clock = self.clock;
         // The last prompt token is the input of the first writing row.
         let limit = prompt.len() - 1;
-        let mut best: Option<(u64, usize, Option<usize>)> = None;
+        let min_reuse = self.config.min_reuse.max(1);
+        let mut candidates: Vec<Candidate> = Vec::new();
         for (&id, rec) in &core.convs {
             if rec.busy {
                 continue;
@@ -560,45 +841,90 @@ impl<B: Backend> Worker<B> {
                     None => continue,
                 }
             };
-            if reuse < self.config.min_reuse.max(1) {
+            if reuse < min_reuse {
                 continue;
             }
-            let better = match best {
-                None => true,
-                Some((best_id, best_reuse, _)) => {
-                    reuse > best_reuse || (reuse == best_reuse && id < best_id)
-                }
-            };
-            if better {
-                best = Some((id, reuse, checkpoint));
-            }
+            candidates.push(Candidate {
+                id,
+                reuse,
+                checkpoint,
+                same_key: key.is_some() && rec.key == key,
+                last_used: rec.last_used,
+            });
         }
-        self.clock += 1;
-        if let Some((id, reuse, checkpoint)) = best
-            && let Some(rec) = core.convs.get_mut(&id)
-        {
-            let rolled_back = match checkpoint {
-                None => true,
-                Some(i) => {
-                    let ok = core.backend.rollback(id, &rec.checkpoints[i].1).is_ok();
-                    if ok {
-                        rec.tokens.truncate(reuse);
-                        rec.checkpoints.truncate(i + 1);
-                    }
-                    ok
-                }
-            };
-            if rolled_back {
-                rec.busy = true;
-                rec.last_used = self.clock;
-                return Ok((id, reuse));
-            }
-            // The state of this conversation is unknown now: drop it and start fresh.
-            core.convs.remove(&id);
-            let _ = core.backend.close(id);
-        }
+        let keyed = best_candidate(&candidates, true);
         let id = self.next_conv;
         self.next_conv += 1;
+        if let Some((source, reuse, checkpoint)) =
+            keyed.or_else(|| best_candidate(&candidates, false))
+        {
+            let by_key = keyed.is_some();
+            let owned_by_other = core
+                .convs
+                .get(&source)
+                .is_some_and(|rec| rec.key.is_some() && rec.key != key);
+            if checkpoint.is_none()
+                && !owned_by_other
+                && let Some(rec) = core.convs.get_mut(&source)
+            {
+                // The whole conversation is a prefix of the prompt: this is its next turn.
+                rec.busy = true;
+                rec.last_used = clock;
+                rec.key = key.or(rec.key);
+                core.counters.cache_hits += 1;
+                core.counters.keyed_hits += u64::from(by_key);
+                return Ok((source, reuse));
+            }
+            // Copy the common part; the held conversation keeps its state (its owner, or
+            // another chat under the same key, may still continue it).
+            let forked = match core.convs.get(&source) {
+                Some(rec) => {
+                    let at = checkpoint.map(|i| &rec.checkpoints[i].1);
+                    core.backend.fork(source, id, at).is_ok()
+                }
+                None => false,
+            };
+            if forked && let Some(rec) = core.convs.get_mut(&source) {
+                rec.last_used = clock;
+                let mut copy = ConvRec {
+                    tokens: rec.tokens[..reuse].to_vec(),
+                    checkpoints: Vec::new(),
+                    busy: true,
+                    last_used: clock,
+                    key,
+                };
+                save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
+                core.convs.insert(id, copy);
+                core.counters.forks += 1;
+                core.counters.cache_hits += 1;
+                core.counters.keyed_hits += u64::from(by_key);
+                return Ok((id, reuse));
+            }
+            core.counters.fork_errors += 1;
+            if core.backend.committed_len(id).is_some() {
+                let _ = core.backend.close(id);
+            }
+            // The backend cannot copy. Under the same key, going back in place is better than
+            // reading everything again; a conversation of another key is never taken.
+            if by_key
+                && let Some(i) = checkpoint
+                && let Some(rec) = core.convs.get_mut(&source)
+            {
+                if core.backend.rollback(source, &rec.checkpoints[i].1).is_ok() {
+                    rec.tokens.truncate(reuse);
+                    rec.checkpoints.truncate(i + 1);
+                    rec.busy = true;
+                    rec.last_used = clock;
+                    core.counters.rollbacks += 1;
+                    core.counters.cache_hits += 1;
+                    core.counters.keyed_hits += 1;
+                    return Ok((source, reuse));
+                }
+                // Its state is unknown now: drop it.
+                core.convs.remove(&source);
+                let _ = core.backend.close(source);
+            }
+        }
         core.backend.open(id).map_err(|e| e.to_string())?;
         core.convs.insert(
             id,
@@ -606,7 +932,8 @@ impl<B: Backend> Worker<B> {
                 tokens: Vec::new(),
                 checkpoints: Vec::new(),
                 busy: true,
-                last_used: self.clock,
+                last_used: clock,
+                key,
             },
         );
         Ok((id, 0))
@@ -634,7 +961,7 @@ impl<B: Backend> Worker<B> {
             self.totals.last_seed = Some(seed);
             let total = u32::try_from(request.prompt.len()).unwrap_or(u32::MAX);
             self.totals.prompt_tokens += u64::from(total);
-            match self.place(&request.prompt) {
+            match self.place(&request.prompt, request.cache_key) {
                 Ok((conv, reuse)) => {
                     let cached = u32::try_from(reuse).unwrap_or(u32::MAX);
                     self.totals.cached_tokens += u64::from(cached);
@@ -679,6 +1006,7 @@ impl<B: Backend> Worker<B> {
         self.driver.remove(job.conv);
         self.shared.picks.borrow_mut().remove(&job.conv);
         self.shared.predictions.borrow_mut().remove(&job.conv);
+        self.shared.shortlist.borrow_mut().forget(job.conv);
         self.clock += 1;
         {
             let mut guard = self.core.borrow_mut();
@@ -688,7 +1016,7 @@ impl<B: Backend> Worker<B> {
                     rec.busy = false;
                     rec.last_used = self.clock;
                 }
-                evict(core, self.config.max_held);
+                evict(core, self.config.max_held, self.clock);
             } else {
                 core.convs.remove(&job.conv);
                 let _ = core.backend.close(job.conv);
@@ -807,11 +1135,12 @@ impl<B: Backend> Worker<B> {
             },
         );
         if !job.request.prediction.is_empty() {
-            shared
-                .predictions
-                .borrow_mut()
-                .insert(job.conv, (prompt.len(), job.request.prediction.clone()));
+            shared.predictions.borrow_mut().insert(
+                job.conv,
+                Prediction::new(prompt.len(), job.request.prediction.clone()),
+            );
         }
+        shared.shortlist.borrow_mut().observe(job.conv, prompt);
         let rules = StopRules {
             eos: config.eos.clone(),
             max_new_tokens: u64::from(job.request.max_tokens),
@@ -858,6 +1187,7 @@ impl<B: Backend> Worker<B> {
                 continue;
             };
             let position = job.request.prompt.len() as u64 + u64::from(job.sent);
+            self.shared.shortlist.borrow_mut().record(conv, token);
             let logprob = self.shared.logprobs.borrow_mut().remove(&(conv, position));
             job.sent += 1;
             job.sink.send(Event::Token { id: token, logprob });
@@ -868,9 +1198,23 @@ impl<B: Backend> Worker<B> {
                 self.finish(index, finish_of(reason), true);
             }
         }
+        self.hand_out_shortlists();
         let observed = std::mem::take(&mut self.core.borrow_mut().mtp_observed);
         for (steps, seconds) in observed {
             self.driver.gate_mut().observe_draft(0, steps, seconds);
+        }
+    }
+
+    /// Gives the backend the draft short list of every writing conversation whose list changed.
+    fn hand_out_shortlists(&mut self) {
+        let mut shortlist = self.shared.shortlist.borrow_mut();
+        let mut core = self.core.borrow_mut();
+        for job in &self.jobs {
+            if job.writing_since.is_some() && shortlist.take_changed(job.conv) {
+                let tokens = shortlist.tokens(job.conv);
+                core.backend.set_draft_shortlist(job.conv, &tokens);
+                core.counters.shortlists_sent += 1;
+            }
         }
     }
 
@@ -905,6 +1249,23 @@ impl<B: Backend> Worker<B> {
             active: self.jobs.len() as u64,
             queued: self.waiting.len() as u64,
             held: core.convs.values().filter(|rec| !rec.busy).count() as u64,
+            held_tokens: core
+                .convs
+                .values()
+                .filter(|rec| !rec.busy)
+                .map(|rec| rec.tokens.len() as u64)
+                .sum(),
+            cache_hits: core.counters.cache_hits,
+            keyed_hits: core.counters.keyed_hits,
+            forks: core.counters.forks,
+            fork_errors: core.counters.fork_errors,
+            rollbacks: core.counters.rollbacks,
+            evictions: core.counters.evictions,
+            logit_rows_read: core.counters.logit_rows_read,
+            picked_rows: core.counters.picked_rows,
+            head_shortcuts: core.counters.head_shortcuts,
+            shortlist_coverage: self.shared.shortlist.borrow().coverage(),
+            shortlists_sent: core.counters.shortlists_sent,
             prompt_tokens: self.totals.prompt_tokens,
             cached_tokens: self.totals.cached_tokens,
             completion_tokens: self.totals.completion_tokens,
@@ -919,6 +1280,9 @@ impl<B: Backend> Worker<B> {
             mtp_calls: core.counters.mtp_calls,
             mtp_steps: core.counters.mtp_steps,
             mtp_errors: core.counters.mtp_errors,
+            mtp_coupled: self.config.mtp_coupled,
+            mtp_picked_steps: core.counters.mtp_picked_steps,
+            mtp_confidence_sum: core.counters.mtp_confidence_sum,
             prefill_seconds: core.counters.prefill_seconds,
             pass_seconds: core.counters.pass_seconds,
             mtp_seconds: core.counters.mtp_seconds,
@@ -933,6 +1297,8 @@ impl<B: Backend> Worker<B> {
                     proposed_tokens: s.proposed_tokens,
                     rows: s.rows(),
                     accepted: s.accepted(),
+                    rows_by_depth: s.rows_by_depth.clone(),
+                    accepted_by_depth: s.accepted_by_depth.clone(),
                 })
                 .collect(),
         };

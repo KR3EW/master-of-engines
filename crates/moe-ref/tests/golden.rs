@@ -20,7 +20,7 @@ use moe_ref::{RefBackend, WeightMode};
 const CHUNK: usize = 64;
 /// Rows per pass inside a part of a continuation run (deliberately not a divisor of `CHUNK`).
 const CONTINUATION_CHUNK: usize = 100;
-/// Absolute bound on logits (section 10.2).
+/// Absolute bound on logits.
 const LOGIT_ABS: f64 = 1e-3;
 /// Bound on the mean KLD(golden ‖ engine) per position.
 const MEAN_KLD: f64 = 1e-7;

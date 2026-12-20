@@ -67,6 +67,21 @@ fn generate_gives_the_same_tokens_for_a_seed_with_and_without_drafts() {
     assert_eq!(first["usage"]["completion_tokens"], 24);
     assert!(first["usage"]["prompt_tokens"].as_u64().unwrap() > 5);
     assert!(first["engine"]["passes"].as_u64().unwrap() > 0);
+    // The machine-readable summary names the settings and where they come from.
+    assert_eq!(first["draft"], "gate");
+    assert_eq!(first["seed_chosen_by_engine"], false);
+    assert_eq!(first["backend"], "moe-ref (scalar CPU reference)");
+    let sampler = &first["sampler"];
+    assert_eq!(sampler["temperature"], json!(1.0));
+    assert_eq!(sampler["min_p"], json!(0.005));
+    assert!(
+        sampler["source"]["min_p"]
+            .as_str()
+            .unwrap()
+            .contains("vendor recommendation")
+    );
+    assert!(first["engine"]["mtp_coupled"].as_bool().unwrap());
+    assert!(first["engine"]["cache"].is_object());
 
     let plain = generate_json(&model, &[&base[..], &["--no-draft"]].concat());
     assert_eq!(plain["tokens"], first["tokens"]);
@@ -84,6 +99,8 @@ fn generate_gives_the_same_tokens_for_a_seed_with_and_without_drafts() {
     let a = generate_json(&model, &[&greedy[..], &["--seed", "1"]].concat());
     let b = generate_json(&model, &[&greedy[..], &["--seed", "2"]].concat());
     assert_eq!(a["tokens"], b["tokens"]);
+    assert_eq!(a["sampler"]["source"]["temperature"], "command line");
+    assert_eq!(a["sampler"]["temperature"], json!(0.0));
     let filtered = generate_json(
         &model,
         &[
@@ -145,15 +162,38 @@ fn a_wrong_path_or_a_broken_model_fails_with_a_clear_message() {
         assert_clean_failure(&run.output().unwrap(), "does not exist");
     }
 
-    // A directory without a model.
+    // A directory without a model: every missing file is named, before anything is loaded.
     let empty = scratch.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
-    assert_clean_failure(&generate(&empty, &[]), "cannot load the model");
+    for command in ["generate", "serve"] {
+        let mut run = moe();
+        run.arg(command).arg("--model").arg(&empty);
+        if command == "generate" {
+            run.args(["--prompt", "x"]);
+        }
+        assert_clean_failure(
+            &run.output().unwrap(),
+            "is incomplete, missing: params.json, tekken.json, the weights",
+        );
+    }
+
+    // A sharded checkpoint with a shard missing.
+    let sharded = scratch.path().join("sharded");
+    std::fs::create_dir(&sharded).unwrap();
+    std::fs::write(sharded.join("params.json"), b"{}").unwrap();
+    std::fs::write(sharded.join("tekken.json"), b"{}").unwrap();
+    std::fs::write(
+        sharded.join("consolidated-00001-of-00002.safetensors"),
+        [0u8; 64],
+    )
+    .unwrap();
+    assert_clean_failure(&generate(&sharded, &[]), "shard(s) 2 of 2");
 
     // params.json that is not JSON.
     let broken = scratch.path().join("broken");
     std::fs::create_dir(&broken).unwrap();
     std::fs::write(broken.join("params.json"), b"{ not json").unwrap();
+    std::fs::write(broken.join("tekken.json"), b"{}").unwrap();
     std::fs::write(broken.join("consolidated.safetensors"), [0u8; 64]).unwrap();
     assert_clean_failure(&generate(&broken, &[]), "cannot load the model");
 
@@ -162,6 +202,7 @@ fn a_wrong_path_or_a_broken_model_fails_with_a_clear_message() {
     let truncated = scratch.path().join("truncated");
     std::fs::create_dir(&truncated).unwrap();
     std::fs::copy(model.join("params.json"), truncated.join("params.json")).unwrap();
+    std::fs::copy(model.join("tekken.json"), truncated.join("tekken.json")).unwrap();
     let weights = std::fs::read(model.join("consolidated.safetensors")).unwrap();
     std::fs::write(
         truncated.join("consolidated.safetensors"),
@@ -175,7 +216,10 @@ fn a_wrong_path_or_a_broken_model_fails_with_a_clear_message() {
     std::fs::create_dir(&untokenized).unwrap();
     std::fs::copy(model.join("params.json"), untokenized.join("params.json")).unwrap();
     std::fs::write(untokenized.join("consolidated.safetensors"), &weights).unwrap();
-    assert_clean_failure(&generate(&untokenized, &[]), "cannot load the tokenizer");
+    assert_clean_failure(
+        &generate(&untokenized, &[]),
+        "is incomplete, missing: tekken.json",
+    );
     std::fs::write(untokenized.join("tekken.json"), b"[1, 2").unwrap();
     assert_clean_failure(&generate(&untokenized, &[]), "cannot load the tokenizer");
 
@@ -307,11 +351,12 @@ impl Served {
 
     /// Sends SIGTERM and returns the exit code.
     fn terminate(mut self) -> Option<i32> {
-        let status = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        if self.child.try_wait().unwrap().is_none() {
+            // The process may stop between the check and the signal.
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .status();
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -379,10 +424,19 @@ fn serve_answers_chat_requests_with_and_without_stream() {
     assert_eq!(models["data"][0]["id"], "tiny");
     let (status, health) = served.json("GET", "/health", None);
     assert_eq!(status, 200, "{health}");
-    // The engine's recommendation (min_p 0.005) is the default of the server.
+    // The vendor's recommendation from the model description is the default of the server.
     let defaults = &health["defaults"];
     assert_eq!(defaults["sampling_source"]["min_p"], "model", "{health}");
-    assert!((defaults["min_p"].as_f64().unwrap() - 0.005).abs() < 1e-6);
+    assert_eq!(defaults["min_p"], json!(0.005), "{health}");
+    assert_eq!(defaults["temperature"], json!(1.0), "{health}");
+    assert_eq!(
+        defaults["sampling_origin"],
+        "vendor recommendation for the mistral5-nano family"
+    );
+    assert_eq!(
+        health["engine"]["backend"],
+        "moe-ref (scalar CPU reference)"
+    );
 
     // Without stream.
     let (status, answer) = served.json("POST", "/v1/chat/completions", Some(&chat(json!({}))));
@@ -512,14 +566,141 @@ fn serve_answers_chat_requests_with_and_without_stream() {
     assert!(engine["mtp_steps"].as_u64().unwrap() > 0);
     assert_eq!(engine["draft_sources"][0]["name"], "model");
     assert_eq!(engine["draft_sources"][1]["name"], "lookup");
+    let rows_by_depth = engine["draft_sources"][0]["rows_by_depth"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows_by_depth.len(), 2, "{engine}");
+    assert!(engine["cache"]["hits"].as_u64().unwrap() >= 1);
+    assert!(engine["held_conversations"].as_u64().unwrap() >= 1);
 
+    assert_eq!(served.terminate(), Some(0));
+}
+
+/// A predicted output over HTTP: the answer is the same, and predicted tokens are accepted.
+#[test]
+fn a_predicted_output_is_used_as_drafts_and_changes_nothing() {
+    let Some(model) = model_dir() else { return };
+    let served = Served::start(&model, &[("MOE_DRAFT", "4")]);
+    let request = chat(json!({"max_tokens": 48, "temperature": 0}));
+    let (status, plain) = served.json("POST", "/v1/chat/completions", Some(&request));
+    assert_eq!(status, 200, "{plain}");
+    let content = plain["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = served.engine_stats()["engine"]["draft_sources"][2].clone();
+    assert_eq!(before["name"], "prediction");
+
+    let mut predicted = request.clone();
+    predicted["prediction"] = json!({"type": "content", "content": content});
+    let (status, answer) = served.json("POST", "/v1/chat/completions", Some(&predicted));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        answer["choices"][0]["message"],
+        plain["choices"][0]["message"]
+    );
+    let after = served.engine_stats()["engine"]["draft_sources"][2].clone();
+    let accepted =
+        after["accepted_tokens"].as_u64().unwrap() - before["accepted_tokens"].as_u64().unwrap();
+    eprintln!("prediction over HTTP: {accepted} of 48 tokens accepted from the prediction");
+    assert!(accepted >= 10, "{after}");
+
+    // Sampled with the vendor's settings, a wrong prediction changes nothing either.
+    let sampled = chat(json!({"max_tokens": 24, "seed": 9}));
+    let (_, plain) = served.json("POST", "/v1/chat/completions", Some(&sampled));
+    let mut wrong = sampled.clone();
+    wrong["prediction"] = json!({"type": "content", "content": "Something else entirely."});
+    let (_, answer) = served.json("POST", "/v1/chat/completions", Some(&wrong));
+    assert_eq!(
+        answer["choices"][0]["message"],
+        plain["choices"][0]["message"]
+    );
+    assert_eq!(served.terminate(), Some(0));
+}
+
+/// Two chats that share a system text, alternating over HTTP with `prompt_cache_key`: each
+/// turn finds its own chat in the cache.
+#[test]
+fn two_chats_with_the_same_system_text_keep_their_cache_over_http() {
+    let Some(model) = model_dir() else { return };
+    let served = Served::start(&model, &[("MOE_DRAFT", "off")]);
+    let system = "You answer briefly and precisely. ".repeat(10);
+    let mut histories: Vec<Vec<Value>> = (0..2)
+        .map(|chat| {
+            vec![
+                json!({"role": "system", "content": system}),
+                json!({"role": "user", "content": format!("Question number {chat}?")}),
+            ]
+        })
+        .collect();
+    for turn in 0..6 {
+        let chat = turn % 2;
+        let body = json!({
+            "model": "tiny",
+            "messages": histories[chat],
+            "max_tokens": 8,
+            "seed": turn,
+            "temperature": 0,
+            "prompt_cache_key": format!("chat-{chat}"),
+        });
+        let (status, answer) = served.json("POST", "/v1/chat/completions", Some(&body));
+        assert_eq!(status, 200, "{answer}");
+        let usage = &answer["usage"];
+        let prompt = usage["prompt_tokens"].as_u64().unwrap();
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap();
+        eprintln!("HTTP turn {turn}, chat {chat}: prompt {prompt} tokens, {cached} cached");
+        if turn >= 2 {
+            // The previous turn of the same chat was kept (the new user message and a few
+            // tokens around the answer are read again).
+            assert!(cached + 30 >= prompt, "turn {turn}: {cached} of {prompt}");
+        }
+        let message = answer["choices"][0]["message"].clone();
+        let mut assistant = json!({"role": "assistant", "content": message["content"]});
+        if let Some(reasoning) = message.get("reasoning_content") {
+            assistant["reasoning_content"] = reasoning.clone();
+        }
+        histories[chat].push(assistant);
+        histories[chat].push(json!({"role": "user", "content": "And then?"}));
+    }
+    let stats = served.engine_stats()["engine"].clone();
+    eprintln!("cache counters: {}", stats["cache"]);
+    assert!(
+        stats["cache"]["keyed_hits"].as_u64().unwrap() >= 4,
+        "{stats}"
+    );
+    assert!(stats["cache"]["forks"].as_u64().unwrap() <= 1, "{stats}");
+    assert_eq!(served.terminate(), Some(0));
+}
+
+/// SIGTERM lets a running answer finish within the grace period.
+#[test]
+fn sigterm_lets_a_running_answer_finish() {
+    let Some(model) = model_dir() else { return };
+    let served = Served::start(&model, &[("MOE_SHUTDOWN_GRACE_S", "60")]);
+    let stream = served.send(
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat(json!({"stream": true, "max_tokens": 400}))),
+    );
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let pid = served.child.id().to_string();
+    let status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(status.success());
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("data: [DONE]"), "the answer was cut off");
+    assert!(rest.contains("\"finish_reason\":\"length\""));
     assert_eq!(served.terminate(), Some(0));
 }
 
 #[test]
 fn closing_the_connection_cancels_the_generation_and_sigterm_stops_the_server() {
     let Some(model) = model_dir() else { return };
-    let served = Served::start(&model, &[]);
+    let served = Served::start(&model, &[("MOE_SHUTDOWN_GRACE_S", "1")]);
 
     // A long answer; the client leaves after a few chunks.
     let stream = served.send(
@@ -570,7 +751,8 @@ fn closing_the_connection_cancels_the_generation_and_sigterm_stops_the_server() 
     assert_eq!(stats["engine"]["seeds_chosen"], 1);
     assert!(stats["engine"]["last_seed"].is_u64());
 
-    // SIGTERM while an answer is being streamed: the server stops anyway.
+    // SIGTERM while a long answer is being streamed: after the grace period of one second
+    // the server stops anyway.
     let stream = served.send(
         "POST",
         "/v1/chat/completions",

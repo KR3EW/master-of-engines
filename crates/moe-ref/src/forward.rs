@@ -1,5 +1,5 @@
-//! The forward pass of one row, written after the model specification. Section numbers
-//! in the comments refer to that document.
+//! The forward pass of one row, written after the model specification. The comments name the
+//! building block each function computes.
 
 use std::collections::BTreeMap;
 
@@ -15,7 +15,7 @@ use crate::math::{
 };
 use crate::model::{Attn, Conn, ExpertMat, Ffn, Gdp, Mixer, Moe, RefModel};
 
-/// Epsilon of the key and query normalisation of the GDP mixer (section 4.2, step 4).
+/// Epsilon of the key and query normalisation of the GDP mixer.
 const GDP_KEY_EPS: f32 = 1e-6;
 
 /// Intermediate values of the rows computed while tracing was on, keyed by the names of the
@@ -248,7 +248,7 @@ pub(crate) struct RowState {
     pub hidden: Vec<f32>,
 }
 
-/// Section 4.1, read: `RMSNorm(Σ_s σ(r_s) · X[s]; g, ε)`.
+/// Wide residual streams, read: `RMSNorm(Σ_s σ(r_s) · X[s]; g, ε)`.
 fn read(streams: &[f32], factors: &[f32], gain: &[f32], eps: f32) -> Vec<f32> {
     let d = gain.len();
     let mut sum = vec![0f32; d];
@@ -258,7 +258,7 @@ fn read(streams: &[f32], factors: &[f32], gain: &[f32], eps: f32) -> Vec<f32> {
     rms_norm(&sum, gain, eps)
 }
 
-/// Section 4.1, write: `X[s] ← keep_s · X[s] + write_s · u`.
+/// Wide residual streams, write: `X[s] ← keep_s · X[s] + write_s · u`.
 fn write(streams: &mut [f32], conn: &Conn, update: &[f32]) {
     let d = update.len();
     for (stream, (keep, gain)) in streams
@@ -271,7 +271,7 @@ fn write(streams: &mut [f32], conn: &Conn, update: &[f32]) {
     }
 }
 
-/// Section 4.2. Updates `state` in place and returns the mixer output.
+/// GDP mixer (Gated DeltaProduct). Updates `state` in place and returns the mixer output.
 fn gdp(w: &Gdp, g: &GdpDesc, eps: f32, a: &[f32], state: &mut GdpLayerState, par: Par) -> Vec<f32> {
     let (heads, dk, dv, steps, kernel) = (g.heads, g.key_dim, g.value_dim, g.householder, g.kernel);
     let channels = g.channels();
@@ -350,7 +350,7 @@ fn gdp(w: &Gdp, g: &GdpDesc, eps: f32, a: &[f32], state: &mut GdpLayerState, par
     w.wo.mul_par(&out, par)
 }
 
-/// Section 4.3. Returns the mixer output and this token's row. `position` names the trace
+/// Sparse multi-query attention with indexer. Returns the mixer output and this token's row. `position` names the trace
 /// entries (`None` for the MTP block, which is not traced here).
 fn attention(
     w: &Attn,
@@ -469,7 +469,7 @@ impl Linear for ExpertMat<'_> {
     }
 }
 
-/// Section 4.4: `w2 · act(w1 · f)`, counting exact zeros after the activation.
+/// Dense feed-forward: `w2 · act(w1 · f)`, counting exact zeros after the activation.
 fn feed_forward(
     w1: &impl Linear,
     w2: &impl Linear,
@@ -510,7 +510,7 @@ struct MoeTags {
     shared: ActivationSite,
 }
 
-/// Section 4.5.
+/// Latent shortcut mixture of experts.
 fn moe(
     model: &RefModel,
     w: &Moe,
@@ -590,7 +590,7 @@ fn moe(
     Ok(u)
 }
 
-/// Section 5: one token through the trunk.
+/// One token through the trunk: embedding, all sublayers, final norm.
 ///
 /// `gdp_before` are the GDP states before this token (one per GDP layer), `rows(slot)` the
 /// attention rows before this token for the attention layer with that slot.
@@ -677,7 +677,7 @@ pub(crate) fn forward_row<'a>(
     })
 }
 
-/// Section 8: one step of the MTP block for the pair (`token`, `h_in`). Returns `h_out` and the
+/// One step of the MTP draft block for the pair (`token`, `h_in`). Returns `h_out` and the
 /// row the step adds to the MTP attention.
 pub(crate) fn mtp_step(
     model: &RefModel,

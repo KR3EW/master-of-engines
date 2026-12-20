@@ -15,7 +15,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
-use axum::serve::ListenerExt;
 use moe_tokenizer::OutputEvent;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -179,6 +178,13 @@ impl Server {
     }
 
     /// Writes the start-up lines and serves until `shutdown` completes.
+    ///
+    /// After `shutdown` completes no new connections are accepted and idle
+    /// ones are closed; running answers may finish for
+    /// [`Config::shutdown_grace`], then their connections are closed (which
+    /// cancels their generations). A client that takes longer than
+    /// [`Config::read_timeout`] to send the head of a request loses the
+    /// connection.
     pub async fn serve(
         self,
         listener: TcpListener,
@@ -213,17 +219,92 @@ impl Server {
             "max_queue": config.max_queue,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
+            "read_timeout_s": config.read_timeout.map(|d| d.as_secs_f64()),
+            "shutdown_grace_s": config.shutdown_grace.as_secs_f64(),
             "defaults": defaults_json(inner),
+            "engine": inner.engine.describe(),
         }));
-        // Small chunks must leave at once, not wait for more data.
-        let listener = listener.tap_io(|stream| {
-            let _ = stream.set_nodelay(true);
-        });
-        axum::serve(listener, self.router())
-            .with_graceful_shutdown(shutdown)
-            .await?;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let router = self.router();
+        let mut connections = tokio::task::JoinSet::new();
+        let mut shutdown = std::pin::pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                accepted = listener.accept() => {
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        // Out of file descriptors and the like: wait a moment, go on.
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
+                    // Small chunks must leave at once, not wait for more data.
+                    let _ = stream.set_nodelay(true);
+                    connections.spawn(serve_connection(
+                        stream,
+                        router.clone(),
+                        config.read_timeout,
+                        stop_rx.clone(),
+                    ));
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+        drop(listener);
+        let _ = stop_tx.send(true);
+        inner.log(json!({"event": "stopping", "active": inner.active(),
+            "connections": connections.len(),
+            "grace_s": config.shutdown_grace.as_secs_f64()}));
+        let drained = tokio::time::timeout(config.shutdown_grace, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            inner.log(json!({"event": "shutdown_timeout", "level": "warn",
+                "connections": connections.len(),
+                "message": "answers still running after the grace period were cut off"}));
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }
         self.inner.log(json!({"event": "stop"}));
         Ok(())
+    }
+}
+
+/// Serves one connection: HTTP/1.1 with a deadline for the request head,
+/// closed gracefully once `stop` turns true.
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    router: Router,
+    read_timeout: Option<Duration>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    use tower_service::Service as _;
+    let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+        let mut router = router.clone();
+        async move { router.call(request.map(Body::new)).await }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder.timer(hyper_util::rt::TokioTimer::new());
+    builder.header_read_timeout(read_timeout);
+    let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+    let mut connection = std::pin::pin!(connection);
+    let mut stopping = *stop.borrow();
+    if stopping {
+        connection.as_mut().graceful_shutdown();
+    }
+    loop {
+        tokio::select! {
+            _ = connection.as_mut() => return,
+            changed = stop.changed(), if !stopping => {
+                if changed.is_err() || *stop.borrow() {
+                    stopping = true;
+                    connection.as_mut().graceful_shutdown();
+                }
+            }
+        }
     }
 }
 
@@ -304,11 +385,15 @@ fn defaults_json(inner: &Inner) -> Value {
         Some(name) => crate::api::map_reasoning_effort(name, &supported, model_effort.as_deref()),
         None => model_effort,
     };
+    let origin = models
+        .first()
+        .filter(|_| sources.contains(&FROM_MODEL))
+        .and_then(|model| inner.engine.recommended_sampling_origin(&model.id));
     json!({
-        "temperature": defaults.temperature,
-        "top_p": defaults.top_p,
+        "temperature": defaults.temperature.map(shortest),
+        "top_p": defaults.top_p.map(shortest),
         "top_k": defaults.top_k,
-        "min_p": defaults.min_p,
+        "min_p": defaults.min_p.map(shortest),
         "max_tokens": defaults.max_tokens,
         "reasoning_effort": reasoning_effort,
         "sampling_source": {
@@ -317,7 +402,14 @@ fn defaults_json(inner: &Inner) -> Value {
             "top_k": sources[2],
             "min_p": sources[3],
         },
+        "sampling_origin": origin,
     })
+}
+
+/// An `f32` as the `f64` with the same shortest decimal form, so that `0.005`
+/// is shown as `0.005` and not as `0.004999999888241291`.
+fn shortest(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or(f64::from(value))
 }
 
 fn json_response(status: StatusCode, value: &Value) -> Response {
@@ -502,7 +594,10 @@ async fn health(State(inner): State<Arc<Inner>>) -> Response {
             "max_body_bytes": config.max_body_bytes,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
+            "read_timeout_s": config.read_timeout.map(|d| d.as_secs_f64()),
+            "shutdown_grace_s": config.shutdown_grace.as_secs_f64(),
         },
+        "engine": inner.engine.describe(),
         "auth": config.api_key.is_some(),
         "parameters": {
             "supported": crate::api::SUPPORTED,
@@ -538,6 +633,7 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Response {
             "completion_tokens_total": load(&stats.completion_tokens),
             "active": inner.active(),
             "queued": inner.queued.load(Ordering::Relaxed),
+            "engine": inner.engine.stats(),
         }),
     )
 }
@@ -1371,9 +1467,22 @@ async fn chat_inner(
     if declared.is_some_and(|length| length > limit as u64) {
         return Err(too_large());
     }
-    let body = axum::body::to_bytes(request.into_body(), limit)
-        .await
-        .map_err(|_| too_large())?;
+    let reading = axum::body::to_bytes(request.into_body(), limit);
+    let body = match inner.config.read_timeout {
+        Some(limit) => tokio::time::timeout(limit, reading).await.map_err(|_| {
+            ApiError::new(
+                408,
+                "invalid_request_error",
+                "request_timeout",
+                format!(
+                    "The request body did not arrive within {} s.",
+                    limit.as_secs_f64()
+                ),
+            )
+        })?,
+        None => reading.await,
+    }
+    .map_err(|_| too_large())?;
 
     let raw = RawBody::parse(&body)?;
     let models = inner.engine.models();
@@ -1403,7 +1512,7 @@ async fn chat_inner(
     let efforts = inner.codec.reasoning_efforts();
     let default_effort = inner.codec.default_reasoning_effort();
     let (defaults, _) = resolve_defaults(inner, Some(&model.id));
-    let params = raw.into_params(&ParseContext {
+    let mut params = raw.into_params(&ParseContext {
         capabilities: model.capabilities,
         reasoning_efforts: &efforts,
         default_reasoning_effort: default_effort.as_deref(),
@@ -1459,6 +1568,24 @@ async fn chat_inner(
     let permit = acquire_slot(inner).await?;
     log.queue = waiting.elapsed();
 
+    let prediction = match &params.prediction {
+        None => Vec::new(),
+        Some(text) => match inner.codec.encode_text(text) {
+            Ok(Some(tokens)) => tokens,
+            Ok(None) => {
+                log.ignored.push("prediction".to_owned());
+                params.ignored.push("prediction".to_owned());
+                Vec::new()
+            }
+            Err(error) => {
+                return Err(ApiError::invalid(
+                    "prediction",
+                    format!("cannot encode the prediction: {error}"),
+                ));
+            }
+        },
+    };
+
     let events = inner
         .engine
         .generate(GenerateRequest {
@@ -1476,6 +1603,7 @@ async fn chat_inner(
             conversation: params.conversation,
             logprobs: params.logprobs,
             grammar: params.grammar.clone(),
+            prediction,
         })
         .map_err(engine_error)?;
 

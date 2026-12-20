@@ -324,6 +324,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 s.forget(c.id);
             }
         }
+        self.gate.forget(c.id);
         Some(c.tokens.split_off(c.prompt_len))
     }
 
@@ -445,7 +446,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                     best_chain(&s.cands, start, &mut s.covered);
                 }
                 let ask = match cfg.policy {
-                    Policy::Gate => gate.draft_depth(id, n_active, budget, &s.covered),
+                    Policy::Gate => gate.draft_depth_in(conv.id, id, n_active, budget, &s.covered),
                     Policy::FixedDepth(d) => d.min(budget),
                     Policy::All => budget,
                     Policy::Off => 0,
@@ -635,7 +636,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 s.covered.resize(free_rows, 1.0);
             }
             let depth = match cfg.policy {
-                Policy::Gate => gate.draft_depth(0, active_after, max, &s.covered),
+                Policy::Gate => gate.draft_depth_in(conv.id, 0, active_after, max, &s.covered),
                 Policy::FixedDepth(d) => d.min(max),
                 Policy::All => max,
                 Policy::Off => 0,
@@ -673,6 +674,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             let conv = &conversations[ci];
             if conv.finish.is_some() {
                 model.release(conv.id);
+                gate.forget(conv.id);
                 for source in sources.iter_mut() {
                     source.forget(conv.id);
                 }
@@ -774,7 +776,7 @@ fn absorb(
             map.push(NONE);
             continue;
         }
-        let p = gate.p_accept(source, depth, f64::from(claimed));
+        let p = gate.p_accept_in(conv.id, source, depth, f64::from(claimed));
         let found = cands[start..]
             .iter()
             .position(|c| c.parent == parent_cand && c.token == node.token)
@@ -886,6 +888,7 @@ fn finalize(cands: &mut [Cand], start: usize) {
 /// Compares the filed proposals of a conversation with the tokens committed
 /// since and reports every decided token to the gate.
 fn score(conv: &mut Conversation, gate: &mut Gate, stats: &mut Stats) {
+    let id = conv.id;
     let known = conv.tokens.len();
     let tokens = &conv.tokens;
     conv.pending.retain_mut(|pending| {
@@ -916,7 +919,7 @@ fn score(conv: &mut Conversation, gate: &mut Gate, stats: &mut Stats) {
             }
             let hit = tokens[position] == node.token;
             node.state = if hit { HIT } else { MISS };
-            gate.record(pending.source, node.depth, f64::from(node.claimed), hit);
+            gate.record_in(id, pending.source, node.depth, f64::from(node.claimed), hit);
             let st = &mut stats.sources[pending.source];
             bump(&mut st.scored_by_depth, node.depth);
             if hit {

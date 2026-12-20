@@ -63,7 +63,10 @@ pub use driver::{
     Driver, DriverConfig, Error, MAX_CANDIDATES, MAX_PROPOSAL_NODES, MAX_SOURCES, PassReport,
     Policy, generate, next_accepted,
 };
-pub use gate::{AcceptanceEstimate, CostTable, DEPTH_BUCKETS, Gate, GateCandidate, GateConfig};
+pub use gate::{
+    AcceptanceEstimate, CostTable, DEFAULT_CONVERSATION_WEIGHT, DEPTH_BUCKETS, Gate, GateCandidate,
+    GateConfig,
+};
 pub use lookup::{LookupConfig, LookupIndex, LookupSource, Match};
 pub use model::{
     ConversationId, DraftNode, DraftRequest, DraftSource, DraftToken, ModelDraft, Proposal, Row,

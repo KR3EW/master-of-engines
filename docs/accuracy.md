@@ -67,6 +67,15 @@ Writing always runs for exactly `N` tokens per prompt; it does not stop at an en
 token. The prompts are the first tokens of the corpus texts, so the continuation has a natural
 context in every category.
 
+For MoE the candidate writes with the draft driver of the engine (`moe-draft`): proposals from
+the context and from the model's multi-token-prediction head, the cost gate, the exact
+acceptance rule. Tokens are chosen by the production sampler (`moe-sample`), by default with
+the vendor's settings (temperature 1.0, `min_p` 0.005) and a fixed seed. Two details differ
+from a live server and change no token: the gate decides from a fixed cost table instead of
+measured pass times, so that the result file is reproducible; and after a forced token the
+candidate returns to the checkpoint taken at the start of the round and restarts its
+conversation, which drops the draft of the model head for that round.
+
 A consequence of forcing: after a mismatch the candidate starts a fresh round. With a high
 mismatch rate its drafts are restarted more often than in production. This changes how many
 tokens it delivers per round, not whether a position matches.
@@ -154,19 +163,22 @@ and three long texts in which later parts depend on facts from thousands of toke
 
 Two sets:
 
-| Set | Texts | Tokens (Mistral 5 Nano tokenizer, with BOS) | Use |
+| Set | Texts | Tokens (Mistral 5 Nano tokenizer, with BOS, chats in prompt format v15) | Use |
 |---|---:|---:|---|
-| `small` | 12 | 9,353 | continuous integration, slow references |
-| `full` | 48 | 54,530 | published numbers |
+| `small` | 12 | 9,368 | continuous integration, slow references |
+| `full` | 48 | 54,554 | published numbers |
 
 Every file is listed in `manifest.json` with its SHA-256. A set is identified by its *set
 digest* (the SHA-256 over the `<sha256>  <path>` lines of its files); that digest is the
 `corpus_sha256` of a result. `moe-eval` refuses to measure on a corpus that differs from its
 manifest.
 
-Chats are stored as message lists. By default they are flattened into a neutral transcript; to
-measure with the prompt format of a model, apply the model's chat template before tokenising
-and say so in the tokenizer identifier.
+Chats are stored as message lists. With a model's tokenizer file, `moe-eval` encodes them the
+way the model sees a conversation: for Mistral 5 Nano the prompt format v15 with its control
+tokens (system text, model settings with the default reasoning effort, `[INST]` turns,
+assistant turns with tool calls, tool results; a final assistant turn is closed with `</s>`).
+The tokenizer identifier then ends in `:chat=v15`. Without a tokenizer that knows the format,
+chats are flattened into a neutral transcript (`<role>` lines).
 
 The corpus is small. It is large enough to tell 0.001 from 0.002 nats and to find tail
 positions at the 1 % level; it is not a statement about every kind of text. It contains no
@@ -203,10 +215,10 @@ token is still read, but only every n-th position gets a row.
 
 | Pack for Mistral 5 Nano | Rows | `f32-logits` | `f16-logprobs` |
 |---|---:|---:|---:|
-| `small`, every position | 9,353 | 9.1 GiB | 4.6 GiB |
-| `small`, every 8th position | 1,169 | 1.1 GiB | 0.57 GiB |
-| `full`, every position | 54,530 | 53 GiB | 27 GiB |
-| `full`, every 8th position | 6,816 | 6.7 GiB | 3.3 GiB |
+| `small`, every position | 9,368 | 9.1 GiB | 4.6 GiB |
+| `small`, every 8th position | 1,177 | 1.1 GiB | 0.57 GiB |
+| `full`, every position | 54,554 | 53 GiB | 27 GiB |
+| `full`, every 8th position | 6,842 | 6.7 GiB | 3.3 GiB |
 
 ### Pack file layout (version 1, little-endian)
 
@@ -310,6 +322,49 @@ export of full rows in the pack layout above is enough.
 
 ## Running it
 
+The program `moe-eval` (crate `moe-eval`, feature `reference`) measures the scalar reference
+backend with a precision recipe or a pack cache against tier `exact`:
+
+```sh
+cargo build --release -p moe-eval --features reference
+
+# a recipe against exact, both paths, the small set
+target/release/moe-eval compare --model /path/to/model --reference exact \
+    --candidate fast-v0 --set small --out fast-v0.accuracy.json
+
+# compute the reference once (read pack and write pack), then compare candidates with it
+target/release/moe-eval reference-pack --model /path/to/model --reference exact \
+    --set small --out-read small.refpack --out-write small.write.refpack
+target/release/moe-eval compare --model /path/to/model --candidate dense8-v0 \
+    --reference-pack small.refpack --write-pack small.write.refpack --set small \
+    --out dense8-v0.accuracy.json
+
+# read a result back, with the leaderboard's accuracy object
+target/release/moe-eval check fast-v0.accuracy.json --reference-id mistral5-nano-ref-v1
+```
+
+A candidate is a built-in recipe (`exact`, `dense8-v0`, `fast-v0`), a recipe file or a pack
+cache file built from the model. Further options (`moe-eval help`): `--path read|write|both`,
+`--stride N` (score every N-th position on the read path), `--max-tokens N` (cut every text),
+`--prompt-tokens`, `--new-tokens`, `--chooser greedy|sample:SEED`, `--draft gate|off|all|fixed:N`,
+`--threads N`.
+
+- **Progress** goes to stderr, one line per text with its time.
+- **Interruptions.** The result of every finished text is kept in `<out>.partial/` (a pack in
+  `<pack>.parts/`). Started again with the same arguments, a run continues after the last
+  finished text and writes the same file as an uninterrupted run. Other arguments with the
+  same output are refused.
+- **Threads** do not change any number: the reference sums every value in a fixed order, the
+  texts are processed in corpus order, and the metrics run on one thread.
+
+A **write pack** holds, per prompt, the text the reference wrote after it and the rows each
+written token was chosen from. Its header carries `write` (chooser, prompt and written tokens)
+and per text the range of positions that have rows (`rows_from`, `rows_to`); both also enter
+`key_sha256`. A comparison refuses a write pack that was written with another chooser or
+other lengths. A read pack is version 1 exactly as described above.
+
+The crate also ships small programs for the corpus and the cost of the comparison:
+
 ```sh
 # verify the corpus against its manifest
 cargo run -p moe-eval --example corpus_manifest -- eval/corpus
@@ -318,7 +373,7 @@ cargo run -p moe-eval --example corpus_manifest -- eval/corpus
 cargo run --release -p moe-eval --features tekken --example corpus_tokens -- \
     eval/corpus /path/to/model/tekken.json
 
-# two backends on the small set: read path, write path, manifest (toy backends)
+# two toy backends on the small set: read path, write path, manifest
 cargo run --release -p moe-eval --example compare -- eval/corpus \
     --set small --sigma 0.05 --out accuracy.json --pack reference.refpack
 
@@ -329,4 +384,5 @@ cargo run --release -p moe-eval --example cost -- 262144
 The example `compare` runs with the toy backend that ships with the crate: a small
 deterministic model and a copy with known noise on its logits. The tests use the same pair to
 check that identical backends give exactly zero and that a known disturbance is measured at
-the size the theory predicts.
+the size the theory predicts; with `MOE_TINY_MODEL_DIR` set, the tests of the feature
+`reference` run the whole path on the published tiny checkpoint and its rescaled variant.

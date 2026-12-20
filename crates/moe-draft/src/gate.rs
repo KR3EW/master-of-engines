@@ -21,8 +21,14 @@
 //! whether a row was spent on it or not: the next committed tokens show
 //! whether a proposed token would have been accepted. Learning therefore
 //! costs no rows and needs no probing phase.
+//!
+//! The statistics are kept for all conversations together and, starting from
+//! those, for every conversation on its own (`*_in` methods), so that a
+//! conversation in which drafts are often right (code, a copied text) gets
+//! deeper drafts than one in which they are seldom right (free prose), even
+//! when both run in the same passes.
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Number of depth buckets of the acceptance statistics; deeper tokens share
 /// the last bucket.
@@ -118,6 +124,17 @@ struct SourceState {
     asks: u64,
 }
 
+/// Acceptance statistics of one source within one conversation.
+#[derive(Debug, Clone, Default)]
+struct ConvSourceState {
+    trials: [f64; DEPTH_BUCKETS],
+    hits: [f64; DEPTH_BUCKETS],
+    claimed: [f64; DEPTH_BUCKETS],
+}
+
+/// Default of [`Gate::set_conversation_weight`].
+pub const DEFAULT_CONVERSATION_WEIGHT: f64 = 6.0;
+
 /// Learned acceptance of one source at one depth.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AcceptanceEstimate {
@@ -147,6 +164,9 @@ pub struct Gate {
     sources: Vec<SourceState>,
     fit: Fit,
     last_rate: f64,
+    /// Statistics per conversation and source; start from the shared ones.
+    conversations: HashMap<u64, Vec<ConvSourceState>>,
+    conversation_weight: f64,
 }
 
 #[derive(PartialEq)]
@@ -190,6 +210,8 @@ impl Gate {
                 t1: 0.0,
             },
             last_rate: 0.0,
+            conversations: HashMap::new(),
+            conversation_weight: DEFAULT_CONVERSATION_WEIGHT,
         };
         gate.set_cost_table(cost);
         gate
@@ -297,6 +319,129 @@ impl Gate {
         s.claimed[b] = s.claimed[b] * decay + claimed.clamp(0.0, 1.0);
     }
 
+    /// How strongly a conversation's own acceptance statistics start from the
+    /// shared ones, in observations (larger: a conversation needs more of its
+    /// own evidence to differ). `0` turns statistics per conversation off; the
+    /// `*_in` methods then answer like their shared counterparts.
+    pub fn set_conversation_weight(&mut self, weight: f64) {
+        self.conversation_weight = if weight.is_finite() {
+            weight.max(0.0)
+        } else {
+            0.0
+        };
+        if self.conversation_weight == 0.0 {
+            self.conversations.clear();
+        }
+    }
+
+    /// Like [`record`](Self::record), and also into the statistics of
+    /// `conversation`.
+    pub fn record_in(
+        &mut self,
+        conversation: u64,
+        source: usize,
+        depth: u32,
+        claimed: f64,
+        hit: bool,
+    ) {
+        self.record(source, depth, claimed, hit);
+        if self.conversation_weight == 0.0 || source >= self.sources.len() {
+            return;
+        }
+        let decay = self.cfg.decay.clamp(0.0, 1.0);
+        let states = self.conversations.entry(conversation).or_default();
+        if states.len() <= source {
+            states.resize(source + 1, ConvSourceState::default());
+        }
+        let s = &mut states[source];
+        let b = bucket(depth);
+        s.trials[b] = s.trials[b] * decay + 1.0;
+        s.hits[b] = s.hits[b] * decay + if hit { 1.0 } else { 0.0 };
+        s.claimed[b] = s.claimed[b] * decay + claimed.clamp(0.0, 1.0);
+    }
+
+    /// Forgets the statistics of a conversation.
+    pub fn forget(&mut self, conversation: u64) {
+        self.conversations.remove(&conversation);
+    }
+
+    fn conv_state(&self, conversation: u64, source: usize) -> Option<&ConvSourceState> {
+        if self.conversation_weight == 0.0 {
+            return None;
+        }
+        self.conversations.get(&conversation)?.get(source)
+    }
+
+    /// The correction factor for `source` at bucket `b` within a
+    /// conversation: its own observations, starting from the shared factor
+    /// (first for the conversation as a whole, then per depth).
+    fn conv_calibration(&self, conversation: u64, source: usize, b: usize) -> f64 {
+        let Some(s) = self.sources.get(source) else {
+            return 0.0;
+        };
+        let shared = self.calibration(s, b);
+        let Some(c) = self.conv_state(conversation, source) else {
+            return shared;
+        };
+        let w = self.conversation_weight;
+        let (pool_h, pool_c): (f64, f64) = (c.hits.iter().sum(), c.claimed.iter().sum());
+        let pool = (pool_h + w * shared) / (pool_c + w);
+        (c.hits[b] + w * pool) / (c.claimed[b] + w)
+    }
+
+    /// Like [`p_accept`](Self::p_accept), corrected by what was observed in
+    /// `conversation` (starting from the shared statistics).
+    pub fn p_accept_in(&self, conversation: u64, source: usize, depth: u32, claimed: f64) -> f64 {
+        let claimed = if claimed.is_finite() {
+            claimed.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.sources.get(source).is_none() {
+            return 0.0;
+        }
+        (claimed * self.conv_calibration(conversation, source, bucket(depth))).clamp(0.0, 0.999)
+    }
+
+    /// Learned acceptance of `source` at `depth` within `conversation`; the
+    /// shared estimate if the conversation has no observations yet.
+    pub fn acceptance_in(
+        &self,
+        conversation: u64,
+        source: usize,
+        depth: u32,
+    ) -> Option<AcceptanceEstimate> {
+        let shared = self.acceptance(source, depth)?;
+        let Some(c) = self.conv_state(conversation, source) else {
+            return Some(shared);
+        };
+        let b = bucket(depth);
+        let w = self.conversation_weight;
+        Some(AcceptanceEstimate {
+            weight: c.trials[b],
+            rate: (c.hits[b] + w * shared.rate) / (c.trials[b] + w),
+            calibration: self.conv_calibration(conversation, source, b),
+        })
+    }
+
+    /// Typical probability of a token of `source` at `depth` in
+    /// `conversation`.
+    fn typical_in(&self, conversation: u64, source: usize, depth: u32) -> f64 {
+        let Some(c) = self.conv_state(conversation, source) else {
+            return self.typical(source, depth);
+        };
+        let b = bucket(depth);
+        let (pool_n, pool_c): (f64, f64) = (c.trials.iter().sum(), c.claimed.iter().sum());
+        let claimed = if c.trials[b] > 0.5 {
+            c.claimed[b] / c.trials[b]
+        } else if pool_n > 0.5 {
+            pool_c / pool_n
+        } else {
+            return self.typical(source, depth);
+        };
+        self.p_accept_in(conversation, source, depth, claimed)
+    }
+
     /// Probability that a token of `source` at `depth` is accepted, given
     /// its predecessor was: the source's own claim, corrected by what was
     /// observed for this source and depth. Depths with few observations
@@ -372,6 +517,36 @@ impl Gate {
         max_depth: usize,
         covered: &[f64],
     ) -> usize {
+        self.depth_for(None, source, mandatory_rows, max_depth, covered)
+    }
+
+    /// Like [`draft_depth`](Self::draft_depth), with the acceptance learned
+    /// in `conversation`.
+    pub fn draft_depth_in(
+        &mut self,
+        conversation: u64,
+        source: usize,
+        mandatory_rows: usize,
+        max_depth: usize,
+        covered: &[f64],
+    ) -> usize {
+        self.depth_for(
+            Some(conversation),
+            source,
+            mandatory_rows,
+            max_depth,
+            covered,
+        )
+    }
+
+    fn depth_for(
+        &mut self,
+        conversation: Option<u64>,
+        source: usize,
+        mandatory_rows: usize,
+        max_depth: usize,
+        covered: &[f64],
+    ) -> usize {
         let Some(step) = self.sources.get(source).map(|s| s.step_cost_s) else {
             return 0;
         };
@@ -385,7 +560,10 @@ impl Gate {
         let mut depth = 0;
         let mut adds = false;
         for k in 1..=max_depth {
-            p *= self.typical(source, k as u32);
+            p *= match conversation {
+                Some(c) => self.typical_in(c, source, k as u32),
+                None => self.typical(source, k as u32),
+            };
             if p > cost * tokens / time {
                 tokens += p;
                 time += cost;

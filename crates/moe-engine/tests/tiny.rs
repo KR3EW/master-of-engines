@@ -4,7 +4,10 @@
 //! `tekken.json`); every test skips itself with a note if it is not set. The weights are
 //! random, so the text is noise, but every step of the path runs.
 
-use std::path::PathBuf;
+#[path = "../../moe-ref/tests/common/mod.rs"]
+mod refcommon;
+
+use std::path::{Path, PathBuf};
 
 use moe_engine::{Engine, EngineConfig, Finish, Policy, Request, SamplerParams, Summary};
 use moe_ref::{RefBackend, RefModel, WeightMode};
@@ -33,7 +36,13 @@ impl Tiny {
     }
 
     fn engine(&self, config: EngineConfig) -> Engine {
-        let model = RefModel::load(&self.dir, WeightMode::Fp8).unwrap();
+        self.engine_from(&self.dir, config)
+    }
+
+    /// An engine on the checkpoint in `dir` (the tiny one or its rescaled variant; both use
+    /// the tokenizer of the tiny one).
+    fn engine_from(&self, dir: &Path, config: EngineConfig) -> Engine {
+        let model = RefModel::load(dir, WeightMode::Fp8).unwrap();
         Engine::start(
             RefBackend::new(model),
             EngineConfig {
@@ -76,6 +85,7 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         stop_sequences: Vec::new(),
         logprobs: None,
         prediction: Vec::new(),
+        cache_key: None,
     }
 }
 
@@ -338,5 +348,188 @@ fn continuing_with_a_shared_prefix_gives_the_tokens_of_a_fresh_read() {
         );
         assert_eq!(third, fresh.0, "{draft:?}");
         assert!(held.stats().cached_tokens > 0);
+    }
+}
+
+/// MTP drafts drawn with the conversation's sampler (coupled) against greedy drafts, on both
+/// tiny checkpoints: the same tokens as writing without drafts, and the acceptance of the
+/// draft rows for both ways. The weights are random, so the numbers say little about a real
+/// model; they are printed for the record (`--nocapture`).
+#[test]
+fn coupled_mtp_drafts_give_the_same_tokens_and_report_their_acceptance() {
+    let Some(tiny) = Tiny::open() else { return };
+    let Some(x32) = refcommon::Checkpoint::TinyX32.dir() else {
+        return;
+    };
+    let prompts = [tiny.user("Hello, who are you?"), tiny.user(REPETITIVE)];
+    for (name, dir) in [("tiny", tiny.dir.clone()), ("tiny-x32", x32)] {
+        for sampler in [SamplerParams::default(), SamplerParams::greedy()] {
+            let mut totals = [(0u64, 0u64); 2];
+            let mut confidence = [0.0f64; 2];
+            let mut steps = [0u64; 2];
+            for (index, prompt) in prompts.iter().enumerate() {
+                let seed = 40 + index as u64;
+                let plain_engine = tiny.engine_from(
+                    &dir,
+                    EngineConfig {
+                        draft: Policy::Off,
+                        ..EngineConfig::default()
+                    },
+                );
+                let plain = run(&plain_engine, request(prompt, 48, sampler.clone(), seed));
+                for (way, coupled) in [true, false].into_iter().enumerate() {
+                    let engine = tiny.engine_from(
+                        &dir,
+                        EngineConfig {
+                            draft: Policy::FixedDepth(3),
+                            lookup: false,
+                            mtp_coupled: coupled,
+                            ..EngineConfig::default()
+                        },
+                    );
+                    let drafted = run(&engine, request(prompt, 48, sampler.clone(), seed));
+                    assert_eq!(drafted.0, plain.0, "{name}, coupled {coupled}");
+                    let stats = engine.stats();
+                    assert_eq!(stats.mtp_errors, 0);
+                    assert!(stats.mtp_steps > 0);
+                    assert_eq!(
+                        stats.mtp_picked_steps,
+                        if coupled { stats.mtp_steps } else { 0 }
+                    );
+                    let source = &stats.sources[0];
+                    totals[way].0 += source.accepted;
+                    totals[way].1 += source.rows;
+                    confidence[way] += stats.mtp_confidence_sum;
+                    steps[way] += stats.mtp_steps;
+                }
+            }
+            let rate = |(accepted, rows): (u64, u64)| accepted as f64 / rows.max(1) as f64;
+            eprintln!(
+                "{name}, temperature {}: coupled {}/{} = {:.3} (mean confidence {:.3}), \
+                 greedy {}/{} = {:.3}",
+                sampler.temperature,
+                totals[0].0,
+                totals[0].1,
+                rate(totals[0]),
+                confidence[0] / steps[0].max(1) as f64,
+                totals[1].0,
+                totals[1].1,
+                rate(totals[1]),
+            );
+            if sampler.temperature == 0.0 {
+                // Greedy decoding: both ways draft the argmax of the draft logits.
+                assert_eq!(totals[0], totals[1], "{name}");
+            }
+        }
+    }
+}
+
+/// Two chats that share a long system text, alternating over three turns each, on the real
+/// forward pass: each keeps its own state (every later turn reuses everything but the last
+/// generated token), and the second chat starts from a copy of the shared prefix.
+#[test]
+fn two_chats_with_the_same_system_text_keep_their_cache() {
+    let Some(tiny) = Tiny::open() else { return };
+    let system = "You are a careful assistant. ".repeat(12);
+    let first_message = |chat: usize| {
+        tiny.prompt(vec![
+            Message::system(system.as_str()),
+            Message::user(if chat == 0 {
+                "Tell me about rivers."
+            } else {
+                "Tell me about mountains."
+            }),
+        ])
+    };
+    for keys in [false, true] {
+        let engine = tiny.drafting(Policy::Off);
+        let mut chats: Vec<(Vec<u32>, Vec<u32>, u64)> = Vec::new();
+        for (turn, chat) in [0usize, 1, 0, 1, 0, 1].into_iter().enumerate() {
+            let prompt = match chats.get(chat) {
+                Some((last_prompt, last_answer, _)) => {
+                    let mut next = last_prompt.clone();
+                    next.extend_from_slice(last_answer);
+                    next.extend(tiny.tokenizer.encode(" And more, please.").unwrap());
+                    next
+                }
+                None => first_message(chat),
+            };
+            let mut request = request(&prompt, 12, SamplerParams::default(), turn as u64);
+            if keys {
+                request.cache_key = Some(500 + chat as u64);
+            }
+            let (answer, summary) = run(&engine, request);
+            let expected = chats
+                .get(chat)
+                .map(|(last_prompt, last_answer, _)| last_prompt.len() + last_answer.len() - 1);
+            match expected {
+                Some(expected) => assert_eq!(
+                    summary.cached_tokens as usize,
+                    expected,
+                    "keys {keys}, turn {turn}: prompt {} tokens",
+                    prompt.len()
+                ),
+                None if chat == 1 => assert!(
+                    summary.cached_tokens >= 64,
+                    "the second chat did not start from the shared system text"
+                ),
+                None => assert_eq!(summary.cached_tokens, 0),
+            }
+            eprintln!(
+                "keys {keys}, turn {turn}, chat {chat}: prompt {} tokens, {} cached",
+                prompt.len(),
+                summary.cached_tokens
+            );
+            if chat < chats.len() {
+                chats[chat] = (prompt, answer, turn as u64);
+            } else {
+                chats.push((prompt, answer, turn as u64));
+            }
+        }
+        let stats = engine.stats();
+        assert_eq!((stats.forks, stats.rollbacks, stats.held), (1, 0, 2));
+        // The last turn of each chat gives the tokens of a fresh read.
+        for (prompt, answer, seed) in &chats {
+            let fresh = run(
+                &tiny.drafting(Policy::Off),
+                request(prompt, 12, SamplerParams::default(), *seed),
+            );
+            assert_eq!(&fresh.0, answer, "keys {keys}");
+        }
+    }
+}
+
+/// The reference backend draws the tokens itself: the same tokens as reading the logits and
+/// drawing in the engine, for three samplers and every policy, and no logit row is read without
+/// log probabilities.
+#[test]
+fn backend_drawn_tokens_equal_host_drawn_tokens() {
+    let Some(tiny) = Tiny::open() else { return };
+    let prompts = [tiny.user("Hello, who are you?"), tiny.user(REPETITIVE)];
+    for (case, sampler) in samplers().into_iter().enumerate() {
+        for prompt in &prompts {
+            for draft in [
+                Policy::Off,
+                Policy::Gate,
+                Policy::FixedDepth(2),
+                Policy::All,
+            ] {
+                let run_with = |backend_picks: bool| {
+                    let engine = tiny.engine(EngineConfig {
+                        draft,
+                        backend_picks,
+                        ..EngineConfig::default()
+                    });
+                    let (tokens, _) = run(&engine, request(prompt, 32, sampler.clone(), 13));
+                    (tokens, engine.stats())
+                };
+                let (host, host_stats) = run_with(false);
+                let (drawn, stats) = run_with(true);
+                assert_eq!(drawn, host, "sampler {case}, {draft:?}");
+                assert_eq!(host_stats.logit_rows_read, host_stats.rows);
+                assert_eq!(stats.logit_rows_read, 0);
+                assert_eq!(stats.picked_rows, stats.rows);
+            }
+        }
     }
 }

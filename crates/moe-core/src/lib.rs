@@ -10,7 +10,9 @@
 //! - [`state`]: what a conversation carries between passes, as a unit that can be copied and
 //!   rolled back;
 //! - [`backend`]: the trait every backend implements ("one pass computes R rows", then "commit
-//!   rows").
+//!   rows");
+//! - [`family`]: what the vendor publishes about a model family beyond `params.json` (the
+//!   recommended sampling settings).
 //!
 //! The mathematics lives in the model specification; the scalar reference that evaluates
 //! it is the crate `moe-ref`.
@@ -18,13 +20,18 @@
 pub mod backend;
 pub mod desc;
 pub mod error;
+pub mod family;
 pub mod row;
 pub mod state;
 pub mod weights;
 
-pub use backend::{Backend, MtpDraft, PassOptions, PassOutput, RowRequest};
+pub use backend::{
+    Backend, DraftPick, DraftPicker, HeadMethod, MtpDraft, PassOptions, PassOutput, PickSpec,
+    PickedDraft, PickedPass, RowPick, RowRequest, pick_from_logits,
+};
 pub use desc::{ModelDesc, Sublayer, SublayerKind};
 pub use error::{Error, Result};
+pub use family::{ModelFamily, VendorSampling};
 pub use row::{ConversationId, Position, Row, RowError, TokenId};
 pub use state::{AttnRows, ConversationState, GdpLayerState, StateCheckpoint};
 pub use weights::ModelWeights;

@@ -71,9 +71,9 @@ Without `--refresh` the same command only verifies.
 ## Chats
 
 A chat is a JSON document `{"messages": [...]}` with `role`, `content` and optional `tool_calls`.
-By default `moe-eval` flattens it into a neutral transcript (`<role>` on a line, the content, one
-line of JSON per tool call). To measure with the prompt format of a model, parse the messages
-and apply the model's chat template before tokenising.
+With a model's tokenizer file `moe-eval` encodes it the way the model sees a conversation (for
+Mistral 5 Nano the prompt format v15 with its control tokens). Without one, it flattens the chat
+into a neutral transcript (`<role>` on a line, the content, one line of JSON per tool call).
 
 ## Tokens
 

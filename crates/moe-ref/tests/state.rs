@@ -5,8 +5,12 @@
 mod common;
 
 use common::{Checkpoint, Golden};
-use moe_core::{Backend, PassOptions, PassOutput, Row, RowError, RowRequest};
+use moe_core::{
+    Backend, DraftPick, DraftPicker, HeadMethod, PassOptions, PassOutput, PickSpec, Row, RowError,
+    RowRequest,
+};
 use moe_ref::{Error, RefBackend, WeightMode};
+use moe_sample::SamplerParams;
 
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
@@ -301,5 +305,206 @@ fn threaded_logits_equal_the_plain_loop() {
             let serial = backend.model().logits_serial(out.hidden(row));
             assert_eq!(bits(out.logits(row).unwrap()), bits(&serial));
         }
+    }
+}
+
+/// A picker that records what it saw and answers from a script (or with the argmax).
+struct ScriptPicker {
+    script: Vec<u32>,
+    seen: Vec<(u64, u64, Vec<u32>)>,
+    stop_after: usize,
+}
+
+impl DraftPicker for ScriptPicker {
+    fn pick(&mut self, conversation: u64, position: u64, logits: &[f32]) -> Option<DraftPick> {
+        if self.seen.len() >= self.stop_after {
+            return None;
+        }
+        let step = self.seen.len();
+        self.seen.push((conversation, position, bits(logits)));
+        let token = self.script.get(step).copied().unwrap_or_else(|| {
+            let mut best = 0;
+            for (i, v) in logits.iter().enumerate() {
+                if *v > logits[best] {
+                    best = i;
+                }
+            }
+            best as u32
+        });
+        Some(DraftPick {
+            token,
+            probability: 0.25,
+        })
+    }
+}
+
+#[test]
+fn picked_drafts_follow_the_picker() {
+    for (mut backend, tokens) in backends() {
+        let options = PassOptions { mtp_context: true };
+        backend.open(1).unwrap();
+        feed(&mut backend, 1, &tokens[..9], &options);
+        let before = backend.export_state(1).unwrap();
+        let first = tokens[9];
+
+        // With the argmax as picker, the picked draft is the greedy draft, bit for bit.
+        let greedy = backend.mtp_draft(1, first, 3).unwrap();
+        let mut argmax = ScriptPicker {
+            script: Vec::new(),
+            seen: Vec::new(),
+            stop_after: usize::MAX,
+        };
+        let picked = backend.mtp_draft_with(1, first, 3, &mut argmax).unwrap();
+        assert!(picked.picked());
+        assert_eq!(picked.tokens, greedy.tokens);
+        assert_eq!(bits(&picked.hidden), bits(&greedy.hidden));
+        assert_eq!(picked.probabilities, vec![0.25; 3]);
+        // Step k picks the token at committed length + 1 + k.
+        let positions: Vec<u64> = argmax.seen.iter().map(|(_, p, _)| *p).collect();
+        assert_eq!(positions, vec![10, 11, 12]);
+        assert!(argmax.seen.iter().all(|(c, _, _)| *c == 1));
+
+        // A forced first token changes what the second step sees; the first step's logits do
+        // not depend on the choice.
+        let forced_token = (greedy.tokens[0] + 1) % backend.desc().vocab as u32;
+        let mut forced = ScriptPicker {
+            script: vec![forced_token],
+            seen: Vec::new(),
+            stop_after: usize::MAX,
+        };
+        let other = backend.mtp_draft_with(1, first, 2, &mut forced).unwrap();
+        assert_eq!(other.tokens[0], forced_token);
+        assert_eq!(forced.seen[0].2, argmax.seen[0].2);
+        assert_ne!(forced.seen[1].2, argmax.seen[1].2);
+
+        // The picker may end the draft early.
+        let mut short = ScriptPicker {
+            script: Vec::new(),
+            seen: Vec::new(),
+            stop_after: 1,
+        };
+        let one = backend.mtp_draft_with(1, first, 3, &mut short).unwrap();
+        assert_eq!(one.tokens, greedy.tokens[..1]);
+        assert_eq!(one.hidden.len(), backend.desc().dim);
+
+        // Drafting never changes committed state.
+        assert_eq!(backend.export_state(1).unwrap(), before);
+    }
+}
+
+#[test]
+fn fork_copies_a_prefix_and_leaves_the_source_alone() {
+    for (mut backend, tokens) in backends() {
+        let options = PassOptions { mtp_context: true };
+        backend.open(1).unwrap();
+        feed(&mut backend, 1, &tokens[..5], &options);
+        let at5 = backend.checkpoint(1).unwrap();
+        feed(&mut backend, 1, &tokens[5..12], &options);
+        let source = backend.export_state(1).unwrap();
+
+        // Fork at the checkpoint, then continue the fork differently.
+        backend.fork(1, 2, Some(&at5)).unwrap();
+        assert_eq!(backend.committed_len(2), Some(5));
+        assert_eq!(backend.export_state(1).unwrap(), source);
+        feed(&mut backend, 2, &tokens[30..34], &options);
+
+        // Same as a conversation that read the same tokens from the start.
+        backend.open(3).unwrap();
+        feed(&mut backend, 3, &tokens[..5], &options);
+        feed(&mut backend, 3, &tokens[30..34], &options);
+        assert_eq!(
+            backend.export_state(2).unwrap(),
+            backend.export_state(3).unwrap()
+        );
+
+        // A fork at the end is an exact copy; an existing target is refused.
+        backend.fork(1, 4, None).unwrap();
+        assert_eq!(backend.export_state(4).unwrap(), source);
+        assert!(matches!(
+            backend.fork(1, 4, None),
+            Err(Error::ConversationExists(4))
+        ));
+        assert!(matches!(
+            backend.fork(9, 5, None),
+            Err(Error::UnknownConversation(9))
+        ));
+        assert_eq!(backend.export_state(1).unwrap(), source);
+    }
+}
+
+/// Drawing in the backend gives the token `moe_sample::sample` gives on the logits of the plain
+/// pass, the probability under the sampling distribution, and logits only where asked.
+#[test]
+fn drawn_rows_equal_sampling_the_logits() {
+    let samplers = [
+        SamplerParams::default(),
+        SamplerParams::greedy(),
+        SamplerParams {
+            temperature: 0.8,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            logit_bias: Vec::new(),
+        },
+    ];
+    for (mut backend, tokens) in backends() {
+        let options = PassOptions { mtp_context: true };
+        backend.open(1).unwrap();
+        feed(&mut backend, 1, &tokens[..6], &options);
+        let mut rows: Vec<RowRequest> = (0..4)
+            .map(|i| {
+                request(
+                    1,
+                    6 + i,
+                    (i > 0).then(|| i as u32 - 1),
+                    tokens[6 + i as usize],
+                )
+            })
+            .collect();
+        for row in &mut rows {
+            row.logits = true;
+        }
+        let plain = backend.forward(&rows, &options).unwrap();
+        for (case, params) in samplers.iter().enumerate() {
+            // Rows 0 and 2 are drawn, row 3 only asks for logits, row 1 for nothing.
+            let mut asked = rows.clone();
+            for (index, row) in asked.iter_mut().enumerate() {
+                row.logits = index == 3;
+            }
+            let specs: Vec<Option<PickSpec<'_>>> = (0..4)
+                .map(|index| {
+                    (index % 2 == 0).then_some(PickSpec {
+                        params,
+                        seed: 77,
+                        position: 7 + index as u64,
+                    })
+                })
+                .collect();
+            let picked = backend.forward_picked(&asked, &specs, &options).unwrap();
+            for index in 0..4 {
+                assert_eq!(bits(picked.output.hidden(index)), bits(plain.hidden(index)));
+                assert_eq!(
+                    picked.output.logits(index).map(bits),
+                    (index == 3).then(|| bits(plain.logits(index).unwrap()))
+                );
+                let Some(pick) = &picked.picks[index] else {
+                    assert_eq!(index % 2, 1);
+                    continue;
+                };
+                let pick = pick.as_ref().unwrap();
+                let logits = plain.logits(index).unwrap();
+                let expected = moe_sample::sample(logits, params, 77, 7 + index as u64).unwrap();
+                assert_eq!(pick.token, expected.token, "sampler {case}, row {index}");
+                assert_eq!(pick.method, HeadMethod::FullLogits);
+                if params.temperature == 0.0 {
+                    assert_eq!(pick.probability, 1.0);
+                } else {
+                    assert!(pick.probability > 0.0 && pick.probability <= 1.0);
+                }
+            }
+        }
+        // Drawing commits like a plain pass.
+        backend.commit(&[0, 1, 2, 3]).unwrap();
+        assert_eq!(backend.committed_len(1), Some(10));
     }
 }

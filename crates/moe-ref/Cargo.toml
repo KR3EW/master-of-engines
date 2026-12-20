@@ -12,6 +12,7 @@ publish = false
 moe-core = { path = "../moe-core" }
 moe-format = { path = "../moe-format" }
 moe-pack = { path = "../moe-pack" }
+moe-sample = { path = "../moe-sample" }
 rayon = "1"
 
 [dev-dependencies]

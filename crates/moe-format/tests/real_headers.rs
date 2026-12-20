@@ -228,7 +228,7 @@ fn expert_storage_order() {
     assert_eq!(catalog.files().len(), 4);
 }
 
-/// The balance of report section A.3.2: parameters and bytes per group.
+/// The balance of the real checkpoint: parameters and bytes per group.
 #[test]
 fn balance_by_group() {
     let Some(dir) = headers_dir() else { return };

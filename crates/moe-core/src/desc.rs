@@ -1,7 +1,7 @@
 //! The model as data: sublayer sequence, kinds and sizes, derived from `params.json`.
 //!
-//! Symbols in the documentation (`d`, `S`, `H`, `Dk`, ...) are those of section 1 of
-//! the model specification.
+//! Symbols in the documentation (`d`, `S`, `H`, `Dk`, ...) are the usual names of the sizes:
+//! `d` model width, `S` residual streams, `H` heads, `Dk`/`Dv` key and value widths.
 
 use moe_format::ModelParams;
 use moe_format::params::{DsaParams, FfnKind, MixerKind};
@@ -206,8 +206,9 @@ fn attn_desc(heads: usize, head_dim: usize, dsa: &DsaParams) -> AttnDesc {
 }
 
 impl ModelDesc {
-    /// Derives the description and refuses every setting the specification does not cover
-    /// (section 1 of the model document lists them).
+    /// Derives the description and refuses every setting the forward pass of this engine
+    /// does not cover (for example another mixer pattern rule, another decay bound or
+    /// another indexer sharing mode).
     pub fn from_params(params: &ModelParams) -> Result<Self> {
         params.validate().map_err(|m| unsupported("params", m))?;
         require_str(

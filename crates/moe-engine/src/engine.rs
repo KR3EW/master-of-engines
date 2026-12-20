@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use moe_core::Backend;
+use moe_sample::SamplerParams;
 
 use crate::stats::EngineStats;
 use crate::types::{EngineConfig, Event, Request};
@@ -93,6 +94,7 @@ impl Sink for ChannelSink {
 pub struct Engine {
     config: EngineConfig,
     vocab: usize,
+    recommended: Option<(SamplerParams, String)>,
     tx: mpsc::Sender<Command>,
     queued: Arc<AtomicUsize>,
     stats: Arc<Mutex<EngineStats>>,
@@ -117,6 +119,24 @@ impl Engine {
         B: Backend + Send + 'static,
     {
         let vocab = backend.desc().vocab;
+        let recommended = match &config.recommended_sampling {
+            Some(params) => Some((params.clone(), "engine configuration".to_owned())),
+            None => {
+                let family = backend.desc().family();
+                family.recommended_sampling().map(|vendor| {
+                    (
+                        SamplerParams {
+                            temperature: vendor.temperature,
+                            top_k: vendor.top_k,
+                            top_p: vendor.top_p,
+                            min_p: vendor.min_p,
+                            logit_bias: Vec::new(),
+                        },
+                        family.sampling_source().to_owned(),
+                    )
+                })
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let stats = Arc::new(Mutex::new(EngineStats::default()));
@@ -131,6 +151,7 @@ impl Engine {
         Ok(Engine {
             config,
             vocab,
+            recommended,
             tx,
             queued,
             stats,
@@ -143,9 +164,25 @@ impl Engine {
         &self.config
     }
 
+    /// Name of the backend ([`EngineConfig::backend_name`]).
+    pub fn backend_name(&self) -> &str {
+        &self.config.backend_name
+    }
+
     /// Vocabulary size of the model.
     pub fn vocab_size(&self) -> usize {
         self.vocab
+    }
+
+    /// The sampler settings recommended for the model: those of the configuration, or the
+    /// vendor's from the model description. Requests that leave a field out should use these.
+    pub fn recommended_sampling(&self) -> Option<&SamplerParams> {
+        self.recommended.as_ref().map(|(params, _)| params)
+    }
+
+    /// Where [`Engine::recommended_sampling`] comes from, in words.
+    pub fn recommended_sampling_source(&self) -> Option<&str> {
+        self.recommended.as_ref().map(|(_, source)| source.as_str())
     }
 
     /// A snapshot of the counters.

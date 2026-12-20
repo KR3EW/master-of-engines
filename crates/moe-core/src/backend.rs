@@ -17,13 +17,37 @@
 //!    not committed leave no trace: computing them again gives the same bits.
 //!
 //! Going back further than "not committing" (prefix reuse, a rejected draft that was already
-//! committed) uses [`Backend::checkpoint`] and [`Backend::rollback`]. Moving a conversation
-//! between backends or forking it uses [`Backend::export_state`] and
-//! [`Backend::import_state`] with the backend-neutral [`ConversationState`].
+//! committed) uses [`Backend::checkpoint`] and [`Backend::rollback`]. Sharing a prefix between
+//! two conversations uses [`Backend::fork`]. Moving a conversation between backends uses
+//! [`Backend::export_state`] and [`Backend::import_state`] with the backend-neutral
+//! [`ConversationState`].
+//!
+//! # Drafting with the MTP block
+//!
+//! [`Backend::mtp_draft`] runs the draft steps of the MTP block and picks every step's token
+//! greedily. [`Backend::mtp_draft_with`] lets the caller pick instead, through a
+//! [`DraftPicker`]: the engine passes the same pure function of (logits, conversation,
+//! position) that later picks the verified token at that position. With keyed sampling noise
+//! the draft then sees the same noise as the verification, so a draft head that matches the
+//! model's distribution well is accepted often also at temperature 1, not only when the target
+//! happens to draw its most likely token. The picker also reports how likely its choice was,
+//! which the draft gate uses as the confidence of the token.
+//!
+//! # Drawing tokens in the backend
+//!
+//! [`Backend::forward_picked`] takes, per row, a draw specification ([`PickSpec`]: sampler
+//! settings, seed, position; the pure function of `moe-sample`) and returns the chosen token, its
+//! probability under the sampling distribution and the head method that produced it. A backend
+//! can then draw inside its output head (from bounds and a few exact logits) and never hand a
+//! full row of logits to the host; full logits are returned only for rows that ask for them
+//! (log probabilities, or a fall-back). The default implementation computes the full row through
+//! [`Backend::forward`] and draws on the host with [`pick_from_logits`], so every backend gives
+//! the same tokens either way.
 //!
 //! Nothing here says where the numbers live (host memory, a GPU), in which order rows are
 //! computed or how wide a kernel is. The only promise about numbers is the definition of
-//! "correct" in section 10 of the model document.
+//! "correct" in the model specification (agreement with the vendor's reference within stated
+//! tolerances; discrete choices equal).
 
 use crate::desc::ModelDesc;
 use crate::row::{ConversationId, Position, Row, TokenId};
@@ -44,9 +68,9 @@ pub struct RowRequest {
 /// Options of a pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PassOptions {
-    /// Also feed the MTP block its context rows (section 8 of the model document): for every
-    /// row at a position `p ≥ 1` the pair (embedding of the row's token, final hidden state of
-    /// position `p − 1`). The MTP rows are committed together with the row.
+    /// Also feed the MTP draft block its context rows: for every row at a position `p ≥ 1` the
+    /// pair (embedding of the row's token, final hidden state of position `p − 1`). The MTP rows
+    /// are committed together with the row.
     ///
     /// A conversation that wants MTP drafts must set this in every pass from its first token
     /// on; the MTP block has its own attention rows and they cannot be filled in later.
@@ -129,6 +153,129 @@ pub struct MtpDraft {
     pub tokens: Vec<TokenId>,
 }
 
+/// How the token of one row is drawn: the pure function `moe_sample::sample(logits, params,
+/// seed, position)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickSpec<'a> {
+    /// Temperature, filters and bias.
+    pub params: &'a moe_sample::SamplerParams,
+    /// Seed of the keyed noise of the conversation.
+    pub seed: u64,
+    /// Position the chosen token will have (for a row at position `p`: `p + 1`).
+    pub position: Position,
+}
+
+/// How the output head produced a row's token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HeadMethod {
+    /// The full row of logits, drawn from it (the default implementation does this on the host).
+    FullLogits,
+    /// Exact logits of a candidate set that bounds proved sufficient.
+    Candidates {
+        /// Tokens whose exact logit was computed.
+        evaluated: u32,
+    },
+    /// A faster method could not decide; the full row was used.
+    Fallback,
+}
+
+/// The token a backend drew for one row of [`Backend::forward_picked`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowPick {
+    /// The chosen token; the same as `moe_sample::sample` on the row's logits.
+    pub token: TokenId,
+    /// Probability of `token` under the sampling distribution (temperature and filters
+    /// applied; 1 for greedy decoding).
+    pub probability: f32,
+    /// How the head produced it.
+    pub method: HeadMethod,
+}
+
+/// The result of [`Backend::forward_picked`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickedPass {
+    /// Hidden states of all rows; logits only of the rows that asked for them
+    /// ([`RowRequest::logits`]).
+    pub output: PassOutput,
+    /// Per row: `None` without a [`PickSpec`], else the drawn token or why it could not be drawn
+    /// (for example logits that are not finite).
+    pub picks: Vec<Option<Result<RowPick, moe_sample::Error>>>,
+}
+
+/// Draws the token of a row from its full logits, as the default implementation of
+/// [`Backend::forward_picked`] does. Backends that draw in their head must give the same token.
+///
+/// # Errors
+/// As `moe_sample::sample` (invalid parameters, logits that leave no token).
+pub fn pick_from_logits(logits: &[f32], spec: &PickSpec<'_>) -> Result<RowPick, moe_sample::Error> {
+    let (choice, logprobs) = moe_sample::sample_with_logprobs(
+        logits,
+        spec.params,
+        spec.seed,
+        spec.position,
+        0,
+        moe_sample::LogprobSpace::Sampling,
+    )?;
+    let probability = logprobs.chosen.logprob.exp();
+    Ok(RowPick {
+        token: choice.token,
+        probability: if probability.is_finite() {
+            probability as f32
+        } else {
+            0.0
+        },
+        method: HeadMethod::FullLogits,
+    })
+}
+
+/// What a [`DraftPicker`] chose for one draft step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftPick {
+    /// The chosen token.
+    pub token: TokenId,
+    /// Probability of `token` under the distribution it was drawn from, in `0..=1`. The draft
+    /// gate takes it as the confidence that the token is accepted.
+    pub probability: f32,
+}
+
+/// Picks the token of every draft step of [`Backend::mtp_draft_with`].
+///
+/// It should be the same pure function of (logits, conversation, position) that picks the
+/// verified token at that position, so that draft and verification see the same sampling
+/// noise.
+pub trait DraftPicker {
+    /// Picks the token that would sit at `position` of `conversation`, given the draft logits
+    /// for that position (`V` values). `None` ends the draft before this step.
+    fn pick(
+        &mut self,
+        conversation: ConversationId,
+        position: Position,
+        logits: &[f32],
+    ) -> Option<DraftPick>;
+}
+
+/// The result of [`Backend::mtp_draft_with`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickedDraft {
+    /// Output hidden state of every draft step, `[steps, d]`.
+    pub hidden: Vec<f32>,
+    /// The token of every draft step; may be shorter than asked for if the picker ended the
+    /// draft.
+    pub tokens: Vec<TokenId>,
+    /// For every token, the probability the picker reported. Empty if the backend did not use
+    /// the picker: the default implementation of [`Backend::mtp_draft_with`] drafts greedily
+    /// through [`Backend::mtp_draft`] and has no probabilities to report.
+    pub probabilities: Vec<f32>,
+}
+
+impl PickedDraft {
+    /// `true` if the tokens were chosen by the picker (and carry probabilities).
+    pub fn picked(&self) -> bool {
+        !self.tokens.is_empty() && self.probabilities.len() == self.tokens.len()
+    }
+}
+
 /// A backend: weights plus the state of its conversations.
 pub trait Backend {
     /// Error type of the backend.
@@ -192,20 +339,127 @@ pub trait Backend {
         state: ConversationState,
     ) -> Result<(), Self::Error>;
 
-    /// Runs `steps` draft steps of the MTP block after the committed end of a conversation
-    /// (section 8 of the model document). The first step pairs `first_token` (the token just
-    /// chosen from the logits of the last committed position) with the hidden state of that
-    /// position; every further step pairs the greedy token of the previous step with its
-    /// output. Does not change committed state.
+    /// Runs `steps` draft steps of the MTP block after the committed end of a conversation.
+    /// The first step pairs `first_token` (the token just chosen from the logits of the last
+    /// committed position) with the hidden state of that position; every further step pairs
+    /// the greedy token of the previous step with its output. Does not change committed state.
     ///
-    /// Provisional: the pairing is an open point of the specification (O9). Requires that the
-    /// conversation was computed with [`PassOptions::mtp_context`] throughout.
+    /// Provisional: which token the vendor pairs with which hidden state is not confirmed
+    /// against the vendor's reference yet. Requires that the conversation was computed with
+    /// [`PassOptions::mtp_context`] throughout.
     fn mtp_draft(
         &mut self,
         conversation: ConversationId,
         first_token: TokenId,
         steps: usize,
     ) -> Result<MtpDraft, Self::Error>;
+
+    /// Computes the rows of one pass like [`Backend::forward`] and draws the token of every row
+    /// that has a [`PickSpec`] (`specs[i]` belongs to `rows[i]`). Logits are returned only for
+    /// rows with [`RowRequest::logits`]; a row with a spec needs none.
+    ///
+    /// The default implementation asks [`Backend::forward`] for the logits of every row with a
+    /// spec, draws with [`pick_from_logits`] and drops the logits nobody asked for. A backend
+    /// that draws in its output head overrides it; the tokens must be the same.
+    ///
+    /// # Panics
+    /// If `specs` and `rows` differ in length.
+    fn forward_picked(
+        &mut self,
+        rows: &[RowRequest],
+        specs: &[Option<PickSpec<'_>>],
+        options: &PassOptions,
+    ) -> Result<PickedPass, Self::Error> {
+        assert_eq!(rows.len(), specs.len(), "one draw specification per row");
+        let wanted: Vec<RowRequest> = rows
+            .iter()
+            .zip(specs)
+            .map(|(row, spec)| RowRequest {
+                logits: row.logits || spec.is_some(),
+                ..*row
+            })
+            .collect();
+        let full = self.forward(&wanted, options)?;
+        let desc = self.desc();
+        let mut output = PassOutput::new(desc.dim, desc.vocab);
+        let mut picks = Vec::with_capacity(rows.len());
+        for (index, (row, spec)) in rows.iter().zip(specs).enumerate() {
+            let logits = full.logits(index);
+            picks.push(spec.as_ref().map(|spec| match logits {
+                Some(logits) => pick_from_logits(logits, spec),
+                None => Err(moe_sample::Error::InvalidVocabulary(0)),
+            }));
+            output.push_row(
+                full.hidden(index),
+                logits.filter(|_| row.logits),
+                full.mtp_hidden(index),
+            );
+        }
+        Ok(PickedPass { output, picks })
+    }
+
+    /// Tells the backend which tokens a cheap draft head of `conversation` should consider
+    /// (sorted ascending: frequent tokens plus those of the conversation). A backend may ignore
+    /// it; the default does. Draft tokens outside the list cost speed, never correctness, because
+    /// every draft is verified.
+    fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
+        let _ = (conversation, tokens);
+    }
+
+    /// Like [`Backend::mtp_draft`], but every step's token is chosen by `picker` instead of
+    /// greedily, and the next step continues from that token. Step `k` (from 0) picks the token
+    /// for position `L + 1 + k`, where `L` is the committed length (`first_token` sits at
+    /// position `L`). Stops early if the picker returns `None`. Does not change committed
+    /// state.
+    ///
+    /// The default implementation ignores the picker: it returns the greedy draft of
+    /// [`Backend::mtp_draft`] with empty [`PickedDraft::probabilities`]. Backends that can
+    /// compute draft logits should override it.
+    fn mtp_draft_with(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+        picker: &mut dyn DraftPicker,
+    ) -> Result<PickedDraft, Self::Error> {
+        let _ = picker;
+        let draft = self.mtp_draft(conversation, first_token, steps)?;
+        Ok(PickedDraft {
+            hidden: draft.hidden,
+            tokens: draft.tokens,
+            probabilities: Vec::new(),
+        })
+    }
+
+    /// Creates conversation `to` as a copy of conversation `from`: at the position of
+    /// `checkpoint` (taken from `from`), or at its committed end with `None`. `from` does not
+    /// change. Used to share a common prefix (a system prompt) between conversations instead
+    /// of taking one conversation away from another. Fails if `to` exists.
+    ///
+    /// The default implementation copies through [`Backend::export_state`] and
+    /// [`Backend::import_state`] and then applies `checkpoint` to the copy with
+    /// [`Backend::rollback`]. A backend whose checkpoints cannot be applied to an exact copy
+    /// of their conversation, or that can share storage, should override it.
+    fn fork(
+        &mut self,
+        from: ConversationId,
+        to: ConversationId,
+        checkpoint: Option<&Self::Checkpoint>,
+    ) -> Result<(), Self::Error> {
+        if self.committed_len(to).is_some() {
+            // Let the backend report its own "exists" error.
+            return self.open(to);
+        }
+        let state = self.export_state(from)?;
+        self.import_state(to, state)?;
+        if let Some(checkpoint) = checkpoint
+            && let Err(error) = self.rollback(to, checkpoint)
+        {
+            let _ = self.close(to);
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -255,7 +255,7 @@ pub struct Report {
     pub lines: Vec<Line>,
 }
 
-/// Relative bound of section 10.2 for every float golden file.
+/// Relative bound (to the RMS of the golden values) for every float golden file.
 pub const TOLERANCE: f64 = 2e-4;
 
 impl Report {

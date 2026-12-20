@@ -12,7 +12,8 @@ use moe_format::{MistralCheckpoint, TensorKey, WeightFormat, WeightView};
 use crate::desc::{AttnDesc, ModelDesc, SublayerKind};
 use crate::error::{Error, Result};
 
-/// The three stream gates of a sublayer plus the gain of its input norm (section 4.1).
+/// The three stream gates of a sublayer plus the gain of its input norm (wide residual
+/// streams).
 pub struct Connection<'a> {
     /// RMSNorm gain applied to the stream read, `(d)`.
     pub norm: WeightView<'a>,
@@ -24,7 +25,7 @@ pub struct Connection<'a> {
     pub retention_logit: WeightView<'a>,
 }
 
-/// Tensors of a GDP mixer (section 4.2).
+/// Tensors of a GDP mixer (Gated DeltaProduct).
 pub struct GdpWeights<'a> {
     /// `wq` `[H·Dk, d]`.
     pub wq: WeightView<'a>,
@@ -54,7 +55,7 @@ pub struct GdpWeights<'a> {
     pub wo: WeightView<'a>,
 }
 
-/// Tensors of a sparse attention mixer with its indexer (section 4.3).
+/// Tensors of a sparse attention mixer with its indexer.
 pub struct AttnWeights<'a> {
     /// `wq` `[A·Da, d]`.
     pub wq: WeightView<'a>,
@@ -80,7 +81,7 @@ pub struct AttnWeights<'a> {
     pub weights_proj: WeightView<'a>,
 }
 
-/// Tensors of a dense feed-forward (section 4.4).
+/// Tensors of a dense feed-forward.
 pub struct DenseWeights<'a> {
     /// `ffn.ffn.w1` `[F, d]`.
     pub w1: WeightView<'a>,
@@ -88,7 +89,7 @@ pub struct DenseWeights<'a> {
     pub w2: WeightView<'a>,
 }
 
-/// Tensors of a latent shortcut MoE (section 4.5).
+/// Tensors of a latent shortcut mixture of experts.
 pub struct MoeWeights<'a> {
     /// `shortcut_moe_reader.read_logit` `(S)`; absent in the MTP block.
     pub shortcut_read_logit: Option<WeightView<'a>>,
@@ -145,7 +146,7 @@ pub struct BlockWeights<'a> {
     pub ffn: Option<(usize, Connection<'a>, FfnWeights<'a>)>,
 }
 
-/// Tensors of the MTP draft block (section 8).
+/// Tensors of the MTP draft block (multi-token prediction).
 pub struct MtpWeights<'a> {
     /// `mtp_linear` `[d, 2d]`.
     pub linear: WeightView<'a>,

@@ -67,6 +67,13 @@ pub trait ChatCodec: Send + Sync + 'static {
     fn reasoning_efforts(&self) -> Vec<String>;
     /// The reasoning effort used when a request sets none.
     fn default_reasoning_effort(&self) -> Option<String>;
+    /// Encodes plain text (no prompt format, no control tokens), for the
+    /// request field `prediction`. `Ok(None)`: the codec cannot, and the
+    /// prediction is reported as ignored. The default is `Ok(None)`.
+    fn encode_text(&self, text: &str) -> Result<Option<Vec<u32>>, CodecError> {
+        let _ = text;
+        Ok(None)
+    }
 }
 
 /// The real codec: a tekken tokenizer with prompt format v15.
@@ -125,6 +132,10 @@ impl OutputSplitter for TekkenSplitter<'_> {
 impl ChatCodec for TekkenCodec {
     fn encode_chat(&self, request: &ChatRequest) -> Result<EncodedPrompt, CodecError> {
         Ok(self.format()?.encode_chat(request)?)
+    }
+
+    fn encode_text(&self, text: &str) -> Result<Option<Vec<u32>>, CodecError> {
+        Ok(Some(self.tokenizer.encode(text)?))
     }
 
     fn splitter(&self, start_in_thinking: bool) -> Box<dyn OutputSplitter + '_> {
@@ -259,6 +270,10 @@ impl ToyCodec {
 }
 
 impl ChatCodec for ToyCodec {
+    fn encode_text(&self, text: &str) -> Result<Option<Vec<u32>>, CodecError> {
+        Ok(Some(Self::text(text)))
+    }
+
     fn encode_chat(&self, request: &ChatRequest) -> Result<EncodedPrompt, CodecError> {
         if request.messages.is_empty() {
             return Err(CodecError::Invalid(

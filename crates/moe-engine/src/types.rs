@@ -10,6 +10,8 @@ use moe_sample::SamplerParams;
 pub struct EngineConfig {
     /// Name the model is served under.
     pub model_id: String,
+    /// Name of the backend, for logs and `/health`.
+    pub backend_name: String,
     /// Longest conversation in tokens (prompt plus generated tokens).
     pub context_length: u32,
     /// Tokens that end a turn.
@@ -20,6 +22,18 @@ pub struct EngineConfig {
     pub lookup: bool,
     /// Draft with the MTP block of the model, if it has one.
     pub mtp: bool,
+    /// Draw the MTP draft tokens with the sampler of the conversation, with the same keyed
+    /// noise as the verification (coupled). `false`: draft greedily. Either way the output is
+    /// the same; coupling only raises how often drafts are accepted when sampling.
+    pub mtp_coupled: bool,
+    /// Let the backend draw the tokens of writing rows itself ([`moe_core::Backend::forward_picked`]):
+    /// no row of logits comes to the host unless log probabilities are asked for. `false`: read
+    /// the logits of every row and draw here. The tokens are the same either way.
+    pub backend_picks: bool,
+    /// The most frequent tokens of the traffic, most frequent first, for the draft short list
+    /// ([`crate::DraftShortlist`]); the tokens of each conversation are added to it. Empty: only
+    /// the conversation's tokens.
+    pub shortlist_frequent: Vec<u32>,
     /// Upper limit of rows in a writing pass.
     pub max_rows_per_pass: usize,
     /// Prompt tokens read per pass; progress is reported and cancellation is checked between
@@ -33,8 +47,9 @@ pub struct EngineConfig {
     pub max_queue: usize,
     /// A held conversation is only reused if at least this many prompt tokens can be kept.
     pub min_reuse: usize,
-    /// Sampler settings the vendor of the model recommends; the HTTP server uses them for
-    /// fields a request leaves out. `None`: no recommendation.
+    /// Sampler settings to recommend for the model; the HTTP server uses them for fields a
+    /// request leaves out. `None`: take the vendor's recommendation from the model description
+    /// of the backend ([`moe_core::ModelFamily::recommended_sampling`]).
     pub recommended_sampling: Option<SamplerParams>,
 }
 
@@ -42,11 +57,15 @@ impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
             model_id: "moe".to_owned(),
+            backend_name: "unnamed backend".to_owned(),
             context_length: 32_768,
             eos: Vec::new(),
             draft: Policy::Gate,
             lookup: true,
             mtp: true,
+            mtp_coupled: true,
+            backend_picks: true,
+            shortlist_frequent: Vec::new(),
             max_rows_per_pass: 16,
             prefill_chunk: 64,
             max_active: 4,
@@ -77,6 +96,10 @@ pub struct Request {
     /// used as a draft source only: where it is right the answer comes faster, where it is
     /// wrong nothing changes. Empty: no prediction.
     pub prediction: Vec<u32>,
+    /// A key the client gave for its conversation (`prompt_cache_key`, or `user`). A held
+    /// conversation last used under the same key is reused first; one under another key is
+    /// never taken over, only copied. `None`: placement by the longest common prefix alone.
+    pub cache_key: Option<u64>,
 }
 
 impl Request {
@@ -90,6 +113,7 @@ impl Request {
             stop_sequences: Vec::new(),
             logprobs: None,
             prediction: Vec::new(),
+            cache_key: None,
         }
     }
 }

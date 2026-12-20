@@ -32,8 +32,8 @@ makes it use the real tokenizer and prompt format, `MOE_TOY_DELAY_MS` sets the p
 |---|---|
 | `POST /v1/chat/completions` | Chat completion, with or without `stream` |
 | `GET /v1/models` | The models of the engine with context length and capabilities |
-| `GET /health` | Self-description: status, version, model, active and waiting requests, default sampling, limits, the parameter lists below. Always open, also when a key is set. HTTP 503 with `"status": "no_model"` if the engine serves no model |
-| `GET /v1/moe/stats` | Counters as JSON: requests, completed, cancelled, rejected, busy, errors, token totals, active, queued |
+| `GET /health` | Self-description: status, version, model, active and waiting requests, default sampling and where it comes from, limits, the parameter lists below, and the engine's description of itself (`engine`). Always open, also when a key is set. HTTP 503 with `"status": "no_model"` if the engine serves no model |
+| `GET /v1/moe/stats` | Counters as JSON: requests, completed, cancelled, rejected, busy, errors, token totals, active, queued; and under `engine` the counters the engine reports (see "Engine counters") |
 
 Any other path answers 404 (`unknown_route`), a wrong method 405 (`method_not_allowed`), both in
 the error format below.
@@ -63,15 +63,18 @@ A field with the value `null` counts as absent.
 | `tools` | Functions (`type: "function"`). The JSON text of `parameters` goes into the prompt with the key order of the request |
 | `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt) |
 | `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only if the engine reports grammar masking, else 400 `unsupported_response_format` |
-| `prompt_cache_key` | Hashed (FNV-1a, 64 bit) into the conversation id the engine uses to place its cache |
+| `prompt_cache_key` | Names the conversation for the cache: hashed (FNV-1a, 64 bit) into the key the engine uses to find the state it holds for this conversation (see "Held conversations") |
+| `user` | Used as the cache key when there is no `prompt_cache_key` (hashed in its own name space, so it never equals a `prompt_cache_key`). The request header `X-Client-Request-Id` is not used for this: clients send a new one with every request |
+| `prediction` | `{"type": "content", "content": …}` with a string or a list of `{"type": "text", "text": …}` parts: the answer the client expects (for example a file it is about to have edited). The engine uses it as a draft source: tokens of the prediction are checked in the same pass as the answer, so a good prediction makes the answer faster and a wrong one changes nothing. The answer is always the one the request would get without it |
 | `return_progress` | With `stream: true`: prompt reading progress as SSE comment lines (`: prompt_progress processed=… total=… cached=…`) |
 | `return_token_ids` | `true` adds the ids of the generated tokens: `choices[0].token_ids` in every stream chunk (the tokens since the previous chunk; a chunk can carry none or several) and in the answer without a stream. Absent or `false`: no such field |
 | `continue_final_message` | The last message, an assistant message, is the start of the answer (same as `prefix: true` on that message) |
 
 ### Accepted and ignored (named in `X-MoE-Ignored` and in the log)
 
-`user`, `metadata`, `store`, `service_tier`, `safety_identifier`, `stream_options.include_obfuscation`,
-and in messages `name`, `refusal`, `annotations`, `audio`, `reasoning_details`.
+`metadata`, `store`, `service_tier`, `safety_identifier`, `stream_options.include_obfuscation`,
+and in messages `name`, `refusal`, `annotations`, `audio`, `reasoning_details`. `prediction` is listed
+here too if the engine's tokenizer cannot encode plain text.
 
 ### Accepted only with the value that changes nothing
 
@@ -84,7 +87,7 @@ names the field.
 Every other field, known or not. Among them: `functions`, `function_call` (use `tools`),
 `tool_choice: "required"` or a forced function, `tools[].function.strict: true` (both need grammar
 masking of tool arguments), `enable_thinking`, `thinking`, `max_thinking_tokens` (use
-`reasoning_effort`), `audio`, `prediction`, `web_search_options`, non-neutral penalties and
+`reasoning_effort`), `audio`, `web_search_options`, non-neutral penalties and
 `logit_bias`, `n` above 1, unknown fields inside `stream_options`, `reasoning`, messages, tool calls
 and tools.
 
@@ -119,8 +122,30 @@ For `temperature`, `top_p`, `top_k` and `min_p` the first of these that exists i
    Nano: `temperature` 1.0, `top_p` 1.0, `min_p` 0.005);
 4. the neutral value (`temperature` 1.0, `top_p` 1.0, `top_k` off, `min_p` off).
 
-`/health` shows the values a request without sampling fields gets (`defaults`) and where each one
-comes from (`defaults.sampling_source`: `config`, `model` or `neutral`).
+`/health` shows the values a request without sampling fields gets (`defaults`), where each one
+comes from (`defaults.sampling_source`: `config`, `model` or `neutral`) and, if one comes from the
+model, what the engine says about the recommendation (`defaults.sampling_origin`, for example
+`vendor recommendation for the mistral5-nano family`). Values are shown as the decimals they were
+written as (`0.005`, not the nearest double of a 32-bit float).
+
+### Held conversations
+
+An engine may keep the state of finished conversations to reuse it when the next request starts
+with the same tokens (`usage.prompt_tokens_details.cached_tokens` says how many prompt tokens were
+not read again). The engine of `moe serve` places a request like this:
+
+1. The source is the held conversation with the longest common prefix among those last used under
+   the same cache key (`prompt_cache_key`, else `user`), or, if there is none, among all.
+2. If the whole source is a prefix of the new prompt and it belongs to no other key, it is
+   continued: this is its next turn.
+3. Otherwise the common part of the source is copied into a new conversation and the source keeps
+   its state. Two chats that share only a system prompt, or several chats under one `user`, never
+   take each other's state away; an edited turn leaves the old version held until it is dropped.
+4. Without a source the prompt is read from the start.
+
+At most a fixed number of finished conversations is held. When one more finishes, the least
+valuable is dropped: the number of tokens it holds divided by how many requests ago it was last
+used. Nothing is dropped for being idle.
 
 `max_tokens` above the room left in the context is lowered and reported, not refused.
 
@@ -221,6 +246,7 @@ to 128 characters of letters, digits and `-_.:`, else a generated id), `X-MoE-Ig
 | 401 | `invalid_api_key` | A key is configured and the request has none or a wrong one |
 | 404 | `model_not_found`, `unknown_route` | |
 | 405 | `method_not_allowed` | |
+| 408 | `request_timeout` | The body did not arrive within `MOE_READ_TIMEOUT_S` |
 | 413 | `request_too_large` | Body above `MOE_MAX_BODY_BYTES` |
 | 429 | `queue_full` | All slots busy and the queue is full; `Retry-After` is set |
 | 503 | `engine_busy`, `no_model` | No slot became free within `MOE_QUEUE_TIMEOUT_S`; `Retry-After` is set |
@@ -239,6 +265,19 @@ At most `MOE_MAX_CONCURRENT` generations run at the same time. Further requests 
 `MOE_MAX_QUEUE` of them, each for at most `MOE_QUEUE_TIMEOUT_S`. A request is parsed and checked
 before it waits, so a bad request is refused immediately. `/health` shows `requests.active` and
 `requests.queued`.
+
+A client has `MOE_READ_TIMEOUT_S` to send the head of a request (the connection is closed
+otherwise, also an idle kept-alive connection) and again as long to send the body (408
+`request_timeout` otherwise).
+
+## Stopping
+
+`Server::serve` stops when its shutdown future completes; `moe serve` completes it on SIGINT or
+SIGTERM. Then no new connections are accepted and idle ones are closed, and running answers may
+finish for `MOE_SHUTDOWN_GRACE_S`. Answers still running after that are cut off (their connections
+are closed, which cancels their generations). A second SIGINT or SIGTERM to `moe serve` ends running
+answers at once. The log has `stopping` (with the number of open connections), `shutdown_timeout`
+if answers were cut off, and `stop`.
 
 ## Configuration
 
@@ -261,6 +300,8 @@ request. Values in a request always win over defaults.
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
 | `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
 | `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
+| `MOE_READ_TIMEOUT_S` | `30` | no | Longest time a client may take to send the head of a request, and again its body; `0` = no limit |
+| `MOE_SHUTDOWN_GRACE_S` | `30` | no | After the shutdown signal, running answers may finish for this long |
 | `MOE_LOG` | `on` | no | `on` or `off`: JSON log lines on stderr |
 | `MOE_DEFAULT_TEMPERATURE` | model vendor, else `1.0` | **yes** | `temperature` for requests without one |
 | `MOE_DEFAULT_TOP_P` | model vendor, else `1.0` | **yes** | `top_p` for requests without one |
@@ -293,8 +334,9 @@ One JSON object per line on stderr.
 
 At start: `unknown_env` (one per unknown variable), `non_loopback_bind` and `unauthenticated_bind`
 if they apply, then `start`
-with version, bind address, model, context length, limits, whether a key is set, and the sampling
-defaults. At the end: `stop`.
+with version, bind address, model, context length, limits, whether a key is set, the sampling
+defaults and the engine's description of itself (`engine`). At the end: `stopping`, possibly
+`shutdown_timeout`, and `stop`.
 
 Per chat request exactly one line, also when it is rejected or cancelled:
 
@@ -302,7 +344,7 @@ Per chat request exactly one line, also when it is rejected or cancelled:
 {"event":"chat","id":"smoke-1","status":200,"stream":true,"model":"…","end":"length","code":null,
  "param":null,"prompt_tokens":22,"cached_tokens":0,"completion_tokens":12,"reasoning_tokens":6,
  "reasoning_effort":"high","queue_ms":0.001,"prompt_ms":0.002,"ttft_ms":6.907,"gen_ms":89.734,
- "total_ms":90.051,"tok_s":133.73,"ignored":["user"],"adjusted":[],"ts":1797774158.12}
+ "total_ms":90.051,"tok_s":133.73,"ignored":["metadata"],"adjusted":[],"ts":1797774158.12}
 ```
 
 `end` is `stop`, `length`, `tool_calls`, `cancelled`, `rejected` (4xx), `busy` (429, 503) or
@@ -323,8 +365,18 @@ pub trait Engine: Send + Sync + 'static {
     fn generate(&self, request: GenerateRequest) -> Result<EventStream, EngineError>;
     /// Sampling values the model vendor recommends; the default is "none".
     fn recommended_sampling(&self, model: &str) -> Option<RecommendedSampling> { None }
+    /// Where that recommendation comes from, in words; shown in `/health`.
+    fn recommended_sampling_origin(&self, model: &str) -> Option<String> { None }
+    /// The engine's counters as a JSON object; shown under `engine` in `/v1/moe/stats`.
+    fn stats(&self) -> Option<serde_json::Value> { None }
+    /// A short description of the engine as a JSON object; shown under `engine` in the start-up
+    /// log line and in `/health`.
+    fn describe(&self) -> Option<serde_json::Value> { None }
 }
 ```
+
+All methods after `generate` have default implementations, so an engine that only implements
+`models` and `generate` keeps working.
 
 - `RecommendedSampling`: `temperature`, `top_p`, `top_k`, `min_p`, each optional. It comes from the
   model description of the engine and becomes the default for requests that leave the field out
@@ -333,8 +385,12 @@ pub trait Engine: Send + Sync + 'static {
   temperature and filters).
 
 - `GenerateRequest`: `model`, `prompt: Vec<u32>`, `sampling: SamplingParams` (`temperature`,
-  `top_p`, `top_k`, `min_p`, `seed: Option<u64>`, `max_tokens`, `stop`), `conversation: Option<u64>`,
-  `logprobs: Option<u32>`, `grammar: Option<Grammar>`.
+  `top_p`, `top_k`, `min_p`, `seed: Option<u64>`, `max_tokens`, `stop`), `conversation: Option<u64>`
+  (the cache key from `prompt_cache_key` or `user`), `logprobs: Option<u32>`,
+  `grammar: Option<Grammar>`, `prediction: Vec<u32>` (the tokens of `prediction`, empty without
+  one; an engine may use them as drafts and must not let them change the answer).
+- `ChatCodec::encode_text` encodes the plain text of `prediction`; its default answers "cannot",
+  and the field is then reported as ignored.
 - `Capabilities`: `grammar` (JSON masking), `logprobs`, `max_top_logprobs`.
 - `EventStream::channel(capacity)` gives the engine an `EventSender` (`send`, `blocking_send`,
   `is_cancelled`, `cancelled`) and the server the stream.
@@ -346,6 +402,23 @@ pub trait Engine: Send + Sync + 'static {
   server; an engine may ignore `sampling.stop`.
 - `ToyEngine` plays a scripted token sequence with a delay; `ToyCodec` is a tokenizer that needs no
   file. Both are for tests.
+
+## Engine counters
+
+The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among others:
+
+- `requests`, `completed`, `cancelled`, `failed`, `active`, `queued`;
+- `passes`, `rows`, `mandatory_rows`, `draft_rows`, `accepted_draft_rows`, `discarded_rows`, and the
+  same for reading prompts (`prefill_passes`, `prefill_rows`);
+- `draft_sources`: per source (`model` is the model's own draft head, then `lookup` and
+  `prediction`) the proposals, the rows computed, the accepted tokens, the acceptance, and rows and
+  accepted tokens by draft depth (`rows_by_depth`, `accepted_by_depth`, index 0 is the first token
+  after the mandatory row);
+- `mtp_calls`, `mtp_steps`, `mtp_coupled` (draft tokens of the draft head are drawn with the same
+  sampler and noise as the answer), `mtp_mean_confidence`;
+- `held_conversations`, `held_tokens`, `cached_tokens`, and `cache`: `hits`, `keyed_hits`, `forks`
+  (a shared prefix was copied), `rollbacks`, `evictions`;
+- times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).
 
 ## Tests
 

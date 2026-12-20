@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use moe_core::backend::MtpDraft;
+use moe_core::backend::{
+    DraftPick, DraftPicker, MtpDraft, PickSpec, PickedDraft, PickedPass, pick_from_logits,
+};
 use moe_core::desc::SublayerKind;
 use moe_core::row::{validate_commit, validate_rows};
 use moe_core::{
@@ -134,43 +136,14 @@ impl RefBackend {
             .get(&conversation)
             .ok_or(Error::UnknownConversation(conversation))
     }
-}
 
-/// MTP context rows exist for every committed position but the first.
-fn mtp_context_complete(state: &ConversationState) -> bool {
-    state.mtp_len() as u64 == state.len().saturating_sub(1)
-}
-
-impl Backend for RefBackend {
-    type Error = Error;
-    type Checkpoint = StateCheckpoint;
-
-    fn desc(&self) -> &ModelDesc {
-        self.model.desc()
-    }
-
-    fn open(&mut self, conversation: ConversationId) -> Result<()> {
-        if self.conversations.contains_key(&conversation) {
-            return Err(Error::ConversationExists(conversation));
-        }
-        let state = ConversationState::new(self.model.desc());
-        self.conversations.insert(conversation, state);
-        Ok(())
-    }
-
-    fn close(&mut self, conversation: ConversationId) -> Result<()> {
-        self.pending = None;
-        self.conversations
-            .remove(&conversation)
-            .map(|_| ())
-            .ok_or(Error::UnknownConversation(conversation))
-    }
-
-    fn committed_len(&self, conversation: ConversationId) -> Option<Position> {
-        self.conversations.get(&conversation).map(|s| s.len())
-    }
-
-    fn forward(&mut self, requests: &[RowRequest], options: &PassOptions) -> Result<PassOutput> {
+    /// One pass; with `specs`, also draws the tokens of the rows that have one.
+    fn pass(
+        &mut self,
+        requests: &[RowRequest],
+        specs: Option<&[Option<PickSpec<'_>>]>,
+        options: &PassOptions,
+    ) -> Result<PickedPass> {
         self.pending = None;
         let rows: Vec<Row> = requests.iter().map(|r| r.row).collect();
         validate_rows(&rows, |c| self.committed_len(c))?;
@@ -199,7 +172,8 @@ impl Backend for RefBackend {
         let desc = model.desc();
         let mut output = PassOutput::new(desc.dim, desc.vocab);
         let mut states: Vec<RowState> = Vec::with_capacity(requests.len());
-        for request in requests {
+        let mut picks = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter().enumerate() {
             let committed = conversations
                 .get(&request.row.conversation)
                 .ok_or(Error::UnknownConversation(request.row.conversation))?;
@@ -262,8 +236,18 @@ impl Backend for RefBackend {
                 mtp_hidden = Some(h_out);
             }
 
-            let logits = request.logits.then(|| model.logits(&state.hidden));
-            output.push_row(&state.hidden, logits.as_deref(), mtp_hidden.as_deref());
+            let spec = specs.and_then(|specs| specs[index].as_ref());
+            // A drawn row needs its logits here, but they are handed out only if asked for.
+            let logits = (request.logits || spec.is_some()).then(|| model.logits(&state.hidden));
+            picks.push(spec.map(|spec| match &logits {
+                Some(logits) => pick_from_logits(logits, spec),
+                None => Err(moe_sample::Error::InvalidVocabulary(0)),
+            }));
+            output.push_row(
+                &state.hidden,
+                logits.as_deref().filter(|_| request.logits),
+                mtp_hidden.as_deref(),
+            );
             states.push(state);
             if let Some(rows) = row_stats {
                 rows.push(row_record);
@@ -274,7 +258,121 @@ impl Backend for RefBackend {
             tokens: requests.iter().map(|r| r.token).collect(),
             states,
         });
-        Ok(output)
+        Ok(PickedPass { output, picks })
+    }
+
+    /// The draft loop behind [`Backend::mtp_draft`] and [`Backend::mtp_draft_with`]: every
+    /// step computes the draft logits and lets `choose` pick the token of the next position.
+    fn draft(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+        mut choose: impl FnMut(Position, &[f32]) -> Option<DraftPick>,
+    ) -> Result<PickedDraft> {
+        let RefBackend {
+            model,
+            conversations,
+            stats,
+            ..
+        } = self;
+        let state = conversations
+            .get(&conversation)
+            .ok_or(Error::UnknownConversation(conversation))?;
+        let Some(committed) = &state.mtp else {
+            return Err(Error::Mtp("the model has no MTP block".into()));
+        };
+        if state.is_empty() || !mtp_context_complete(state) {
+            return Err(Error::Mtp(
+                "a draft needs a conversation computed with MTP context from its start".into(),
+            ));
+        }
+        let mut sink = Sink {
+            trace: None,
+            stats,
+            row: None,
+        };
+        let mut draft = PickedDraft::default();
+        let mut rows = Vec::with_capacity(steps);
+        let mut token = first_token;
+        let mut hidden = state.last_hidden.clone();
+        // `first_token` sits at the committed length; step k picks the token after it.
+        for position in (state.len() + 1..).take(steps) {
+            let view = RowsView {
+                committed,
+                pending: rows.iter().collect(),
+            };
+            let (h_out, row) = mtp_step(model, token, &hidden, &view, &mut sink)?;
+            let Some(pick) = choose(position, &model.logits(&h_out)) else {
+                break;
+            };
+            if pick.token as usize >= model.desc().vocab {
+                return Err(Error::Mtp(format!(
+                    "the draft picker chose token {} outside the vocabulary",
+                    pick.token
+                )));
+            }
+            token = pick.token;
+            draft.hidden.extend_from_slice(&h_out);
+            draft.tokens.push(token);
+            draft.probabilities.push(pick.probability);
+            rows.push(row);
+            hidden = h_out;
+        }
+        Ok(draft)
+    }
+}
+
+/// MTP context rows exist for every committed position but the first.
+fn mtp_context_complete(state: &ConversationState) -> bool {
+    state.mtp_len() as u64 == state.len().saturating_sub(1)
+}
+
+impl Backend for RefBackend {
+    type Error = Error;
+    type Checkpoint = StateCheckpoint;
+
+    fn desc(&self) -> &ModelDesc {
+        self.model.desc()
+    }
+
+    fn open(&mut self, conversation: ConversationId) -> Result<()> {
+        if self.conversations.contains_key(&conversation) {
+            return Err(Error::ConversationExists(conversation));
+        }
+        let state = ConversationState::new(self.model.desc());
+        self.conversations.insert(conversation, state);
+        Ok(())
+    }
+
+    fn close(&mut self, conversation: ConversationId) -> Result<()> {
+        self.pending = None;
+        self.conversations
+            .remove(&conversation)
+            .map(|_| ())
+            .ok_or(Error::UnknownConversation(conversation))
+    }
+
+    fn committed_len(&self, conversation: ConversationId) -> Option<Position> {
+        self.conversations.get(&conversation).map(|s| s.len())
+    }
+
+    fn forward(&mut self, requests: &[RowRequest], options: &PassOptions) -> Result<PassOutput> {
+        Ok(self.pass(requests, None, options)?.output)
+    }
+
+    fn forward_picked(
+        &mut self,
+        requests: &[RowRequest],
+        specs: &[Option<PickSpec<'_>>],
+        options: &PassOptions,
+    ) -> Result<PickedPass> {
+        assert_eq!(
+            requests.len(),
+            specs.len(),
+            "one draw specification per row"
+        );
+        self.pass(requests, Some(specs), options)
     }
 
     fn commit(&mut self, selected: &[u32]) -> Result<()> {
@@ -346,45 +444,45 @@ impl Backend for RefBackend {
         first_token: TokenId,
         steps: usize,
     ) -> Result<MtpDraft> {
-        let RefBackend {
-            model,
-            conversations,
-            stats,
-            ..
-        } = self;
-        let state = conversations
-            .get(&conversation)
-            .ok_or(Error::UnknownConversation(conversation))?;
-        let Some(committed) = &state.mtp else {
-            return Err(Error::Mtp("the model has no MTP block".into()));
-        };
-        if state.is_empty() || !mtp_context_complete(state) {
-            return Err(Error::Mtp(
-                "a draft needs a conversation computed with MTP context from its start".into(),
-            ));
+        let draft = self.draft(conversation, first_token, steps, |_, logits| {
+            Some(DraftPick {
+                token: argmax(logits),
+                probability: f32::NAN,
+            })
+        })?;
+        Ok(MtpDraft {
+            hidden: draft.hidden,
+            tokens: draft.tokens,
+        })
+    }
+
+    fn mtp_draft_with(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+        picker: &mut dyn DraftPicker,
+    ) -> Result<PickedDraft> {
+        self.draft(conversation, first_token, steps, |position, logits| {
+            picker.pick(conversation, position, logits)
+        })
+    }
+
+    fn fork(
+        &mut self,
+        from: ConversationId,
+        to: ConversationId,
+        checkpoint: Option<&StateCheckpoint>,
+    ) -> Result<()> {
+        if self.conversations.contains_key(&to) {
+            return Err(Error::ConversationExists(to));
         }
-        let mut sink = Sink {
-            trace: None,
-            stats,
-            row: None,
-        };
-        let mut draft = MtpDraft::default();
-        let mut rows = Vec::with_capacity(steps);
-        let mut token = first_token;
-        let mut hidden = state.last_hidden.clone();
-        for _ in 0..steps {
-            let view = RowsView {
-                committed,
-                pending: rows.iter().collect(),
-            };
-            let (h_out, row) = mtp_step(model, token, &hidden, &view, &mut sink)?;
-            token = argmax(&model.logits(&h_out));
-            draft.hidden.extend_from_slice(&h_out);
-            draft.tokens.push(token);
-            rows.push(row);
-            hidden = h_out;
+        let mut state = self.state(from)?.clone();
+        if let Some(checkpoint) = checkpoint {
+            state.rollback(checkpoint)?;
         }
-        Ok(draft)
+        self.conversations.insert(to, state);
+        Ok(())
     }
 }
 
