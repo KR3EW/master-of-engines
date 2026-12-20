@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use moe_core::{
-    Backend, DraftPick, DraftPicker, HeadMethod, PassOptions, PickSpec, Row, RowRequest,
+    Backend, DraftPick, DraftPicker, HeadMethod, PassOptions, PickSpec, PrefillRequest,
+    PrefillTask, Row, RowRequest,
 };
 use moe_draft::{
     CostTable, DraftRequest, DraftSource, DraftToken, Driver, DriverConfig, FinishReason,
@@ -30,7 +31,8 @@ pub(crate) trait Sink: Send {
 
 /// What the handle sends to the worker.
 pub(crate) enum Command {
-    Generate(Request, Box<dyn Sink>),
+    /// A request, its event sink and when it was submitted.
+    Generate(Request, Box<dyn Sink>, Instant),
     Shutdown,
 }
 
@@ -47,23 +49,49 @@ const MTP_CONFIDENCE: f32 = 0.5;
 const MTP_MIN_CONFIDENCE: f32 = 0.05;
 
 /// A conversation the backend holds.
-struct ConvRec<C> {
+pub(crate) struct ConvRec<C> {
     /// The committed tokens; always as long as the backend's committed length.
-    tokens: Vec<u32>,
+    pub(crate) tokens: Vec<u32>,
     /// Checkpoints by committed length, ascending.
-    checkpoints: Vec<(usize, C)>,
+    pub(crate) checkpoints: Vec<(usize, C)>,
     /// A request is reading or writing it.
-    busy: bool,
+    pub(crate) busy: bool,
     /// Logical time of the last use.
-    last_used: u64,
+    pub(crate) last_used: u64,
     /// The cache key of the request that used it last (`prompt_cache_key` or `user`).
-    key: Option<u64>,
+    pub(crate) key: Option<u64>,
+    /// Checkpoints a running prefill handed out beyond the committed length (a backend that
+    /// commits the prompt at its end); they join `checkpoints` once the length is committed.
+    pub(crate) ahead: Vec<(usize, C)>,
+}
+
+impl<C> ConvRec<C> {
+    /// An empty record, busy.
+    pub(crate) fn new(key: Option<u64>, clock: u64) -> Self {
+        ConvRec {
+            tokens: Vec::new(),
+            checkpoints: Vec::new(),
+            busy: true,
+            last_used: clock,
+            key,
+            ahead: Vec::new(),
+        }
+    }
 }
 
 #[derive(Default)]
-struct Counters {
+pub(crate) struct Counters {
     prefill_passes: u64,
-    prefill_rows: u64,
+    pub(crate) prefill_rows: u64,
+    pub(crate) prefill_steps: u64,
+    prefill_submissions: u64,
+    prefill_longest_step_s: f64,
+    prefill_interleaved_passes: u64,
+    prefill_aborts: u64,
+    first_tokens: u64,
+    first_token_sum_s: f64,
+    first_token_max_s: f64,
+    first_token_last_s: f64,
     mtp_calls: u64,
     mtp_steps: u64,
     mtp_picked_steps: u64,
@@ -76,8 +104,9 @@ struct Counters {
     keyed_hits: u64,
     forks: u64,
     fork_errors: u64,
-    rollbacks: u64,
+    pub(crate) rollbacks: u64,
     evictions: u64,
+    byte_evictions: u64,
     logit_rows_read: u64,
     picked_rows: u64,
     head_shortcuts: u64,
@@ -85,16 +114,42 @@ struct Counters {
 }
 
 /// The backend and everything that mirrors its state.
-struct Core<B: Backend> {
-    backend: B,
-    convs: HashMap<u64, ConvRec<B::Checkpoint>>,
-    options: PassOptions,
+pub(crate) struct Core<B: Backend> {
+    pub(crate) backend: B,
+    pub(crate) convs: HashMap<u64, ConvRec<B::Checkpoint>>,
+    pub(crate) options: PassOptions,
     /// Rows and chosen tokens of the most recent writing pass.
-    rows: Vec<moe_draft::Row>,
-    picked: Vec<u32>,
-    counters: Counters,
+    pub(crate) rows: Vec<moe_draft::Row>,
+    pub(crate) picked: Vec<u32>,
+    pub(crate) counters: Counters,
     /// (steps, seconds) of MTP draft calls the gate has not seen yet.
-    mtp_observed: Vec<(usize, f64)>,
+    pub(crate) mtp_observed: Vec<(usize, f64)>,
+    /// Keep the logits of the rows of writing passes and hand those of the accepted rows out
+    /// ([`Core::accepted`]); only when the host reads every row's logits.
+    pub(crate) keep_logits: bool,
+    /// Logits of the rows of the most recent writing pass (with `keep_logits`).
+    pub(crate) pass_logits: Vec<f32>,
+    /// Accepted rows since they were last taken: (position of the chosen token, chosen token,
+    /// logits it was chosen from).
+    pub(crate) accepted: Vec<(u64, u32, Vec<f32>)>,
+}
+
+impl<B: Backend> Core<B> {
+    /// A core without conversations.
+    pub(crate) fn new(backend: B, options: PassOptions) -> Self {
+        Core {
+            backend,
+            convs: HashMap::new(),
+            options,
+            rows: Vec::new(),
+            picked: Vec::new(),
+            counters: Counters::default(),
+            mtp_observed: Vec::new(),
+            keep_logits: false,
+            pass_logits: Vec::new(),
+            accepted: Vec::new(),
+        }
+    }
 }
 
 /// Sampler settings of one conversation.
@@ -105,18 +160,36 @@ struct PickEntry {
 }
 
 /// State shared between the picker, the adapter and the worker (one thread).
-struct Shared {
+pub(crate) struct Shared {
     picks: RefCell<HashMap<u64, PickEntry>>,
     /// Log probabilities of the rows of the running pass, in the order of the picker calls.
-    row_logprobs: RefCell<Vec<Option<TokenLogprob>>>,
+    pub(crate) row_logprobs: RefCell<Vec<Option<TokenLogprob>>>,
     /// Log probabilities of committed tokens by (conversation, position of the token).
     logprobs: RefCell<HashMap<(u64, u64), TokenLogprob>>,
     /// First failure of the picker in the running pass.
-    error: RefCell<Option<String>>,
+    pub(crate) error: RefCell<Option<String>>,
     /// Predicted outputs by conversation.
     predictions: RefCell<HashMap<u64, Prediction>>,
     /// Token list of a cheap draft head per conversation.
     shortlist: RefCell<crate::shortlist::DraftShortlist>,
+}
+
+impl Shared {
+    /// Empty shared state with a draft short list of the given frequent tokens.
+    pub(crate) fn new(frequent: &[u32]) -> Self {
+        Shared {
+            picks: RefCell::default(),
+            row_logprobs: RefCell::default(),
+            logprobs: RefCell::default(),
+            error: RefCell::default(),
+            predictions: RefCell::default(),
+            shortlist: RefCell::new(crate::shortlist::DraftShortlist::new(
+                frequent,
+                crate::shortlist::DEFAULT_FREQUENT,
+                crate::shortlist::DEFAULT_CONTEXT,
+            )),
+        }
+    }
 }
 
 /// The output a request predicted, and where the real output stands in it.
@@ -313,7 +386,7 @@ impl TokenPicker for Picker {
 
 /// What the adapter can fail with.
 #[derive(Debug)]
-enum ModelError {
+pub(crate) enum ModelError {
     Backend(String),
     Sample(String),
     State(String),
@@ -329,21 +402,21 @@ impl std::fmt::Display for ModelError {
     }
 }
 
-fn backend_error(error: impl std::fmt::Display) -> ModelError {
+pub(crate) fn backend_error(error: impl std::fmt::Display) -> ModelError {
     ModelError::Backend(error.to_string())
 }
 
 /// [`RowModel`] of `moe-draft` on a [`Backend`] of `moe-core`. The row of `moe-draft` carries
 /// its input token, the row of `moe-core` does not; this is the place where they meet.
-struct Adapter<B: Backend> {
-    core: Rc<RefCell<Core<B>>>,
-    shared: Rc<Shared>,
-    vocab: u32,
-    mtp_depth: u32,
+pub(crate) struct Adapter<B: Backend> {
+    pub(crate) core: Rc<RefCell<Core<B>>>,
+    pub(crate) shared: Rc<Shared>,
+    pub(crate) vocab: u32,
+    pub(crate) mtp_depth: u32,
     /// Draw MTP draft tokens with the sampler of the conversation (else greedily).
-    mtp_coupled: bool,
+    pub(crate) mtp_coupled: bool,
     /// Let the backend draw the tokens of writing rows (else read the logits and draw here).
-    backend_picks: bool,
+    pub(crate) backend_picks: bool,
 }
 
 impl<B: Backend> RowModel for Adapter<B> {
@@ -456,11 +529,22 @@ impl<B: Backend> RowModel for Adapter<B> {
                 .backend
                 .forward(&requests, &core.options)
                 .map_err(backend_error)?;
+            core.pass_logits.clear();
             for (index, row) in rows.iter().enumerate() {
                 let logits = output.logits(index).ok_or_else(|| {
                     ModelError::Backend(format!("the pass returned no logits for row {index}"))
                 })?;
+                if logits.len() != self.vocab as usize {
+                    return Err(ModelError::Backend(format!(
+                        "row {index} has {} logits, the vocabulary {}",
+                        logits.len(),
+                        self.vocab
+                    )));
+                }
                 core.counters.logit_rows_read += 1;
+                if core.keep_logits {
+                    core.pass_logits.extend_from_slice(logits);
+                }
                 picked.push(picker.pick(row.conversation, row.position + 1, logits));
             }
             if let Some(message) = self.shared.error.borrow_mut().take() {
@@ -493,6 +577,16 @@ impl<B: Backend> RowModel for Adapter<B> {
                 ModelError::State(format!("conversation {} is not open", row.conversation))
             })?;
             rec.tokens.push(row.token);
+            if core.keep_logits {
+                let vocab = self.vocab as usize;
+                let at = index as usize * vocab;
+                let logits = core.pass_logits.get(at..at + vocab).ok_or_else(|| {
+                    ModelError::State(format!("accepted row {index} has no logits"))
+                })?;
+                let token = core.picked.get(index as usize).copied().unwrap_or(0);
+                core.accepted
+                    .push((row.position + 1, token, logits.to_vec()));
+            }
             if let Some(logprob) = row_logprobs.get_mut(index as usize).and_then(Option::take) {
                 self.shared
                     .logprobs
@@ -592,10 +686,18 @@ struct Job {
     seed: u64,
     cached: u32,
     admitted: Instant,
+    /// When the request was submitted; the time to the first token counts from here.
+    submitted: Instant,
     prompt_time: Duration,
     /// Set once the prompt is read and the driver has the conversation.
     writing_since: Option<Instant>,
     sent: u32,
+    /// The prefill of the prompt, while it runs.
+    prefill: Option<PrefillTask>,
+    /// Prompt tokens whose state is computed (committed or inside a running prefill).
+    read: usize,
+    /// Time from submission to the first token.
+    first_token: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -613,10 +715,12 @@ struct Totals {
 
 struct Worker<B: Backend> {
     config: EngineConfig,
+    /// Rows per prefill chunk: the configuration's, else the backend's preference.
+    prefill_chunk: usize,
     core: Rc<RefCell<Core<B>>>,
     shared: Rc<Shared>,
     driver: Driver<Adapter<B>, Picker>,
-    waiting: VecDeque<(Request, Box<dyn Sink>)>,
+    waiting: VecDeque<(Request, Box<dyn Sink>, Instant)>,
     jobs: Vec<Job>,
     next_conv: u64,
     clock: u64,
@@ -640,7 +744,7 @@ fn fresh_seed() -> u64 {
 
 /// Saves a checkpoint at the committed length `position`, keeping at most
 /// [`MAX_CHECKPOINTS`] spread over the conversation.
-fn save_checkpoint<B: Backend>(
+pub(crate) fn save_checkpoint<B: Backend>(
     backend: &mut B,
     conversation: u64,
     rec: &mut ConvRec<B::Checkpoint>,
@@ -652,15 +756,50 @@ fn save_checkpoint<B: Backend>(
     let checkpoint = backend
         .checkpoint(conversation)
         .map_err(|e| e.to_string())?;
-    rec.checkpoints.push((position, checkpoint));
-    if rec.checkpoints.len() > MAX_CHECKPOINTS {
-        // Drop the inner checkpoint whose neighbours are closest together.
-        let drop = (1..rec.checkpoints.len() - 1)
-            .min_by_key(|&i| rec.checkpoints[i + 1].0 - rec.checkpoints[i - 1].0)
-            .unwrap_or(0);
-        rec.checkpoints.remove(drop);
-    }
+    keep_checkpoint(rec, position, checkpoint);
     Ok(())
+}
+
+/// Adds a checkpoint at the committed length `position` (a prefill handed it out), keeping
+/// at most [`MAX_CHECKPOINTS`] spread over the conversation.
+pub(crate) fn keep_checkpoint<C>(rec: &mut ConvRec<C>, position: usize, checkpoint: C) {
+    if position == 0 || rec.checkpoints.last().is_some_and(|(p, _)| *p >= position) {
+        return;
+    }
+    if position > rec.tokens.len() {
+        if rec.ahead.last().is_none_or(|(p, _)| *p < position) {
+            rec.ahead.push((position, checkpoint));
+            thin(&mut rec.ahead);
+        }
+        return;
+    }
+    rec.checkpoints.push((position, checkpoint));
+    thin(&mut rec.checkpoints);
+}
+
+/// Moves the checkpoints a prefill handed out ahead of the committed length into the list
+/// once that length is committed; drops those beyond it with `drop_rest`.
+pub(crate) fn settle_checkpoints<C>(rec: &mut ConvRec<C>, drop_rest: bool) {
+    let committed = rec.tokens.len();
+    let ahead = std::mem::take(&mut rec.ahead);
+    for (position, checkpoint) in ahead {
+        if position <= committed {
+            keep_checkpoint(rec, position, checkpoint);
+        } else if !drop_rest {
+            rec.ahead.push((position, checkpoint));
+        }
+    }
+}
+
+/// Keeps at most [`MAX_CHECKPOINTS`], spread over the conversation: drops the inner
+/// checkpoint whose neighbours are closest together.
+fn thin<C>(checkpoints: &mut Vec<(usize, C)>) {
+    if checkpoints.len() > MAX_CHECKPOINTS {
+        let drop = (1..checkpoints.len() - 1)
+            .min_by_key(|&i| checkpoints[i + 1].0 - checkpoints[i - 1].0)
+            .unwrap_or(0);
+        checkpoints.remove(drop);
+    }
 }
 
 /// How much keeping an idle conversation is worth: the tokens it saves when reused, divided
@@ -670,13 +809,41 @@ fn keep_value<C>(rec: &ConvRec<C>, clock: u64) -> f64 {
     (rec.tokens.len() as f64 + 1.0) / (clock.saturating_sub(rec.last_used) as f64 + 1.0)
 }
 
+/// Bytes the backend holds for a conversation and its checkpoints, as far as it can tell.
+fn conv_bytes<B: Backend>(backend: &B, id: u64, rec: &ConvRec<B::Checkpoint>) -> u64 {
+    let state = backend.state_size(id).map_or(0, |s| s.total());
+    let checkpoints: u64 = rec
+        .checkpoints
+        .iter()
+        .chain(&rec.ahead)
+        .map(|(_, c)| backend.checkpoint_bytes(c).unwrap_or(0))
+        .sum();
+    state + checkpoints
+}
+
+/// Bytes of the idle conversations.
+fn held_bytes<B: Backend>(core: &Core<B>) -> u64 {
+    core.convs
+        .iter()
+        .filter(|(_, rec)| !rec.busy)
+        .map(|(&id, rec)| conv_bytes(&core.backend, id, rec))
+        .sum()
+}
+
 /// Closes idle conversations, least valuable first ([`keep_value`]), until at most `keep` are
-/// left. Called only when a conversation becomes idle; nothing is closed for being idle.
-fn evict<B: Backend>(core: &mut Core<B>, keep: usize, clock: u64) {
+/// left and, with `max_bytes` > 0, they hold at most `max_bytes` (as far as the backend can
+/// tell, [`Backend::state_size`]). Called only when a conversation becomes idle; nothing is
+/// closed for being idle, and a conversation that is read or written is never closed.
+fn evict<B: Backend>(core: &mut Core<B>, keep: usize, max_bytes: u64, clock: u64) {
     loop {
         let idle = core.convs.values().filter(|rec| !rec.busy).count();
-        if idle <= keep {
+        let over_count = idle > keep;
+        let over_bytes = max_bytes > 0 && idle > 0 && held_bytes(core) > max_bytes;
+        if !over_count && !over_bytes {
             return;
+        }
+        if !over_count {
+            core.counters.byte_evictions += 1;
         }
         let Some(victim) = core
             .convs
@@ -733,6 +900,7 @@ impl<B: Backend> Worker<B> {
         stats: Arc<Mutex<EngineStats>>,
         queued: Arc<AtomicUsize>,
     ) -> Self {
+        let prefill_chunk = effective_prefill_chunk(&config, &backend);
         let desc = backend.desc();
         let vocab = u32::try_from(desc.vocab).unwrap_or(u32::MAX);
         let drafting = config.draft != Policy::Off;
@@ -740,29 +908,13 @@ impl<B: Backend> Worker<B> {
             (Some(mtp), true) => u32::try_from(mtp.depth).unwrap_or(u32::MAX),
             _ => 0,
         };
-        let core = Rc::new(RefCell::new(Core {
+        let core = Rc::new(RefCell::new(Core::new(
             backend,
-            convs: HashMap::new(),
-            options: PassOptions {
+            PassOptions {
                 mtp_context: mtp_depth > 0,
             },
-            rows: Vec::new(),
-            picked: Vec::new(),
-            counters: Counters::default(),
-            mtp_observed: Vec::new(),
-        }));
-        let shared = Rc::new(Shared {
-            picks: RefCell::default(),
-            row_logprobs: RefCell::default(),
-            logprobs: RefCell::default(),
-            error: RefCell::default(),
-            predictions: RefCell::default(),
-            shortlist: RefCell::new(crate::shortlist::DraftShortlist::new(
-                &config.shortlist_frequent,
-                crate::shortlist::DEFAULT_FREQUENT,
-                crate::shortlist::DEFAULT_CONTEXT,
-            )),
-        });
+        )));
+        let shared = Rc::new(Shared::new(&config.shortlist_frequent));
         let adapter = Adapter {
             core: Rc::clone(&core),
             shared: Rc::clone(&shared),
@@ -790,6 +942,7 @@ impl<B: Backend> Worker<B> {
         }
         Worker {
             config,
+            prefill_chunk,
             core,
             shared,
             driver,
@@ -898,6 +1051,7 @@ impl<B: Backend> Worker<B> {
                     busy: true,
                     last_used: clock,
                     key,
+                    ahead: Vec::new(),
                 };
                 save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
                 core.convs.insert(id, copy);
@@ -940,6 +1094,7 @@ impl<B: Backend> Worker<B> {
                 busy: true,
                 last_used: clock,
                 key,
+                ahead: Vec::new(),
             },
         );
         Ok((id, 0))
@@ -948,7 +1103,7 @@ impl<B: Backend> Worker<B> {
     /// Moves waiting requests into free places.
     fn admit(&mut self) {
         while self.jobs.len() < self.config.max_active.max(1) {
-            let Some((request, mut sink)) = self.waiting.pop_front() else {
+            let Some((request, mut sink, submitted)) = self.waiting.pop_front() else {
                 break;
             };
             self.queued.fetch_sub(1, Ordering::Relaxed);
@@ -983,9 +1138,13 @@ impl<B: Backend> Worker<B> {
                         seed,
                         cached,
                         admitted: Instant::now(),
+                        submitted,
                         prompt_time: Duration::ZERO,
                         writing_since: None,
                         sent: 0,
+                        prefill: None,
+                        read: reuse,
+                        first_token: None,
                     });
                 }
                 Err(message) => {
@@ -998,6 +1157,7 @@ impl<B: Backend> Worker<B> {
                         completion_tokens: 0,
                         prompt_time: Duration::ZERO,
                         generation_time: Duration::ZERO,
+                        first_token_time: None,
                         seed,
                     }));
                 }
@@ -1014,15 +1174,43 @@ impl<B: Backend> Worker<B> {
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         self.clock += 1;
+        let mut keep_state = keep_state;
         {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
+            if let Some(task) = job.prefill.take() {
+                // The prompt was being read: the conversation keeps the state of the last
+                // resuming point the prefill reached.
+                core.counters.prefill_aborts += 1;
+                match core.backend.prefill_abort(task) {
+                    Ok(committed) => {
+                        if let Some(rec) = core.convs.get_mut(&job.conv) {
+                            let committed = usize::try_from(committed).unwrap_or(usize::MAX);
+                            if committed <= job.request.prompt.len() {
+                                rec.tokens.clear();
+                                rec.tokens
+                                    .extend_from_slice(&job.request.prompt[..committed]);
+                                rec.checkpoints.retain(|(p, _)| *p <= committed);
+                                settle_checkpoints(rec, true);
+                            } else {
+                                keep_state = false;
+                            }
+                        }
+                    }
+                    Err(_) => keep_state = false,
+                }
+            }
             if keep_state {
                 if let Some(rec) = core.convs.get_mut(&job.conv) {
                     rec.busy = false;
                     rec.last_used = self.clock;
                 }
-                evict(core, self.config.max_held, self.clock);
+                evict(
+                    core,
+                    self.config.max_held,
+                    self.config.max_held_bytes,
+                    self.clock,
+                );
             } else {
                 core.convs.remove(&job.conv);
                 let _ = core.backend.close(job.conv);
@@ -1038,6 +1226,7 @@ impl<B: Backend> Worker<B> {
             Some(since) => (job.prompt_time, since.elapsed()),
             None => (job.admitted.elapsed(), Duration::ZERO),
         };
+        let first_token_time = job.first_token;
         // Whoever sees the end of a generation also sees it in the counters.
         self.publish();
         job.sink.send(Event::End(Summary {
@@ -1047,6 +1236,7 @@ impl<B: Backend> Worker<B> {
             completion_tokens: job.sent,
             prompt_time,
             generation_time,
+            first_token_time,
             seed: job.seed,
         }));
     }
@@ -1060,10 +1250,21 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    /// Reads one chunk of the oldest prompt that is not read yet; hands the conversation to
-    /// the driver once the prompt is in.
+    /// Runs one step of reading a prompt; hands the conversation to the driver once its
+    /// prompt is in. Of the prompts still to read, the one with the fewest tokens left goes
+    /// first (the oldest on a tie): a short prompt that arrives while a long one is read gets
+    /// its first token without waiting for the long one. Between two steps the worker runs a
+    /// writing pass of the conversations that write.
     fn prefill_one(&mut self) {
-        let Some(index) = self.jobs.iter().position(|j| j.writing_since.is_none()) else {
+        let left = |job: &Job| (job.request.prompt.len() - 1).saturating_sub(job.read);
+        let Some(index) = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.writing_since.is_none())
+            .min_by_key(|(i, j)| (left(j), *i))
+            .map(|(i, _)| i)
+        else {
             return;
         };
         match self.prefill_step(index) {
@@ -1080,6 +1281,7 @@ impl<B: Backend> Worker<B> {
             shared,
             driver,
             config,
+            prefill_chunk,
             ..
         } = self;
         let job = &mut jobs[index];
@@ -1094,43 +1296,79 @@ impl<B: Backend> Worker<B> {
                 .get_mut(&job.conv)
                 .ok_or_else(|| format!("conversation {} is not open", job.conv))?;
             let done = rec.tokens.len();
-            if done < target {
-                let end = (done + config.prefill_chunk.max(1)).min(target);
-                let rows: Vec<RowRequest> = (done..end)
-                    .enumerate()
-                    .map(|(i, position)| RowRequest {
-                        row: Row {
-                            conversation: job.conv,
-                            position: position as u64,
-                            parent: i.checked_sub(1).map(|p| p as u32),
-                        },
-                        token: prompt[position],
-                        logits: false,
-                    })
+            if job.prefill.is_none() && done < target {
+                // Resuming points at every chunk end and at the end of the prompt.
+                let chunk = (*prefill_chunk).max(1);
+                let checkpoints_at: Vec<u64> = (done + chunk..target)
+                    .step_by(chunk)
+                    .chain(std::iter::once(target))
+                    .map(|p| p as u64)
                     .collect();
-                let started = Instant::now();
-                core.backend
-                    .forward(&rows, &core.options)
+                let request = PrefillRequest {
+                    conversation: job.conv,
+                    tokens: prompt[done..target].to_vec(),
+                    checkpoints_at,
+                    outputs: Vec::new(),
+                    options: core.options,
+                    chunk,
+                };
+                let task = core
+                    .backend
+                    .prefill_begin(request)
                     .map_err(|e| e.to_string())?;
-                let all: Vec<u32> = (0..rows.len() as u32).collect();
-                core.backend.commit(&all).map_err(|e| e.to_string())?;
-                core.counters.prefill_seconds += started.elapsed().as_secs_f64();
-                core.counters.prefill_passes += 1;
-                core.counters.prefill_rows += rows.len() as u64;
-                rec.tokens.extend_from_slice(&prompt[done..end]);
-                save_checkpoint(&mut core.backend, job.conv, rec, end)?;
-                job.sink.send(Event::Prompt {
-                    processed: u32::try_from(end).unwrap_or(u32::MAX),
-                    total,
-                    cached: job.cached,
-                });
-                if end < target {
+                job.prefill = Some(task);
+            }
+            if let Some(task) = job.prefill.as_mut() {
+                let started = Instant::now();
+                let step = core.backend.prefill_step(task).map_err(|e| e.to_string())?;
+                let seconds = started.elapsed().as_secs_f64();
+                let counters = &mut core.counters;
+                counters.prefill_seconds += seconds;
+                counters.prefill_steps += 1;
+                counters.prefill_submissions += u64::from(step.submissions);
+                counters.prefill_longest_step_s = counters.prefill_longest_step_s.max(seconds);
+                let committed = usize::try_from(step.committed).unwrap_or(usize::MAX);
+                let read = usize::try_from(step.read).unwrap_or(usize::MAX);
+                if committed > target || read > target {
+                    return Err(format!(
+                        "the prefill reports {committed} tokens committed, the prompt has {target}"
+                    ));
+                }
+                if committed > rec.tokens.len() {
+                    counters.prefill_rows += (committed - rec.tokens.len()) as u64;
+                    rec.tokens
+                        .extend_from_slice(&prompt[rec.tokens.len()..committed]);
+                }
+                for (position, checkpoint) in step.checkpoints {
+                    let position = usize::try_from(position).unwrap_or(usize::MAX);
+                    if position <= target {
+                        keep_checkpoint(rec, position, checkpoint);
+                    }
+                }
+                settle_checkpoints(rec, step.done);
+                if read > job.read {
+                    counters.prefill_passes += 1;
+                    job.read = read;
+                    job.sink.send(Event::Prompt {
+                        processed: u32::try_from(read).unwrap_or(u32::MAX),
+                        total,
+                        cached: job.cached,
+                    });
+                }
+                if !step.done {
                     return Ok(None);
                 }
-            } else {
-                // Fully cached: make sure the start of the answer can be returned to.
-                save_checkpoint(&mut core.backend, job.conv, rec, target)?;
+                job.prefill = None;
+                if rec.tokens.len() != target {
+                    return Err(format!(
+                        "the prefill ended at {} tokens, the prompt needs {target}",
+                        rec.tokens.len()
+                    ));
+                }
             }
+            // Make sure the start of the answer can be returned to (a fully cached prompt has
+            // no checkpoint there yet).
+            save_checkpoint(&mut core.backend, job.conv, rec, target)?;
         }
         shared.picks.borrow_mut().insert(
             job.conv,
@@ -1167,6 +1405,7 @@ impl<B: Backend> Worker<B> {
         if self.driver.active() == 0 {
             return;
         }
+        let reading = self.jobs.iter().any(|j| j.prefill.is_some());
         let result = self
             .driver
             .step()
@@ -1184,6 +1423,10 @@ impl<B: Backend> Worker<B> {
                 return;
             }
         };
+        if reading {
+            // A writing pass between two steps of a prefill.
+            self.core.borrow_mut().counters.prefill_interleaved_passes += 1;
+        }
         for (conv, token) in tokens {
             let Some(job) = self
                 .jobs
@@ -1196,6 +1439,16 @@ impl<B: Backend> Worker<B> {
             self.shared.shortlist.borrow_mut().record(conv, token);
             let logprob = self.shared.logprobs.borrow_mut().remove(&(conv, position));
             job.sent += 1;
+            if job.first_token.is_none() {
+                let waited = job.submitted.elapsed();
+                job.first_token = Some(waited);
+                let counters = &mut self.core.borrow_mut().counters;
+                let seconds = waited.as_secs_f64();
+                counters.first_tokens += 1;
+                counters.first_token_sum_s += seconds;
+                counters.first_token_max_s = counters.first_token_max_s.max(seconds);
+                counters.first_token_last_s = seconds;
+            }
             job.sink.send(Event::Token { id: token, logprob });
         }
         self.shared.logprobs.borrow_mut().clear();
@@ -1229,7 +1482,7 @@ impl<B: Backend> Worker<B> {
         for index in (0..self.jobs.len()).rev() {
             self.finish(index, Finish::Error(message.to_owned()), false);
         }
-        while let Some((request, mut sink)) = self.waiting.pop_front() {
+        while let Some((request, mut sink, _)) = self.waiting.pop_front() {
             self.queued.fetch_sub(1, Ordering::Relaxed);
             sink.send(Event::End(Summary {
                 finish: Finish::Error(message.to_owned()),
@@ -1238,6 +1491,7 @@ impl<B: Backend> Worker<B> {
                 completion_tokens: 0,
                 prompt_time: Duration::ZERO,
                 generation_time: Duration::ZERO,
+                first_token_time: None,
                 seed: request.seed.unwrap_or(0),
             }));
         }
@@ -1261,6 +1515,9 @@ impl<B: Backend> Worker<B> {
                 .filter(|rec| !rec.busy)
                 .map(|rec| rec.tokens.len() as u64)
                 .sum(),
+            held_bytes: held_bytes(&core),
+            max_held_bytes: self.config.max_held_bytes,
+            byte_evictions: core.counters.byte_evictions,
             cache_hits: core.counters.cache_hits,
             keyed_hits: core.counters.keyed_hits,
             forks: core.counters.forks,
@@ -1277,6 +1534,17 @@ impl<B: Backend> Worker<B> {
             completion_tokens: self.totals.completion_tokens,
             prefill_passes: core.counters.prefill_passes,
             prefill_rows: core.counters.prefill_rows,
+            prefill_chunk: self.prefill_chunk as u64,
+            prefill_steps: core.counters.prefill_steps,
+            prefill_submissions: core.counters.prefill_submissions,
+            prefill_longest_step_s: core.counters.prefill_longest_step_s,
+            prefill_interleaved_passes: core.counters.prefill_interleaved_passes,
+            prefill_aborts: core.counters.prefill_aborts,
+            prefills_running: self.jobs.iter().filter(|j| j.prefill.is_some()).count() as u64,
+            first_tokens: core.counters.first_tokens,
+            first_token_sum_s: core.counters.first_token_sum_s,
+            first_token_max_s: core.counters.first_token_max_s,
+            first_token_last_s: core.counters.first_token_last_s,
             passes: driver.passes,
             rows: driver.rows,
             mandatory_rows: driver.mandatory_rows,
@@ -1315,6 +1583,18 @@ impl<B: Backend> Worker<B> {
     }
 }
 
+/// Rows per prefill chunk: [`EngineConfig::prefill_chunk`] if set, else the backend's
+/// preference ([`Backend::prefill_chunk`]), else [`moe_core::DEFAULT_PREFILL_CHUNK`].
+pub(crate) fn effective_prefill_chunk<B: Backend>(config: &EngineConfig, backend: &B) -> usize {
+    match config.prefill_chunk {
+        0 => backend
+            .prefill_chunk()
+            .unwrap_or(moe_core::DEFAULT_PREFILL_CHUNK)
+            .max(1),
+        n => n,
+    }
+}
+
 fn finish_of(reason: FinishReason) -> Finish {
     match reason {
         FinishReason::Eos(_) | FinishReason::Hook => Finish::Eos,
@@ -1336,13 +1616,17 @@ pub(crate) fn run<B: Backend>(
     'serve: loop {
         if worker.idle() {
             match rx.recv() {
-                Ok(Command::Generate(request, sink)) => worker.waiting.push_back((request, sink)),
+                Ok(Command::Generate(request, sink, at)) => {
+                    worker.waiting.push_back((request, sink, at));
+                }
                 Ok(Command::Shutdown) | Err(_) => break,
             }
         }
         loop {
             match rx.try_recv() {
-                Ok(Command::Generate(request, sink)) => worker.waiting.push_back((request, sink)),
+                Ok(Command::Generate(request, sink, at)) => {
+                    worker.waiting.push_back((request, sink, at));
+                }
                 Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break 'serve,
                 Err(TryRecvError::Empty) => break,
             }

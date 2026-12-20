@@ -93,6 +93,7 @@ impl Sink for ChannelSink {
 /// An engine: one worker thread that owns the backend, behind a queue.
 pub struct Engine {
     config: EngineConfig,
+    prefill_chunk: usize,
     vocab: usize,
     recommended: Option<(SamplerParams, String)>,
     tx: mpsc::Sender<Command>,
@@ -119,6 +120,7 @@ impl Engine {
         B: Backend + Send + 'static,
     {
         let vocab = backend.desc().vocab;
+        let prefill_chunk = worker::effective_prefill_chunk(&config, &backend);
         let recommended = match &config.recommended_sampling {
             Some(params) => Some((params.clone(), "engine configuration".to_owned())),
             None => {
@@ -150,6 +152,7 @@ impl Engine {
         };
         Ok(Engine {
             config,
+            prefill_chunk,
             vocab,
             recommended,
             tx,
@@ -162,6 +165,12 @@ impl Engine {
     /// The settings the engine was started with.
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Rows per prefill chunk the engine reads prompts in: [`EngineConfig::prefill_chunk`] if
+    /// set, else the backend's preference ([`moe_core::Backend::prefill_chunk`]).
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
     }
 
     /// Name of the backend ([`EngineConfig::backend_name`]).
@@ -252,7 +261,11 @@ impl Engine {
             )));
         }
         self.queued.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(Command::Generate(request, sink)).is_err() {
+        if self
+            .tx
+            .send(Command::Generate(request, sink, std::time::Instant::now()))
+            .is_err()
+        {
             self.queued.fetch_sub(1, Ordering::Relaxed);
             return Err(SubmitError::Stopped);
         }

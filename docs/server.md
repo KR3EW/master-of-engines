@@ -143,9 +143,20 @@ not read again). The engine of `moe serve` places a request like this:
    take each other's state away; an edited turn leaves the old version held until it is dropped.
 4. Without a source the prompt is read from the start.
 
-At most a fixed number of finished conversations is held. When one more finishes, the least
-valuable is dropped: the number of tokens it holds divided by how many requests ago it was last
-used. Nothing is dropped for being idle.
+At most a fixed number of finished conversations is held, and they hold at most a number of bytes
+(`moe serve --max-held-bytes`, default half of the free memory where the backend keeps them: device
+memory after loading on the Vulkan backend, available host memory on the reference; the start log
+names the limit and where it comes from). Storage that a copied conversation shares with its
+source counts once. When one more finishes and a limit is exceeded, the least valuable is dropped:
+the number of tokens it holds divided by how many requests ago it was last used. Nothing is dropped
+for being idle, and a conversation that is being read or written is never dropped.
+
+Prompts are read in steps: in chunks of the size the backend prefers (`moe serve --prefill-chunk`
+sets it; 2048 on the Vulkan backend, 64 on the reference), each chunk in short steps (one device
+submission each on the Vulkan backend). Between two steps the engine runs a writing pass of the
+other conversations, so a long prompt does not stop their tokens, and of several prompts the one
+with the fewest tokens left is read first. A request cancelled while its prompt is read keeps the
+part read up to the last chunk boundary for a later request that starts with it.
 
 `max_tokens` above the room left in the context is lowered and reported, not refused.
 
@@ -416,8 +427,14 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   after the mandatory row);
 - `mtp_calls`, `mtp_steps`, `mtp_coupled` (draft tokens of the draft head are drawn with the same
   sampler and noise as the answer), `mtp_mean_confidence`;
-- `held_conversations`, `held_tokens`, `cached_tokens`, and `cache`: `hits`, `keyed_hits`, `forks`
-  (a shared prefix was copied), `rollbacks`, `evictions`;
+- `held_conversations`, `held_tokens`, `held_bytes`, `max_held_bytes`, `cached_tokens`, and
+  `cache`: `hits`, `keyed_hits`, `forks` (a shared prefix was copied), `rollbacks`, `evictions`,
+  `byte_evictions` (dropped to stay within `max_held_bytes`);
+- `prefill`: `chunk` (rows per chunk), `steps`, `submissions`, `longest_step_s`, `tokens_per_s`
+  (prompt tokens per second of reading), `interleaved_write_passes` (writing passes that ran while
+  a prompt was read), `aborted`, `running`;
+- `first_token`: time from a request's arrival to its first token (`requests`, `mean_s`, `max_s`,
+  `last_s`);
 - times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).
 
 ## Tests

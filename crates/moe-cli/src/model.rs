@@ -46,6 +46,20 @@ pub struct BackendArgs {
     /// cache no shader compiler is needed.
     #[arg(long)]
     pub kernel_cache: Option<PathBuf>,
+    /// Prompt tokens read per chunk (default: what the backend prefers; 2048 on the Vulkan
+    /// backend, 64 on the reference). Larger chunks read the experts fewer times per token; a
+    /// prompt is read in short steps either way, so other conversations keep writing.
+    #[arg(long)]
+    pub prefill_chunk: Option<usize>,
+    /// Vulkan backend: a device submission that runs longer than this many seconds stops the
+    /// backend with a safety stop.
+    #[arg(long, default_value_t = 1.0)]
+    pub abort_after: f64,
+    /// Vulkan backend with a recipe tier (fast-v0, dense8-v0, a recipe file): take the packed
+    /// weights from the `moe-pack` cache file of this checkpoint and recipe in this directory
+    /// instead of packing them while loading; without one, pack the checkpoint into it first.
+    #[arg(long)]
+    pub pack_cache: Option<PathBuf>,
 }
 
 /// A loaded backend of either kind.
@@ -69,6 +83,8 @@ impl AnyBackend {
 /// Everything `generate` and `serve` need from a model directory.
 pub struct Loaded {
     pub backend: AnyBackend,
+    /// `--prefill-chunk`, if given.
+    pub prefill_chunk: Option<usize>,
     pub backend_name: String,
     pub vulkan: bool,
     pub tokenizer: Tekken,
@@ -115,6 +131,9 @@ fn vulkan_unusable(cache: &Option<PathBuf>) -> Option<String> {
 }
 
 fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend, String> {
+    if !(args.abort_after > 0.0 && args.abort_after <= 60.0) {
+        return Err("--abort-after must be in (0, 60] seconds".into());
+    }
     let (recipe, as_stored) = tier(&args.tier)?;
     let precision = if as_stored {
         Precision::as_stored()
@@ -133,18 +152,29 @@ fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend
         load: LoadOptions {
             precision,
             recipe,
+            pack_cache: args.pack_cache.clone(),
+            write_pack_cache: args.pack_cache.is_some(),
             ..LoadOptions::default()
         },
         device: moe_vk::DeviceConfig {
             pipeline_cache_file: cache.as_ref().map(|d| d.join("pipelines.bin")),
+            abort_s: args.abort_after,
             ..moe_vk::DeviceConfig::default()
         },
         cache_dir: cache,
         max_context: context,
-        // The engine reads prompts in chunks of 64 rows and keeps a few conversations.
+        // Write passes of at most 64 rows; prompts go through the prefill path in chunks of
+        // `prefill_chunk` rows, and the engine keeps a few conversations.
         max_pass_rows: 64,
         max_conversations: 8,
         max_checkpoints: 8,
+        prefill_chunk: args
+            .prefill_chunk
+            .map_or(VkOptions::default().prefill_chunk, |n| {
+                u32::try_from(n)
+                    .unwrap_or(u32::MAX)
+                    .clamp(1, context.max(1))
+            }),
         ..VkOptions::default()
     };
     VkBackend::open(dir, opts).map_err(|e| e.to_string())
@@ -258,12 +288,84 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         .map_err(|e| format!("cannot load the tokenizer {}: {e}", tekken.display()))?;
     Ok(Loaded {
         backend,
+        prefill_chunk: args.prefill_chunk,
         backend_name,
         vulkan: use_vulkan,
         tokenizer,
         context_length,
         model_id,
     })
+}
+
+/// Free memory where the backend keeps the state of conversations, in bytes, and where the
+/// number comes from: the device's free memory after loading (Vulkan), else the memory the
+/// operating system reports as available. `None` if it cannot be read.
+pub fn free_state_memory(loaded: &Loaded) -> Option<(u64, &'static str)> {
+    match &loaded.backend {
+        AnyBackend::Vulkan(vk) => {
+            let (room, _) = moe_vk::model::device_room(vk.gpu());
+            Some((room, "free device memory after loading"))
+        }
+        AnyBackend::Reference(_) => host_available().map(|b| (b, "available host memory")),
+    }
+}
+
+/// Memory the operating system reports as available: `MemAvailable` on Linux, free plus
+/// inactive pages (`vm_stat`) on macOS.
+fn host_available() -> Option<u64> {
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        let kib = meminfo
+            .lines()
+            .find(|l| l.starts_with("MemAvailable:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u64>()
+            .ok()?;
+        return Some(kib * 1024);
+    }
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("vm_stat").output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        let page = text
+            .lines()
+            .next()?
+            .split("page size of ")
+            .nth(1)?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?;
+        let pages = |name: &str| -> Option<u64> {
+            text.lines()
+                .find(|l| l.starts_with(name))?
+                .split(':')
+                .nth(1)?
+                .trim()
+                .trim_end_matches('.')
+                .parse::<u64>()
+                .ok()
+        };
+        return Some((pages("Pages free")? + pages("Pages inactive").unwrap_or(0)) * page);
+    }
+    None
+}
+
+/// Parses a byte count: digits with an optional suffix K, M, G or T (powers of 1024).
+pub fn parse_bytes(value: &str) -> Result<u64, String> {
+    let v = value.trim();
+    let (digits, shift) = match v.char_indices().last() {
+        Some((i, 'K' | 'k')) => (&v[..i], 10),
+        Some((i, 'M' | 'm')) => (&v[..i], 20),
+        Some((i, 'G' | 'g')) => (&v[..i], 30),
+        Some((i, 'T' | 't')) => (&v[..i], 40),
+        _ => (v, 0),
+    };
+    digits
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1u64 << shift))
+        .ok_or_else(|| format!("expected a byte count like 512M or 8G, got {value:?}"))
 }
 
 /// Parses a draft setting: `gate`, `off`, `all` or a fixed depth.
@@ -296,6 +398,8 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         },
         // The engine takes the vendor's recommendation from the model description.
         recommended_sampling: None,
+        // 0: the backend's preference.
+        prefill_chunk: loaded.prefill_chunk.unwrap_or(0),
         ..EngineConfig::default()
     }
 }

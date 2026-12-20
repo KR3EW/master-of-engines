@@ -27,6 +27,12 @@ pub struct Args {
     model_id: Option<String>,
     #[command(flatten)]
     backend: model::BackendArgs,
+    /// Upper limit of the memory held for finished conversations kept for prefix reuse
+    /// (bytes, or with a suffix K, M, G, T; 0: no limit). Default: half of the free memory
+    /// where the backend keeps them (device memory after loading on Vulkan, available host
+    /// memory on the reference), named in the log.
+    #[arg(long, value_parser = model::parse_bytes)]
+    max_held_bytes: Option<u64>,
 }
 
 /// Which signal asked the server to stop.
@@ -77,7 +83,16 @@ pub fn run(args: &Args) -> Result<String, String> {
     let draft_text = std::env::var("MOE_DRAFT").unwrap_or_else(|_| "gate".to_owned());
     let draft = model::parse_draft(&draft_text).map_err(|e| format!("MOE_DRAFT: {e}"))?;
     let loaded = model::load(&args.model, args.model_id.as_deref(), &args.backend)?;
-    let engine_config = model::engine_config(&loaded, draft);
+    let mut engine_config = model::engine_config(&loaded, draft);
+    let (held_limit, held_source) = match args.max_held_bytes {
+        Some(bytes) => (bytes, "command line".to_owned()),
+        None => match model::free_state_memory(&loaded) {
+            Some((free, from)) => (free / 2, format!("half of the {from} ({free} bytes)")),
+            None => (0, "no limit: the free memory could not be read".to_owned()),
+        },
+    };
+    engine_config.max_held_bytes = held_limit;
+    log(&json!({"event": "memory", "max_held_bytes": held_limit, "source": held_source}));
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;

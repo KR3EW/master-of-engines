@@ -110,8 +110,9 @@ impl moe_server::Engine for Engine {
             "mtp_coupled": config.mtp_coupled,
             "max_active": config.max_active,
             "max_held": config.max_held,
+            "max_held_bytes": config.max_held_bytes,
             "max_rows_per_pass": config.max_rows_per_pass,
-            "prefill_chunk": config.prefill_chunk,
+            "prefill_chunk": self.prefill_chunk(),
         }))
     }
 

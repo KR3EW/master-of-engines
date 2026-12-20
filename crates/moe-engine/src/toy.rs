@@ -108,6 +108,7 @@ pub struct ToyBackend {
     fail_after_passes: Option<u64>,
     mtp_error: f32,
     fork_fails: bool,
+    state_bytes_per_token: Option<u64>,
     counters: std::sync::Arc<ToyCounters>,
 }
 
@@ -141,6 +142,7 @@ impl ToyBackend {
             fail_after_passes: None,
             mtp_error: 0.0,
             fork_fails: false,
+            state_bytes_per_token: None,
             counters: std::sync::Arc::default(),
         }
     }
@@ -164,6 +166,14 @@ impl ToyBackend {
     #[must_use]
     pub fn with_failing_fork(mut self) -> Self {
         self.fork_fails = true;
+        self
+    }
+
+    /// Reports the state of a conversation as `bytes` per committed token
+    /// ([`Backend::state_size`]; checkpoints hold 8 bytes); without it the toy reports nothing.
+    #[must_use]
+    pub fn with_state_bytes(mut self, bytes: u64) -> Self {
+        self.state_bytes_per_token = Some(bytes);
         self
     }
 
@@ -363,6 +373,19 @@ impl Backend for ToyBackend {
         self.conversations
             .get(&conversation)
             .map(|t| t.len() as u64)
+    }
+
+    fn state_size(&self, conversation: ConversationId) -> Option<moe_core::StateSize> {
+        let per_token = self.state_bytes_per_token?;
+        let tokens = self.conversations.get(&conversation)?;
+        Some(moe_core::StateSize {
+            exclusive: tokens.len() as u64 * per_token,
+            shared: 0,
+        })
+    }
+
+    fn checkpoint_bytes(&self, _checkpoint: &usize) -> Option<u64> {
+        self.state_bytes_per_token.map(|_| 8)
     }
 
     fn forward(

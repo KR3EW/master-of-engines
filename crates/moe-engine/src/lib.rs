@@ -9,25 +9,39 @@
 //! conversations.
 //!
 //! - [`Engine`]: the handle. [`Engine::generate`] returns a [`Generation`] to read events from;
-//!   the same handle implements [`moe_server::Engine`] for the HTTP server.
+//!   the same handle implements `moe_server::Engine` for the HTTP server.
 //! - [`EngineConfig`], [`Request`], [`Event`], [`Summary`]: the plain data around it.
 //! - [`EngineStats`]: counters (passes, rows, accepted tokens per draft source, times).
 //! - [`DraftShortlist`]: the token list of a cheap draft head (frequent tokens plus those of the
 //!   conversation), handed to the backend.
+//! - [`mod@write`]: the write path for one conversation without the worker
+//!   ([`ConversationWriter`]): step by step, with a hook that sees the logits of every
+//!   accepted token, and cutting back to any length. Used to measure exactly what the engine
+//!   writes.
 //! - [`toy`]: a backend without weights, for tests.
+//!
+//! Prompts are read step by step ([`moe_core::Backend::prefill_step`]) in the chunk size the
+//! backend prefers; between two steps the worker runs a writing pass of the other
+//! conversations, so a long prompt does not hold up their tokens. Of several prompts, the one
+//! with the fewest tokens left is read first.
+//!
+//! The feature `server` (on by default) adds the implementation of `moe_server::Engine`.
 
 mod engine;
+#[cfg(feature = "server")]
 mod serve;
 pub mod shortlist;
 mod stats;
 pub mod toy;
 mod types;
 mod worker;
+pub mod write;
 
 pub use engine::{Engine, Generation, SubmitError};
 pub use shortlist::DraftShortlist;
 pub use stats::{EngineStats, SourceCounters};
 pub use types::{EngineConfig, Event, Finish, Request, Summary, TokenLogprob};
+pub use write::{CheckedToken, Choose, ConversationWriter, StepReport, WriteConfig, WriteError};
 
 pub use moe_draft::Policy;
 pub use moe_sample::SamplerParams;

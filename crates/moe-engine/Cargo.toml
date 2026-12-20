@@ -13,8 +13,14 @@ moe-core = { path = "../moe-core" }
 moe-draft = { path = "../moe-draft" }
 moe-format = { path = "../moe-format" }
 moe-sample = { path = "../moe-sample" }
-moe-server = { path = "../moe-server" }
+moe-server = { path = "../moe-server", optional = true }
 serde_json = "1"
+
+[features]
+default = ["server"]
+# The implementation of the HTTP server's engine interface (pulls in the server and its
+# runtime). Without it the engine and the write path build on the backend crates alone.
+server = ["dep:moe-server"]
 
 [dev-dependencies]
 moe-ref = { path = "../moe-ref" }

@@ -36,13 +36,21 @@ pub struct EngineConfig {
     pub shortlist_frequent: Vec<u32>,
     /// Upper limit of rows in a writing pass.
     pub max_rows_per_pass: usize,
-    /// Prompt tokens read per pass; progress is reported and cancellation is checked between
-    /// two chunks.
+    /// Prompt tokens read per chunk; `0` (the default): the backend's preference
+    /// ([`moe_core::Backend::prefill_chunk`]), else 64. A prompt is read in steps
+    /// ([`moe_core::Backend::prefill_step`]); between two steps the engine runs a writing pass of
+    /// the other conversations, reports progress and checks for cancellation.
     pub prefill_chunk: usize,
     /// Conversations that are read or written at the same time.
     pub max_active: usize,
     /// Finished conversations kept for prefix reuse.
     pub max_held: usize,
+    /// Upper limit of the bytes the backend holds for finished conversations and their
+    /// checkpoints ([`moe_core::Backend::state_size`]); `0`: no limit. Storage shared between
+    /// conversations counts once. Above it the least valuable idle conversations are closed
+    /// (the same order as for [`EngineConfig::max_held`]); a conversation that is being read or
+    /// written is never closed.
+    pub max_held_bytes: u64,
     /// Requests that may wait for a free place.
     pub max_queue: usize,
     /// A held conversation is only reused if at least this many prompt tokens can be kept.
@@ -67,9 +75,10 @@ impl Default for EngineConfig {
             backend_picks: true,
             shortlist_frequent: Vec::new(),
             max_rows_per_pass: 16,
-            prefill_chunk: 64,
+            prefill_chunk: 0,
             max_active: 4,
             max_held: 4,
+            max_held_bytes: 0,
             max_queue: 64,
             min_reuse: 4,
             recommended_sampling: None,
@@ -158,6 +167,8 @@ pub struct Summary {
     pub prompt_time: Duration,
     /// Time spent writing.
     pub generation_time: Duration,
+    /// Time from submitting the request to its first generated token; `None` without one.
+    pub first_token_time: Option<Duration>,
     /// Seed that was used (the one of the request or the one the engine chose).
     pub seed: u64,
 }

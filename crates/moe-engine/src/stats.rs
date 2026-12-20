@@ -40,6 +40,12 @@ pub struct EngineStats {
     pub held: u64,
     /// Committed tokens in those conversations.
     pub held_tokens: u64,
+    /// Bytes the backend holds for them and their checkpoints (as far as it can tell).
+    pub held_bytes: u64,
+    /// The limit of [`EngineStats::held_bytes`] (`0`: none).
+    pub max_held_bytes: u64,
+    /// Idle conversations closed to stay within the byte limit (also counted in `evictions`).
+    pub byte_evictions: u64,
     /// Requests that reused a held conversation (`cached_tokens` > 0).
     pub cache_hits: u64,
     /// Of those, requests placed by their cache key.
@@ -70,10 +76,33 @@ pub struct EngineStats {
     pub cached_tokens: u64,
     /// Generated tokens.
     pub completion_tokens: u64,
-    /// Reading passes.
+    /// Reading passes: prefill steps that advanced the progress of a prompt (one per chunk).
     pub prefill_passes: u64,
-    /// Rows computed while reading.
+    /// Prompt rows committed by prefills.
     pub prefill_rows: u64,
+    /// Rows per prefill chunk the engine reads prompts in.
+    pub prefill_chunk: u64,
+    /// Prefill steps ([`moe_core::Backend::prefill_step`]); a writing pass may run between two.
+    pub prefill_steps: u64,
+    /// Device submissions of those steps, as far as the backend counts them.
+    pub prefill_submissions: u64,
+    /// Longest prefill step (wall clock, seconds).
+    pub prefill_longest_step_s: f64,
+    /// Writing passes that ran while a prompt was being read.
+    pub prefill_interleaved_passes: u64,
+    /// Prefills ended before their prompt was in (the request was cancelled or failed).
+    pub prefill_aborts: u64,
+    /// Prefills running right now.
+    pub prefills_running: u64,
+    /// Requests that got a first token, and the sum, largest and most recent of their times
+    /// from submission to the first token (seconds).
+    pub first_tokens: u64,
+    /// See [`EngineStats::first_tokens`].
+    pub first_token_sum_s: f64,
+    /// See [`EngineStats::first_tokens`].
+    pub first_token_max_s: f64,
+    /// See [`EngineStats::first_tokens`].
+    pub first_token_last_s: f64,
     /// Writing passes.
     pub passes: u64,
     /// Rows computed while writing (mandatory plus draft).
@@ -99,7 +128,7 @@ pub struct EngineStats {
     pub mtp_picked_steps: u64,
     /// Sum of the confidences claimed for MTP draft tokens (divide by `mtp_steps`).
     pub mtp_confidence_sum: f64,
-    /// Seconds in reading passes.
+    /// Seconds in prefill steps.
     pub prefill_seconds: f64,
     /// Seconds in writing passes (forward and sampling).
     pub pass_seconds: f64,
@@ -132,6 +161,30 @@ impl EngineStats {
                 })
             })
             .collect();
+        let prefill = json!({
+            "chunk": self.prefill_chunk,
+            "steps": self.prefill_steps,
+            "submissions": self.prefill_submissions,
+            "longest_step_s": self.prefill_longest_step_s,
+            "tokens_per_s": if self.prefill_seconds > 0.0 {
+                Some(self.prefill_rows as f64 / self.prefill_seconds)
+            } else {
+                None
+            },
+            "interleaved_write_passes": self.prefill_interleaved_passes,
+            "aborted": self.prefill_aborts,
+            "running": self.prefills_running,
+        });
+        let first_token = json!({
+            "requests": self.first_tokens,
+            "mean_s": if self.first_tokens == 0 {
+                None
+            } else {
+                Some(self.first_token_sum_s / self.first_tokens as f64)
+            },
+            "max_s": self.first_token_max_s,
+            "last_s": self.first_token_last_s,
+        });
         json!({
             "requests": self.requests,
             "completed": self.completed,
@@ -141,6 +194,8 @@ impl EngineStats {
             "queued": self.queued,
             "held_conversations": self.held,
             "held_tokens": self.held_tokens,
+            "held_bytes": self.held_bytes,
+            "max_held_bytes": self.max_held_bytes,
             "cache": {
                 "hits": self.cache_hits,
                 "keyed_hits": self.keyed_hits,
@@ -148,6 +203,7 @@ impl EngineStats {
                 "fork_errors": self.fork_errors,
                 "rollbacks": self.rollbacks,
                 "evictions": self.evictions,
+                "byte_evictions": self.byte_evictions,
             },
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,
@@ -179,6 +235,8 @@ impl EngineStats {
                 Some(self.mtp_confidence_sum / self.mtp_steps as f64)
             },
             "prefill_seconds": self.prefill_seconds,
+            "prefill": prefill,
+            "first_token": first_token,
             "pass_seconds": self.pass_seconds,
             "mtp_seconds": self.mtp_seconds,
             "seeds_chosen": self.seeds_chosen,
