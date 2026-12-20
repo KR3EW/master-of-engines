@@ -20,18 +20,7 @@ use crate::trunk::{
 };
 use crate::trunkgen::Epilogue;
 
-/// The small tensors of a dense feed-forward as the kernels read them.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FfnParams {
-    /// `sigmoid(read_logit)` per stream.
-    pub read_factors: Vec<f32>,
-    /// Gain of the input norm, `d`.
-    pub norm_gain: Vec<f32>,
-    /// `1 - max_forget * sigmoid(-retention_logit)` per stream.
-    pub keep: Vec<f32>,
-    /// `2 * sigmoid(write_logit)` per stream.
-    pub write: Vec<f32>,
-}
+pub use moe_twin::trunk::FfnParams;
 
 /// One dense feed-forward sublayer, ready to be turned into stages.
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +154,7 @@ impl DenseFfn {
                     clamp_bits: self.clamp.to_bits(),
                 },
                 epi_pc: [0; 3],
+                epi_pc2: [0; 2],
             },
             counts,
         )?);
@@ -185,6 +175,7 @@ impl DenseFfn {
                     store_update: self.store_update,
                 },
                 epi_pc: [self.write_base, layout.streams_base, layout.streams_stride],
+                epi_pc2: [0; 2],
             },
             counts,
         )?);

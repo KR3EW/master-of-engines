@@ -55,6 +55,32 @@ pub struct Work {
 pub enum Stage {
     /// A kernel over a unit range.
     Work(Work),
+    /// A kernel whose workgroup counts an earlier stage of the same pass
+    /// wrote into `args` (three words at byte `args_offset`): a dispatch
+    /// over work the device decided on. Never split; `work.max_units` is the
+    /// capacity the planner budgets for.
+    Indirect {
+        /// The kernel; its control slot still provides the first unit (0)
+        /// and the live rows.
+        work: Work,
+        /// Buffer holding the workgroup counts.
+        args: BufferId,
+        /// Byte offset of the counts.
+        args_offset: u64,
+    },
+    /// Copies a byte range on the device (trace snapshots of work regions).
+    Copy {
+        /// Source buffer.
+        src: BufferId,
+        /// Source byte offset.
+        src_offset: u64,
+        /// Destination buffer.
+        dst: BufferId,
+        /// Destination byte offset.
+        dst_offset: u64,
+        /// Byte count.
+        bytes: u64,
+    },
     /// Fill a buffer range with a constant (for example clearing a mask).
     Fill {
         /// Target buffer.
@@ -82,6 +108,11 @@ pub enum Planned {
     Barrier,
     /// Fill, copied from the stage.
     Fill {
+        /// Index into the stage list.
+        stage: usize,
+    },
+    /// Copy, copied from the stage (always behind a barrier).
+    Copy {
         /// Index into the stage list.
         stage: usize,
     },
@@ -129,6 +160,44 @@ pub fn plan(stages: &[Stage], budget_s: f64, seconds_per_dispatch: f64) -> Resul
     for (si, stage) in stages.iter().enumerate() {
         match stage {
             Stage::Fill { .. } => cur.push(Planned::Fill { stage: si }),
+            Stage::Copy { .. } => {
+                if !(cur.is_empty() && out.submissions.is_empty()) {
+                    cur.push(Planned::Barrier);
+                }
+                cur.push(Planned::Copy { stage: si });
+            }
+            Stage::Indirect { work: w, .. } => {
+                if w.max_units == 0 {
+                    continue;
+                }
+                let est = f64::from(w.max_units) * w.seconds_per_unit + seconds_per_dispatch;
+                if est > budget_s || w.max_units > MAX_UNITS_PER_DISPATCH {
+                    return Err(Error::Plan(format!(
+                        "`{}` is estimated at {est:.4} s for {} units and cannot be split, above the budget of {budget_s:.3} s",
+                        w.label, w.max_units
+                    )));
+                }
+                if !cur.is_empty() && cur_est + est > budget_s {
+                    out.submissions.push(std::mem::take(&mut cur));
+                    out.est_seconds.push(cur_est);
+                    cur_est = 0.0;
+                }
+                if w.barrier_before && !(cur.is_empty() && out.submissions.is_empty()) {
+                    cur.push(Planned::Barrier);
+                }
+                cur.push(Planned::Dispatch {
+                    stage: si,
+                    slot: out.slots.len() as u32,
+                });
+                out.slots.push(Slot {
+                    first: 0,
+                    cap: w.max_units,
+                    x_groups: w.x_groups,
+                    count_source: w.count_source,
+                    weight_bytes_per_unit: w.weight_bytes_per_unit,
+                });
+                cur_est += est;
+            }
             Stage::Work(w) => {
                 if w.max_units == 0 {
                     continue;
@@ -157,7 +226,13 @@ pub fn plan(stages: &[Stage], budget_s: f64, seconds_per_dispatch: f64) -> Resul
                         out.est_seconds.push(cur_est);
                         cur_est = 0.0;
                     }
-                    if w.barrier_before && first == 0 && !cur.is_empty() {
+                    // A barrier also opens a new submission: submissions on
+                    // one queue are ordered, but their memory effects are
+                    // not visible to each other without one.
+                    if w.barrier_before
+                        && first == 0
+                        && !(cur.is_empty() && out.submissions.is_empty())
+                    {
                         cur.push(Planned::Barrier);
                     }
                     cur.push(Planned::Dispatch {
@@ -273,22 +348,56 @@ impl Program {
                             });
                         }
                     }
+                    Planned::Copy { stage } => {
+                        if let Stage::Copy {
+                            src,
+                            src_offset,
+                            dst,
+                            dst_offset,
+                            bytes,
+                        } = &stages[*stage]
+                        {
+                            cmds.push(Cmd::Copy {
+                                src: *src,
+                                src_offset: *src_offset,
+                                dst: *dst,
+                                dst_offset: *dst_offset,
+                                bytes: *bytes,
+                            });
+                        }
+                    }
                     Planned::Dispatch { stage, slot } => {
-                        if let Stage::Work(w) = &stages[*stage] {
-                            let mut buffers = [ctl; BINDINGS];
-                            buffers[1..].copy_from_slice(&w.buffers);
-                            let mut pc = w.pc;
-                            pc[0] = *slot;
-                            cmds.push(Cmd::Dispatch {
-                                pipeline: w.pipeline,
-                                buffers,
-                                pc,
-                                grid: GridSrc::Indirect {
+                        let (w, grid) = match &stages[*stage] {
+                            Stage::Work(w) => (
+                                w,
+                                GridSrc::Indirect {
                                     buffer: ctl,
                                     offset: u64::from(*slot) * u64::from(SLOT_WORDS) * 4,
                                 },
-                            });
-                        }
+                            ),
+                            Stage::Indirect {
+                                work,
+                                args,
+                                args_offset,
+                            } => (
+                                work,
+                                GridSrc::Indirect {
+                                    buffer: *args,
+                                    offset: *args_offset,
+                                },
+                            ),
+                            _ => continue,
+                        };
+                        let mut buffers = [ctl; BINDINGS];
+                        buffers[1..].copy_from_slice(&w.buffers);
+                        let mut pc = w.pc;
+                        pc[0] = *slot;
+                        cmds.push(Cmd::Dispatch {
+                            pipeline: w.pipeline,
+                            buffers,
+                            pc,
+                            grid,
+                        });
                     }
                 }
             }
@@ -296,7 +405,7 @@ impl Program {
         }
         let mut capacity = Vec::new();
         for s in stages {
-            if let Stage::Work(w) = s {
+            if let Stage::Work(w) | Stage::Indirect { work: w, .. } = s {
                 if capacity.len() <= w.count_source {
                     capacity.resize(w.count_source + 1, 0);
                 }

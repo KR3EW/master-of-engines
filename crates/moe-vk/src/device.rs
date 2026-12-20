@@ -1406,6 +1406,8 @@ impl Gpu {
                         n += 1;
                     }
                     Cmd::Barrier => {
+                        // Later commands may also take their workgroup counts
+                        // from what earlier ones wrote (indirect dispatch).
                         let mb = [vk::MemoryBarrier::default()
                             .src_access_mask(
                                 vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
@@ -1414,7 +1416,8 @@ impl Gpu {
                                 vk::AccessFlags::SHADER_READ
                                     | vk::AccessFlags::SHADER_WRITE
                                     | vk::AccessFlags::TRANSFER_READ
-                                    | vk::AccessFlags::TRANSFER_WRITE,
+                                    | vk::AccessFlags::TRANSFER_WRITE
+                                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
                             )];
                         // SAFETY: recording into our own command buffer.
                         unsafe {
@@ -1423,7 +1426,8 @@ impl Gpu {
                                 vk::PipelineStageFlags::COMPUTE_SHADER
                                     | vk::PipelineStageFlags::TRANSFER,
                                 vk::PipelineStageFlags::COMPUTE_SHADER
-                                    | vk::PipelineStageFlags::TRANSFER,
+                                    | vk::PipelineStageFlags::TRANSFER
+                                    | vk::PipelineStageFlags::DRAW_INDIRECT,
                                 vk::DependencyFlags::empty(),
                                 &mb,
                                 &[],

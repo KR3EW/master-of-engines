@@ -24,7 +24,6 @@
 
 use crate::attn::AttnLayout;
 use crate::kernelgen::header;
-use crate::mathfn_attn::sortable_key;
 
 /// Lanes per workgroup of the indexer kernels. The histogram scan relies on
 /// `LS * 32 == 2048`.
@@ -315,21 +314,7 @@ pub(crate) fn with_scan(src: &str) -> String {
     src.replace("__SCAN__", SCAN)
 }
 
-/// The selection the kernels compute, on the host: the `topk` positions
-/// with the largest scores (lower position first among equal scores), in
-/// ascending order. `-0` counts as `+0`. All positions if there are no more
-/// than `topk`.
-pub fn select_reference(scores: &[f32], topk: usize) -> Vec<u32> {
-    if scores.len() <= topk {
-        return (0..scores.len() as u32).collect();
-    }
-    let mut order: Vec<u32> = (0..scores.len() as u32).collect();
-    let key = |i: u32| sortable_key(scores[i as usize]);
-    order.sort_by(|a, b| key(*b).cmp(&key(*a)).then(a.cmp(b)));
-    order.truncate(topk);
-    order.sort_unstable();
-    order
-}
+pub use moe_twin::attn::select_reference;
 
 /// Bytes of indexer keys one token reads in one attention layer at a
 /// context of `context` tokens (the token itself included), for keys of

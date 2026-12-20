@@ -1,5 +1,5 @@
-//! Routed-expert weights in the engine's storage layout, and the scalar CPU
-//! reference of the expert block.
+//! Routed experts: the block shape, the weights in the engine's storage
+//! layout, and the scalar twin of the expert block.
 //!
 //! Engine layout of one expert record (32-bit words, same size as shipped):
 //!
@@ -13,9 +13,69 @@
 //! (lossless, see `from_record`).
 
 use crate::error::{Error, Result};
-use crate::kernelgen::ExpertShape;
-use crate::pack::tolerance;
-use moe_format::numeric::{e8m0, mxfp4};
+use crate::format::{WeightFormat, tolerance};
+use crate::mathfn;
+use crate::numeric::{e2m1, e8m0, nibbles};
+
+/// Shape of a routed-expert block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExpertShape {
+    /// Latent width `L` (768 in Mistral 5 Nano; multiple of 32).
+    pub latent: u32,
+    /// Expert hidden width (4096; multiple of 32).
+    pub hidden: u32,
+    /// Experts chosen per row (10).
+    pub top_k: u32,
+}
+
+impl ExpertShape {
+    /// Words of one `w1` row record (MXFP4 codes plus E8M0 scales).
+    pub fn w1_row_words(&self) -> u32 {
+        WeightFormat::MXFP4.row_words(self.latent)
+    }
+    /// Word offset of the column-major `w2` codes inside an expert record.
+    pub fn w2_code_offset(&self) -> u32 {
+        self.hidden * self.w1_row_words()
+    }
+    /// Words of one `w2` column (`latent` 4-bit codes).
+    pub fn w2_col_words(&self) -> u32 {
+        self.latent / 8
+    }
+    /// Word offset of the `w2` scales inside an expert record.
+    pub fn w2_scale_offset(&self) -> u32 {
+        self.w2_code_offset() + self.hidden * self.w2_col_words()
+    }
+    /// Words of the scales of one 32-column block of `w2` (one byte per output row).
+    pub fn w2_scale_block_words(&self) -> u32 {
+        self.latent / 4
+    }
+    /// Words of one expert record.
+    pub fn record_words(&self) -> u32 {
+        self.w2_scale_offset() + self.hidden / 32 * self.w2_scale_block_words()
+    }
+    /// Mask words per item (one bit per hidden unit).
+    pub fn mask_words(&self) -> u32 {
+        self.hidden / 32
+    }
+    /// Checks the sizes the kernels support.
+    pub fn check(&self) -> Result<()> {
+        if !self.latent.is_multiple_of(32)
+            || !self.hidden.is_multiple_of(32)
+            || self.latent == 0
+            || self.hidden == 0
+        {
+            return Err(Error::Plan("expert widths must be multiples of 32".into()));
+        }
+        if !(1..=32).contains(&self.top_k) {
+            return Err(Error::Plan("top_k must be in 1..=32".into()));
+        }
+        Ok(())
+    }
+    /// Short form used in kernel keys.
+    pub fn name(&self) -> String {
+        format!("l{}-h{}-k{}", self.latent, self.hidden, self.top_k)
+    }
+}
 
 /// Largest E8M0 scale byte an expert may carry (see `from_shipped`).
 pub const MAX_SCALE_CODE: u8 = 252;
@@ -39,7 +99,7 @@ fn unpack_nibbles(packed: &[u8]) -> Vec<u8> {
     packed
         .iter()
         .flat_map(|b| {
-            let (even, odd) = mxfp4::unpack(*b);
+            let (even, odd) = nibbles(*b);
             [even, odd]
         })
         .collect()
@@ -168,10 +228,108 @@ impl ExpertWeights {
     }
 }
 
-/// The activation of the experts: `max(0, c * tanh(x / c))^2` with `c = 16`.
+/// Writes the engine record of one expert straight from the shipped tensors
+/// (`w1`, `w2` packed two codes per byte, even element in the low nibble,
+/// plus their scale bytes) into `out` (`shape.record_words()` words): the
+/// same words as `ExpertWeights::from_shipped(..)?.record()`, without the
+/// detour over one byte per code. `w1` rows are copied, `w2` is transposed
+/// in tiles of 8 x 8 codes.
+pub fn record_from_shipped(
+    shape: ExpertShape,
+    w1: &[u8],
+    w1_scales: &[u8],
+    w2: &[u8],
+    w2_scales: &[u8],
+    out: &mut [u32],
+) -> Result<()> {
+    let (l, h) = (shape.latent as usize, shape.hidden as usize);
+    if w1.len() != h * l / 2
+        || w2.len() != h * l / 2
+        || w1_scales.len() != h * l / 32
+        || w2_scales.len() != l * h / 32
+        || out.len() != shape.record_words() as usize
+    {
+        return Err(Error::Range(
+            "expert tensors do not match the block shape".into(),
+        ));
+    }
+    if let Some(bad) = w1_scales
+        .iter()
+        .chain(w2_scales)
+        .find(|s| **s > MAX_SCALE_CODE)
+    {
+        return Err(Error::Range(format!(
+            "expert scale byte {bad} is above {MAX_SCALE_CODE}: weights would not be finite in f32"
+        )));
+    }
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    // w1: per row the codes (L/8 words, the shipped bytes) and the scale bytes.
+    let row_words = shape.w1_row_words() as usize;
+    let code_words = l / 8;
+    let sblk = l / 32;
+    for r in 0..h {
+        let rec = &mut out[r * row_words..(r + 1) * row_words];
+        let codes = &w1[r * l / 2..(r + 1) * l / 2];
+        for (k, q) in codes.as_chunks::<4>().0.iter().enumerate() {
+            rec[k] = u32::from_le_bytes(*q);
+        }
+        let scales = &w1_scales[r * sblk..(r + 1) * sblk];
+        for w in rec[code_words..].iter_mut() {
+            *w = 0;
+        }
+        for (k, b) in scales.iter().enumerate() {
+            rec[code_words + k / 4] |= u32::from(*b) << ((k % 4) * 8);
+        }
+    }
+    // w2 codes: column c holds the codes of all L outputs. Tiles of 8
+    // outputs x 8 columns: one word per output row in, one per column out.
+    let base = shape.w2_code_offset() as usize;
+    let col_words = shape.w2_col_words() as usize;
+    let row_bytes = h / 2;
+    for o0 in (0..l).step_by(8) {
+        for c0 in (0..h).step_by(8) {
+            let mut rows = [0u32; 8];
+            for (i, r) in rows.iter_mut().enumerate() {
+                let at = (o0 + i) * row_bytes + c0 / 2;
+                *r = word(&w2[at..at + 4]);
+            }
+            for j in 0..8 {
+                let mut col = 0u32;
+                for (i, r) in rows.iter().enumerate() {
+                    col |= ((r >> (4 * j)) & 15) << (4 * i);
+                }
+                out[base + (c0 + j) * col_words + o0 / 8] = col;
+            }
+        }
+    }
+    // w2 scales: per block of 32 columns one byte per output.
+    let scales = shape.w2_scale_offset() as usize;
+    let sw = shape.w2_scale_block_words() as usize;
+    let blocks = h / 32;
+    for cb in 0..blocks {
+        let blk = &mut out[scales + cb * sw..scales + (cb + 1) * sw];
+        for (q, w) in blk.iter_mut().enumerate() {
+            let mut v = 0u32;
+            for k in 0..4 {
+                let o = q * 4 + k;
+                if o < l {
+                    v |= u32::from(w2_scales[o * blocks + cb]) << (8 * k);
+                }
+            }
+            *w = v;
+        }
+    }
+    Ok(())
+}
+
+/// Clamp `c` of the expert activation the kernels are built for.
+pub const EXPERT_CLAMP: f32 = 16.0;
+
+/// The activation of the experts, `max(0, c * tanh(x / c))^2` with
+/// `c = 16`, with the deterministic functions of [`crate::mathfn`] (what the
+/// up-projection kernel computes).
 pub fn act(x: f32) -> f32 {
-    let v = (16.0 * (f64::from(x) / 16.0).tanh()).max(0.0) as f32;
-    v * v
+    mathfn::act(x, EXPERT_CLAMP, 1.0 / EXPERT_CLAMP)
 }
 
 /// Reference result of an expert block.
@@ -195,11 +353,12 @@ pub struct BlockReference {
 /// Scalar reference of the expert block for `live` rows.
 ///
 /// `x` is `live * latent`; `sel` and `weights` are `live * top_k`. Sums follow
-/// the kernels' order of operations in `f32`. The tolerance propagates three
-/// error sources: summation (see [`tolerance`]), the device's `tanh` (the
-/// Vulkan specification bounds it only loosely; assumed here: `1e-5` absolute
-/// on `16 * tanh`, plus `1e-6` relative) and their growth through the square
-/// and the two following sums.
+/// the kernels' order of operations in `f32`, and the activation is the
+/// deterministic one of the kernel, so on a device that honours `precise`
+/// the values are bit-identical. The tolerance is kept for devices that do
+/// not: it propagates the summation error (see [`tolerance`]), an allowance
+/// of `1e-5` absolute plus `1e-6` relative on `16 * tanh`, and their growth
+/// through the square and the two following sums.
 pub fn block_reference(
     experts: &[ExpertWeights],
     x: &[f32],
@@ -213,8 +372,8 @@ pub fn block_reference(
         shape.hidden as usize,
         shape.top_k as usize,
     );
-    let value: Vec<f32> = (0..16).map(mxfp4::e2m1_to_f32).collect();
-    let scale: Vec<f32> = (0..=255u8).map(e8m0::to_f32).collect();
+    let value: Vec<f32> = (0..16).map(e2m1).collect();
+    let scale: Vec<f32> = (0..=255u8).map(e8m0).collect();
     let mut y = vec![0f32; live * l];
     let mut tol = vec![0f64; live * l];
     let mut ymag = vec![0f64; live * l];
@@ -315,6 +474,35 @@ mod tests {
     }
 
     #[test]
+    fn records_from_the_shipped_bytes_equal_the_plain_reordering() {
+        for (l, h) in [(32usize, 64usize), (96, 160), (64, 32)] {
+            let shape = ExpertShape {
+                latent: l as u32,
+                hidden: h as u32,
+                top_k: 2,
+            };
+            let mut s = 7u32;
+            let mut next = move || {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (s >> 13) as u8
+            };
+            let w1: Vec<u8> = (0..h * l / 2).map(|_| next()).collect();
+            let w2: Vec<u8> = (0..h * l / 2).map(|_| next()).collect();
+            let s1: Vec<u8> = (0..h * l / 32).map(|_| 100 + next() % 40).collect();
+            let s2: Vec<u8> = (0..h * l / 32).map(|_| 100 + next() % 40).collect();
+            let want = ExpertWeights::from_shipped(shape, &w1, &s1, &w2, &s2)
+                .unwrap()
+                .record();
+            let mut got = vec![0xdead_beef; shape.record_words() as usize];
+            record_from_shipped(shape, &w1, &s1, &w2, &s2, &mut got).unwrap();
+            assert_eq!(got, want, "l {l} h {h}");
+            let mut bad = s2.clone();
+            bad[0] = 253;
+            assert!(record_from_shipped(shape, &w1, &s1, &w2, &bad, &mut got).is_err());
+        }
+    }
+
+    #[test]
     fn reordering_the_down_matrix_is_lossless() {
         let shape = ExpertShape {
             latent: 96,
@@ -351,8 +539,8 @@ mod tests {
             assert!(ExpertWeights::from_shipped(shape, &w, &s, &w, &bad).is_err());
         }
         // The largest accepted scale still gives finite weights.
-        assert!((6.0 * e8m0::to_f32(MAX_SCALE_CODE)).is_finite());
-        assert!(!(6.0 * e8m0::to_f32(MAX_SCALE_CODE + 1)).is_finite());
+        assert!((6.0 * e8m0(MAX_SCALE_CODE)).is_finite());
+        assert!(!(6.0 * e8m0(MAX_SCALE_CODE + 1)).is_finite());
         assert!(ExpertWeights::from_shipped(shape, &w[1..], &s, &w, &s).is_err());
     }
 
@@ -374,6 +562,17 @@ mod tests {
             rec.len() * 4,
             t.elapsed().as_secs_f64() * 1e3
         );
+        let pack =
+            |codes: &[u8]| -> Vec<u8> { codes.chunks(2).map(|p| p[0] | (p[1] << 4)).collect() };
+        let (w1, w2) = (pack(&e.w1_codes), pack(&e.w2_codes));
+        let mut out = vec![0u32; rec.len()];
+        let t = std::time::Instant::now();
+        record_from_shipped(shape, &w1, &e.w1_scales, &w2, &e.w2_scales, &mut out).unwrap();
+        eprintln!(
+            "record_from_shipped of the same expert: {:.2} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        assert_eq!(out, rec);
     }
 
     #[test]

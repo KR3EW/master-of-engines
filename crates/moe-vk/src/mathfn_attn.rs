@@ -20,12 +20,12 @@
 use std::fmt::Write as _;
 
 // ---------------------------------------------------------------------------
-// Deterministic f64 logarithm (same formulas as `moe-sample::detmath`).
+// Constants of the deterministic f64 logarithm of `moe-sample::detmath`,
+// written into the GLSL emulation.
 
 const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
 const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
 const SQRT_2: f64 = f64::from_bits(0x3ff6_a09e_667f_3bcd);
-const TWO_POW_MINUS_64: f64 = f64::from_bits(0x3bf0_0000_0000_0000);
 
 const ATANH_COEFF: [f64; 14] = [
     1.0,
@@ -44,45 +44,9 @@ const ATANH_COEFF: [f64; 14] = [
     1.0 / 27.0,
 ];
 
-fn two_atanh(s: f64) -> f64 {
-    let s2 = s * s;
-    let mut p = ATANH_COEFF[13];
-    for c in ATANH_COEFF[..13].iter().rev() {
-        p = p * s2 + c;
-    }
-    2.0 * s * p
-}
-
-/// Natural logarithm for positive, normal `f64`, bit-identical everywhere
-/// (the formula of `moe-sample::detmath::ln`). Returns NaN for negative
-/// input and negative infinity for zero.
-pub fn det_ln(x: f64) -> f64 {
-    if x.is_nan() || x < 0.0 {
-        return f64::NAN;
-    }
-    if x == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if x == f64::INFINITY {
-        return x;
-    }
-    let (x, bias) = if x < f64::MIN_POSITIVE {
-        (x * f64::from_bits(0x4350_0000_0000_0000), 54)
-    } else {
-        (x, 0)
-    };
-    let bits = x.to_bits();
-    let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023 - bias;
-    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
-    if m > SQRT_2 {
-        m *= 0.5;
-        e += 1;
-    }
-    let s = (m - 1.0) / (m + 1.0);
-    let r = two_atanh(s);
-    let e = e as f64;
-    e * LN2_HI + (e * LN2_LO + r)
-}
+/// Natural logarithm for positive, normal `f64`, bit-identical everywhere:
+/// the function of `moe-sample` (one source for host and twin).
+pub use moe_sample::detmath::ln as det_ln;
 
 // ---------------------------------------------------------------------------
 // Keyed noise (the construction of `moe-sample::noise`).
@@ -110,12 +74,17 @@ const fn fmix64(mut z: u64) -> u64 {
 
 /// The two stream keys of one sampling step `(seed, position)`. They are
 /// computed on the host (three mixing rounds) and handed to the kernel.
+///
+/// `moe-sample` keeps these two words private, so their derivation is
+/// repeated here; the noise bits themselves come from `moe-sample`, and the
+/// tests compare the kernel's bits with them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoiseKeys {
     /// Key of the coarse 16 bits.
     pub coarse: u64,
     /// Key of the fine 48 bits.
     pub fine: u64,
+    key: moe_sample::NoiseKey,
 }
 
 impl NoiseKeys {
@@ -125,43 +94,24 @@ impl NoiseKeys {
         NoiseKeys {
             coarse: fmix64(base),
             fine: fmix64(base ^ FINE_TWEAK),
+            key: moe_sample::NoiseKey::new(seed, position),
         }
     }
 
-    /// The 64 noise bits of `token`.
+    /// The 64 noise bits of `token` (from `moe-sample`).
     pub const fn bits(self, token: u32) -> u64 {
-        let word = mix13(
-            self.coarse
-                .wrapping_add(((token >> 2) as u64 + 1).wrapping_mul(GAMMA)),
-        );
-        let coarse = (word >> (16 * (token & 3))) & 0xffff;
-        let fine = mix13(
-            self.fine
-                .wrapping_add((token as u64 + 1).wrapping_mul(GAMMA)),
-        );
-        (coarse << 48) | (fine >> 16)
+        self.key.bits(token)
     }
 
-    /// The Gumbel variate of `token`.
+    /// The Gumbel variate of `token` (from `moe-sample`).
     pub fn gumbel(self, token: u32) -> f64 {
-        gumbel_from_bits(self.bits(token))
+        self.key.gumbel(token)
     }
 }
 
-/// `-ln(-ln((bits + 1/2) / 2^64))` with the deterministic logarithm.
-pub fn gumbel_from_bits(bits: u64) -> f64 {
-    let e = if bits < (1 << 63) {
-        -det_ln((bits as f64 + 0.5) * TWO_POW_MINUS_64)
-    } else {
-        let d = ((!bits) as f64 + 0.5) * TWO_POW_MINUS_64;
-        if d > 0.25 {
-            -det_ln(1.0 - d)
-        } else {
-            two_atanh(d / (2.0 - d))
-        }
-    };
-    -det_ln(e)
-}
+/// `-ln(-ln((bits + 1/2) / 2^64))` with the deterministic logarithm (the
+/// function of `moe-sample`).
+pub use moe_sample::noise::gumbel_from_bits;
 
 /// Mantissa bits of the bound-table key.
 pub const KEY_MANT_BITS: u32 = 7;
@@ -190,15 +140,7 @@ pub const fn gumbel_key(bits: u64) -> u32 {
     }
 }
 
-/// Unsigned key with the order of the scores; `-0` and `+0` get the same key.
-pub fn sortable_key(score: f32) -> u32 {
-    let b = if score == 0.0 { 0 } else { score.to_bits() };
-    if b & 0x8000_0000 != 0 {
-        !b
-    } else {
-        b | 0x8000_0000
-    }
-}
+pub use moe_twin::attn::sortable_key;
 
 fn round_up_f32(v: f64) -> f32 {
     let f = v as f32;

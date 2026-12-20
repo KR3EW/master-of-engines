@@ -616,6 +616,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "moe-twin"
+version = "0.0.0"
+
+[[package]]
 name = "moe-vk"
 version = "0.0.0"
 dependencies = [
@@ -624,6 +628,7 @@ dependencies = [
  "moe-format",
  "moe-ref",
  "moe-sample",
+ "moe-twin",
  "serde_json",
 ]
 

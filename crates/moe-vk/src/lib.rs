@@ -24,13 +24,13 @@
 pub mod arena;
 pub mod attn;
 pub mod attn_selftest;
+pub mod backend;
 pub mod compile;
 pub mod counters;
 pub mod dense;
 pub mod device;
 pub mod error;
 pub mod expert;
-pub mod expert_ref;
 pub mod ffn;
 pub mod gdp;
 pub mod head;
@@ -38,8 +38,9 @@ pub mod indexer;
 pub mod kernelgen;
 pub mod kernels;
 pub mod kvstore;
-pub mod mathfn;
 pub mod mathfn_attn;
+pub mod model;
+pub mod moe_block;
 pub mod mtp;
 pub mod norm;
 pub mod pack;
@@ -47,11 +48,17 @@ pub mod selftest;
 pub mod seq;
 pub mod synth;
 pub mod trunk;
-pub mod trunk_ref;
 pub mod trunk_run;
 pub mod trunk_selftest;
 pub mod trunkgen;
 pub mod tune;
+
+/// Scalar twin of the expert block (see [`moe_twin::expert`]).
+pub use moe_twin::expert as expert_ref;
+/// Deterministic elementary functions (see [`moe_twin::mathfn`]).
+pub use moe_twin::mathfn;
+/// Scalar twin of the trunk kernels (see [`moe_twin::trunk`]).
+pub use moe_twin::trunk as trunk_ref;
 
 pub use arena::{Arena, ArenaPlan, UploadMode};
 pub use counters::{Counters, PassStats};

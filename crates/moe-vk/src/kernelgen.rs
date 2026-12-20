@@ -12,8 +12,8 @@
 //!   lanes interleaved over the blocks of a matrix row with a tree reduction,
 //!   or one lane per matrix row) or `column product` (column-major matrix,
 //!   one lane per eight output elements, optional skipping of zero columns),
-//! * an epilogue (plain store, or squared ReLU with tanh clamp plus a bit mask
-//!   of non-zero results).
+//! * an epilogue (plain store, or squared ReLU with the deterministic tanh
+//!   clamp of `mathfn` plus a bit mask of non-zero results).
 //!
 //! Every kernel is identified by its [`KernelKey`]; the key's text form is
 //! the cache key for SPIR-V and pipelines.
@@ -26,185 +26,7 @@
 use crate::error::{Error, Result};
 use std::fmt::Write as _;
 
-/// How a weight element is coded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Code {
-    /// FP8-E4M3, one byte per element.
-    Fp8,
-    /// Two's-complement integer of the given width (2..=8 bits), packed
-    /// LSB-first into the words of a block.
-    Int(u8),
-    /// MXFP4: sign plus E2M1 magnitude, four bits per element.
-    Mxfp4,
-    /// bfloat16, two elements per word.
-    Bf16,
-}
-
-/// How the scale of a 32-column block is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Scale {
-    /// No scale.
-    None,
-    /// One exponent byte per block: `2^(e - 127)`.
-    E8m0,
-    /// One `f32` per block.
-    F32,
-}
-
-/// Element code plus block scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WeightFormat {
-    /// Element code.
-    pub code: Code,
-    /// Block scale.
-    pub scale: Scale,
-}
-
-impl WeightFormat {
-    /// FP8-E4M3 with a power-of-two block scale (trunk, `exact` tier).
-    pub const FP8: WeightFormat = WeightFormat {
-        code: Code::Fp8,
-        scale: Scale::E8m0,
-    };
-    /// MXFP4 as shipped for the routed experts.
-    pub const MXFP4: WeightFormat = WeightFormat {
-        code: Code::Mxfp4,
-        scale: Scale::E8m0,
-    };
-    /// BF16 as stored.
-    pub const BF16: WeightFormat = WeightFormat {
-        code: Code::Bf16,
-        scale: Scale::None,
-    };
-
-    /// Integer of `bits` bits with an `f32` block scale.
-    pub const fn int(bits: u8) -> WeightFormat {
-        WeightFormat {
-            code: Code::Int(bits),
-            scale: Scale::F32,
-        }
-    }
-
-    /// Bits per element, which is also the number of words per 32-column block.
-    pub fn bits(&self) -> u32 {
-        match self.code {
-            Code::Fp8 => 8,
-            Code::Int(b) => u32::from(b),
-            Code::Mxfp4 => 4,
-            Code::Bf16 => 16,
-        }
-    }
-
-    /// Code words per matrix row.
-    pub fn code_words(&self, cols: u32) -> u32 {
-        cols / 32 * self.bits()
-    }
-
-    /// Scale words per matrix row.
-    pub fn scale_words(&self, cols: u32) -> u32 {
-        match self.scale {
-            Scale::None => 0,
-            Scale::E8m0 => (cols / 32).div_ceil(4),
-            Scale::F32 => cols / 32,
-        }
-    }
-
-    /// Words of one row record: codes followed by the scales of that row.
-    pub fn row_words(&self, cols: u32) -> u32 {
-        self.code_words(cols) + self.scale_words(cols)
-    }
-
-    /// Short name used in kernel keys.
-    pub fn name(&self) -> String {
-        let code = match self.code {
-            Code::Fp8 => "fp8".to_string(),
-            Code::Int(b) => format!("i{b}"),
-            Code::Mxfp4 => "mxfp4".to_string(),
-            Code::Bf16 => "bf16".to_string(),
-        };
-        let scale = match self.scale {
-            Scale::None => "",
-            Scale::E8m0 => "-e8m0",
-            Scale::F32 => "-f32",
-        };
-        format!("{code}{scale}")
-    }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        match self.code {
-            Code::Int(b) if !(2..=8).contains(&b) => {
-                Err(Error::Plan(format!("integer width {b} not in 2..=8")))
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-/// Plan parameters of a row product. These are what the tuner varies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RowPlan {
-    /// Lanes per workgroup (power of two).
-    pub local_size: u32,
-    /// Matrix rows per workgroup (power of two, at most `local_size`). The
-    /// lanes of a group are divided evenly among its rows.
-    pub group_rows: u32,
-    /// Workgroups per unit along x (the tiling of the dispatch grid).
-    pub grid_width: u32,
-    /// Stagger: lane `l` of matrix row `r` starts at block
-    /// `(l + r * stagger) mod lanes_per_row`. Changes which lane reads which
-    /// address, not the summation.
-    pub stagger: u32,
-    /// Blocks a lane loads before it starts multiplying (1..=4).
-    pub ahead: u32,
-}
-
-impl RowPlan {
-    /// Default plan for wide rows: one row per workgroup of 64 lanes.
-    pub const WIDE: RowPlan = RowPlan {
-        local_size: 64,
-        group_rows: 1,
-        grid_width: 16,
-        stagger: 0,
-        ahead: 1,
-    };
-
-    /// Lanes that share one matrix row.
-    pub fn lanes_per_row(&self) -> u32 {
-        self.local_size / self.group_rows
-    }
-
-    /// Matrix rows one unit (one step along y) covers.
-    pub fn rows_per_unit(&self) -> u32 {
-        self.grid_width * self.group_rows
-    }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        let pow2 = |v: u32| v.is_power_of_two();
-        if !pow2(self.local_size) || !(8..=256).contains(&self.local_size) {
-            return Err(Error::Plan(format!(
-                "local_size {} must be a power of two in 8..=256",
-                self.local_size
-            )));
-        }
-        if !pow2(self.group_rows) || self.group_rows > self.local_size {
-            return Err(Error::Plan(format!(
-                "group_rows {} must be a power of two up to local_size",
-                self.group_rows
-            )));
-        }
-        if self.grid_width == 0 || !(1..=4).contains(&self.ahead) {
-            return Err(Error::Plan("grid_width >= 1 and ahead in 1..=4".into()));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn name(&self) -> String {
-        format!(
-            "ls{}-gr{}-gw{}-st{}-ah{}",
-            self.local_size, self.group_rows, self.grid_width, self.stagger, self.ahead
-        )
-    }
-}
+pub use moe_twin::format::{Code, RowPlan, Scale, WeightFormat};
 
 /// Dense product `y = W x` for up to `rows` activation rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -221,63 +43,7 @@ pub struct DenseKey {
     pub strict: bool,
 }
 
-/// Shape of a routed-expert block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ExpertShape {
-    /// Latent width `L` (768 in Mistral 5 Nano; multiple of 32).
-    pub latent: u32,
-    /// Expert hidden width (4096; multiple of 32).
-    pub hidden: u32,
-    /// Experts chosen per row (10).
-    pub top_k: u32,
-}
-
-impl ExpertShape {
-    /// Words of one `w1` row record (MXFP4 codes plus E8M0 scales).
-    pub fn w1_row_words(&self) -> u32 {
-        WeightFormat::MXFP4.row_words(self.latent)
-    }
-    /// Word offset of the column-major `w2` codes inside an expert record.
-    pub fn w2_code_offset(&self) -> u32 {
-        self.hidden * self.w1_row_words()
-    }
-    /// Words of one `w2` column (`latent` 4-bit codes).
-    pub fn w2_col_words(&self) -> u32 {
-        self.latent / 8
-    }
-    /// Word offset of the `w2` scales inside an expert record.
-    pub fn w2_scale_offset(&self) -> u32 {
-        self.w2_code_offset() + self.hidden * self.w2_col_words()
-    }
-    /// Words of the scales of one 32-column block of `w2` (one byte per output row).
-    pub fn w2_scale_block_words(&self) -> u32 {
-        self.latent / 4
-    }
-    /// Words of one expert record.
-    pub fn record_words(&self) -> u32 {
-        self.w2_scale_offset() + self.hidden / 32 * self.w2_scale_block_words()
-    }
-    /// Mask words per item (one bit per hidden unit).
-    pub fn mask_words(&self) -> u32 {
-        self.hidden / 32
-    }
-    fn check(&self) -> Result<()> {
-        if !self.latent.is_multiple_of(32)
-            || !self.hidden.is_multiple_of(32)
-            || self.latent == 0
-            || self.hidden == 0
-        {
-            return Err(Error::Plan("expert widths must be multiples of 32".into()));
-        }
-        if !(1..=32).contains(&self.top_k) {
-            return Err(Error::Plan("top_k must be in 1..=32".into()));
-        }
-        Ok(())
-    }
-    fn name(&self) -> String {
-        format!("l{}-h{}-k{}", self.latent, self.hidden, self.top_k)
-    }
-}
+pub use moe_twin::expert::ExpertShape;
 
 /// Words of one item record in the item table of the expert kernels:
 /// record offset, row count, first slot, spare, then up to eight row indices.
@@ -656,11 +422,26 @@ fn row_product(
         def(&mut s, "MROWS", e.hidden);
         def(&mut s, "MASK_WORDS", e.mask_words());
         def(&mut s, "ITEM_WORDS", ITEM_WORDS);
-        s.push_str("#define CLAMP 16.0\n");
     }
     s.push_str(ROW_PRODUCT_BUFFERS);
     s.push_str(DECODE_FUNCTIONS);
     s.push_str(&decoder(format));
+    if expert.is_some() {
+        // The activation with the deterministic tanh, so that the device
+        // returns the bits of the scalar twin.
+        let clamp = moe_twin::expert::EXPERT_CLAMP;
+        let _ = writeln!(
+            s,
+            "#define M_CLAMP uintBitsToFloat(0x{:08x}u)",
+            clamp.to_bits()
+        );
+        let _ = writeln!(
+            s,
+            "#define M_INV_CLAMP uintBitsToFloat(0x{:08x}u)",
+            (1.0 / clamp).to_bits()
+        );
+        s.push_str(&crate::mathfn::glsl());
+    }
     s.push_str(ROW_PRODUCT_BODY);
     s
 }
@@ -765,12 +546,12 @@ void main() {
     if (!live) return;
 #endif
 #if ITEMS == 1
-    // act(x) = max(0, c * tanh(x / c))^2, and one mask bit per hidden unit
-    // that is non-zero in any live row of the item.
+    // act(x) = max(0, c * tanh(x / c))^2 with the deterministic tanh, and
+    // one mask bit per hidden unit that is non-zero in any live row of the
+    // item.
     bool nz = false;
     for (uint n = 0u; n < R; n++) {
-        float v = max(0.0, CLAMP * tanh(acc[n] / CLAMP));
-        float h = v * v;
+        float h = det_act(acc[n]);
         if (n < m) {
             Y.y[pc.p[6] + (slot + n) * MROWS + row] = h;
             nz = nz || (h != 0.0);
@@ -837,7 +618,8 @@ void main() {
             PREC vec4 vlo = mxfp4_x4(w) * sclo;
             PREC vec4 vhi = mxfp4_x4(w >> 16u) * schi;
             for (uint n = 0u; n < R; n++) {
-                float h = H.h[hb[n] + c];
+                // The scalar is widened before it multiplies a vector.
+                vec4 h = vec4(H.h[hb[n] + c]);
                 PREC vec4 plo = h * vlo;
                 PREC vec4 phi = h * vhi;
                 lo[n] += plo;

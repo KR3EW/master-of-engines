@@ -1,9 +1,13 @@
 # moe-vk
 
-Vulkan compute foundation of the MoE engine: device and capability check,
-memory arenas, pre-recorded command sequences, a kernel generator, and the
-first verified kernels (dense product, routed-expert block with and without
-skipping of zero columns) for 1 to 8 rows per pass.
+Vulkan backend of the MoE engine: device and capability check, memory
+arenas, pre-recorded command sequences, a kernel generator, every kernel of
+the forward pass, and `VkBackend`, the whole forward pass on the device as an
+implementation of the backend interface of `moe-core`.
+
+The scalar twins of the kernels (the same operations in the same order on
+the CPU) and the deterministic elementary functions live in the crate
+`moe-twin`, which depends on nothing but `std`.
 
 Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
 (lavapipe) and on MoltenVK.
@@ -18,11 +22,11 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
 | `kernelgen` | GLSL kernels assembled from format decoders, product skeletons and plan parameters; one key per kernel |
 | `compile`, `kernels` | GLSL to SPIR-V through `glslc` at run time, cached in memory and on disk; pipelines cached by key |
 | `dense`, `expert` | host side of the kernels |
-| `pack`, `expert_ref` | storage layouts and scalar CPU references (element decoding by `moe-format`) |
+| `pack`, `expert_ref` | storage layouts and scalar references (re-exported from `moe-twin`) |
 | `tune` | grid search over plan parameters, persistent store keyed by device, driver, power mode and kernel form |
 | `selftest`, `synth` | self test against the references, short measurements, synthetic data |
 | `counters` | weight bytes read, dispatches, submissions and their durations |
-| `mathfn` | deterministic `exp`, `tanh`, `sigmoid`, `softplus`, reciprocal and reciprocal square root: one sequence of operations as a GLSL block and as Rust, bit-equal on the device |
+| `mathfn` | deterministic `exp`, `tanh`, `sigmoid`, `softplus`, reciprocal and reciprocal square root: one sequence of operations as a GLSL block and as Rust, bit-equal on the device (re-exported from `moe-twin`) |
 | `trunkgen` | kernels of the dense trunk: stream read with RMSNorm, product with an epilogue (convolution with window, activation, stream write), GDP state step |
 | `trunk`, `norm`, `gdp`, `ffn` | host side of the trunk: work buffer, parameters and row table, stages per sublayer, state slots of the rows (private until committed) |
 | `trunk_run`, `trunk_ref`, `trunk_selftest` | a run of trunk sublayers as one recorded program, its scalar twin, self test and measurement |
@@ -32,6 +36,9 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
 | `mtp` | the MTP draft block: one step per draft depth, draft tokens with confidence |
 | `mathfn_attn` | keyed noise and binary64 arithmetic emulated with 32-bit integers (GLSL block and Rust), bound tables for the noise |
 | `attn_selftest` | self test and short measurement of the attention sublayer and the head |
+| `moe_block` | mixture-of-experts sublayer with the router on the device: paired stream read, `[gate; down]` product, router (keys, best experts, weights, item table, dispatch counts), shared expert, routed experts by indirect dispatch, mix with latent norm, up-projection plus shared expert with the stream write |
+| `model` | loading a checkpoint into the arena: dense tensors per precision class (`exact`, bfloat16 as stored, `fast`), experts reordered on all cores |
+| `backend` | `VkBackend`: the pass as one recorded program per row stage (commit of the previous pass, embedding, blocks, final read, head, MTP block), state of the rows, checkpoints, export and import, MTP drafts, counters |
 
 ## Rules built in
 
@@ -47,6 +54,42 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
   summation parameters only. A row gives the same bits alone and in any
   bundle; the zero-skipping down-projection gives the same bits as the dense
   one.
+
+## Rules for kernel authors
+
+* A kernel whose bits are promised (bit-equal to its twin in `moe-twin`,
+  except for the sign of a zero and subnormal numbers) uses no division, no
+  square root and no built-in elementary function of the driver; it takes
+  them from `mathfn`.
+* A scalar that multiplies a vector is widened first (`vec4(s) * v`): the
+  vector-times-scalar operation is not kept apart from a following addition
+  on every translation path, even in a `precise` variable.
+* `local_size` and the rows per workgroup of a kernel are part of its order
+  of summation and fixed per kernel; a tuner may vary only parameters that
+  change no bit (grid width, stagger, read-ahead).
+* Every kernel has a twin in `moe-twin` and a test that compares them bit
+  for bit.
+
+## The whole pass
+
+`VkBackend` cuts the rows of a call of `forward` into sub-passes of up to
+eight rows. A sub-pass replays one recorded program for its row stage, in
+one submission when it fits the time budget:
+
+```text
+commit copies of the previous pass (one dispatch per pool buffer and store)
+embedding
+per block: [paired read, router logits, router]        (mixture of experts)
+           mixer (GDP: 3 or 4 dispatches; attention)
+           feed-forward (dense: 3; mixture of experts: 6)
+final read, head (logits and/or the draw on the device), MTP block
+```
+
+The host writes the tokens and the row table and reads the results the
+interface asks for: hidden states, logits of the rows that want them, or
+token and confidence of a draw (`forward_draw`). Router choices, indexer
+selection and commits stay on the device. A draft step of the MTP block is
+one submission.
 
 ## Dense trunk
 
@@ -105,8 +148,9 @@ To run them:
 * Debian/Ubuntu: `apt-get install glslc libvulkan1 mesa-vulkan-drivers`
   (the last one provides lavapipe, a software device)
 
-The golden tests of the trunk (`tests/gdp_golden.rs`) also need
-`MOE_TINY_MODEL_DIR`, the directory of the public tiny checkpoint.
+The golden tests (`tests/gdp_golden.rs`, `tests/backend_golden.rs` and the
+other `backend_*` tests) also need `MOE_TINY_MODEL_DIR`, the directory of
+the public tiny checkpoint.
 
 Environment: `MOE_VULKAN_LIB` (path of the loader library), `MOE_VK_DEVICE`
 (device index), `GLSLC` (compiler program), `MOE_VK_CACHE_DIR` (SPIR-V cache
@@ -121,7 +165,15 @@ cargo run --release -p moe-vk --example vk_selftest -- \
     --zero-share 0.88 --tune --tune-store tune.json --cache-dir /path/to/cache
 ```
 
-The program prints the capability check list, checks every kernel against
+A model directory with one command (prompt, generation with the draw on
+the device, optional comparison with the reference backend):
+
+```sh
+cargo run --release -p moe-vk --example vk_generate -- /path/to/model \
+    --prompt 64 --gen 32 --mtp --compare-ref --cache-dir /path/to/cache --out run.json
+```
+
+The self-test program prints the capability check list, checks every kernel against
 the CPU reference, then measures weight gigabytes per second per kernel and
 row stage. The report is JSON and contains no host names or paths.
 Exit code 0: all checks passed; 1: a check failed or a safety stop; 2: no

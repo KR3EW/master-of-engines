@@ -1,13 +1,299 @@
-//! Scalar CPU twin of the trunk kernels: the same operations in the same
-//! order, in `f32`, with the functions of [`crate::mathfn`]. On a device
-//! that computes additions and multiplications as IEEE-754 without
+//! The dense trunk: shapes and host data of the GDP mixer and the dense
+//! feed-forward, and the scalar twin of their kernels (the same operations
+//! in the same order, in `f32`, with the functions of [`crate::mathfn`]). On
+//! a device that computes additions and multiplications as IEEE-754 without
 //! contraction, the kernels return exactly these bits.
 
-use crate::gdp::{GdpLayerData, GdpParams, GdpShape};
-use crate::mathfn::{act, exp, rsqrt, sigmoid, silu, softplus};
-use crate::pack::dense_reference;
-use crate::trunk_run::{FfnHost, GdpHost, HostSublayer, TrunkModel};
-use crate::trunkgen::{GDP_KEY_EPS, GdpStateKey, READ_LS};
+use crate::error::{Error, Result};
+use crate::format::{PackedMatrix, RowPlan, dense_reference};
+use crate::mathfn::{self, act, exp, rsqrt, sigmoid, silu, softplus};
+
+/// Lanes of the stream read kernel and of its reduction (fixed: part of the
+/// summation order).
+pub const READ_LS: u32 = 64;
+/// Epsilon of the key and query normalisation of the GDP mixer.
+pub const GDP_KEY_EPS: f32 = 1e-6;
+
+/// Lanes per workgroup of the GDP state kernel: one per row of a head's state
+/// matrix, at least 8 (part of the summation order of its reductions).
+pub fn gdp_state_local_size(value_dim: u32) -> u32 {
+    value_dim.next_power_of_two().max(8)
+}
+
+/// Sizes of the GDP mixers of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GdpShape {
+    /// Heads `H`.
+    pub heads: u32,
+    /// Key and query width per head `Dk`.
+    pub key_dim: u32,
+    /// Value width per head `Dv`.
+    pub value_dim: u32,
+    /// Householder steps per token `J`.
+    pub steps: u32,
+    /// Convolution kernel size `K`.
+    pub taps: u32,
+}
+
+impl GdpShape {
+    /// Mistral 5 Nano.
+    pub const NANO: GdpShape = GdpShape {
+        heads: 24,
+        key_dim: 128,
+        value_dim: 64,
+        steps: 3,
+        taps: 4,
+    };
+
+    /// Length of the query projection, `H * Dk`.
+    pub fn q_len(&self) -> u32 {
+        self.heads * self.key_dim
+    }
+    /// Length of the key projection, `H * J * Dk`.
+    pub fn k_len(&self) -> u32 {
+        self.heads * self.steps * self.key_dim
+    }
+    /// Length of the value projection, `H * J * Dv`.
+    pub fn v_len(&self) -> u32 {
+        self.heads * self.steps * self.value_dim
+    }
+    /// Convolution channels `C`.
+    pub fn channels(&self) -> u32 {
+        self.q_len() + self.k_len() + self.v_len()
+    }
+    /// Length of the read-out, `H * Dv`.
+    pub fn gate_len(&self) -> u32 {
+        self.heads * self.value_dim
+    }
+    /// Rows of the stacked input projection
+    /// `[wq | wk | wv | wo_gate | w_decay | w_beta]`.
+    pub fn proj_rows(&self) -> u32 {
+        self.channels() + self.gate_len() + self.heads + self.heads * self.steps
+    }
+    /// Values of the state matrices of one layer.
+    pub fn z_len(&self) -> u32 {
+        self.heads * self.value_dim * self.key_dim
+    }
+    /// Values of the convolution window of one layer.
+    pub fn window_len(&self) -> u32 {
+        self.channels() * (self.taps - 1)
+    }
+    /// Words one layer occupies in a slot (both parts padded to 4 words).
+    pub fn layer_words(&self) -> u32 {
+        self.z_len().next_multiple_of(4) + self.window_len().next_multiple_of(4)
+    }
+
+    /// Checks the sizes the kernels support.
+    pub fn check(&self) -> Result<()> {
+        let ok = self.heads > 0
+            && self.key_dim > 0
+            && self.key_dim.is_multiple_of(4)
+            && self.value_dim > 0
+            && self.value_dim.is_multiple_of(4)
+            && self.value_dim <= 256
+            && (1..=8).contains(&self.steps)
+            && (2..=8).contains(&self.taps);
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Plan(format!("unsupported GDP shape {self:?}")))
+        }
+    }
+}
+
+/// The small tensors of one GDP mixer as the kernels read them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GdpParams {
+    /// `sigmoid(read_logit)` per stream.
+    pub read_factors: Vec<f32>,
+    /// Gain of the input norm, `d`.
+    pub norm_gain: Vec<f32>,
+    /// Convolution taps `[C, K]`, rows in channel order `q | k | v`, oldest
+    /// tap first (the stored order).
+    pub taps: Vec<f32>,
+    /// `-exp(A_log)` per head.
+    pub neg_exp_a: Vec<f32>,
+    /// `dt_bias` per head.
+    pub dt_bias: Vec<f32>,
+    /// `o_norm` gain, `H * Dv`.
+    pub out_gain: Vec<f32>,
+    /// `1 - max_forget * sigmoid(-retention_logit)` per stream.
+    pub keep: Vec<f32>,
+    /// `2 * sigmoid(write_logit)` per stream.
+    pub write: Vec<f32>,
+}
+
+/// The stream factors of a connection from its logits, computed with the
+/// deterministic functions: `(read, write, keep)`.
+pub fn stream_factors(
+    read_logit: &[f32],
+    write_logit: &[f32],
+    retention_logit: &[f32],
+    max_forget: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    (
+        read_logit.iter().map(|r| mathfn::sigmoid(*r)).collect(),
+        write_logit
+            .iter()
+            .map(|w| 2.0 * mathfn::sigmoid(*w))
+            .collect(),
+        retention_logit
+            .iter()
+            .map(|k| 1.0 - max_forget * mathfn::sigmoid(-*k))
+            .collect(),
+    )
+}
+
+/// `-exp(A_log)` per head, computed with the deterministic `exp`.
+pub fn neg_exp(a_log: &[f32]) -> Vec<f32> {
+    a_log.iter().map(|a| -mathfn::exp(*a)).collect()
+}
+
+/// State of one GDP layer in the layout of the model specification: `z` is
+/// `[H, Dv, Dk]`, `window` is `[K - 1, C]` with the oldest row first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GdpLayerData {
+    /// The state matrices.
+    pub z: Vec<f32>,
+    /// The convolution window.
+    pub window: Vec<f32>,
+}
+
+impl GdpLayerData {
+    /// The state before the first token: all zeros.
+    pub fn zero(shape: &GdpShape) -> GdpLayerData {
+        GdpLayerData {
+            z: vec![0.0; shape.z_len() as usize],
+            window: vec![0.0; shape.window_len() as usize],
+        }
+    }
+}
+
+/// The small tensors of a dense feed-forward as the kernels read them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FfnParams {
+    /// `sigmoid(read_logit)` per stream.
+    pub read_factors: Vec<f32>,
+    /// Gain of the input norm, `d`.
+    pub norm_gain: Vec<f32>,
+    /// `1 - max_forget * sigmoid(-retention_logit)` per stream.
+    pub keep: Vec<f32>,
+    /// `2 * sigmoid(write_logit)` per stream.
+    pub write: Vec<f32>,
+}
+
+/// Host data of a GDP mixer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GdpHost {
+    /// `[wq | wk | wv | wo_gate | w_decay | w_beta]` stacked along the rows.
+    pub proj: PackedMatrix,
+    /// `wo`.
+    pub wo: PackedMatrix,
+    /// The small tensors.
+    pub params: GdpParams,
+}
+
+/// Host data of a dense feed-forward.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FfnHost {
+    /// `w1`.
+    pub w1: PackedMatrix,
+    /// `w2`.
+    pub w2: PackedMatrix,
+    /// The small tensors.
+    pub params: FfnParams,
+}
+
+/// Host data of one sublayer.
+// A model holds a few dozen of these; boxing would only add an indirection.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostSublayer {
+    /// GDP mixer.
+    Gdp(GdpHost),
+    /// Dense feed-forward.
+    Dense(FfnHost),
+}
+
+/// Plan parameters per kind of matrix. `local_size` and `group_rows` are
+/// part of the summation order and therefore fixed per kernel; grid width,
+/// stagger and read-ahead change no bit and are what a tuner may vary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrunkPlans {
+    /// Matrices with `d` columns: GDP input projections and `w1`.
+    pub input: RowPlan,
+    /// GDP output projection (`H * Dv` columns).
+    pub wo: RowPlan,
+    /// `w2` of the dense feed-forward (`F` columns).
+    pub w2: RowPlan,
+}
+
+impl Default for TrunkPlans {
+    fn default() -> Self {
+        TrunkPlans {
+            input: RowPlan::WIDE,
+            wo: RowPlan {
+                local_size: 64,
+                group_rows: 2,
+                grid_width: 8,
+                stagger: 0,
+                ahead: 1,
+            },
+            w2: RowPlan::WIDE,
+        }
+    }
+}
+
+/// Host data of a run of trunk sublayers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrunkModel {
+    /// Model width `d`.
+    pub d: u32,
+    /// Residual streams `S`.
+    pub streams: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Activation clamp of the feed-forward.
+    pub clamp: f32,
+    /// Sizes of the GDP mixers, if there are any.
+    pub gdp: Option<GdpShape>,
+    /// The sublayers in order.
+    pub sublayers: Vec<HostSublayer>,
+    /// Plan parameters.
+    pub plans: TrunkPlans,
+}
+
+impl TrunkModel {
+    /// Number of GDP mixers.
+    pub fn gdp_layers(&self) -> u32 {
+        self.sublayers
+            .iter()
+            .filter(|s| matches!(s, HostSublayer::Gdp(_)))
+            .count() as u32
+    }
+
+    /// Widest inner feed-forward width (0 without a feed-forward).
+    pub fn max_hidden(&self) -> u32 {
+        self.sublayers
+            .iter()
+            .map(|s| match s {
+                HostSublayer::Dense(f) => f.w1.rows,
+                HostSublayer::Gdp(_) => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The state of a new conversation: zeros for every GDP mixer.
+    pub fn zero_state(&self) -> Vec<GdpLayerData> {
+        match &self.gdp {
+            Some(shape) => (0..self.gdp_layers())
+                .map(|_| GdpLayerData::zero(shape))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+}
 
 /// Reduces per-lane partial sums the way the kernels do: lane `l` adds lane
 /// `l + s` for `s = n/2, n/4, ..., 1`. `part.len()` is a power of two.
@@ -93,15 +379,7 @@ pub fn gdp_state_ref(
         shape.value_dim as usize,
         shape.steps as usize,
     );
-    let ls = GdpStateKey {
-        heads: shape.heads,
-        key_dim: shape.key_dim,
-        value_dim: shape.value_dim,
-        steps: shape.steps,
-        eps_bits: 0,
-        rows: 1,
-    }
-    .local_size() as usize;
+    let ls = gdp_state_local_size(shape.value_dim) as usize;
     let c = shape.channels() as usize;
     let off_k = heads * dk;
     let off_v = heads * dk * (1 + nj);

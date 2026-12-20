@@ -10,13 +10,14 @@ publish = false
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
+moe-core = { path = "../moe-core" }
 moe-format = { path = "../moe-format" }
+moe-sample = { path = "../moe-sample" }
+moe-twin = { path = "../moe-twin" }
 serde_json = "1"
 
 [dev-dependencies]
-moe-core = { path = "../moe-core" }
 moe-ref = { path = "../moe-ref" }
-moe-sample = { path = "../moe-sample" }
 
 [lints]
 workspace = true

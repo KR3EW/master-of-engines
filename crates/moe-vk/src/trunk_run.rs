@@ -11,8 +11,8 @@ use crate::arena::{Arena, ArenaPlan, UploadMode};
 use crate::counters::PassStats;
 use crate::device::{BufferId, Gpu, RunMode};
 use crate::error::{Error, Result};
-use crate::ffn::{DenseFfn, FfnParams};
-use crate::gdp::{GdpLayerData, GdpMixer, GdpParams, GdpRows, GdpShape, GdpStatePool, PassRow};
+use crate::ffn::DenseFfn;
+use crate::gdp::{GdpMixer, GdpRows, GdpStatePool, PassRow};
 use crate::kernelgen::RowPlan;
 use crate::kernels::{CostModel, Kernels};
 use crate::pack::PackedMatrix;
@@ -22,118 +22,7 @@ use crate::trunk::{
     WorkLayout,
 };
 
-/// Host data of a GDP mixer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GdpHost {
-    /// `[wq | wk | wv | wo_gate | w_decay | w_beta]` stacked along the rows.
-    pub proj: PackedMatrix,
-    /// `wo`.
-    pub wo: PackedMatrix,
-    /// The small tensors.
-    pub params: GdpParams,
-}
-
-/// Host data of a dense feed-forward.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FfnHost {
-    /// `w1`.
-    pub w1: PackedMatrix,
-    /// `w2`.
-    pub w2: PackedMatrix,
-    /// The small tensors.
-    pub params: FfnParams,
-}
-
-/// Host data of one sublayer.
-// A model holds a few dozen of these; boxing would only add an indirection.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
-pub enum HostSublayer {
-    /// GDP mixer.
-    Gdp(GdpHost),
-    /// Dense feed-forward.
-    Dense(FfnHost),
-}
-
-/// Plan parameters per kind of matrix. `local_size` and `group_rows` are
-/// part of the summation order and therefore fixed per kernel; grid width,
-/// stagger and read-ahead change no bit and are what a tuner may vary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrunkPlans {
-    /// Matrices with `d` columns: GDP input projections and `w1`.
-    pub input: RowPlan,
-    /// GDP output projection (`H * Dv` columns).
-    pub wo: RowPlan,
-    /// `w2` of the dense feed-forward (`F` columns).
-    pub w2: RowPlan,
-}
-
-impl Default for TrunkPlans {
-    fn default() -> Self {
-        TrunkPlans {
-            input: RowPlan::WIDE,
-            wo: RowPlan {
-                local_size: 64,
-                group_rows: 2,
-                grid_width: 8,
-                stagger: 0,
-                ahead: 1,
-            },
-            w2: RowPlan::WIDE,
-        }
-    }
-}
-
-/// Host data of a run of trunk sublayers.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrunkModel {
-    /// Model width `d`.
-    pub d: u32,
-    /// Residual streams `S`.
-    pub streams: u32,
-    /// RMSNorm epsilon.
-    pub eps: f32,
-    /// Activation clamp of the feed-forward.
-    pub clamp: f32,
-    /// Sizes of the GDP mixers, if there are any.
-    pub gdp: Option<GdpShape>,
-    /// The sublayers in order.
-    pub sublayers: Vec<HostSublayer>,
-    /// Plan parameters.
-    pub plans: TrunkPlans,
-}
-
-impl TrunkModel {
-    /// Number of GDP mixers.
-    pub fn gdp_layers(&self) -> u32 {
-        self.sublayers
-            .iter()
-            .filter(|s| matches!(s, HostSublayer::Gdp(_)))
-            .count() as u32
-    }
-
-    /// Widest inner feed-forward width (0 without a feed-forward).
-    pub fn max_hidden(&self) -> u32 {
-        self.sublayers
-            .iter()
-            .map(|s| match s {
-                HostSublayer::Dense(f) => f.w1.rows,
-                HostSublayer::Gdp(_) => 0,
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The state of a new conversation: zeros for every GDP mixer.
-    pub fn zero_state(&self) -> Vec<GdpLayerData> {
-        match &self.gdp {
-            Some(shape) => (0..self.gdp_layers())
-                .map(|_| GdpLayerData::zero(shape))
-                .collect(),
-            None => Vec::new(),
-        }
-    }
-}
+pub use moe_twin::trunk::{FfnHost, GdpHost, HostSublayer, TrunkModel, TrunkPlans};
 
 /// How a [`Trunk`] is built.
 #[derive(Debug, Clone, Copy, PartialEq)]

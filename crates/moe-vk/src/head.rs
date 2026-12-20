@@ -48,7 +48,7 @@ use std::collections::BTreeSet;
 /// Lanes per workgroup of the head kernels.
 pub const HEAD_LS: u32 = 64;
 /// Lanes that share one matrix row (fixed: part of the summation order).
-pub const HEAD_LPR: u32 = 8;
+pub const HEAD_LPR: u32 = moe_twin::head::LANES_PER_ROW;
 /// Workgroups per unit of the full product.
 const HEAD_GW: u32 = 16;
 /// Tokens per group of the scan kernels (64 lanes of 64 tokens).
@@ -868,73 +868,7 @@ pub fn probe(gpu: &mut Gpu, kernels: &mut Kernels, records: &[u32]) -> Result<Ve
     out
 }
 
-/// A matrix of bfloat16 values decoded to `f32` (row-major).
-fn decode_bf16(m: &PackedMatrix) -> Result<Vec<f32>> {
-    if m.format != WeightFormat::BF16 {
-        return Err(Error::Range("head: the exact matrix must be BF16".into()));
-    }
-    let (rows, cols) = (m.rows as usize, m.cols as usize);
-    let rw = m.format.row_words(m.cols) as usize;
-    let mut out = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        let rec = &m.words[r * rw..(r + 1) * rw];
-        for c in 0..cols {
-            let w = rec[c / 2];
-            out.push(f32::from_bits(((w >> (16 * (c % 2))) & 0xffff) << 16));
-        }
-    }
-    Ok(out)
-}
-
-/// Host twin of the logit kernel: the output matrix decoded once, logits in
-/// the kernel's order of summation.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HeadRef {
-    values: Vec<f32>,
-    rows: usize,
-    cols: usize,
-}
-
-impl HeadRef {
-    /// Decodes a BF16 matrix.
-    pub fn new(m: &PackedMatrix) -> Result<HeadRef> {
-        Ok(HeadRef {
-            values: decode_bf16(m)?,
-            rows: m.rows as usize,
-            cols: m.cols as usize,
-        })
-    }
-
-    /// The logit of one token.
-    pub fn logit(&self, token: usize, h: &[f32]) -> f32 {
-        let w = &self.values[token * self.cols..(token + 1) * self.cols];
-        let lpr = HEAD_LPR as usize;
-        let mut lanes = [0f32; HEAD_LPR as usize];
-        for k in 0..self.cols / 32 {
-            let mut t = [0f32; 4];
-            for j in 0..8 {
-                for (i, ti) in t.iter_mut().enumerate() {
-                    let c = k * 32 + j * 4 + i;
-                    *ti += w[c] * h[c];
-                }
-            }
-            lanes[k % lpr] += 1.0 * ((t[0] + t[1]) + (t[2] + t[3]));
-        }
-        let mut s = lpr / 2;
-        while s > 0 {
-            for i in 0..s {
-                lanes[i] += lanes[i + s];
-            }
-            s /= 2;
-        }
-        lanes[0]
-    }
-
-    /// All logits of one hidden state.
-    pub fn logits(&self, h: &[f32]) -> Vec<f32> {
-        (0..self.rows).map(|t| self.logit(t, h)).collect()
-    }
-}
+pub use moe_twin::head::{HeadRef, decode_bf16};
 
 /// The low-resolution copy of the output matrix with its error terms.
 #[derive(Debug, Clone, PartialEq)]
@@ -1150,6 +1084,7 @@ pub struct Head {
     tab: BufferId,
     p_logits: Program,
     p_full: Program,
+    full_stages: Vec<Stage>,
     p_pre: Option<Program>,
     p_short: Program,
     dense: Vec<(usize, u32)>,
@@ -1377,6 +1312,7 @@ impl Head {
             full.push(scan(p_cand, log, 1, SRC_SCAN));
             full.push(resolve(0, 0, 1));
             let p_full = Program::build(gpu, &full, cost.seconds_per_dispatch)?;
+            let full_stages = full.clone();
             let mut short = Vec::new();
             list(&mut short);
             short.push(resolve(1, 1, 0));
@@ -1429,6 +1365,7 @@ impl Head {
                 tab,
                 p_logits,
                 p_full,
+                full_stages,
                 p_pre,
                 p_short,
                 dense,
@@ -1444,6 +1381,58 @@ impl Head {
             }
         }
         result
+    }
+
+    /// The stages of the full method (exact logits of every row, then the
+    /// draw), with local count sources `0..sources`, for a program that
+    /// runs the head behind other stages; see [`Head::pass_counts`].
+    pub fn pass_stages(&self) -> (Vec<Stage>, usize) {
+        (self.full_stages.clone(), self.sources)
+    }
+
+    /// Live units per local source for a pass of [`Head::pass_stages`]:
+    /// nothing, the logits only, or logits and a draw per row (`specs`, one
+    /// per live row; the parameters are written to the device here).
+    pub fn pass_counts(
+        &self,
+        gpu: &mut Gpu,
+        live: u32,
+        logits: bool,
+        specs: Option<&[SampleSpec]>,
+    ) -> Result<Vec<u32>> {
+        match specs {
+            Some(specs) => {
+                self.check_live(live)?;
+                if specs.len() != live as usize {
+                    return Err(Error::Range("head: one draw per live row".into()));
+                }
+                let l = self.layout;
+                let mut words = vec![0u32; (live * RP_WORDS) as usize];
+                let mut any_topk = false;
+                for (r, s) in specs.iter().enumerate() {
+                    let w = &mut words[r * RP_WORDS as usize..(r + 1) * RP_WORDS as usize];
+                    self.params(s, l.vocab, w);
+                    any_topk |= w[0] & 2 != 0;
+                }
+                gpu.write_u32(self.tab, u64::from(l.rp()), &words)?;
+                Ok(self.counts(live, any_topk, false))
+            }
+            None if logits => {
+                self.check_live(live)?;
+                Ok(self.dense_counts())
+            }
+            None => Ok(vec![0; self.sources]),
+        }
+    }
+
+    /// The draws of the last pass of [`Head::pass_stages`].
+    pub fn read_draws(&self, gpu: &Gpu, live: u32) -> Result<Vec<HeadChoice>> {
+        self.read_results(gpu, live, HeadMethod::Full)
+    }
+
+    /// Bytes of the exact output matrix (what computing all logits reads).
+    pub fn matrix_bytes(&self) -> u64 {
+        u64::from(self.layout.vocab) * self.row_bytes
     }
 
     /// The layout of this stage.

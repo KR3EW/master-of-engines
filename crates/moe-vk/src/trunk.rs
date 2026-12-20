@@ -64,6 +64,24 @@ impl CountSources {
         self.kinds.len() - 1
     }
 
+    /// Reserves `n` sources whose counts the owner of the program sets per
+    /// pass (they resolve to 0); returns the first index.
+    pub fn reserve(&mut self, n: usize) -> usize {
+        let base = self.kinds.len();
+        self.kinds.extend(std::iter::repeat_n(Count::Fixed(0), n));
+        base
+    }
+
+    /// Number of sources.
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// Whether there is no source.
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
     /// The counts of a pass with `live` rows.
     pub fn resolve(&self, live: u32) -> Vec<u32> {
         self.kinds
@@ -298,6 +316,8 @@ pub struct ProdSpec {
     pub epilogue: Epilogue,
     /// Push constants 9, 10 and 11 (see the kernel).
     pub epi_pc: [u32; 3],
+    /// Push constants 12 and 13 (the addend of [`Epilogue::WriteAdd`]).
+    pub epi_pc2: [u32; 2],
 }
 
 /// Builds the stages of a product: one dispatch per arena segment of the
@@ -307,6 +327,19 @@ pub fn prod_stages(
     kernels: &mut Kernels,
     ctx: &TrunkCtx<'_>,
     spec: &ProdSpec,
+    counts: &mut CountSources,
+) -> Result<Vec<Stage>> {
+    prod_stages_from(gpu, kernels, ctx, spec, ctx.work, counts)
+}
+
+/// Like [`prod_stages`], with the inputs in `input` (binding 2) instead of
+/// the work buffer; outputs and streams stay in the work buffer.
+pub fn prod_stages_from(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    ctx: &TrunkCtx<'_>,
+    spec: &ProdSpec,
+    input: BufferId,
     counts: &mut CountSources,
 ) -> Result<Vec<Stage>> {
     let m = spec.matrix;
@@ -349,9 +382,10 @@ pub fn prod_stages(
         pc[7] = spec.y_stride;
         pc[8] = seg.first_unit as u32;
         pc[9..12].copy_from_slice(&spec.epi_pc);
+        pc[12..14].copy_from_slice(&spec.epi_pc2);
         let buffers: [BufferId; BINDINGS - 1] = [
             ctx.arena.buffer(seg.chunk),
-            ctx.work,
+            input,
             ctx.work,
             ctx.params,
             ctx.state,

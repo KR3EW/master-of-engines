@@ -1,0 +1,2871 @@
+//! The whole forward pass on the device: [`VkBackend`] implements the
+//! backend interface of `moe-core`.
+//!
+//! # A pass
+//!
+//! The rows of a call of `forward` are cut into sub-passes of at most eight
+//! rows (the largest row stage). Every sub-pass replays one recorded program
+//! for its row stage:
+//!
+//! ```text
+//! embedding -> per block: [shortcut read, router logits, router]   (MoE blocks)
+//!                         mixer (GDP: 4 dispatches; attention: read, indexer, attention, wo + write)
+//!                         feed-forward (dense: 3; MoE: the rest of the sublayer)
+//!           -> final read (hidden state before the head)
+//! ```
+//!
+//! The choice of experts, the indexer selection and the GDP chain never leave
+//! the device. What the host reads per sub-pass is what the interface asks
+//! for: the hidden state of every row, and the logits of the rows that want
+//! them (one more recorded program, the head).
+//!
+//! # State
+//!
+//! * GDP: one slot per conversation (committed) and one per row of the
+//!   current call (private), in one pool; committing is a pointer swap.
+//! * Attention and the MTP block: one paged store per layer; the rows of a
+//!   sub-pass are private slots, committing copies one record per token on
+//!   the device.
+//! * A call with more than eight rows needs one chain per conversation: the
+//!   rows of a finished sub-pass are appended to the stores provisionally so
+//!   that the next sub-pass sees them, and taken back if they are not
+//!   committed.
+//! * Checkpoints copy the GDP slot (a copy command) and remember the lengths.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use moe_core::backend::{DraftPick, DraftPicker, MtpDraft, PickedDraft};
+use moe_core::row::{Row, validate_commit, validate_rows};
+use moe_core::state::{AttnRows, GdpLayerState};
+use moe_core::{
+    Backend, ConversationId, ConversationState, ModelDesc, PassOptions, PassOutput, Position,
+    RowRequest, TokenId,
+};
+
+use crate::arena::Arena;
+use crate::attn::{AttnOp, AttnSources, AttnSpec, MatRef};
+use crate::counters::PassStats;
+use crate::device::{BINDINGS, BufferId, DeviceConfig, Gpu, PC_WORDS, RunMode};
+use crate::error::{Error, Result};
+use crate::ffn::DenseFfn;
+use crate::gdp::{GdpLayerData, GdpMixer, GdpStatePool};
+use crate::head::{Head, HeadChoice, HeadSpec, SampleSpec};
+use crate::kernelgen::{RowPlan, stage_for};
+use crate::kernels::{CostModel, Kernels};
+use crate::kvstore::{CommitCopy, KvStore, StorePrecision, StoreRow, StoreShape};
+use crate::model::{DeviceFfn, DeviceMixer, DeviceModel, LoadOptions, attn_shape};
+use crate::moe_block::{ExpertBuffers, MoeRegions, MoeSublayer};
+use crate::mtp::{HiddenSource, MtpOp, MtpRegion, MtpShape, MtpSpec};
+use crate::norm::{ReadSpec, push_read_params, read_stage};
+use crate::seq::{Program, Stage, Work};
+use crate::trunk::{
+    CountSources, MAX_STAGE, MatrixRef, Params, ParamsBuilder, ProdSpec, ROW_TABLE_BASE, TrunkCtx,
+    WorkLayout, pipeline, prod_stages_from,
+};
+use crate::trunkgen::{Epilogue, RT_NONE, RT_WORDS, TrunkKey};
+
+/// How a [`VkBackend`] is set up.
+#[derive(Debug, Clone)]
+pub struct VkOptions {
+    /// How the weights are loaded.
+    pub load: LoadOptions,
+    /// Device selection and limits.
+    pub device: DeviceConfig,
+    /// Directory of the kernel cache (SPIR-V and pipelines).
+    pub cache_dir: Option<PathBuf>,
+    /// Largest context of a conversation (tokens).
+    pub max_context: u32,
+    /// Largest number of rows of one call of `forward`.
+    pub max_pass_rows: u32,
+    /// Largest number of open conversations.
+    pub max_conversations: u32,
+    /// Largest number of checkpoints alive at the same time.
+    pub max_checkpoints: u32,
+    /// Tokens per page of the stores.
+    pub page_tokens: u32,
+    /// Pages per pool buffer of the stores (their growth step).
+    pub pages_per_buffer: u32,
+    /// Precision of the stores (keys, values, indexer keys).
+    pub store_precision: StorePrecision,
+    /// `precise` arithmetic in the products.
+    pub strict: bool,
+    /// Skip the columns of the expert down-projection whose inner value is
+    /// zero (same bits as the dense variant).
+    pub skip_zero: bool,
+    /// How passes are replayed: `Measured` times every submission.
+    pub mode: RunMode,
+    /// Read the counters the kernels keep (experts read, indexer keys
+    /// scored) after every sub-pass. A few words per sublayer; off, the
+    /// host reads nothing but the results.
+    pub device_counters: bool,
+}
+
+impl Default for VkOptions {
+    fn default() -> Self {
+        VkOptions {
+            load: LoadOptions::default(),
+            device: DeviceConfig::default(),
+            cache_dir: None,
+            max_context: 8192,
+            max_pass_rows: 128,
+            max_conversations: 8,
+            max_checkpoints: 8,
+            page_tokens: 256,
+            pages_per_buffer: 64,
+            store_precision: StorePrecision::F32,
+            strict: true,
+            skip_zero: true,
+            mode: RunMode::Batched,
+            device_counters: true,
+        }
+    }
+}
+
+/// What one call of `forward` did on the device.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PassCounters {
+    /// Rows computed.
+    pub rows: u32,
+    /// Sub-passes (programs replayed for the trunk).
+    pub subpasses: u32,
+    /// Dispatches with work, all programs.
+    pub dispatches: u32,
+    /// Submissions, all programs.
+    pub submissions: u32,
+    /// Duration of every submission (measured mode) or of every program
+    /// (batched mode), in seconds.
+    pub seconds: Vec<f64>,
+    /// Wall clock of the call.
+    pub total_s: f64,
+    /// Bytes of dense trunk matrices read (each once per sub-pass; the
+    /// indexer query only when a row selects).
+    pub trunk_bytes: u64,
+    /// Bytes of small tensors (gains, factors, taps) read.
+    pub param_bytes: u64,
+    /// Bytes of routed expert records read (as counted by the kernels).
+    pub expert_bytes: u64,
+    /// Bytes of the output matrix read.
+    pub head_bytes: u64,
+    /// Bytes of indexer keys read (as counted by the kernels).
+    pub indexer_bytes: u64,
+    /// Bytes of indexer keys the page tables say had to be read.
+    pub indexer_bytes_expected: u64,
+    /// Bytes the MTP block read (dense part).
+    pub mtp_bytes: u64,
+    /// Items (distinct experts per sub-pass and sublayer).
+    pub expert_items: u64,
+    /// Columns of expert `w2` read.
+    pub expert_columns: u64,
+    /// Bytes read back by the host.
+    pub host_read_bytes: u64,
+}
+
+impl PassCounters {
+    fn add(&mut self, s: &PassStats) {
+        self.dispatches += s.dispatches;
+        self.submissions += s.submissions;
+        self.seconds.extend_from_slice(&s.seconds);
+    }
+
+    /// The counters as JSON.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rows": self.rows,
+            "subpasses": self.subpasses,
+            "dispatches": self.dispatches,
+            "submissions": self.submissions,
+            "seconds": self.seconds,
+            "total_s": self.total_s,
+            "bytes": {
+                "trunk": self.trunk_bytes,
+                "params": self.param_bytes,
+                "experts": self.expert_bytes,
+                "head": self.head_bytes,
+                "indexer": self.indexer_bytes,
+                "indexer_expected": self.indexer_bytes_expected,
+                "mtp": self.mtp_bytes,
+                "host_read": self.host_read_bytes,
+            },
+            "expert_items": self.expert_items,
+            "expert_columns": self.expert_columns,
+        })
+    }
+}
+
+/// Intermediate values of the rows computed while tracing was on, keyed by
+/// the names of the golden files (`read.3`, `router_topk.4`, `mtp.x0`, ...);
+/// values of consecutive rows are appended.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Trace {
+    /// Float quantities.
+    pub floats: BTreeMap<String, Vec<f32>>,
+    /// Integer quantities.
+    pub ints: BTreeMap<String, Vec<i32>>,
+}
+
+/// A checkpoint of a conversation: its lengths, a copy of its GDP slot and
+/// the last hidden state. The slot returns to the pool when the last clone
+/// of the checkpoint is dropped.
+#[derive(Debug, Clone)]
+pub struct VkCheckpoint {
+    len: usize,
+    mtp_len: usize,
+    last_hidden: Vec<f32>,
+    slot: Arc<SlotGuard>,
+}
+
+impl VkCheckpoint {
+    /// Committed tokens at the time of the checkpoint.
+    pub fn len(&self) -> Position {
+        self.len as Position
+    }
+
+    /// Whether the checkpoint was taken before the first token.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Debug)]
+struct SlotGuard {
+    slot: u32,
+    released: Arc<Mutex<Vec<u32>>>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.released.lock() {
+            r.push(self.slot);
+        }
+    }
+}
+
+/// Regions of the work buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Regions {
+    /// The trunk regions.
+    pub work: WorkLayout,
+    /// Router logits and latent input.
+    pub rl: (u32, u32),
+    /// Shortcut read.
+    pub z: (u32, u32),
+    /// Weighted expert sum (stride `L`).
+    pub latent: u32,
+    /// Normed expert sum.
+    pub latent_normed: (u32, u32),
+    /// Shared expert output.
+    pub shared: (u32, u32),
+    /// Final hidden state (stride `d`).
+    pub hidden: u32,
+    /// Total words.
+    pub words: u32,
+}
+
+impl Regions {
+    fn new(model: &DeviceModel) -> Result<Regions> {
+        let desc = &model.desc;
+        let d = desc.dim as u32;
+        let g = &model.gdp;
+        let m = &model.moe;
+        let ffn_hidden = (desc.dense_hidden as u32).max(m.shared_hidden);
+        let work = WorkLayout::new(
+            MAX_STAGE,
+            d,
+            desc.streams as u32,
+            g.proj_rows(),
+            g.gate_len(),
+            ffn_hidden,
+        )?;
+        let mut at = work.words;
+        let mut region = |width: u32| {
+            let stride = width.next_multiple_of(4).max(4);
+            let base = at;
+            at += stride * MAX_STAGE;
+            (base, stride)
+        };
+        let rl = region(m.experts + m.latent);
+        let z = region(d);
+        let (latent, lstride) = region(m.latent);
+        let latent_normed = region(m.latent);
+        let shared = region(d);
+        let (hidden, hstride) = region(d);
+        if lstride != m.latent || hstride != d {
+            return Err(Error::Plan(
+                "work layout: the latent width and the model width must be multiples of 4".into(),
+            ));
+        }
+        Ok(Regions {
+            work,
+            rl,
+            z,
+            latent,
+            latent_normed,
+            shared,
+            hidden,
+            words: at,
+        })
+    }
+
+    fn moe(&self) -> MoeRegions {
+        let w = &self.work;
+        MoeRegions {
+            streams: (w.streams_base, w.streams_stride),
+            read: (w.read_base, w.read_stride),
+            z: self.z,
+            rl: self.rl,
+            hidden: (w.hidden_base, w.hidden_stride),
+            latent: self.latent,
+            latent_normed: self.latent_normed,
+            shared: self.shared,
+            update: (w.update_base, w.update_stride),
+        }
+    }
+}
+
+/// One attention layer of the trunk.
+#[derive(Debug)]
+struct AttnLayer {
+    op: AttnOp,
+    store: KvStore,
+    /// Commit copies waiting for the next pass.
+    deferred: Vec<CommitCopy>,
+    wo: MatrixRef,
+    idx_q: MatRef,
+    position: usize,
+    read_base: u32,
+    write_base: u32,
+}
+
+/// One step of the recorded pass.
+#[derive(Debug)]
+enum Step {
+    Embed,
+    Gdp(GdpMixer, usize),
+    Attn(usize),
+    Dense(DenseFfn, usize),
+    MoePre(usize),
+    MoePost(usize, usize),
+    Final,
+}
+
+/// A copy of a work region into the trace buffer.
+#[derive(Debug, Clone)]
+struct Capture {
+    name: String,
+    stride: u32,
+    width: u32,
+    at: u32,
+}
+
+/// The recorded program of one row stage.
+#[derive(Debug)]
+struct PassProgram {
+    program: Program,
+    counts: CountSources,
+    head_base: usize,
+    head_sources: usize,
+    attn: Vec<(AttnSources, usize, BufferId)>,
+    /// Per attention layer: first count source of its commit stages (one
+    /// per pool buffer) and their table.
+    commits: Vec<(usize, BufferId)>,
+    mtp: Option<MtpSection>,
+    /// Recorded dispatches per step (label, count).
+    steps: Vec<(String, usize)>,
+    store_buffers: Vec<usize>,
+    captures: Vec<Capture>,
+    trace: Option<BufferId>,
+}
+
+impl PassProgram {
+    fn free(self, gpu: &mut Gpu) {
+        self.program.free(gpu);
+        for (_, _, tab) in self.attn {
+            gpu.destroy_buffer(tab);
+        }
+        for (_, tab) in self.commits {
+            gpu.destroy_buffer(tab);
+        }
+        if let Some(m) = self.mtp {
+            gpu.destroy_buffer(m.tab);
+        }
+        if let Some(t) = self.trace {
+            gpu.destroy_buffer(t);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Conv {
+    tokens: Vec<TokenId>,
+    slot: u32,
+    last_hidden: Vec<f32>,
+    mtp_len: usize,
+}
+
+/// The rows of the last call of `forward`, until they are committed.
+#[derive(Debug, Default)]
+struct Pending {
+    rows: Vec<Row>,
+    tokens: Vec<TokenId>,
+    slots: Vec<u32>,
+    hidden: Vec<Vec<f32>>,
+    /// Start of the last sub-pass.
+    last_start: usize,
+    /// Rows of the last sub-pass that fed the MTP block, in their order.
+    last_mtp_rows: Vec<usize>,
+    /// Conversations extended provisionally: (store lengths before, MTP length before).
+    provisional: HashMap<ConversationId, (u64, u64)>,
+    /// Rows that fed the MTP block.
+    has_mtp: Vec<bool>,
+}
+
+/// The MTP block with its own store and a head for drafts.
+#[derive(Debug)]
+struct MtpState {
+    op: MtpOp,
+    store: KvStore,
+    head: Option<Head>,
+    /// Commit copies waiting for the next program.
+    deferred: Vec<CommitCopy>,
+    /// Programs of one draft step (hidden from the input or from the
+    /// previous step).
+    drafts: HashMap<bool, PassProgram>,
+}
+
+/// The MTP rows of a sub-pass.
+#[derive(Debug, Clone, Default)]
+struct MtpRows {
+    rows: Vec<StoreRow>,
+    tokens: Vec<u32>,
+    /// Per MTP row: the row of the sub-pass whose hidden state it pairs
+    /// with, or `u32::MAX` if the host writes it.
+    gather: Vec<u32>,
+    /// Hidden states the host writes: (MTP row, values).
+    preload: Vec<(usize, Vec<f32>)>,
+    /// Row of the call per MTP row.
+    index: Vec<usize>,
+}
+
+/// Where the MTP block sits in a program.
+#[derive(Debug)]
+struct MtpSection {
+    src: AttnSources,
+    attn_base: usize,
+    tab: BufferId,
+    rows_source: usize,
+    sources: std::ops::Range<usize>,
+}
+
+/// What a sub-pass returned.
+struct SubOut {
+    hidden: Vec<Vec<f32>>,
+    stage: u32,
+    mtp_hidden: Vec<Vec<f32>>,
+}
+
+/// One row of a sub-pass.
+#[derive(Debug, Clone, Copy)]
+struct SubRow {
+    conversation: ConversationId,
+    token: TokenId,
+    parent: Option<u32>,
+    read_slot: u32,
+    write_slot: u32,
+}
+
+/// The backend on a Vulkan device.
+pub struct VkBackend {
+    gpu: Gpu,
+    kernels: Kernels,
+    cost: CostModel,
+    model: DeviceModel,
+    regions: Regions,
+    work: BufferId,
+    params: Params,
+    tokens_base: u32,
+    final_base: u32,
+    /// MTP router biases, row count word and gather table in the parameters.
+    mtp_params: (u32, u32, u32),
+    steps: Vec<Step>,
+    moe: Vec<MoeSublayer>,
+    attn: Vec<AttnLayer>,
+    pool: GdpStatePool,
+    eb: Option<ExpertBuffers>,
+    programs: HashMap<(u32, bool), PassProgram>,
+    heads: HashMap<u32, Head>,
+    mtp: Option<MtpState>,
+    convs: HashMap<ConversationId, Conv>,
+    pending: Option<Pending>,
+    released: Arc<Mutex<Vec<u32>>>,
+    trace: Option<Trace>,
+    opts: VkOptions,
+    trunk_bytes: u64,
+    param_bytes: u64,
+    mtp_bytes: u64,
+    /// Counters of the last call of `forward`.
+    pub last: PassCounters,
+}
+
+impl std::fmt::Debug for VkBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VkBackend")
+            .field("conversations", &self.convs.len())
+            .field("programs", &self.programs.len())
+            .finish()
+    }
+}
+
+fn row_err(e: moe_core::RowError) -> Error {
+    Error::Range(e.to_string())
+}
+
+impl VkBackend {
+    /// Opens the device, loads the checkpoint in `dir` and prepares the
+    /// buffers. Programs are recorded on first use of a row stage.
+    pub fn open(dir: &Path, opts: VkOptions) -> Result<VkBackend> {
+        let mut gpu = Gpu::new(opts.device.clone())?;
+        let mut kernels = Kernels::new(opts.cache_dir.clone());
+        let model = DeviceModel::load(&mut gpu, &mut kernels, dir, &opts.load)?;
+        Self::with_model(gpu, kernels, model, opts)
+    }
+
+    /// Builds the backend around a loaded model.
+    pub fn with_model(
+        mut gpu: Gpu,
+        mut kernels: Kernels,
+        model: DeviceModel,
+        opts: VkOptions,
+    ) -> Result<VkBackend> {
+        let cost = CostModel::default();
+        let desc = model.desc.clone();
+        let regions = Regions::new(&model)?;
+        let d = desc.dim as u32;
+        let streams = desc.streams as u32;
+        let eps = desc.norm_eps;
+        let mut params = ParamsBuilder::new();
+        let tokens_base = params.push(&[0.0; MAX_STAGE as usize]);
+        let mut steps = vec![Step::Embed];
+        let mut moe = Vec::new();
+        let mut attn_specs = Vec::new();
+        let mut gdp_layer = 0u32;
+        let mut trunk_bytes = 0u64;
+        let mut param_bytes = 0u64;
+        let pool_slots = opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints;
+        let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u32;
+        let pool = GdpStatePool::new(&mut gpu, model.gdp, gdp_layers.max(1), pool_slots)?;
+        for block in &model.blocks {
+            let p = block.mixer_position;
+            if let Some((q, DeviceFfn::Moe { mats, params: mp })) = &block.ffn {
+                let s = MoeSublayer::new(
+                    &mut params,
+                    &format!("layers.{q}"),
+                    model.moe,
+                    *mats,
+                    moe.len() as u32,
+                    mp,
+                    opts.skip_zero,
+                    true,
+                )?;
+                trunk_bytes += s.bytes().matrices;
+                param_bytes += s.bytes().params;
+                moe.push(s);
+                steps.push(Step::MoePre(moe.len() - 1));
+            }
+            match &block.mixer {
+                DeviceMixer::Gdp {
+                    proj,
+                    wo,
+                    params: gp,
+                } => {
+                    let m = GdpMixer::new(
+                        &mut params,
+                        &format!("layers.{p}"),
+                        model.gdp,
+                        d,
+                        streams,
+                        eps,
+                        gdp_layer,
+                        *proj,
+                        *wo,
+                        gp,
+                        true,
+                    )?;
+                    gdp_layer += 1;
+                    trunk_bytes += m.bytes().matrices;
+                    param_bytes += m.bytes().params;
+                    steps.push(Step::Gdp(m, p));
+                }
+                DeviceMixer::Attention { at, norms, conn } => {
+                    let read_base = push_read_params(&mut params, &conn.read, &conn.gain);
+                    let write_base = params.push(&conn.keep);
+                    params.push(&conn.write);
+                    attn_specs.push((p, *at, norms.clone(), read_base, write_base));
+                    steps.push(Step::Attn(attn_specs.len() - 1));
+                }
+            }
+            match &block.ffn {
+                Some((q, DeviceFfn::Dense { w1, w2, params: fp })) => {
+                    let f = DenseFfn::new(
+                        &mut params,
+                        &format!("layers.{q}"),
+                        d,
+                        streams,
+                        eps,
+                        desc.act_clamp,
+                        *w1,
+                        *w2,
+                        fp,
+                        true,
+                    )?;
+                    trunk_bytes += f.bytes().matrices;
+                    param_bytes += f.bytes().params;
+                    steps.push(Step::Dense(f, *q));
+                }
+                Some((q, DeviceFfn::Moe { .. })) => {
+                    steps.push(Step::MoePost(moe.len() - 1, *q));
+                }
+                None => {}
+            }
+        }
+        let final_base = push_read_params(&mut params, &model.readout.0, &model.readout.1);
+        let mtp_params = match &model.mtp {
+            Some(m) => (
+                params.push(&m.router_bias),
+                params.push(&[0.0]),
+                params.push(&[0.0; MAX_STAGE as usize]),
+            ),
+            None => (0, 0, 0),
+        };
+        steps.push(Step::Final);
+        param_bytes += u64::from(d + streams) * 4 + u64::from(d) * 2 * MAX_STAGE as u64;
+        let params = params.create(&mut gpu)?;
+        let work = gpu.create_buffer(u64::from(regions.words) * 4)?;
+        let eb = if moe.is_empty() && model.mtp.is_none() {
+            None
+        } else {
+            Some(ExpertBuffers::new(
+                &mut gpu,
+                &model.moe,
+                moe.len() as u32 + u32::from(model.mtp.is_some()),
+            )?)
+        };
+        let store_shape = |a: &moe_core::desc::AttnDesc| StoreShape {
+            key_dim: a.head_dim as u32,
+            idx_dim: a.indexer_dim as u32,
+            page_tokens: opts.page_tokens,
+            pages_per_buffer: opts.pages_per_buffer,
+            max_rows: MAX_STAGE,
+            precision: opts.store_precision,
+        };
+        let mut attn = Vec::new();
+        for (position, at, norms, read_base, write_base) in attn_specs {
+            let store = KvStore::new(&mut gpu, store_shape(&desc.attn))?;
+            let shape = attn_shape(&desc, &desc.attn);
+            let op = AttnOp::new(
+                &mut gpu,
+                &mut kernels,
+                &model.arena,
+                &store,
+                AttnSpec {
+                    shape,
+                    weights: at,
+                    norms,
+                    stage: MAX_STAGE,
+                    max_context: opts.max_context,
+                    plan: RowPlan::WIDE,
+                    strict: opts.strict,
+                    x: work,
+                    x_base: regions.work.read_base,
+                    y: work,
+                    y_base: regions.work.update_base,
+                },
+                &cost,
+            )?;
+            let wo = MatrixRef {
+                placement: at.wo.placement,
+                format: at.wo.format,
+                rows: at.wo.rows,
+                cols: at.wo.cols,
+                plan: RowPlan::WIDE,
+            };
+            trunk_bytes += [at.qkv, at.idx_kw, at.wo]
+                .iter()
+                .map(|m| u64::from(m.rows) * u64::from(m.format.row_words(m.cols)) * 4)
+                .sum::<u64>();
+            param_bytes += u64::from(2 * d + 2 * shape.idx_dim + d + 3 * streams) * 4;
+            attn.push(AttnLayer {
+                op,
+                store,
+                deferred: Vec::new(),
+                wo,
+                idx_q: at.idx_q,
+                position,
+                read_base,
+                write_base,
+            });
+        }
+        let mut mtp_bytes = 0u64;
+        let mtp = match (&model.mtp, &desc.mtp) {
+            (Some(m), Some(md)) => {
+                let at = &m.at;
+                mtp_bytes = [
+                    at.linear,
+                    at.gate,
+                    at.down,
+                    at.up,
+                    at.shared_w1,
+                    at.shared_w2,
+                    at.attn.qkv,
+                    at.attn.idx_kw,
+                    at.attn.wo,
+                ]
+                .iter()
+                .map(|r| u64::from(r.rows) * u64::from(r.format.row_words(r.cols)) * 4)
+                .sum();
+                let store = KvStore::new(&mut gpu, store_shape(&md.attn))?;
+                let ms = &model.moe;
+                let op = MtpOp::new(
+                    &mut gpu,
+                    &mut kernels,
+                    &model.arena,
+                    &store,
+                    MtpSpec {
+                        shape: MtpShape {
+                            dim: d,
+                            experts: ms.experts,
+                            top_k: ms.top_k,
+                            latent: ms.latent,
+                            expert_hidden: ms.hidden,
+                            shared_hidden: ms.shared_hidden,
+                            routed_scale: ms.routed_scale,
+                            eps,
+                            clamp: desc.act_clamp,
+                        },
+                        attn: attn_shape(&desc, &md.attn),
+                        weights: m.at,
+                        embedding: model.embedding,
+                        gains: m.gains.clone(),
+                        attn_norms: m.attn_norms.clone(),
+                        router_bias: m.router_bias.clone(),
+                        stage: MAX_STAGE,
+                        max_context: opts.max_context,
+                        strict: opts.strict,
+                    },
+                    &cost,
+                )?;
+                Some(MtpState {
+                    op,
+                    store,
+                    head: None,
+                    deferred: Vec::new(),
+                    drafts: HashMap::new(),
+                })
+            }
+            _ => None,
+        };
+        Ok(VkBackend {
+            gpu,
+            kernels,
+            cost,
+            model,
+            regions,
+            work,
+            params,
+            tokens_base,
+            final_base,
+            mtp_params,
+            steps,
+            moe,
+            attn,
+            pool,
+            eb,
+            programs: HashMap::new(),
+            heads: HashMap::new(),
+            mtp,
+            convs: HashMap::new(),
+            pending: None,
+            released: Arc::new(Mutex::new(Vec::new())),
+            trace: None,
+            opts,
+            trunk_bytes,
+            param_bytes,
+            mtp_bytes,
+            last: PassCounters::default(),
+        })
+    }
+
+    /// The device.
+    pub fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+
+    /// The loaded model (arena, report of the load).
+    pub fn model(&self) -> &DeviceModel {
+        &self.model
+    }
+
+    /// The work regions.
+    pub fn regions(&self) -> &Regions {
+        &self.regions
+    }
+
+    /// Bytes of dense trunk matrices one sub-pass reads (every matrix
+    /// once; the indexer query only when a row selects, not included).
+    pub fn trunk_bytes(&self) -> u64 {
+        self.trunk_bytes
+    }
+
+    /// Dispatches of the recorded program of a row stage, per step of the
+    /// pass (label, recorded dispatches), for passes without and with the
+    /// indexer selecting. Records the program if needed.
+    pub fn dispatch_table(&mut self, stage: u32) -> Result<Vec<(String, usize)>> {
+        self.ensure_program(stage, false)?;
+        let p = &self.programs[&(stage, false)];
+        Ok(p.steps.clone())
+    }
+
+    /// Starts recording intermediate values (dropping earlier ones) or stops.
+    pub fn set_trace(&mut self, on: bool) {
+        self.trace = on.then(Trace::default);
+    }
+
+    /// Takes the recorded intermediate values; recording continues.
+    pub fn take_trace(&mut self) -> Trace {
+        match &mut self.trace {
+            Some(t) => std::mem::take(t),
+            None => Trace::default(),
+        }
+    }
+
+    /// Dispatches and submissions of the recorded trunk program of a row
+    /// stage (records it if needed), and the dispatches per step.
+    pub fn program_shape(&mut self, stage: u32) -> Result<(usize, usize)> {
+        self.ensure_program(stage, false)?;
+        let p = &self.programs[&(stage, false)];
+        Ok((
+            p.program.plan.dispatches(),
+            p.program.plan.submissions.len(),
+        ))
+    }
+
+    fn reclaim(&mut self) {
+        let slots: Vec<u32> = match self.released.lock() {
+            Ok(mut r) => r.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for s in slots {
+            self.pool.release(s);
+        }
+    }
+
+    fn stores_buffers(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.attn.iter().map(|a| a.store.buffers()).collect();
+        if let Some(m) = &self.mtp {
+            v.push(m.store.buffers());
+        }
+        v
+    }
+
+    fn ensure_program(&mut self, stage: u32, trace: bool) -> Result<()> {
+        let now = self.stores_buffers();
+        if let Some(p) = self.programs.get(&(stage, trace)) {
+            if p.store_buffers == now {
+                return Ok(());
+            }
+            if let Some(p) = self.programs.remove(&(stage, trace)) {
+                p.free(&mut self.gpu);
+            }
+        }
+        let p = self.build_program(stage, trace)?;
+        self.programs.insert((stage, trace), p);
+        Ok(())
+    }
+
+    fn build_program(&mut self, stage: u32, trace: bool) -> Result<PassProgram> {
+        self.ensure_head(stage)?;
+        let VkBackend {
+            gpu,
+            kernels,
+            cost,
+            model,
+            regions,
+            work,
+            params,
+            tokens_base,
+            final_base,
+            steps,
+            moe,
+            attn,
+            pool,
+            eb,
+            opts,
+            heads,
+            mtp: mtp_state,
+            mtp_params,
+            ..
+        } = self;
+        let ctx = TrunkCtx {
+            arena: &model.arena,
+            cost,
+            work: *work,
+            params: params.buffer,
+            state: pool.buffer,
+            stage,
+            strict: opts.strict,
+        };
+        let desc = &model.desc;
+        let d = desc.dim as u32;
+        let streams = desc.streams as u32;
+        let eps = desc.norm_eps;
+        let w = regions.work;
+        let mr = regions.moe();
+        let mut counts = CountSources::new();
+        let mut stages: Vec<Stage> = Vec::new();
+        let mut attn_built = Vec::new();
+        let mut captures: Vec<Capture> = Vec::new();
+        let mut trace_words = 0u32;
+        let work_buf = *work;
+        let mut capture =
+            |stages: &mut Vec<Stage>, name: String, base: u32, stride: u32, width: u32| {
+                if trace {
+                    captures.push(Capture {
+                        name,
+                        stride,
+                        width,
+                        at: trace_words,
+                    });
+                    // The destination is patched once the trace buffer exists.
+                    stages.push(Stage::Copy {
+                        src: work_buf,
+                        src_offset: u64::from(base) * 4,
+                        dst: TRACE_PLACEHOLDER,
+                        dst_offset: u64::from(trace_words) * 4,
+                        bytes: u64::from(stride * MAX_STAGE) * 4,
+                    });
+                    trace_words += stride * MAX_STAGE;
+                }
+            };
+        let mut owned_tabs: Vec<BufferId> = Vec::new();
+        let mut head_slot = (0usize, 0usize);
+        let mut commits: Vec<(usize, BufferId)> = Vec::new();
+        let mut mtp_section: Option<MtpSection> = None;
+        let mut step_table: Vec<(String, usize)> = Vec::new();
+        let result = (|| -> Result<()> {
+            // Commits of the previous pass, before anything writes a
+            // pending slot or reads a page.
+            let stores: Vec<(&KvStore, String)> = attn
+                .iter()
+                .map(|a| (&a.store, format!("layers.{}", a.position)))
+                .chain(mtp_state.as_ref().map(|m| (&m.store, "mtp".to_string())))
+                .collect();
+            for (store, name) in stores {
+                let (base, tab) =
+                    commit_stages(gpu, kernels, store, &name, &mut counts, &mut stages)?;
+                owned_tabs.push(tab);
+                commits.push((base, tab));
+            }
+            step_table.push(("commit".to_string(), count_dispatches(&stages)));
+            let mut paired_read = false;
+            for (k, step) in steps.iter().enumerate() {
+                let start = stages.len();
+                match step {
+                    Step::Embed => {
+                        let p = model.arena.plan().placement(model.embedding.placement)?;
+                        let [seg] = p.segments.as_slice() else {
+                            return Err(Error::Plan(
+                                "the embedding table must lie in one arena buffer".into(),
+                            ));
+                        };
+                        let pipe = pipeline(gpu, kernels, &TrunkKey::Embed { d, streams })?;
+                        let mut pc = [0u32; PC_WORDS];
+                        pc[1] = w.streams_base;
+                        pc[2] = w.streams_stride;
+                        pc[3] = *tokens_base;
+                        pc[4] = (seg.offset / 4) as u32;
+                        pc[5] = d / 2;
+                        let buffers: [BufferId; BINDINGS - 1] = [
+                            model.arena.buffer(seg.chunk),
+                            *work,
+                            *work,
+                            params.buffer,
+                            params.buffer,
+                        ];
+                        stages.push(Stage::Work(Work {
+                            label: "embedding".into(),
+                            pipeline: pipe,
+                            buffers,
+                            pc,
+                            x_groups: 1,
+                            max_units: stage,
+                            seconds_per_unit: 0.0,
+                            weight_bytes_per_unit: 0,
+                            barrier_before: true,
+                            count_source: counts.live_rows(),
+                        }));
+                        capture(
+                            &mut stages,
+                            "embedding".into(),
+                            w.streams_base,
+                            w.streams_stride,
+                            d,
+                        );
+                    }
+                    Step::Gdp(m, p) => {
+                        let mut s = m.stages(gpu, kernels, &ctx, &w, pool, &mut counts)?;
+                        if paired_read {
+                            // The paired read of the block wrote `a` already.
+                            s.remove(0);
+                        }
+                        paired_read = false;
+                        stages.extend(s);
+                        capture(
+                            &mut stages,
+                            format!("read.{p}"),
+                            w.read_base,
+                            w.read_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("update.{p}"),
+                            w.update_base,
+                            w.update_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("streams.{p}"),
+                            w.streams_base,
+                            w.streams_stride,
+                            streams * d,
+                        );
+                    }
+                    Step::Attn(i) => {
+                        let a = &attn[*i];
+                        let read = read_stage(
+                            gpu,
+                            kernels,
+                            &ctx,
+                            &ReadSpec {
+                                d,
+                                streams,
+                                eps,
+                                streams_base: w.streams_base,
+                                streams_stride: w.streams_stride,
+                                out_base: w.read_base,
+                                out_stride: w.read_stride,
+                                params_base: a.read_base,
+                            },
+                            &mut counts,
+                            &format!("layers.{} read", a.position),
+                        )?;
+                        if !paired_read {
+                            stages.push(read);
+                        }
+                        paired_read = false;
+                        let tab =
+                            gpu.create_io_buffer(u64::from(a.op.table_words(&a.store)) * 4)?;
+                        owned_tabs.push(tab);
+                        let (mut local, src) =
+                            a.op.build_stages(gpu, kernels, &model.arena, &a.store, stage, tab)?;
+                        let base = counts.reserve(src.sources);
+                        for s in &mut local {
+                            if let Stage::Work(wk) | Stage::Indirect { work: wk, .. } = s {
+                                wk.count_source += base;
+                                // Bytes are counted by the owner of the pass.
+                                wk.weight_bytes_per_unit = 0;
+                            }
+                        }
+                        stages.extend(local);
+                        let (act, mx) = a.op.mixed();
+                        stages.extend(prod_stages_from(
+                            gpu,
+                            kernels,
+                            &ctx,
+                            &ProdSpec {
+                                label: format!("layers.{} wo", a.position),
+                                matrix: a.wo,
+                                x_base: mx,
+                                x_stride: a.wo.cols,
+                                y_base: w.update_base,
+                                y_stride: w.update_stride,
+                                epilogue: Epilogue::Write {
+                                    streams,
+                                    d,
+                                    store_update: true,
+                                },
+                                epi_pc: [a.write_base, w.streams_base, w.streams_stride],
+                                epi_pc2: [0; 2],
+                            },
+                            act,
+                            &mut counts,
+                        )?);
+                        attn_built.push((src, base, tab));
+                        let p = a.position;
+                        capture(
+                            &mut stages,
+                            format!("read.{p}"),
+                            w.read_base,
+                            w.read_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("update.{p}"),
+                            w.update_base,
+                            w.update_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("streams.{p}"),
+                            w.streams_base,
+                            w.streams_stride,
+                            streams * d,
+                        );
+                    }
+                    Step::Dense(f, q) => {
+                        stages.extend(f.stages(gpu, kernels, &ctx, &w, &mut counts)?);
+                        capture(
+                            &mut stages,
+                            format!("read.{q}"),
+                            w.read_base,
+                            w.read_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("update.{q}"),
+                            w.update_base,
+                            w.update_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("streams.{q}"),
+                            w.streams_base,
+                            w.streams_stride,
+                            streams * d,
+                        );
+                    }
+                    Step::MoePre(i) => {
+                        let eb = eb
+                            .as_ref()
+                            .ok_or_else(|| Error::Plan("expert buffers missing".into()))?;
+                        let m = &moe[*i];
+                        // The mixer read and the shortcut read of the block
+                        // in one dispatch.
+                        let mixer_read = match steps.get(k + 1) {
+                            Some(Step::Gdp(g, _)) => Some(g.read_params()),
+                            Some(Step::Attn(j)) => Some(attn[*j].read_base),
+                            _ => None,
+                        };
+                        if let Some(mixer_params) = mixer_read {
+                            let pipe = pipeline(
+                                gpu,
+                                kernels,
+                                &TrunkKey::ReadPair {
+                                    d,
+                                    streams,
+                                    eps_bits: eps.to_bits(),
+                                },
+                            )?;
+                            let mut pc = [0u32; PC_WORDS];
+                            pc[1] = w.streams_base;
+                            pc[2] = w.streams_stride;
+                            pc[3] = w.read_base;
+                            pc[4] = w.read_stride;
+                            pc[5] = mixer_params;
+                            pc[6] = mr.z.0;
+                            pc[7] = mr.z.1;
+                            pc[8] = m.shortcut_params();
+                            stages.push(Stage::Work(Work {
+                                label: format!("{} paired read", m.name),
+                                pipeline: pipe,
+                                buffers: [
+                                    params.buffer,
+                                    *work,
+                                    *work,
+                                    params.buffer,
+                                    params.buffer,
+                                ],
+                                pc,
+                                x_groups: 1,
+                                max_units: stage,
+                                seconds_per_unit: 0.0,
+                                weight_bytes_per_unit: 0,
+                                barrier_before: true,
+                                count_source: counts.live_rows(),
+                            }));
+                            paired_read = true;
+                        }
+                        stages.extend(m.pre_stages(
+                            gpu,
+                            kernels,
+                            &ctx,
+                            &mr,
+                            eb,
+                            &mut counts,
+                            mixer_read.is_none(),
+                        )?);
+                        let name = m.name.trim_start_matches("layers.").to_string();
+                        capture(
+                            &mut stages,
+                            format!("shortcut_read.{name}"),
+                            mr.z.0,
+                            mr.z.1,
+                            d,
+                        );
+                    }
+                    Step::MoePost(i, q) => {
+                        let eb = eb
+                            .as_ref()
+                            .ok_or_else(|| Error::Plan("expert buffers missing".into()))?;
+                        stages.extend(moe[*i].post_stages(
+                            gpu,
+                            kernels,
+                            &ctx,
+                            &mr,
+                            eb,
+                            &mut counts,
+                        )?);
+                        capture(
+                            &mut stages,
+                            format!("read.{q}"),
+                            w.read_base,
+                            w.read_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("routed_latent_normed.{q}"),
+                            mr.latent_normed.0,
+                            mr.latent_normed.1,
+                            model.moe.latent,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("update.{q}"),
+                            w.update_base,
+                            w.update_stride,
+                            d,
+                        );
+                        capture(
+                            &mut stages,
+                            format!("streams.{q}"),
+                            w.streams_base,
+                            w.streams_stride,
+                            streams * d,
+                        );
+                    }
+                    Step::Final => {
+                        stages.push(read_stage(
+                            gpu,
+                            kernels,
+                            &ctx,
+                            &ReadSpec {
+                                d,
+                                streams,
+                                eps,
+                                streams_base: w.streams_base,
+                                streams_stride: w.streams_stride,
+                                out_base: regions.hidden,
+                                out_stride: d,
+                                params_base: *final_base,
+                            },
+                            &mut counts,
+                            "final read",
+                        )?);
+                        // The head: logits of every row, then the draw; the
+                        // owner of a pass turns either part off.
+                        let head = heads
+                            .get(&stage)
+                            .ok_or_else(|| Error::Plan("head".into()))?;
+                        let (mut hs, n) = head.pass_stages();
+                        let base = counts.reserve(n);
+                        head_slot = (base, n);
+                        for s in &mut hs {
+                            if let Stage::Work(wk) = s {
+                                wk.count_source += base;
+                                wk.weight_bytes_per_unit = 0;
+                                if wk.label == "head-logits" {
+                                    wk.barrier_before = true;
+                                }
+                            }
+                        }
+                        stages.extend(hs);
+                        // The MTP block on the context rows.
+                        if let (Some(m), Some(eb)) = (mtp_state.as_ref(), eb.as_ref()) {
+                            let first = counts.len();
+                            let rows_source = counts.reserve(1);
+                            let (wk, hin) = m.op.hidden_input();
+                            let pipe = pipeline(gpu, kernels, &TrunkKey::RowGather { d })?;
+                            let mut pc = [0u32; PC_WORDS];
+                            pc[1] = regions.hidden;
+                            pc[2] = hin;
+                            pc[3] = mtp_params.2;
+                            stages.push(Stage::Work(Work {
+                                label: "mtp hidden gather".into(),
+                                pipeline: pipe,
+                                buffers: [*work, *work, wk, params.buffer, params.buffer],
+                                pc,
+                                x_groups: 1,
+                                max_units: MAX_STAGE,
+                                seconds_per_unit: 0.0,
+                                weight_bytes_per_unit: 0,
+                                barrier_before: true,
+                                count_source: rows_source,
+                            }));
+                            let tab = gpu.create_io_buffer(
+                                u64::from(m.op.attention().table_words(&m.store)) * 4,
+                            )?;
+                            owned_tabs.push(tab);
+                            let (ms, src, attn_base) = m.op.pass_stages(
+                                gpu,
+                                kernels,
+                                &model.arena,
+                                &m.store,
+                                HiddenSource::Input,
+                                tab,
+                                eb,
+                                eb.layers() - 1,
+                                (params.buffer, mtp_params.0, mtp_params.1),
+                                rows_source,
+                                &mut counts,
+                            )?;
+                            stages.extend(ms);
+                            mtp_section = Some(MtpSection {
+                                src,
+                                attn_base,
+                                tab,
+                                rows_source,
+                                sources: first..counts.len(),
+                            });
+                        }
+                    }
+                }
+                let label = match step {
+                    Step::Embed => "embedding".to_string(),
+                    Step::Gdp(_, p) => format!("gdp {p}"),
+                    Step::Attn(i) => format!("attention {}", attn[*i].position),
+                    Step::Dense(_, q) => format!("dense ffn {q}"),
+                    Step::MoePre(i) => format!("{} before the mixer", moe[*i].name),
+                    Step::MoePost(_, q) => format!("moe {q}"),
+                    Step::Final => "final read, head, mtp".to_string(),
+                };
+                step_table.push((label, count_dispatches(&stages[start..])));
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            for t in owned_tabs {
+                gpu.destroy_buffer(t);
+            }
+            return Err(e);
+        }
+        let trace_buf = if trace && trace_words > 0 {
+            Some(gpu.create_buffer(u64::from(trace_words) * 4)?)
+        } else {
+            None
+        };
+        if let Some(tb) = trace_buf {
+            for s in &mut stages {
+                if let Stage::Copy { dst, .. } = s
+                    && *dst == TRACE_PLACEHOLDER
+                {
+                    *dst = tb;
+                }
+            }
+        }
+        let program = match Program::build(gpu, &stages, cost.seconds_per_dispatch) {
+            Ok(p) => p,
+            Err(e) => {
+                for t in owned_tabs {
+                    gpu.destroy_buffer(t);
+                }
+                if let Some(t) = trace_buf {
+                    gpu.destroy_buffer(t);
+                }
+                return Err(e);
+            }
+        };
+        Ok(PassProgram {
+            program,
+            counts,
+            head_base: head_slot.0,
+            head_sources: head_slot.1,
+            attn: attn_built,
+            commits,
+            mtp: mtp_section,
+            steps: step_table,
+            store_buffers: attn
+                .iter()
+                .map(|a| a.store.buffers())
+                .chain(mtp_state.as_ref().map(|m| m.store.buffers()))
+                .collect(),
+            captures,
+            trace: trace_buf,
+        })
+    }
+
+    fn ensure_head(&mut self, stage: u32) -> Result<()> {
+        if !self.heads.contains_key(&stage) {
+            let h = Head::new(
+                &mut self.gpu,
+                &mut self.kernels,
+                &self.model.arena,
+                HeadSpec {
+                    exact: self.model.output,
+                    lowres: None,
+                    eps: Vec::new(),
+                    stage,
+                    cap: 2048,
+                    strict: self.opts.strict,
+                    x: self.work,
+                    x_base: self.regions.hidden,
+                },
+                &self.cost,
+            )?;
+            self.heads.insert(stage, h);
+        }
+        Ok(())
+    }
+
+    /// Runs one sub-pass of at most eight rows.
+    fn run_subpass(
+        &mut self,
+        rows: &[SubRow],
+        logits: bool,
+        draws: Option<&[SampleSpec]>,
+        mtp_rows: Option<&MtpRows>,
+        counters: &mut PassCounters,
+    ) -> Result<SubOut> {
+        let live = rows.len() as u32;
+        let stage = stage_for(live)?;
+        let trace = self.trace.is_some();
+        self.ensure_program(stage, trace)?;
+        let d = self.model.desc.dim;
+        // Tokens and the GDP row table.
+        let tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
+        self.gpu
+            .write_u32(self.params.buffer, u64::from(self.tokens_base), &tokens)?;
+        let mut table = Vec::with_capacity(rows.len() * RT_WORDS as usize);
+        for r in rows {
+            table.extend_from_slice(&[
+                r.parent.unwrap_or(RT_NONE),
+                self.pool.slot_base(r.read_slot),
+                self.pool.slot_base(r.write_slot),
+                0,
+            ]);
+        }
+        self.gpu
+            .write_u32(self.params.buffer, u64::from(ROW_TABLE_BASE), &table)?;
+        let store_rows: Vec<StoreRow> = rows
+            .iter()
+            .map(|r| StoreRow {
+                conversation: r.conversation,
+                parent: r.parent,
+            })
+            .collect();
+        let prog = self
+            .programs
+            .get(&(stage, trace))
+            .ok_or_else(|| Error::Plan("pass program".into()))?;
+        let mut counts = prog.counts.resolve(live);
+        for (a, (base, tab)) in self.attn.iter().zip(&prog.commits) {
+            commit_counts(
+                &mut self.gpu,
+                &a.store,
+                &a.deferred,
+                *base,
+                *tab,
+                &mut counts,
+            )?;
+        }
+        if let (Some(m), Some((base, tab))) = (&self.mtp, prog.commits.get(self.attn.len())) {
+            commit_counts(
+                &mut self.gpu,
+                &m.store,
+                &m.deferred,
+                *base,
+                *tab,
+                &mut counts,
+            )?;
+        }
+        // The MTP block: its rows, or nothing.
+        if let Some(sec) = &prog.mtp {
+            match (mtp_rows, &mut self.mtp) {
+                (Some(mr), Some(m)) if !mr.rows.is_empty() => {
+                    let k = mr.rows.len();
+                    self.gpu.write_u32(m.op.token_buffer(), 0, &mr.tokens)?;
+                    let (wk, hin) = m.op.hidden_input();
+                    for (row, h) in &mr.preload {
+                        self.gpu
+                            .write_f32(wk, u64::from(hin) + (*row * h.len()) as u64, h)?;
+                    }
+                    self.gpu.write_u32(
+                        self.params.buffer,
+                        u64::from(self.mtp_params.2),
+                        &mr.gather,
+                    )?;
+                    self.gpu.write_u32(
+                        self.params.buffer,
+                        u64::from(self.mtp_params.1),
+                        &[k as u32],
+                    )?;
+                    counts[sec.rows_source] = k as u32;
+                    let prep = m.op.attention().prepare(
+                        &mut self.gpu,
+                        &mut m.store,
+                        &mr.rows,
+                        &sec.src,
+                        sec.tab,
+                    )?;
+                    counts[sec.attn_base..sec.attn_base + sec.src.sources]
+                        .copy_from_slice(&prep.counts);
+                    counters.mtp_bytes += self.mtp_bytes;
+                }
+                _ => {
+                    for c in &mut counts[sec.sources.clone()] {
+                        *c = 0;
+                    }
+                }
+            }
+        }
+        let mut selecting = false;
+        for (a, (src, base, tab)) in self.attn.iter_mut().zip(&prog.attn) {
+            let prep =
+                a.op.prepare(&mut self.gpu, &mut a.store, &store_rows, src, *tab)?;
+            counts[*base..*base + src.sources].copy_from_slice(&prep.counts);
+            selecting |= prep.selecting > 0;
+            counters.indexer_bytes_expected += prep.indexer_bytes_expected;
+            if prep.selecting > 0 {
+                let q = &a.idx_q;
+                counters.trunk_bytes +=
+                    u64::from(q.rows) * u64::from(q.format.row_words(q.cols)) * 4;
+            }
+        }
+        let head = self
+            .heads
+            .get(&stage)
+            .ok_or_else(|| Error::Plan("head".into()))?;
+        let hc = head.pass_counts(&mut self.gpu, live, logits, draws)?;
+        counts[prog.head_base..prog.head_base + prog.head_sources].copy_from_slice(&hc);
+        if logits || draws.is_some() {
+            counters.head_bytes += head.matrix_bytes();
+        }
+        let stats = prog
+            .program
+            .run(&mut self.gpu, &counts, live, self.opts.mode)?;
+        for a in &mut self.attn {
+            a.deferred.clear();
+        }
+        if let Some(m) = &mut self.mtp {
+            m.deferred.clear();
+        }
+        counters.add(&stats);
+        counters.subpasses += 1;
+        counters.trunk_bytes += self.trunk_bytes;
+        counters.param_bytes += self.param_bytes;
+        let _ = selecting;
+        // Results the interface asks for: the hidden states.
+        let mut hidden = Vec::with_capacity(rows.len());
+        for r in 0..rows.len() {
+            hidden.push(self.gpu.read_f32(
+                self.work,
+                u64::from(self.regions.hidden) + (r * d) as u64,
+                d,
+            )?);
+        }
+        counters.host_read_bytes += (rows.len() * d * 4) as u64;
+        // Counters (and traces) from what the kernels left on the device.
+        let tracing = self.trace.is_some();
+        if let Some(eb) = &self.eb
+            && (self.opts.device_counters || tracing)
+        {
+            for m in &self.moe {
+                let rb = m.readback(&self.gpu, eb, live, tracing)?;
+                counters.host_read_bytes += 4 * (1 + 2 * u64::from(rb.items));
+                counters.expert_items += u64::from(rb.items);
+                counters.expert_columns += rb.columns_read;
+                counters.expert_bytes += m.expert_bytes(rb.items, rb.columns_read, rb.blocks_read);
+                if let Some(t) = &mut self.trace {
+                    let q = m.name.trim_start_matches("layers.");
+                    t.floats
+                        .entry(format!("router_keys.{q}"))
+                        .or_default()
+                        .extend_from_slice(&rb.keys);
+                    t.ints
+                        .entry(format!("router_topk.{q}"))
+                        .or_default()
+                        .extend(rb.chosen.iter().map(|e| *e as i32));
+                }
+            }
+        }
+        for a in self.attn.iter().filter(|_| self.opts.device_counters) {
+            let keys = a.op.keys_scored(&self.gpu)?;
+            counters.host_read_bytes += 4;
+            counters.indexer_bytes += keys * u64::from(self.model.desc.attn.indexer_dim as u32) * 4;
+        }
+        if let Some(t) = &mut self.trace {
+            let prog = &self.programs[&(stage, trace)];
+            if let Some(tb) = prog.trace {
+                for c in &prog.captures {
+                    for r in 0..rows.len() as u32 {
+                        let v = self.gpu.read_f32(
+                            tb,
+                            u64::from(c.at + r * c.stride),
+                            c.width as usize,
+                        )?;
+                        t.floats.entry(c.name.clone()).or_default().extend(v);
+                    }
+                }
+            }
+            // Indexer selection of the rows that selected.
+            let topk = self.model.desc.attn.topk as u32;
+            for a in &self.attn {
+                let p = a.position;
+                for (r, rl) in a.store.pass().rows.iter().enumerate() {
+                    let n = rl.context();
+                    if n <= topk {
+                        continue;
+                    }
+                    let sel = a.op.read_selection(&self.gpu, r as u32, n)?;
+                    let mut keep = vec![false; n as usize];
+                    for s in &sel {
+                        keep[*s as usize] = true;
+                    }
+                    let excluded: Vec<i32> = (0..n as i32).filter(|i| !keep[*i as usize]).collect();
+                    t.ints
+                        .entry(format!("indexer_excluded_counts.{p}"))
+                        .or_default()
+                        .push(excluded.len() as i32);
+                    t.ints
+                        .entry(format!("indexer_excluded.{p}"))
+                        .or_default()
+                        .extend(excluded);
+                    let scores = a.op.read_scores(&self.gpu, r as u32, n)?;
+                    t.floats
+                        .entry(format!("indexer_scores_all.{p}"))
+                        .or_default()
+                        .extend_from_slice(&scores);
+                    t.floats.insert(format!("indexer_scores_last.{p}"), scores);
+                }
+            }
+        }
+        // MTP outputs (the interface returns them) and traces.
+        let mut mtp_hidden = Vec::new();
+        if let (Some(mr), Some(m)) = (mtp_rows, &self.mtp)
+            && !mr.rows.is_empty()
+        {
+            for k in 0..mr.rows.len() as u32 {
+                mtp_hidden.push(m.op.read(&self.gpu, MtpRegion::HiddenOut, k)?);
+                counters.host_read_bytes += (d * 4) as u64;
+                if let Some(t) = &mut self.trace {
+                    for (name, region) in [
+                        ("mtp.x0", MtpRegion::X0),
+                        ("mtp.after_attention", MtpRegion::AfterAttention),
+                    ] {
+                        let v = m.op.read(&self.gpu, region, k)?;
+                        t.floats.entry(name.into()).or_default().extend(v);
+                    }
+                    let y = m.op.read(&self.gpu, MtpRegion::Routed, k)?;
+                    let g = m.op.read(&self.gpu, MtpRegion::Shared, k)?;
+                    t.floats
+                        .entry("mtp.ffn_out".into())
+                        .or_default()
+                        .extend(y.iter().zip(&g).map(|(a, b)| a + b));
+                }
+            }
+            if let (Some(t), Some(eb)) = (&mut self.trace, &self.eb) {
+                let s = &self.model.moe;
+                let tables = s.tables();
+                let tb = u64::from(eb.table_base(eb.layers() - 1));
+                let k = mr.rows.len();
+                let keys = self.gpu.read_f32(
+                    eb.tables,
+                    tb + u64::from(tables.keys()),
+                    k * s.experts as usize,
+                )?;
+                let chosen = self.gpu.read_u32(
+                    eb.tables,
+                    tb + u64::from(tables.chosen()),
+                    k * s.top_k as usize,
+                )?;
+                t.floats
+                    .entry("mtp.router_keys".into())
+                    .or_default()
+                    .extend(keys);
+                t.ints
+                    .entry("mtp.router_topk".into())
+                    .or_default()
+                    .extend(chosen.iter().map(|e| *e as i32));
+            }
+        }
+        Ok(SubOut {
+            hidden,
+            stage,
+            mtp_hidden,
+        })
+    }
+
+    /// Runs the commit copies that wait for the next pass now (one
+    /// submission), for operations that read or change the stores outside a
+    /// pass.
+    fn flush_commits(&mut self) -> Result<()> {
+        let mut cmds = Vec::new();
+        for a in &mut self.attn {
+            cmds.extend(a.store.copy_commands(&a.deferred));
+            a.deferred.clear();
+        }
+        if let Some(m) = &mut self.mtp {
+            cmds.extend(m.store.copy_commands(&m.deferred));
+            m.deferred.clear();
+        }
+        if !cmds.is_empty() {
+            self.gpu.run_once(&[cmds])?;
+        }
+        Ok(())
+    }
+
+    /// Discards the rows of the last call: provisional store rows are taken
+    /// back, private GDP slots return to the pool.
+    fn discard(&mut self) -> Result<()> {
+        self.reclaim();
+        let waiting = self.attn.iter().any(|a| !a.deferred.is_empty())
+            || self.mtp.as_ref().is_some_and(|m| !m.deferred.is_empty());
+        if waiting && self.pending.is_some() {
+            self.flush_commits()?;
+        }
+        let Some(p) = self.pending.take() else {
+            return Ok(());
+        };
+        for (conv, (len, mtp_len)) in &p.provisional {
+            for a in &mut self.attn {
+                a.store.truncate(*conv, *len)?;
+            }
+            if let Some(m) = &mut self.mtp {
+                m.store.truncate(*conv, *mtp_len)?;
+            }
+        }
+        for s in p.slots {
+            self.pool.release(s);
+        }
+        Ok(())
+    }
+
+    fn conv(&self, c: ConversationId) -> Result<&Conv> {
+        self.convs
+            .get(&c)
+            .ok_or_else(|| Error::Range(format!("no conversation {c}")))
+    }
+
+    /// The forward pass with optional drawing on the device: rows with a
+    /// [`SampleSpec`] get their token drawn by the head on the device (only
+    /// token and confidence come back; `None` when the head hands the row
+    /// back to the host, see [`HeadChoice::fallback`]).
+    pub fn forward_draw(
+        &mut self,
+        requests: &[RowRequest],
+        options: &PassOptions,
+        draws: &[Option<SampleSpec>],
+    ) -> Result<(PassOutput, Vec<Option<HeadChoice>>)> {
+        if draws.len() != requests.len() && !draws.is_empty() {
+            return Err(Error::Range(
+                "forward_draw: one draw entry per row (or none)".into(),
+            ));
+        }
+        self.forward_impl(requests, options, draws)
+    }
+
+    fn forward_impl(
+        &mut self,
+        requests: &[RowRequest],
+        options: &PassOptions,
+        draws: &[Option<SampleSpec>],
+    ) -> Result<(PassOutput, Vec<Option<HeadChoice>>)> {
+        let started = Instant::now();
+        self.discard()?;
+        let rows: Vec<Row> = requests.iter().map(|r| r.row).collect();
+        validate_rows(&rows, |c| self.convs.get(&c).map(|s| s.tokens.len() as u64))
+            .map_err(row_err)?;
+        let n = rows.len();
+        let desc = self.model.desc.clone();
+        if n == 0 {
+            self.pending = Some(Pending::default());
+            return Ok((PassOutput::new(desc.dim, desc.vocab), Vec::new()));
+        }
+        if n > self.opts.max_pass_rows as usize {
+            return Err(Error::Range(format!(
+                "a pass of {n} rows exceeds the limit of {} rows; split it",
+                self.opts.max_pass_rows
+            )));
+        }
+        if requests.iter().any(|r| r.token as usize >= desc.vocab) {
+            return Err(Error::Range("token outside the vocabulary".into()));
+        }
+        let stage_max = MAX_STAGE as usize;
+        if n > stage_max {
+            // Every conversation must be one chain.
+            let mut last: HashMap<ConversationId, usize> = HashMap::new();
+            for (i, r) in rows.iter().enumerate() {
+                let want = last.get(&r.conversation).map(|p| *p as u32);
+                if r.parent != want {
+                    return Err(Error::Range(format!(
+                        "a pass of more than {stage_max} rows must hold one chain per conversation (row {i})"
+                    )));
+                }
+                last.insert(r.conversation, i);
+            }
+        }
+        if options.mtp_context {
+            let Some(_) = &self.mtp else {
+                return Err(Error::Range("the model has no MTP block".into()));
+            };
+            for r in &rows {
+                let c = self.conv(r.conversation)?;
+                if c.mtp_len != c.tokens.len().saturating_sub(1) {
+                    return Err(Error::Range(
+                        "the conversation was not computed with MTP context from its start".into(),
+                    ));
+                }
+            }
+        }
+        // Slots for every row.
+        let mut slots = Vec::with_capacity(n);
+        for _ in 0..n {
+            match self.pool.alloc() {
+                Ok(s) => slots.push(s),
+                Err(e) => {
+                    for s in slots {
+                        self.pool.release(s);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let mut pending = Pending {
+            rows: rows.clone(),
+            tokens: requests.iter().map(|r| r.token).collect(),
+            slots: slots.clone(),
+            hidden: Vec::with_capacity(n),
+            has_mtp: vec![false; n],
+            ..Pending::default()
+        };
+        let mut counters = PassCounters {
+            rows: n as u32,
+            ..PassCounters::default()
+        };
+        let mut out = PassOutput::new(desc.dim, desc.vocab);
+        let mut choices: Vec<Option<HeadChoice>> = vec![None; if draws.is_empty() { 0 } else { n }];
+        let result = (|| -> Result<()> {
+            let mut start = 0;
+            while start < n {
+                let end = (start + stage_max).min(n);
+                let mut sub = Vec::with_capacity(end - start);
+                for i in start..end {
+                    let r = &rows[i];
+                    let local_parent = r.parent.filter(|p| (*p as usize) >= start);
+                    let read_slot = match r.parent {
+                        Some(p) => slots[p as usize],
+                        None => self.conv(r.conversation)?.slot,
+                    };
+                    sub.push(SubRow {
+                        conversation: r.conversation,
+                        token: requests[i].token,
+                        parent: local_parent.map(|p| p - start as u32),
+                        read_slot,
+                        write_slot: slots[i],
+                    });
+                }
+                let want_logits = requests[start..end].iter().any(|r| r.logits);
+                let want_draw = !draws.is_empty() && draws[start..end].iter().any(Option::is_some);
+                let specs: Option<Vec<SampleSpec>> = want_draw.then(|| {
+                    draws[start..end]
+                        .iter()
+                        .map(|s| s.unwrap_or_else(SampleSpec::greedy))
+                        .collect()
+                });
+                let mtp_rows = if options.mtp_context {
+                    Some(self.plan_mtp(&rows, requests, start, end, &pending)?)
+                } else {
+                    None
+                };
+                let so = self.run_subpass(
+                    &sub,
+                    want_logits,
+                    specs.as_deref(),
+                    mtp_rows.as_ref(),
+                    &mut counters,
+                )?;
+                let live = (end - start) as u32;
+                let mut logits: Vec<Option<Vec<f32>>> = vec![None; end - start];
+                let head = self
+                    .heads
+                    .get(&so.stage)
+                    .ok_or_else(|| Error::Plan("head".into()))?;
+                for (r, req) in requests[start..end].iter().enumerate() {
+                    // Rows the device hands back read their logits too.
+                    if req.logits {
+                        logits[r] = Some(head.read_logits(&self.gpu, r as u32)?);
+                        counters.host_read_bytes += desc.vocab as u64 * 4;
+                    }
+                }
+                if want_draw {
+                    let ch = head.read_draws(&self.gpu, live)?;
+                    counters.host_read_bytes += u64::from(live) * 32;
+                    for (r, c) in ch.into_iter().enumerate() {
+                        if draws[start + r].is_some() {
+                            choices[start + r] = Some(c);
+                        }
+                    }
+                }
+                // MTP context rows.
+                let mut mtp_out: Vec<Option<Vec<f32>>> = vec![None; end - start];
+                pending.last_mtp_rows.clear();
+                if let Some(mr) = &mtp_rows {
+                    for (k, i) in mr.index.iter().enumerate() {
+                        pending.has_mtp[*i] = true;
+                        mtp_out[*i - start] = Some(so.mtp_hidden[k].clone());
+                    }
+                    pending.last_mtp_rows = mr.index.clone();
+                }
+                for (r, h) in so.hidden.iter().enumerate() {
+                    out.push_row(h, logits[r].as_deref(), mtp_out[r].as_deref());
+                }
+                pending.hidden.extend(so.hidden);
+                if end < n {
+                    // Provisional commit of this sub-pass: the next one sees it.
+                    for r in &rows[start..end] {
+                        let c = r.conversation;
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            pending.provisional.entry(c)
+                        {
+                            let conv = self.conv(c)?;
+                            e.insert((conv.tokens.len() as u64, conv.mtp_len as u64));
+                        }
+                    }
+                    let all: Vec<u32> = (0..(end - start) as u32).collect();
+                    for a in &mut self.attn {
+                        // Run by the program of the next sub-pass.
+                        let copies = a.store.commit_deferred(&mut self.gpu, &all)?;
+                        a.deferred.extend(copies);
+                    }
+                    if let Some(m) = &mut self.mtp {
+                        let mrows: Vec<u32> = (0..pending.last_mtp_rows.len() as u32).collect();
+                        if !mrows.is_empty() {
+                            let copies = m.store.commit_deferred(&mut self.gpu, &mrows)?;
+                            m.deferred.extend(copies);
+                        }
+                    }
+                }
+                pending.last_start = start;
+                start = end;
+            }
+            Ok(())
+        })();
+        self.pending = Some(pending);
+        if let Err(e) = result {
+            self.discard()?;
+            return Err(e);
+        }
+        counters.total_s = started.elapsed().as_secs_f64();
+        self.last = counters;
+        Ok((out, choices))
+    }
+
+    /// The MTP rows of a sub-pass: every row at a position above 0 pairs
+    /// its token with the hidden state of the position before.
+    fn plan_mtp(
+        &self,
+        rows: &[Row],
+        requests: &[RowRequest],
+        start: usize,
+        end: usize,
+        pending: &Pending,
+    ) -> Result<MtpRows> {
+        let d = self.model.desc.dim;
+        let mut out = MtpRows::default();
+        let mut local_of: HashMap<usize, u32> = HashMap::new();
+        for i in start..end {
+            let r = &rows[i];
+            if r.position == 0 {
+                continue;
+            }
+            let k = out.rows.len();
+            let parent = r.parent.and_then(|p| local_of.get(&(p as usize)).copied());
+            match r.parent {
+                Some(p) if (p as usize) >= start => out.gather.push(p - start as u32),
+                Some(p) => {
+                    out.gather.push(u32::MAX);
+                    out.preload.push((k, pending.hidden[p as usize].clone()));
+                }
+                None => {
+                    let h = self.conv(r.conversation)?.last_hidden.clone();
+                    if h.len() != d {
+                        return Err(Error::Range(
+                            "MTP: no hidden state of the position before".into(),
+                        ));
+                    }
+                    out.gather.push(u32::MAX);
+                    out.preload.push((k, h));
+                }
+            }
+            local_of.insert(i, k as u32);
+            out.rows.push(StoreRow {
+                conversation: r.conversation,
+                parent,
+            });
+            out.tokens.push(requests[i].token);
+            out.index.push(i);
+        }
+        Ok(out)
+    }
+
+    fn commit_impl(&mut self, selected: &[u32]) -> Result<()> {
+        self.reclaim();
+        let Some(p) = self.pending.take() else {
+            return Err(Error::Range(
+                "commit: there is no pass to commit from".into(),
+            ));
+        };
+        if let Err(e) = validate_commit(&p.rows, selected) {
+            self.pending = Some(p);
+            self.discard()?;
+            return Err(row_err(e));
+        }
+        // Chains per conversation.
+        let mut chains: HashMap<ConversationId, Vec<usize>> = HashMap::new();
+        for s in selected {
+            let i = *s as usize;
+            chains.entry(p.rows[i].conversation).or_default().push(i);
+        }
+        // Stores: rows of the last sub-pass by their local index.
+        let locals: Vec<u32> = selected
+            .iter()
+            .filter(|s| **s as usize >= p.last_start)
+            .map(|s| *s - p.last_start as u32)
+            .collect();
+        self.flush_commits()?;
+        for a in &mut self.attn {
+            // Run by the program of the next pass (or flushed before
+            // anything else reads or changes the store).
+            let copies = a.store.commit_deferred(&mut self.gpu, &locals)?;
+            a.deferred.extend(copies);
+        }
+        if let Some(m) = &mut self.mtp {
+            let mlocals: Vec<u32> = selected
+                .iter()
+                .filter_map(|s| {
+                    p.last_mtp_rows
+                        .iter()
+                        .position(|r| *r == *s as usize)
+                        .map(|k| k as u32)
+                })
+                .collect();
+            let copies = m.store.commit_deferred(&mut self.gpu, &mlocals)?;
+            m.deferred.extend(copies);
+        }
+        // Lengths after the commit; take back provisional rows beyond them.
+        let mut keep: Vec<u32> = Vec::new();
+        for (conv, chain) in &chains {
+            let c = self
+                .convs
+                .get_mut(conv)
+                .ok_or_else(|| Error::Range(format!("no conversation {conv}")))?;
+            let old_len = p
+                .provisional
+                .get(conv)
+                .map_or(c.tokens.len() as u64, |v| v.0);
+            let old_mtp = p.provisional.get(conv).map_or(c.mtp_len as u64, |v| v.1);
+            let new_len = old_len + chain.len() as u64;
+            let new_mtp = old_mtp + chain.iter().filter(|i| p.has_mtp[**i]).count() as u64;
+            for a in &mut self.attn {
+                if a.store.len(*conv).is_some_and(|l| l > new_len) {
+                    a.store.truncate(*conv, new_len)?;
+                }
+            }
+            if let Some(m) = &mut self.mtp
+                && m.store.len(*conv).is_some_and(|l| l > new_mtp)
+            {
+                m.store.truncate(*conv, new_mtp)?;
+            }
+            for i in chain {
+                c.tokens.push(p.tokens[*i]);
+            }
+            c.mtp_len = new_mtp as usize;
+            let last = *chain
+                .last()
+                .ok_or_else(|| Error::Range("empty chain".into()))?;
+            c.last_hidden = p.hidden[last].clone();
+            let old = std::mem::replace(&mut c.slot, p.slots[last]);
+            self.pool.release(old);
+            keep.push(p.slots[last]);
+        }
+        // Conversations extended provisionally without any committed row.
+        for (conv, (len, mtp)) in &p.provisional {
+            if chains.contains_key(conv) {
+                continue;
+            }
+            for a in &mut self.attn {
+                a.store.truncate(*conv, *len)?;
+            }
+            if let Some(m) = &mut self.mtp {
+                m.store.truncate(*conv, *mtp)?;
+            }
+        }
+        for s in p.slots {
+            if !keep.contains(&s) {
+                self.pool.release(s);
+            }
+        }
+        Ok(())
+    }
+
+    fn build_draft(&mut self, previous: bool) -> Result<PassProgram> {
+        self.ensure_mtp_head()?;
+        let VkBackend {
+            gpu,
+            kernels,
+            cost,
+            model,
+            attn,
+            eb,
+            mtp: mtp_state,
+            mtp_params,
+            params,
+            ..
+        } = self;
+        let m = mtp_state
+            .as_ref()
+            .ok_or_else(|| Error::Range("the model has no MTP block".into()))?;
+        let eb = eb
+            .as_ref()
+            .ok_or_else(|| Error::Plan("expert buffers missing".into()))?;
+        let mut counts = CountSources::new();
+        let mut stages = Vec::new();
+        let mut commits = Vec::new();
+        let mut owned: Vec<BufferId> = Vec::new();
+        let result = (|| -> Result<(MtpSection, usize, usize)> {
+            let stores: Vec<(&KvStore, String)> = attn
+                .iter()
+                .map(|a| (&a.store, format!("layers.{}", a.position)))
+                .chain(std::iter::once((&m.store, "mtp".to_string())))
+                .collect();
+            for (store, name) in stores {
+                let (base, tab) =
+                    commit_stages(gpu, kernels, store, &name, &mut counts, &mut stages)?;
+                owned.push(tab);
+                commits.push((base, tab));
+            }
+            let first = counts.len();
+            let rows_source = counts.reserve(1);
+            let tab =
+                gpu.create_io_buffer(u64::from(m.op.attention().table_words(&m.store)) * 4)?;
+            owned.push(tab);
+            let source = if previous {
+                HiddenSource::PreviousOutput
+            } else {
+                HiddenSource::Input
+            };
+            let (ms, src, attn_base) = m.op.pass_stages(
+                gpu,
+                kernels,
+                &model.arena,
+                &m.store,
+                source,
+                tab,
+                eb,
+                eb.layers() - 1,
+                (params.buffer, mtp_params.0, mtp_params.1),
+                rows_source,
+                &mut counts,
+            )?;
+            stages.extend(ms);
+            let head = m
+                .head
+                .as_ref()
+                .ok_or_else(|| Error::Plan("MTP head".into()))?;
+            let (mut hs, n) = head.pass_stages();
+            let base = counts.reserve(n);
+            for st in &mut hs {
+                if let Stage::Work(wk) = st {
+                    wk.count_source += base;
+                    wk.weight_bytes_per_unit = 0;
+                    if wk.label == "head-logits" {
+                        wk.barrier_before = true;
+                    }
+                }
+            }
+            stages.extend(hs);
+            Ok((
+                MtpSection {
+                    src,
+                    attn_base,
+                    tab,
+                    rows_source,
+                    sources: first..counts.len(),
+                },
+                base,
+                n,
+            ))
+        })();
+        let (section, head_base, head_sources) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                for t in owned {
+                    gpu.destroy_buffer(t);
+                }
+                return Err(e);
+            }
+        };
+        let program = match Program::build(gpu, &stages, cost.seconds_per_dispatch) {
+            Ok(p) => p,
+            Err(e) => {
+                for t in owned {
+                    gpu.destroy_buffer(t);
+                }
+                return Err(e);
+            }
+        };
+        Ok(PassProgram {
+            program,
+            counts,
+            head_base,
+            head_sources,
+            attn: Vec::new(),
+            commits,
+            mtp: Some(section),
+            steps: Vec::new(),
+            store_buffers: attn
+                .iter()
+                .map(|a| a.store.buffers())
+                .chain(std::iter::once(m.store.buffers()))
+                .collect(),
+            captures: Vec::new(),
+            trace: None,
+        })
+    }
+
+    fn ensure_mtp_head(&mut self) -> Result<()> {
+        let need = self.mtp.as_ref().is_some_and(|m| m.head.is_none());
+        if need {
+            let (buf, base) = self
+                .mtp
+                .as_ref()
+                .ok_or_else(|| Error::Range("no MTP".into()))?
+                .op
+                .head_input();
+            let h = Head::new(
+                &mut self.gpu,
+                &mut self.kernels,
+                &self.model.arena,
+                HeadSpec {
+                    exact: self.model.output,
+                    lowres: None,
+                    eps: Vec::new(),
+                    stage: 1,
+                    cap: 2048,
+                    strict: self.opts.strict,
+                    x: buf,
+                    x_base: base,
+                },
+                &self.cost,
+            )?;
+            if let Some(m) = &mut self.mtp {
+                m.head = Some(h);
+            }
+        }
+        Ok(())
+    }
+
+    /// One draft step as one submission: the MTP block on one row, then the
+    /// head (a greedy draw on the device, or the logits for a picker).
+    /// Returns the step's hidden state and the token or the logits.
+    fn draft_step(
+        &mut self,
+        conversation: ConversationId,
+        token: TokenId,
+        hidden: Option<&[f32]>,
+        want_logits: bool,
+    ) -> Result<DraftStep> {
+        let previous = hidden.is_none();
+        let now = self.stores_buffers();
+        let stale = self
+            .mtp
+            .as_ref()
+            .and_then(|m| m.drafts.get(&previous))
+            .is_some_and(|p| p.store_buffers != now);
+        if stale && let Some(p) = self.mtp.as_mut().and_then(|m| m.drafts.remove(&previous)) {
+            p.free(&mut self.gpu);
+        }
+        if self
+            .mtp
+            .as_ref()
+            .is_some_and(|m| !m.drafts.contains_key(&previous))
+        {
+            let p = self.build_draft(previous)?;
+            if let Some(m) = &mut self.mtp {
+                m.drafts.insert(previous, p);
+            }
+        }
+        let mode = self.opts.mode;
+        let m = self
+            .mtp
+            .as_mut()
+            .ok_or_else(|| Error::Range("the model has no MTP block".into()))?;
+        let prog = m
+            .drafts
+            .get(&previous)
+            .ok_or_else(|| Error::Plan("draft program".into()))?;
+        let mut counts = prog.counts.resolve(1);
+        for (a, (base, tab)) in self.attn.iter().zip(&prog.commits) {
+            commit_counts(
+                &mut self.gpu,
+                &a.store,
+                &a.deferred,
+                *base,
+                *tab,
+                &mut counts,
+            )?;
+        }
+        let (base, tab) = prog.commits[self.attn.len()];
+        commit_counts(&mut self.gpu, &m.store, &m.deferred, base, tab, &mut counts)?;
+        let sec = prog
+            .mtp
+            .as_ref()
+            .ok_or_else(|| Error::Plan("draft program".into()))?;
+        self.gpu.write_u32(m.op.token_buffer(), 0, &[token])?;
+        if let Some(h) = hidden {
+            let (wk, hin) = m.op.hidden_input();
+            self.gpu.write_f32(wk, u64::from(hin), h)?;
+        }
+        self.gpu
+            .write_u32(self.params.buffer, u64::from(self.mtp_params.1), &[1])?;
+        counts[sec.rows_source] = 1;
+        let prep = m.op.attention().prepare(
+            &mut self.gpu,
+            &mut m.store,
+            &[StoreRow {
+                conversation,
+                parent: None,
+            }],
+            &sec.src,
+            sec.tab,
+        )?;
+        counts[sec.attn_base..sec.attn_base + sec.src.sources].copy_from_slice(&prep.counts);
+        let head = m
+            .head
+            .as_ref()
+            .ok_or_else(|| Error::Plan("MTP head".into()))?;
+        let greedy = [SampleSpec::greedy()];
+        let hc = head.pass_counts(
+            &mut self.gpu,
+            1,
+            want_logits,
+            (!want_logits).then_some(&greedy[..]),
+        )?;
+        counts[prog.head_base..prog.head_base + prog.head_sources].copy_from_slice(&hc);
+        let stats = prog.program.run(&mut self.gpu, &counts, 1, mode)?;
+        self.last.add(&stats);
+        for a in &mut self.attn {
+            a.deferred.clear();
+        }
+        m.deferred.clear();
+        let h = m.op.read(&self.gpu, MtpRegion::HiddenOut, 0)?;
+        let (choice, logits) = if want_logits {
+            (None, Some(head.read_logits(&self.gpu, 0)?))
+        } else {
+            (head.read_draws(&self.gpu, 1)?.into_iter().next(), None)
+        };
+        // The row joins the block's store for the next step.
+        let copies = m.store.commit_deferred(&mut self.gpu, &[0])?;
+        m.deferred.extend(copies);
+        Ok((h, choice, logits))
+    }
+
+    fn draft_impl(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+        mut picker: Option<&mut dyn DraftPicker>,
+    ) -> Result<PickedDraft> {
+        self.discard()?;
+        let (len, last_hidden, ok) = {
+            let c = self.conv(conversation)?;
+            (
+                c.tokens.len(),
+                c.last_hidden.clone(),
+                c.mtp_len == c.tokens.len().saturating_sub(1),
+            )
+        };
+        if self.mtp.is_none() {
+            return Err(Error::Range("the model has no MTP block".into()));
+        }
+        if len == 0 || !ok {
+            return Err(Error::Range(
+                "a draft needs a conversation computed with MTP context from its start".into(),
+            ));
+        }
+        let before = self
+            .mtp
+            .as_ref()
+            .and_then(|m| m.store.len(conversation))
+            .ok_or_else(|| Error::Range("MTP store".into()))?;
+        self.last = PassCounters::default();
+        let mut draft = PickedDraft::default();
+        let mut token = first_token;
+        let mut result = Ok(());
+        for k in 0..steps {
+            let position = (len + 1 + k) as Position;
+            let step = self.draft_step(
+                conversation,
+                token,
+                (k == 0).then_some(&last_hidden[..]),
+                picker.is_some(),
+            );
+            let (h, choice, logits) = match step {
+                Ok(v) => v,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let pick = match (&mut picker, choice, logits) {
+                (Some(p), _, Some(l)) => p.pick(conversation, position, &l),
+                (None, Some(c), _) => match c.token {
+                    Some(t) => Some(DraftPick {
+                        token: t,
+                        probability: f32::NAN,
+                    }),
+                    None => {
+                        // The device handed the row back: greedy on the host.
+                        let l = self
+                            .mtp
+                            .as_ref()
+                            .and_then(|m| m.head.as_ref())
+                            .map(|hd| hd.read_logits(&self.gpu, 0))
+                            .transpose()?
+                            .unwrap_or_default();
+                        Some(DraftPick {
+                            token: argmax(&l),
+                            probability: f32::NAN,
+                        })
+                    }
+                },
+                _ => None,
+            };
+            let Some(pick) = pick else {
+                break;
+            };
+            if pick.token as usize >= self.model.desc.vocab {
+                result = Err(Error::Range(format!(
+                    "the draft picker chose token {} outside the vocabulary",
+                    pick.token
+                )));
+                break;
+            }
+            draft.hidden.extend_from_slice(&h);
+            draft.tokens.push(pick.token);
+            draft.probabilities.push(pick.probability);
+            token = pick.token;
+        }
+        if let Some(m) = &mut self.mtp {
+            // The last step's copy is dropped with the rows it would append.
+            m.deferred.clear();
+            m.store.truncate(conversation, before)?;
+        }
+        result.map(|_| draft)
+    }
+}
+
+/// What a draft step returns: its hidden state, the drawn token (greedy) or
+/// the logits (for a picker).
+type DraftStep = (Vec<f32>, Option<HeadChoice>, Option<Vec<f32>>);
+
+/// The commit stages of one store (one per pool buffer) at the start of a
+/// program; returns the first count source and the table buffer.
+fn commit_stages(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    store: &KvStore,
+    name: &str,
+    counts: &mut CountSources,
+    stages: &mut Vec<Stage>,
+) -> Result<(usize, BufferId)> {
+    let nbuf = store.buffers();
+    let tab = gpu.create_io_buffer((nbuf.max(1) * COMMIT_CAP * 4 * 4) as u64)?;
+    let base = counts.reserve(nbuf);
+    let sh = store.shape();
+    let pipe = match pipeline(
+        gpu,
+        kernels,
+        &TrunkKey::KvCommit {
+            kvw: sh.kv_row_words(),
+            di: sh.idx_dim,
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            gpu.destroy_buffer(tab);
+            return Err(e);
+        }
+    };
+    for b in 0..nbuf {
+        let mut pc = [0u32; PC_WORDS];
+        pc[1] = (b * COMMIT_CAP * 4) as u32;
+        stages.push(Stage::Work(Work {
+            label: format!("{name} commit"),
+            pipeline: pipe,
+            buffers: [
+                store.pending_kv(),
+                store.pending_idx(),
+                store.kv_buffer(b),
+                store.idx_buffer(b),
+                tab,
+            ],
+            pc,
+            x_groups: 1,
+            max_units: COMMIT_CAP as u32,
+            seconds_per_unit: 0.0,
+            weight_bytes_per_unit: 0,
+            barrier_before: false,
+            count_source: base + b,
+        }));
+    }
+    Ok((base, tab))
+}
+
+/// Writes the commit table of one store and its counts.
+fn commit_counts(
+    gpu: &mut Gpu,
+    store: &KvStore,
+    deferred: &[CommitCopy],
+    base: usize,
+    tab: BufferId,
+    counts: &mut [u32],
+) -> Result<()> {
+    let nbuf = store.buffers();
+    let mut table = vec![0u32; nbuf * COMMIT_CAP * 4];
+    let mut n = vec![0usize; nbuf];
+    for c in deferred {
+        let b = c.buffer as usize;
+        if b >= nbuf || n[b] >= COMMIT_CAP {
+            return Err(Error::Plan("too many deferred commits".into()));
+        }
+        let at = (b * COMMIT_CAP + n[b]) * 4;
+        table[at..at + 3].copy_from_slice(&[c.slot, c.idx_word, c.kv_word]);
+        n[b] += 1;
+    }
+    if !deferred.is_empty() {
+        gpu.write_u32(tab, 0, &table)?;
+    }
+    for (b, count) in n.iter().enumerate() {
+        counts[base + b] = *count as u32;
+    }
+    Ok(())
+}
+
+/// Dispatch stages in a list.
+fn count_dispatches(stages: &[Stage]) -> usize {
+    stages
+        .iter()
+        .filter(|s| matches!(s, Stage::Work(_) | Stage::Indirect { .. }))
+        .count()
+}
+
+/// Largest number of deferred commit copies per pool buffer and pass.
+const COMMIT_CAP: usize = MAX_STAGE as usize;
+
+/// Destination of the trace copies until the trace buffer exists.
+const TRACE_PLACEHOLDER: BufferId = BufferId(u32::MAX);
+
+/// The committed rows of a store; rows whose commit copy waits for the next
+/// pass are still in their pending slots and are read from there.
+fn export_rows(
+    gpu: &Gpu,
+    store: &KvStore,
+    deferred: &[CommitCopy],
+    conversation: ConversationId,
+    rows: &mut AttnRows,
+) -> Result<()> {
+    let mut e = store.export(gpu, conversation)?;
+    let sh = store.shape();
+    let (da, di) = (sh.key_dim as usize, sh.idx_dim as usize);
+    for c in deferred.iter().filter(|c| c.conversation == conversation) {
+        let (k, v, ki) = store.read_pending(gpu, c.slot)?;
+        let p = c.position as usize;
+        e.k[p * da..(p + 1) * da].copy_from_slice(&k);
+        e.v[p * da..(p + 1) * da].copy_from_slice(&v);
+        e.ki[p * di..(p + 1) * di].copy_from_slice(&ki);
+    }
+    rows.k = e.k;
+    rows.v = e.v;
+    rows.ki = e.ki;
+    Ok(())
+}
+
+fn to_layer_state(l: GdpLayerData) -> GdpLayerState {
+    GdpLayerState {
+        z: l.z,
+        window: l.window,
+    }
+}
+
+impl Backend for VkBackend {
+    type Error = Error;
+    type Checkpoint = VkCheckpoint;
+
+    fn desc(&self) -> &ModelDesc {
+        &self.model.desc
+    }
+
+    fn open(&mut self, conversation: ConversationId) -> Result<()> {
+        self.discard()?;
+        if self.convs.contains_key(&conversation) {
+            return Err(Error::Range(format!(
+                "conversation {conversation} is already open"
+            )));
+        }
+        if self.convs.len() >= self.opts.max_conversations as usize {
+            return Err(Error::Range(format!(
+                "at most {} conversations are open at a time",
+                self.opts.max_conversations
+            )));
+        }
+        let slot = self.pool.alloc()?;
+        if let Err(e) = self.pool.zero(&mut self.gpu, slot) {
+            self.pool.release(slot);
+            return Err(e);
+        }
+        for a in &mut self.attn {
+            a.store.open(conversation)?;
+        }
+        if let Some(m) = &mut self.mtp {
+            m.store.open(conversation)?;
+        }
+        self.convs.insert(
+            conversation,
+            Conv {
+                tokens: Vec::new(),
+                slot,
+                last_hidden: Vec::new(),
+                mtp_len: 0,
+            },
+        );
+        Ok(())
+    }
+
+    fn close(&mut self, conversation: ConversationId) -> Result<()> {
+        self.discard()?;
+        self.flush_commits()?;
+        let c = self
+            .convs
+            .remove(&conversation)
+            .ok_or_else(|| Error::Range(format!("no conversation {conversation}")))?;
+        self.pool.release(c.slot);
+        for a in &mut self.attn {
+            a.store.close(conversation)?;
+        }
+        if let Some(m) = &mut self.mtp {
+            m.store.close(conversation)?;
+        }
+        Ok(())
+    }
+
+    fn committed_len(&self, conversation: ConversationId) -> Option<Position> {
+        self.convs
+            .get(&conversation)
+            .map(|c| c.tokens.len() as Position)
+    }
+
+    fn forward(&mut self, rows: &[RowRequest], options: &PassOptions) -> Result<PassOutput> {
+        self.forward_impl(rows, options, &[]).map(|(o, _)| o)
+    }
+
+    fn commit(&mut self, rows: &[u32]) -> Result<()> {
+        self.commit_impl(rows)
+    }
+
+    fn checkpoint(&mut self, conversation: ConversationId) -> Result<VkCheckpoint> {
+        self.reclaim();
+        let c = self.conv(conversation)?.clone();
+        let slot = self.pool.alloc()?;
+        if let Err(e) = self.pool.copy(&mut self.gpu, c.slot, slot) {
+            self.pool.release(slot);
+            return Err(e);
+        }
+        Ok(VkCheckpoint {
+            len: c.tokens.len(),
+            mtp_len: c.mtp_len,
+            last_hidden: c.last_hidden,
+            slot: Arc::new(SlotGuard {
+                slot,
+                released: self.released.clone(),
+            }),
+        })
+    }
+
+    fn rollback(&mut self, conversation: ConversationId, cp: &VkCheckpoint) -> Result<()> {
+        self.discard()?;
+        self.flush_commits()?;
+        let c = self.conv(conversation)?.clone();
+        if cp.len > c.tokens.len() || cp.mtp_len > c.mtp_len {
+            return Err(Error::Range(format!(
+                "checkpoint at {} tokens does not precede the current state at {} tokens",
+                cp.len,
+                c.tokens.len()
+            )));
+        }
+        self.pool.copy(&mut self.gpu, cp.slot.slot, c.slot)?;
+        for a in &mut self.attn {
+            a.store.truncate(conversation, cp.len as u64)?;
+        }
+        if let Some(m) = &mut self.mtp {
+            m.store.truncate(conversation, cp.mtp_len as u64)?;
+        }
+        let c = self
+            .convs
+            .get_mut(&conversation)
+            .ok_or_else(|| Error::Range("conversation".into()))?;
+        c.tokens.truncate(cp.len);
+        c.mtp_len = cp.mtp_len;
+        c.last_hidden.clone_from(&cp.last_hidden);
+        Ok(())
+    }
+
+    fn export_state(&self, conversation: ConversationId) -> Result<ConversationState> {
+        let c = self.conv(conversation)?;
+        let desc = &self.model.desc;
+        let mut state = ConversationState::new(desc);
+        state.tokens = c.tokens.clone();
+        if !state.gdp.is_empty() {
+            state.gdp = self
+                .pool
+                .export(&self.gpu, c.slot)?
+                .into_iter()
+                .map(to_layer_state)
+                .collect();
+        }
+        for (rows, a) in state.attn.iter_mut().zip(&self.attn) {
+            export_rows(&self.gpu, &a.store, &a.deferred, conversation, rows)?;
+        }
+        if let (Some(rows), Some(m)) = (&mut state.mtp, &self.mtp) {
+            export_rows(&self.gpu, &m.store, &m.deferred, conversation, rows)?;
+        }
+        state.last_hidden = c.last_hidden.clone();
+        Ok(state)
+    }
+
+    fn import_state(
+        &mut self,
+        conversation: ConversationId,
+        state: ConversationState,
+    ) -> Result<()> {
+        state
+            .check(&self.model.desc)
+            .map_err(|e| Error::Range(e.to_string()))?;
+        self.discard()?;
+        self.flush_commits()?;
+        if self.convs.contains_key(&conversation) {
+            self.close(conversation)?;
+        }
+        self.open(conversation)?;
+        let result = (|| -> Result<()> {
+            let slot = self.conv(conversation)?.slot;
+            if !state.gdp.is_empty() {
+                let layers: Vec<GdpLayerData> = state
+                    .gdp
+                    .iter()
+                    .map(|l| GdpLayerData {
+                        z: l.z.clone(),
+                        window: l.window.clone(),
+                    })
+                    .collect();
+                self.pool.import(&mut self.gpu, slot, &layers)?;
+            }
+            let rows_of = |r: &AttnRows| crate::kvstore::StoreExport {
+                len: r.len() as u64,
+                k: r.k.clone(),
+                v: r.v.clone(),
+                ki: r.ki.clone(),
+            };
+            for (a, rows) in self.attn.iter_mut().zip(&state.attn) {
+                a.store
+                    .import(&mut self.gpu, conversation, &rows_of(rows))?;
+            }
+            let mut mtp_len = 0;
+            if let (Some(m), Some(rows)) = (&mut self.mtp, &state.mtp) {
+                m.store
+                    .import(&mut self.gpu, conversation, &rows_of(rows))?;
+                mtp_len = rows.len();
+            }
+            let c = self
+                .convs
+                .get_mut(&conversation)
+                .ok_or_else(|| Error::Range("conversation".into()))?;
+            c.tokens = state.tokens.clone();
+            c.last_hidden = state.last_hidden.clone();
+            c.mtp_len = mtp_len;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.close(conversation);
+        }
+        result
+    }
+
+    fn mtp_draft(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+    ) -> Result<MtpDraft> {
+        let draft = self.draft_impl(conversation, first_token, steps, None)?;
+        Ok(MtpDraft {
+            hidden: draft.hidden,
+            tokens: draft.tokens,
+        })
+    }
+
+    fn mtp_draft_with(
+        &mut self,
+        conversation: ConversationId,
+        first_token: TokenId,
+        steps: usize,
+        picker: &mut dyn DraftPicker,
+    ) -> Result<PickedDraft> {
+        self.draft_impl(conversation, first_token, steps, Some(picker))
+    }
+}
+
+/// Index of the largest value; the lowest index wins a tie.
+fn argmax(values: &[f32]) -> TokenId {
+    let mut best = 0;
+    for (i, v) in values.iter().enumerate() {
+        if *v > values[best] {
+            best = i;
+        }
+    }
+    best as TokenId
+}
+
+/// The arena of a loaded model (for tests that inspect placements).
+pub fn arena_of(b: &VkBackend) -> &Arena {
+    &b.model.arena
+}
+
+/// A [`MatRef`] as the trunk products see it.
+pub fn matrix_ref(m: MatRef, plan: RowPlan) -> MatrixRef {
+    MatrixRef {
+        placement: m.placement,
+        format: m.format,
+        rows: m.rows,
+        cols: m.cols,
+        plan,
+    }
+}

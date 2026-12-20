@@ -44,11 +44,7 @@ use std::fmt::Write as _;
 pub const RT_WORDS: u32 = 4;
 /// Parent entry of a row that hangs on the committed state.
 pub const RT_NONE: u32 = u32::MAX;
-/// Lanes of the read kernel and of its reduction (fixed: part of the
-/// summation order).
-pub const READ_LS: u32 = 64;
-/// Epsilon of the key and query normalisation of the GDP mixer.
-pub const GDP_KEY_EPS: f32 = 1e-6;
+pub use moe_twin::trunk::{GDP_KEY_EPS, READ_LS};
 
 /// What a product kernel does with each finished matrix row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +75,17 @@ pub enum Epilogue {
         /// Also store the product itself (diagnostics, golden tests).
         store_update: bool,
     },
+    /// `u = product + addend`, then `X[s] <- keep_s * X[s] + gain_s * u`
+    /// for every stream (the up-projection of a mixture-of-experts sublayer
+    /// adds the shared expert's output this way).
+    WriteAdd {
+        /// Number of streams `S`.
+        streams: u32,
+        /// Model width `d` (the product has `d` rows).
+        d: u32,
+        /// Also store `u` (diagnostics, golden tests).
+        store_update: bool,
+    },
 }
 
 impl Epilogue {
@@ -93,6 +100,14 @@ impl Epilogue {
                 store_update,
             } => format!(
                 "write-s{streams}-d{d}{}",
+                if *store_update { "-upd" } else { "" }
+            ),
+            Epilogue::WriteAdd {
+                streams,
+                d,
+                store_update,
+            } => format!(
+                "write-add-s{streams}-d{d}{}",
                 if *store_update { "-upd" } else { "" }
             ),
         }
@@ -136,7 +151,7 @@ pub struct GdpStateKey {
 impl GdpStateKey {
     /// Lanes per workgroup: one per row of a head's state matrix.
     pub fn local_size(&self) -> u32 {
-        self.value_dim.next_power_of_two().max(8)
+        moe_twin::trunk::gdp_state_local_size(self.value_dim)
     }
 }
 
@@ -156,8 +171,143 @@ pub enum TrunkKey {
     Prod(ProdKey),
     /// GDP state update.
     GdpState(GdpStateKey),
+    /// Embedding rows of the tokens of a pass, widened into the residual
+    /// streams.
+    Embed {
+        /// Model width.
+        d: u32,
+        /// Streams.
+        streams: u32,
+    },
+    /// Router of a mixture-of-experts sublayer: keys, the best experts of
+    /// every row, their weights, and the item table and dispatch counts of
+    /// the expert block, all on the device.
+    Router(RouterKey),
+    /// Two stream reads of the same streams with their own factors and
+    /// gains (mixer read and shortcut read of a block), each with the order
+    /// of operations of [`TrunkKey::Read`].
+    ReadPair {
+        /// Model width.
+        d: u32,
+        /// Streams.
+        streams: u32,
+        /// RMSNorm epsilon as `f32` bits.
+        eps_bits: u32,
+    },
+    /// Weighted sum of the expert outputs of a row followed by its RMSNorm
+    /// (the order of the expert mix, then of [`TrunkKey::Read`] with one
+    /// stream and factor 1).
+    MixNorm {
+        /// Latent width `L`.
+        latent: u32,
+        /// Experts per row.
+        top_k: u32,
+        /// RMSNorm epsilon as `f32` bits.
+        eps_bits: u32,
+    },
+    /// Two products into one output, `u = A a + B b`, with the stream write
+    /// of [`Epilogue::Write`] (latent up-projection plus shared expert).
+    Dual(DualKey),
+    /// Copies committed rows of an attention store from their pending slots
+    /// into their pages (the commit of the previous pass, run as the first
+    /// stage of the next one).
+    KvCommit {
+        /// Words of a key/value record.
+        kvw: u32,
+        /// Words of an indexer key.
+        di: u32,
+    },
+    /// Copies rows of width `d` between buffers by a table (the hidden
+    /// states the MTP block pairs with its tokens).
+    RowGather {
+        /// Row width.
+        d: u32,
+    },
     /// Evaluates the functions of [`crate::mathfn`] (self test).
     MathProbe,
+}
+
+/// Two products into one output with the stream write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DualKey {
+    /// Format and columns of `A`.
+    pub a: (WeightFormat, u32),
+    /// Format and columns of `B`.
+    pub b: (WeightFormat, u32),
+    /// Row stage.
+    pub rows: u32,
+    /// Plan of both products (`local_size`, `group_rows` fix the summation).
+    pub plan: RowPlan,
+    /// `precise` accumulation.
+    pub strict: bool,
+    /// Streams.
+    pub streams: u32,
+    /// Model width (rows of both matrices).
+    pub d: u32,
+    /// Also store `u`.
+    pub store_update: bool,
+}
+
+/// Router kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouterKey {
+    /// Routed experts `E` (at most 4096).
+    pub experts: u32,
+    /// Experts per row (at most 32).
+    pub top_k: u32,
+}
+
+/// Lanes of the router kernel (fixed: part of the reduction order).
+pub const ROUTER_LS: u32 = 64;
+
+/// Layout of the router's region in the table buffer of a mixture-of-experts
+/// sublayer, in words from the region's start. Sized for the largest row
+/// stage, so every recording of a pass uses the same offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouterTables {
+    /// Routed experts `E`.
+    pub experts: u32,
+    /// Experts per row.
+    pub top_k: u32,
+}
+
+impl RouterTables {
+    /// Largest number of items (distinct experts) of a pass.
+    pub fn max_items(&self) -> u32 {
+        crate::trunk::MAX_STAGE * self.top_k
+    }
+    /// Words per row of the mix table: count, spare, `(slot, weight)` pairs.
+    pub fn mix_words(&self) -> u32 {
+        2 + 2 * self.top_k
+    }
+    /// Dispatch counts of the up-projection (`x, items, 1`).
+    pub fn up_args(&self) -> u32 {
+        0
+    }
+    /// Dispatch counts of the down-projection.
+    pub fn down_args(&self) -> u32 {
+        4
+    }
+    /// The item table ([`crate::kernelgen::ITEM_WORDS`] words per item).
+    pub fn items(&self) -> u32 {
+        8
+    }
+    /// The mix table, one entry per row.
+    pub fn mix(&self) -> u32 {
+        self.items() + self.max_items() * crate::kernelgen::ITEM_WORDS
+    }
+    /// The keys `sigmoid(logit) + bias`, `E` per row.
+    pub fn keys(&self) -> u32 {
+        self.mix() + crate::trunk::MAX_STAGE * self.mix_words()
+    }
+    /// The chosen experts, best first, `top_k` per row.
+    pub fn chosen(&self) -> u32 {
+        self.keys() + crate::trunk::MAX_STAGE * self.experts
+    }
+    /// Words of the region (a multiple of 4).
+    pub fn words(&self) -> u32 {
+        (self.chosen() + crate::trunk::MAX_STAGE * self.top_k).next_multiple_of(4)
+    }
 }
 
 fn hexdef(s: &mut String, name: &str, value: f32) {
@@ -190,6 +340,33 @@ impl TrunkKey {
                 "gdp-state/h{}-k{}-v{}-j{}-e{:08x}/r{}",
                 g.heads, g.key_dim, g.value_dim, g.steps, g.eps_bits, g.rows
             ),
+            TrunkKey::Embed { d, streams } => format!("embed/d{d}-s{streams}"),
+            TrunkKey::Router(r) => format!("router/e{}-k{}/ls{ROUTER_LS}", r.experts, r.top_k),
+            TrunkKey::ReadPair {
+                d,
+                streams,
+                eps_bits,
+            } => format!("trunk-read2/d{d}-s{streams}-e{eps_bits:08x}/ls{READ_LS}"),
+            TrunkKey::MixNorm {
+                latent,
+                top_k,
+                eps_bits,
+            } => format!("mix-norm/l{latent}-k{top_k}-e{eps_bits:08x}/ls{READ_LS}"),
+            TrunkKey::Dual(k) => format!(
+                "trunk-dual/{}-c{}+{}-c{}/r{}/{}/{}/write-s{}-d{}{}",
+                k.a.0.name(),
+                k.a.1,
+                k.b.0.name(),
+                k.b.1,
+                k.rows,
+                k.plan.name(),
+                if k.strict { "strict" } else { "fast" },
+                k.streams,
+                k.d,
+                if k.store_update { "-upd" } else { "" }
+            ),
+            TrunkKey::KvCommit { kvw, di } => format!("kv-commit/kv{kvw}-i{di}"),
+            TrunkKey::RowGather { d } => format!("row-gather/d{d}"),
             TrunkKey::MathProbe => "mathfn-probe/ls64".into(),
         }
     }
@@ -198,6 +375,7 @@ impl TrunkKey {
     pub fn x_groups(&self) -> u32 {
         match self {
             TrunkKey::Prod(p) => p.plan.grid_width,
+            TrunkKey::Dual(k) => k.plan.grid_width,
             _ => 1,
         }
     }
@@ -282,6 +460,21 @@ impl TrunkKey {
                         def(&mut s, "DMODEL", d);
                         def(&mut s, "STORE_UPDATE", u32::from(store_update));
                     }
+                    Epilogue::WriteAdd {
+                        streams,
+                        d,
+                        store_update,
+                    } => {
+                        if !(1..=8).contains(&streams) || d == 0 {
+                            return Err(Error::Plan(format!(
+                                "write: streams {streams} must be in 1..=8, width {d} positive"
+                            )));
+                        }
+                        def(&mut s, "EPI", 4);
+                        def(&mut s, "NSTREAMS", streams);
+                        def(&mut s, "DMODEL", d);
+                        def(&mut s, "STORE_UPDATE", u32::from(store_update));
+                    }
                 }
                 s.push_str(PROD_BUFFERS);
                 s.push_str(DECODE_FUNCTIONS);
@@ -331,6 +524,98 @@ impl TrunkKey {
                 s.push_str(GDP_STATE_BODY);
                 Ok(s)
             }
+            TrunkKey::Embed { d, streams } => {
+                if *d == 0 || !d.is_multiple_of(2) || !(1..=8).contains(streams) {
+                    return Err(Error::Plan(format!(
+                        "embed: width {d} must be even and streams {streams} in 1..=8"
+                    )));
+                }
+                let mut s = header(64, true, &self.id());
+                def(&mut s, "DMODEL", *d);
+                def(&mut s, "NSTREAMS", *streams);
+                s.push_str(EMBED_BODY);
+                Ok(s)
+            }
+            TrunkKey::Router(r) => {
+                if !(1..=4096).contains(&r.experts)
+                    || !(1..=32).contains(&r.top_k)
+                    || r.top_k > r.experts
+                {
+                    return Err(Error::Plan(format!(
+                        "router: {} experts (1..=4096), top {} (1..=32)",
+                        r.experts, r.top_k
+                    )));
+                }
+                let t = RouterTables {
+                    experts: r.experts,
+                    top_k: r.top_k,
+                };
+                let mut s = header(ROUTER_LS, true, &self.id());
+                def(&mut s, "NE", r.experts);
+                def(&mut s, "TOPK", r.top_k);
+                def(&mut s, "RMAX", crate::trunk::MAX_STAGE);
+                def(&mut s, "ITEM_WORDS", crate::kernelgen::ITEM_WORDS);
+                def(&mut s, "MIXW", t.mix_words());
+                def(&mut s, "T_ITEMS", t.items());
+                def(&mut s, "T_MIX", t.mix());
+                def(&mut s, "T_KEYS", t.keys());
+                def(&mut s, "T_CHOSEN", t.chosen());
+                s.push_str(&mathfn::glsl());
+                s.push_str(ROUTER_BODY);
+                Ok(s)
+            }
+            TrunkKey::ReadPair {
+                d,
+                streams,
+                eps_bits,
+            } => {
+                if *d == 0 || !d.is_multiple_of(4) || !(1..=8).contains(streams) {
+                    return Err(Error::Plan(format!(
+                        "read: width {d} must be a positive multiple of 4 and streams {streams} in 1..=8"
+                    )));
+                }
+                let mut s = header(READ_LS, true, &self.id());
+                def(&mut s, "DMODEL", *d);
+                def(&mut s, "NSTREAMS", *streams);
+                hexdef(&mut s, "M_EPS", f32::from_bits(*eps_bits));
+                hexdef(&mut s, "M_INV_D", 1.0 / *d as f32);
+                s.push_str(&mathfn::glsl());
+                s.push_str(READ_PAIR_BODY);
+                Ok(s)
+            }
+            TrunkKey::MixNorm {
+                latent,
+                top_k,
+                eps_bits,
+            } => {
+                if *latent == 0 || !latent.is_multiple_of(4) || !(1..=32).contains(top_k) {
+                    return Err(Error::Plan(format!(
+                        "mix-norm: latent {latent} (multiple of 4), top {top_k} (1..=32)"
+                    )));
+                }
+                let mut s = header(READ_LS, true, &self.id());
+                def(&mut s, "LATENT", *latent);
+                def(&mut s, "TOPK", *top_k);
+                hexdef(&mut s, "M_EPS", f32::from_bits(*eps_bits));
+                hexdef(&mut s, "M_INV_D", 1.0 / *latent as f32);
+                s.push_str(&mathfn::glsl());
+                s.push_str(MIX_NORM_BODY);
+                Ok(s)
+            }
+            TrunkKey::Dual(k) => dual_glsl(k, &self.id()),
+            TrunkKey::RowGather { d } => {
+                let mut s = header(64, true, &self.id());
+                def(&mut s, "DMODEL", *d);
+                s.push_str(ROW_GATHER_BODY);
+                Ok(s)
+            }
+            TrunkKey::KvCommit { kvw, di } => {
+                let mut s = header(64, true, &self.id());
+                def(&mut s, "KVW", *kvw);
+                def(&mut s, "DI", *di);
+                s.push_str(KV_COMMIT_BODY);
+                Ok(s)
+            }
             TrunkKey::MathProbe => {
                 let mut s = header(64, true, &self.id());
                 s.push_str(&mathfn::glsl());
@@ -340,6 +625,491 @@ impl TrunkKey {
         }
     }
 }
+
+/// The decoder of one matrix of a dual product, with its own names.
+fn named_decoder(format: WeightFormat, tag: &str) -> String {
+    decoder(format)
+        .replace("blk", &format!("blk{tag}"))
+        .replace("DEC4", &format!("DEC4{tag}"))
+        .replace("BLOCK_SCALE", &format!("BLOCK_SCALE{tag}"))
+        .replace("int_at", &format!("int_at{tag}"))
+        .replace("BITS", &format!("BITS{tag}"))
+        .replace("W.w[", &format!("W{tag}.w["))
+        // `blk{tag}` holds `BITS{tag} * AHEAD` words.
+        .replace(&format!("AHEAD{tag}"), "AHEAD")
+}
+
+/// The product loop of one matrix of a dual product: partial sums by slot,
+/// exactly the loop of the product kernel.
+fn dual_loop(tag: &str) -> String {
+    format!(
+        r#"
+    for (uint n = 0u; n < R; n++) acc{tag}[n] = 0.0;
+    if (live) {{
+        uint cb = WB_{tag} + row * ROW_WORDS_{tag};
+        uint sb = cb + CODE_WORDS_{tag};
+        for (uint k0 = q; k0 < NBLK_{tag}; k0 += LPR * AHEAD) {{
+            for (uint a = 0u; a < AHEAD; a++) {{
+                uint k = k0 + a * LPR;
+                if (k < NBLK_{tag}) {{
+                    for (uint i = 0u; i < BITS{tag}; i++) blk{tag}[a * BITS{tag} + i] = W{tag}.w[cb + k * BITS{tag} + i];
+                }}
+            }}
+            for (uint a = 0u; a < AHEAD; a++) {{
+                uint k = k0 + a * LPR;
+                if (k >= NBLK_{tag}) break;
+                float sc = BLOCK_SCALE{tag}(sb, k);
+                PREC vec4 t[R];
+                for (uint n = 0u; n < R; n++) t[n] = vec4(0.0);
+                for (uint j = 0u; j < 8u; j++) {{
+                    vec4 v = DEC4{tag}(a * BITS{tag}, j);
+                    for (uint n = 0u; n < R; n++) {{
+                        PREC vec4 prod = v * XV.x[xb{tag}[n] + k * 8u + j];
+                        t[n] += prod;
+                    }}
+                }}
+                for (uint n = 0u; n < R; n++) {{
+                    PREC float s01 = t[n].x + t[n].y;
+                    PREC float s23 = t[n].z + t[n].w;
+                    PREC float blocksum = s01 + s23;
+                    PREC float scaled = sc * blocksum;
+                    acc{tag}[n] += scaled;
+                }}
+            }}
+        }}
+    }}
+#if LPR > 1
+    barrier();
+    for (uint n = 0u; n < R; n++) sh[(so + q) * R + n] = acc{tag}[n];
+    barrier();
+    for (uint s = LPR >> 1u; s > 0u; s >>= 1u) {{
+        if (li < s) {{
+            for (uint n = 0u; n < R; n++) sh[(so + li) * R + n] += sh[(so + li + s) * R + n];
+        }}
+        barrier();
+    }}
+    for (uint n = 0u; n < R; n++) acc{tag}[n] = sh[so * R + n];
+#endif
+"#
+    )
+}
+
+fn dual_glsl(k: &DualKey, id: &str) -> Result<String> {
+    k.a.0.check()?;
+    k.b.0.check()?;
+    k.plan.check()?;
+    stage_ok(k.rows)?;
+    for (_, cols) in [k.a, k.b] {
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Err(Error::Plan(format!(
+                "columns {cols} must be a positive multiple of 32"
+            )));
+        }
+    }
+    if !(1..=8).contains(&k.streams) || k.d == 0 {
+        return Err(Error::Plan("dual: streams in 1..=8, width positive".into()));
+    }
+    let mut s = header(k.plan.local_size, k.strict, id);
+    def(&mut s, "R", k.rows);
+    def(&mut s, "LPR", k.plan.lanes_per_row());
+    def(&mut s, "GROUP_ROWS", k.plan.group_rows);
+    def(&mut s, "GW", k.plan.grid_width);
+    def(&mut s, "STAGGER", k.plan.stagger);
+    def(&mut s, "AHEAD", k.plan.ahead);
+    def(&mut s, "NSTREAMS", k.streams);
+    def(&mut s, "DMODEL", k.d);
+    def(&mut s, "STORE_UPDATE", u32::from(k.store_update));
+    for (tag, (format, cols)) in [("A", k.a), ("B", k.b)] {
+        def(&mut s, &format!("NBLK_{tag}"), cols / 32);
+        def(&mut s, &format!("BITS{tag}"), format.bits());
+        def(
+            &mut s,
+            &format!("CODE_WORDS_{tag}"),
+            format.code_words(cols),
+        );
+        def(&mut s, &format!("ROW_WORDS_{tag}"), format.row_words(cols));
+    }
+    s.push_str(DUAL_BUFFERS);
+    s.push_str(DECODE_FUNCTIONS);
+    s.push_str(&named_decoder(k.a.0, "A"));
+    s.push_str(&named_decoder(k.b.0, "B"));
+    s.push_str(&mathfn::glsl());
+    s.push_str(
+        &DUAL_BODY
+            .replace("__LOOP_A__", &dual_loop("A"))
+            .replace("__LOOP_B__", &dual_loop("B")),
+    );
+    Ok(s)
+}
+
+const DUAL_BUFFERS: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1 { uint w[]; } WA;
+layout(std430, set = 0, binding = 2) readonly buffer B2 { vec4 x[]; } XV;
+layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
+layout(std430, set = 0, binding = 4) readonly buffer B4 { uint p[]; } P;
+layout(std430, set = 0, binding = 5) readonly buffer B5 { uint w[]; } WB;
+#define PF(i) uintBitsToFloat(P.p[i])
+"#;
+
+/// Dual product. Unit = `GW * GROUP_ROWS` rows of both matrices. p1 rows,
+/// p2 word offset of `A` in binding 1, p3 word offset of `B` in binding 5,
+/// p4 input base of `A`, p5 its stride, p12 input base of `B`, p13 its
+/// stride (binding 2), p6/p7 copy of `u`, p8 first row of the segment, p9
+/// factor base, p10 stream base, p11 stream stride.
+///
+/// `u = acc_A + acc_B`, each product summed exactly as the product kernel
+/// sums it; then the stream write of [`Epilogue::Write`].
+const DUAL_BODY: &str = r#"
+#if LPR > 1
+shared float sh[LS * R];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint unit = FIRST + gl_WorkGroupID.y;
+    uint row = (unit * GW + gl_WorkGroupID.x) * GROUP_ROWS + lane / LPR;
+    uint m = max(LIVE, 1u);
+    bool live = row < pc.p[1];
+    uint xbA[R];
+    uint xbB[R];
+    for (uint n = 0u; n < R; n++) {
+        xbA[n] = (pc.p[4] + min(n, m - 1u) * pc.p[5]) >> 2u;
+        xbB[n] = (pc.p[12] + min(n, m - 1u) * pc.p[13]) >> 2u;
+    }
+    uint q = (lane + row * STAGGER) & (LPR - 1u);
+#if LPR > 1
+    uint so = (lane / LPR) * LPR;
+    uint li = lane & (LPR - 1u);
+#endif
+    uint WB_A = pc.p[2];
+    uint WB_B = pc.p[3];
+    PREC float accA[R];
+    PREC float accB[R];
+__LOOP_A__
+__LOOP_B__
+#if LPR > 1
+    if (li != 0u || !live) return;
+#else
+    if (!live) return;
+#endif
+    uint grow = pc.p[8] + row;
+    for (uint n = 0u; n < R; n++) {
+        if (n < m) {
+            precise float u = accA[n] + accB[n];
+            uint xs = pc.p[10] + n * pc.p[11] + grow;
+            for (uint s = 0u; s < NSTREAMS; s++) {
+                precise float kx = PF(pc.p[9] + s) * F.f[xs + s * DMODEL];
+                precise float gu = PF(pc.p[9] + NSTREAMS + s) * u;
+                precise float nx = kx + gu;
+                F.f[xs + s * DMODEL] = nx;
+            }
+#if STORE_UPDATE == 1
+            F.f[pc.p[6] + n * pc.p[7] + grow] = u;
+#endif
+        }
+    }
+}
+"#;
+
+/// Row gather. Unit = one destination row `k`; the table (binding 4, from
+/// word p3) names its source row, or `0xFFFFFFFF` to keep what the host
+/// wrote. p1 source base (binding 1, stride `d`), p2 destination base
+/// (binding 3, stride `d`).
+const ROW_GATHER_BODY: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float f[]; } SRC;
+layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } DST;
+layout(std430, set = 0, binding = 4) readonly buffer B4 { uint p[]; } P;
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint k = FIRST + gl_WorkGroupID.y;
+    uint src = P.p[pc.p[3] + k];
+    if (src == 0xFFFFFFFFu) return;
+    for (uint i = lane; i < DMODEL; i += LS) DST.f[pc.p[2] + k * DMODEL + i] = SRC.f[pc.p[1] + src * DMODEL + i];
+}
+"#;
+
+/// Commit copies. Unit = one entry of the table (binding 5, from word p1):
+/// pending slot, word offset of the indexer key in binding 4, word offset
+/// of the record in binding 3. Bindings 1 and 2 are the pending records and
+/// indexer keys.
+const KV_COMMIT_BODY: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1 { uint v[]; } PK;
+layout(std430, set = 0, binding = 2) readonly buffer B2 { uint v[]; } PI;
+layout(std430, set = 0, binding = 3) writeonly buffer B3 { uint v[]; } KV;
+layout(std430, set = 0, binding = 4) writeonly buffer B4 { uint v[]; } IX;
+layout(std430, set = 0, binding = 5) readonly buffer B5 { uint t[]; } T;
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint e = FIRST + gl_WorkGroupID.y;
+    uint tb = pc.p[1] + e * 4u;
+    uint slot = T.t[tb];
+    uint iw = T.t[tb + 1u];
+    uint kw = T.t[tb + 2u];
+    for (uint i = lane; i < KVW; i += LS) KV.v[kw + i] = PK.v[slot * KVW + i];
+    for (uint i = lane; i < DI; i += LS) IX.v[iw + i] = PI.v[slot * DI + i];
+}
+"#;
+
+/// Two stream reads. Unit = one row. p1 stream base, p2 stream stride, then
+/// per read: output base, output stride, parameter base (p3-p5 and p6-p8).
+const READ_PAIR_BODY: &str = r#"
+layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
+layout(std430, set = 0, binding = 4) readonly buffer B4 { uint p[]; } P;
+#define PF(i) uintBitsToFloat(P.p[i])
+
+shared float sh[LS];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = FIRST + gl_WorkGroupID.y;
+    uint xb = pc.p[1] + row * pc.p[2];
+    for (uint o = 0u; o < 2u; o++) {
+        uint ob = pc.p[3 + 3u * o] + row * pc.p[4 + 3u * o];
+        uint pb = pc.p[5 + 3u * o];
+        float fac[NSTREAMS];
+        for (uint s = 0u; s < NSTREAMS; s++) fac[s] = PF(pb + s);
+        precise float acc = 0.0;
+        for (uint i = lane; i < DMODEL; i += LS) {
+            precise float mixv = 0.0;
+            for (uint s = 0u; s < NSTREAMS; s++) {
+                precise float t = fac[s] * F.f[xb + s * DMODEL + i];
+                mixv += t;
+            }
+            F.f[ob + i] = mixv;
+            precise float sq = mixv * mixv;
+            acc += sq;
+        }
+        barrier();
+        sh[lane] = acc;
+        barrier();
+        for (uint s = LS >> 1u; s > 0u; s >>= 1u) {
+            if (lane < s) sh[lane] += sh[lane + s];
+            barrier();
+        }
+        precise float mean = sh[0] * M_INV_D;
+        precise float ms = mean + M_EPS;
+        float scale = det_rsqrt(ms);
+        for (uint i = lane; i < DMODEL; i += LS) {
+            precise float v = F.f[ob + i] * scale;
+            precise float out1 = v * PF(pb + NSTREAMS + i);
+            F.f[ob + i] = out1;
+        }
+    }
+}
+"#;
+
+/// Expert mix and latent norm. Unit = one row. Binding 1 the table buffer,
+/// 2 the expert outputs, 3 the work buffer, 4 the parameters. p1 mix table
+/// base, p2 expert output base, p3 sum base (stride `L`), p4 output base,
+/// p5 output stride, p6 parameter base (factor 1, then `L` gains).
+const MIX_NORM_BODY: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1 { uint t[]; } T;
+layout(std430, set = 0, binding = 2) readonly buffer B2 { float z[]; } Z;
+layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
+layout(std430, set = 0, binding = 4) readonly buffer B4 { uint p[]; } P;
+#define PF(i) uintBitsToFloat(P.p[i])
+
+shared float sh[LS];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = FIRST + gl_WorkGroupID.y;
+    uint mb = pc.p[1] + row * (2u + 2u * TOPK);
+    uint count = min(T.t[mb], TOPK);
+    uint lb = pc.p[3] + row * LATENT;
+    float fac = PF(pc.p[6]);
+    precise float acc2 = 0.0;
+    for (uint i = lane; i < LATENT; i += LS) {
+        precise float acc = 0.0;
+        for (uint k = 0u; k < count; k++) {
+            precise float term = uintBitsToFloat(T.t[mb + 3u + 2u * k]) * Z.z[pc.p[2] + T.t[mb + 2u + 2u * k] * LATENT + i];
+            acc += term;
+        }
+        // The read of one stream with factor 1, as the read kernel does it.
+        precise float mixv = 0.0;
+        precise float tt = fac * acc;
+        mixv += tt;
+        F.f[lb + i] = mixv;
+        precise float sq = mixv * mixv;
+        acc2 += sq;
+    }
+    sh[lane] = acc2;
+    barrier();
+    for (uint s = LS >> 1u; s > 0u; s >>= 1u) {
+        if (lane < s) sh[lane] += sh[lane + s];
+        barrier();
+    }
+    precise float mean = sh[0] * M_INV_D;
+    precise float ms = mean + M_EPS;
+    float scale = det_rsqrt(ms);
+    uint ob = pc.p[4] + row * pc.p[5];
+    for (uint i = lane; i < LATENT; i += LS) {
+        precise float v = F.f[lb + i] * scale;
+        precise float o = v * PF(pc.p[6] + 1u + i);
+        F.f[ob + i] = o;
+    }
+}
+"#;
+
+/// Embedding. Unit = one row of the pass; lane `l` takes the values `l, l +
+/// 64, ...`. Binding 1 the table (bfloat16, two values per word, element 0
+/// in the low half), 3 the work buffer, 4 the parameters.
+///
+/// p1 stream base, p2 stream stride per row (binding 3), p3 word offset of
+/// the token ids in binding 4 (one per row), p4 word offset of the table in
+/// binding 1, p5 words per table row.
+const EMBED_BODY: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1 { uint w[]; } W;
+layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
+layout(std430, set = 0, binding = 4) readonly buffer B4 { uint p[]; } P;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = FIRST + gl_WorkGroupID.y;
+    uint tok = P.p[pc.p[3] + row];
+    uint wb = pc.p[4] + tok * pc.p[5];
+    uint xb = pc.p[1] + row * pc.p[2];
+    for (uint i = lane; i < DMODEL; i += LS) {
+        uint w = W.w[wb + (i >> 1u)];
+        float v = uintBitsToFloat(((w >> ((i & 1u) * 16u)) & 0xFFFFu) << 16u);
+        for (uint s = 0u; s < NSTREAMS; s++) F.f[xb + s * DMODEL + i] = v;
+    }
+}
+"#;
+
+/// Router. One workgroup for the whole pass (unit count 1).
+///
+/// Binding 1 the work buffer (logits), 2 the table buffer, 3 the parameters.
+/// p1 logit base, p2 logit stride per row, p3 word offset of the router
+/// biases in binding 3, p4 word offset of the region in binding 2
+/// ([`RouterTables`]), p5 word offset of the record of expert 0 in its arena
+/// buffer, p6 words per expert record, p7 routed scale (`f32` bits), p8 and
+/// p9 the workgroups along x of the up- and down-projection, p10 the word
+/// in binding 3 holding the row count (0: the live rows of the pass).
+///
+/// Per live row: `p = sigmoid(logit)`, `key = p + bias` (stored), then
+/// `TOPK` rounds, each a reduction of the best untaken key over the lanes
+/// (NaN counts as `+inf`, `-0` as `+0`, the lower index wins a tie);
+/// `total = ((0 + p_0) + p_1) + ...` in selection order,
+/// `w_i = (scale * p_i) * recip(total)`. Then lane 0 sorts the (expert, row) pairs and writes the
+/// items (experts ascending, rows ascending, consecutive slots), the slots of
+/// the mix table and the dispatch counts.
+const ROUTER_BODY: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float f[]; } F;
+layout(std430, set = 0, binding = 2) buffer B2 { uint t[]; } T;
+layout(std430, set = 0, binding = 3) readonly buffer B3 { uint p[]; } P;
+#define PF(i) uintBitsToFloat(P.p[i])
+#define NONE 0xFFFFFFFFu
+
+shared float sp[NE];
+shared uint taken[(NE + 31u) >> 5u];
+shared float bk[LS];
+shared uint bi[LS];
+shared uint sel[RMAX * TOPK];
+shared uint ord[RMAX * TOPK];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    // Rows: the live rows of the pass, or a count the owner wrote (p10 is
+    // its word offset in binding 3; 0 means the live rows).
+    uint m = min(pc.p[10] == 0u ? LIVE : P.p[pc.p[10]], RMAX);
+    uint tb = pc.p[4];
+    for (uint n = 0u; n < m; n++) {
+        uint lb = pc.p[1] + n * pc.p[2];
+        for (uint e = lane; e < NE; e += LS) {
+            float pv = det_sigmoid(F.f[lb + e]);
+            precise float k = pv + PF(pc.p[3] + e);
+            sp[e] = pv;
+            T.t[tb + T_KEYS + n * NE + e] = floatBitsToUint(k);
+        }
+        for (uint w = lane; w < ((NE + 31u) >> 5u); w += LS) taken[w] = 0u;
+        barrier();
+        for (uint i = 0u; i < TOPK; i++) {
+            float best = 0.0;
+            uint bidx = NONE;
+            for (uint e = lane; e < NE; e += LS) {
+                if ((taken[e >> 5u] & (1u << (e & 31u))) != 0u) continue;
+                float k = uintBitsToFloat(T.t[tb + T_KEYS + n * NE + e]);
+                precise float r = isnan(k) ? uintBitsToFloat(0x7f800000u) : k + 0.0;
+                if (bidx == NONE || r > best) { best = r; bidx = e; }
+            }
+            bk[lane] = best;
+            bi[lane] = bidx;
+            barrier();
+            for (uint s = LS >> 1u; s > 0u; s >>= 1u) {
+                if (lane < s) {
+                    uint o = lane + s;
+                    bool better = bi[o] != NONE && (bi[lane] == NONE || bk[o] > bk[lane]
+                        || (bk[o] == bk[lane] && bi[o] < bi[lane]));
+                    if (better) { bk[lane] = bk[o]; bi[lane] = bi[o]; }
+                }
+                barrier();
+            }
+            if (lane == 0u) {
+                uint e = bi[0];
+                sel[n * TOPK + i] = e;
+                taken[e >> 5u] |= 1u << (e & 31u);
+                T.t[tb + T_CHOSEN + n * TOPK + i] = e;
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            precise float total = 0.0;
+            for (uint i = 0u; i < TOPK; i++) total += sp[sel[n * TOPK + i]];
+            float inv = det_recip(total);
+            uint mb = tb + T_MIX + n * MIXW;
+            T.t[mb] = TOPK;
+            T.t[mb + 1u] = 0u;
+            for (uint i = 0u; i < TOPK; i++) {
+                precise float sw = uintBitsToFloat(pc.p[7]) * sp[sel[n * TOPK + i]];
+                precise float w = sw * inv;
+                T.t[mb + 3u + 2u * i] = floatBitsToUint(w);
+            }
+        }
+        barrier();
+    }
+    if (lane != 0u) return;
+    // (expert, row) pairs in ascending order; a row chooses an expert once.
+    uint cnt = 0u;
+    for (uint n = 0u; n < m; n++) {
+        for (uint i = 0u; i < TOPK; i++) {
+            uint key = (sel[n * TOPK + i] << 3u) | n;
+            uint j = cnt;
+            while (j > 0u && ord[j - 1u] > key) { ord[j] = ord[j - 1u]; j--; }
+            ord[j] = key;
+            cnt++;
+        }
+    }
+    uint items = 0u;
+    uint prev = NONE;
+    uint ib = 0u;
+    for (uint k = 0u; k < cnt; k++) {
+        uint e = ord[k] >> 3u;
+        uint n = ord[k] & 7u;
+        if (e != prev) {
+            ib = tb + T_ITEMS + items * ITEM_WORDS;
+            T.t[ib] = pc.p[5] + e * pc.p[6];
+            T.t[ib + 1u] = 0u;
+            T.t[ib + 2u] = k;
+            T.t[ib + 3u] = 0u;
+            items++;
+            prev = e;
+        }
+        uint c = T.t[ib + 1u];
+        for (uint j = c; j < RMAX; j++) T.t[ib + 4u + j] = n;
+        T.t[ib + 1u] = c + 1u;
+        for (uint i = 0u; i < TOPK; i++) {
+            if (sel[n * TOPK + i] == e) T.t[tb + T_MIX + n * MIXW + 2u + 2u * i] = k;
+        }
+    }
+    T.t[tb + 0u] = pc.p[8];
+    T.t[tb + 1u] = items;
+    T.t[tb + 2u] = 1u;
+    T.t[tb + 4u] = pc.p[9];
+    T.t[tb + 5u] = items;
+    T.t[tb + 6u] = 1u;
+}
+"#;
 
 /// Stream read. Unit = one row of the pass, one workgroup per row.
 ///
@@ -415,7 +1185,9 @@ layout(std430, set = 0, binding = 5) buffer B5 { float s[]; } S;
 ///   inside a state slot (`K - 1` values per channel, oldest first);
 /// * write: p9 factor base in binding 4 (`S` keep factors, `S` write gains),
 ///   p10 stream base, p11 stream stride per row; p6/p7 the copy of the
-///   product if it is stored.
+///   product if it is stored;
+/// * write with addend: as write, with `u = product + addend`, the addend at
+///   p12 plus p13 per row (binding 3), and `u` stored at p6/p7.
 const PROD_BODY: &str = r#"
 #if LPR > 1
 shared float sh[LS * R];
@@ -531,6 +1303,22 @@ void main() {
             }
 #if STORE_UPDATE == 1
             F.f[pc.p[6] + n * pc.p[7] + grow] = acc[n];
+#endif
+        }
+    }
+#elif EPI == 4
+    for (uint n = 0u; n < R; n++) {
+        if (n < m) {
+            precise float u = acc[n] + F.f[pc.p[12] + n * pc.p[13] + grow];
+            uint xs = pc.p[10] + n * pc.p[11] + grow;
+            for (uint s = 0u; s < NSTREAMS; s++) {
+                precise float kx = PF(pc.p[9] + s) * F.f[xs + s * DMODEL];
+                precise float gu = PF(pc.p[9] + NSTREAMS + s) * u;
+                precise float nx = kx + gu;
+                F.f[xs + s * DMODEL] = nx;
+            }
+#if STORE_UPDATE == 1
+            F.f[pc.p[6] + n * pc.p[7] + grow] = u;
 #endif
         }
     }
@@ -699,6 +1487,46 @@ mod tests {
                 eps_bits: 1e-5f32.to_bits(),
             },
             TrunkKey::MathProbe,
+            TrunkKey::Embed {
+                d: 3072,
+                streams: 3,
+            },
+            TrunkKey::Router(RouterKey {
+                experts: 512,
+                top_k: 10,
+            }),
+            TrunkKey::ReadPair {
+                d: 3072,
+                streams: 3,
+                eps_bits: 1e-5f32.to_bits(),
+            },
+            TrunkKey::KvCommit { kvw: 512, di: 128 },
+            TrunkKey::RowGather { d: 3072 },
+            TrunkKey::MixNorm {
+                latent: 768,
+                top_k: 10,
+                eps_bits: 1e-5f32.to_bits(),
+            },
+            TrunkKey::Dual(DualKey {
+                a: (WeightFormat::BF16, 768),
+                b: (WeightFormat::FP8, 4096),
+                rows: 4,
+                plan: RowPlan::WIDE,
+                strict: true,
+                streams: 3,
+                d: 3072,
+                store_update: true,
+            }),
+            TrunkKey::Dual(DualKey {
+                a: (WeightFormat::int(5), 768),
+                b: (WeightFormat::int(6), 4096),
+                rows: 1,
+                plan: RowPlan::WIDE,
+                strict: true,
+                streams: 3,
+                d: 3072,
+                store_update: false,
+            }),
         ];
         for rows in [1, 2, 4, 8] {
             for e in [
@@ -716,6 +1544,11 @@ mod tests {
                     store_update: false,
                 },
                 Epilogue::Write {
+                    streams: 3,
+                    d: 3072,
+                    store_update: true,
+                },
+                Epilogue::WriteAdd {
                     streams: 3,
                     d: 3072,
                     store_update: true,

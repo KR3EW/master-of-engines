@@ -416,7 +416,7 @@ pub fn probe_reference(index: usize, x: f32) -> f32 {
 
 /// Body of the probe kernel: applies function `p1` to `p4` values at word
 /// `p2` of binding 3 and stores the results at word `p3`.
-pub(crate) const PROBE_BODY: &str = r#"
+pub const PROBE_BODY: &str = r#"
 layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
 
 void main() {

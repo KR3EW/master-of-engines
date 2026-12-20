@@ -1,0 +1,14 @@
+[package]
+name = "moe-twin"
+description = "Scalar twins of the MoE device kernels: deterministic functions and every kernel's order of operations, in plain Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

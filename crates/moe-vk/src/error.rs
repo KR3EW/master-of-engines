@@ -59,6 +59,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<moe_twin::Error> for Error {
+    fn from(e: moe_twin::Error) -> Error {
+        match e {
+            moe_twin::Error::Plan(m) => Error::Plan(m),
+            moe_twin::Error::Range(m) => Error::Range(m),
+        }
+    }
+}
+
 /// Result alias of the crate.
 pub type Result<T> = std::result::Result<T, Error>;
 

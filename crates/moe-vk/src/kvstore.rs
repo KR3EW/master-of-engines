@@ -156,6 +156,23 @@ pub struct StoreExport {
     pub ki: Vec<f32>,
 }
 
+/// One row copy of a commit: from pending slot `slot` to its page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitCopy {
+    /// Pending slot (row of the pass).
+    pub slot: u32,
+    /// Pool buffer of the page.
+    pub buffer: u32,
+    /// Word offset of the indexer key in the indexer pool buffer.
+    pub idx_word: u32,
+    /// Word offset of the record in the KV pool buffer.
+    pub kv_word: u32,
+    /// Conversation of the row.
+    pub conversation: u64,
+    /// Its position in the conversation.
+    pub position: u64,
+}
+
 /// Counters of a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StoreStats {
@@ -465,6 +482,43 @@ impl KvStore {
     /// Per conversation the rows must form a chain that starts at a row
     /// without parent. An empty list discards the pass. The pass is consumed.
     pub fn commit(&mut self, gpu: &mut Gpu, accepted: &[u32]) -> Result<()> {
+        let copies = self.commit_deferred(gpu, accepted)?;
+        let cmds = self.copy_commands(&copies);
+        if !cmds.is_empty() {
+            gpu.run_once(&[cmds])?;
+        }
+        Ok(())
+    }
+
+    /// The copies of [`KvStore::commit_deferred`] as commands.
+    pub fn copy_commands(&self, copies: &[CommitCopy]) -> Vec<Cmd> {
+        let s = self.shape;
+        let mut cmds = Vec::with_capacity(copies.len() * 2);
+        for c in copies {
+            cmds.push(copy(
+                self.pend_idx,
+                u64::from(c.slot) * u64::from(s.idx_dim),
+                self.idx_bufs[c.buffer as usize],
+                u64::from(c.idx_word),
+                u64::from(s.idx_dim) * 4,
+            ));
+            cmds.push(copy(
+                self.pend_kv,
+                u64::from(c.slot) * u64::from(s.kv_row_words()),
+                self.kv_bufs[c.buffer as usize],
+                u64::from(c.kv_word),
+                u64::from(s.kv_row_words()) * 4,
+            ));
+        }
+        cmds
+    }
+
+    /// Like [`KvStore::commit`], but the copies from the pending slots into
+    /// the pages are returned instead of run: the caller runs them (for
+    /// example as the first stage of its next pass) before the pending slots
+    /// are written again and before anything reads the pages. The
+    /// bookkeeping (lengths, pages) is done here.
+    pub fn commit_deferred(&mut self, gpu: &mut Gpu, accepted: &[u32]) -> Result<Vec<CommitCopy>> {
         let pass = std::mem::take(&mut self.pass);
         let mut last: HashMap<u32, u32> = HashMap::new();
         for a in accepted {
@@ -485,7 +539,7 @@ impl KvStore {
         }
         let s = self.shape;
         let pt = u64::from(s.page_tokens);
-        let mut cmds: Vec<Cmd> = Vec::new();
+        let mut out: Vec<CommitCopy> = Vec::new();
         for a in accepted {
             let row = &pass.rows[*a as usize];
             let id = pass.groups[row.group as usize].conversation;
@@ -515,10 +569,8 @@ impl KvStore {
                     let (dst_k, new_k) = self.kv_at(new, 0);
                     let ib = within * u64::from(s.idx_dim) * 4;
                     let kb = within * u64::from(s.kv_row_words()) * 4;
-                    // Earlier row copies of this commit must land first.
-                    if !cmds.is_empty() {
-                        gpu.run_once(&[std::mem::take(&mut cmds)])?;
-                    }
+                    // Earlier row copies of this commit never target this
+                    // page: it is the conversation's first append here.
                     gpu.run_once(&[
                         vec![
                             copy(src_i, off_i, self.stage_idx, 0, ib),
@@ -539,30 +591,21 @@ impl KvStore {
                     old
                 }
             };
-            let (ib, iw) = self.idx_at(page, within);
-            let (kb, kw) = self.kv_at(page, within);
-            cmds.push(copy(
-                self.pend_idx,
-                u64::from(*a) * u64::from(s.idx_dim),
-                ib,
-                iw,
-                u64::from(s.idx_dim) * 4,
-            ));
-            cmds.push(copy(
-                self.pend_kv,
-                u64::from(*a) * u64::from(s.kv_row_words()),
-                kb,
-                kw,
-                u64::from(s.kv_row_words()) * 4,
-            ));
+            let (_, iw) = self.idx_at(page, within);
+            let (_, kw) = self.kv_at(page, within);
+            out.push(CommitCopy {
+                slot: *a,
+                buffer: self.locate(page).0,
+                idx_word: iw as u32,
+                kv_word: kw as u32,
+                conversation: id,
+                position: len,
+            });
             self.convs.get_mut(&id).ok_or_else(|| no_conv(id))?.len += 1;
             self.stats.rows_committed += 1;
             self.stats.commit_bytes += s.bytes_per_token();
         }
-        if !cmds.is_empty() {
-            gpu.run_once(&[cmds])?;
-        }
-        Ok(())
+        Ok(out)
     }
 
     /// Reads the rows of a conversation into host memory.

@@ -269,48 +269,22 @@ fn vec_kernel(
     build(gpu, kernels, &id, &s)
 }
 
-/// RMSNorm in the order of the kernel.
+/// RMSNorm in the order of the kernel: the stream read of the trunk twin
+/// with one stream and factor 1.
 pub fn rms_norm_ref(x: &[f32], gain: &[f32], eps: f32) -> Vec<f32> {
-    let mut p = [0f32; 64];
-    for (i, v) in x.iter().enumerate() {
-        p[i % 64] += v * v;
-    }
-    let mut st = 32;
-    while st > 0 {
-        for l in 0..st {
-            p[l] += p[l + st];
-        }
-        st /= 2;
-    }
-    let scale = mathfn::rsqrt(p[0] * (1.0 / x.len() as f32) + eps);
-    x.iter().zip(gain).map(|(v, g)| v * scale * g).collect()
+    moe_twin::trunk::read_ref(x, x.len(), &[1.0], gain, eps)
 }
 
-/// The router on the host: keys `sigmoid(logit) + bias`, the best `top_k`
-/// experts (lower index first among equal keys, NaN counts as infinity),
-/// and their weights `scale * p / sum(p)` in selection order. Returns
-/// keys, selection and weights.
+/// The router on the host (the twin of the router kernel, see
+/// [`moe_twin::moe::route`]): keys, selection and weights.
 pub fn route(
     logits: &[f32],
     bias: &[f32],
     top_k: usize,
     scale: f32,
 ) -> (Vec<f32>, Vec<u32>, Vec<f32>) {
-    let p: Vec<f32> = logits.iter().map(|l| mathfn::sigmoid(*l)).collect();
-    let keys: Vec<f32> = p.iter().zip(bias).map(|(p, b)| p + b).collect();
-    let rank = |e: usize| {
-        if keys[e].is_nan() {
-            f32::INFINITY
-        } else {
-            keys[e] + 0.0
-        }
-    };
-    let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_by(|a, b| rank(*b).total_cmp(&rank(*a)).then(a.cmp(b)));
-    order.truncate(top_k);
-    let total = order.iter().fold(0f32, |s, e| s + p[*e]);
-    let weights = order.iter().map(|e| scale * p[*e] / total).collect();
-    (keys, order.into_iter().map(|e| e as u32).collect(), weights)
+    let r = moe_twin::moe::route(logits, bias, top_k, scale);
+    (r.keys, r.chosen, r.weights)
 }
 
 /// The weights of the MTP block on the host.
@@ -481,6 +455,9 @@ pub struct DraftToken {
 /// A recorded MTP block.
 #[derive(Debug)]
 pub struct MtpOp {
+    /// Stage lists of `pre` (two hidden sources), `mid` and `post`, with
+    /// local count sources (0: rows).
+    lists: [Vec<Stage>; 4],
     spec: MtpSpec,
     layout: MtpLayout,
     wk: BufferId,
@@ -582,12 +559,14 @@ impl MtpOp {
             // pre: once per source of the hidden state.
             let mut pre = Vec::new();
             let mut c_pre = Vec::new();
+            let mut lists = Vec::new();
             for hin in [b(0), b(15)] {
                 let mut stages = vec![vec_stage(0, emb_off, hin, false)];
                 let mut sources = 1u32;
                 c_pre = dense(gpu, kernels, w.linear, 1, 2, &mut sources, &mut stages)?;
                 stages.push(vec_stage(1, 0, 0, true));
                 pre.push(Program::build(gpu, &stages, cost.seconds_per_dispatch)?);
+                lists.push(stages);
             }
             let pre: [Program; 2] = pre
                 .try_into()
@@ -625,12 +604,14 @@ impl MtpOp {
                 &mut stages,
             )?);
             let mid = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
+            lists.push(stages);
             // post
             let mut stages = vec![vec_stage(4, 0, 0, false)];
             let mut sources = 1u32;
             let c_post = dense(gpu, kernels, w.up, 13, 14, &mut sources, &mut stages)?;
             stages.push(vec_stage(5, 0, 0, true));
             let post = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
+            lists.push(stages);
             let attn = AttnOp::new(
                 gpu,
                 kernels,
@@ -680,7 +661,11 @@ impl MtpOp {
                     return Err(e);
                 }
             };
+            let lists: [Vec<Stage>; 4] = lists
+                .try_into()
+                .map_err(|_| Error::Plan("mtp: stage lists".into()))?;
             Ok(MtpOp {
+                lists,
                 spec: spec.clone(),
                 layout,
                 wk,
@@ -700,6 +685,248 @@ impl MtpOp {
             }
         }
         result
+    }
+
+    /// The token slots of the rows (host-written, one word per row).
+    pub fn token_buffer(&self) -> BufferId {
+        self.tok
+    }
+
+    /// The stages of one step for a program composed by its owner: the
+    /// stage lists of the block, its attention (count sources reserved in
+    /// `counts`, returned with their base for [`AttnOp::prepare`] with
+    /// table `tab`), and the router and experts on the device.
+    ///
+    /// `rows` is the count source of the block's rows; `router` gives the
+    /// buffer and word offset of the router biases and the word holding the
+    /// row count (see the router kernel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pass_stages(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        arena: &Arena,
+        store: &KvStore,
+        source: HiddenSource,
+        tab: BufferId,
+        eb: &crate::moe_block::ExpertBuffers,
+        layer: u32,
+        router: (BufferId, u32, u32),
+        rows: usize,
+        counts: &mut crate::trunk::CountSources,
+    ) -> Result<(Vec<Stage>, crate::attn::AttnSources, usize)> {
+        let s = self.spec.shape;
+        let l = &self.layout;
+        let stage = self.spec.stage;
+        let remap = |list: &[Stage], counts: &mut crate::trunk::CountSources| -> Vec<Stage> {
+            let mut out = list.to_vec();
+            let mut map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for st in &mut out {
+                if let Stage::Work(w) = st {
+                    let g = if w.count_source == 0 {
+                        rows
+                    } else {
+                        *map.entry(w.count_source)
+                            .or_insert_with(|| counts.fixed(w.max_units))
+                    };
+                    w.count_source = g;
+                    w.weight_bytes_per_unit = 0;
+                }
+            }
+            out
+        };
+        let mut stages = remap(
+            &self.lists[usize::from(source == HiddenSource::PreviousOutput)],
+            counts,
+        );
+        // Attention, its output projection into the block's region.
+        let (mut local, src) = self
+            .attn
+            .build_stages(gpu, kernels, arena, store, stage, tab)?;
+        let base = counts.reserve(src.sources);
+        for st in &mut local {
+            if let Stage::Work(w) = st {
+                w.count_source += base;
+                w.weight_bytes_per_unit = 0;
+            }
+        }
+        stages.extend(local);
+        let mut wo = Vec::new();
+        let mut n = 0u32;
+        let (act, mx) = self.attn.mixed();
+        dense_stages(
+            gpu,
+            kernels,
+            arena,
+            self.spec.weights.attn.wo,
+            stage,
+            RowPlan::WIDE,
+            self.spec.strict,
+            (act, mx),
+            (self.wk, l.base(5)),
+            &crate::kernels::CostModel::default(),
+            true,
+            &mut n,
+            &mut wo,
+        )?;
+        for st in &mut wo {
+            if let Stage::Work(w) = st {
+                w.count_source = counts.fixed(w.max_units);
+                w.weight_bytes_per_unit = 0;
+            }
+        }
+        stages.extend(wo);
+        stages.extend(remap(&self.lists[2], counts));
+        // Router and experts on the device.
+        let es = ExpertShape {
+            latent: s.latent,
+            hidden: s.expert_hidden,
+            top_k: s.top_k,
+        };
+        let t = crate::trunkgen::RouterTables {
+            experts: s.experts,
+            top_k: s.top_k,
+        };
+        let tb = eb.table_base(layer);
+        let mb = eb.mask_base(layer);
+        let p = arena.plan().placement(self.spec.weights.experts)?;
+        let [seg] = p.segments.as_slice() else {
+            return Err(Error::Plan(
+                "mtp: the experts must lie in one arena buffer".into(),
+            ));
+        };
+        let plan = ExpertPlan::DEFAULT;
+        let up_key = crate::kernelgen::KernelKey::ExpertUp {
+            shape: es,
+            rows: stage,
+            local_size: plan.up_local_size,
+            group_rows: plan.up_group_rows,
+            stagger: plan.up_stagger,
+            ahead: plan.up_ahead,
+            strict: self.spec.strict,
+        };
+        let down_key = crate::kernelgen::KernelKey::ExpertDown {
+            shape: es,
+            rows: stage,
+            local_size: plan.down_local_size,
+            skip_zero: true,
+            strict: self.spec.strict,
+        };
+        let router_pipe = crate::trunk::pipeline(
+            gpu,
+            kernels,
+            &crate::trunkgen::TrunkKey::Router(crate::trunkgen::RouterKey {
+                experts: s.experts,
+                top_k: s.top_k,
+            }),
+        )?;
+        let mut pc = [0u32; PC_WORDS];
+        pc[1] = l.base(8);
+        pc[2] = s.experts;
+        pc[3] = router.1;
+        pc[4] = tb;
+        pc[5] = (seg.offset / 4) as u32;
+        pc[6] = es.record_words();
+        pc[7] = s.routed_scale.to_bits();
+        pc[8] = up_key.x_groups();
+        pc[9] = down_key.x_groups();
+        pc[10] = router.2;
+        stages.push(Stage::Work(Work {
+            label: "mtp router".into(),
+            pipeline: router_pipe,
+            buffers: [self.wk, eb.tables, router.0, router.0, router.0],
+            pc,
+            x_groups: 1,
+            max_units: 1,
+            seconds_per_unit: 0.0,
+            weight_bytes_per_unit: 0,
+            barrier_before: true,
+            count_source: counts.fixed(1),
+        }));
+        let chunk = arena.buffer(seg.chunk);
+        let up = kernels.pipeline(gpu, &up_key)?;
+        let down = kernels.pipeline(gpu, &down_key)?;
+        let mix = kernels.pipeline(
+            gpu,
+            &crate::kernelgen::KernelKey::ExpertMix {
+                shape: es,
+                local_size: 64,
+                strict: self.spec.strict,
+            },
+        )?;
+        let items = stage * s.top_k;
+        let mask_words = t.max_items() * es.mask_words();
+        stages.push(Stage::Fill {
+            buffer: eb.mask,
+            offset: u64::from(mb) * 4,
+            bytes: u64::from(mask_words) * 4,
+            value: 0,
+        });
+        let isrc = counts.fixed(items);
+        let mut pc = [0u32; PC_WORDS];
+        pc[1] = tb + t.items();
+        pc[4] = l.base(9);
+        pc[5] = s.latent;
+        pc[7] = mb;
+        stages.push(Stage::Indirect {
+            work: Work {
+                label: "mtp experts up".into(),
+                pipeline: up,
+                buffers: [chunk, self.wk, eb.hidden, eb.mask, eb.tables],
+                pc,
+                x_groups: up_key.x_groups(),
+                max_units: items,
+                seconds_per_unit: 0.0,
+                weight_bytes_per_unit: 0,
+                barrier_before: true,
+                count_source: isrc,
+            },
+            args: eb.tables,
+            args_offset: u64::from(tb + t.up_args()) * 4,
+        });
+        let mut pc = [0u32; PC_WORDS];
+        pc[1] = tb + t.items();
+        pc[4] = mb;
+        pc[5] = mb + mask_words;
+        stages.push(Stage::Indirect {
+            work: Work {
+                label: "mtp experts down".into(),
+                pipeline: down,
+                buffers: [chunk, eb.hidden, eb.z, eb.mask, eb.tables],
+                pc,
+                x_groups: down_key.x_groups(),
+                max_units: items,
+                seconds_per_unit: 0.0,
+                weight_bytes_per_unit: 0,
+                barrier_before: true,
+                count_source: isrc,
+            },
+            args: eb.tables,
+            args_offset: u64::from(tb + t.down_args()) * 4,
+        });
+        let mut pc = [0u32; PC_WORDS];
+        pc[1] = tb + t.mix();
+        pc[2] = 0;
+        pc[3] = l.base(12);
+        stages.push(Stage::Work(Work {
+            label: "mtp experts mix".into(),
+            pipeline: mix,
+            buffers: [eb.tables, eb.z, self.wk, self.wk, self.wk],
+            pc,
+            x_groups: s.latent.div_ceil(64),
+            max_units: stage,
+            seconds_per_unit: 0.0,
+            weight_bytes_per_unit: 0,
+            barrier_before: true,
+            count_source: rows,
+        }));
+        stages.extend(remap(&self.lists[3], counts));
+        Ok((stages, src, base))
+    }
+
+    /// The attention of the block, mutable (planning a pass).
+    pub fn attention_mut(&mut self) -> &mut AttnOp {
+        &mut self.attn
     }
 
     /// Where the caller writes the hidden states of the rows (`dim` words

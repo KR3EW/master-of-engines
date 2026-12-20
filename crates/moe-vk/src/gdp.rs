@@ -42,7 +42,6 @@
 use crate::device::{BINDINGS, BufferId, Cmd, Gpu, PC_WORDS};
 use crate::error::{Error, Result};
 use crate::kernels::Kernels;
-use crate::mathfn;
 use crate::norm::{ReadSpec, push_read_params, read_param_bytes, read_stage};
 use crate::seq::{Stage, Work};
 use crate::trunk::{
@@ -52,154 +51,7 @@ use crate::trunk::{
 use crate::trunkgen::{Epilogue, GdpStateKey, RT_NONE, RT_WORDS, TrunkKey};
 use std::collections::HashMap;
 
-/// Sizes of the GDP mixers of a model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GdpShape {
-    /// Heads `H`.
-    pub heads: u32,
-    /// Key and query width per head `Dk`.
-    pub key_dim: u32,
-    /// Value width per head `Dv`.
-    pub value_dim: u32,
-    /// Householder steps per token `J`.
-    pub steps: u32,
-    /// Convolution kernel size `K`.
-    pub taps: u32,
-}
-
-impl GdpShape {
-    /// Mistral 5 Nano.
-    pub const NANO: GdpShape = GdpShape {
-        heads: 24,
-        key_dim: 128,
-        value_dim: 64,
-        steps: 3,
-        taps: 4,
-    };
-
-    /// Length of the query projection, `H * Dk`.
-    pub fn q_len(&self) -> u32 {
-        self.heads * self.key_dim
-    }
-    /// Length of the key projection, `H * J * Dk`.
-    pub fn k_len(&self) -> u32 {
-        self.heads * self.steps * self.key_dim
-    }
-    /// Length of the value projection, `H * J * Dv`.
-    pub fn v_len(&self) -> u32 {
-        self.heads * self.steps * self.value_dim
-    }
-    /// Convolution channels `C`.
-    pub fn channels(&self) -> u32 {
-        self.q_len() + self.k_len() + self.v_len()
-    }
-    /// Length of the read-out, `H * Dv`.
-    pub fn gate_len(&self) -> u32 {
-        self.heads * self.value_dim
-    }
-    /// Rows of the stacked input projection
-    /// `[wq | wk | wv | wo_gate | w_decay | w_beta]`.
-    pub fn proj_rows(&self) -> u32 {
-        self.channels() + self.gate_len() + self.heads + self.heads * self.steps
-    }
-    /// Values of the state matrices of one layer.
-    pub fn z_len(&self) -> u32 {
-        self.heads * self.value_dim * self.key_dim
-    }
-    /// Values of the convolution window of one layer.
-    pub fn window_len(&self) -> u32 {
-        self.channels() * (self.taps - 1)
-    }
-    /// Words one layer occupies in a slot (both parts padded to 4 words).
-    pub fn layer_words(&self) -> u32 {
-        self.z_len().next_multiple_of(4) + self.window_len().next_multiple_of(4)
-    }
-
-    /// Checks the sizes the kernels support.
-    pub fn check(&self) -> Result<()> {
-        let ok = self.heads > 0
-            && self.key_dim > 0
-            && self.key_dim.is_multiple_of(4)
-            && self.value_dim > 0
-            && self.value_dim.is_multiple_of(4)
-            && self.value_dim <= 256
-            && (1..=8).contains(&self.steps)
-            && (2..=8).contains(&self.taps);
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::Plan(format!("unsupported GDP shape {self:?}")))
-        }
-    }
-}
-
-/// The small tensors of one GDP mixer as the kernels read them.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GdpParams {
-    /// `sigmoid(read_logit)` per stream.
-    pub read_factors: Vec<f32>,
-    /// Gain of the input norm, `d`.
-    pub norm_gain: Vec<f32>,
-    /// Convolution taps `[C, K]`, rows in channel order `q | k | v`, oldest
-    /// tap first (the stored order).
-    pub taps: Vec<f32>,
-    /// `-exp(A_log)` per head.
-    pub neg_exp_a: Vec<f32>,
-    /// `dt_bias` per head.
-    pub dt_bias: Vec<f32>,
-    /// `o_norm` gain, `H * Dv`.
-    pub out_gain: Vec<f32>,
-    /// `1 - max_forget * sigmoid(-retention_logit)` per stream.
-    pub keep: Vec<f32>,
-    /// `2 * sigmoid(write_logit)` per stream.
-    pub write: Vec<f32>,
-}
-
-/// The stream factors of a connection from its logits, computed with the
-/// deterministic functions: `(read, write, keep)`.
-pub fn stream_factors(
-    read_logit: &[f32],
-    write_logit: &[f32],
-    retention_logit: &[f32],
-    max_forget: f32,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    (
-        read_logit.iter().map(|r| mathfn::sigmoid(*r)).collect(),
-        write_logit
-            .iter()
-            .map(|w| 2.0 * mathfn::sigmoid(*w))
-            .collect(),
-        retention_logit
-            .iter()
-            .map(|k| 1.0 - max_forget * mathfn::sigmoid(-*k))
-            .collect(),
-    )
-}
-
-/// `-exp(A_log)` per head, computed with the deterministic `exp`.
-pub fn neg_exp(a_log: &[f32]) -> Vec<f32> {
-    a_log.iter().map(|a| -mathfn::exp(*a)).collect()
-}
-
-/// State of one GDP layer in the layout of the model specification: `z` is
-/// `[H, Dv, Dk]`, `window` is `[K - 1, C]` with the oldest row first.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GdpLayerData {
-    /// The state matrices.
-    pub z: Vec<f32>,
-    /// The convolution window.
-    pub window: Vec<f32>,
-}
-
-impl GdpLayerData {
-    /// The state before the first token: all zeros.
-    pub fn zero(shape: &GdpShape) -> GdpLayerData {
-        GdpLayerData {
-            z: vec![0.0; shape.z_len() as usize],
-            window: vec![0.0; shape.window_len() as usize],
-        }
-    }
-}
+pub use moe_twin::trunk::{GdpLayerData, GdpParams, GdpShape, neg_exp, stream_factors};
 
 /// The slots holding GDP state on the device.
 ///
@@ -725,6 +577,11 @@ impl GdpMixer {
         })
     }
 
+    /// Word offset of the parameters of the read (factors, then gains).
+    pub fn read_params(&self) -> u32 {
+        self.read_base
+    }
+
     /// Bytes one pass reads for this sublayer.
     pub fn bytes(&self) -> SublayerBytes {
         let s = &self.shape;
@@ -810,6 +667,7 @@ impl GdpMixer {
                     ROW_TABLE_BASE,
                     pool.window_offset(self.layer),
                 ],
+                epi_pc2: [0; 2],
             },
             counts,
         )?);
@@ -859,6 +717,7 @@ impl GdpMixer {
                     store_update: self.store_update,
                 },
                 epi_pc: [self.write_base, layout.streams_base, layout.streams_stride],
+                epi_pc2: [0; 2],
             },
             counts,
         )?);
