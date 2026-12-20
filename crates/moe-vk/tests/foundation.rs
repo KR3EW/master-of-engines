@@ -15,10 +15,11 @@ fn capabilities_pass_the_required_checklist() {
         return;
     };
     let caps = gpu.caps();
+    let minimum = gpu.config().min_buffer_bytes;
     assert!(
-        caps.missing_required().is_empty(),
+        caps.missing_required_for(minimum).is_empty(),
         "{:?}",
-        caps.missing_required()
+        caps.missing_required_for(minimum)
     );
     assert!(caps.max_buffer_bytes() <= moe_vk::device::BUFFER_LIMIT);
     let list = caps.checklist();
@@ -275,7 +276,7 @@ fn caches_survive_a_restart() {
     let file = dir.join("pipelines.bin");
     let cfg = || DeviceConfig {
         pipeline_cache_file: Some(file.clone()),
-        ..DeviceConfig::default()
+        ..DeviceConfig::for_test(common::SMALL_SHAPES_MIN_BUFFER_BYTES)
     };
     let key = KernelKey::Touch { local_size: 16 };
     {

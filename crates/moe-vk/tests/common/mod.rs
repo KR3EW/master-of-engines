@@ -6,9 +6,20 @@
 pub use moe_vk::synth::{Rng, random_matrix, random_vec};
 use moe_vk::{DeviceConfig, Gpu, Kernels};
 
-/// Opens the default device, or prints why the test is skipped.
+/// Largest buffer the tests with small shapes (synthetic tensors, the tiny
+/// test models) need of a device; real models need
+/// [`moe_vk::device::MIN_BUFFER_BYTES`].
+pub const SMALL_SHAPES_MIN_BUFFER_BYTES: u64 = 64 << 20;
+
+/// Opens the default device for a test with small shapes, or prints why the
+/// test is skipped.
 pub fn gpu(test: &str) -> Option<(Gpu, Kernels)> {
-    let gpu = match Gpu::new(DeviceConfig::default()) {
+    gpu_with(test, DeviceConfig::for_test(SMALL_SHAPES_MIN_BUFFER_BYTES))
+}
+
+/// Like [`gpu`], with the device configuration `cfg`.
+pub fn gpu_with(test: &str, cfg: DeviceConfig) -> Option<(Gpu, Kernels)> {
+    let gpu = match Gpu::new(cfg) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("SKIP {test}: no usable Vulkan device ({e})");

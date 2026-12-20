@@ -59,6 +59,11 @@ pub struct DeviceConfig {
     /// watchdog) is marked lost: the run ends with an error instead of
     /// waiting, and nothing is torn down on the device afterwards.
     pub fence_timeout_s: f64,
+    /// Smallest size the largest buffer of the device must have (a required
+    /// item of the check list). [`MIN_BUFFER_BYTES`] by default, what real
+    /// models need; tests with small shapes ask for what they use
+    /// ([`DeviceConfig::for_test`]).
+    pub min_buffer_bytes: u64,
 }
 
 impl Default for DeviceConfig {
@@ -74,7 +79,41 @@ impl Default for DeviceConfig {
             budget_s: 0.3,
             abort_s: 1.0,
             fence_timeout_s: 20.0,
+            min_buffer_bytes: MIN_BUFFER_BYTES,
         }
+    }
+}
+
+/// Smallest size of the largest buffer a device must offer by default:
+/// enough for the arena chunks and work buffers of real models.
+pub const MIN_BUFFER_BYTES: u64 = 256 << 20;
+
+/// Environment variable that raises the abort limit per submission of the
+/// device tests, in seconds (for a software device in CI, where one
+/// submission takes far longer than on a GPU). Only
+/// [`DeviceConfig::for_test`] reads it; the engine and its tools never do.
+pub const TEST_ABORT_ENV: &str = "MOE_VK_TEST_ABORT_S";
+
+impl DeviceConfig {
+    /// The configuration of a device test: the default, with
+    /// `min_buffer_bytes` as the test needs it and, if [`TEST_ABORT_ENV`]
+    /// holds a number of seconds above the default abort limit, that limit
+    /// (the fence timeout grows along, so that a slow submission is reported
+    /// as slow, not as a lost device). The soft budget is not changed.
+    pub fn for_test(min_buffer_bytes: u64) -> DeviceConfig {
+        let mut cfg = DeviceConfig {
+            min_buffer_bytes,
+            ..DeviceConfig::default()
+        };
+        let raised = std::env::var(TEST_ABORT_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > cfg.abort_s);
+        if let Some(abort_s) = raised {
+            cfg.abort_s = abort_s;
+            cfg.fence_timeout_s = cfg.fence_timeout_s.max(2.0 * abort_s);
+        }
+        cfg
     }
 }
 
@@ -195,8 +234,15 @@ impl Capabilities {
             & !0xFFFF
     }
 
-    /// The check list: what the engine needs, what it found, what is missing.
+    /// The check list: what the engine needs, what it found, what is missing
+    /// (with the default [`MIN_BUFFER_BYTES`]).
     pub fn checklist(&self) -> Vec<CheckItem> {
+        self.checklist_for(MIN_BUFFER_BYTES)
+    }
+
+    /// The check list for a device whose largest buffer must hold at least
+    /// `min_buffer_bytes` ([`DeviceConfig::min_buffer_bytes`]).
+    pub fn checklist_for(&self, min_buffer_bytes: u64) -> Vec<CheckItem> {
         let (maj, min, _) = self.api_version;
         let flag = |name: &'static str, required: bool, ok: bool, what: &str| CheckItem {
             name,
@@ -239,14 +285,19 @@ impl Capabilities {
                 "mappable memory on the device-local heap",
             ),
             CheckItem {
-                name: "buffer-256-mib",
+                name: if min_buffer_bytes == MIN_BUFFER_BYTES {
+                    "buffer-256-mib"
+                } else {
+                    "buffer-minimum"
+                },
                 required: true,
-                ok: self.max_buffer_bytes() >= 256 << 20,
+                ok: self.max_buffer_bytes() >= min_buffer_bytes,
                 detail: format!(
-                    "largest buffer {} bytes (storage range {}, allocation {}), need 256 MiB",
+                    "largest buffer {} bytes (storage range {}, allocation {}), need {} MiB",
                     self.max_buffer_bytes(),
                     self.max_storage_buffer_range,
-                    self.max_memory_allocation_size
+                    self.max_memory_allocation_size,
+                    min_buffer_bytes >> 20
                 ),
             },
             CheckItem {
@@ -323,9 +374,16 @@ impl Capabilities {
         ]
     }
 
-    /// Names and details of the required items the device lacks.
+    /// Names and details of the required items the device lacks (with the
+    /// default [`MIN_BUFFER_BYTES`]).
     pub fn missing_required(&self) -> Vec<String> {
-        self.checklist()
+        self.missing_required_for(MIN_BUFFER_BYTES)
+    }
+
+    /// Like [`Capabilities::missing_required`], for a minimum size of the
+    /// largest buffer of `min_buffer_bytes`.
+    pub fn missing_required_for(&self, min_buffer_bytes: u64) -> Vec<String> {
+        self.checklist_for(min_buffer_bytes)
             .into_iter()
             .filter(|c| c.required && !c.ok)
             .map(|c| format!("{}: {}", c.name, c.detail))
@@ -834,7 +892,7 @@ impl Gpu {
                 .unwrap_or(pds[0]),
         };
         let caps = query_caps(instance, pd)?;
-        let missing = caps.missing_required();
+        let missing = caps.missing_required_for(cfg.min_buffer_bytes);
         if !missing.is_empty() {
             return Err(Error::Missing(missing.join("; ")));
         }

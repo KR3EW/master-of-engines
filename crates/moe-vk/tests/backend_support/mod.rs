@@ -368,6 +368,23 @@ impl Report {
     }
 }
 
+/// Largest buffer a backend on a tiny test checkpoint needs of a device;
+/// real models need [`moe_vk::device::MIN_BUFFER_BYTES`].
+pub const TINY_MIN_BUFFER_BYTES: u64 = 64 << 20;
+
+/// The device configuration of a backend test: `given` with the buffer
+/// minimum of the tiny checkpoints and the limits of
+/// [`moe_vk::DeviceConfig::for_test`] where those are larger.
+pub fn test_device(given: &moe_vk::DeviceConfig) -> moe_vk::DeviceConfig {
+    let test = moe_vk::DeviceConfig::for_test(TINY_MIN_BUFFER_BYTES);
+    moe_vk::DeviceConfig {
+        min_buffer_bytes: given.min_buffer_bytes.min(test.min_buffer_bytes),
+        abort_s: given.abort_s.max(test.abort_s),
+        fence_timeout_s: given.fence_timeout_s.max(test.fence_timeout_s),
+        ..given.clone()
+    }
+}
+
 /// Opens a backend on the checkpoint, or `None` (with a SKIP line) if there
 /// is no device, no shader compiler or no checkpoint.
 pub fn backend(
@@ -376,7 +393,7 @@ pub fn backend(
     opts: moe_vk::backend::VkOptions,
 ) -> Option<moe_vk::backend::VkBackend> {
     let dir = checkpoint.dir()?;
-    let gpu = match moe_vk::Gpu::new(opts.device.clone()) {
+    let gpu = match moe_vk::Gpu::new(test_device(&opts.device)) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("SKIP {test}: no usable Vulkan device ({e})");

@@ -40,7 +40,9 @@ fn cache_dir() -> std::path::PathBuf {
 }
 
 fn device(test: &str) -> Option<(Gpu, Kernels)> {
-    let gpu = match Gpu::new(DeviceConfig::default()) {
+    let gpu = match Gpu::new(DeviceConfig::for_test(
+        backend_support::TINY_MIN_BUFFER_BYTES,
+    )) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("SKIP {test}: no usable Vulkan device ({e})");

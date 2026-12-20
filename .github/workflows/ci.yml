@@ -194,13 +194,21 @@ jobs:
       - name: cargo test -p moe-format --test real_headers
         run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-format --test real_headers -- --show-output
 
-  # Vulkan tests on a software device (lavapipe). The crate moe-vk is still being built,
-  # so this job does not block yet: it is not part of `ci`. Make it blocking by removing
-  # `continue-on-error` and adding it to the `needs` of `ci` once the crate is complete.
+  # Vulkan tests on a software device (lavapipe) with the tiny test models: the kernels
+  # against their scalar twins and the golden values, and the backend end to end. The crate
+  # moe-vk is still being built, so this job does not block yet: it is not part of `ci`.
+  # Make it blocking by removing `continue-on-error` and adding it to the `needs` of `ci`
+  # once it has been green several times in a row.
+  #
+  # lavapipe allows buffers of 128 MiB. Tests with small shapes ask the device for what
+  # they use (64 MiB); tests with the shapes of a real model ask for 256 MiB and skip
+  # themselves here, and only those are allowed to (ALLOW_SKIP names them). A software
+  # device needs far longer per submission than a GPU, so the abort limit per submission
+  # of the tests is raised for this job only (MOE_VK_TEST_ABORT_S, read by the tests).
   vulkan:
     name: vulkan on lavapipe (not blocking)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     continue-on-error: true
     permissions:
       contents: read
@@ -220,11 +228,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libvulkan1 glslc
 
+      # The cache only saves the download; the fetch script verifies every file.
+      - name: Restore the tiny test model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/moe-tiny-model
+          key: tiny-model-${{ runner.os }}-${{ hashFiles('.github/scripts/fetch-tiny-model.sh') }}
+
+      - name: Fetch and verify the tiny test model
+        run: |
+          bash .github/scripts/fetch-tiny-model.sh "$HOME/.cache/moe-tiny-model"
+          echo "MOE_TINY_MODEL_DIR=$HOME/.cache/moe-tiny-model" >> "$GITHUB_ENV"
+
       # Without a device or without glslc the tests of moe-vk print a line that starts
-      # with SKIP and pass. Here both are installed, so such a line is an error.
+      # with SKIP and pass. Here both are installed, so such a line is an error, except
+      # for the tests that need buffers of a real model.
       - name: cargo test -p moe-vk
         env:
+          MOE_VK_TEST_ABORT_S: "120"
           FORBID: "^SKIP "
+          ALLOW_SKIP: "^SKIP nano_shape_prefill_equals_the_write_path: no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)$"
         run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-vk -- --show-output
 
   deny:
