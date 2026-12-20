@@ -368,6 +368,13 @@ impl Report {
     }
 }
 
+/// Whether time limits mean something on this device: not on a device that
+/// is a CPU (software Vulkan). Tests check their results everywhere and
+/// their timings only where this holds.
+pub fn timings_count(gpu: &moe_vk::Gpu) -> bool {
+    gpu.caps().device_type != "CPU"
+}
+
 /// Largest buffer a backend on a tiny test checkpoint needs of a device;
 /// real models need [`moe_vk::device::MIN_BUFFER_BYTES`].
 pub const TINY_MIN_BUFFER_BYTES: u64 = 64 << 20;

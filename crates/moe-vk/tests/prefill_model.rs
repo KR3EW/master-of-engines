@@ -133,6 +133,8 @@ struct Prefilled {
     attn: Vec<moe_vk::kvstore::StoreExport>,
     reports: Vec<ChunkReport>,
     interruptions: u32,
+    /// Whether time limits mean something on the device that ran it.
+    timings_count: bool,
 }
 
 fn prefill(
@@ -254,6 +256,7 @@ fn prefill(
         attn,
         reports,
         interruptions,
+        timings_count: backend_support::timings_count(&gpu),
     })
 }
 
@@ -387,7 +390,7 @@ fn run_case(checkpoint: Checkpoint, n: usize, chunk: u32) {
     // One expert record read once per chunk and sublayer at most.
     for r in &pf.reports {
         assert!(
-            r.run.longest_s < 0.3,
+            !pf.timings_count || r.run.longest_s < 0.3,
             "{test}: a submission took {} s",
             r.run.longest_s
         );
