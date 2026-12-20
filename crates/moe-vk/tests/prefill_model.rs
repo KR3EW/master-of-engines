@@ -155,6 +155,9 @@ fn prefill(
             max_context: 4096,
             capture_streams: true,
             budget_s,
+            // The variant with the norms outside the sequential loop, on
+            // the case in three chunks (same bits either way).
+            gdp_split: chunk == 1000,
             ..PrefillOptions::default()
         },
     )

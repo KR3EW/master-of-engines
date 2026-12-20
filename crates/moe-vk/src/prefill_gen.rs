@@ -53,6 +53,9 @@ pub const PC_UNIT_OFFSET: usize = 15;
 /// rows, spare.
 pub const TILE_WORDS: u32 = 4;
 
+/// Largest number of parts the grouped expert kernels are cut into.
+pub const ROUTE_MAX_PARTS: u32 = 256;
+
 /// Tiling of a product kernel. Changes no bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tiling {
@@ -268,6 +271,32 @@ pub enum PfKey {
         /// Keep each lane's row of the state in registers over the rows
         /// of the chunk (no bit changes; fewer memory accesses).
         zreg: bool,
+        /// The norms of keys and query come from [`PfKey::GdpPrep`] and the
+        /// output norm is left to [`PfKey::GdpPost`]: the loop over the rows
+        /// has no barrier (same operations, same bits).
+        split: bool,
+    },
+    /// Norms of the keys and the query of every row and head of a chunk
+    /// (unit = row, x = head), the operations of the GDP state kernel.
+    GdpPrep {
+        /// Heads.
+        heads: u32,
+        /// Key width.
+        key_dim: u32,
+        /// Value width.
+        value_dim: u32,
+        /// Householder steps.
+        steps: u32,
+    },
+    /// RMSNorm and gain of the read-out of every row and head (unit = row,
+    /// x = head), the operations of the GDP state kernel.
+    GdpPost {
+        /// Heads.
+        heads: u32,
+        /// Value width.
+        value_dim: u32,
+        /// RMSNorm epsilon bits.
+        eps_bits: u32,
     },
     /// Router of one row per workgroup, plus the count per expert.
     Router {
@@ -275,8 +304,6 @@ pub enum PfKey {
         experts: u32,
         /// Experts per row.
         top_k: u32,
-        /// Word offset of the counts in the route region.
-        counts_at: u32,
     },
     /// Exclusive scan over the counts and the tile list (one workgroup).
     RouteScan {
@@ -288,12 +315,15 @@ pub enum PfKey {
         up_x: u32,
         /// Workgroups along x of the down-projection.
         down_x: u32,
-        /// Parts of the expert kernels.
-        parts: u32,
-        /// Tiles per part.
-        part_tiles: u32,
-        /// Word offset of the counts in the route region.
-        counts_at: u32,
+    },
+    /// Inputs of the MTP block's attention over the rows of a chunk: the
+    /// pair of norms, and the attention norm of `x0` (the operations of the
+    /// write path's MTP kernel).
+    MtpVec {
+        /// Model width.
+        dim: u32,
+        /// RMSNorm epsilon bits.
+        eps_bits: u32,
     },
     /// Stable placement of the rows per expert (one workgroup per expert).
     RoutePlace {
@@ -301,8 +331,6 @@ pub enum PfKey {
         experts: u32,
         /// Experts per row.
         top_k: u32,
-        /// Word offset of the counts in the route region.
-        counts_at: u32,
     },
 }
 
@@ -337,13 +365,18 @@ impl RouteLayout {
     pub fn args(&self, part: u32) -> u32 {
         8 * part
     }
-    /// Statistics: experts used, tiles, pairs, padded pairs.
+    /// Statistics: experts used, tiles, pairs, padded pairs (after the
+    /// arguments of [`ROUTE_MAX_PARTS`] parts, so that the layout does not
+    /// depend on the number of parts).
     pub fn stats(&self) -> u32 {
-        8 * self.parts.max(1)
+        8 * ROUTE_MAX_PARTS
     }
+    /// Word offset of the counts (fixed, see [`RouteLayout::stats`]).
+    pub const COUNTS: u32 = 8 * ROUTE_MAX_PARTS + 16;
+
     /// Counts per expert.
     pub fn counts(&self) -> u32 {
-        (self.stats() + 4).next_multiple_of(16)
+        Self::COUNTS
     }
     /// Exclusive offsets per expert.
     pub fn offsets(&self) -> u32 {
@@ -419,31 +452,32 @@ impl PfKey {
                 steps,
                 eps_bits,
                 zreg,
+                split,
             } => format!(
-                "pf-gdp/h{heads}-k{key_dim}-v{value_dim}-j{steps}-e{eps_bits:08x}{}",
-                if *zreg { "-zreg" } else { "" }
+                "pf-gdp/h{heads}-k{key_dim}-v{value_dim}-j{steps}-e{eps_bits:08x}{}{}",
+                if *zreg { "-zreg" } else { "" },
+                if *split { "-split" } else { "" }
             ),
-            PfKey::Router {
-                experts,
-                top_k,
-                counts_at,
-            } => format!("pf-router/e{experts}-k{top_k}-c{counts_at}"),
+            PfKey::GdpPrep {
+                heads,
+                key_dim,
+                value_dim,
+                steps,
+            } => format!("pf-gdp-prep/h{heads}-k{key_dim}-v{value_dim}-j{steps}"),
+            PfKey::GdpPost {
+                heads,
+                value_dim,
+                eps_bits,
+            } => format!("pf-gdp-post/h{heads}-v{value_dim}-e{eps_bits:08x}"),
+            PfKey::Router { experts, top_k } => format!("pf-router/e{experts}-k{top_k}"),
             PfKey::RouteScan {
                 experts,
                 tile_rows,
                 up_x,
                 down_x,
-                parts,
-                part_tiles,
-                counts_at,
-            } => format!(
-                "pf-route-scan/e{experts}-t{tile_rows}-x{up_x}-{down_x}-p{parts}x{part_tiles}-c{counts_at}"
-            ),
-            PfKey::RoutePlace {
-                experts,
-                top_k,
-                counts_at,
-            } => format!("pf-route-place/e{experts}-k{top_k}-c{counts_at}"),
+            } => format!("pf-route-scan/e{experts}-t{tile_rows}-x{up_x}-{down_x}"),
+            PfKey::RoutePlace { experts, top_k } => format!("pf-route-place/e{experts}-k{top_k}"),
+            PfKey::MtpVec { dim, eps_bits } => format!("pf-mtp-vec/d{dim}-e{eps_bits:08x}"),
         }
     }
 
@@ -453,10 +487,13 @@ impl PfKey {
             PfKey::Prod(p) => p.tiling.threads(),
             PfKey::Down(d) => d.threads(),
             PfKey::Conv { .. } => 64,
-            PfKey::GdpState { value_dim, .. } => moe_twin::trunk::gdp_state_local_size(*value_dim),
+            PfKey::GdpState { value_dim, .. }
+            | PfKey::GdpPrep { value_dim, .. }
+            | PfKey::GdpPost { value_dim, .. } => moe_twin::trunk::gdp_state_local_size(*value_dim),
             PfKey::Router { .. } => crate::trunkgen::ROUTER_LS,
             PfKey::RouteScan { .. } => 64,
             PfKey::RoutePlace { .. } => 64,
+            PfKey::MtpVec { .. } => 64,
         }
     }
 
@@ -486,6 +523,7 @@ impl PfKey {
                 steps,
                 eps_bits,
                 zreg,
+                split,
             } => {
                 let shape = moe_twin::trunk::GdpShape {
                     heads: *heads,
@@ -502,6 +540,7 @@ impl PfKey {
                 def(&mut s, "DV", *value_dim);
                 def(&mut s, "NJ", *steps);
                 def(&mut s, "ZREG", u32::from(*zreg));
+                def(&mut s, "SPLIT", u32::from(*split));
                 def(&mut s, "OFF_K", heads * key_dim);
                 def(&mut s, "OFF_V", heads * key_dim * (1 + steps));
                 def(&mut s, "OFF_GATE", channels);
@@ -515,11 +554,7 @@ impl PfKey {
                 s.push_str(GDP_BODY);
                 Ok(s)
             }
-            PfKey::Router {
-                experts,
-                top_k,
-                counts_at,
-            } => {
+            PfKey::Router { experts, top_k } => {
                 if !(1..=4096).contains(experts) || !(1..=32).contains(top_k) || top_k > experts {
                     return Err(Error::Plan(format!(
                         "prefill router: {experts} experts, top {top_k}"
@@ -529,7 +564,7 @@ impl PfKey {
                 def(&mut s, "NE", *experts);
                 def(&mut s, "TOPK", *top_k);
                 def(&mut s, "MIXW", 2 + 2 * top_k);
-                def(&mut s, "T_COUNTS", *counts_at);
+                def(&mut s, "T_COUNTS", RouteLayout::COUNTS);
                 s.push_str(&mathfn::glsl());
                 s.push_str(ROUTER_BODY);
                 Ok(s)
@@ -539,31 +574,67 @@ impl PfKey {
                 tile_rows,
                 up_x,
                 down_x,
-                parts,
-                part_tiles,
-                counts_at,
             } => {
                 let mut s = header(ls, true, &self.id());
                 def(&mut s, "NE", *experts);
                 def(&mut s, "TROWS", *tile_rows);
                 def(&mut s, "UPX", *up_x);
                 def(&mut s, "DOWNX", *down_x);
-                def(&mut s, "NPARTS", *parts);
-                def(&mut s, "PART_TILES", *part_tiles);
-                def(&mut s, "T_COUNTS", *counts_at);
+                def(&mut s, "MAX_PARTS", ROUTE_MAX_PARTS);
+                def(&mut s, "T_COUNTS", RouteLayout::COUNTS);
                 def(&mut s, "TILE_WORDS", TILE_WORDS);
                 s.push_str(SCAN_BODY);
                 Ok(s)
             }
-            PfKey::RoutePlace {
-                experts,
-                top_k,
-                counts_at,
+            PfKey::GdpPrep {
+                heads,
+                key_dim,
+                value_dim,
+                steps,
             } => {
+                let mut s = header(ls, true, &self.id());
+                def(&mut s, "NHEADS", *heads);
+                def(&mut s, "DK", *key_dim);
+                def(&mut s, "DV", *value_dim);
+                def(&mut s, "NJ", *steps);
+                def(&mut s, "OFF_K", heads * key_dim);
+                hexdef(&mut s, "M_KEY_EPS", moe_twin::trunk::GDP_KEY_EPS);
+                hexdef(&mut s, "M_INV_SQRT_DK", 1.0 / (*key_dim as f32).sqrt());
+                s.push_str(&mathfn::glsl());
+                s.push_str(GDP_PREP_BODY);
+                Ok(s)
+            }
+            PfKey::GdpPost {
+                heads,
+                value_dim,
+                eps_bits,
+            } => {
+                let mut s = header(ls, true, &self.id());
+                def(&mut s, "NHEADS", *heads);
+                def(&mut s, "DV", *value_dim);
+                hexdef(&mut s, "M_EPS", f32::from_bits(*eps_bits));
+                hexdef(&mut s, "M_INV_DV", 1.0 / *value_dim as f32);
+                s.push_str(&mathfn::glsl());
+                s.push_str(GDP_POST_BODY);
+                Ok(s)
+            }
+            PfKey::MtpVec { dim, eps_bits } => {
+                if *dim == 0 || !dim.is_multiple_of(2) {
+                    return Err(Error::Plan(format!("prefill MTP: width {dim}")));
+                }
+                let mut s = header(ls, true, &self.id());
+                def(&mut s, "D", *dim);
+                hexdef(&mut s, "EPS", f32::from_bits(*eps_bits));
+                hexdef(&mut s, "INV_D", 1.0 / *dim as f32);
+                s.push_str(&mathfn::glsl());
+                s.push_str(MTP_VEC_BODY);
+                Ok(s)
+            }
+            PfKey::RoutePlace { experts, top_k } => {
                 let mut s = header(ls, true, &self.id());
                 def(&mut s, "NE", *experts);
                 def(&mut s, "TOPK", *top_k);
-                def(&mut s, "T_COUNTS", *counts_at);
+                def(&mut s, "T_COUNTS", RouteLayout::COUNTS);
                 def(&mut s, "MIXW", 2 + 2 * top_k);
                 s.push_str(PLACE_BODY);
                 Ok(s)
@@ -1165,6 +1236,12 @@ void main() {
         uint yb = pc.p[1] + n * pc.p[2];
         uint qb = yb + h * DK;
         uint kb = yb + OFF_K + h * NJ * DK;
+#if SPLIT == 1
+        float nk[NJ];
+        uint nb = pc.p[12] + n * pc.p[13] + h * (NJ + 1u);
+        for (uint j = 0u; j < NJ; j++) nk[j] = F.f[nb + j];
+        float nq = F.f[nb + NJ];
+#else
         for (uint j = 0u; j <= NJ; j++) {
             uint b = j < NJ ? kb + j * DK : qb;
             precise float a = 0.0;
@@ -1189,6 +1266,7 @@ void main() {
         }
         precise float tq = sa[NJ * LS] + M_KEY_EPS;
         precise float nq = det_rsqrt(tq) * M_INV_SQRT_DK;
+#endif
         float gated = 0.0;
         uint zs = ((n == 0u ? pc.p[4] : pc.p[8]) + zo) >> 2u;
         uint zd = (pc.p[8] + zo) >> 2u;
@@ -1231,6 +1309,11 @@ void main() {
                 }
             }
         }
+#if SPLIT == 1
+        if (on) {
+            // The read-out before its norm (see the post kernel).
+            F.f[pc.p[6] + n * pc.p[7] + h * DV + lane] = gated;
+#else
         precise float gsq = gated * gated;
         sc[lane] = gsq;
         barrier();
@@ -1245,6 +1328,7 @@ void main() {
             precise float o1 = gated * scale;
             precise float o2 = o1 * PF(pc.p[3] + 2u * NHEADS + h * DV + lane);
             F.f[pc.p[6] + n * pc.p[7] + h * DV + lane] = o2;
+#endif
             for (uint q = 0u; q < snaps; q++) {
                 if (P.p[pc.p[9] + 1u + 2u * q] == n) {
                     uint sb = (P.p[pc.p[9] + 2u + 2u * q] + zo) >> 2u;
@@ -1256,7 +1340,9 @@ void main() {
                 }
             }
         }
+#if SPLIT == 0
         barrier();
+#endif
     }
 #if ZREG == 1
     if (lane < DV) {
@@ -1264,6 +1350,84 @@ void main() {
         for (uint c = 0u; c < DK / 4u; c++) SV.z[zd + c] = zr[c];
     }
 #endif
+}
+"#;
+
+/// Norms of the keys and the query per row and head (unit = row, x =
+/// head): p1 projection base, p2 stride, p12 norm base, p13 norm stride
+/// (`heads * (steps + 1)` used: `steps` key norms, then the query norm).
+const GDP_PREP_BODY: &str = r#"
+layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
+shared float sa[LS * (NJ + 1)];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint n = FIRST + gl_WorkGroupID.y + pc.p[15];
+    if (n >= LIVE) return;
+    uint h = gl_WorkGroupID.x;
+    uint yb = pc.p[1] + n * pc.p[2];
+    uint qb = yb + h * DK;
+    uint kb = yb + OFF_K + h * NJ * DK;
+    for (uint j = 0u; j <= NJ; j++) {
+        uint b = j < NJ ? kb + j * DK : qb;
+        precise float a = 0.0;
+        for (uint i = lane; i < DK; i += LS) {
+            float v = F.f[b + i];
+            precise float sq = v * v;
+            a += sq;
+        }
+        sa[j * LS + lane] = a;
+    }
+    barrier();
+    for (uint s = LS >> 1u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            for (uint j = 0u; j <= NJ; j++) sa[j * LS + lane] += sa[j * LS + lane + s];
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        uint nb = pc.p[12] + n * pc.p[13] + h * (NJ + 1u);
+        for (uint j = 0u; j < NJ; j++) {
+            precise float t = sa[j * LS] + M_KEY_EPS;
+            F.f[nb + j] = det_rsqrt(t);
+        }
+        precise float tq = sa[NJ * LS] + M_KEY_EPS;
+        precise float nq = det_rsqrt(tq) * M_INV_SQRT_DK;
+        F.f[nb + NJ] = nq;
+    }
+}
+"#;
+
+/// The norm of the read-out per row and head (unit = row, x = head): p3
+/// parameter base (gains after `2 * heads` values), p6 read-out base, p7
+/// stride.
+const GDP_POST_BODY: &str = r#"
+layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
+layout(std430, set = 0, binding = 4) readonly buffer B4 { uint p[]; } P;
+#define PF(i) uintBitsToFloat(P.p[i])
+shared float sc[LS];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint n = FIRST + gl_WorkGroupID.y + pc.p[15];
+    if (n >= LIVE) return;
+    uint h = gl_WorkGroupID.x;
+    bool on = lane < DV;
+    uint o = pc.p[6] + n * pc.p[7] + h * DV + lane;
+    float gated = on ? F.f[o] : 0.0;
+    precise float gsq = gated * gated;
+    sc[lane] = gsq;
+    barrier();
+    for (uint s = LS >> 1u; s > 0u; s >>= 1u) {
+        if (lane < s) sc[lane] += sc[lane + s];
+        barrier();
+    }
+    precise float mean = sc[0] * M_INV_DV;
+    precise float ms = mean + M_EPS;
+    float scale = det_rsqrt(ms);
+    if (on) {
+        precise float o1 = gated * scale;
+        precise float o2 = o1 * PF(pc.p[3] + 2u * NHEADS + h * DV + lane);
+        F.f[o] = o2;
+    }
 }
 "#;
 
@@ -1356,9 +1520,9 @@ void main() {
 /// walks the experts in ascending order, so everything is a function of the
 /// counts). p4 route region base, p5 rows of the route layout.
 ///
-/// Writes the indirect arguments of every part, `(UPX, n, 1)` and `(DOWNX,
-/// n, 1)` with `n` the tiles of the part (`PART_TILES` each, the last one
-/// partial, zero workgroups for empty parts), the statistics (experts used, tiles, pairs, padded pairs), the offsets and
+/// Writes the indirect arguments of every part (p8 parts, p9 tiles per
+/// part), `(UPX, n, 1)` and `(DOWNX, n, 1)` with `n` the tiles of the part
+/// (the last one partial, zero workgroups for empty parts), the statistics (experts used, tiles, pairs, padded pairs), the offsets and
 /// the tile table: per expert in ascending order, tiles of `TROWS` rows in
 /// ascending pair order, the last one partial.
 const SCAN_BODY: &str = r#"
@@ -1394,9 +1558,11 @@ void main() {
         }
         off += c;
     }
-    for (uint k = 0u; k < NPARTS; k++) {
-        uint first = k * PART_TILES;
-        uint n = tiles > first ? min(PART_TILES, tiles - first) : 0u;
+    uint nparts = min(pc.p[8], MAX_PARTS);
+    uint part_tiles = pc.p[9];
+    for (uint k = 0u; k < nparts; k++) {
+        uint first = k * part_tiles;
+        uint n = tiles > first ? min(part_tiles, tiles - first) : 0u;
         T.t[rb + 8u * k] = n > 0u ? UPX : 0u;
         T.t[rb + 8u * k + 1u] = n;
         T.t[rb + 8u * k + 2u] = 1u;
@@ -1404,10 +1570,63 @@ void main() {
         T.t[rb + 8u * k + 5u] = n;
         T.t[rb + 8u * k + 6u] = 1u;
     }
-    T.t[rb + 8u * NPARTS] = items;
-    T.t[rb + 8u * NPARTS + 1u] = tiles;
-    T.t[rb + 8u * NPARTS + 2u] = off;
-    T.t[rb + 8u * NPARTS + 3u] = tiles * TROWS;
+    T.t[rb + 8u * MAX_PARTS] = items;
+    T.t[rb + 8u * MAX_PARTS + 1u] = tiles;
+    T.t[rb + 8u * MAX_PARTS + 2u] = off;
+    T.t[rb + 8u * MAX_PARTS + 3u] = tiles * TROWS;
+}
+"#;
+
+/// The inputs of the MTP block's attention, per row of a chunk (unit = one
+/// row, 64 lanes), with the RMSNorm of the write path's MTP kernel: lanes
+/// take every 64th value, the partial sums of squares go through a pairwise
+/// tree. p1 mode; p2 word offset of the embedding table (binding 3,
+/// bfloat16 pairs); p3 base of the hidden states of the positions before
+/// (row `n` = position `base + n - 1`); p4 pair base (`2 d` per row); p5
+/// `x0` base; p6 attention-input base; p7 gain base (binding 2: `norm_e`,
+/// `norm_h`, `attention_norm`, `d` each); p8 token base (binding 4).
+///
+/// Mode 0: pair = [RMSNorm(embedding[token]) ; RMSNorm(h_before)].
+/// Mode 1: attention input = RMSNorm(x0) with `attention_norm`.
+const MTP_VEC_BODY: &str = r#"
+layout(std430, set = 0, binding = 1) buffer B1 { float a[]; } A;
+layout(std430, set = 0, binding = 2) readonly buffer B2 { float w[]; } NW;
+layout(std430, set = 0, binding = 3) readonly buffer B3 { uint w[]; } EMB;
+layout(std430, set = 0, binding = 4) readonly buffer B4 { uint t[]; } TOK;
+shared float sh1[LS];
+float val(uint kind, uint b1, uint i) {
+    if (kind == 0u) return A.a[b1 + i];
+    uint w = EMB.w[b1 + (i >> 1u)];
+    return uintBitsToFloat(((w >> ((i & 1u) * 16u)) & 0xFFFFu) << 16u);
+}
+#define RMS(kind, b1, n, inv_n, gb, ob) { \
+    PREC float acc_ = 0.0; \
+    for (uint i = lane; i < (n); i += LS) { float v_ = val(kind, b1, i); PREC float sq_ = v_ * v_; acc_ += sq_; } \
+    sh1[lane] = acc_; \
+    barrier(); \
+    for (uint st_ = LS >> 1u; st_ > 0u; st_ >>= 1u) { if (lane < st_) sh1[lane] += sh1[lane + st_]; barrier(); } \
+    PREC float mean_ = sh1[0] * (inv_n); \
+    PREC float me_ = mean_ + EPS; \
+    float scale_ = det_rsqrt(me_); \
+    barrier(); \
+    for (uint i = lane; i < (n); i += LS) { \
+        float v_ = val(kind, b1, i); \
+        PREC float t0_ = v_ * scale_; \
+        PREC float t1_ = t0_ * NW.w[(gb) + i]; \
+        A.a[(ob) + i] = t1_; \
+    } }
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = FIRST + gl_WorkGroupID.y + pc.p[15];
+    uint mode = pc.p[1];
+    uint o = row * D;
+    if (mode == 0u) {
+        uint eb = pc.p[2] + TOK.t[pc.p[8] + row] * (D / 2u);
+        RMS(3u, eb, D, INV_D, pc.p[7], pc.p[4] + row * 2u * D)
+        RMS(0u, pc.p[3] + o, D, INV_D, pc.p[7] + D, pc.p[4] + row * 2u * D + D)
+    } else {
+        RMS(0u, pc.p[5] + o, D, INV_D, pc.p[7] + 2u * D, pc.p[6] + o)
+    }
 }
 "#;
 
@@ -1631,6 +1850,18 @@ mod tests {
             steps: 3,
             eps_bits: 1e-5f32.to_bits(),
             zreg: true,
+            split: true,
+        });
+        v.push(PfKey::GdpPrep {
+            heads: 24,
+            key_dim: 128,
+            value_dim: 64,
+            steps: 3,
+        });
+        v.push(PfKey::GdpPost {
+            heads: 24,
+            value_dim: 64,
+            eps_bits: 1e-5f32.to_bits(),
         });
         v.push(PfKey::GdpState {
             heads: 24,
@@ -1639,25 +1870,25 @@ mod tests {
             steps: 3,
             eps_bits: 1e-5f32.to_bits(),
             zreg: false,
+            split: false,
         });
         v.push(PfKey::Router {
             experts: 512,
             top_k: 10,
-            counts_at: 32,
         });
         v.push(PfKey::RouteScan {
             experts: 512,
             tile_rows: 16,
             up_x: 64,
             down_x: 6,
-            parts: 3,
-            part_tiles: 700,
-            counts_at: 32,
         });
         v.push(PfKey::RoutePlace {
             experts: 512,
             top_k: 10,
-            counts_at: 32,
+        });
+        v.push(PfKey::MtpVec {
+            dim: 3072,
+            eps_bits: 1e-5f32.to_bits(),
         });
         v
     }

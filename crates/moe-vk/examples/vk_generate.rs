@@ -2,8 +2,9 @@
 //! model directory, loads it onto the device (streamed from the mapped
 //! files, with progress), reads a prompt (text through the tokenizer, a file
 //! of token ids, or random ids), writes tokens with the Vulkan backend (the
-//! prompt in passes of up to eight rows, then one row per pass with the
-//! token drawn on the device), optionally compares every position with the
+//! prompt through the prefill path in chunks, or with `--write-path` in
+//! passes of eight rows; then one row per pass with the token drawn on the
+//! device), optionally compares every position with the
 //! reference backend, and prints counters and times as JSON without host
 //! names or paths.
 //!
@@ -20,7 +21,13 @@
 //! Options: `--tier exact|bf16|fast|fast-v0|dense8-v0|<recipe.json>`
 //! (storage of the dense tensors: a tier of the engine or a precision recipe
 //! of `moe-pack`, packed in memory exactly as `moe-pack` packs it),
-//! `--gen N`, `--chunk N` (rows per prompt pass), `--sampled` (vendor
+//! `--gen N`, `--chunk N` (rows per prompt pass; default the prefill chunk,
+//! or 8 on the write path), `--write-path` (the prompt token by token through
+//! the write kernels, for comparison), `--prefill-threshold N` (rows of one
+//! conversation in a pass from which the prefill path reads them, default
+//! 32), `--prefill-chunk N` (rows per prefill chunk, default 2048),
+//! `--prefill-tflops X` (rate the prefill planner starts from, default 0.2;
+//! it follows the measured submissions), `--sampled` (vendor
 //! sampling: temperature 1, `min_p` 0.005; default greedy), `--seed S`,
 //! `--mtp` (feed the MTP block, draft three tokens at the end),
 //! `--compare-ref` (after the timed run: the same tokens through the device
@@ -81,9 +88,13 @@ struct Args {
     plan_gbps: f64,
     quiet: bool,
     kv_fp8: bool,
+    prefill_threshold: u32,
+    prefill_chunk: u32,
+    prefill_tflops: f64,
+    chunk_given: bool,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -119,6 +130,10 @@ fn parse() -> Result<Args, String> {
         plan_gbps: 10.0,
         quiet: false,
         kv_fp8: false,
+        prefill_threshold: 32,
+        prefill_chunk: 2048,
+        prefill_tflops: 0.2,
+        chunk_given: false,
     };
     fn val(it: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
         it.next().ok_or(format!("{name} needs a value"))
@@ -141,7 +156,14 @@ fn parse() -> Result<Args, String> {
             "--tokens" => a.tokens_file = Some(PathBuf::from(val(&mut it, &name)?)),
             "--prompt" => a.prompt = num(val(&mut it, &name)?, &name)?,
             "--gen" => a.generate = num(val(&mut it, &name)?, &name)?,
-            "--chunk" => a.chunk = num(val(&mut it, &name)?, &name)?,
+            "--chunk" => {
+                a.chunk = num(val(&mut it, &name)?, &name)?;
+                a.chunk_given = true;
+            }
+            "--write-path" => a.prefill_threshold = 0,
+            "--prefill-threshold" => a.prefill_threshold = num(val(&mut it, &name)?, &name)?,
+            "--prefill-chunk" => a.prefill_chunk = num(val(&mut it, &name)?, &name)?,
+            "--prefill-tflops" => a.prefill_tflops = num(val(&mut it, &name)?, &name)?,
             "--seed" => a.seed = num(val(&mut it, &name)?, &name)?,
             "--max-context" => a.max_context = num(val(&mut it, &name)?, &name)?,
             "--cache-dir" => a.cache_dir = Some(PathBuf::from(val(&mut it, &name)?)),
@@ -169,8 +191,20 @@ fn parse() -> Result<Args, String> {
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
-    if !(1..=128).contains(&a.chunk) {
-        return Err("--chunk must be in 1..=128".into());
+    // The prompt goes in passes of `--chunk` rows: with the prefill path a
+    // pass is one chunk of it, otherwise eight rows by default.
+    if !a.chunk_given {
+        a.chunk = if a.prefill_threshold > 0 && !a.kv_fp8 {
+            a.prefill_chunk as usize
+        } else {
+            8
+        };
+    }
+    if a.chunk == 0 || a.chunk as u64 > u64::from(a.max_context) {
+        return Err("--chunk must be in 1..=max-context".into());
+    }
+    if a.prefill_chunk == 0 || a.prefill_tflops.is_nan() || a.prefill_tflops <= 0.0 {
+        return Err("--prefill-chunk and --prefill-tflops must be positive".into());
     }
     if !(0.01..=1.5).contains(&a.budget) {
         return Err("--budget must be in 0.01..=1.5 seconds".into());
@@ -371,8 +405,23 @@ fn vk_options(args: &Args, load: LoadOptions, device: DeviceConfig) -> VkOptions
         device,
         cache_dir: args.cache_dir.clone(),
         max_context: args.max_context,
-        max_pass_rows: args.chunk.max(8) as u32,
-        max_conversations: 2,
+        // Rows of the write path per pass (each needs a GDP slot); longer
+        // chains of one conversation take the prefill path.
+        max_pass_rows: args.chunk.clamp(8, 64) as u32,
+        prefill_threshold: if args.kv_fp8 {
+            0
+        } else {
+            args.prefill_threshold
+        },
+        prefill_chunk: args.prefill_chunk.min(args.max_context),
+        prefill: moe_vk::prefill::run::PrefillOptions {
+            cost: moe_vk::prefill::ops::PfCost {
+                flops_per_s: args.prefill_tflops * 1e12,
+                ..moe_vk::prefill::ops::PfCost::default()
+            },
+            ..moe_vk::prefill::run::PrefillOptions::default()
+        },
+        max_conversations: 3,
         max_checkpoints: 2,
         // The down-projection of the routed experts skips the columns whose
         // inner value is zero (same bits as the dense variant).
@@ -568,6 +617,10 @@ fn generate(
         "max_context": args.max_context,
         "measured": args.measured,
         "kv_store": if args.kv_fp8 { "fp8" } else { "f32" },
+        "prefill_threshold": vk.prefill_threshold(),
+        "prefill_chunk": args.prefill_chunk,
+        "prefill_tflops_start": args.prefill_tflops,
+        "prompt_pass_rows": args.chunk,
     });
 
     // Programs: dispatches and the planned submissions per row stage.
@@ -687,6 +740,37 @@ fn generate(
         vk.commit(&(0..part.len() as u32).collect::<Vec<_>>())?;
     }
     let prompt_s = t.elapsed().as_secs_f64();
+    let prefill_summary = {
+        let get = |k: &str| -> f64 {
+            prompt_passes
+                .iter()
+                .map(|p| p["prefill"][k].as_f64().unwrap_or(0.0))
+                .sum()
+        };
+        let longest = prompt_passes
+            .iter()
+            .map(|p| p["prefill"]["longest_submission_s"].as_f64().unwrap_or(0.0))
+            .fold(0.0, f64::max);
+        let rows = get("rows");
+        json!({
+            "path": if rows > 0.0 { "prefill" } else { "write" },
+            "threshold": vk.prefill_threshold(),
+            "chunk_rows": args.prefill_chunk,
+            "pass_rows": args.chunk,
+            "rows": rows,
+            "chunks": get("chunks"),
+            "submissions": get("submissions"),
+            "submission_seconds_sum": get("seconds"),
+            "longest_submission_s": longest,
+            "tokens_per_s": prompt.len() as f64 / prompt_s.max(1e-9),
+            "tokens_per_s_device": if get("seconds") > 0.0 { rows / get("seconds") } else { 0.0 },
+            "rates_after_calibration": vk.prefill_options().map(|o| json!({
+                "tflops": o.cost.flops_per_s / 1e12,
+                "gb_per_s": o.cost.bytes_per_s / 1e9,
+                "gdp_row_us": o.cost.gdp_row_s * 1e6,
+            })),
+        })
+    };
     let mut generated: Vec<u32> = first.into_iter().collect();
     let mut step_s = Vec::new();
     let mut steps = Vec::new();
@@ -754,6 +838,7 @@ fn generate(
         "prompt_tokens": prompt.len(),
         "prompt_seconds": prompt_s,
         "prompt_tokens_per_s": prompt.len() as f64 / prompt_s.max(1e-9),
+        "prompt_path": prefill_summary,
         "prompt_passes": prompt_passes,
         "generated": generated,
         "generated_text": text,
@@ -817,7 +902,43 @@ fn warm(vk: &mut VkBackend, desc: &moe_core::ModelDesc, report: &mut Value) -> R
         vk.mtp_draft(1, toks[0], 3)?;
     }
     vk.close(1)?;
-    report["warm_cache"] = json!({ "programs_built": true });
+    // The kernels of the prefill path (a chain of one conversation above the
+    // threshold, the last row drawing).
+    let threshold = vk.prefill_threshold();
+    if threshold > 0 {
+        vk.open(2)?;
+        // Past the selection size of the indexer when the context allows,
+        // so that its kernels are built too.
+        let want = desc.attn.topk + 64;
+        let n = if vk.max_context() as usize >= want {
+            want
+        } else {
+            (threshold as usize).max(64)
+        };
+        let toks = random_tokens(8, n, desc.vocab);
+        let rows: Vec<RowRequest> = toks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| RowRequest {
+                row: Row {
+                    conversation: 2,
+                    position: i as u64,
+                    parent: (i > 0).then(|| i as u32 - 1),
+                },
+                token: *t,
+                logits: i + 1 == n,
+            })
+            .collect();
+        let mut draws = vec![None; n];
+        draws[n - 1] = Some(SampleSpec {
+            position: n as u64,
+            ..SampleSpec::greedy()
+        });
+        vk.forward_draw(&rows, &options, &draws)?;
+        vk.commit(&(0..n as u32).collect::<Vec<_>>())?;
+        vk.close(2)?;
+    }
+    report["warm_cache"] = json!({ "programs_built": true, "prefill_kernels": threshold > 0 });
     Ok(())
 }
 
@@ -871,6 +992,34 @@ fn compare(
     }
     let vk_trace = vk.take_trace();
     vk.set_trace(false);
+    // The prompt once more through the prefill path (passes of `--chunk`
+    // rows, logits of every row): the same bits as the write path above.
+    let mut prefill_check = Value::Null;
+    if vk.prefill_threshold() > 0 && args.chunk >= vk.prefill_threshold() as usize {
+        vk.open(3)?;
+        let mut differ = 0usize;
+        let mut rows_prefill = 0u32;
+        for (i, part) in prompt.chunks(args.chunk).enumerate() {
+            let out = vk.forward(&chain(3, i * args.chunk, part, true), &options)?;
+            rows_prefill += vk.last.prefill_rows;
+            for r in 0..part.len() {
+                let got = out.logits(r).unwrap_or_default();
+                let want = &vk_logits[i * args.chunk + r];
+                differ += got
+                    .iter()
+                    .zip(want)
+                    .filter(|(a, b)| !(a.to_bits() == b.to_bits() || (**a == 0.0 && **b == 0.0)))
+                    .count();
+            }
+            vk.commit(&(0..part.len() as u32).collect::<Vec<_>>())?;
+        }
+        vk.close(3)?;
+        prefill_check = json!({
+            "rows_through_prefill": rows_prefill,
+            "positions": prompt.len(),
+            "logits_differing_from_write_path": differ,
+        });
+    }
     let vk_topk: Vec<(String, Vec<i32>)> = vk_trace
         .ints
         .iter()
@@ -977,6 +1126,7 @@ fn compare(
     let tr = rf.take_trace();
     // Experts per row and MoE sublayer.
     let (mut rows_checked, mut differ, mut near_tie, mut order_only) = (0usize, 0usize, 0, 0);
+    let mut first_near_tie: Option<usize> = None;
     let mut expert_diffs = Vec::new();
     for (key, mine) in &vk_topk {
         let (Some(theirs), Some(keys)) = (
@@ -1004,6 +1154,7 @@ fn compare(
                 .map_or(f32::INFINITY, |r| boundary_gap(r, k));
             if gap < 1e-5 {
                 near_tie += 1;
+                first_near_tie = Some(first_near_tie.map_or(row, |f: usize| f.min(row)));
             }
             if expert_diffs.len() < 20 {
                 expert_diffs.push(json!({ "sublayer": key, "row": row, "device": m, "reference": t, "reference_boundary_gap": gap }));
@@ -1014,16 +1165,32 @@ fn compare(
     // The engine's own `fast` has no counterpart in the reference, which then
     // reads `exact`.
     let tol = if args.tier == "fast" { 1e-3 } else { 2e-4 };
-    let ok = worst < tol
+    // A choice of experts that flips on a near tie (allowed) changes that
+    // row and what follows it; the tolerance applies before it.
+    let worst_before_tie = per_position
+        .iter()
+        .filter(|p| {
+            first_near_tie.is_none_or(|f| p["position"].as_u64().is_some_and(|q| (q as usize) < f))
+        })
+        .filter_map(|p| p["max_logit_deviation_over_rms"].as_f64())
+        .fold(0.0, f64::max);
+    let prefill_ok = prefill_check
+        .get("logits_differing_from_write_path")
+        .and_then(Value::as_u64)
+        .is_none_or(|d| d == 0);
+    let ok = worst_before_tie < tol
         && top1_same == seq.len()
         && drawn_same == drawn_checked
         && device_draw_same == drawn_checked
-        && differ == near_tie;
+        && differ == near_tie
+        && prefill_ok;
     report["reference"] = json!({
         "positions": seq.len(),
         "reference_weights": reference_weights,
         "reference_seconds": t.elapsed().as_secs_f64(),
         "max_logit_deviation_over_rms": worst,
+        "max_logit_deviation_over_rms_before_first_near_tie": worst_before_tie,
+        "first_near_tie_position": first_near_tie,
         "tolerance": tol,
         "top1_equal": top1_same,
         "drawn_checked": drawn_checked,
@@ -1035,6 +1202,7 @@ fn compare(
         "expert_rows_same_set_other_order": order_only,
         "expert_differences": expert_diffs,
         "per_position": per_position,
+        "prefill_path_against_write_path": prefill_check,
         "ok": ok,
     });
     Ok(ok)

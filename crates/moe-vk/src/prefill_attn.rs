@@ -38,6 +38,8 @@ use std::fmt::Write as _;
 pub const LS_ATTN: u32 = 64;
 /// Lanes of the selection kernel (free).
 pub const LS_SELECT: u32 = 256;
+/// Lanes (positions) per workgroup of the tiled indexer scores.
+pub const LS_SCORE_TILED: u32 = 128;
 
 /// The prefill attention kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +50,10 @@ pub enum PfAttnKernel {
     Post,
     /// Indexer scores of every earlier position (rows that select).
     Score,
+    /// The same scores, a tile of this many query rows per workgroup: every
+    /// key is read once per tile instead of once per row (same operations
+    /// per score, so the same bits).
+    ScoreTiled(u32),
     /// Exact best `k` positions in ascending order.
     Select,
     /// Logits, weights and weighted sums per chunk of 64 selected records.
@@ -102,9 +108,14 @@ impl PfAttnKey {
             PfAttnKernel::Prep => "prep",
             PfAttnKernel::Post => "post",
             PfAttnKernel::Score => "score",
+            PfAttnKernel::ScoreTiled(_) => "score-tiled",
             PfAttnKernel::Select => "select",
             PfAttnKernel::Chunk => "chunk",
             PfAttnKernel::Sum => "sum",
+        };
+        let name = match self.kernel {
+            PfAttnKernel::ScoreTiled(q) => format!("{name}{q}"),
+            _ => name.to_string(),
         };
         format!(
             "pf-attn-{name}/d{}-a{}x{}-i{}x{}-k{}-e{:08x}-l{}/{}",
@@ -124,6 +135,7 @@ impl PfAttnKey {
     pub fn local_size(&self) -> u32 {
         match self.kernel {
             PfAttnKernel::Select => LS_SELECT,
+            PfAttnKernel::ScoreTiled(_) => LS_SCORE_TILED,
             _ => LS_ATTN,
         }
     }
@@ -181,6 +193,15 @@ impl PfAttnKey {
                 o.push_str(&POST.replace("__LN__", LN_BODY));
             }
             PfAttnKernel::Score => o.push_str(SCORE),
+            PfAttnKernel::ScoreTiled(q) => {
+                if !(1..=32).contains(&q) || q * s.idx_heads * (s.idx_dim + 1) * 4 > 64 * 1024 {
+                    return Err(Error::Plan(format!(
+                        "tiled indexer scores: {q} rows do not fit 64 KiB of workgroup memory"
+                    )));
+                }
+                def(&mut o, "QT", q);
+                o.push_str(SCORE_TILED);
+            }
             PfAttnKernel::Select => o.push_str(SELECT),
             PfAttnKernel::Chunk => {
                 o.push_str(&mathfn::glsl());
@@ -318,6 +339,63 @@ void main() {
     }
     if (floatBitsToUint(score) == 0x80000000u) score = 0.0;
     SC.s[u * LCAP + s] = score;
+}
+"#;
+
+/// Unit = a tile of `QT` rows of the query batch, x = `LS` positions. The
+/// query vectors and head weights of the tile go to workgroup memory; each
+/// lane loads its key once and scores it for every row of the tile, with the
+/// operations of the untiled kernel per score.
+const SCORE_TILED: &str = r#"
+shared vec4 qs[QT * IH * (DI / 4u)];
+shared float oms[QT * IH];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint u0 = UNIT * QT;
+    uint s = gl_WorkGroupID.x * LS + lane;
+    for (uint i = lane; i < QT * IH * (DI / 4u); i += LS) {
+        uint t = i / (IH * (DI / 4u));
+        uint row = pc.p[9] + u0 + t;
+        vec4 v = vec4(0.0);
+        if (row < LIVE) v = AWV.v[((pc.p[4] + row * IH * DI) >> 2u) + i % (IH * (DI / 4u))];
+        qs[i] = v;
+    }
+    for (uint i = lane; i < QT * IH; i += LS) {
+        uint row = pc.p[9] + u0 + i / IH;
+        oms[i] = row < LIVE ? uintBitsToFloat(AWU.u[pc.p[7] + row * 8u + i % IH]) : 0.0;
+    }
+    barrier();
+    // The longest context in the tile: its last row.
+    uint last = min(pc.p[9] + u0 + QT, LIVE);
+    if (last <= pc.p[9] + u0) return;
+    uint cmax = pc.p[5] + last;
+    if (s >= cmax) return;
+    vec4 key[DI / 4u];
+    for (uint j = 0u; j < DI / 4u; j++) key[j] = MRV.v[(s * DI >> 2u) + j];
+    for (uint t = 0u; t < QT; t++) {
+        uint u = u0 + t;
+        uint row = pc.p[9] + u;
+        if (row >= LIVE) break;
+        uint cnt = pc.p[5] + row + 1u;
+        if (cnt <= TOPK || s >= cnt) continue;
+        PREC float score = 0.0;
+        for (uint h = 0u; h < IH; h++) {
+            uint qb = (t * IH + h) * (DI / 4u);
+            PREC vec4 acc = vec4(0.0);
+            for (uint j = 0u; j < DI / 4u; j++) {
+                PREC vec4 p = qs[qb + j] * key[j];
+                acc += p;
+            }
+            PREC float s01 = acc.x + acc.y;
+            PREC float s23 = acc.z + acc.w;
+            PREC float d = s01 + s23;
+            float relu = max(d, 0.0);
+            PREC float term = oms[t * IH + h] * relu;
+            score += term;
+        }
+        if (floatBitsToUint(score) == 0x80000000u) score = 0.0;
+        SC.s[u * LCAP + s] = score;
+    }
 }
 "#;
 
@@ -552,6 +630,8 @@ mod tests {
             PfAttnKernel::Prep,
             PfAttnKernel::Post,
             PfAttnKernel::Score,
+            PfAttnKernel::ScoreTiled(8),
+            PfAttnKernel::ScoreTiled(4),
             PfAttnKernel::Select,
             PfAttnKernel::Chunk,
             PfAttnKernel::Sum,

@@ -59,6 +59,9 @@ pub struct PrefillOptions {
     pub max_context: u32,
     /// Rows per query batch of the attention.
     pub query_batch: u32,
+    /// Query rows per tile of the indexer scores (each key is read once per
+    /// tile; `0`: once per row). Changes no bit.
+    pub indexer_tile: u32,
     /// Tiling of the dense products.
     pub dense: Tiling,
     /// Tiling of the grouped expert up-projection (`tn` is the tile height
@@ -74,6 +77,11 @@ pub struct PrefillOptions {
     pub strict: bool,
     /// Keep the GDP state rows in registers over the rows of a chunk.
     pub gdp_registers: bool,
+    /// Compute the norms of the GDP state step for all rows before the
+    /// sequential loop and the output norm after it (no barrier in the
+    /// loop; same bits). Off by default: no gain measured on the Mac; the
+    /// self test measures both on a device.
+    pub gdp_split: bool,
     /// Device rates for the time estimates.
     pub cost: PfCost,
     /// Time budget per submission (`None`: the device's).
@@ -93,6 +101,7 @@ impl Default for PrefillOptions {
             max_rows: 2048,
             max_context: 8192,
             query_batch: 256,
+            indexer_tile: 8,
             dense: Tiling {
                 tm: 64,
                 tn: 32,
@@ -106,6 +115,7 @@ impl Default for PrefillOptions {
             down_tnt: 4,
             strict: true,
             gdp_registers: true,
+            gdp_split: false,
             cost: PfCost::default(),
             budget_s: None,
             fill: 0.5,
@@ -116,7 +126,7 @@ impl Default for PrefillOptions {
 
 /// Where the state of a chunk comes from and goes to.
 #[derive(Debug)]
-pub struct ChunkState<'a> {
+pub struct ChunkState<'a, 'b> {
     /// GDP state pool (one slot holds every GDP layer).
     pub pool: &'a GdpStatePool,
     /// Slot read before the first row.
@@ -127,9 +137,101 @@ pub struct ChunkState<'a> {
     /// the slot.
     pub snapshots: &'a [(u32, u32)],
     /// The page store of every attention layer, in pattern order.
-    pub stores: &'a mut [KvStore],
+    pub stores: &'a mut [&'b mut KvStore],
     /// The conversation in the stores.
     pub conversation: u64,
+    /// The MTP block's store, filled with the rows of the chunk at
+    /// positions above 0 (`None`: not filled).
+    pub mtp: Option<MtpChunk<'a>>,
+}
+
+/// What the MTP rows of a chunk need.
+#[derive(Debug)]
+pub struct MtpChunk<'a> {
+    /// The MTP block's store (holds `max(base, 1) - 1` rows of the
+    /// conversation).
+    pub store: &'a mut KvStore,
+    /// Final hidden state of the position before the chunk (`d` values;
+    /// ignored at position 0).
+    pub hidden_before: &'a [f32],
+}
+
+/// A chunk in progress: its recorded submissions, run one after the other
+/// ([`Prefill::step_chunk`]).
+#[derive(Debug)]
+pub struct ChunkRun {
+    rec: Recorded,
+    report: ChunkReport,
+    next: usize,
+}
+
+impl ChunkRun {
+    /// Submissions of the chunk.
+    pub fn submissions(&self) -> usize {
+        self.rec.len()
+    }
+    /// Submissions run so far.
+    pub fn done(&self) -> usize {
+        self.next
+    }
+}
+
+/// A prompt in progress ([`Prefill::prompt_step`]).
+#[derive(Debug)]
+pub struct PromptRun {
+    /// The conversation.
+    pub conversation: u64,
+    /// Position of the first token.
+    pub base: u64,
+    tokens: Vec<u32>,
+    done: usize,
+    chunk_rows: usize,
+    src: u32,
+    dst: u32,
+    snapshots: Vec<(u64, u32)>,
+    current: Option<ChunkRun>,
+    /// Reports of the finished chunks.
+    pub reports: Vec<ChunkReport>,
+    /// Final hidden states: of every row read so far (`keep_hidden`), or of
+    /// the last row of the last finished chunk.
+    pub hidden: Vec<f32>,
+    keep_hidden: bool,
+    /// Hidden state at every snapshot position.
+    pub snapshot_hidden: Vec<(u64, Vec<f32>)>,
+    /// Fill the MTP rows.
+    mtp: bool,
+    /// Final hidden state of the position before the next chunk.
+    prev_hidden: Vec<f32>,
+}
+
+impl PromptRun {
+    /// Tokens read so far.
+    pub fn done(&self) -> usize {
+        self.done
+    }
+    /// Tokens of the prompt.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+    /// Whether the prompt is empty.
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+    /// The slot the state goes to.
+    pub fn dst_slot(&self) -> u32 {
+        self.dst
+    }
+    /// Whether a chunk is between two of its submissions.
+    pub fn in_chunk(&self) -> bool {
+        self.current.is_some()
+    }
+    /// Inside a chunk: submissions run, submissions in total, label of the
+    /// next one.
+    pub fn chunk_progress(&self) -> Option<(usize, usize, String)> {
+        self.current
+            .as_ref()
+            .map(|c| (c.next, c.rec.len(), c.rec.label(c.next).to_string()))
+    }
 }
 
 /// Regions of the work buffer (word offsets and strides), sized for
@@ -160,6 +262,12 @@ pub struct PfRegions {
     pub shared: (u32, u32),
     /// Final hidden state (stride `d`).
     pub hidden_out: u32,
+    /// Norms of keys and query of every row and head of a GDP layer.
+    pub gdp_norms: (u32, u32),
+    /// Hidden states of the positions before the rows (`rows + 1` rows of
+    /// `d`): row 0 the position before the chunk, row `n` that of row
+    /// `n - 1`. Input of the MTP block.
+    pub hprev: u32,
     /// Total words.
     pub words: u64,
 }
@@ -190,6 +298,10 @@ impl PfRegions {
         let latent_normed = region(m.latent);
         let shared = region(d);
         let (hidden_out, hs) = region(d);
+        let gdp_norms = region(g.heads * (g.steps + 1));
+        let (hprev, _) = region(d);
+        // One row more: the position before the chunk.
+        at += u64::from(d);
         if ls != m.latent || hs != d {
             return Err(Error::Plan(
                 "prefill: latent width and model width must be multiples of 4".into(),
@@ -213,6 +325,8 @@ impl PfRegions {
             latent_normed,
             shared,
             hidden_out,
+            gdp_norms,
+            hprev,
             words: at,
         })
     }
@@ -370,6 +484,12 @@ pub struct Prefill {
     /// Pattern positions of the sublayers in capture order.
     captures: Vec<usize>,
     d: u32,
+    /// Latent and inner width of a routed expert.
+    route_shape: (u32, u32),
+    /// MTP block: gains (`norm_e`, `norm_h`, `attention_norm`) and the
+    /// norms of its indexer in the parameters (`None`: no MTP block, or
+    /// one whose attention differs in shape from the trunk's).
+    mtp: Option<(u32, u32)>,
 }
 
 fn region_err(what: &str) -> Error {
@@ -432,7 +552,8 @@ impl Prefill {
             + opts.cost.seconds_per_dispatch / 64.0;
         let budget = opts.budget_s.unwrap_or(gpu.config().budget_s) * opts.fill.clamp(0.05, 1.0);
         let total = tile_s * f64::from(route.max_tiles());
-        route.parts = ((total / (0.5 * budget)).ceil() as u32).clamp(1, 1024);
+        route.parts =
+            ((total / (0.5 * budget)).ceil() as u32).clamp(1, super::kern::ROUTE_MAX_PARTS);
         let pairs = u64::from(rows) * u64::from(m.top_k);
         let ctx = u64::from(opts.max_context);
         let mirror_words = ctx * u64::from(a.idx_dim) + ctx * u64::from(2 * a.head_dim);
@@ -567,6 +688,14 @@ impl Prefill {
             let fr = p.push(&model.readout.0);
             p.push(&model.readout.1);
             steps.push(Step::Final { read: fr });
+            let mtp = match (&model.mtp, &desc.mtp) {
+                (Some(m), Some(md)) if attn_shape(desc, &md.attn) == a => {
+                    let g = p.push(&m.gains[..(3 * d) as usize]);
+                    let n = p.push(&m.attn_norms);
+                    Some((g, n))
+                }
+                _ => None,
+            };
             let params = p.create(gpu)?.buffer;
             made.push(params);
             let capture = if opts.capture_streams {
@@ -596,6 +725,8 @@ impl Prefill {
                 moe,
                 captures,
                 d,
+                mtp,
+                route_shape: (es.latent, es.hidden),
             })
         })();
         if result.is_err() {
@@ -667,6 +798,18 @@ impl Prefill {
     }
 }
 
+/// A copy, estimated at `bytes_per_s` (read and written once).
+fn copy_piece(stage: Stage, cost: &PfCost) -> Piece {
+    let bytes = match &stage {
+        Stage::Copy { bytes, .. } => *bytes,
+        _ => 0,
+    };
+    Piece {
+        row_seconds: cost.bytes(2.0 * bytes as f64),
+        ..Piece::plain(stage, Live::Fixed(0))
+    }
+}
+
 /// A piece of one of the prefill kernels (they honour the unit offset), so
 /// the planner may cut it along its units.
 fn units_piece(stage: Stage, live: Live) -> Piece {
@@ -724,28 +867,56 @@ impl Prefill {
         ))
     }
 
+    /// The routing layout with the parts of the grouped expert kernels cut
+    /// for the current rates: one part stays well inside the budget.
+    fn route_now(&self, gpu: &Gpu) -> RouteLayout {
+        let o = &self.opts;
+        let es = moe_twin::expert::ExpertShape {
+            latent: self.route_shape.0,
+            hidden: self.route_shape.1,
+            top_k: self.route.top_k,
+        };
+        let tile_s = o
+            .cost
+            .flops(2.0 * f64::from(o.expert.tn) * f64::from(es.hidden) * f64::from(es.latent))
+            + o.cost.seconds_per_dispatch / 64.0;
+        let total = tile_s * f64::from(self.route.max_tiles());
+        RouteLayout {
+            parts: ((total / (0.5 * self.budget(gpu))).ceil() as u32)
+                .clamp(1, super::kern::ROUTE_MAX_PARTS),
+            ..self.route
+        }
+    }
+
     fn budget(&self, gpu: &Gpu) -> f64 {
         self.opts.budget_s.unwrap_or(gpu.config().budget_s) * self.opts.fill.clamp(0.05, 1.0)
     }
 
-    /// Corrects the assumed rates from what a chunk measured: if the
-    /// submissions took longer than estimated, every rate is lowered by
-    /// that factor (never raised above the configured values by more than
-    /// a factor of two per call). Returns the factor applied.
+    /// Corrects the assumed rates from what a chunk measured. Only the
+    /// submissions that carry weight count (estimated at a quarter of the
+    /// largest estimate or more; small ones are dominated by fixed costs);
+    /// among them the worst ratio of measured to estimated time decides, so
+    /// that the longest submission fits next time. The factor is held to
+    /// 0.5..8 per call (rates rise at most twofold per chunk). Returns it.
     pub fn calibrate(&mut self, report: &ChunkReport) -> f64 {
-        let est: f64 = report.estimates.iter().sum();
-        let got: f64 = report.run.seconds.iter().sum();
-        if est <= 0.0 || got <= 0.0 || report.estimates.len() != report.run.seconds.len() {
+        if report.estimates.len() != report.run.seconds.len() || report.estimates.is_empty() {
             return 1.0;
         }
-        // The worst submission decides, so that the longest one fits.
+        let top = report.estimates.iter().copied().fold(0.0, f64::max);
+        if top <= 0.0 {
+            return 1.0;
+        }
         let worst = report
             .estimates
             .iter()
             .zip(&report.run.seconds)
+            .filter(|(e, _)| **e >= 0.25 * top)
             .map(|(e, g)| g / e.max(1e-9))
             .fold(0.0, f64::max);
-        let f = worst.clamp(0.5, 100.0);
+        if worst <= 0.0 {
+            return 1.0;
+        }
+        let f = worst.clamp(0.5, 8.0);
         let c = &mut self.opts.cost;
         c.flops_per_s /= f;
         c.bytes_per_s /= f;
@@ -831,7 +1002,7 @@ impl Prefill {
     fn capture_piece(&self, index: usize, rows: u32) -> Option<Piece> {
         let cap = self.capture?;
         let stride = u64::from(self.regions.streams.1);
-        Some(Piece::plain(
+        Some(copy_piece(
             Stage::Copy {
                 src: self.work,
                 src_offset: u64::from(self.regions.streams.0) * 4,
@@ -839,23 +1010,23 @@ impl Prefill {
                 dst_offset: stride * u64::from(self.opts.max_rows) * index as u64 * 4,
                 bytes: stride * u64::from(rows) * 4,
             },
-            Live::Fixed(0),
+            &self.opts.cost,
         ))
     }
 
-    /// Runs one chunk: `tokens` at positions `base..base + tokens.len()` of
-    /// the conversation. `hook` runs between two submissions.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_chunk(
+    /// Prepares one chunk: `tokens` at positions `base..base + tokens.len()`
+    /// of the conversation. Appends the rows to the stores (taken back on
+    /// an error here), records the submissions; nothing of the chunk has
+    /// run yet.
+    pub fn begin_chunk(
         &self,
         gpu: &mut Gpu,
         kernels: &mut Kernels,
         model: &DeviceModel,
-        state: &mut ChunkState<'_>,
+        state: &mut ChunkState<'_, '_>,
         base: u64,
         tokens: &[u32],
-        hook: &mut dyn FnMut(&mut Gpu, &Interruption) -> Result<()>,
-    ) -> Result<ChunkReport> {
+    ) -> Result<ChunkRun> {
         let t0 = std::time::Instant::now();
         let rows = tokens.len() as u32;
         let o = &self.opts;
@@ -891,6 +1062,11 @@ impl Prefill {
                     state.conversation
                 )));
             }
+            if st.shape().precision != crate::kvstore::StorePrecision::F32 {
+                return Err(region_err(
+                    "the prefill path reads and writes F32 stores only",
+                ));
+            }
         }
         if state
             .snapshots
@@ -912,24 +1088,72 @@ impl Prefill {
         for st in state.stores.iter_mut() {
             old_runs.push(st.page_runs(state.conversation, 0, base)?);
         }
-        let mut appended = 0usize;
         let mut fail: Option<Error> = None;
         for st in state.stores.iter_mut() {
             match st.append_rows(gpu, state.conversation, u64::from(rows)) {
-                Ok(r) => {
-                    new_runs.push(r);
-                    appended += 1;
-                }
+                Ok(r) => new_runs.push(r),
                 Err(e) => {
                     fail = Some(e);
                     break;
                 }
             }
         }
-        if let Some(e) = fail {
-            for st in state.stores.iter_mut().take(appended) {
-                let _ = st.truncate(state.conversation, base);
+        // The MTP rows: positions above 0, at index `position - 1` of the
+        // block's store.
+        let mtp_before = base.saturating_sub(1);
+        let mut mtp_runs: Option<Vec<PageRun>> = None;
+        if fail.is_none()
+            && let Some(m) = state.mtp.as_mut()
+        {
+            let d = model.desc.dim;
+            let check = if self.mtp.is_none() {
+                Err(region_err(
+                    "the model has no MTP block the prefill path can fill",
+                ))
+            } else if m.store.len(state.conversation) != Some(mtp_before) {
+                Err(region_err(
+                    "the MTP store does not hold the rows before the chunk",
+                ))
+            } else if base > 0 && m.hidden_before.len() != d {
+                Err(region_err("the hidden state before the chunk is missing"))
+            } else if m.store.shape().precision != crate::kvstore::StorePrecision::F32 {
+                Err(region_err(
+                    "the prefill path reads and writes F32 stores only",
+                ))
+            } else {
+                Ok(())
+            };
+            let n = u64::from(rows) - u64::from(base == 0);
+            let r = check
+                .and_then(|()| {
+                    if base > 0 {
+                        gpu.write_f32(self.work, u64::from(self.regions.hprev), m.hidden_before)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|()| m.store.append_rows(gpu, state.conversation, n));
+            match r {
+                Ok(runs) => mtp_runs = Some(runs),
+                Err(e) => fail = Some(e),
             }
+        }
+        let truncate_all = |state: &mut ChunkState<'_, '_>| {
+            for st in state.stores.iter_mut() {
+                if st.len(state.conversation).is_some_and(|l| l > base) {
+                    let _ = st.truncate(state.conversation, base);
+                }
+            }
+            if let Some(m) = state.mtp.as_mut()
+                && m.store
+                    .len(state.conversation)
+                    .is_some_and(|l| l > mtp_before)
+            {
+                let _ = m.store.truncate(state.conversation, mtp_before);
+            }
+        };
+        if let Some(e) = fail {
+            truncate_all(state);
             return Err(e);
         }
         let cx = Cx {
@@ -938,8 +1162,16 @@ impl Prefill {
             rows,
             base,
         };
-        let result = (|| -> Result<ChunkReport> {
-            let groups = self.groups(gpu, kernels, &cx, state, &old_runs, &new_runs)?;
+        let result = (|| -> Result<ChunkRun> {
+            let groups = self.groups(
+                gpu,
+                kernels,
+                &cx,
+                state,
+                &old_runs,
+                &new_runs,
+                mtp_runs.as_deref(),
+            )?;
             let mut report = ChunkReport {
                 rows,
                 base,
@@ -968,39 +1200,315 @@ impl Prefill {
                 .collect();
             let rec = Recorded::record(gpu, planned, o.cost.seconds_per_dispatch)?;
             report.prepare_s = t0.elapsed().as_secs_f64();
-            let run = rec.run(gpu, rows, hook);
-            rec.free(gpu);
-            report.run = run?;
-            // Counters of the expert products, per MoE sublayer.
-            let es = model.moe.experts_shape();
-            if !self.moe.is_empty() {
-                let st = gpu.read_u32(self.stats, 0, self.moe.len() * 4)?;
-                for q in st.chunks(4) {
-                    report.experts_used.push(q[0]);
-                    report.expert_bytes += u64::from(q[0]) * u64::from(es.record_words()) * 4;
-                    report.expert_tiles += u64::from(q[1]);
-                    report.expert_pairs += u64::from(q[2]);
-                    report.expert_padded += u64::from(q[3]);
-                }
-                report.expert_macs =
-                    report.expert_pairs * 2 * u64::from(es.hidden) * u64::from(es.latent);
-            }
-            let topk = u64::from(model.desc.attn.topk as u32);
-            for n in 0..u64::from(rows) {
-                let ctx = base + n + 1;
-                if ctx > topk {
-                    report.selecting_rows += attn_layers as u64;
-                    report.keys_scored += ctx * attn_layers as u64;
-                }
-            }
-            Ok(report)
+            report.run.record_s = rec.record_s;
+            Ok(ChunkRun {
+                rec,
+                report,
+                next: 0,
+            })
         })();
         if result.is_err() {
+            truncate_all(state);
+        }
+        result
+    }
+
+    /// Runs the next submission of a chunk; `true` once all have run.
+    pub fn step_chunk(&self, gpu: &mut Gpu, run: &mut ChunkRun) -> Result<bool> {
+        if run.next < run.rec.len() {
+            let s = run.rec.run_one(gpu, run.next, run.report.rows)?;
+            run.next += 1;
+            let r = &mut run.report.run;
+            r.submissions += s.submissions;
+            r.dispatches += s.dispatches;
+            r.seconds.extend_from_slice(&s.seconds);
+            r.total_s += s.total_s;
+        }
+        Ok(run.next >= run.rec.len())
+    }
+
+    /// Ends a chunk whose submissions have all run: frees its programs and
+    /// reads the counters of the expert kernels.
+    pub fn finish_chunk(
+        &self,
+        gpu: &mut Gpu,
+        model: &DeviceModel,
+        run: ChunkRun,
+    ) -> Result<ChunkReport> {
+        let ChunkRun {
+            rec,
+            mut report,
+            next,
+        } = run;
+        let all = next >= rec.len();
+        rec.free(gpu);
+        if !all {
+            return Err(region_err(
+                "a chunk was finished before all its submissions ran",
+            ));
+        }
+        report.run.longest_s = report.run.seconds.iter().copied().fold(0.0, f64::max);
+        report.run.interruptions = report.run.submissions.saturating_sub(1);
+        let es = model.moe.experts_shape();
+        if !self.moe.is_empty() {
+            let st = gpu.read_u32(self.stats, 0, self.moe.len() * 4)?;
+            for q in st.chunks(4) {
+                report.experts_used.push(q[0]);
+                report.expert_bytes += u64::from(q[0]) * u64::from(es.record_words()) * 4;
+                report.expert_tiles += u64::from(q[1]);
+                report.expert_pairs += u64::from(q[2]);
+                report.expert_padded += u64::from(q[3]);
+            }
+            report.expert_macs =
+                report.expert_pairs * 2 * u64::from(es.hidden) * u64::from(es.latent);
+        }
+        let attn_layers = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::Attn { .. }))
+            .count() as u64;
+        let topk = u64::from(model.desc.attn.topk as u32);
+        for n in 0..u64::from(report.rows) {
+            let ctx = report.base + n + 1;
+            if ctx > topk {
+                report.selecting_rows += attn_layers;
+                report.keys_scored += ctx * attn_layers;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Drops a chunk that will not be finished (its programs); the caller
+    /// takes its rows back from the stores.
+    pub fn abort_chunk(&self, gpu: &mut Gpu, run: ChunkRun) {
+        run.rec.free(gpu);
+    }
+
+    /// Runs one chunk start to end; `hook` runs between two submissions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chunk(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        model: &DeviceModel,
+        state: &mut ChunkState<'_, '_>,
+        base: u64,
+        tokens: &[u32],
+        hook: &mut dyn FnMut(&mut Gpu, &Interruption) -> Result<()>,
+    ) -> Result<ChunkReport> {
+        let started = std::time::Instant::now();
+        let mut run = self.begin_chunk(gpu, kernels, model, state, base, tokens)?;
+        let total = run.rec.len();
+        let mut hook_s = 0.0;
+        let result = (|| -> Result<()> {
+            loop {
+                if self.step_chunk(gpu, &mut run)? {
+                    return Ok(());
+                }
+                let h = std::time::Instant::now();
+                hook(
+                    gpu,
+                    &Interruption {
+                        done: run.next,
+                        total,
+                        next: run.rec.label(run.next).to_string(),
+                        elapsed_s: started.elapsed().as_secs_f64() - hook_s,
+                    },
+                )?;
+                hook_s += h.elapsed().as_secs_f64();
+            }
+        })();
+        if let Err(e) = result {
+            self.abort_chunk(gpu, run);
             for st in state.stores.iter_mut() {
                 let _ = st.truncate(state.conversation, base);
             }
+            return Err(e);
         }
-        result
+        let mut report = self.finish_chunk(gpu, model, run)?;
+        report.run.hook_s = hook_s;
+        Ok(report)
+    }
+
+    /// Starts reading a prompt: `tokens` at positions `base..` of
+    /// `conversation`, GDP state from `src_slot` into `dst_slot`, snapshots
+    /// after the given absolute positions into the given slots. With
+    /// `keep_hidden` the final hidden state of every row is kept, otherwise
+    /// only that of the last row (and of the snapshot rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_prompt(
+        &self,
+        conversation: u64,
+        base: u64,
+        tokens: &[u32],
+        src_slot: u32,
+        dst_slot: u32,
+        snapshots: &[(u64, u32)],
+        chunk_rows: u32,
+        keep_hidden: bool,
+    ) -> PromptRun {
+        self.start_prompt_mtp(
+            conversation,
+            base,
+            tokens,
+            src_slot,
+            dst_slot,
+            snapshots,
+            chunk_rows,
+            keep_hidden,
+            None,
+        )
+    }
+
+    /// As [`Prefill::start_prompt`]; with `mtp_before` (the final hidden
+    /// state of the position before the prompt, empty at position 0) the
+    /// rows of the MTP block are filled too ([`Prefill::prompt_step`] then
+    /// needs the block's store).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_prompt_mtp(
+        &self,
+        conversation: u64,
+        base: u64,
+        tokens: &[u32],
+        src_slot: u32,
+        dst_slot: u32,
+        snapshots: &[(u64, u32)],
+        chunk_rows: u32,
+        keep_hidden: bool,
+        mtp_before: Option<&[f32]>,
+    ) -> PromptRun {
+        PromptRun {
+            conversation,
+            base,
+            tokens: tokens.to_vec(),
+            done: 0,
+            chunk_rows: chunk_rows.clamp(1, self.opts.max_rows) as usize,
+            src: src_slot,
+            dst: dst_slot,
+            snapshots: snapshots.to_vec(),
+            current: None,
+            reports: Vec::new(),
+            hidden: Vec::new(),
+            keep_hidden,
+            snapshot_hidden: Vec::new(),
+            mtp: mtp_before.is_some(),
+            prev_hidden: mtp_before.map(<[f32]>::to_vec).unwrap_or_default(),
+        }
+    }
+
+    /// One step of a prompt: starts the next chunk if none runs, runs one
+    /// submission, ends the chunk after its last one. `true` once the whole
+    /// prompt is in. Between two steps the device is free for other work,
+    /// as long as it leaves this conversation, the slots and the work
+    /// buffers of this [`Prefill`] alone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prompt_step(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        model: &DeviceModel,
+        pool: &GdpStatePool,
+        stores: &mut [&mut KvStore],
+        mtp_store: Option<&mut KvStore>,
+        run: &mut PromptRun,
+    ) -> Result<bool> {
+        if run.done >= run.tokens.len() {
+            return Ok(true);
+        }
+        if run.mtp && mtp_store.is_none() {
+            return Err(region_err("the MTP rows need the block's store"));
+        }
+        let d = model.desc.dim;
+        if run.current.is_none() {
+            let first = run.base + run.done as u64;
+            let n = run.chunk_rows.min(run.tokens.len() - run.done);
+            let snaps: Vec<(u32, u32)> = run
+                .snapshots
+                .iter()
+                .filter(|(pos, _)| *pos >= first && *pos < first + n as u64)
+                .map(|(pos, slot)| ((*pos - first) as u32, *slot))
+                .collect();
+            let mut st = ChunkState {
+                pool,
+                src_slot: run.src,
+                dst_slot: run.dst,
+                snapshots: &snaps,
+                stores,
+                conversation: run.conversation,
+                mtp: match (run.mtp, mtp_store) {
+                    (true, Some(store)) => Some(MtpChunk {
+                        store,
+                        hidden_before: &run.prev_hidden,
+                    }),
+                    _ => None,
+                },
+            };
+            let chunk = &run.tokens[run.done..run.done + n];
+            run.current = Some(self.begin_chunk(gpu, kernels, model, &mut st, first, chunk)?);
+        }
+        let Some(cur) = run.current.as_mut() else {
+            return Err(region_err("prompt: no chunk"));
+        };
+        if !self.step_chunk(gpu, cur)? {
+            return Ok(false);
+        }
+        let Some(cur) = run.current.take() else {
+            return Err(region_err("prompt: no chunk"));
+        };
+        let rows = cur.report.rows as usize;
+        let first = cur.report.base;
+        let report = self.finish_chunk(gpu, model, cur)?;
+        if run.keep_hidden {
+            run.hidden.extend(self.hidden(gpu, rows as u32)?);
+        } else {
+            run.hidden = gpu.read_f32(
+                self.work,
+                u64::from(self.regions.hidden_out) + ((rows - 1) * d) as u64,
+                d,
+            )?;
+        }
+        for (pos, _) in &run.snapshots {
+            if *pos >= first && *pos < first + rows as u64 {
+                let n = (*pos - first) as usize;
+                let h = gpu.read_f32(
+                    self.work,
+                    u64::from(self.regions.hidden_out) + (n * d) as u64,
+                    d,
+                )?;
+                run.snapshot_hidden.push((*pos, h));
+            }
+        }
+        run.prev_hidden = run.hidden[run.hidden.len() - d..].to_vec();
+        run.reports.push(report);
+        run.done += rows;
+        run.src = run.dst;
+        Ok(run.done >= run.tokens.len())
+    }
+
+    /// Ends a prompt that will not be finished: drops the running chunk and
+    /// takes every row of the prompt back from the stores.
+    pub fn abort_prompt(
+        &self,
+        gpu: &mut Gpu,
+        stores: &mut [&mut KvStore],
+        mtp_store: Option<&mut KvStore>,
+        run: &mut PromptRun,
+    ) {
+        if let Some(c) = run.current.take() {
+            self.abort_chunk(gpu, c);
+        }
+        for st in stores.iter_mut() {
+            if st.len(run.conversation).is_some_and(|l| l > run.base) {
+                let _ = st.truncate(run.conversation, run.base);
+            }
+        }
+        let before = run.base.saturating_sub(1);
+        if run.mtp
+            && let Some(m) = mtp_store
+            && m.len(run.conversation).is_some_and(|l| l > before)
+        {
+            let _ = m.truncate(run.conversation, before);
+        }
     }
 
     /// Runs a whole prompt in chunks of at most `chunk_rows` rows, starting
@@ -1023,39 +1531,61 @@ impl Prefill {
         chunk_rows: u32,
         hook: &mut dyn FnMut(&mut Gpu, &Interruption) -> Result<()>,
     ) -> Result<Vec<ChunkReport>> {
-        let step = chunk_rows.clamp(1, self.opts.max_rows) as usize;
-        let mut out = Vec::new();
-        let mut src = src_slot;
-        for (i, chunk) in tokens.chunks(step).enumerate() {
-            let first = base + (i * step) as u64;
-            let snaps: Vec<(u32, u32)> = snapshots
-                .iter()
-                .filter(|(pos, _)| *pos >= first && *pos < first + chunk.len() as u64)
-                .map(|(pos, slot)| ((*pos - first) as u32, *slot))
-                .collect();
-            let mut st = ChunkState {
-                pool,
-                src_slot: src,
-                dst_slot,
-                snapshots: &snaps,
-                stores,
-                conversation,
+        let mut refs: Vec<&mut KvStore> = stores.iter_mut().collect();
+        let mut run = self.start_prompt(
+            conversation,
+            base,
+            tokens,
+            src_slot,
+            dst_slot,
+            snapshots,
+            chunk_rows,
+            false,
+        );
+        let started = std::time::Instant::now();
+        let mut hook_s = 0.0;
+        loop {
+            match self.prompt_step(gpu, kernels, model, pool, &mut refs, None, &mut run) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => {
+                    self.abort_prompt(gpu, &mut refs, None, &mut run);
+                    return Err(e);
+                }
+            }
+            // Between two submissions of a chunk (as one chunk alone would).
+            let Some((done, total, next)) = run.chunk_progress() else {
+                continue;
             };
-            out.push(self.run_chunk(gpu, kernels, model, &mut st, first, chunk, hook)?);
-            src = dst_slot;
+            let h = std::time::Instant::now();
+            let r = hook(
+                gpu,
+                &Interruption {
+                    done,
+                    total,
+                    next,
+                    elapsed_s: started.elapsed().as_secs_f64() - hook_s,
+                },
+            );
+            hook_s += h.elapsed().as_secs_f64();
+            if let Err(e) = r {
+                self.abort_prompt(gpu, &mut refs, None, &mut run);
+                return Err(e);
+            }
         }
-        Ok(out)
+        Ok(run.reports)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn groups(
         &self,
         gpu: &mut Gpu,
         kernels: &mut Kernels,
         cx: &Cx<'_>,
-        state: &ChunkState<'_>,
+        state: &ChunkState<'_, '_>,
         old_runs: &[Vec<PageRun>],
         new_runs: &[Vec<PageRun>],
+        mtp_runs: Option<&[PageRun]>,
     ) -> Result<Vec<Group>> {
         let model = cx.model;
         let desc = &model.desc;
@@ -1158,7 +1688,7 @@ impl Prefill {
                             [0; 5],
                         )?);
                     }
-                    let rt = self.route;
+                    let rt = self.route_now(gpu);
                     pieces.push(Piece::plain(
                         Stage::Fill {
                             buffer: self.routeb,
@@ -1174,7 +1704,6 @@ impl Prefill {
                         &PfKey::Router {
                             experts: ms.experts,
                             top_k: ms.top_k,
-                            counts_at: rt.counts(),
                         },
                     )?;
                     let mut pc = [0u32; PC_WORDS];
@@ -1207,9 +1736,6 @@ impl Prefill {
                             tile_rows: o.expert.tn,
                             up_x,
                             down_x,
-                            parts: rt.parts,
-                            part_tiles: rt.part_tiles(),
-                            counts_at: rt.counts(),
                         },
                     )?;
                     let mut pc = [0u32; PC_WORDS];
@@ -1217,6 +1743,8 @@ impl Prefill {
                     pc[5] = o.max_rows;
                     pc[6] = rt.mix_words();
                     pc[7] = ms.top_k;
+                    pc[8] = rt.parts;
+                    pc[9] = rt.part_tiles();
                     pieces.push(Piece::plain(
                         work(
                             format!("{label} scan"),
@@ -1230,7 +1758,7 @@ impl Prefill {
                         ),
                         Live::Fixed(1),
                     ));
-                    pieces.push(Piece::plain(
+                    pieces.push(copy_piece(
                         Stage::Copy {
                             src: self.routeb,
                             src_offset: u64::from(rt.stats()) * 4,
@@ -1238,7 +1766,7 @@ impl Prefill {
                             dst_offset: *moe as u64 * 16,
                             bytes: 16,
                         },
-                        Live::Fixed(0),
+                        &self.opts.cost,
                     ));
                     let pipe = pipeline(
                         gpu,
@@ -1246,7 +1774,6 @@ impl Prefill {
                         &PfKey::RoutePlace {
                             experts: ms.experts,
                             top_k: ms.top_k,
-                            counts_at: rt.counts(),
                         },
                     )?;
                     let mut pc = [0u32; PC_WORDS];
@@ -1351,8 +1878,39 @@ impl Prefill {
                             steps: g.steps,
                             eps_bits: eps.to_bits(),
                             zreg: o.gdp_registers,
+                            split: o.gdp_split,
                         },
                     )?;
+                    if o.gdp_split {
+                        let prep = pipeline(
+                            gpu,
+                            kernels,
+                            &PfKey::GdpPrep {
+                                heads: g.heads,
+                                key_dim: g.key_dim,
+                                value_dim: g.value_dim,
+                                steps: g.steps,
+                            },
+                        )?;
+                        let mut pc = [0u32; PC_WORDS];
+                        pc[1] = r.proj.0;
+                        pc[2] = r.proj.1;
+                        pc[12] = r.gdp_norms.0;
+                        pc[13] = r.gdp_norms.1;
+                        pieces.push(units_piece(
+                            work(
+                                format!("{label} norms"),
+                                prep,
+                                [work_, work_, work_, self.params, self.params],
+                                pc,
+                                g.heads,
+                                o.max_rows,
+                                o.cost.bytes(f64::from(g.proj_rows()) * 4.0),
+                                true,
+                            ),
+                            Live::Rows,
+                        ));
+                    }
                     let mut pc = [0u32; PC_WORDS];
                     pc[1] = r.proj.0;
                     pc[2] = r.proj.1;
@@ -1365,6 +1923,8 @@ impl Prefill {
                     pc[9] = self.snap_base;
                     pc[10] = 0;
                     pc[11] = rows;
+                    pc[12] = r.gdp_norms.0;
+                    pc[13] = r.gdp_norms.1;
                     pieces.push(Piece {
                         stage: work(
                             format!("{label} state"),
@@ -1382,6 +1942,34 @@ impl Prefill {
                         weight_bytes: 0,
                         macs_per_row: 0,
                     });
+                    if o.gdp_split {
+                        let post = pipeline(
+                            gpu,
+                            kernels,
+                            &PfKey::GdpPost {
+                                heads: g.heads,
+                                value_dim: g.value_dim,
+                                eps_bits: eps.to_bits(),
+                            },
+                        )?;
+                        let mut pc = [0u32; PC_WORDS];
+                        pc[3] = *sbase;
+                        pc[6] = r.gated.0;
+                        pc[7] = r.gated.1;
+                        pieces.push(units_piece(
+                            work(
+                                format!("{label} read-out norm"),
+                                post,
+                                [work_, work_, work_, self.params, self.params],
+                                pc,
+                                g.heads,
+                                o.max_rows,
+                                o.cost.bytes(f64::from(g.gate_len()) * 8.0),
+                                true,
+                            ),
+                            Live::Rows,
+                        ));
+                    }
                     pieces.extend(self.prod(
                         gpu,
                         kernels,
@@ -1415,7 +2003,7 @@ impl Prefill {
                     let ash = a;
                     let (di, kvw) = (ash.idx_dim, 2 * ash.head_dim);
                     for run in &old_runs[*index] {
-                        pieces.push(Piece::plain(
+                        pieces.push(copy_piece(
                             Stage::Copy {
                                 src: run.idx.0,
                                 src_offset: run.idx.1 * 4,
@@ -1423,9 +2011,9 @@ impl Prefill {
                                 dst_offset: run.first * u64::from(di) * 4,
                                 bytes: run.count * u64::from(di) * 4,
                             },
-                            Live::Fixed(0),
+                            &self.opts.cost,
                         ));
-                        pieces.push(Piece::plain(
+                        pieces.push(copy_piece(
                             Stage::Copy {
                                 src: run.kv.0,
                                 src_offset: run.kv.1 * 4,
@@ -1433,7 +2021,7 @@ impl Prefill {
                                 dst_offset: (u64::from(kv_off) + run.first * u64::from(kvw)) * 4,
                                 bytes: run.count * u64::from(kvw) * 4,
                             },
-                            Live::Fixed(0),
+                            &self.opts.cost,
                         ));
                     }
                     pieces.push(self.read_piece(
@@ -1539,7 +2127,16 @@ impl Prefill {
                         Live::Rows,
                     ));
                     let qb = o.query_batch.min(o.max_rows);
-                    let score_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Score))?;
+                    let tile = o.indexer_tile;
+                    let score_pipe = build_attn(
+                        gpu,
+                        kernels,
+                        &akey(if tile > 0 {
+                            PfAttnKernel::ScoreTiled(tile)
+                        } else {
+                            PfAttnKernel::Score
+                        }),
+                    )?;
                     let select_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Select))?;
                     let chunk_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Chunk))?;
                     let sum_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Sum))?;
@@ -1550,8 +2147,18 @@ impl Prefill {
                         let mut bpc = pc;
                         bpc[9] = q0;
                         if end_ctx > topk {
-                            let x = end_ctx.div_ceil(64) as u32;
-                            let keys = end_ctx as f64 * f64::from(nq);
+                            // Per unit (a row, or a tile of rows): the keys
+                            // it reads once and the scores it computes.
+                            let (x, units, per_unit) = if tile > 0 {
+                                (
+                                    end_ctx.div_ceil(u64::from(super::attn::LS_SCORE_TILED)) as u32,
+                                    nq.div_ceil(tile),
+                                    f64::from(tile),
+                                )
+                            } else {
+                                (end_ctx.div_ceil(64) as u32, nq, 1.0)
+                            };
+                            let ctx = end_ctx as f64;
                             pieces.push(units_piece(
                                 work(
                                     format!("{label} scores {q0}"),
@@ -1559,13 +2166,13 @@ impl Prefill {
                                     bufs,
                                     bpc,
                                     x,
-                                    nq,
+                                    units,
                                     o.cost.flops(
-                                        2.0 * keys / f64::from(nq) * f64::from(ash.idx_heads * di),
-                                    ) + o.cost.bytes(keys / f64::from(nq) * f64::from(di) * 4.0),
+                                        2.0 * ctx * per_unit * f64::from(ash.idx_heads * di),
+                                    ) + o.cost.bytes(ctx * f64::from(di) * 4.0),
                                     true,
                                 ),
-                                Live::Fixed(nq),
+                                Live::Fixed(units),
                             ));
                             pieces.push(units_piece(
                                 work(
@@ -1627,7 +2234,7 @@ impl Prefill {
                         [*write, r.streams.0, r.streams.1, 0, 0],
                     )?);
                     for run in &new_runs[*index] {
-                        pieces.push(Piece::plain(
+                        pieces.push(copy_piece(
                             Stage::Copy {
                                 src: self.mirror,
                                 src_offset: run.first * u64::from(di) * 4,
@@ -1635,9 +2242,9 @@ impl Prefill {
                                 dst_offset: run.idx.1 * 4,
                                 bytes: run.count * u64::from(di) * 4,
                             },
-                            Live::Fixed(0),
+                            &self.opts.cost,
                         ));
-                        pieces.push(Piece::plain(
+                        pieces.push(copy_piece(
                             Stage::Copy {
                                 src: self.mirror,
                                 src_offset: (u64::from(kv_off) + run.first * u64::from(kvw)) * 4,
@@ -1645,7 +2252,7 @@ impl Prefill {
                                 dst_offset: run.kv.1 * 4,
                                 bytes: run.count * u64::from(kvw) * 4,
                             },
-                            Live::Fixed(0),
+                            &self.opts.cost,
                         ));
                     }
                     pieces.extend(self.capture_piece(cap_index, rows));
@@ -1707,7 +2314,7 @@ impl Prefill {
                     let mb = self.moe[*moe];
                     let ms = &model.moe;
                     let es = ms.experts_shape();
-                    let rt = self.route;
+                    let rt = self.route_now(gpu);
                     pieces.push(self.read_piece(
                         gpu,
                         kernels,
@@ -1905,7 +2512,213 @@ impl Prefill {
             }
             groups.push(Group { label, pieces });
         }
+        if let Some(runs) = mtp_runs {
+            groups.push(self.mtp_group(gpu, kernels, cx, runs)?);
+        }
         Ok(groups)
+    }
+
+    /// The MTP rows of a chunk: per row the pair of norms (embedding of its
+    /// token, hidden state of the position before), `mtp_linear`, the
+    /// attention norm, the key/value and indexer-key products of the
+    /// block's attention and its `attn-post` step into the mirror; then the
+    /// rows at positions above 0 into the block's store.
+    fn mtp_group(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        cx: &Cx<'_>,
+        runs: &[PageRun],
+    ) -> Result<Group> {
+        let model = cx.model;
+        let desc = &model.desc;
+        let (Some((gains, norms)), Some(m)) = (self.mtp, model.mtp.as_ref()) else {
+            return Err(region_err("no MTP block"));
+        };
+        let d = desc.dim as u32;
+        let r = self.regions;
+        let o = &self.opts;
+        let rows = cx.rows;
+        let work_ = self.work;
+        let aw = self.aw;
+        let a = attn_shape(desc, &desc.attn);
+        let (di, kvw) = (a.idx_dim, 2 * a.head_dim);
+        let kv_off = o.max_context * a.idx_dim;
+        let label = "mtp rows".to_string();
+        let mut pieces = Vec::new();
+        // Hidden states of the positions before: row n + 1 = row n.
+        if rows > 1 {
+            pieces.push(copy_piece(
+                Stage::Copy {
+                    src: work_,
+                    src_offset: u64::from(r.hidden_out) * 4,
+                    dst: work_,
+                    dst_offset: u64::from(r.hprev + d) * 4,
+                    bytes: u64::from((rows - 1) * d) * 4,
+                },
+                &self.opts.cost,
+            ));
+        }
+        let emb = cx.arena.plan().placement(model.embedding.placement)?;
+        let [seg] = emb.segments.as_slice() else {
+            return Err(region_err(
+                "the embedding table must lie in one arena buffer",
+            ));
+        };
+        let vec = pipeline(
+            gpu,
+            kernels,
+            &PfKey::MtpVec {
+                dim: d,
+                eps_bits: desc.norm_eps.to_bits(),
+            },
+        )?;
+        let pair = r.proj.0;
+        let x0 = r.update.0;
+        let ain = r.read.0;
+        let mut pc = [0u32; PC_WORDS];
+        pc[1] = 0;
+        pc[2] = (seg.offset / 4) as u32;
+        pc[3] = r.hprev;
+        pc[4] = pair;
+        pc[5] = x0;
+        pc[6] = ain;
+        pc[7] = gains;
+        pc[8] = self.tokens_base;
+        let bufs = [
+            work_,
+            self.params,
+            cx.arena.buffer(seg.chunk),
+            self.params,
+            self.params,
+        ];
+        let row_s = o.cost.bytes(f64::from(4 * d) * 4.0);
+        pieces.push(units_piece(
+            work(
+                format!("{label} pair"),
+                vec,
+                bufs,
+                pc,
+                1,
+                o.max_rows,
+                row_s,
+                true,
+            ),
+            Live::Rows,
+        ));
+        let wide = |mr: crate::attn::MatRef| MatrixRef {
+            placement: mr.placement,
+            format: mr.format,
+            rows: mr.rows,
+            cols: mr.cols,
+            plan: RowPlan::WIDE,
+        };
+        pieces.extend(self.prod(
+            gpu,
+            kernels,
+            cx,
+            format!("{label} linear"),
+            wide(m.at.linear),
+            PfEpilogue::Store,
+            (work_, pair, 2 * d),
+            (work_, x0, d),
+            [0; 5],
+        )?);
+        let mut pc1 = pc;
+        pc1[1] = 1;
+        pieces.push(units_piece(
+            work(
+                format!("{label} attention norm"),
+                vec,
+                bufs,
+                pc1,
+                1,
+                o.max_rows,
+                row_s,
+                true,
+            ),
+            Live::Rows,
+        ));
+        let k0 = PfAttnKey {
+            kernel: PfAttnKernel::Post,
+            shape: a,
+            context: o.max_context,
+            strict: o.strict,
+        };
+        pieces.extend(self.prod(
+            gpu,
+            kernels,
+            cx,
+            format!("{label} qkv"),
+            wide(m.at.attn.qkv),
+            PfEpilogue::Store,
+            (work_, ain, d),
+            (self.awb, aw.qkv, k0.qkv_stride()),
+            [0; 5],
+        )?);
+        pieces.extend(self.prod(
+            gpu,
+            kernels,
+            cx,
+            format!("{label} indexer keys"),
+            wide(m.at.attn.idx_kw),
+            PfEpilogue::Store,
+            (work_, ain, d),
+            (self.awb, aw.ikw, k0.ikw_stride()),
+            [0; 5],
+        )?);
+        let post = build_attn(gpu, kernels, &k0)?;
+        let mut pc = [0u32; PC_WORDS];
+        pc[3] = aw.qkv;
+        // Mirror index = position of the row.
+        pc[5] = cx.base as u32;
+        pc[6] = kv_off;
+        pc[7] = aw.om;
+        pc[8] = norms;
+        pc[13] = aw.ikw;
+        pieces.push(units_piece(
+            work(
+                format!("{label} keys"),
+                post,
+                [work_, self.awb, self.mirror, self.params, self.scores],
+                pc,
+                1,
+                o.max_rows,
+                o.cost.bytes(f64::from(kvw + di) * 8.0),
+                true,
+            ),
+            Live::Rows,
+        ));
+        // Store index q holds position q + 1.
+        for run in runs {
+            let pos = run.first + 1;
+            pieces.push(copy_piece(
+                Stage::Copy {
+                    src: self.mirror,
+                    src_offset: pos * u64::from(di) * 4,
+                    dst: run.idx.0,
+                    dst_offset: run.idx.1 * 4,
+                    bytes: run.count * u64::from(di) * 4,
+                },
+                &self.opts.cost,
+            ));
+            pieces.push(copy_piece(
+                Stage::Copy {
+                    src: self.mirror,
+                    src_offset: (u64::from(kv_off) + pos * u64::from(kvw)) * 4,
+                    dst: run.kv.0,
+                    dst_offset: run.kv.1 * 4,
+                    bytes: run.count * u64::from(kvw) * 4,
+                },
+                &self.opts.cost,
+            ));
+        }
+        Ok(Group { label, pieces })
+    }
+
+    /// Whether the prefill path can fill the rows of the model's MTP block.
+    pub fn fills_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 }
 

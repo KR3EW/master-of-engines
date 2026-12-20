@@ -100,13 +100,8 @@ fn cut_piece(piece: &Piece, rows: u32, budget: f64, dispatch_s: f64) -> Result<V
             let per = if w.seconds_per_unit <= 0.0 {
                 units
             } else {
-                let c = (room / w.seconds_per_unit).floor();
-                if c < 1.0 {
-                    return Err(Error::Plan(format!(
-                        "one unit of `{}` is estimated at {:.4} s, above the budget of {budget:.3} s",
-                        w.label, w.seconds_per_unit
-                    )));
-                }
+                // A unit above the budget runs alone (see `plan`).
+                let c = (room / w.seconds_per_unit).floor().max(1.0);
                 (c as u32).min(units)
             };
             let per = per.min(crate::seq::MAX_UNITS_PER_DISPATCH);
@@ -135,13 +130,7 @@ fn cut_piece(piece: &Piece, rows: u32, budget: f64, dispatch_s: f64) -> Result<V
             let per = if piece.row_seconds <= 0.0 {
                 rows
             } else {
-                let c = (room / piece.row_seconds).floor();
-                if c < 1.0 {
-                    return Err(Error::Plan(format!(
-                        "one row of `{}` is estimated at {:.4} s, above the budget",
-                        w.label, piece.row_seconds
-                    )));
-                }
+                let c = (room / piece.row_seconds).floor().max(1.0);
                 (c as u32).min(rows)
             };
             let mut out = Vec::new();
@@ -186,13 +175,14 @@ pub fn plan(groups: &[Group], rows: u32, budget: f64, dispatch_s: f64) -> Result
     for g in groups {
         for piece in &g.pieces {
             for (stage, live) in cut_piece(piece, rows, budget, dispatch_s)? {
-                let est = est_of(&stage, live, dispatch_s);
-                if est > budget {
-                    return Err(Error::Plan(format!(
-                        "a part of `{}` is estimated at {est:.4} s, above the budget of {budget:.3} s",
-                        g.label
-                    )));
-                }
+                // A part estimated above the budget (it cannot be cut
+                // further) gets a submission of its own; the device's abort
+                // limit still guards the run.
+                let est = match &stage {
+                    // Copies carry their estimate in the piece.
+                    Stage::Copy { .. } => piece.row_seconds,
+                    _ => est_of(&stage, live, dispatch_s),
+                };
                 if !cur.stages.is_empty() && cur.est_s + est > budget {
                     out.push(std::mem::replace(
                         &mut cur,
@@ -305,6 +295,36 @@ impl Recorded {
         Ok(stats)
     }
 
+    /// Number of planned submissions (one recorded program each).
+    pub fn len(&self) -> usize {
+        self.programs.len()
+    }
+
+    /// Whether nothing was planned.
+    pub fn is_empty(&self) -> bool {
+        self.programs.is_empty()
+    }
+
+    /// Label of planned submission `i`.
+    pub fn label(&self, i: usize) -> &str {
+        self.planned.get(i).map_or("", |p| p.label.as_str())
+    }
+
+    /// Runs planned submission `i` alone (measured: waits for it).
+    pub fn run_one(
+        &self,
+        gpu: &mut Gpu,
+        i: usize,
+        rows: u32,
+    ) -> Result<crate::counters::PassStats> {
+        let (prog, p) = self
+            .programs
+            .get(i)
+            .zip(self.planned.get(i))
+            .ok_or_else(|| Error::Range(format!("prefill: no submission {i}")))?;
+        prog.run(gpu, &p.live, rows, RunMode::Measured)
+    }
+
     /// Releases the programs.
     pub fn free(self, gpu: &mut Gpu) {
         for p in self.programs {
@@ -399,11 +419,17 @@ mod tests {
     }
 
     #[test]
-    fn a_part_above_the_budget_is_refused() {
+    fn a_part_above_the_budget_runs_alone() {
         let g = vec![Group {
             label: "x".into(),
-            pieces: vec![piece(4, 0.5, Cut::Units, 0.0)],
+            pieces: vec![
+                piece(4, 0.5, Cut::Units, 0.0),
+                piece(2, 0.01, Cut::Units, 0.0),
+            ],
         }];
-        assert!(plan(&g, 64, 0.3, 0.0).is_err());
+        let p = plan(&g, 64, 0.3, 0.0).unwrap();
+        // Four units of 0.5 s: one per submission; the small piece after.
+        assert_eq!(p.len(), 5);
+        assert!(p[..4].iter().all(|s| s.stages.len() == 1));
     }
 }

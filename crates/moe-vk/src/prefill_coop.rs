@@ -66,6 +66,13 @@ pub enum CoopSource {
         /// Matrix rows (inner width of an expert).
         rows: u32,
     },
+    /// Grouped by expert, the down-projection: inner values per pair
+    /// (`hidden` wide) times the column-major `w2` of the expert's record;
+    /// outputs per pair (`latent` wide), no tail.
+    ExpertDown {
+        /// The expert's shape.
+        shape: moe_twin::expert::ExpertShape,
+    },
 }
 
 /// Plan of a cooperative-matrix kernel.
@@ -186,6 +193,7 @@ impl CoopKey {
             match self.source {
                 CoopSource::Dense => "dense".to_string(),
                 CoopSource::Expert { rows } => format!("expert-r{rows}-c{:08x}", self.clamp_bits),
+                CoopSource::ExpertDown { shape } => format!("expert-down-{}", shape.name()),
             }
         )
     }
@@ -244,6 +252,23 @@ impl CoopKey {
                     "#define M_INV_CLAMP uintBitsToFloat(0x{:08x}u)",
                     (1.0 / c).to_bits()
                 );
+            }
+            CoopSource::ExpertDown { shape } => {
+                shape.check().map_err(|e| Error::Plan(e.to_string()))?;
+                if self.format != WeightFormat::MXFP4
+                    || self.cols != shape.hidden
+                    || !p.tm().is_multiple_of(8)
+                {
+                    return Err(Error::Plan(
+                        "cooperative down-projection: MXFP4, columns = inner width".into(),
+                    ));
+                }
+                def_s(&mut s, "MODE", 2);
+                def_s(&mut s, "MROWS", shape.latent);
+                def_s(&mut s, "W2_CODES", shape.w2_code_offset());
+                def_s(&mut s, "W2_SCALES", shape.w2_scale_offset());
+                def_s(&mut s, "COL_WORDS", shape.w2_col_words());
+                def_s(&mut s, "SBLK_WORDS", shape.w2_scale_block_words());
             }
         }
         s.push_str(COOP_HEAD);
@@ -332,7 +357,7 @@ void main() {
         acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
     // Registers <- global memory for slab `s`.
-#define LOAD(s) { \
+#define LOAD_W(s) { \
     for (uint i_ = 0u; i_ < WTASKS; i_++) { \
         uint task = tid + i_ * LS; \
         uint r = task / (KD / 32u); \
@@ -342,6 +367,8 @@ void main() {
         for (uint b_ = 0u; b_ < BITS; b_++) rw[i_ * BITS + b_] = ok ? W.w[cb + kb * BITS + b_] : 0u; \
         rsc[i_] = ok ? BLOCK_SCALE(cb + CODE_WORDS, kb) : 0.0; \
     } \
+}
+#define LOAD_X(s) { \
     for (uint i_ = 0u; i_ < XTASKS; i_++) { \
         uint task = tid + i_ * LS; \
         uint n = task / (KD / 4u); \
@@ -355,13 +382,20 @@ void main() {
 }
 #if MODE == 0
 #define XROW(n, ok) src = n0 + (n);
-#else
+#elif MODE == 1
 #define XROW(n, ok) if (ok) src = T.t[pc.p[10] + p0 + (n)];
+#else
+#define XROW(n, ok) src = p0 + (n);
+#endif
+#if MODE == 2
+#define LOAD(s) LOAD_X(s)
+#else
+#define LOAD(s) { LOAD_W(s) LOAD_X(s) }
 #endif
     // Registers -> workgroup memory: weights times their block scale in
     // FP16 (exact within the FP16 range), transposed (K major); activations
     // rounded to FP16.
-#define STORE(buf) { \
+#define STORE_W(buf) { \
     for (uint i_ = 0u; i_ < WTASKS; i_++) { \
         uint task = tid + i_ * LS; \
         if (task >= TM * (KD / 32u)) break; \
@@ -374,6 +408,30 @@ void main() {
                 sb[(buf) * SB_SIZE + (kc + 4u * j + c_) * MPAD + r] = float16_t(v[c_]); \
         } \
     } \
+}
+/* Down-projection: columns `s * KD ..` of the column-major w2 of the
+   expert, eight outputs per code word, the scale per output and 32 columns. */
+#define STORE_WD(s, buf) { \
+    for (uint task = tid; task < KD * (TM / 8u); task += LS) { \
+        uint kc = task / (TM / 8u); \
+        uint wj = task % (TM / 8u); \
+        uint col = (s) * KD + kc; \
+        uint j = r0 / 8u + wj; \
+        vec4 lo = vec4(0.0); \
+        vec4 hi = vec4(0.0); \
+        if (r0 + 8u * wj < mrows) { \
+            uint sw = wbase + W2_SCALES + (col / 32u) * SBLK_WORDS + 2u * j; \
+            uint w = W.w[wbase + W2_CODES + col * COL_WORDS + j]; \
+            lo = mxfp4_x4(w) * e8m0_x4(W.w[sw]); \
+            hi = mxfp4_x4(w >> 16u) * e8m0_x4(W.w[sw + 1u]); \
+        } \
+        for (uint c_ = 0u; c_ < 4u; c_++) { \
+            sb[(buf) * SB_SIZE + kc * MPAD + 8u * wj + c_] = float16_t(lo[c_]); \
+            sb[(buf) * SB_SIZE + kc * MPAD + 8u * wj + 4u + c_] = float16_t(hi[c_]); \
+        } \
+    } \
+}
+#define STORE_X(buf) { \
     for (uint i_ = 0u; i_ < XTASKS; i_++) { \
         uint task = tid + i_ * LS; \
         if (task >= TN * (KD / 4u)) break; \
@@ -383,8 +441,14 @@ void main() {
             sa[(buf) * SA_SIZE + n * KPAD + q * 4u + c_] = float16_t(rx[i_][c_]); \
     } \
 }
+#if MODE == 2
+#define STORE(buf) { STORE_WD(slab_, buf) STORE_X(buf) }
+#else
+#define STORE(buf) { STORE_W(buf) STORE_X(buf) }
+#endif
 
     uint cur = 0u;
+    uint slab_ = 0u;
     LOAD(0u);
     STORE(0u);
     barrier();
@@ -406,6 +470,7 @@ void main() {
                     acc[i * FM + j] = coopMatMulAdd(a[i], b[j], acc[i * FM + j]);
         }
         if (s + 1u < NSLAB) {
+            slab_ = s + 1u;
 #if PREFETCH == 0
             LOAD(s + 1u);
 #endif
@@ -432,8 +497,10 @@ void main() {
                     float v = so[sgid * 256u + e_];
 #if MODE == 0
                     Y.f[pc.p[6] + (n0 + tok) * pc.p[7] + row] = v;
-#else
+#elif MODE == 1
                     Y.f[pc.p[6] + (p0 + tok) * MROWS + row] = det_act(v);
+#else
+                    Y.f[pc.p[6] + (p0 + tok) * MROWS + row] = v;
 #endif
                 }
             }
@@ -534,6 +601,30 @@ pub fn fp16_exact_share(m: &PackedMatrix) -> f64 {
     exact as f64 / (rows * cols).max(1) as f64
 }
 
+/// The 16-column steps of one output in the order of the family: FP16
+/// operands (already rounded), products exact in FP32, each step added to
+/// the accumulator as `rounding` models it.
+fn dot_steps(wr: &[f32], xr: &[f32], rounding: CoopRounding) -> f32 {
+    let mut acc = 0f32;
+    for k0 in (0..wr.len()).step_by(16) {
+        let p: Vec<f32> = (k0..(k0 + 16).min(wr.len()))
+            .map(|k| wr[k] * xr[k])
+            .collect();
+        acc = match rounding {
+            CoopRounding::Sequential => p.iter().fold(acc, |a, v| a + v),
+            CoopRounding::Dot2Chain => p.chunks(2).fold(acc, |a, q| {
+                (f64::from(a) + f64::from(q[0]) + f64::from(q.get(1).copied().unwrap_or(0.0)))
+                    as f32
+            }),
+            // Products of two FP16 values are exact in f64 sums of this size.
+            CoopRounding::Exact16 => {
+                (p.iter().map(|v| f64::from(*v)).sum::<f64>() + f64::from(acc)) as f32
+            }
+        };
+    }
+    acc
+}
+
 /// The twin of the cooperative-matrix product for `live` activation rows
 /// (`x` row-major, `live * cols`): result row-major per activation row.
 pub fn reference(m: &PackedMatrix, x: &[f32], live: usize, rounding: CoopRounding) -> Vec<f32> {
@@ -548,23 +639,34 @@ pub fn reference(m: &PackedMatrix, x: &[f32], live: usize, rounding: CoopRoundin
             .map(|v| fp16(*v))
             .collect();
         for r in 0..rows {
-            let wr = &w[r * cols..(r + 1) * cols];
-            let mut acc = 0f32;
-            for k0 in (0..cols).step_by(16) {
-                let p: Vec<f32> = (k0..k0 + 16).map(|k| wr[k] * xr[k]).collect();
-                acc = match rounding {
-                    CoopRounding::Sequential => p.iter().fold(acc, |a, v| a + v),
-                    CoopRounding::Dot2Chain => p.chunks(2).fold(acc, |a, q| {
-                        (f64::from(a) + f64::from(q[0]) + f64::from(q[1])) as f32
-                    }),
-                    CoopRounding::Exact16 => {
-                        // Products of two FP16 values are exact in f64 sums
-                        // of this size (no cancellation below 2^-53 relative).
-                        (p.iter().map(|v| f64::from(*v)).sum::<f64>() + f64::from(acc)) as f32
-                    }
-                };
-            }
-            out[n * rows + r] = acc;
+            out[n * rows + r] = dot_steps(&w[r * cols..(r + 1) * cols], &xr, rounding);
+        }
+    }
+    out
+}
+
+/// The twin of the family's expert down-projection: inner values `h`
+/// (`live` rows of `hidden`) times `w2` of one expert; result `live` rows
+/// of `latent`.
+pub fn reference_down(
+    e: &moe_twin::expert::ExpertWeights,
+    h: &[f32],
+    live: usize,
+    rounding: CoopRounding,
+) -> Vec<f32> {
+    use moe_twin::numeric::{e2m1, e8m0};
+    let (l, m) = (e.shape.latent as usize, e.shape.hidden as usize);
+    let w: Vec<f32> = (0..l * m)
+        .map(|i| {
+            let (o, c) = (i / m, i % m);
+            fp16(e2m1(e.w2_codes[i]) * e8m0(e.w2_scales[o * (m / 32) + c / 32]))
+        })
+        .collect();
+    let mut out = vec![0f32; live * l];
+    for n in 0..live {
+        let xr: Vec<f32> = h[n * m..(n + 1) * m].iter().map(|v| fp16(*v)).collect();
+        for o in 0..l {
+            out[n * l + o] = dot_steps(&w[o * m..(o + 1) * m], &xr, rounding);
         }
     }
     out
@@ -1306,6 +1408,105 @@ pub fn measure_dense(
     })
 }
 
+/// The routed experts of a block with the second family: grouped up- and
+/// down-projection over the routes, the experts made as
+/// [`crate::prefill::bench::block_family1`] makes them (same seeds), so the
+/// outputs compare. Returns (seconds, down-projection outputs).
+pub fn experts_family2(
+    dev: &mut CoopDevice,
+    shape: moe_twin::expert::ExpertShape,
+    experts: u32,
+    routes: &crate::prefill::bench::HostRoutes,
+    latent_in: &[f32],
+    rounds: usize,
+) -> Result<(f64, Vec<f32>)> {
+    let tile = CoopPlan {
+        sg_n: 1,
+        frag_n: 1,
+        ..CoopPlan::START
+    };
+    if tile.tn() != 16 {
+        return Err(Error::Plan("cooperative experts: tiles of 16 rows".into()));
+    }
+    let up = CoopKey {
+        format: WeightFormat::MXFP4,
+        cols: shape.latent,
+        plan: CoopPlan {
+            k_depth: 32.max(shape.latent.min(64)),
+            ..tile
+        },
+        source: CoopSource::Expert { rows: shape.hidden },
+        clamp_bits: 16f32.to_bits(),
+    };
+    let down = CoopKey {
+        format: WeightFormat::MXFP4,
+        cols: shape.hidden,
+        plan: tile,
+        source: CoopSource::ExpertDown { shape },
+        clamp_bits: 0,
+    };
+    let up_spv = translate(&up.glsl()?)?;
+    let down_spv = translate(&down.glsl()?)?;
+    let rec = u64::from(shape.record_words());
+    let pairs = routes.pairs.len() as u64;
+    let ctl = dev.buffer(64)?;
+    let wb = dev.buffer(u64::from(experts) * rec * 4)?;
+    let xb = dev.buffer((latent_in.len() as u64).max(4) * 4)?;
+    let hb = dev.buffer((pairs * u64::from(shape.hidden)).max(4) * 4)?;
+    let zb = dev.buffer((pairs * u64::from(shape.latent)).max(4) * 4)?;
+    let tb = dev.buffer(((routes.tiles.len() + routes.pairs.len()) as u64).max(4) * 4)?;
+    for first in (0..experts).step_by(32) {
+        let n = 32.min(experts - first);
+        let ex = crate::synth::random_experts(shape, n, 90 + u64::from(first), None);
+        let words: Vec<u32> = ex.iter().flat_map(|e| e.record()).collect();
+        dev.write_u32(wb, (u64::from(first) * rec) as usize, &words)?;
+    }
+    let xw: Vec<u32> = latent_in.iter().map(|v| v.to_bits()).collect();
+    dev.write_u32(xb, 0, &xw)?;
+    let mut table = routes.tiles.clone();
+    table.extend_from_slice(&routes.pairs);
+    dev.write_u32(tb, 0, &table)?;
+    let tiles = routes.tile_count();
+    let mut pc = [0u32; 16];
+    pc[2] = 0;
+    pc[3] = shape.record_words();
+    pc[4] = 0;
+    pc[5] = shape.latent;
+    pc[6] = 0;
+    pc[9] = 0;
+    pc[10] = routes.tiles.len() as u32;
+    let t_up = dev.run(
+        &up_spv,
+        [ctl, wb, xb, hb, tb],
+        pc,
+        [shape.hidden.div_ceil(up.plan.tm()), tiles, 1],
+        rounds + 1,
+        Some(tile.subgroup),
+    )?;
+    let mut pc = [0u32; 16];
+    pc[2] = 0;
+    pc[3] = shape.record_words();
+    pc[4] = 0;
+    pc[5] = shape.hidden;
+    pc[6] = 0;
+    pc[9] = 0;
+    let t_down = dev.run(
+        &down_spv,
+        [ctl, wb, hb, zb, tb],
+        pc,
+        [shape.latent.div_ceil(down.plan.tm()), tiles, 1],
+        rounds + 1,
+        Some(tile.subgroup),
+    )?;
+    let med = |mut t: Vec<f64>| {
+        t.remove(0);
+        t.sort_by(|a, b| a.total_cmp(b));
+        t[t.len() / 2]
+    };
+    let z = dev.read_f32(zb, 0, (pairs * u64::from(shape.latent)) as usize)?;
+    Ok((med(t_up) + med(t_down), z))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1355,6 +1556,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn down_twin_is_close_to_the_column_sum() {
+        let shape = moe_twin::expert::ExpertShape {
+            latent: 32,
+            hidden: 64,
+            top_k: 2,
+        };
+        let e = &crate::synth::random_experts(shape, 1, 7, None)[0];
+        let h = crate::synth::random_vec(3 * 64, 1.0, 8);
+        use moe_twin::numeric::{e2m1, e8m0};
+        for v in [
+            CoopRounding::Sequential,
+            CoopRounding::Dot2Chain,
+            CoopRounding::Exact16,
+        ] {
+            let t = reference_down(e, &h, 3, v);
+            for n in 0..3 {
+                for o in 0..32 {
+                    let mut exact = 0f64;
+                    let mut mag = 0f64;
+                    for c in 0..64 {
+                        let w = f64::from(e2m1(e.w2_codes[o * 64 + c]))
+                            * f64::from(e8m0(e.w2_scales[o * 2 + c / 32]));
+                        exact += w * f64::from(h[n * 64 + c]);
+                        mag += (w * f64::from(h[n * 64 + c])).abs();
+                    }
+                    let got = f64::from(t[n * 32 + o]);
+                    assert!((got - exact).abs() <= mag * 1e-3 + 1e-30, "{v:?}");
+                }
+            }
+        }
+    }
+
     fn keys() -> Vec<CoopKey> {
         let mut v = Vec::new();
         for f in [
@@ -1393,6 +1627,23 @@ mod tests {
             },
             source: CoopSource::Expert { rows: 4096 },
             clamp_bits: 16f32.to_bits(),
+        });
+        v.push(CoopKey {
+            format: WeightFormat::MXFP4,
+            cols: 4096,
+            plan: CoopPlan {
+                sg_n: 1,
+                frag_n: 1,
+                ..CoopPlan::START
+            },
+            source: CoopSource::ExpertDown {
+                shape: moe_twin::expert::ExpertShape {
+                    latent: 768,
+                    hidden: 4096,
+                    top_k: 10,
+                },
+            },
+            clamp_bits: 0,
         });
         v
     }

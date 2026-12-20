@@ -91,6 +91,39 @@ token and confidence of a draw (`forward_draw`). Router choices, indexer
 selection and commits stay on the device. A draft step of the MTP block is
 one submission.
 
+## Reading prompts
+
+A conversation whose rows in a pass form one chain of at least
+`VkOptions::prefill_threshold` rows (default 32), continuing its committed
+state, is read through the prefill path (`prefill`): chunks of up to
+`prefill_chunk` rows (default 2048) with kernels built for many rows, every
+row computed with the order of operations of the write kernels, so the
+result has the same bits as reading the tokens one by one (up to the sign
+of a zero): hidden states, logits and draws, GDP state, keys, values,
+indexer keys and the rows of the MTP block. Shorter bundles, trees, traced
+passes and FP8 stores stay on the write path.
+
+```text
+embedding
+per block: router per row, counts, scan and stable placement by expert
+           GDP: read, input projections (tiled), convolution and state over
+                the rows of the chunk (sequential per head), output
+           attention: read, projections, keys into a copy of the context,
+                indexer scores in tiles of query rows, exact selection,
+                attention per query batch, output, rows into the pages
+           feed-forward: tiled products; routed experts grouped by expert
+                (tiles of 16 rows), weighted sum, shared expert, up-projection
+final read, MTP rows (pair of norms, linear, attention keys)
+```
+
+Every expert chosen in a chunk is read once per chunk. A planner cuts a
+chunk into submissions below the time budget (along tiles or rows) and
+follows the measured times. `VkBackend::prefill_conversation` reads a prompt
+one submission at a time and runs a hook in between, where write passes of
+other conversations may run. A second kernel family with cooperative
+matrices (FP16 inputs, FP32 sums) is translated and checked, but not used:
+it computes with a different rounding.
+
 ## Dense trunk
 
 A GDP mixer sublayer is four dispatches (read, input projections with

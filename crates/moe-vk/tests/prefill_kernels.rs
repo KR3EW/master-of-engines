@@ -320,18 +320,19 @@ fn rate_of_the_tiled_product() {
         let r = moe_vk::prefill::bench::arithmetic_limit(&mut gpu, &mut kernels, fused).unwrap();
         println!("limit fused={fused}: {:.3} TFLOP/s", r / 1e12);
     }
-    for zreg in [false, true] {
+    for (zreg, split) in [(false, false), (true, false), (true, true)] {
         let t = moe_vk::prefill::bench::gdp_row_seconds(
             &mut gpu,
             &mut kernels,
             moe_vk::trunk_ref::GdpShape::NANO,
             512,
             zreg,
+            split,
             3,
         )
         .unwrap();
         println!(
-            "gdp state, Nano shape, state in registers {zreg}: {:.1} us per row and layer",
+            "gdp state, Nano shape, registers {zreg}, split {split}: {:.1} us per row and layer",
             t * 1e6
         );
     }
@@ -418,5 +419,100 @@ void main() {
     assert!(y.iter().enumerate().all(|(i, v)| *v == 2.0 * i as f32));
     if !support.usable() {
         assert!(moe_vk::prefill::coop::CoopDevice::open(true).is_err());
+    }
+}
+
+/// The tiled indexer scores equal the untiled ones bit for bit; the time of
+/// both at a few contexts (orientation): `--ignored --nocapture` for the
+/// longer contexts.
+fn indexer_case(contexts: &[u32]) {
+    let Some((mut gpu, mut kernels)) = common::gpu("indexer_tiles") else {
+        return;
+    };
+    let shape = moe_vk::attn::AttnShape::NANO;
+    for &ctx in contexts {
+        let rows = 256.min(ctx - 2048);
+        let base =
+            moe_vk::prefill::bench::indexer_scores(&mut gpu, &mut kernels, shape, ctx, rows, 0, 3)
+                .unwrap();
+        for tile in [4u32, 8] {
+            let t = moe_vk::prefill::bench::indexer_scores(
+                &mut gpu,
+                &mut kernels,
+                shape,
+                ctx,
+                rows,
+                tile,
+                3,
+            )
+            .unwrap();
+            // Only the scores the rows own are written.
+            let mut differ = 0;
+            for r in 0..rows as usize {
+                let cnt = (ctx - rows) as usize + r + 1;
+                if cnt <= 2048 {
+                    continue;
+                }
+                let o = r * ctx as usize;
+                differ += t.scores[o..o + cnt]
+                    .iter()
+                    .zip(&base.scores[o..o + cnt])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+            }
+            println!(
+                "indexer ctx {ctx}, {rows} rows: untiled {:.4} s ({:.0} MB keys), tile {tile}: {:.4} s ({:.0} MB keys), {differ} scores differ",
+                base.seconds,
+                base.key_bytes as f64 / 1e6,
+                t.seconds,
+                t.key_bytes as f64 / 1e6
+            );
+            assert_eq!(differ, 0);
+        }
+    }
+}
+
+#[test]
+fn indexer_tiles_change_no_bit() {
+    indexer_case(&[4096]);
+}
+
+#[test]
+#[ignore]
+fn indexer_tiles_at_long_contexts() {
+    indexer_case(&[18432, 65536, 131072]);
+}
+
+/// The price of filling the context mirror per chunk: a device copy of the
+/// old rows (orientation, `--ignored --nocapture`).
+#[test]
+#[ignore]
+fn mirror_copy_rate() {
+    let Some((mut gpu, _)) = common::gpu("mirror_copy_rate") else {
+        return;
+    };
+    for mb in [64u64, 256, 671] {
+        let bytes = mb << 20;
+        let a = gpu.create_buffer(bytes).unwrap();
+        let b = gpu.create_buffer(bytes).unwrap();
+        let cmd = moe_vk::device::Cmd::Copy {
+            src: a,
+            src_offset: 0,
+            dst: b,
+            dst_offset: 0,
+            bytes,
+        };
+        let mut best = f64::MAX;
+        for _ in 0..4 {
+            let st = gpu.run_once(&[vec![cmd.clone()]]).unwrap();
+            best = best.min(st.total_s);
+        }
+        println!(
+            "copy {mb} MiB: {:.4} s, {:.1} GB/s read",
+            best,
+            bytes as f64 / best / 1e9
+        );
+        gpu.destroy_buffer(a);
+        gpu.destroy_buffer(b);
     }
 }
