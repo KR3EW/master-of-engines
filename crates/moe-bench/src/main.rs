@@ -34,7 +34,8 @@ WHAT IS MEASURED (per request, monotonic clock, one time stamp per stream chunk)
   followup_*         turns 2..n of one conversation, where a prefix cache can help
   total_tok_s, stream_tok_s, ttft_p95_ms   N simultaneous conversations
   Token counts come from the endpoint's `usage`. Without it the rates are missing and the
-  run is flagged `no-usage`; nothing is estimated.
+  run is flagged `no-usage`; nothing is estimated. A one-token answer whose token never
+  appears as text (a reasoning marker) is timed at its finish reason, flag `token-not-visible`.
 
 RULES
   Per scenario: wait until /health reports no foreign request (if the endpoint offers it),
@@ -154,6 +155,11 @@ struct CommonArgs {
     /// {"temperature":1.0,"top_p":1.0,"min_p":0.005}. Recorded in the detail report.
     #[arg(long)]
     vendor_sampling: Option<String>,
+    /// Run every scenario with this sampling preset of the suite (for example `vendor` or
+    /// `greedy`) instead of the preset the scenario names. Shown per scenario in the detail
+    /// report; a session with this switch gets no leaderboard file.
+    #[arg(long)]
+    sampling_preset: Option<String>,
     /// Measure characters per token with two one-token requests first, so that prompts hit
     /// their nominal token count (recommended for leaderboard runs).
     #[arg(long)]
@@ -439,6 +445,9 @@ fn prepare(common: &CommonArgs) -> Result<Prepared, Error> {
             .sampling
             .insert("vendor".to_owned(), parse_extra(Some(text))?);
     }
+    if let Some(preset) = &common.sampling_preset {
+        suite.force_sampling(preset)?;
+    }
     let corpus = Corpus::builtin(common.lang)?;
     let config = RunConfig {
         runs: common.runs.unwrap_or(suite.runs),
@@ -545,6 +554,12 @@ fn write_outputs(
         return Ok(());
     };
     let manifest = Manifest::parse(&read_text(manifest_path, "manifest")?)?;
+    if let Some(preset) = &prepared.suite.forced_sampling {
+        return Err(Error::Incomplete(format!(
+            "no leaderboard file for {}: --sampling-preset {preset} changes what the scenarios measure",
+            session.label
+        )));
+    }
     let submission = Submission {
         github: common.github_user.clone().unwrap_or_default(),
         challenge: common.challenge.clone().unwrap_or_default(),
@@ -592,7 +607,7 @@ fn calibrate(sessions: &mut [Session<'_>], common: &CommonArgs) {
     for session in sessions {
         if session.calibrate() {
             println!(
-                "{}: prompt size calibrated, {:.2} characters per token, {:.0} tokens around the text",
+                "{}: prompt size calibrated, {:.2} characters per token, {:.0} tokens of chat template",
                 session.label, session.chars_per_token, session.overhead_tokens
             );
         } else {
@@ -1048,7 +1063,7 @@ fn ready(args: &ReadyArgs) -> Result<(), Error> {
             abort_after_chunks: None,
         };
         if stream_chat(&target, &body, &options)
-            .first_token_s()
+            .first_token_or_finish_s()
             .is_some()
         {
             if let Some(at) = health_at {

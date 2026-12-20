@@ -111,6 +111,8 @@ pub struct StreamTiming {
     pub first_content_s: Option<f64>,
     /// Last chunk that carried generated text.
     pub last_token_s: Option<f64>,
+    /// Chunk that carried the finish reason.
+    pub finish_s: Option<f64>,
     /// End of the stream.
     pub total_s: f64,
     /// Arrival time of every chunk that carried generated text.
@@ -137,6 +139,7 @@ impl StreamTiming {
             first_reasoning_s: None,
             first_content_s: None,
             last_token_s: None,
+            finish_s: None,
             total_s,
             chunk_times_s: Vec::new(),
             usage: None,
@@ -157,6 +160,29 @@ impl StreamTiming {
         }
     }
 
+    /// True if the endpoint generated exactly one token that never appeared as text (for
+    /// example a marker that opens the reasoning part). Its time is then the arrival of the
+    /// finish reason, which ends that one-token answer.
+    #[must_use]
+    pub fn single_token_not_visible(&self) -> bool {
+        self.first_token_s().is_none()
+            && self.finish_s.is_some()
+            && self.usage.is_some_and(|usage| usage.completion_tokens == 1)
+    }
+
+    /// Time to the first generated token, including a single token that never appeared as
+    /// text (see [`Self::single_token_not_visible`]).
+    #[must_use]
+    pub fn first_token_or_finish_s(&self) -> Option<f64> {
+        self.first_token_s().or_else(|| {
+            if self.single_token_not_visible() {
+                self.finish_s
+            } else {
+                None
+            }
+        })
+    }
+
     /// Generation rate over the stable window: tokens after the first one divided by the
     /// time from the first to the last token. `None` without `usage`.
     #[must_use]
@@ -174,7 +200,7 @@ impl StreamTiming {
     #[must_use]
     pub fn prefill_tok_s(&self) -> Option<f64> {
         let usage = self.usage?;
-        let ttft = self.first_token_s()?;
+        let ttft = self.first_token_or_finish_s()?;
         if usage.prompt_tokens == 0 || ttft <= 0.0 {
             return None;
         }
@@ -371,6 +397,7 @@ fn absorb_event(event: &Value, now: f64, timing: &mut StreamTiming) {
     };
     if let Some(reason) = non_empty(choice.get("finish_reason")) {
         timing.finish_reason = Some(reason.to_owned());
+        timing.finish_s.get_or_insert(now);
     }
     absorb_ids(choice.get("token_ids"), &mut timing.token_ids);
     let Some(delta) = choice.get("delta") else {

@@ -146,7 +146,9 @@ pub struct Session<'a> {
     pub last_health: Health,
     /// Characters per token used to size prompts (nominal, or measured by `calibrate`).
     pub chars_per_token: f64,
-    /// Prompt tokens that surround the handbook part (template, instruction), if calibrated.
+    /// Prompt tokens the endpoint adds around the texts (chat template, role markers), if
+    /// calibrated. The texts that surround the handbook part (system text, nonce, task) are
+    /// counted separately for every prompt, because their length differs from task to task.
     pub overhead_tokens: f64,
     /// True after a successful calibration.
     pub calibrated: bool,
@@ -180,20 +182,27 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn sized_slice(&self, tokens: u64, rotation: usize) -> String {
+    /// A part of the handbook such that the whole prompt comes to about `tokens` tokens:
+    /// the chat template (`overhead_tokens`) and the `surrounding_chars` characters of the
+    /// other texts of the prompt are taken off first.
+    fn sized_slice(&self, tokens: u64, rotation: usize, surrounding_chars: usize) -> String {
         #[allow(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss
         )]
-        let net = (tokens as f64 - self.overhead_tokens).max(1.0).round() as u64;
+        let net = (tokens as f64
+            - self.overhead_tokens
+            - surrounding_chars as f64 / self.chars_per_token)
+            .max(1.0)
+            .round() as u64;
         self.corpus.slice(net, self.chars_per_token, rotation)
     }
 
-    /// Measures how many characters of the handbook make one prompt token on this endpoint,
-    /// and how many tokens surround the handbook part, with two one-token requests of
-    /// different size. Afterwards prompts hit their nominal token count closely. Returns
-    /// false (and changes nothing) if the endpoint reports no token counts.
+    /// Measures how many characters make one prompt token on this endpoint, and how many
+    /// tokens the endpoint adds around the texts (chat template), with two one-token
+    /// requests of different size. Afterwards prompts hit their nominal token count closely.
+    /// Returns false (and changes nothing) if the endpoint reports no token counts.
     pub fn calibrate(&mut self) -> bool {
         let Some(def) = self
             .suite
@@ -220,10 +229,7 @@ impl<'a> Session<'a> {
                 return false;
             };
             #[allow(clippy::cast_precision_loss)]
-            points.push((
-                nominal as f64 * self.chars_per_token,
-                usage.prompt_tokens as f64,
-            ));
+            points.push((message_chars(&messages) as f64, usage.prompt_tokens as f64));
         }
         let (small, large) = (points[0], points[1]);
         if large.1 <= small.1 {
@@ -289,11 +295,15 @@ impl<'a> Session<'a> {
         task: &str,
         rotation: usize,
     ) -> Vec<Value> {
-        let part = self.sized_slice(def.prompt_tokens, rotation);
+        let system = format!("{nonce}{}", self.corpus.task("system_short"));
+        let task = self.corpus.task(task);
+        // Everything but the handbook part, including the blank line between part and task.
+        let surrounding = system.chars().count() + task.chars().count() + 2;
+        let part = self.sized_slice(def.prompt_tokens, rotation, surrounding);
         vec![
             // The nonce is the very first text of the conversation: no prefix cache can match.
-            json!({"role": "system", "content": format!("{nonce}{}", self.corpus.task("system_short"))}),
-            json!({"role": "user", "content": format!("{part}\n\n{}", self.corpus.task(task))}),
+            json!({"role": "system", "content": system}),
+            json!({"role": "user", "content": format!("{part}\n\n{task}")}),
         ]
     }
 
@@ -389,7 +399,11 @@ impl<'a> Session<'a> {
         let turns = def.turns.unwrap_or(4).max(2);
         let questions = self.corpus.followups();
         let (_, nonce) = self.next_request(&def.id);
-        let part = self.sized_slice(def.prompt_tokens, self.counter as usize);
+        let part = self.sized_slice(
+            def.prompt_tokens,
+            self.counter as usize,
+            nonce.chars().count(),
+        );
         let mut messages = vec![json!({"role": "system", "content": format!("{nonce}{part}")})];
         let mut record = RunRecord {
             ok: true,
@@ -598,13 +612,15 @@ impl Session<'_> {
     /// request is sent twice to see whether the endpoint repeats itself.
     pub fn determinism(&mut self, challenge: &str) -> crate::report::Determinism {
         let def = self.suite.determinism.clone();
-        let part = self.sized_slice(def.prompt_tokens, 0);
         let task = self
             .corpus
             .task("determinism")
             .replace("{challenge}", challenge);
+        let system = self.corpus.task("system_short");
+        let surrounding = system.chars().count() + task.chars().count() + 2;
+        let part = self.sized_slice(def.prompt_tokens, 0, surrounding);
         let messages = vec![
-            json!({"role": "system", "content": self.corpus.task("system_short")}),
+            json!({"role": "system", "content": system}),
             json!({"role": "user", "content": format!("{part}\n\n{task}")}),
         ];
         let sampling = self
@@ -665,13 +681,25 @@ impl Session<'_> {
     }
 }
 
+/// Characters of all text contents of a message list (what the chat template wraps).
+fn message_chars(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .filter_map(|message| message.get("content").and_then(Value::as_str))
+        .map(|text| text.chars().count())
+        .sum()
+}
+
 /// Turns one stream into a run record with the common metrics.
 #[must_use]
 pub fn record_of(timing: &StreamTiming, max_tokens: u64) -> RunRecord {
     let mut metrics = BTreeMap::new();
     let mut flags = Vec::new();
-    if let Some(ttft) = timing.first_token_s() {
+    if let Some(ttft) = timing.first_token_or_finish_s() {
         metrics.insert("ttft_ms".to_owned(), ttft * 1000.0);
+    }
+    if timing.single_token_not_visible() {
+        flags.push("token-not-visible".to_owned());
     }
     if let Some(first) = timing.first_reasoning_s {
         metrics.insert("ttft_reasoning_ms".to_owned(), first * 1000.0);

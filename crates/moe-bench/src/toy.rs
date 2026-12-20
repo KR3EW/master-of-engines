@@ -28,6 +28,9 @@ pub struct ToyConfig {
     pub tok_per_s: f64,
     /// Emit this many tokens as `reasoning_content` before the content.
     pub reasoning_tokens: u64,
+    /// Generate the first token without streaming it (like a marker that opens the
+    /// reasoning part and never appears as text). It still counts in `usage`.
+    pub hidden_first_token: bool,
     /// Send a final chunk with `usage`.
     pub with_usage: bool,
     /// Can send the ids of the generated tokens in every chunk (`token_ids`). It does so
@@ -56,6 +59,7 @@ impl Default for ToyConfig {
             prefix_cache: false,
             tok_per_s: 200.0,
             reasoning_tokens: 0,
+            hidden_first_token: false,
             with_usage: true,
             with_token_ids: false,
             refuse_token_ids_field: false,
@@ -362,6 +366,9 @@ fn stream_tokens(
         sent_last = received.elapsed().as_secs_f64();
         if index == 0 {
             sent_first = sent_last;
+            if config.hidden_first_token {
+                continue;
+            }
         }
         send_event(stream, &payload)?;
     }

@@ -343,3 +343,87 @@ fn calibration_makes_prompts_hit_their_nominal_token_count() {
     assert!(!session.calibrate());
     assert!(!session.calibrated);
 }
+
+#[test]
+fn a_single_token_that_never_appears_as_text_still_gives_a_reading_rate() {
+    // Some endpoints open every answer with a reasoning marker that is generated but not
+    // streamed as text. With one token allowed, the finish reason is the only sign of it.
+    let _serial = serial();
+    let server = ToyServer::start(
+        ToyConfig {
+            hidden_first_token: true,
+            first_token_delay: Duration::from_millis(20),
+            prefill_tok_per_s: Some(2000.0),
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy");
+    let (suite, corpus, config) = (
+        Suite::builtin().expect("suite"),
+        Corpus::builtin(Lang::En).expect("corpus"),
+        config(2),
+    );
+    let def = scenario(
+        json!({"id": "prefill", "kind": "prefill", "prompt_tokens": 512,
+        "max_tokens": 1, "sampling": "greedy", "sets": []}),
+    );
+    let mut sessions = vec![Session::new(
+        "toy",
+        target(&server),
+        &suite,
+        &corpus,
+        &config,
+        "t8",
+    )];
+    let result = run_interleaved(&mut sessions, &[def], &config)
+        .remove(0)
+        .remove(0);
+    assert_eq!(result.runs.len(), 2, "{:?}", result.failed);
+    for run in &result.runs {
+        assert!(run.flags.iter().any(|flag| flag == "token-not-visible"));
+        let tokens = run.metrics["prompt_tokens"];
+        // Truth: the toy generates the token after its delay plus the prompt at 2000 tok/s.
+        let truth_s = 0.020 + tokens / 2000.0;
+        let ttft_s = run.metrics["ttft_ms"] / 1000.0;
+        assert!(
+            ttft_s >= truth_s && ttft_s < truth_s + 0.1,
+            "{ttft_s} {truth_s}"
+        );
+        assert!(run.metrics["prefill_tok_s"] > 0.0);
+        assert!(!run.metrics.contains_key("decode_tok_s"));
+    }
+}
+
+#[test]
+fn calibrated_prompts_hit_their_size_also_with_a_long_task_text() {
+    // The calibration runs with the short reading task. A scenario with a longer task text
+    // must still hit its nominal size: the task is counted, not hidden in the overhead.
+    let _serial = serial();
+    let server = ToyServer::start(ToyConfig::default(), 0).expect("toy");
+    let (suite, corpus, config) = (
+        Suite::builtin().expect("suite"),
+        Corpus::builtin(Lang::De).expect("corpus"),
+        config(3),
+    );
+    let def = scenario(
+        json!({"id": "decode", "kind": "decode", "prompt_tokens": 160,
+        "max_tokens": 2, "sampling": "greedy", "sets": []}),
+    );
+    let mut sessions = vec![Session::new(
+        "toy",
+        target(&server),
+        &suite,
+        &corpus,
+        &config,
+        "t9",
+    )];
+    assert!(sessions[0].calibrate());
+    let result = run_interleaved(&mut sessions, &[def], &config)
+        .remove(0)
+        .remove(0);
+    for run in &result.runs {
+        let tokens = run.metrics["prompt_tokens"];
+        assert!(within(tokens, 160.0, 10.0), "{tokens}");
+    }
+}

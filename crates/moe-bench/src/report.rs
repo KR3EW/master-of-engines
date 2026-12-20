@@ -195,6 +195,7 @@ pub fn detail_report(
             json!({
                 "id": result.def.id,
                 "kind": result.def.kind.name(),
+                "language": lang.code(),
                 "cold_read": cold_read,
                 "status": result.status(config.runs),
                 "key_metric": key,
@@ -227,6 +228,7 @@ pub fn detail_report(
             "prompt_size_calibrated": output.session.calibrated,
             "timeout_s": config.timeout.as_secs(),
             "sampling": suite.sampling,
+            "sampling_preset_forced": suite.forced_sampling,
             "extra_body_fields": output.session.target.extra_body.keys().collect::<Vec<_>>(),
         },
         "endpoint_health": health_label(output.session.last_health),

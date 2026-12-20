@@ -151,6 +151,10 @@ pub struct Suite {
     pub determinism: DeterminismDef,
     /// All scenarios, in the order they run.
     pub scenarios: Vec<ScenarioDef>,
+    /// Set when every scenario was switched to one sampling preset (`force_sampling`).
+    /// Such a session measures something else than the suite defines: no leaderboard file.
+    #[serde(skip)]
+    pub forced_sampling: Option<String>,
 }
 
 impl Suite {
@@ -170,6 +174,27 @@ impl Suite {
             }
         }
         Ok(suite)
+    }
+
+    /// Runs every scenario with the named sampling preset instead of the one it names, for
+    /// example the decode scenarios with the vendor preset. The detail report shows the
+    /// preset per scenario; a leaderboard file is refused for such a session.
+    ///
+    /// # Errors
+    /// Fails if the suite has no preset of that name.
+    pub fn force_sampling(&mut self, preset: &str) -> Result<(), Error> {
+        if !self.sampling.contains_key(preset) {
+            let known: Vec<&str> = self.sampling.keys().map(String::as_str).collect();
+            return Err(Error::Suite(format!(
+                "no sampling preset named {preset} (known: {})",
+                known.join(", ")
+            )));
+        }
+        for scenario in &mut self.scenarios {
+            preset.clone_into(&mut scenario.sampling);
+        }
+        self.forced_sampling = Some(preset.to_owned());
+        Ok(())
     }
 
     /// Picks scenarios by set name or by id (comma-separated mix allowed).
@@ -318,6 +343,23 @@ mod tests {
             assert!(corpus.followups().len() >= 4);
             assert!(corpus.system_text().chars().count() > 60_000);
         }
+    }
+
+    #[test]
+    fn sampling_can_be_forced_for_every_scenario() {
+        let mut suite = Suite::builtin().expect("suite");
+        assert!(suite.forced_sampling.is_none());
+        assert!(suite.force_sampling("nonsense").is_err());
+        assert!(suite.forced_sampling.is_none());
+        suite.force_sampling("vendor").expect("vendor preset");
+        assert_eq!(suite.forced_sampling.as_deref(), Some("vendor"));
+        assert!(
+            suite
+                .select("all")
+                .expect("all")
+                .iter()
+                .all(|def| def.sampling == "vendor")
+        );
     }
 
     #[test]
