@@ -1506,7 +1506,7 @@ impl ExpertVariant {
         Ok(steps)
     }
 
-    /// Replays the buffer indices of dispatch `d` (one of [`steps`]) on the
+    /// Replays the buffer indices of dispatch `d` (one of [`Self::steps`]) on the
     /// host: for every binding the word ranges the kernel reads or writes,
     /// computed from the same formulas as the kernel and the uploaded
     /// tables.

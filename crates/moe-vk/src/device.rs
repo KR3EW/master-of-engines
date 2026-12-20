@@ -434,7 +434,16 @@ fn make_instance(entry: &Entry) -> Result<Instance> {
         .enabled_extension_names(&names)
         .flags(flags);
     // SAFETY: `ci` and everything it points to outlive the call.
-    unsafe { entry.create_instance(&ci, None) }.map_err(vk_err("create instance"))
+    match unsafe { entry.create_instance(&ci, None) } {
+        Ok(instance) => Ok(instance),
+        // A loader without any driver behind it: there is no device here, which callers
+        // treat differently from a device that fails.
+        Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER) => Err(Error::NoDevice(
+            "the Vulkan loader found no driver (create instance: ERROR_INCOMPATIBLE_DRIVER)"
+                .to_owned(),
+        )),
+        Err(e) => Err(vk_err("create instance")(e)),
+    }
 }
 
 fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilities> {
