@@ -60,6 +60,14 @@ pub struct BackendArgs {
     /// backend with a safety stop.
     #[arg(long, default_value_t = 1.0)]
     pub abort_after: f64,
+    /// Vulkan backend: an abort limit of its own, in seconds, for the submissions that use
+    /// something for the first time: the upload of the model and the first use of the kernels
+    /// at load, and the first pass of every run of `moe batch`. Some drivers translate kernels
+    /// and provide fresh pages on first use, so such a submission can take long without long
+    /// device work. Not below `--abort-after`. Default: none, `--abort-after` holds from the
+    /// first submission on.
+    #[arg(long)]
+    pub first_use_abort_after: Option<f64>,
     /// Vulkan backend: longest wait for a submission in seconds; a device that does not answer
     /// in this time is treated as lost.
     #[arg(long, default_value_t = 20.0)]
@@ -221,6 +229,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     if !(args.budget > 0.0 && args.budget <= args.abort_after) {
         return Err("--budget must be positive and at most --abort-after".into());
     }
+    first_use_limit(args.abort_after, args.first_use_abort_after)?;
     let positive = |value: Option<f64>, name: &str| match value {
         Some(v) if !(v.is_finite() && v > 0.0) => Err(format!("{name} must be positive")),
         _ => Ok(()),
@@ -378,30 +387,46 @@ fn load_vulkan(
 ) -> Result<(VkBackend, serde_json::Value), String> {
     let mut opts = vulkan_options(args, context)?;
     let mut plan = vulkan_plan(dir, &mut opts)?;
+    // The abort limit is the caller's from the first submission on. Only when
+    // the caller gave the first uses a limit of their own, the device is opened
+    // with that one (for the upload and the first use of the kernels) and gets
+    // `--abort-after` as soon as they are done.
+    let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
+    opts.device.abort_s = first_use;
     let mut backend = VkBackend::open(dir, opts).map_err(|e| e.to_string())?;
-    let seconds = warm_up(&mut backend, args.max_pass_rows as usize)
-        .map_err(|e| format!("first use of the kernels: {e}"))?;
+    let warmed = warm_up(&mut backend, args.max_pass_rows as usize);
+    backend.set_submission_limits(args.budget, args.abort_after);
+    let seconds = warmed.map_err(|e| format!("first use of the kernels: {e}"))?;
     plan["first_use_seconds"] = serde_json::json!(seconds);
+    plan["first_use_abort_after_s"] = serde_json::json!(first_use);
     Ok((backend, plan))
 }
 
-/// Abort limit per submission while every program runs for the first time.
-const FIRST_USE_ABORT_S: f64 = 30.0;
+/// The abort limit of the first uses (the upload of the model, the first use of the kernels,
+/// the first pass of a batch run): `--abort-after`, unless the caller gave them a limit of
+/// their own with `--first-use-abort-after`, which must not lie below it. No first use gets
+/// more than the caller said.
+pub fn first_use_limit(abort_after: f64, first_use: Option<f64>) -> Result<f64, String> {
+    match first_use {
+        None => Ok(abort_after),
+        Some(f) if f.is_finite() && f >= abort_after && f <= 60.0 => Ok(f),
+        Some(f) => Err(format!(
+            "--first-use-abort-after must be at least --abort-after ({abort_after}) and at most 60 seconds, not {f}"
+        )),
+    }
+}
 
-/// Runs every program the engine uses once, under [`FIRST_USE_ABORT_S`], and then restores
-/// the limits: the write passes of one to eight rows (with the head drawing), the same past
-/// the selection size of the indexer, the MTP draft and a chunk of the prefill path. The
-/// first use of fresh pages and of new kernels can take long on some drivers without long
-/// device work; without this a tight `--abort-after` would stop the backend in the first
-/// request. Returns the seconds it took. Changes no state the engine sees (its conversations
-/// are closed again).
+/// Runs every program the engine uses once: the write passes of one to eight rows (with the
+/// head drawing), the same past the selection size of the indexer, the MTP draft and a chunk
+/// of the prefill path. The first use of fresh pages and of new kernels can take long on some
+/// drivers without long device work; done here, it does not fall into the first request. It
+/// runs under the abort limit the backend has: this function changes no limit. Returns the
+/// seconds it took. Changes no state the engine sees (its conversations are closed again).
 fn warm_up(vk: &mut VkBackend, max_rows: usize) -> Result<f64, moe_vk::Error> {
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
 
     let started = std::time::Instant::now();
-    let (budget, abort) = vk.submission_limits();
-    vk.set_submission_limits(budget, abort.max(FIRST_USE_ABORT_S));
     let desc = vk.desc().clone();
     let vocab = desc.vocab;
     let options = PassOptions {
@@ -463,7 +488,6 @@ fn warm_up(vk: &mut VkBackend, max_rows: usize) -> Result<f64, moe_vk::Error> {
         }
         Ok(())
     })();
-    vk.set_submission_limits(budget, abort);
     result.map(|()| started.elapsed().as_secs_f64())
 }
 
@@ -752,5 +776,26 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         // 0: the backend's preference.
         prefill_chunk: loaded.prefill_chunk.unwrap_or(0),
         ..EngineConfig::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without `--first-use-abort-after` no first use gets more than `--abort-after`; with
+    /// it, exactly what the caller said, and never less than `--abort-after`.
+    #[test]
+    fn first_uses_get_no_more_than_the_caller_said() {
+        for abort in [0.3, 1.0, 60.0] {
+            assert_eq!(first_use_limit(abort, None), Ok(abort));
+            assert_eq!(first_use_limit(abort, Some(abort)), Ok(abort));
+        }
+        assert_eq!(first_use_limit(0.3, Some(30.0)), Ok(30.0));
+        assert_eq!(first_use_limit(0.3, Some(60.0)), Ok(60.0));
+        for bad in [0.299, 0.0, -1.0, 60.001, f64::INFINITY, f64::NAN] {
+            let e = first_use_limit(0.3, Some(bad)).unwrap_err();
+            assert!(e.contains("--first-use-abort-after"), "{bad}: {e}");
+        }
     }
 }

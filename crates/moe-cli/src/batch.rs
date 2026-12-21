@@ -23,8 +23,38 @@ use serde_json::{Value, json};
 
 use crate::model;
 
-/// Abort limit of the first pass of every run (seconds).
-const COLD_ABORT_S: f64 = 30.0;
+/// The limits of the first pass of a run, when the caller gave first uses an abort limit of
+/// their own (`--first-use-abort-after`): which limits to set for it and which to go back to.
+/// The limits to go back to are remembered once and stay remembered until they are set again,
+/// so a run that ends before its first pass (an error while opening or reading the prompt)
+/// cannot leave the raised limit to the runs after it.
+#[derive(Debug, Default, PartialEq)]
+struct FirstPass {
+    /// Budget and abort limit to go back to, while the first-pass limit is set.
+    back: Option<(f64, f64)>,
+}
+
+impl FirstPass {
+    /// Before a run. `now` are budget and abort limit of the backend, `first_use` the abort
+    /// limit of first uses. Returns the limits to set, if any.
+    fn begin(&mut self, now: (f64, f64), first_use: f64) -> Option<(f64, f64)> {
+        // A run before this one may have ended without a pass: its limit is still set, and
+        // the limits to go back to are the remembered ones, not `now`.
+        let (budget, abort) = *self.back.get_or_insert(now);
+        if first_use > abort {
+            Some((budget, first_use))
+        } else {
+            self.back = None;
+            None
+        }
+    }
+
+    /// After a pass, and when a run ended whatever way: the limits to go back to, if the
+    /// first-pass limit is set.
+    fn end(&mut self) -> Option<(f64, f64)> {
+        self.back.take()
+    }
+}
 
 /// Arguments of `moe batch`.
 #[derive(clap::Args)]
@@ -64,9 +94,10 @@ struct Shared {
     desc: ModelDesc,
     /// Conversations opened and not closed (closed at the end of a run).
     open: Arc<Mutex<BTreeSet<ConversationId>>>,
-    /// The per-submission limits to go back to after the first pass of a
-    /// run, which runs like a cold start under a generous abort limit.
-    cold: Arc<Mutex<Option<(f64, f64)>>>,
+    /// The limits of the first pass of a run ([`FirstPass`]).
+    cold: Arc<Mutex<FirstPass>>,
+    /// The abort limit of first uses (`--abort-after`, or `--first-use-abort-after`).
+    first_use_abort_s: f64,
 }
 
 impl Shared {
@@ -89,23 +120,27 @@ impl Shared {
         }
     }
 
-    /// Lets the next pass run under a generous abort limit (the first
-    /// pass of a run: fresh conversation, programs used for the first time
-    /// in this engine).
+    /// Before a run: its first pass (a fresh conversation, programs used for the first time
+    /// in this engine) runs under the abort limit the caller gave first uses, if it gave
+    /// one. Without `--first-use-abort-after` no limit changes.
     fn cold_start(&self) {
         let mut b = self.lock();
-        let (budget, abort) = b.submission_limits();
-        b.set_submission_limits(budget, abort.max(COLD_ABORT_S));
-        if let Ok(mut c) = self.cold.lock() {
-            *c = Some((budget, abort));
+        let mut cold = match self.cold.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((budget, abort)) = cold.begin(b.submission_limits(), self.first_use_abort_s) {
+            b.set_submission_limits(budget, abort);
         }
     }
 
-    /// After a pass: the limits of before the cold start.
+    /// After a pass, and at the end of a run: the limits of before the cold start.
     fn warm(&self, b: &mut VkBackend) {
-        if let Ok(mut c) = self.cold.lock()
-            && let Some((budget, abort)) = c.take()
-        {
+        let mut cold = match self.cold.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((budget, abort)) = cold.end() {
             b.set_submission_limits(budget, abort);
         }
     }
@@ -122,6 +157,8 @@ impl Shared {
         for c in &left {
             let _ = b.close(*c);
         }
+        // A run that ended before its first pass still has the first-pass limit.
+        self.warm(&mut b);
         left
     }
 }
@@ -340,7 +377,11 @@ pub fn run(args: &Args) -> Result<String, String> {
         inner: Arc::new(Mutex::new(*vk)),
         desc,
         open: Arc::new(Mutex::new(BTreeSet::new())),
-        cold: Arc::new(Mutex::new(None)),
+        cold: Arc::new(Mutex::new(FirstPass::default())),
+        first_use_abort_s: model::first_use_limit(
+            backend_args.abort_after,
+            backend_args.first_use_abort_after,
+        )?,
     };
     let format = PromptFormat::new(&tokenizer).map_err(|e| format!("prompt format: {e}"))?;
     let mut out = std::fs::OpenOptions::new()
@@ -547,4 +588,46 @@ fn one(
         "engine": stats.to_json(),
         "gpu_seconds": gpu,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The limits a batch was started with.
+    const SET: (f64, f64) = (0.2, 0.3);
+
+    #[test]
+    fn without_a_limit_for_first_uses_no_limit_changes() {
+        let mut first = FirstPass::default();
+        // `--abort-after` is the limit of first uses too.
+        assert_eq!(first.begin(SET, SET.1), None);
+        assert_eq!(first.end(), None);
+        assert_eq!(first, FirstPass::default());
+    }
+
+    #[test]
+    fn the_first_pass_gets_its_limit_and_the_run_goes_back() {
+        let mut first = FirstPass::default();
+        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
+        assert_eq!(first.end(), Some(SET), "after the first pass");
+        assert_eq!(first.end(), None, "only once");
+    }
+
+    /// A run that ends before any pass (it failed while opening its conversation or reading
+    /// its prompt) leaves the first-pass limit on the backend. The next run must not take
+    /// that for the limit to go back to.
+    #[test]
+    fn a_run_without_a_pass_does_not_leave_its_limit_to_the_next() {
+        let mut first = FirstPass::default();
+        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
+        // No pass, no end: the backend still has (0.2, 30.0) when the next run begins.
+        assert_eq!(first.begin((0.2, 30.0), 30.0), Some((0.2, 30.0)));
+        assert_eq!(first.end(), Some(SET));
+        // And when the end of the run is noted, the next run starts from the set limits.
+        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
+        assert_eq!(first.end(), Some(SET));
+        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
+        assert_eq!(first.end(), Some(SET));
+    }
 }

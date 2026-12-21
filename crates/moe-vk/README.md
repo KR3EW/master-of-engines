@@ -55,9 +55,13 @@ that needs `VK_KHR_cooperative_matrix`.
 * No submission is planned above 0.3 s (configurable); longer work is split
   along its unit axis. A submission measured above the abort limit (1 s,
   configurable: `DeviceConfig::abort_s`, `vk_generate --abort-after`,
-  `moe --abort-after`) stops the run with an error. `vk_generate` exempts
-  the first use of every program (fresh pages, new kernels) and names both
-  limits in its report.
+  `moe --abort-after`) stops the run with an error. The limit holds from
+  the first submission on: neither the library nor the tools raise it on
+  their own, also not for the upload of a model. A caller that allows more
+  for the submissions that use something for the first time (the upload,
+  fresh pages, new kernels) says so with `--first-use-abort-after` (`moe`,
+  `vk_generate`); the limits are set back after the first use, also when it
+  failed, and the tools name both in their report.
 * A submission the driver reports complete although its last command did not
   run is an error, not wrong numbers: the host checks a guard word after
   every fence (`MOE_VK_SUBMISSION_GUARD=0` switches the check off).

@@ -78,10 +78,12 @@
 //! `--budget S` (planning target per submission, default 0.3),
 //! `--abort-after S` (a submission that runs longer stops the run with a
 //! safety stop; default max(1, 3 × budget), that is 1 s at the default
-//! budget; at least the budget). Exempt are the first use of every program
-//! (fresh pages and new kernels; 30 s) and `--warm-cache` (30 s, or a longer
-//! `--abort-after`); the report
-//! names both under `settings`.
+//! budget; at least the budget), `--first-use-abort-after S` (an abort limit
+//! of its own for the submissions that use something for the first time: the
+//! upload of the model, the first pass of every program, a first chunk of
+//! the prefill path, `--warm-cache`; not below the abort limit. Without it
+//! the abort limit holds from the first submission on; the report names
+//! both under `settings`).
 //! `--plan-gbps G` (bandwidth the planner assumes, default 10).
 //!
 //! Exit code: 0 done, 1 an error or a mismatch with the reference, 2 no
@@ -125,6 +127,8 @@ struct Args {
     fence_timeout: f64,
     budget: f64,
     abort_after: Option<f64>,
+    /// `--first-use-abort-after`: an abort limit of its own for first uses.
+    first_use_abort_after: Option<f64>,
     plan_gbps: f64,
     quiet: bool,
     kv_fp8: bool,
@@ -151,7 +155,7 @@ struct Args {
     kernel_cache_for: Option<moe_vk::device::WalkDevice>,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--prefill-attn-plain] [--prefill-rounding exact|device-f16] [--prefill-check ROWS] [--f16-compile-only] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--kernel-cache-for this|radeon-8060s-radv] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--first-use-abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--prefill-attn-plain] [--prefill-rounding exact|device-f16] [--prefill-check ROWS] [--f16-compile-only] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--kernel-cache-for this|radeon-8060s-radv] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -185,6 +189,7 @@ fn parse() -> Result<Args, String> {
         fence_timeout: 20.0,
         budget: 0.3,
         abort_after: None,
+        first_use_abort_after: None,
         plan_gbps: 10.0,
         quiet: false,
         kv_fp8: false,
@@ -270,6 +275,9 @@ fn parse() -> Result<Args, String> {
             "--fence-timeout" => a.fence_timeout = num(val(&mut it, &name)?, &name)?,
             "--budget" => a.budget = num(val(&mut it, &name)?, &name)?,
             "--abort-after" => a.abort_after = Some(num(val(&mut it, &name)?, &name)?),
+            "--first-use-abort-after" => {
+                a.first_use_abort_after = Some(num(val(&mut it, &name)?, &name)?);
+            }
             "--plan-gbps" => a.plan_gbps = num(val(&mut it, &name)?, &name)?,
             "--sampled" => a.sampled = true,
             "--mtp" => a.mtp = true,
@@ -323,6 +331,14 @@ fn parse() -> Result<Args, String> {
         && !(s >= a.budget && s <= 60.0)
     {
         return Err("--abort-after must be in budget..=60 seconds".into());
+    }
+    if let Some(f) = a.first_use_abort_after
+        && !(f >= a.abort_s() && f <= 60.0)
+    {
+        return Err(format!(
+            "--first-use-abort-after must be at least the abort limit ({}) and at most 60 seconds",
+            a.abort_s()
+        ));
     }
     if a.plan_gbps <= 0.0 {
         return Err("--plan-gbps must be positive".into());
@@ -617,16 +633,38 @@ fn warm_choices() -> Vec<KernelTuning> {
     out
 }
 
-/// Abort limit of a submission during the first use of a program and while
-/// warming the kernel cache: some drivers translate kernels and map fresh
-/// pages on first use, which can take seconds without long device work.
-const FIRST_USE_ABORT_S: f64 = 30.0;
-
 impl Args {
     /// The abort limit per submission of the timed run.
     fn abort_s(&self) -> f64 {
         self.abort_after.unwrap_or((self.budget * 3.0).max(1.0))
     }
+
+    /// The abort limit of the submissions that use something for the first
+    /// time (the upload of the model, the first pass of a program, warming
+    /// the kernel cache): the abort limit, unless the caller gave first uses
+    /// a limit of their own with `--first-use-abort-after`. Some drivers
+    /// translate kernels and map fresh pages on first use, which can take
+    /// long without long device work; whether that may take longer than the
+    /// abort limit is the caller's decision, never the tool's.
+    fn first_use_abort_s(&self) -> f64 {
+        self.first_use_abort_after
+            .map_or(self.abort_s(), |f| f.max(self.abort_s()))
+    }
+}
+
+/// Runs `f` under the abort limit of first uses ([`Args::first_use_abort_s`];
+/// without `--first-use-abort-after` no limit changes) and sets the limits
+/// back whatever `f` returns.
+fn under_first_use<T>(
+    a: &Args,
+    vk: &mut VkBackend,
+    f: impl FnOnce(&mut VkBackend) -> Result<T, Stop>,
+) -> Result<T, Stop> {
+    let (budget, abort) = vk.submission_limits();
+    vk.set_submission_limits(budget, abort.max(a.first_use_abort_s()));
+    let r = f(vk);
+    vk.set_submission_limits(budget, abort);
+    r
 }
 
 fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
@@ -651,16 +689,11 @@ fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
     let device = DeviceConfig {
         pipeline_cache_file: args.cache_dir.as_ref().map(|d| d.join("pipelines.bin")),
         budget_s: args.budget,
-        // Warming runs every program for the first time; some drivers
-        // translate kernels on their first use, so its first submissions
-        // may take seconds without long device work.
-        abort_s: if args.warm {
-            // A longer limit given on the command line counts here too
-            // (warming on a busy development machine).
-            args.abort_after.unwrap_or(0.0).max(FIRST_USE_ABORT_S)
-        } else {
-            args.abort_s()
-        },
+        // The device is opened with the limit of first uses, for the upload
+        // of the model; the timed runs get the abort limit below. Warming the
+        // cache runs every program for the first time and keeps it. Without
+        // `--first-use-abort-after` both are the same limit.
+        abort_s: args.first_use_abort_s(),
         fence_timeout_s: args.fence_timeout,
         all_barriers: args.all_barriers,
         // The rounding class device-f16 needs cooperative matrices (an
@@ -835,11 +868,9 @@ fn generate(
         "budget_s": args.budget,
         "abort_after_s": args.abort_s(),
         "abort_after_given": args.abort_after.is_some(),
-        "abort_exempt": {
-            "first_use_s": FIRST_USE_ABORT_S,
-            "warm_cache_s": FIRST_USE_ABORT_S,
-            "note": "the first pass of every write program, a first chunk of the prefill path and --warm-cache run under this limit",
-        },
+        "first_use_abort_after_s": args.first_use_abort_s(),
+        "first_use_abort_after_given": args.first_use_abort_after.is_some(),
+        "first_use_note": "the upload, the first pass of every write program, a first chunk of the prefill path and --warm-cache run under first_use_abort_after_s, which is the abort limit unless --first-use-abort-after gave them one of their own",
         "max_context": args.max_context,
         "measured": args.measured,
         "kv_store": if args.kv_fp8 { "fp8" } else { "f32" },
@@ -927,43 +958,46 @@ fn generate(
         return Ok(true);
     }
     // One untimed pass per program first: the first use of fresh pages and
-    // of new kernels can take long on some drivers without long device work,
-    // so it runs under a generous abort limit.
+    // of new kernels can take long on some drivers without long device work.
+    // It runs under the limit of first uses the device was opened with; from
+    // here on the abort limit holds, also when a first use failed.
     {
-        let (budget, abort) = (vk.gpu().config().budget_s, vk.gpu().config().abort_s);
-        vk.set_submission_limits(budget, abort.max(FIRST_USE_ABORT_S));
         let t = Instant::now();
-        vk.open(9)?;
-        let toks = random_tokens(3, 9, desc.vocab);
-        vk.forward_draw(&chain(9, 0, &toks[..8], false), &options, &[])?;
-        vk.commit(&(0..8).collect::<Vec<_>>())?;
-        vk.forward_draw(
-            &chain(9, 8, &toks[8..], false),
-            &options,
-            &[Some(spec_at(9))],
-        )?;
-        vk.commit(&[0])?;
-        vk.close(9)?;
-        // The program of the prompt passes of the write path, if their row
-        // stage is neither of the two above.
-        let pass_rows = args.chunk.min(8);
-        if !(pass_rows == 8 || pass_rows == 1) {
+        let first = (|| -> Result<(), Stop> {
             vk.open(9)?;
-            let toks = random_tokens(5, pass_rows, desc.vocab);
-            vk.forward_draw(&chain(9, 0, &toks, false), &options, &[])?;
-            vk.commit(&(0..pass_rows as u32).collect::<Vec<_>>())?;
+            let toks = random_tokens(3, 9, desc.vocab);
+            vk.forward_draw(&chain(9, 0, &toks[..8], false), &options, &[])?;
+            vk.commit(&(0..8).collect::<Vec<_>>())?;
+            vk.forward_draw(
+                &chain(9, 8, &toks[8..], false),
+                &options,
+                &[Some(spec_at(9))],
+            )?;
+            vk.commit(&[0])?;
             vk.close(9)?;
-        }
-        // The kernels of the prefill path too (one short chunk).
-        let rows = vk.prefill_threshold() as usize;
-        if rows > 0 && !args.kv_fp8 && rows <= args.max_context as usize {
-            vk.open(9)?;
-            let toks = random_tokens(4, rows, desc.vocab);
-            vk.forward_draw(&chain(9, 0, &toks, false), &options, &[])?;
-            vk.commit(&[])?;
-            vk.close(9)?;
-        }
-        vk.set_submission_limits(budget, abort);
+            // The program of the prompt passes of the write path, if their row
+            // stage is neither of the two above.
+            let pass_rows = args.chunk.min(8);
+            if !(pass_rows == 8 || pass_rows == 1) {
+                vk.open(9)?;
+                let toks = random_tokens(5, pass_rows, desc.vocab);
+                vk.forward_draw(&chain(9, 0, &toks, false), &options, &[])?;
+                vk.commit(&(0..pass_rows as u32).collect::<Vec<_>>())?;
+                vk.close(9)?;
+            }
+            // The kernels of the prefill path too (one short chunk).
+            let rows = vk.prefill_threshold() as usize;
+            if rows > 0 && !args.kv_fp8 && rows <= args.max_context as usize {
+                vk.open(9)?;
+                let toks = random_tokens(4, rows, desc.vocab);
+                vk.forward_draw(&chain(9, 0, &toks, false), &options, &[])?;
+                vk.commit(&[])?;
+                vk.close(9)?;
+            }
+            Ok(())
+        })();
+        vk.set_submission_limits(args.budget, args.abort_s());
+        first?;
         report["first_use_seconds"] = json!(t.elapsed().as_secs_f64());
     }
 
@@ -1236,24 +1270,23 @@ fn walk_only(v: &Value) -> Value {
 }
 
 /// One untimed pass of the prompt-pass program of `a` (row stage of
-/// `--chunk`) under the first-use abort limit.
+/// `--chunk`) under the abort limit of first uses.
 fn first_use(a: &Args, vk: &mut VkBackend) -> Result<(), Stop> {
     let desc = vk.desc().clone();
     let options = PassOptions {
         mtp_context: a.mtp && desc.mtp.is_some(),
     };
-    let (budget, abort) = (vk.gpu().config().budget_s, vk.gpu().config().abort_s);
-    vk.set_submission_limits(budget, abort.max(FIRST_USE_ABORT_S));
-    let rows = a.chunk.min(8);
-    vk.open(9)?;
-    let toks = random_tokens(5, rows, desc.vocab);
-    let r = vk
-        .forward_draw(&chain(9, 0, &toks, false), &options, &[])
-        .and_then(|_| vk.commit(&(0..rows as u32).collect::<Vec<_>>()));
-    vk.close(9)?;
-    vk.set_submission_limits(budget, abort);
-    r?;
-    Ok(())
+    under_first_use(a, vk, |vk| {
+        let rows = a.chunk.min(8);
+        vk.open(9)?;
+        let toks = random_tokens(5, rows, desc.vocab);
+        let r = vk
+            .forward_draw(&chain(9, 0, &toks, false), &options, &[])
+            .and_then(|_| vk.commit(&(0..rows as u32).collect::<Vec<_>>()));
+        vk.close(9)?;
+        r?;
+        Ok(())
+    })
 }
 
 /// The timed run of `args` on conversation 1 (closed after): the prompt and
@@ -1308,10 +1341,14 @@ fn timed(
         )));
     }
     // Run A: the timed run. Its first pass (a fresh conversation) runs like
-    // a cold start, under the first-use abort limit.
+    // a cold start, under the abort limit of first uses; the limits are set
+    // back after it, and on every way out before it.
     let (budget_s, abort_s) = vk.submission_limits();
-    vk.set_submission_limits(budget_s, abort_s.max(FIRST_USE_ABORT_S));
-    vk.open(1)?;
+    vk.set_submission_limits(budget_s, abort_s.max(args.first_use_abort_s()));
+    if let Err(e) = vk.open(1) {
+        vk.set_submission_limits(budget_s, abort_s);
+        return Err(e.into());
+    }
     let t = Instant::now();
     let mut prompt_passes = Vec::new();
     let mut first = None;
@@ -1321,6 +1358,7 @@ fn timed(
     let n_chunks = prompt.len().div_ceil(args.chunk);
     for (i, part) in prompt.chunks(args.chunk).enumerate() {
         if over(&started) {
+            vk.set_submission_limits(budget_s, abort_s);
             return Err(Stop::Time);
         }
         let start = i * args.chunk;
@@ -1330,10 +1368,11 @@ fn timed(
         if last && args.generate > 0 {
             draws[part.len() - 1] = Some(spec_at((start + part.len()) as u64));
         }
-        let (out, drawn) = vk.forward_draw(&rows, &options, &draws)?;
+        let passed = vk.forward_draw(&rows, &options, &draws);
         if i == 0 {
             vk.set_submission_limits(budget_s, abort_s);
         }
+        let (out, drawn) = passed?;
         if args.hash_logits {
             for r in 0..part.len() {
                 for x in out.logits(r).unwrap_or_default() {
