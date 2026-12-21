@@ -550,6 +550,11 @@ pub struct Prefill {
     /// norms of its indexer in the parameters (`None`: no MTP block, or
     /// one whose attention differs in shape from the trunk's).
     mtp: Option<(u32, u32)>,
+    /// What the device measured over the life of this prefill path
+    /// ([`adapt::History`]).
+    history: std::sync::Mutex<adapt::History>,
+    /// The rates the path started with (before any calibration).
+    start_cost: PfCost,
 }
 
 fn region_err(what: &str) -> Error {
@@ -808,6 +813,8 @@ impl Prefill {
                 d,
                 mtp,
                 route_shape: (es.latent, es.hidden),
+                history: std::sync::Mutex::new(adapt::History::default()),
+                start_cost: opts.cost,
             })
         })();
         if result.is_err() {
@@ -816,6 +823,14 @@ impl Prefill {
             }
         }
         result
+    }
+
+    /// Forgets everything learned: the start rates again and an empty
+    /// [`adapt::History`]. For after the first use of the kernels, whose
+    /// times (translation, fresh pages) say nothing about later runs.
+    pub fn reset_learning(&mut self) {
+        self.opts.cost = self.start_cost;
+        *self.history.get_mut().unwrap_or_else(|e| e.into_inner()) = adapt::History::default();
     }
 
     /// The options.
@@ -1004,6 +1019,10 @@ impl Prefill {
         c.flops_per_s /= f;
         c.bytes_per_s /= f;
         c.gdp_row_s *= f;
+        self.history
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .calibrated(f);
         f
     }
 
@@ -1268,7 +1287,13 @@ impl Prefill {
             }
             // With re-planning, the first plan cuts at a quarter of the budget:
             // its first submissions run before any measurement of this chunk.
-            let budget = self.budget(gpu) * if o.adapt { 0.25 } else { 1.0 };
+            // No more than fits the hard cap at the slowest measured rates
+            // ([`Prefill::first_cut`]).
+            let budget = if o.adapt {
+                self.first_cut(gpu)
+            } else {
+                self.budget(gpu)
+            };
             let planned = plan(&groups, rows, budget, o.cost.seconds_per_dispatch)?;
             report.longest_estimate_s = planned.iter().map(|p| p.est_s).fold(0.0, f64::max);
             report.estimates = planned.iter().map(|p| p.est_s).collect();
@@ -1331,6 +1356,7 @@ impl Prefill {
         model: &DeviceModel,
         run: ChunkRun,
     ) -> Result<ChunkReport> {
+        self.learn_ran(&run);
         let ChunkRun {
             rec,
             mut report,
@@ -1379,6 +1405,11 @@ impl Prefill {
     /// Drops a chunk that will not be finished (its programs); the caller
     /// takes its rows back from the stores.
     pub fn abort_chunk(&self, gpu: &mut Gpu, run: ChunkRun) {
+        // What ran of the aborted chunk counts as much as a finished one.
+        self.learn_ran(&run);
+        if let Ok(mut h) = self.history.lock() {
+            h.aborts += 1;
+        }
         run.rec.free(gpu);
     }
 

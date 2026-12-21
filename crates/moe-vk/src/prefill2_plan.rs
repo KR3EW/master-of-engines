@@ -326,7 +326,203 @@ pub fn scaled(p: &Planned, scales: &Scales, hard: f64, dispatch_s: f64) -> Plann
     q
 }
 
+/// Safety share of the abort limit: no submission may hold more work than
+/// fits into this share of the device's abort limit at the slowest rate ever
+/// measured for its kernels ([`History`]).
+pub const ABORT_SHARE: f64 = 0.5;
+
+/// What the device measured over the whole life of a prefill path, chunk
+/// after chunk and also from chunks that were aborted: per kernel
+/// (pipeline) the slowest ratio of measured to estimated time of any weighty
+/// submission it ran in. Ratios are kept in units of the start rates, so
+/// that [`Prefill::calibrate`] moving the rates does not change them.
+///
+/// The hard rule of the planner rests on it: a submission is cut and packed
+/// so that its estimate times the slowest ratio of each of its kernels stays
+/// below [`ABORT_SHARE`] of the abort limit. This holds however wrong the
+/// learned rates are, as long as the device is not slower than it ever was.
+#[derive(Debug, Clone, PartialEq)]
+pub struct History {
+    /// Slowest ratio per pipeline, in units of the start rates.
+    pub per: HashMap<u32, f64>,
+    /// Slowest ratio over all kernels, in units of the start rates.
+    pub global: f64,
+    /// Product of the calibration factors so far: estimates now are the
+    /// estimates at the start rates times this.
+    pub calib: f64,
+    /// Chunks aborted so far.
+    pub aborts: u32,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        History {
+            per: HashMap::new(),
+            global: 0.0,
+            calib: 1.0,
+            aborts: 0,
+        }
+    }
+}
+
+impl History {
+    /// Learns from submissions that ran: planned submissions, their
+    /// estimates in the planner's units (unscaled) and measured seconds.
+    pub fn learn(&mut self, items: &[Planned], estimates: &[f64], seconds: &[f64]) {
+        let n = items.len().min(estimates.len()).min(seconds.len());
+        let top_e = estimates[..n].iter().copied().fold(0.0, f64::max);
+        let top_g = seconds[..n].iter().copied().fold(0.0, f64::max);
+        for i in 0..n {
+            let (e, g) = (estimates[i], seconds[i]);
+            // Weighty: not dominated by fixed costs.
+            if e <= 0.0 || g < 0.002 || (e < 0.25 * top_e && g < 0.25 * top_g) {
+                continue;
+            }
+            let r = g / e * self.calib;
+            self.global = self.global.max(r);
+            for st in &items[i].stages {
+                if let Stage::Work(w) | Stage::Indirect { work: w, .. } = st {
+                    let v = self.per.entry(w.pipeline.0).or_insert(0.0);
+                    *v = v.max(r);
+                }
+            }
+        }
+    }
+
+    /// Notes a calibration of the rates by `factor` ([`Prefill::calibrate`]).
+    pub fn calibrated(&mut self, factor: f64) {
+        if factor.is_finite() && factor > 0.0 {
+            self.calib *= factor;
+        }
+    }
+
+    /// The slowest ratio of a stage in the planner's current units: that of
+    /// its kernel, else the slowest of all (never below 1 for a kernel not
+    /// measured yet: it is not assumed faster than its estimate).
+    pub fn worst(&self, stage: &Stage) -> f64 {
+        let global = (self.global / self.calib).max(1.0);
+        match stage {
+            Stage::Work(w) | Stage::Indirect { work: w, .. } => self
+                .per
+                .get(&w.pipeline.0)
+                .map_or(global, |r| (r / self.calib).max(1e-3)),
+            _ => global,
+        }
+    }
+
+    /// The slowest ratio over all kernels in current units, at least 1.
+    pub fn worst_any(&self) -> f64 {
+        let per = self.per.values().copied().fold(0.0, f64::max);
+        (self.global.max(per) / self.calib).max(1.0)
+    }
+}
+
+/// Splits packed submissions further where the hard rule needs it: stages
+/// join only while the sum of their estimates times their slowest ratio
+/// stays below `cap` seconds. A single stage above it stays alone (it was
+/// cut to the budget by the first plan; see `Prefill::first_cut`).
+pub fn hard_split(
+    planned: Vec<Planned>,
+    hist: &History,
+    cap: f64,
+    dispatch_s: f64,
+) -> Vec<Planned> {
+    let mut out: Vec<Planned> = Vec::new();
+    for p in planned {
+        let ests = stage_estimates(&p, dispatch_s);
+        let worst: f64 = p
+            .stages
+            .iter()
+            .zip(&ests)
+            .map(|(s, e)| e * hist.worst(s))
+            .sum();
+        if worst <= cap || p.stages.len() <= 1 {
+            out.push(p);
+            continue;
+        }
+        let label = p.label.clone();
+        let mut cur = Planned {
+            label: label.clone(),
+            stages: Vec::new(),
+            live: Vec::new(),
+            est_s: 0.0,
+        };
+        let mut cur_worst = 0.0;
+        for ((stage, live), est) in p.stages.into_iter().zip(p.live).zip(ests) {
+            let w = est * hist.worst(&stage);
+            if !cur.stages.is_empty() && cur_worst + w > cap {
+                out.push(std::mem::replace(
+                    &mut cur,
+                    Planned {
+                        label: label.clone(),
+                        stages: Vec::new(),
+                        live: Vec::new(),
+                        est_s: 0.0,
+                    },
+                ));
+                cur_worst = 0.0;
+            }
+            let mut stage = stage;
+            let idx = cur.stages.len();
+            if let Stage::Work(w) | Stage::Indirect { work: w, .. } = &mut stage {
+                w.count_source = idx;
+            }
+            cur.stages.push(stage);
+            cur.live.push(live);
+            cur.est_s += est;
+            cur_worst += w;
+        }
+        if !cur.stages.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// The budget the first plan of a chunk cuts with: a quarter of the planning
+/// budget, and no more than fits `cap` at the slowest ratio measured so far.
+pub fn first_cut_budget(budget: f64, cap: f64, hist: &History) -> f64 {
+    (0.25 * budget).min(cap / hist.worst_any())
+}
+
 impl Prefill {
+    /// The hard cap per submission in seconds at the slowest measured rates:
+    /// [`ABORT_SHARE`] of the device's abort limit.
+    pub(super) fn hard_cap(&self, gpu: &Gpu) -> f64 {
+        ABORT_SHARE * gpu.config().abort_s
+    }
+
+    /// The budget the first plan of a chunk cuts its pieces with: a quarter
+    /// of the planning budget (no submission of the chunk has been measured
+    /// yet: the same caution for every chunk, after an abort too), and no
+    /// more than fits the hard cap at the slowest ratio measured so far.
+    pub(super) fn first_cut(&self, gpu: &Gpu) -> f64 {
+        first_cut_budget(self.budget(gpu), self.hard_cap(gpu), &self.history())
+    }
+
+    /// A copy of what the device measured so far.
+    pub fn history(&self) -> History {
+        self.history
+            .lock()
+            .map_or_else(|e| e.into_inner().clone(), |h| h.clone())
+    }
+
+    /// Learns from the submissions of a chunk that ran since the last
+    /// window (also when the chunk is aborted or finished).
+    pub(super) fn learn_ran(&self, run: &ChunkRun) {
+        let done = run.item_s.len().min(run.report.estimates.len());
+        let window = run.next.min(run.rec.planned.len()).min(done);
+        if window == 0 {
+            return;
+        }
+        let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        h.learn(
+            &run.rec.planned[..window],
+            &run.report.estimates[done - window..done],
+            &run.item_s[done - window..done],
+        );
+    }
+
     /// The hard limit per submission.
     fn hard_limit(&self, gpu: &Gpu) -> f64 {
         self.opts.budget_s.unwrap_or(gpu.config().budget_s)
@@ -390,7 +586,8 @@ impl Prefill {
             } else {
                 Vec::new()
             };
-            let now = now
+            let hist = self.history();
+            let now = hard_split(now, &hist, self.hard_cap(gpu), o.cost.seconds_per_dispatch)
                 .iter()
                 .map(|p| scaled(p, &Scales::uniform(1.0), hard, o.cost.seconds_per_dispatch))
                 .collect();
@@ -426,8 +623,20 @@ impl Prefill {
         // window that just ran teaches the scales of its kernels.
         let done = run.item_s.len().min(run.report.estimates.len());
         let window = run.rec.planned.len().min(done);
+        // Ratios against the planner's (unscaled) estimates: the recorded
+        // submissions carry estimates already scaled by what was learned,
+        // and a ratio against those would pull every scale back towards 1.
+        let unscaled: Vec<Planned> = run.rec.planned[..window]
+            .iter()
+            .zip(&run.report.estimates[done - window..done])
+            .map(|(p, e)| Planned {
+                est_s: *e,
+                ..p.clone()
+            })
+            .collect();
         run.scales
-            .learn(&run.rec.planned[..window], &run.item_s[done - window..done]);
+            .learn(&unscaled, &run.item_s[done - window..done]);
+        self.learn_ran(run);
         run.scales.global = measured_scale(&run.report.estimates[..done], &run.item_s[..done])
             .or(run.scales.global);
         let mut pending = std::mem::take(&mut run.pending);
@@ -463,7 +672,14 @@ impl Prefill {
             0
         };
         let t = target(self.budget(gpu), self.hard_limit(gpu), total, left);
-        let mut packed = pack(pending, &run.scales, t, o.cost.seconds_per_dispatch);
+        let packed = pack(pending, &run.scales, t, o.cost.seconds_per_dispatch);
+        let hist = self.history();
+        let mut packed = hard_split(
+            packed,
+            &hist,
+            self.hard_cap(gpu),
+            o.cost.seconds_per_dispatch,
+        );
         let rest = if packed.len() > WINDOW {
             packed.split_off(WINDOW)
         } else {
@@ -527,6 +743,126 @@ mod tests {
                 est_s: est,
             })
             .collect()
+    }
+
+    fn kernel(pipeline: u32, units: u32, per: f64) -> Stage {
+        super::super::super::ops::work(
+            "k".into(),
+            PipelineId(pipeline),
+            [BufferId(0); crate::device::BINDINGS - 1],
+            [0; PC_WORDS],
+            1,
+            units,
+            per,
+            true,
+        )
+    }
+
+    fn one(stage: Stage, live: u32, est: f64) -> Planned {
+        Planned {
+            label: "p".into(),
+            stages: vec![stage],
+            live: vec![live],
+            est_s: est,
+        }
+    }
+
+    /// Seconds a planned submission takes on a device whose kernels are
+    /// `ratio(pipeline)` times slower than estimated.
+    fn device_s(p: &Planned, ratio: &dyn Fn(u32) -> f64) -> f64 {
+        p.stages
+            .iter()
+            .zip(stage_estimates(p, 0.0))
+            .map(|(s, e)| match s {
+                Stage::Work(w) => e * ratio(w.pipeline.0),
+                _ => e,
+            })
+            .sum()
+    }
+
+    /// The safety stop of the target measurement: rates learned too high for
+    /// one kind of work (one factor for all rates) and the first submission
+    /// of the next prompt cut at a quarter of the budget only. An aborted
+    /// chunk that already ran that kernel now teaches the history, and the
+    /// first cut of the next chunk keeps it below the hard cap.
+    #[test]
+    fn an_aborted_chunk_teaches_the_first_cut_of_the_next() {
+        let slow = |p: u32| if p == 7 { 16.0 } else { 1.0 };
+        let (budget, abort) = (0.2 * 0.5, 0.3);
+        let cap = ABORT_SHARE * abort;
+        // Without history: a quarter of the budget, 16 times slower.
+        let old = first_cut_budget(budget, cap, &History::default());
+        assert!((old - 0.025).abs() < 1e-12);
+        assert!(old * slow(7) > abort, "the old cut would be a safety stop");
+        // The aborted chunk ran three submissions with that kernel.
+        let ran: Vec<Planned> = (0..3)
+            .map(|_| one(kernel(7, 10, 0.002), 10, 0.02))
+            .collect();
+        let seconds: Vec<f64> = ran.iter().map(|p| device_s(p, &slow)).collect();
+        let mut hist = History::default();
+        hist.learn(&ran, &[0.02; 3], &seconds);
+        hist.aborts += 1;
+        let cut = first_cut_budget(budget, cap, &hist);
+        assert!(cut * slow(7) <= cap + 1e-12, "{cut}");
+        // Other kernels are cut as finely (the cut is one budget for all).
+        assert!(cut <= old);
+    }
+
+    /// Packing joins submissions by the learned scales; a kernel the scales
+    /// believe fast (one window measured it fast, or not at all) can make a
+    /// packed submission far longer than the target. The hard split keeps
+    /// every submission below the cap at the slowest ratio ever measured.
+    #[test]
+    fn the_hard_split_holds_the_cap_whatever_the_scales_say() {
+        let ratio = |p: u32| if p == 9 { 6.0 } else { 0.125 };
+        let cap = ABORT_SHARE * 0.3;
+        let mut items = Vec::new();
+        for i in 0..40 {
+            if i % 5 == 0 {
+                items.push(one(kernel(9, 4, 0.005), 4, 0.02));
+            } else {
+                items.push(one(kernel(1, 4, 0.01), 4, 0.04));
+            }
+        }
+        // Learned: everything runs at an eighth of the estimate.
+        let packed = pack(items, &Scales::uniform(0.125), 0.2, 0.0);
+        let worst_packed = packed
+            .iter()
+            .map(|p| device_s(p, &ratio))
+            .fold(0.0, f64::max);
+        assert!(worst_packed > 0.3, "without the split: {worst_packed}");
+        // The history saw kernel 9 at its real speed once.
+        let mut hist = History::default();
+        let seen = vec![one(kernel(9, 4, 0.005), 4, 0.02)];
+        hist.learn(&seen, &[0.02], &[0.02 * 6.0]);
+        let seen = vec![one(kernel(1, 4, 0.01), 4, 0.04)];
+        hist.learn(&seen, &[0.04], &[0.04 * 0.125]);
+        let split = hard_split(packed, &hist, cap, 0.0);
+        let worst = split
+            .iter()
+            .map(|p| device_s(p, &ratio))
+            .fold(0.0, f64::max);
+        assert!(worst <= cap + 1e-12, "{worst}");
+        let stages: usize = split.iter().map(|q| q.stages.len()).sum();
+        assert_eq!(stages, 40);
+    }
+
+    /// Ratios are kept in units of the start rates: after the rates were
+    /// calibrated by a factor, a stored ratio counts that much less.
+    #[test]
+    fn the_history_follows_calibration() {
+        let mut hist = History::default();
+        let seen = vec![one(kernel(3, 4, 0.01), 4, 0.04)];
+        hist.learn(&seen, &[0.04], &[0.08]);
+        assert!((hist.worst(&kernel(3, 1, 0.0)) - 2.0).abs() < 1e-9);
+        hist.calibrated(2.0);
+        assert!((hist.worst(&kernel(3, 1, 0.0)) - 1.0).abs() < 1e-9);
+        // A kernel never measured is not assumed faster than its estimate.
+        assert!(hist.worst(&kernel(4, 1, 0.0)) >= 1.0);
+        // Submissions dominated by fixed costs teach nothing.
+        let mut h2 = History::default();
+        h2.learn(&seen, &[0.04], &[0.001]);
+        assert!(h2.per.is_empty());
     }
 
     #[test]

@@ -175,6 +175,10 @@ pub struct VkOptions {
     /// values and indexer keys of the rows (same bits). Tracing always computes the whole
     /// block.
     pub mtp_context_output: bool,
+    /// A file every finished chunk of the prefill path is appended to as one
+    /// JSON line: rows, base, the estimate and the measured time of every
+    /// submission, the calibration factor and the rates before and after.
+    pub prefill_trace: Option<PathBuf>,
 }
 
 impl Default for VkOptions {
@@ -208,6 +212,7 @@ impl Default for VkOptions {
             gpu_timestamps: false,
             gpu_times_file: None,
             mtp_context_output: false,
+            prefill_trace: None,
         }
     }
 }
@@ -654,6 +659,8 @@ pub struct VkBackend {
     /// The conversation a stepwise prefill is reading (see
     /// [`VkBackend::prefill_conversation`]); nothing else may touch it.
     prefill_busy: Option<ConversationId>,
+    /// Where every finished prefill chunk is described ([`VkOptions::prefill_trace`]).
+    prefill_trace: Option<std::fs::File>,
     /// The stepwise prefill in progress ([`Backend::prefill_step`]).
     stepping: Option<Box<prefill_glue::Stepping>>,
     /// Draft short lists by conversation ([`Backend::set_draft_shortlist`]).
@@ -950,6 +957,16 @@ impl VkBackend {
             }
             _ => None,
         };
+        let prefill_trace = match &opts.prefill_trace {
+            Some(path) => Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|e| Error::Io(format!("prefill trace {}: {e}", path.display())))?,
+            ),
+            None => None,
+        };
         Ok(VkBackend {
             gpu,
             kernels,
@@ -980,6 +997,7 @@ impl VkBackend {
             last: PassCounters::default(),
             prefill: None,
             prefill_busy: None,
+            prefill_trace,
             stepping: None,
             draft_lists: HashMap::new(),
             tuning,

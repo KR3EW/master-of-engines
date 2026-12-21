@@ -1339,3 +1339,27 @@ fn the_profiles_row_limit_holds() {
         assert!(largest <= 4, "{draft:?}: {:?}", stats.passes_by_rows);
     }
 }
+
+/// Three tasks on one long system text, as the agent tasks of the benchmark: the second
+/// reads from the last checkpoint the first left before the common end, and keeps a
+/// checkpoint where the two part; the third starts there and reads only its own task.
+#[test]
+fn tasks_on_one_system_text_reuse_it_up_to_where_they_part() {
+    let held = engine(Policy::Off);
+    let system = prompt(5, 700);
+    let task = |marker: u32| {
+        let mut p = system.clone();
+        p.push(marker);
+        p.extend(prompt(marker, 20));
+        p
+    };
+    let (_, first) = run(&held, request(&task(11), 4, SamplerParams::default(), 1));
+    assert_eq!(first.cached_tokens, 0);
+    let (_, second) = run(&held, request(&task(12), 4, SamplerParams::default(), 2));
+    assert!(
+        second.cached_tokens > 0 && second.cached_tokens < 700,
+        "{second:?}"
+    );
+    let (_, third) = run(&held, request(&task(13), 4, SamplerParams::default(), 3));
+    assert_eq!(third.cached_tokens, 700, "{third:?}");
+}

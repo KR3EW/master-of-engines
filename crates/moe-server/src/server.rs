@@ -58,6 +58,8 @@ struct Inner {
     slots: Arc<Semaphore>,
     queued: AtomicUsize,
     counter: AtomicU64,
+    /// Starts and ends of chat requests, to tell whether a request ran alone.
+    chat_events: AtomicU64,
     started: Instant,
     started_unix: u64,
     /// The warning about serving other machines without a key was written.
@@ -139,6 +141,7 @@ impl Server {
                 slots,
                 queued: AtomicUsize::new(0),
                 counter: AtomicU64::new(0),
+                chat_events: AtomicU64::new(0),
                 started: Instant::now(),
                 started_unix: unix_now().as_secs(),
                 warned_unauthenticated: std::sync::atomic::AtomicBool::new(false),
@@ -662,11 +665,19 @@ struct RequestLog {
     engine_generation: Option<Duration>,
     ignored: Vec<String>,
     adjusted: Vec<String>,
+    /// The engine's counters when the request came in.
+    engine_before: Option<serde_json::Value>,
+    /// `chat_events` after the start of this request.
+    events_at_start: u64,
+    /// The message of an engine error (the engine's own text, never request content).
+    engine_error: Option<String>,
 }
 
 impl RequestLog {
     fn new(inner: Arc<Inner>, id: String) -> Self {
         inner.stats.chat_requests.fetch_add(1, Ordering::Relaxed);
+        let engine_before = inner.engine.stats();
+        let events_at_start = inner.chat_events.fetch_add(1, Ordering::SeqCst) + 1;
         RequestLog {
             inner,
             id,
@@ -688,11 +699,17 @@ impl RequestLog {
             engine_generation: None,
             ignored: Vec::new(),
             adjusted: Vec::new(),
+            engine_before,
+            events_at_start,
+            engine_error: None,
         }
     }
 
     fn fail(&mut self, error: &ApiError) {
         self.status = error.status;
+        if error.code == "engine_error" {
+            self.engine_error = Some(error.message.chars().take(300).collect());
+        }
         self.end = match error.status {
             429 | 503 => "busy",
             400..=499 => "rejected",
@@ -732,6 +749,14 @@ impl Drop for RequestLog {
             self.first_token
                 .map(|first| total.saturating_sub(first + self.queue))
         });
+        // Counters of the engine over this request; they belong to this request alone when no
+        // other chat request started or ended in between.
+        let alone = self.inner.chat_events.fetch_add(1, Ordering::SeqCst) == self.events_at_start;
+        let engine_delta = self
+            .engine_before
+            .as_ref()
+            .zip(self.inner.engine.stats())
+            .and_then(|(before, after)| counter_delta(before, &after));
         let rate = generation
             .filter(|time| !time.is_zero() && self.completion_tokens > 0)
             .map(|time| {
@@ -759,7 +784,78 @@ impl Drop for RequestLog {
             "tok_s": rate,
             "ignored": self.ignored,
             "adjusted": self.adjusted,
+            "error": self.engine_error,
+            "alone": alone,
+            "engine_delta": engine_delta,
         }));
+    }
+}
+
+/// Fields of the engine's counters that are levels, ratios or extremes rather than sums: their
+/// difference over a request means nothing, so [`counter_delta`] leaves them out.
+const NOT_COUNTERS: &[&str] = &[
+    "active",
+    "queued",
+    "running",
+    "held_conversations",
+    "held_tokens",
+    "held_bytes",
+    "max_held_bytes",
+    "chunk",
+    "acceptance",
+    "tokens_per_s",
+    "mean_s",
+    "max_s",
+    "last_s",
+    "longest_step_s",
+    "mtp_mean_confidence",
+    "last_seed",
+];
+
+/// The change of every numeric counter between two snapshots of the engine's counters, with
+/// the shape of the snapshot; unchanged counters, texts, flags and the fields named in
+/// [`NOT_COUNTERS`] are left out. Lists (such as the draft sources) are compared element by
+/// element. `None` if nothing changed or a snapshot is missing.
+fn counter_delta(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    match (before, after) {
+        (Value::Number(a), Value::Number(b)) => {
+            if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
+                (a != b).then(|| json!(b - a))
+            } else {
+                let change = ((b.as_f64()? - a.as_f64()?) * 1e6).round() / 1e6;
+                (change.abs() > 0.0).then(|| json!(change))
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let map: serde_json::Map<String, Value> = b
+                .iter()
+                .filter(|(key, _)| !NOT_COUNTERS.contains(&key.as_str()))
+                .filter_map(|(key, after)| {
+                    let before = a.get(key)?;
+                    counter_delta(before, after).map(|d| (key.clone(), d))
+                })
+                .collect();
+            (!map.is_empty()).then_some(Value::Object(map))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            let list: Vec<Value> = b
+                .iter()
+                .enumerate()
+                .map(|(i, after)| {
+                    a.get(i)
+                        .and_then(|before| counter_delta(before, after))
+                        .unwrap_or(Value::Null)
+                })
+                .collect();
+            list.iter()
+                .any(|v| !v.is_null())
+                .then_some(Value::Array(list))
+        }
+        _ => None,
     }
 }
 
@@ -1703,6 +1799,22 @@ async fn chat_inner(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn counter_delta_keeps_only_changed_counters() {
+        let before = json!({"passes": 3, "rows": 5, "name": "x", "seconds": 1.5, "held_tokens": 10,
+            "cache": {"hits": 1, "forks": 0}, "flag": true,
+            "sources": [{"rows": 2, "accepted": 1, "acceptance": 0.5}]});
+        let after = json!({"passes": 7, "rows": 5, "name": "y", "seconds": 2.0, "held_tokens": 30,
+            "cache": {"hits": 1, "forks": 1}, "flag": false,
+            "sources": [{"rows": 6, "accepted": 1, "acceptance": 0.17}]});
+        assert_eq!(
+            counter_delta(&before, &after),
+            Some(json!({"passes": 4, "seconds": 0.5, "cache": {"forks": 1},
+                "sources": [{"rows": 4}]}))
+        );
+        assert_eq!(counter_delta(&before, &before), None);
+    }
     use super::*;
 
     /// Runs `text` through the filter in pieces of `step` bytes (moved to
