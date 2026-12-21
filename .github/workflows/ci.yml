@@ -200,14 +200,17 @@ jobs:
   #
   # lavapipe allows buffers of 128 MiB. Tests with small shapes ask the device for what
   # they use (64 MiB); tests with the shapes of a real model ask for 256 MiB and skip
-  # themselves here, and only those are allowed to (ALLOW_SKIP names them). A software
+  # themselves here, and only those are allowed to (ALLOW_SKIP names them, as well as the
+  # test that needs the synthetic checkpoint in the real widths, MOE_NANO_SYNTH_DIR, which
+  # is too large for CI). A software
   # device needs far longer per submission than a GPU, so the abort limit per submission
   # of the tests is raised for this job only (MOE_VK_TEST_ABORT_S, read by the tests).
   #
-  # Two parts run side by side, split by the name of the test file: the kernel variants of
-  # the device searches (tests/variant*.rs) and everything else (the unit tests and all
-  # other test files). Together they cover every test target; a new test file lands in one
-  # of them by its name.
+  # Four parts run side by side, split by the first letter of the test file: the kernel
+  # variants of the device searches (tests/v*.rs), the kernel choice (tests/k*.rs), the
+  # prefill path (tests/p*.rs) and everything else (the unit tests and all other test
+  # files). Together they cover every test target; a new test file lands in one of them by
+  # its name.
   vulkan:
     name: vulkan on lavapipe (${{ matrix.part }})
     runs-on: ubuntu-latest
@@ -215,7 +218,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [backend, variants]
+        part: [backend, choice, prefill, variants]
     permissions:
       contents: read
     steps:
@@ -254,10 +257,13 @@ jobs:
           PART: ${{ matrix.part }}
           MOE_VK_TEST_ABORT_S: "120"
           FORBID: "^SKIP "
-          ALLOW_SKIP: "^SKIP nano_shape_prefill_equals_the_write_path: no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)$"
+          ALLOW_MISSING: MOE_NANO_SYNTH_DIR
+          ALLOW_SKIP: "^SKIP (nano_shape_prefill_equals_the_write_path: no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)|slices_of_128_match_the_twin_in_the_real_widths: MOE_NANO_SYNTH_DIR is not set)$"
         run: |
           case "$PART" in
-            backend) targets=(--lib --test '[!v]*') ;;
+            backend) targets=(--lib --test '[!kpv]*') ;;
+            choice) targets=(--test 'k*') ;;
+            prefill) targets=(--test 'p*') ;;
             variants) targets=(--test 'v*') ;;
             *) echo "unknown part $PART" >&2; exit 2 ;;
           esac
