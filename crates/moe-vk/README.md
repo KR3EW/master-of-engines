@@ -9,16 +9,17 @@ The scalar twins of the kernels (the same operations in the same order on
 the CPU) and the deterministic elementary functions live in the crate
 `moe-twin`, which depends on nothing but `std`.
 
-Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
-(lavapipe) and on MoltenVK. Kernels that use subgroup operations state what
-they need, and a device that lacks it runs the standard kernels with the same
-bits.
+Only core Vulkan 1.2 is used by default. The crate runs on RADV, on software
+Vulkan (lavapipe) and on MoltenVK. Kernels that use subgroup operations state
+what they need, and a device that lacks it runs the standard kernels with the
+same bits; the rounding class `device-f16` of the prefill path is a choice
+that needs `VK_KHR_cooperative_matrix`.
 
 ## Layout
 
 | Module | Content |
 |---|---|
-| `device` | device selection, capability check list, buffers, pipelines, pipeline cache, replay of recorded sequences with wall-clock timing |
+| `device` | device selection, capability check list, buffers, pipelines, pipeline cache, replay of recorded sequences with wall-clock timing; a device opened for a walk over a kernel cache, which compiles kernels and runs none (`CacheWalk`); the upper bound of the abort limit (`AbortBound`) |
 | `arena` | layout plan for buffers below 4 GiB (a tensor may span buffers, cut between whole units), upload modes |
 | `seq` | planning: stages are cut into chunks and packed into submissions below the time budget; dispatches take their counts from a control buffer |
 | `kernelgen` | GLSL kernels assembled from format decoders, product skeletons and plan parameters; one key per kernel |
@@ -47,6 +48,7 @@ bits.
 | `requires` | what a kernel variant needs from the device, as data (smallest subgroup, subgroup operations, workgroup memory), and the same read back from a kernel's source; a choice the device cannot honour is an error when it was asked for and falls back to the standard kernels when it came from a built-in profile |
 | `guard` | the kernel of the submission guard: every submission ends with a word the host checks after the fence (`DeviceConfig::submission_guard`, on by default) |
 | `acceptance` | the rule that judges a run against the scalar reference (`vk_generate --compare-ref`) |
+| `pvariant` | kernel variants of the prefill path and their search on a device |
 
 ## Rules built in
 
@@ -132,7 +134,9 @@ final read, MTP rows (pair of norms, linear, attention keys)
 
 Every expert chosen in a chunk is read once per chunk. A planner cuts a
 chunk into submissions below the time budget (along tiles or rows) and
-follows the measured times. Through the backend interface
+follows the measured times; no submission gets more work than fits half the
+abort limit at the slowest rate measured for its kernels. Through the
+backend interface
 (`prefill_begin`, `prefill_step`, `prefill_abort`) a prompt is read one step
 at a time: recording a chunk is one step, every submission another, and the
 caller runs write passes of other conversations in between (one prompt at a
@@ -141,8 +145,10 @@ path). Checkpoints at the lengths the caller names come out as soon as their
 chunk is done; an aborted prefill keeps the state of the last one. The
 prompt is committed at its end. `VkBackend::prefill_conversation` does the
 same with a hook. A second kernel family with cooperative
-matrices (FP16 inputs, FP32 sums) is translated and checked, but not used:
-it computes with a different rounding.
+matrices (FP16 inputs, FP32 sums) is a choice
+(`PrefillOptions::rounding`, `--prefill-rounding device-f16`), never the
+default: it computes with a different rounding, so a prompt read with it
+does not have the bits of the write path.
 
 ## Dense trunk
 
@@ -189,11 +195,13 @@ log-probabilities need the logit rows on the host.
 Draft tokens of the MTP block can come from a short list per conversation
 (`Backend::set_draft_shortlist`, up to 4,096 tokens): the head then reads
 only the rows of the listed tokens of the output matrix. The verification
-does not change, so the output is the same with and without the list. The
-list is off by default (`VkOptions::draft_shortlist`): without a list of
-frequent tokens it holds only the tokens of the conversation, and drafts
-drawn from it are accepted far less often, which costs more than the smaller
-head saves.
+does not change, so the output is the same with and without the list. In
+the library the list is off by default (`VkOptions::draft_shortlist`):
+without a list of frequent tokens it holds only the tokens of the
+conversation, and drafts drawn from it are accepted far less often, which
+costs more than the smaller head saves. `moe generate` and `moe serve` bring
+a list of frequent tokens and switch the short list on for the packed tiers
+(`--draft-shortlist on|off|auto`).
 
 With a precision recipe, the packed dense weights can come from a cache file
 of `moe-pack` instead of being packed while loading
@@ -222,7 +230,41 @@ the public tiny checkpoint.
 
 Environment: `MOE_VULKAN_LIB` (path of the loader library), `MOE_VK_DEVICE`
 (device index), `GLSLC` (compiler program), `MOE_VK_CACHE_DIR` (SPIR-V cache
-used by the tests; a filled cache replaces the compiler).
+used by the tests; a filled cache replaces the compiler), `MOE_VK_MAX_ABORT_S`
+(an upper bound in seconds of the abort limit per submission, for a shared
+device whose owner allows only short submissions: every device is opened
+under it and no later change of the limit goes above it, also not the raises
+for an upload or a first use; it only ever tightens, and a value that is not
+a positive number is an error).
+
+## Filling and checking a kernel cache
+
+A machine without a shader compiler needs every kernel of its configuration
+in the kernel cache. A walk goes through the programs of a configuration the
+way a run does, looks every kernel up in the cache and, where a compiler is
+there, compiles what is missing into it. It runs no kernel: a device opened
+for a walk (`DeviceConfig::cache_walk`) refuses every run, the backend on it
+skips its submissions, and everything it hands out is void. The tools write
+no results of a walk, only the list of kernels.
+
+```sh
+# Fill: the cache of this machine's device, for the runs of a list.
+moe batch --model /path/to/model --runs runs.json --out walk.jsonl \
+    --kernel-cache /path/to/cache --kernel-cache-for this
+# For another device (the backend reports its identity and so makes its
+# choices of kernels, plans and tiles); the same for vk_generate.
+cargo run --release -p moe-vk --example vk_generate -- /path/to/model \
+    --runs runs.json --out walk.jsonl --cache-dir /path/to/cache \
+    --kernel-cache-for radeon-8060s-radv
+# Check: the same command without a compiler (GLSLC=/nonexistent) lists the
+# kernels the cache lacks and fails if there are any.
+```
+
+The walk finds the kernels of the steps it is given: the runs should be
+those of the configuration (the same tier, context, kernel tuning and
+options, prompts of the lengths in use). What the choice of a kernel depends
+on beyond the identity a walk reports (name, driver, subgroup size and
+operations, workgroup memory) is taken from the machine the walk runs on.
 
 ## Self test and short measurement on a device
 
