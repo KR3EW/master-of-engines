@@ -207,11 +207,15 @@ jobs:
   # the abort limit per submission of the tests is raised for this job only
   # (MOE_VK_TEST_ABORT_S, read by the tests).
   #
-  # Five parts run side by side, split by the name of the test file: the kernel variants
-  # of the device searches (tests/v*.rs), the kernel choice (tests/k*.rs), the prefill
-  # path (tests/p*.rs), the backend end to end (tests/backend_*.rs) and the kernels (the
+  # Seven parts run side by side, split by the name of the test file: the kernel variants
+  # of the device searches in two parts (the trunk: tests/variant3*.rs and variant4*.rs;
+  # the experts: every other tests/v*.rs), the kernel choice and the walk over a kernel
+  # cache (tests/k*.rs), the kernels of the prefill path against their twins
+  # (tests/prefill_gdp*.rs, prefill_f16*.rs, pvariant*.rs), the prefill path itself (every
+  # other tests/p*.rs), the backend end to end (tests/backend_*.rs) and the kernels (the
   # unit tests and all other test files). Every test file belongs to exactly one part; a
-  # new one lands in a part by its name.
+  # new one lands in a part by its name. The parts are cut so that none comes near the
+  # time limit of the job on a slow runner.
   vulkan:
     name: vulkan on lavapipe (${{ matrix.part }})
     runs-on: ubuntu-latest
@@ -219,7 +223,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [backend, choice, kernels, prefill, variants]
+        part: [backend, choice, kernels, prefill, prefill-kernels, variants-expert, variants-trunk]
     permissions:
       contents: read
     steps:
@@ -251,15 +255,16 @@ jobs:
           echo "MOE_TINY_MODEL_DIR=$HOME/.cache/moe-tiny-model" >> "$GITHUB_ENV"
 
       # Without a device or without glslc the tests of moe-vk print a line that starts
-      # with SKIP and pass. Here both are installed, so such a line is an error, except
-      # for the tests that need buffers of a real model.
+      # with SKIP (followed by the name of the test, or by a colon) and pass. Here both
+      # are installed, so such a line is an error, except for the tests that need buffers
+      # of a real model.
       - name: cargo test -p moe-vk
         env:
           PART: ${{ matrix.part }}
           MOE_VK_TEST_ABORT_S: "120"
-          FORBID: "^SKIP "
+          FORBID: "^SKIP[ :]"
           ALLOW_MISSING: MOE_NANO_SYNTH_DIR
-          ALLOW_SKIP: "^SKIP (nano_shape_prefill_equals_the_write_path: no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)|slices_of_128_match_the_twin_in_the_real_widths: MOE_NANO_SYNTH_DIR is not set)$"
+          ALLOW_SKIP: "^SKIP ((nano_shape_prefill_equals_the_write_path|nano_shape_g_slice_128_prefill_equals_the_write_path|a_chunk_of_2048_runs_in_a_few_dozen_submissions): no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)|slices_of_128_match_the_twin_in_the_real_widths: MOE_NANO_SYNTH_DIR is not set)$"
         run: |
           targets=()
           if [ "$PART" = kernels ]; then
@@ -268,8 +273,10 @@ jobs:
           for file in crates/moe-vk/tests/*.rs; do
             name="$(basename "$file" .rs)"
             case "$name" in
-              v*) part=variants ;;
+              variant3* | variant4*) part=variants-trunk ;;
+              v*) part=variants-expert ;;
               k*) part=choice ;;
+              prefill_gdp* | prefill_f16* | pvariant*) part=prefill-kernels ;;
               p*) part=prefill ;;
               backend_*) part=backend ;;
               *) part=kernels ;;
