@@ -33,6 +33,7 @@ pub mod error;
 pub mod expert;
 pub mod ffn;
 pub mod gdp;
+pub mod guard;
 pub mod hazard;
 pub mod head;
 pub mod indexer;

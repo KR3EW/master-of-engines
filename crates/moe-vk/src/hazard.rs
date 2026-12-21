@@ -29,7 +29,9 @@
 //! is reported.
 //!
 //! Every recorded sequence counts from its start: a sequence is replayed
-//! only after the previous one has finished (its fences were waited for).
+//! only after the previous one has finished (its fences were waited for),
+//! and [`crate::device::Gpu::record`] puts a barrier in front of every
+//! submission, which makes those writes visible to it.
 //! Inside a sequence, submissions count as one stream (a batched replay
 //! submits them back to back), unless the caller waits after each one
 //! ([`Checker::submission_waited`]).

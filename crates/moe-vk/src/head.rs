@@ -1385,9 +1385,15 @@ impl Head {
 
     /// The stages of the full method (exact logits of every row, then the
     /// draw), with local count sources `0..sources`, for a program that
-    /// runs the head behind other stages; see [`Head::pass_counts`].
+    /// runs the head behind other stages; see [`Head::pass_counts`]. The
+    /// first stage waits for everything before it (the head reads the rows
+    /// the stages in front of it wrote).
     pub fn pass_stages(&self) -> (Vec<Stage>, usize) {
-        (self.full_stages.clone(), self.sources)
+        let mut stages = self.full_stages.clone();
+        if let Some(Stage::Work(w)) = stages.first_mut() {
+            w.barrier_before = true;
+        }
+        (stages, self.sources)
     }
 
     /// Live units per local source for a pass of [`Head::pass_stages`]:

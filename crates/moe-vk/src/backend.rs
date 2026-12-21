@@ -1424,9 +1424,6 @@ impl VkBackend {
                             if let Stage::Work(wk) = s {
                                 wk.count_source += base;
                                 wk.weight_bytes_per_unit = 0;
-                                if wk.label == "head-logits" {
-                                    wk.barrier_before = true;
-                                }
                             }
                         }
                         stages.extend(hs);
@@ -2407,9 +2404,6 @@ impl VkBackend {
                 if let Stage::Work(wk) = st {
                     wk.count_source += base;
                     wk.weight_bytes_per_unit = 0;
-                    if wk.label == "head-logits" {
-                        wk.barrier_before = true;
-                    }
                 }
             }
             stages.extend(hs);

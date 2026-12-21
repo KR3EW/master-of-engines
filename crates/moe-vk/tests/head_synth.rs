@@ -509,3 +509,17 @@ fn fall_backs_are_reported_and_leave_the_logits() {
             .is_err()
     );
 }
+
+/// The head reads the rows the stages in front of it wrote: in a pass, its
+/// first stage waits for them (a property of the stages, not of a name).
+#[test]
+fn pass_stages_start_behind_a_barrier() {
+    let Some(r) = rig("pass_stages_start_behind_a_barrier", 64, 8) else {
+        return;
+    };
+    let (stages, _) = r.head.pass_stages();
+    match stages.first() {
+        Some(moe_vk::seq::Stage::Work(w)) => assert!(w.barrier_before, "{}", w.label),
+        other => panic!("first stage of the head: {other:?}"),
+    }
+}

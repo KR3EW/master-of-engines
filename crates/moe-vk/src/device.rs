@@ -64,6 +64,11 @@ pub struct DeviceConfig {
     /// models need; tests with small shapes ask for what they use
     /// ([`DeviceConfig::for_test`]).
     pub min_buffer_bytes: u64,
+    /// Every submission ends with a guard word the host checks after the
+    /// fence (see [`SUBMISSION_GUARD_ENV`]): a submission the driver reports
+    /// as complete although it did not run to its end becomes an error
+    /// instead of silently wrong results. On by default.
+    pub submission_guard: bool,
 }
 
 impl Default for DeviceConfig {
@@ -80,9 +85,14 @@ impl Default for DeviceConfig {
             abort_s: 1.0,
             fence_timeout_s: 20.0,
             min_buffer_bytes: MIN_BUFFER_BYTES,
+            submission_guard: std::env::var(SUBMISSION_GUARD_ENV).map_or(true, |v| v.trim() != "0"),
         }
     }
 }
+
+/// Environment variable that switches the submission guard off (`0`) in the
+/// default configuration; device tests always use it.
+pub const SUBMISSION_GUARD_ENV: &str = "MOE_VK_SUBMISSION_GUARD";
 
 /// Smallest size of the largest buffer a device must offer by default:
 /// enough for the arena chunks and work buffers of real models.
@@ -103,6 +113,7 @@ impl DeviceConfig {
     pub fn for_test(min_buffer_bytes: u64) -> DeviceConfig {
         let mut cfg = DeviceConfig {
             min_buffer_bytes,
+            submission_guard: true,
             ..DeviceConfig::default()
         };
         let raised = std::env::var(TEST_ABORT_ENV)
@@ -761,6 +772,9 @@ pub struct Recorded {
     fences: Vec<vk::Fence>,
     dispatches: Vec<u32>,
     buffers: Vec<BufferId>,
+    /// Buffer of the guard words, and whether this sequence owns it (longer
+    /// than the shared buffer of the device).
+    guard: Option<(BufferId, bool)>,
 }
 
 impl Recorded {
@@ -812,6 +826,15 @@ pub struct Gpu {
     pipe_keys: HashMap<String, PipelineId>,
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
     check_barriers: bool,
+    /// Shared buffer of the guard words (created with the first guarded
+    /// sequence), the number of guarded submissions so far, and the start
+    /// value of the guard tokens.
+    guard: Option<BufferId>,
+    guard_count: u32,
+    guard_seed: u32,
+    guard_faults: u32,
+    guard_omit: Option<usize>,
+    guard_pipe: Option<PipelineId>,
     sets: HashMap<[BufferId; BINDINGS], vk::DescriptorSet>,
     /// Counters over everything this device ran.
     pub counters: Counters,
@@ -824,6 +847,21 @@ pub struct Gpu {
 unsafe impl Send for Gpu {}
 
 const MAX_SETS: u32 = 4096;
+
+/// Submissions per sequence the shared guard buffer has words for; longer
+/// sequences get their own.
+const GUARD_SLOTS: u64 = 1024;
+/// Guard words per submission: the token the host writes before the replay,
+/// the end word (the token, copied by the last command), the start word (the
+/// end word of the previous submission, copied by the first command), spare.
+const GUARD_WORDS: u64 = 4;
+const GUARD_TOKEN: u64 = 0;
+const GUARD_END: u64 = 1;
+const GUARD_START: u64 = 2;
+
+fn guard_word(submission: usize, which: u64) -> u64 {
+    submission as u64 * GUARD_WORDS + which
+}
 
 impl Gpu {
     /// Opens the device chosen by `cfg` and checks the required capabilities.
@@ -871,6 +909,14 @@ impl Gpu {
                     pipe_keys: HashMap::new(),
                     pipe_access: Vec::new(),
                     check_barriers: crate::hazard::enabled(),
+                    guard: None,
+                    guard_count: 0,
+                    guard_faults: 0,
+                    guard_omit: None,
+                    guard_pipe: None,
+                    guard_seed: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0x5EED_0001, |d| d.subsec_nanos() ^ d.as_secs() as u32),
                     sets: HashMap::new(),
                     counters: Counters::default(),
                 })
@@ -1526,9 +1572,10 @@ impl Gpu {
         Ok(id)
     }
 
-    /// Number of pipelines created so far.
+    /// Number of pipelines created so far (without the kernel of the
+    /// submission guard, which the device creates for itself).
     pub fn pipeline_count(&self) -> usize {
-        self.pipes.len()
+        self.pipes.len() - usize::from(self.guard_pipe.is_some())
     }
 
     /// Writes the Vulkan pipeline cache to the configured file, if any.
@@ -1597,8 +1644,11 @@ impl Gpu {
             fences: Vec::new(),
             dispatches: Vec::new(),
             buffers: Vec::new(),
+            guard: None,
         };
-        let r = self.record_into(submissions, &mut rec);
+        let r = self
+            .guard_for(submissions.len(), &mut rec)
+            .and_then(|()| self.record_into(submissions, &mut rec));
         if let Err(e) = r {
             self.free_recorded(rec);
             return Err(e);
@@ -1636,6 +1686,9 @@ impl Gpu {
             for f in &checker.overwrites {
                 eprintln!("BARRIER-OVERWRITE {f}");
             }
+            for f in &checker.excused {
+                eprintln!("BARRIER-EXCUSED {f}");
+            }
             return Ok(());
         }
         match checker.found.first() {
@@ -1644,6 +1697,142 @@ impl Gpu {
                 "missing barrier ({} in this sequence), first: {first}",
                 checker.found.len()
             ))),
+        }
+    }
+
+    /// Submissions whose guard words were wrong after their fence (each one
+    /// ended its run with an error).
+    pub fn guard_faults(&self) -> u32 {
+        self.guard_faults
+    }
+
+    /// Records the next sequences without the end word of submission `s`
+    /// (`None`: normal again). Only for tests of the guard itself: a replay
+    /// then fails as if that submission had not run to its end.
+    #[doc(hidden)]
+    pub fn omit_guard_end_for_test(&mut self, s: Option<usize>) {
+        self.guard_omit = s;
+    }
+
+    /// Chooses the buffer of the guard words of a sequence with `n`
+    /// submissions (no guard if the configuration has none).
+    fn guard_for(&mut self, n: usize, rec: &mut Recorded) -> Result<()> {
+        if !self.cfg.submission_guard || n == 0 {
+            return Ok(());
+        }
+        let bytes = |slots: u64| slots * GUARD_WORDS * 4;
+        if n as u64 > GUARD_SLOTS {
+            rec.guard = Some((self.create_io_buffer(bytes(n as u64))?, true));
+            return Ok(());
+        }
+        let shared = match self.guard {
+            Some(b) => b,
+            None => {
+                let b = self.create_io_buffer(bytes(GUARD_SLOTS))?;
+                self.guard = Some(b);
+                b
+            }
+        };
+        rec.guard = Some((shared, false));
+        Ok(())
+    }
+
+    /// A barrier between everything recorded before and after it.
+    fn cmd_barrier(&self, cb: vk::CommandBuffer) {
+        // Later commands may also take their workgroup counts from what
+        // earlier ones wrote (indirect dispatch).
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
+            )];
+        // SAFETY: recording into our own command buffer.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Copies guard word `from` to guard word `to` (word indices) behind a
+    /// barrier, so that the copy runs only after everything before it.
+    fn cmd_guard_copy(
+        &mut self,
+        cb: vk::CommandBuffer,
+        guard: BufferId,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        self.cmd_barrier(cb);
+        // A one-invocation dispatch rather than a transfer command: no switch
+        // between compute and transfer work inside the submission.
+        let pipe = match self.guard_pipe {
+            Some(p) => p,
+            None => {
+                let p = self.pipeline("moe-submission-guard", &crate::guard::GUARD_SPIRV)?;
+                self.guard_pipe = Some(p);
+                p
+            }
+        };
+        let vp = self.pipes[pipe.0 as usize];
+        let set = self.set_for([guard; BINDINGS])?;
+        let mut bytes = [0u8; PC_WORDS * 4];
+        bytes[4..8].copy_from_slice(&(from as u32).to_ne_bytes());
+        bytes[8..12].copy_from_slice(&(to as u32).to_ne_bytes());
+        // SAFETY: recording into our own command buffer with live objects;
+        // both words lie inside the guard buffer.
+        unsafe {
+            self.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, vp);
+            self.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+            self.device.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &bytes,
+            );
+            self.device.cmd_dispatch(cb, 1, 1, 1);
+        }
+        Ok(())
+    }
+
+    /// Makes everything the device wrote visible to host reads after the
+    /// fence (a fence alone does not, by the Vulkan memory model).
+    fn cmd_host_barrier(&self, cb: vk::CommandBuffer) {
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        // SAFETY: recording into our own command buffer.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
         }
     }
 
@@ -1661,7 +1850,11 @@ impl Gpu {
             )
         }
         .map_err(vk_err("allocate command buffers"))?;
-        for (cmds, cb) in submissions.iter().zip(rec.cbs.clone()) {
+        let guard = rec.guard.map(|(g, _)| g);
+        if let Some(g) = guard {
+            rec.buffers.push(g);
+        }
+        for (s, (cmds, cb)) in submissions.iter().zip(rec.cbs.clone()).enumerate() {
             // SAFETY: plain object creation.
             let fence = unsafe {
                 self.device
@@ -1675,6 +1868,21 @@ impl Gpu {
                     .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
             }
             .map_err(vk_err("begin command buffer"))?;
+            // Guard, start: the end word of the previous submission, read
+            // only after it (and everything before) is done.
+            if let (Some(g), true) = (guard, s > 0) {
+                self.cmd_guard_copy(
+                    cb,
+                    g,
+                    guard_word(s - 1, GUARD_END),
+                    guard_word(s, GUARD_START),
+                )?;
+            } else {
+                // Every submission starts behind a barrier: the host's wait
+                // for the fence of the previous sequence orders the work, but
+                // only a barrier makes its writes visible to this one.
+                self.cmd_barrier(cb);
+            }
             let mut n = 0u32;
             for cmd in cmds {
                 match cmd {
@@ -1803,6 +2011,12 @@ impl Gpu {
                     }
                 }
             }
+            // Guard, end: the token the host wrote for this replay, copied
+            // after everything of the submission is done.
+            if let (Some(g), false) = (guard, self.guard_omit == Some(s)) {
+                self.cmd_guard_copy(cb, g, guard_word(s, GUARD_TOKEN), guard_word(s, GUARD_END))?;
+            }
+            self.cmd_host_barrier(cb);
             // SAFETY: `cb` is in the recording state.
             unsafe { self.device.end_command_buffer(cb) }.map_err(vk_err("end command buffer"))?;
             rec.dispatches.push(n);
@@ -1821,6 +2035,61 @@ impl Gpu {
             }
             if !rec.cbs.is_empty() {
                 self.device.free_command_buffers(self.pool, &rec.cbs);
+            }
+        }
+        if let Some((g, true)) = rec.guard {
+            self.destroy_buffer(g);
+        }
+    }
+
+    /// Writes fresh tokens for the `n` submissions of a guarded sequence and
+    /// sets their end and start words to other values; returns the tokens.
+    fn arm_guard(&mut self, g: BufferId, n: usize) -> Result<Vec<u32>> {
+        let mut words = vec![0u32; n * GUARD_WORDS as usize];
+        let mut tokens = Vec::with_capacity(n);
+        for s in 0..n {
+            self.guard_count = self.guard_count.wrapping_add(1);
+            let token = self.guard_seed ^ self.guard_count.wrapping_mul(0x9E37_79B9);
+            let w = &mut words[s * GUARD_WORDS as usize..(s + 1) * GUARD_WORDS as usize];
+            w[GUARD_TOKEN as usize] = token;
+            w[GUARD_END as usize] = !token;
+            w[GUARD_START as usize] = !token;
+            tokens.push(token);
+        }
+        self.write_u32(g, 0, &words)?;
+        Ok(tokens)
+    }
+
+    /// Checks the guard words of submission `s` after its fence.
+    fn check_guard(&mut self, g: BufferId, s: usize, tokens: &[u32]) -> Result<()> {
+        let w = self.read_u32(g, guard_word(s, 0), GUARD_WORDS as usize)?;
+        let end = w[GUARD_END as usize];
+        let start = w[GUARD_START as usize];
+        let fault = if end != tokens[s] {
+            Some(format!(
+                "submission {} of {}: end word {end:08x}, expected {:08x}: the driver reported it complete, but its last command did not run",
+                s + 1,
+                tokens.len(),
+                tokens[s]
+            ))
+        } else if s > 0 && start != tokens[s - 1] {
+            Some(format!(
+                "submission {} of {}: start word {start:08x}, expected {:08x}: it did not see the end of the previous submission",
+                s + 1,
+                tokens.len(),
+                tokens[s - 1]
+            ))
+        } else {
+            None
+        };
+        match fault {
+            None => Ok(()),
+            Some(code) => {
+                self.guard_faults += 1;
+                Err(Error::Vk {
+                    what: "submission guard",
+                    code,
+                })
             }
         }
     }
@@ -1846,6 +2115,11 @@ impl Gpu {
                 code: "the device was lost before".into(),
             });
         }
+        let guard = rec.guard.map(|(g, _)| g);
+        let tokens = match guard {
+            Some(g) => self.arm_guard(g, rec.cbs.len())?,
+            None => Vec::new(),
+        };
         let start = Instant::now();
         let wait_ns = (self.cfg.fence_timeout_s.max(0.001) * 1e9) as u64;
         // SAFETY: command buffers are fully recorded and not pending (the
@@ -1853,7 +2127,7 @@ impl Gpu {
         unsafe {
             match mode {
                 RunMode::Measured => {
-                    for (cb, fence) in rec.cbs.iter().zip(&rec.fences) {
+                    for (s, (cb, fence)) in rec.cbs.iter().zip(&rec.fences).enumerate() {
                         let cbs = [*cb];
                         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
                         let t = Instant::now();
@@ -1863,10 +2137,14 @@ impl Gpu {
                         if let Err(e) = self.device.wait_for_fences(&[*fence], true, wait_ns) {
                             return Err(self.device_err("wait for fence", e));
                         }
-                        let s = t.elapsed().as_secs_f64();
+                        let secs = t.elapsed().as_secs_f64();
                         self.device
                             .reset_fences(&[*fence])
                             .map_err(vk_err("reset fence"))?;
+                        if let Some(g) = guard {
+                            self.check_guard(g, s, &tokens)?;
+                        }
+                        let s = secs;
                         stats.seconds.push(s);
                         if s > self.cfg.abort_s {
                             stats.finish(start.elapsed().as_secs_f64(), self.cfg.budget_s);
@@ -1893,6 +2171,11 @@ impl Gpu {
                         self.device
                             .reset_fences(&rec.fences)
                             .map_err(vk_err("reset fences"))?;
+                    }
+                    if let Some(g) = guard {
+                        for s in 0..rec.cbs.len() {
+                            self.check_guard(g, s, &tokens)?;
+                        }
                     }
                 }
             }
