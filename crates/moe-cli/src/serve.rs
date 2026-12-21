@@ -33,6 +33,10 @@ pub struct Args {
     /// memory on the reference), named in the log.
     #[arg(long, value_parser = model::parse_bytes)]
     max_held_bytes: Option<u64>,
+    /// Print the memory plan of the Vulkan backend for these settings (weights and the
+    /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
+    #[arg(long)]
+    plan_only: bool,
 }
 
 /// Which signal asked the server to stop.
@@ -79,10 +83,17 @@ fn log(line: &serde_json::Value) {
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
+    if args.plan_only {
+        let plan = model::plan_only(&args.model, &args.backend)?;
+        return Ok(plan.to_string());
+    }
     let mut config = Config::from_env(OWN_VARIABLES).map_err(|e| e.to_string())?;
     let draft_text = std::env::var("MOE_DRAFT").unwrap_or_else(|_| "gate".to_owned());
     let draft = model::parse_draft(&draft_text).map_err(|e| format!("MOE_DRAFT: {e}"))?;
     let loaded = model::load(&args.model, args.model_id.as_deref(), &args.backend)?;
+    if let Some(plan) = &loaded.memory_plan {
+        log(&json!({"event": "memory_plan", "plan": plan}));
+    }
     let mut engine_config = model::engine_config(&loaded, draft);
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),

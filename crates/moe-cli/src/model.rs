@@ -59,6 +59,11 @@ pub struct BackendArgs {
     /// in this time is treated as lost.
     #[arg(long, default_value_t = 20.0)]
     pub fence_timeout: f64,
+    /// Vulkan backend: the planning target per device submission in seconds; the planners cut
+    /// passes and prefill chunks so that a submission is estimated to take at most about half
+    /// of it. Keep it well below `--abort-after`: estimates can be off by more than half.
+    #[arg(long, default_value_t = 0.3)]
+    pub budget: f64,
     /// Vulkan backend with a recipe tier (fast-v0, dense8-v0, a recipe file): take the packed
     /// weights from the `moe-pack` cache file of this checkpoint and recipe in this directory
     /// instead of packing them while loading; without one, pack the checkpoint into it first.
@@ -80,6 +85,47 @@ pub struct BackendArgs {
     /// since the start, go to this JSON file after every pass.
     #[arg(long)]
     pub gpu_timestamps: Option<PathBuf>,
+    /// Vulkan backend: the most device memory the process may hold, weights plus the estimated
+    /// state, stores and work buffers (bytes, or with a suffix K, M, G, T). The load stops
+    /// before allocating anything when the memory plan is larger.
+    #[arg(long, value_parser = parse_bytes)]
+    pub max_gpu_bytes: Option<u64>,
+    /// Vulkan backend: checkpoints (saved recurrent states) alive at the same time over all
+    /// conversations. A held conversation keeps up to eight (a long prompt leaves one at every
+    /// chunk end); another request on the same long system text forks from one of them. They
+    /// share the device's pool of recurrent states with the rows of a writing pass, and a
+    /// checkpoint is skipped when the pool runs low, so keep room here.
+    #[arg(long, default_value_t = 32)]
+    pub max_checkpoints: u32,
+    /// Vulkan backend: append one JSON line per finished prefill chunk to this file (estimated
+    /// and measured seconds of every submission, the calibration of the planner).
+    #[arg(long)]
+    pub prefill_trace: Option<PathBuf>,
+    /// Vulkan backend: the rate of the tiled products the prefill planner starts from, in
+    /// TFLOP/s (it cuts submissions with it and corrects it from measured times). Default: a
+    /// cautious rate for an unmeasured device.
+    #[arg(long)]
+    pub prefill_tflops: Option<f64>,
+    /// Vulkan backend: one stage per prefill submission; seconds per kind of work in the
+    /// counters (`prefill.profile_s`). Slower; for measurements.
+    #[arg(long)]
+    pub prefill_profile: bool,
+    /// Vulkan backend: the standard grouped expert kernels of the prefill path instead of the
+    /// searched ones (same bits).
+    #[arg(long)]
+    pub prefill_standard_experts: bool,
+    /// Vulkan backend: GDP state kernel of the prefill path: auto (device profile), head,
+    /// default, l4-g8-ahead, l4-g16-ahead. Same bits.
+    #[arg(long, default_value = "auto")]
+    pub prefill_gdp_plan: String,
+    /// Vulkan backend: the rate of the memory-bound prefill kernels the planner starts from,
+    /// in GB/s.
+    #[arg(long)]
+    pub prefill_gbps: Option<f64>,
+    /// Vulkan backend: the time of one row of the GDP state step per head the prefill planner
+    /// starts from, in microseconds.
+    #[arg(long)]
+    pub prefill_gdp_us: Option<f64>,
 }
 
 /// A loaded backend of either kind.
@@ -103,6 +149,9 @@ impl AnyBackend {
 /// Everything `generate` and `serve` need from a model directory.
 pub struct Loaded {
     pub backend: AnyBackend,
+    /// The memory plan the Vulkan backend was loaded with (weights and estimated runtime
+    /// buffers), for the log.
+    pub memory_plan: Option<serde_json::Value>,
     /// `--prefill-chunk`, if given.
     pub prefill_chunk: Option<usize>,
     pub backend_name: String,
@@ -150,10 +199,21 @@ fn vulkan_unusable(cache: &Option<PathBuf>) -> Option<String> {
     None
 }
 
-fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend, String> {
+/// The options of the Vulkan backend for these arguments and context length.
+fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String> {
     if !(args.abort_after > 0.0 && args.abort_after <= 60.0) {
         return Err("--abort-after must be in (0, 60] seconds".into());
     }
+    if !(args.budget > 0.0 && args.budget <= args.abort_after) {
+        return Err("--budget must be positive and at most --abort-after".into());
+    }
+    let positive = |value: Option<f64>, name: &str| match value {
+        Some(v) if !(v.is_finite() && v > 0.0) => Err(format!("{name} must be positive")),
+        _ => Ok(()),
+    };
+    positive(args.prefill_tflops, "--prefill-tflops")?;
+    positive(args.prefill_gbps, "--prefill-gbps")?;
+    positive(args.prefill_gdp_us, "--prefill-gdp-us")?;
     let (recipe, as_stored) = tier(&args.tier)?;
     let precision = if as_stored {
         Precision::as_stored()
@@ -168,18 +228,29 @@ fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend
             .filter(|d| !d.is_empty())
             .map(PathBuf::from)
     });
-    let opts = VkOptions {
+    let defaults = moe_vk::prefill::ops::PfCost::default();
+    let prefill_cost = moe_vk::prefill::ops::PfCost {
+        flops_per_s: args
+            .prefill_tflops
+            .map_or(defaults.flops_per_s, |t| t * 1e12),
+        bytes_per_s: args.prefill_gbps.map_or(defaults.bytes_per_s, |g| g * 1e9),
+        gdp_row_s: args.prefill_gdp_us.map_or(defaults.gdp_row_s, |u| u * 1e-6),
+        ..defaults
+    };
+    Ok(VkOptions {
         load: LoadOptions {
             precision,
             recipe,
             pack_cache: args.pack_cache.clone(),
             write_pack_cache: args.pack_cache.is_some(),
+            max_device_bytes: args.max_gpu_bytes,
             ..LoadOptions::default()
         },
         device: moe_vk::DeviceConfig {
             pipeline_cache_file: cache.as_ref().map(|d| d.join("pipelines.bin")),
             abort_s: args.abort_after,
             fence_timeout_s: args.fence_timeout,
+            budget_s: args.budget,
             ..moe_vk::DeviceConfig::default()
         },
         cache_dir: cache,
@@ -188,7 +259,8 @@ fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend
         // `prefill_chunk` rows, and the engine keeps a few conversations.
         max_pass_rows: 64,
         max_conversations: 8,
-        max_checkpoints: 8,
+        max_checkpoints: args.max_checkpoints.max(1),
+        prefill_trace: args.prefill_trace.clone(),
         prefill_chunk: args
             .prefill_chunk
             .map_or(VkOptions::default().prefill_chunk, |n| {
@@ -201,9 +273,221 @@ fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend
         gpu_times_file: args.gpu_timestamps.clone(),
         kernels: moe_vk::kernel_choice::KernelTuning::from_arg(&args.kernel_tuning)
             .map_err(|e| format!("--kernel-tuning: {e}"))?,
+        prefill: {
+            use moe_vk::prefill::gdpseq::{
+                GdpKernel, GdpSeqPlan, PLAN_L4_G8_AHEAD, PLAN_L4_G16_AHEAD,
+            };
+            let mut p = moe_vk::prefill::run::PrefillOptions {
+                cost: prefill_cost,
+                profile: args.prefill_profile,
+                ..moe_vk::prefill::run::PrefillOptions::default()
+            };
+            // A start rate given on the command line wins over the device profile.
+            if args.prefill_tflops.is_some()
+                || args.prefill_gbps.is_some()
+                || args.prefill_gdp_us.is_some()
+            {
+                p.cost_from_device = false;
+            }
+            if args.prefill_standard_experts {
+                p.expert_kernels = moe_vk::prefill::run::kern2::ExpertKernels::Standard;
+            }
+            p.gdp_kernel = match args.prefill_gdp_plan.as_str() {
+                "head" => GdpKernel::Head,
+                "default" => GdpKernel::Seq(GdpSeqPlan::DEFAULT),
+                "l4-g8-ahead" => GdpKernel::Seq(PLAN_L4_G8_AHEAD),
+                "l4-g16-ahead" => GdpKernel::Seq(PLAN_L4_G16_AHEAD),
+                "auto" => GdpKernel::Auto,
+                other => return Err(format!("--prefill-gdp-plan: unknown plan {other}")),
+            };
+            p
+        },
         ..VkOptions::default()
+    })
+}
+
+/// The memory plan of the Vulkan backend from the headers alone (nothing is allocated): the
+/// weights, the estimated runtime buffers for these options and the total. Sets
+/// `opts.load.reserve_bytes` to the runtime estimate, so that the load checks the total
+/// against `--max-gpu-bytes` and the room of the device before it allocates anything.
+fn vulkan_plan(dir: &Path, opts: &mut VkOptions) -> Result<serde_json::Value, String> {
+    let checkpoint =
+        moe_format::MistralCheckpoint::open(dir).map_err(|e| format!("model directory: {e}"))?;
+    let desc = moe_core::ModelDesc::from_params(checkpoint.params())
+        .map_err(|e| format!("model directory: {e}"))?;
+    let runtime = moe_vk::backend::runtime_estimate(&desc, opts);
+    let reserve: u64 = runtime.iter().map(|(_, b)| b).sum();
+    opts.load.reserve_bytes = reserve;
+    let limit = moe_vk::device::BUFFER_LIMIT & !0xFFFF;
+    let plan = moe_vk::model::DeviceModel::plan(dir, &opts.load, limit)
+        .map_err(|e| format!("memory plan: {e}"))?;
+    let gib = |b: u64| (b as f64 / f64::from(1u32 << 30) * 1000.0).round() / 1000.0;
+    let needed = plan.weight_bytes + reserve;
+    let mut json = plan.to_json();
+    json["runtime_estimate_bytes"] = serde_json::Value::Object(
+        runtime
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), serde_json::json!(v)))
+            .collect(),
+    );
+    json["device_bytes_needed"] = serde_json::json!(needed);
+    json["device_gib_needed"] = serde_json::json!(gib(needed));
+    json["max_device_bytes"] = serde_json::json!(opts.load.max_device_bytes);
+    json["fits_max_device_bytes"] =
+        serde_json::json!(opts.load.max_device_bytes.map(|max| needed <= max));
+    json["max_context"] = serde_json::json!(opts.max_context);
+    json["max_conversations"] = serde_json::json!(opts.max_conversations);
+    json["prefill_chunk"] = serde_json::json!(opts.prefill_chunk);
+    Ok(json)
+}
+
+/// The memory plan `moe serve --plan-only` prints: what the Vulkan backend would load for
+/// these arguments, from the headers alone, without a device.
+pub fn plan_only(dir: &Path, args: &BackendArgs) -> Result<serde_json::Value, String> {
+    check_dir(dir)?;
+    let context = context_length(dir).min(args.max_context);
+    let mut opts = vulkan_options(args, context)?;
+    vulkan_plan(dir, &mut opts)
+}
+
+fn load_vulkan(
+    dir: &Path,
+    args: &BackendArgs,
+    context: u32,
+) -> Result<(VkBackend, serde_json::Value), String> {
+    let mut opts = vulkan_options(args, context)?;
+    let mut plan = vulkan_plan(dir, &mut opts)?;
+    let mut backend = VkBackend::open(dir, opts).map_err(|e| e.to_string())?;
+    let seconds = warm_up(&mut backend).map_err(|e| format!("first use of the kernels: {e}"))?;
+    plan["first_use_seconds"] = serde_json::json!(seconds);
+    Ok((backend, plan))
+}
+
+/// Abort limit per submission while every program runs for the first time.
+const FIRST_USE_ABORT_S: f64 = 30.0;
+
+/// Runs every program the engine uses once, under [`FIRST_USE_ABORT_S`], and then restores
+/// the limits: the write passes of one to eight rows (with the head drawing), the same past
+/// the selection size of the indexer, the MTP draft and a chunk of the prefill path. The
+/// first use of fresh pages and of new kernels can take long on some drivers without long
+/// device work; without this a tight `--abort-after` would stop the backend in the first
+/// request. Returns the seconds it took. Changes no state the engine sees (its conversations
+/// are closed again).
+fn warm_up(vk: &mut VkBackend) -> Result<f64, moe_vk::Error> {
+    use moe_core::{Backend as _, PassOptions};
+    use moe_vk::head::SampleSpec;
+
+    let started = std::time::Instant::now();
+    let (budget, abort) = vk.submission_limits();
+    vk.set_submission_limits(budget, abort.max(FIRST_USE_ABORT_S));
+    let desc = vk.desc().clone();
+    let vocab = desc.vocab;
+    let options = PassOptions {
+        mtp_context: desc.mtp.is_some(),
     };
-    VkBackend::open(dir, opts).map_err(|e| e.to_string())
+    let draws = |at: usize, n: usize| -> Vec<Option<SampleSpec>> {
+        (0..n)
+            .map(|i| {
+                Some(SampleSpec {
+                    position: (at + i + 1) as u64,
+                    ..SampleSpec::greedy()
+                })
+            })
+            .collect()
+    };
+    // Write passes of every row stage, then one row alone.
+    let write_passes = |vk: &mut VkBackend, conversation: u64, mut at: usize, seed: u64| {
+        let toks = warm_tokens(seed, 8 + 4 + 2 + 1 + 4, vocab);
+        let mut next = 0;
+        for size in [8usize, 4, 2, 1] {
+            let rows = warm_chain(conversation, at, &toks[next..next + size], true);
+            vk.forward_draw(&rows, &options, &draws(at, size))?;
+            vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
+            at += size;
+            next += size;
+        }
+        let rows = warm_chain(conversation, at, &toks[next..=next], false);
+        vk.forward(&rows, &options)?;
+        vk.commit(&[0])?;
+        if desc.mtp.is_some() {
+            vk.mtp_draft(conversation, toks[0], 3)?;
+        }
+        Ok::<(), moe_vk::Error>(())
+    };
+    let result = (|| {
+        vk.open(1)?;
+        write_passes(vk, 1, 0, 7)?;
+        vk.close(1)?;
+        // A chunk of the prefill path past the selection size of the indexer, then the write
+        // passes with the indexer selecting.
+        let threshold = vk.prefill_threshold() as usize;
+        let want = desc.attn.topk + 64;
+        if threshold > 0 && vk.max_context() as usize >= want + 32 {
+            vk.open(2)?;
+            let toks = warm_tokens(8, want, vocab);
+            let rows = warm_chain(2, 0, &toks, false);
+            vk.forward(&rows, &options)?;
+            vk.commit(&(0..want as u32).collect::<Vec<_>>())?;
+            write_passes(vk, 2, want, 9)?;
+            vk.close(2)?;
+            // The first use taught the planner nothing about later runs: start
+            // again from its start rates and learn from one more chunk.
+            vk.reset_prefill_learning();
+            vk.open(3)?;
+            let rows = warm_chain(3, 0, &toks, false);
+            vk.forward(&rows, &options)?;
+            vk.commit(&(0..want as u32).collect::<Vec<_>>())?;
+            vk.close(3)?;
+        }
+        Ok(())
+    })();
+    vk.set_submission_limits(budget, abort);
+    result.map(|()| started.elapsed().as_secs_f64())
+}
+
+/// A chain of rows of one conversation from position `start`.
+fn warm_chain(
+    conversation: u64,
+    start: usize,
+    tokens: &[u32],
+    logits: bool,
+) -> Vec<moe_core::RowRequest> {
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(i, &token)| moe_core::RowRequest {
+            row: moe_core::Row {
+                conversation,
+                position: (start + i) as u64,
+                parent: (i > 0).then(|| i as u32 - 1),
+            },
+            token,
+            logits,
+        })
+        .collect()
+}
+
+/// Deterministic tokens clear of the special tokens at the start of the vocabulary.
+fn warm_tokens(seed: u64, n: usize, vocab: usize) -> Vec<u32> {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let first = 1000.min(vocab as u64 / 2);
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            u32::try_from(first + s % (vocab as u64 - first).max(1)).unwrap_or(0)
+        })
+        .collect()
+}
+
+/// The context length `params.json` names, or [`DEFAULT_CONTEXT`].
+fn context_length(dir: &Path) -> u32 {
+    std::fs::read(dir.join("params.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|params| params.get("max_position_embeddings")?.as_u64())
+        .map_or(DEFAULT_CONTEXT, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// Checks that `dir` holds every file a model needs before anything is loaded, and names all
@@ -262,11 +546,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
             }
         },
     };
-    let context_length = std::fs::read(dir.join("params.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|params| params.get("max_position_embeddings")?.as_u64())
-        .map_or(DEFAULT_CONTEXT, |n| u32::try_from(n).unwrap_or(u32::MAX));
+    let context_length = context_length(dir);
     let model_id = match model_id {
         Some(id) => id.to_owned(),
         None => dir
@@ -275,9 +555,9 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "moe".to_owned()),
     };
-    let (backend, backend_name, context_length) = if use_vulkan {
+    let (backend, backend_name, context_length, memory_plan) = if use_vulkan {
         let context = context_length.min(args.max_context);
-        let vk = load_vulkan(dir, args, context).map_err(|e| {
+        let (vk, plan) = load_vulkan(dir, args, context).map_err(|e| {
             format!(
                 "cannot load the model in {} on the Vulkan backend: {e}",
                 dir.display()
@@ -290,7 +570,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
             vk.kernel_tuning().name,
             vk.kernel_generations().summary()
         );
-        (AnyBackend::Vulkan(Box::new(vk)), name, context)
+        (AnyBackend::Vulkan(Box::new(vk)), name, context, Some(plan))
     } else {
         let (recipe, as_stored) = tier(&args.tier)?;
         let source = match &recipe {
@@ -309,6 +589,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
             AnyBackend::Reference(Box::new(RefBackend::new(model))),
             name,
             context_length,
+            None,
         )
     };
     let tekken = dir.join("tekken.json");
@@ -316,6 +597,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         .map_err(|e| format!("cannot load the tokenizer {}: {e}", tekken.display()))?;
     Ok(Loaded {
         backend,
+        memory_plan,
         prefill_chunk: args.prefill_chunk,
         backend_name,
         vulkan: use_vulkan,

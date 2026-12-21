@@ -244,7 +244,15 @@ impl VkBackend {
                     if run.reports.len() > finished
                         && let Some(r) = run.reports.last()
                     {
-                        pf.calibrate(r);
+                        let before = pf.options().cost;
+                        let factor = pf.calibrate(r);
+                        trace_chunk(
+                            &mut self.prefill_trace,
+                            r,
+                            before,
+                            factor,
+                            pf.options().cost,
+                        );
                     }
                     if done {
                         break Ok(());
@@ -731,7 +739,15 @@ impl VkBackend {
             && let Some(r) = st.run.reports.last()
         {
             // The rates follow what the device measured.
-            st.pf.calibrate(r);
+            let before = st.pf.options().cost;
+            let factor = st.pf.calibrate(r);
+            trace_chunk(
+                &mut self.prefill_trace,
+                r,
+                before,
+                factor,
+                st.pf.options().cost,
+            );
         }
         // Checkpoints whose chunk has finished.
         let read = base + st.run.done() as u64;
@@ -1117,4 +1133,80 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     let scores = qb * ctx;
     let experts_buf = r * top_k * (hidden + latent);
     (work + attn + mirror + scores + experts_buf) * 4 + (8 << 20)
+}
+
+impl VkBackend {
+    /// Forgets what the prefill planner learned so far (rates and the
+    /// slowest measured ratios). For after the first use of the kernels:
+    /// their times then (translation, fresh pages) say nothing about later
+    /// runs and would make every later chunk needlessly fine.
+    pub fn reset_prefill_learning(&mut self) {
+        if let Some(pf) = self.prefill.as_mut() {
+            pf.reset_learning();
+        }
+    }
+
+    /// What the prefill planner measured so far ([`crate::prefill::run::adapt::History`]),
+    /// if the path exists.
+    pub fn prefill_history(&self) -> Option<crate::prefill::run::adapt::History> {
+        self.prefill.as_ref().map(Prefill::history)
+    }
+}
+
+/// Appends one JSON line for a finished chunk to the trace file, if there is one: rows, base,
+/// the estimated and measured seconds of every submission, the calibration factor and the
+/// rates before and after. A failing write turns the trace off (it never stops a prefill).
+fn trace_chunk(
+    trace: &mut Option<std::fs::File>,
+    report: &ChunkReport,
+    before: crate::prefill::ops::PfCost,
+    factor: f64,
+    after: crate::prefill::ops::PfCost,
+) {
+    use std::io::Write as _;
+    let Some(file) = trace.as_mut() else { return };
+    let rates = |c: crate::prefill::ops::PfCost| {
+        serde_json::json!({
+            "tflops": c.flops_per_s / 1e12,
+            "gb_per_s": c.bytes_per_s / 1e9,
+            "gdp_row_us": c.gdp_row_s * 1e6,
+        })
+    };
+    let micros = |v: &[f64]| -> Vec<u64> { v.iter().map(|s| (s * 1e6).round() as u64).collect() };
+    // The five longest submissions with their labels.
+    let mut order: Vec<usize> = (0..report.run.seconds.len()).collect();
+    order.sort_by(|&a, &b| report.run.seconds[b].total_cmp(&report.run.seconds[a]));
+    let longest: Vec<serde_json::Value> = order
+        .iter()
+        .take(5)
+        .map(|&i| {
+            serde_json::json!({
+                "index": i,
+                "seconds": report.run.seconds[i],
+                "estimate": report.estimates.get(i),
+                "label": report.labels.get(i).map(|(l, _)| l.as_str()),
+            })
+        })
+        .collect();
+    let line = serde_json::json!({
+        "unix_s": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64()),
+        "rows": report.rows,
+        "base": report.base,
+        "submissions": report.run.submissions,
+        "longest_s": report.run.longest_s,
+        "longest_estimate_s": report.longest_estimate_s,
+        "estimates_us": micros(&report.estimates),
+        "seconds_us": micros(&report.run.seconds),
+        "longest": longest,
+        "record_s": report.run.record_s,
+        "prepare_s": report.prepare_s,
+        "factor": factor,
+        "rates_before": rates(before),
+        "rates_after": rates(after),
+    });
+    if writeln!(file, "{line}").is_err() {
+        *trace = None;
+    }
 }

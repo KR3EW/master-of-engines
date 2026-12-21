@@ -681,6 +681,87 @@ fn two_chats_with_the_same_system_text_keep_their_cache_over_http() {
     assert_eq!(served.terminate(), Some(0));
 }
 
+/// The log line of a chat request carries the engine's counters over that request: one
+/// request alone, so its passes and generated tokens are its own.
+#[test]
+fn the_log_line_of_a_chat_names_the_engine_counters_of_the_request() {
+    let Some(model) = model_dir() else { return };
+    let served = Served::start(&model, &[("MOE_DRAFT", "off")]);
+    let body = json!({"model": "tiny", "messages": [{"role": "user", "content": "Hello there"}],
+        "max_tokens": 6, "temperature": 0});
+    let (status, answer) = served.json("POST", "/v1/chat/completions", Some(&body));
+    assert_eq!(status, 200, "{answer}");
+    let completion = answer["usage"]["completion_tokens"].as_u64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let line = loop {
+        let line = served
+            .log
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("a chat log line");
+        let entry: Value = serde_json::from_str(&line).unwrap();
+        if entry["event"] == "chat" {
+            break entry;
+        }
+    };
+    assert_eq!(line["alone"], true, "{line}");
+    assert_eq!(line["error"], Value::Null, "{line}");
+    let delta = &line["engine_delta"];
+    assert_eq!(
+        delta["completion_tokens"].as_u64(),
+        Some(completion),
+        "{line}"
+    );
+    // Without drafts every generated token after the first comes from one writing pass.
+    assert_eq!(delta["passes"].as_u64(), Some(completion), "{line}");
+    assert!(delta["prefill_rows"].as_u64().unwrap() > 0, "{line}");
+    assert_eq!(served.terminate(), Some(0));
+}
+
+/// `moe serve --plan-only` prints the memory plan from the headers and needs no device.
+#[test]
+fn serve_plan_only_prints_the_memory_plan() {
+    let Some(model) = model_dir() else { return };
+    let plan = |extra: &[&str]| -> Value {
+        let output = moe()
+            .args(["serve", "--model"])
+            .arg(&model)
+            .args([
+                "--backend",
+                "vulkan",
+                "--tier",
+                "fast-v0",
+                "--max-context",
+                "4096",
+            ])
+            .args(extra)
+            .arg("--plan-only")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let free = plan(&[]);
+    let weights = free["weight_bytes"].as_u64().unwrap();
+    let needed = free["device_bytes_needed"].as_u64().unwrap();
+    assert!(needed > weights, "{free}");
+    assert_eq!(free["max_context"], 4096);
+    assert_eq!(free["fits_max_device_bytes"], Value::Null);
+    assert!(
+        free["runtime_estimate_bytes"]["kv_and_indexer_stores"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let tight = plan(&["--max-gpu-bytes", "1M"]);
+    assert_eq!(tight["fits_max_device_bytes"], false, "{tight}");
+    let wide = plan(&["--max-gpu-bytes", "64G"]);
+    assert_eq!(wide["fits_max_device_bytes"], true, "{wide}");
+}
+
 /// SIGTERM lets a running answer finish within the grace period.
 #[test]
 fn sigterm_lets_a_running_answer_finish() {

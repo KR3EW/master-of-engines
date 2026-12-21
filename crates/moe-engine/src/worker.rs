@@ -39,6 +39,9 @@ pub(crate) enum Command {
 /// Checkpoints kept per conversation.
 const MAX_CHECKPOINTS: usize = 8;
 
+/// Tokens per page of the stores the pinned checkpoints round down to ([`ConvRec::pinned`]).
+const PIN_PAGE: usize = 256;
+
 /// Acceptance the MTP block claims for each of its tokens when the backend drafts greedily
 /// and reports no probabilities; the gate corrects this claim from what it observes.
 const MTP_CONFIDENCE: f32 = 0.5;
@@ -63,6 +66,10 @@ pub(crate) struct ConvRec<C> {
     /// Checkpoints a running prefill handed out beyond the committed length (a backend that
     /// commits the prompt at its end); they join `checkpoints` once the length is committed.
     pub(crate) ahead: Vec<(usize, C)>,
+    /// Committed lengths whose checkpoints thinning never drops: where a request that
+    /// shared a longer prefix with another conversation than any checkpoint covered had to
+    /// read again (the end of a common system text) and the last whole page before it.
+    pub(crate) pinned: Vec<usize>,
 }
 
 impl<C> ConvRec<C> {
@@ -75,6 +82,7 @@ impl<C> ConvRec<C> {
             last_used: clock,
             key,
             ahead: Vec::new(),
+            pinned: Vec::new(),
         }
     }
 }
@@ -780,12 +788,12 @@ pub(crate) fn keep_checkpoint<C>(rec: &mut ConvRec<C>, position: usize, checkpoi
     if position > rec.tokens.len() {
         if rec.ahead.last().is_none_or(|(p, _)| *p < position) {
             rec.ahead.push((position, checkpoint));
-            thin(&mut rec.ahead);
+            thin(&mut rec.ahead, &rec.pinned);
         }
         return;
     }
     rec.checkpoints.push((position, checkpoint));
-    thin(&mut rec.checkpoints);
+    thin(&mut rec.checkpoints, &rec.pinned);
 }
 
 /// Moves the checkpoints a prefill handed out ahead of the committed length into the list
@@ -803,12 +811,13 @@ pub(crate) fn settle_checkpoints<C>(rec: &mut ConvRec<C>, drop_rest: bool) {
 }
 
 /// Keeps at most [`MAX_CHECKPOINTS`], spread over the conversation: drops the inner
-/// checkpoint whose neighbours are closest together.
-fn thin<C>(checkpoints: &mut Vec<(usize, C)>) {
-    if checkpoints.len() > MAX_CHECKPOINTS {
-        let drop = (1..checkpoints.len() - 1)
+/// checkpoint whose neighbours are closest together, never a pinned one.
+fn thin<C>(checkpoints: &mut Vec<(usize, C)>, pinned: &[usize]) {
+    if checkpoints.len() > MAX_CHECKPOINTS
+        && let Some(drop) = (1..checkpoints.len() - 1)
+            .filter(|&i| !pinned.contains(&checkpoints[i].0))
             .min_by_key(|&i| checkpoints[i + 1].0 - checkpoints[i - 1].0)
-            .unwrap_or(0);
+    {
         checkpoints.remove(drop);
     }
 }
@@ -1010,6 +1019,30 @@ impl<B: Backend> Worker<B> {
     ///    backend cannot fork, a source under the same key is rolled back in place.
     /// 4. Without a source a new conversation is opened.
     fn place(&mut self, prompt: &[u32], key: Option<u64>) -> Result<(u64, usize), String> {
+        let (conv, reuse) = self.place_inner(prompt, key)?;
+        Ok((conv, reuse))
+    }
+
+    /// The longest prefix `prompt` shares with any conversation the backend holds (at most
+    /// all but its last token), whether or not a checkpoint covers it.
+    fn longest_common(&self, prompt: &[u32]) -> usize {
+        let core = self.core.borrow();
+        let limit = prompt.len().saturating_sub(1);
+        core.convs
+            .values()
+            .map(|rec| {
+                rec.tokens
+                    .iter()
+                    .zip(prompt)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+            .min(limit)
+    }
+
+    fn place_inner(&mut self, prompt: &[u32], key: Option<u64>) -> Result<(u64, usize), String> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         self.clock += 1;
@@ -1089,6 +1122,7 @@ impl<B: Backend> Worker<B> {
                     last_used: clock,
                     key,
                     ahead: Vec::new(),
+                    pinned: Vec::new(),
                 };
                 save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
                 core.convs.insert(id, copy);
@@ -1132,6 +1166,7 @@ impl<B: Backend> Worker<B> {
                 last_used: clock,
                 key,
                 ahead: Vec::new(),
+                pinned: Vec::new(),
             },
         );
         Ok((id, 0))
@@ -1159,8 +1194,22 @@ impl<B: Backend> Worker<B> {
             self.totals.last_seed = Some(seed);
             let total = u32::try_from(request.prompt.len()).unwrap_or(u32::MAX);
             self.totals.prompt_tokens += u64::from(total);
+            let common = self.longest_common(&request.prompt);
             match self.place(&request.prompt, request.cache_key) {
                 Ok((conv, reuse)) => {
+                    // Another request shared more of this prompt than any checkpoint covered
+                    // (two tasks on one long system text): keep a checkpoint where they part,
+                    // so that the next one on the same text starts there.
+                    // Pinned at the common length and at the last whole page before it
+                    // (a third task may part a few tokens earlier).
+                    if common > reuse
+                        && common >= self.config.min_reuse.max(1)
+                        && let Some(rec) = self.core.borrow_mut().convs.get_mut(&conv)
+                    {
+                        let page = common / PIN_PAGE * PIN_PAGE;
+                        rec.pinned = [page, common].into_iter().filter(|&p| p > reuse).collect();
+                        rec.pinned.dedup();
+                    }
                     let cached = u32::try_from(reuse).unwrap_or(u32::MAX);
                     self.totals.cached_tokens += u64::from(cached);
                     sink.send(Event::Prompt {
@@ -1336,11 +1385,19 @@ impl<B: Backend> Worker<B> {
             if job.prefill.is_none() && done < target {
                 // Resuming points at every chunk end and at the end of the prompt.
                 let chunk = (*prefill_chunk).max(1);
-                let checkpoints_at: Vec<u64> = (done + chunk..target)
+                let mut checkpoints_at: Vec<u64> = (done + chunk..target)
                     .step_by(chunk)
+                    .chain(
+                        rec.pinned
+                            .iter()
+                            .copied()
+                            .filter(|&p| p > done && p < target),
+                    )
                     .chain(std::iter::once(target))
                     .map(|p| p as u64)
                     .collect();
+                checkpoints_at.sort_unstable();
+                checkpoints_at.dedup();
                 let request = PrefillRequest {
                     conversation: job.conv,
                     tokens: prompt[done..target].to_vec(),
