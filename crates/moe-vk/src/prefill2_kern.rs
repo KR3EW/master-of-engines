@@ -227,4 +227,64 @@ mod tests {
         assert!(d.threads() >= 32);
         assert!(fit(&tiny, 1.0, 32768).is_none());
     }
+
+    /// The searched kernels are sized to the workgroup memory of the device
+    /// ([`fit`]) and use no subgroup operation. Held against their text
+    /// ([`crate::requires`]), for the standard order and for the slice
+    /// generations on both record layouts.
+    #[test]
+    fn the_fitted_kernels_take_the_workgroup_memory_they_state() {
+        use crate::requires::{Requires, scan_glsl, scan_shared_bytes};
+        let clamp = moe_twin::expert::EXPERT_CLAMP;
+        let shapes = [
+            ExpertShape {
+                latent: 768,
+                hidden: 4096,
+                top_k: 10,
+            },
+            ExpertShape {
+                latent: 32,
+                hidden: 64,
+                top_k: 10,
+            },
+        ];
+        let mut read = 0;
+        for shape in shapes {
+            for max_shared in [16 << 10, 32 << 10, 64 << 10] {
+                let Some((u, d)) = fit(&shape, clamp, max_shared) else {
+                    // The standard kernels run on such a device.
+                    continue;
+                };
+                let kind = ProdKind::ExpertUp { shape };
+                let mut sources = vec![
+                    ("up", pf32::prod_glsl(&u, &kind).unwrap(), u.shared_bytes()),
+                    (
+                        "down",
+                        pf32::down_glsl(&d, &shape).unwrap(),
+                        d.shared_bytes(),
+                    ),
+                ];
+                if let Ok(glsl) = pf32::prod_glsl_t64(&u, &kind) {
+                    sources.push(("up on t64", glsl, u.shared_bytes()));
+                }
+                for (dg, slice) in [(None, Some(128)), (Some(2), Some(128)), (Some(8), None)] {
+                    if let Ok(glsl) = pf32::down_glsl_ext(&d, &shape, dg, slice) {
+                        sources.push(("down of a generation", glsl, d.shared_bytes()));
+                    }
+                }
+                for (what, glsl, stated) in sources {
+                    let what = format!("{what}, {}, {max_shared} bytes", shape.name());
+                    assert_eq!(scan_glsl(&glsl), Requires::NONE, "{what}");
+                    let taken = scan_shared_bytes(&glsl)
+                        .unwrap_or_else(|| panic!("{what}: workgroup memory not readable"));
+                    assert!(
+                        taken <= stated && stated <= max_shared,
+                        "{what}: takes {taken}, states {stated}"
+                    );
+                    read += 1;
+                }
+            }
+        }
+        assert!(read >= 12, "{read} kernels read back");
+    }
 }

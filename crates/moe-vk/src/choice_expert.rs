@@ -219,6 +219,137 @@ fn variant_pipeline(
     gpu.pipeline(&k.id, &spirv)
 }
 
+/// One kernel of the expert stages: a standard kernel by its key, or the
+/// text of a variant kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpertSource {
+    /// A standard kernel.
+    Standard(KernelKey),
+    /// A variant kernel.
+    Variant(KernelSrc),
+}
+
+impl ExpertSource {
+    /// The GLSL source.
+    pub fn glsl(&self) -> Result<String> {
+        match self {
+            ExpertSource::Standard(k) => k.glsl(),
+            ExpertSource::Variant(k) => Ok(k.glsl.clone()),
+        }
+    }
+
+    fn pipeline(&self, gpu: &mut Gpu, kernels: &mut Kernels) -> Result<crate::device::PipelineId> {
+        match self {
+            ExpertSource::Standard(k) => kernels.pipeline(gpu, k),
+            ExpertSource::Variant(k) => variant_pipeline(gpu, kernels, k),
+        }
+    }
+}
+
+/// The kernels [`expert_stages`] runs for a variant at a row stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertSources {
+    /// Up-projection.
+    pub up: ExpertSource,
+    /// Down-projection.
+    pub down: ExpertSource,
+    /// Statistics of a variant down-projection.
+    pub stats: Option<KernelSrc>,
+}
+
+impl ExpertSources {
+    /// All sources, for checks of what the kernels declare against their
+    /// text ([`crate::requires`]).
+    pub fn glsl(&self) -> Result<Vec<String>> {
+        let mut out = vec![self.up.glsl()?, self.down.glsl()?];
+        if let Some(s) = &self.stats {
+            out.push(s.glsl.clone());
+        }
+        Ok(out)
+    }
+}
+
+/// The kernels of the expert stages of `k` in `shape` at row stage `stage`
+/// (`skip`: skip the zero columns of `w2`; `strict`: `precise` arithmetic of
+/// the standard kernels; `plan`: plan of the standard kernels). No device is
+/// involved: the same sources whatever runs them.
+pub fn expert_sources(
+    k: ExpertKernel,
+    shape: ExpertShape,
+    stage: u32,
+    plan: ExpertPlan,
+    skip: bool,
+    strict: bool,
+) -> Result<ExpertSources> {
+    check(k, shape, stage)?;
+    let v = k.variant.resolve(shape);
+    let ExpertVariant::Split { up, down } = v else {
+        return Err(Error::Plan("fused expert kernels are not available".into()));
+    };
+    let up = match (k.t64, std_up_key(v, shape, stage, plan, strict)) {
+        (Some(t), _) => ExpertSource::Variant(crate::variant2::expert::up_t64_glsl(
+            shape,
+            stage,
+            t.prefetch,
+            t.inputs_in_shared,
+            Mode::Full,
+        )),
+        (None, Some(key)) => ExpertSource::Standard(key),
+        (None, None) => match up {
+            Up::Lane { staged, dec } => {
+                ExpertSource::Variant(up_lane_glsl(shape, stage, staged, dec, Mode::Full))
+            }
+            _ => return Err(Error::Plan("expert up-projection: no kernel".into())),
+        },
+    };
+    let down_src = match std_down_key(v, shape, stage, plan, skip, strict) {
+        Some(key) => ExpertSource::Standard(key),
+        None => match down {
+            Down::Cols {
+                slice,
+                unroll,
+                local_size,
+                hlds,
+                word,
+            } => match k.down_groups {
+                Some(dg) => {
+                    if local_size != crate::variant2::expert::DOWN_LS {
+                        return Err(Error::Plan(
+                            "grouped down-projection: 96 lanes per workgroup".into(),
+                        ));
+                    }
+                    ExpertSource::Variant(crate::variant2::expert::down_grouped_glsl(
+                        shape,
+                        stage,
+                        dg,
+                        slice,
+                        skip,
+                        Mode::Full,
+                    ))
+                }
+                None => ExpertSource::Variant(down_cols_glsl(
+                    shape,
+                    stage,
+                    slice,
+                    unroll,
+                    local_size,
+                    hlds,
+                    word,
+                    skip,
+                    Mode::Full,
+                )),
+            },
+            Down::Std => return Err(Error::Plan("expert down-projection: no kernel".into())),
+        },
+    };
+    let stats = (!matches!(down, Down::Std)).then(|| StatsKey { shape, skip }.src());
+    Ok(ExpertSources {
+        up,
+        down: down_src,
+        stats,
+    })
+}
+
 /// The stages of the expert kernels: mask clear, up-projection,
 /// down-projection, and for variant down-projections the statistics.
 pub fn expert_stages(
@@ -227,7 +358,6 @@ pub fn expert_stages(
     o: &ExpertOperands<'_>,
 ) -> Result<Vec<Stage>> {
     check(o.variant, o.shape, o.stage)?;
-    let t64 = o.variant.t64;
     let v = o.variant.variant.resolve(o.shape);
     let es = o.shape;
     let (tb, t) = o.tables;
@@ -245,32 +375,9 @@ pub fn expert_stages(
         bytes: u64::from(mask_words) * 4,
         value: 0,
     }];
-    let ExpertVariant::Split { up, down } = v else {
-        return Err(Error::Plan("fused expert kernels are not available".into()));
-    };
+    let sources = expert_sources(o.variant, es, o.stage, o.plan, o.skip, o.strict)?;
     // Up-projection.
-    let up_pipe = match (t64, std_up_key(v, es, o.stage, o.plan, o.strict)) {
-        (Some(t), _) => variant_pipeline(
-            gpu,
-            kernels,
-            &crate::variant2::expert::up_t64_glsl(
-                es,
-                o.stage,
-                t.prefetch,
-                t.inputs_in_shared,
-                Mode::Full,
-            ),
-        )?,
-        (None, Some(k)) => kernels.pipeline(gpu, &k)?,
-        (None, None) => match up {
-            Up::Lane { staged, dec } => variant_pipeline(
-                gpu,
-                kernels,
-                &up_lane_glsl(es, o.stage, staged, dec, Mode::Full),
-            )?,
-            _ => return Err(Error::Plan("expert up-projection: no kernel".into())),
-        },
-    };
+    let up_pipe = sources.up.pipeline(gpu, kernels)?;
     let mut pc = [0u32; PC_WORDS];
     pc[1] = tb + t.items();
     pc[4] = o.x.1;
@@ -301,67 +408,19 @@ pub fn expert_stages(
     pc[2] = 0;
     pc[3] = 0;
     pc[4] = mb;
-    let down_pipe = match std_down_key(v, es, o.stage, o.plan, o.skip, o.strict) {
-        Some(k) => {
-            pc[5] = mb + mask_words;
-            kernels.pipeline(gpu, &k)?
+    if matches!(sources.down, ExpertSource::Standard(_)) {
+        pc[5] = mb + mask_words;
+    } else {
+        pc[5] = words(gpu, eb.z)?;
+        let need = u64::from(items) * u64::from(v.slices(es)) * u64::from(es.latent);
+        if need > u64::from(pc[5]) {
+            return Err(Error::Plan(format!(
+                "{}: the expert output buffer holds {} words, the variant needs {need}",
+                o.label, pc[5]
+            )));
         }
-        None => match down {
-            Down::Cols {
-                slice,
-                unroll,
-                local_size,
-                hlds,
-                word,
-            } => {
-                pc[5] = words(gpu, eb.z)?;
-                let need = u64::from(items) * u64::from(v.slices(es)) * u64::from(es.latent);
-                if need > u64::from(pc[5]) {
-                    return Err(Error::Plan(format!(
-                        "{}: the expert output buffer holds {} words, the variant needs {need}",
-                        o.label, pc[5]
-                    )));
-                }
-                match o.variant.down_groups {
-                    Some(dg) => {
-                        if local_size != crate::variant2::expert::DOWN_LS {
-                            return Err(Error::Plan(
-                                "grouped down-projection: 96 lanes per workgroup".into(),
-                            ));
-                        }
-                        variant_pipeline(
-                            gpu,
-                            kernels,
-                            &crate::variant2::expert::down_grouped_glsl(
-                                es,
-                                o.stage,
-                                dg,
-                                slice,
-                                o.skip,
-                                Mode::Full,
-                            ),
-                        )?
-                    }
-                    None => variant_pipeline(
-                        gpu,
-                        kernels,
-                        &down_cols_glsl(
-                            es,
-                            o.stage,
-                            slice,
-                            unroll,
-                            local_size,
-                            hlds,
-                            word,
-                            o.skip,
-                            Mode::Full,
-                        ),
-                    )?,
-                }
-            }
-            Down::Std => return Err(Error::Plan("expert down-projection: no kernel".into())),
-        },
-    };
+    }
+    let down_pipe = sources.down.pipeline(gpu, kernels)?;
     stages.push(Stage::Indirect {
         work: Work {
             label: format!("{} experts down", o.label),
@@ -378,12 +437,8 @@ pub fn expert_stages(
         args: eb.tables,
         args_offset: u64::from(tb + t.down_args()) * 4,
     });
-    if !matches!(down, Down::Std) {
-        let key = StatsKey {
-            shape: es,
-            skip: o.skip,
-        };
-        let pipe = variant_pipeline(gpu, kernels, &key.src())?;
+    if let Some(stats) = &sources.stats {
+        let pipe = variant_pipeline(gpu, kernels, stats)?;
         let mut pc = [0u32; PC_WORDS];
         pc[1] = tb + t.up_args() + 1;
         pc[2] = tb + t.items();
@@ -548,5 +603,102 @@ mod tests {
         }
         .src();
         assert!(s.glsl.contains("HIDDEN 4096"));
+    }
+
+    /// The expert variants declare no subgroup operation and at most 32 KiB
+    /// of workgroup memory ([`crate::kernel_choice::KernelTuning::requires`]).
+    /// Held against the text of every kernel a variant of the catalogue runs,
+    /// in the shapes of the real model and of the test models, at every row
+    /// stage the variant accepts; with them the kernels that are the same
+    /// for every variant (statistics, the mix over slices).
+    #[test]
+    fn the_expert_variants_declare_what_their_sources_need() {
+        use crate::kernel_choice::{KernelTuning, expert_catalogue};
+        use crate::requires::{Limits, Requires, scan_glsl, scan_shared_bytes};
+        let shapes = [
+            ExpertShape {
+                latent: 768,
+                hidden: 4096,
+                top_k: 10,
+            },
+            ExpertShape {
+                latent: 32,
+                hidden: 64,
+                top_k: 10,
+            },
+        ];
+        let mut kernels = 0;
+        let mut largest = 0;
+        for (name, k) in expert_catalogue() {
+            // What the choice of this variant declares.
+            let s = |v: &str| [v, v, v, v].map(str::to_string);
+            let tuning = KernelTuning {
+                name: name.into(),
+                expert: s(name),
+                ..KernelTuning::standard()
+            };
+            let declared = tuning
+                .requires()
+                .into_iter()
+                .filter(|(what, _)| what.starts_with("expert"))
+                .fold(Requires::NONE, |all, (_, r)| all.and(r));
+            for shape in shapes {
+                for stage in [1, 2, 3, 4, 8] {
+                    let Ok(sources) =
+                        expert_sources(k, shape, stage, ExpertPlan::DEFAULT, true, true)
+                    else {
+                        // The variant does not run in this shape or stage.
+                        continue;
+                    };
+                    for glsl in sources.glsl().unwrap() {
+                        let found = scan_glsl(&glsl);
+                        let what = format!("{name}, {}, stage {stage}", shape.name());
+                        assert_eq!(found.min_subgroup, 0, "{what}: a fixed subgroup width");
+                        assert_eq!(
+                            found.subgroup_ops & !declared.subgroup_ops,
+                            0,
+                            "{what}: undeclared subgroup operations"
+                        );
+                        let shared = scan_shared_bytes(&glsl)
+                            .unwrap_or_else(|| panic!("{what}: workgroup memory not readable"));
+                        // The standard kernels of a variant need nothing declared:
+                        // every device offers what they take.
+                        let limit = if name == "std" {
+                            16 << 10
+                        } else {
+                            declared.shared_bytes
+                        };
+                        assert!(
+                            shared <= limit,
+                            "{what}: {shared} bytes of workgroup memory, declared {limit}"
+                        );
+                        largest = largest.max(shared);
+                        kernels += 1;
+                    }
+                }
+            }
+            // A device that offers what is declared is not refused.
+            if name != "std" {
+                let offers = Limits {
+                    subgroup_size: 4,
+                    subgroup_ops: declared.subgroup_ops,
+                    shared_bytes: declared.shared_bytes,
+                };
+                assert!(tuning.unmet(&offers).is_none(), "{name}");
+            }
+        }
+        eprintln!(
+            "{kernels} kernels of the expert variants read back, the largest takes {largest} bytes of workgroup memory"
+        );
+        assert!(kernels > 100, "{kernels} kernels read back");
+        assert!(
+            largest > 16 << 10,
+            "the largest kernel takes {largest} bytes"
+        );
+        for slices in [1, 32, 128] {
+            let k = mix_norm_slices_glsl(768, 10, 1e-5f32.to_bits(), slices).unwrap();
+            assert_eq!(scan_glsl(&k.glsl).subgroup_ops, 0);
+            assert!(scan_shared_bytes(&k.glsl).unwrap() <= 16 << 10);
+        }
     }
 }

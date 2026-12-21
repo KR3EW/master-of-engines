@@ -149,12 +149,161 @@ impl fmt::Display for Unmet {
 /// classes of the functions it calls, and the smallest subgroup for shuffles
 /// by a fixed distance that no `gl_SubgroupSize` test guards (a loop
 /// `for (uint s = Nu; ...)` around a shuffle by `s` reaches lane `s` and so
-/// needs `2N` lanes). Workgroup memory is not read back (the kernels size it
-/// from their parameters); declarations state it.
+/// needs `2N` lanes). Workgroup memory is read back by [`scan_shared_bytes`].
 pub fn scan_glsl(glsl: &str) -> Requires {
     let active = active_lines(glsl);
     let glsl = active.join("\n");
     scan_active(&glsl)
+}
+
+/// The workgroup memory a kernel takes, read back from its source: the sum
+/// of its `shared` declarations, with the array lengths evaluated from the
+/// integer `#define`s and `const uint`s of the source. `None` where a length
+/// or a type cannot be evaluated (a test that holds a declaration against
+/// the source then fails instead of passing on a guess). Vectors of three
+/// count as four components.
+pub fn scan_shared_bytes(glsl: &str) -> Option<u32> {
+    use std::collections::HashMap;
+    let mut defs: HashMap<String, u64> = HashMap::new();
+    let mut total = 0u64;
+    for line in active_lines(glsl) {
+        let t = line.trim();
+        let named = |rest: &str| -> Option<(String, String)> {
+            let (name, value) = rest.trim().split_once(char::is_whitespace)?;
+            let plain = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+            plain.then(|| (name.to_string(), value.to_string()))
+        };
+        if let Some(rest) = t.strip_prefix("#define ") {
+            if let Some((name, value)) = named(rest)
+                && let Some(v) = eval_uint(&value, &defs)
+            {
+                defs.insert(name, v);
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("const uint ") {
+            if let Some((name, value)) = rest.split_once('=')
+                && let Some(v) = eval_uint(value.trim().trim_end_matches(';'), &defs)
+            {
+                defs.insert(name.trim().to_string(), v);
+            }
+            continue;
+        }
+        let Some(rest) = t.strip_prefix("shared ") else {
+            continue;
+        };
+        let (ty, decl) = rest.trim().split_once(char::is_whitespace)?;
+        let element = match ty {
+            "float" | "int" | "uint" | "bool" => 4,
+            "vec2" | "ivec2" | "uvec2" => 8,
+            "vec3" | "ivec3" | "uvec3" | "vec4" | "ivec4" | "uvec4" => 16,
+            "float16_t" | "int16_t" | "uint16_t" => 2,
+            "f16vec2" => 4,
+            "f16vec3" | "f16vec4" => 8,
+            _ => return None,
+        };
+        let decl = decl.trim().strip_suffix(';')?;
+        let count = match decl.split_once('[') {
+            None => 1,
+            Some((_, len)) => eval_uint(len.strip_suffix(']')?, &defs)?,
+        };
+        total = total.checked_add(count.checked_mul(element)?)?;
+    }
+    u32::try_from(total).ok()
+}
+
+/// Value of an unsigned integer expression of a kernel source: literals
+/// (with or without `u`), names from `defs`, parentheses, `* / %`, `+ -`,
+/// `<< >>` in the precedence of GLSL. `None` for anything else.
+fn eval_uint(expr: &str, defs: &std::collections::HashMap<String, u64>) -> Option<u64> {
+    struct Parser<'a> {
+        tokens: Vec<&'a str>,
+        at: usize,
+        defs: &'a std::collections::HashMap<String, u64>,
+    }
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<&'a str> {
+            self.tokens.get(self.at).copied()
+        }
+        fn primary(&mut self) -> Option<u64> {
+            let t = self.peek()?;
+            self.at += 1;
+            if t == "(" {
+                let v = self.shift()?;
+                (self.peek()? == ")").then(|| self.at += 1)?;
+                return Some(v);
+            }
+            if t.starts_with(|c: char| c.is_ascii_digit()) {
+                return t.trim_end_matches(['u', 'U']).parse().ok();
+            }
+            self.defs.get(t).copied()
+        }
+        fn product(&mut self) -> Option<u64> {
+            let mut v = self.primary()?;
+            while let Some(op) = self.peek().filter(|t| matches!(*t, "*" | "/" | "%")) {
+                self.at += 1;
+                let r = self.primary()?;
+                v = match op {
+                    "*" => v.checked_mul(r)?,
+                    "/" => v.checked_div(r)?,
+                    _ => v.checked_rem(r)?,
+                };
+            }
+            Some(v)
+        }
+        fn sum(&mut self) -> Option<u64> {
+            let mut v = self.product()?;
+            while let Some(op) = self.peek().filter(|t| matches!(*t, "+" | "-")) {
+                let plus = op == "+";
+                self.at += 1;
+                let r = self.product()?;
+                v = if plus {
+                    v.checked_add(r)?
+                } else {
+                    v.checked_sub(r)?
+                };
+            }
+            Some(v)
+        }
+        fn shift(&mut self) -> Option<u64> {
+            let mut v = self.sum()?;
+            while let Some(op) = self.peek().filter(|t| matches!(*t, "<<" | ">>")) {
+                let left = op == "<<";
+                self.at += 1;
+                let r = u32::try_from(self.sum()?).ok()?;
+                v = if left {
+                    v.checked_shl(r)?
+                } else {
+                    v.checked_shr(r)?
+                };
+            }
+            Some(v)
+        }
+    }
+    // Tokens: names and numbers, the two shifts, single characters.
+    let mut tokens = Vec::new();
+    let mut rest = expr.trim();
+    while !rest.is_empty() {
+        let len = if rest.starts_with("<<") || rest.starts_with(">>") {
+            2
+        } else if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len())
+        } else if rest.starts_with(['(', ')', '*', '/', '%', '+', '-']) {
+            1
+        } else {
+            return None;
+        };
+        tokens.push(&rest[..len]);
+        rest = rest[len..].trim_start();
+    }
+    let mut parser = Parser {
+        tokens,
+        at: 0,
+        defs,
+    };
+    let v = parser.shift()?;
+    (parser.at == parser.tokens.len()).then_some(v)
 }
 
 /// The lines of `glsl` the preprocessor keeps, for the conditions it can
@@ -395,6 +544,24 @@ mod tests {
                 "{key:?}: undeclared subgroup operations"
             );
         }
+    }
+
+    #[test]
+    fn workgroup_memory_is_read_back_from_the_declarations() {
+        let src = "#define R 8u\n#define LS 64\n#define STRIDE (LS + 1u)\nconst uint HALF = LS >> 1u;\n\
+                   shared uint tile[LS * STRIDE];\nshared vec4 xs[R * (HALF - 2u)];\nshared float one;\n\
+                   #if R == 4\nshared float never[1000];\n#endif\n";
+        assert_eq!(scan_shared_bytes(src), Some(64 * 65 * 4 + 8 * 30 * 16 + 4));
+        assert_eq!(scan_shared_bytes("void main() {}\n"), Some(0));
+        // A length that cannot be evaluated is no guess.
+        assert_eq!(scan_shared_bytes("shared float a[N];\n"), None);
+        assert_eq!(scan_shared_bytes("shared mat4 m[2];\n"), None);
+        let defs = std::collections::HashMap::from([("A".to_string(), 6u64)]);
+        assert_eq!(eval_uint("(A + 31u) >> 5u", &defs), Some(1));
+        assert_eq!(eval_uint("2 + A * 3 - 4 / 2", &defs), Some(18));
+        assert_eq!(eval_uint("A +", &defs), None);
+        assert_eq!(eval_uint("A ? 1 : 2", &defs), None);
+        assert_eq!(eval_uint("1 - 2", &defs), None);
     }
 
     #[test]
