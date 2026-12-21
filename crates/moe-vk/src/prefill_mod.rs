@@ -10,6 +10,8 @@
 //!
 //! * [`kern`]: kernels (tiled products, grouped experts, GDP over the rows of a
 //!   chunk, router and sorting by expert).
+//! * [`gdpseq`]: the GDP state over the rows of a chunk with one small
+//!   workgroup per group of state rows (same bits as the per-head kernel).
 //! * [`attn`]: attention of a chunk with the paged store.
 //! * [`plan`]: cutting a chunk into submissions below the time budget, with
 //!   room for other work between two submissions.
@@ -22,6 +24,10 @@
 pub mod attn;
 #[path = "prefill_bench.rs"]
 pub mod bench;
+#[path = "prefill_gdpconv.rs"]
+pub mod gdpconv;
+#[path = "prefill_gdpseq.rs"]
+pub mod gdpseq;
 #[path = "prefill_gen.rs"]
 pub mod kern;
 #[path = "prefill_ops.rs"]

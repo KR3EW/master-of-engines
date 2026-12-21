@@ -26,8 +26,14 @@
 //! the write kernels, for comparison), `--prefill-threshold N` (rows of one
 //! conversation in a pass from which the prefill path reads them, default
 //! 32), `--prefill-chunk N` (rows per prefill chunk, default 2048),
-//! `--prefill-tflops X` (rate the prefill planner starts from, default 0.2;
-//! it follows the measured submissions), `--sampled` (vendor
+//! `--prefill-tflops X` (rate the prefill planner starts from; without it the
+//! device profile, else 0.2; it follows the measured submissions),
+//! `--prefill-profile` (one stage per submission: seconds per kind of work
+//! in `run.prompt_path.profile_s`; slower), `--prefill-standard-experts`
+//! (the standard grouped expert kernels instead of the searched ones; same
+//! bits), `--prefill-gdp-plan auto|head|default|l4-g8-ahead|l4-g16-ahead`
+//! (the GDP state kernel of the prefill path; `auto` is the device profile;
+//! every plan gives the same bits), `--sampled` (vendor
 //! sampling: temperature 1, `min_p` 0.005; default greedy), `--seed S`,
 //! `--mtp` (feed the MTP block, draft three tokens at the end),
 //! `--compare-ref` (after the timed run: the same tokens through the device
@@ -108,7 +114,10 @@ struct Args {
     kv_fp8: bool,
     prefill_threshold: u32,
     prefill_chunk: u32,
-    prefill_tflops: f64,
+    prefill_tflops: Option<f64>,
+    prefill_profile: bool,
+    prefill_standard_experts: bool,
+    prefill_gdp: moe_vk::prefill::gdpseq::GdpKernel,
     chunk_given: bool,
     kernel_tuning: String,
     warm_kernels: bool,
@@ -120,7 +129,7 @@ struct Args {
     probe_passes: usize,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -159,7 +168,10 @@ fn parse() -> Result<Args, String> {
         kv_fp8: false,
         prefill_threshold: 32,
         prefill_chunk: 2048,
-        prefill_tflops: 0.2,
+        prefill_tflops: None,
+        prefill_profile: false,
+        prefill_standard_experts: false,
+        prefill_gdp: moe_vk::prefill::gdpseq::GdpKernel::Auto,
         chunk_given: false,
         kernel_tuning: "device".into(),
         warm_kernels: false,
@@ -198,7 +210,22 @@ fn parse() -> Result<Args, String> {
             "--write-path" => a.prefill_threshold = 0,
             "--prefill-threshold" => a.prefill_threshold = num(val(&mut it, &name)?, &name)?,
             "--prefill-chunk" => a.prefill_chunk = num(val(&mut it, &name)?, &name)?,
-            "--prefill-tflops" => a.prefill_tflops = num(val(&mut it, &name)?, &name)?,
+            "--prefill-tflops" => a.prefill_tflops = Some(num(val(&mut it, &name)?, &name)?),
+            "--prefill-profile" => a.prefill_profile = true,
+            "--prefill-standard-experts" => a.prefill_standard_experts = true,
+            "--prefill-gdp-plan" => {
+                use moe_vk::prefill::gdpseq::{
+                    GdpKernel, GdpSeqPlan, PLAN_L4_G8_AHEAD, PLAN_L4_G16_AHEAD,
+                };
+                a.prefill_gdp = match val(&mut it, &name)?.as_str() {
+                    "auto" => GdpKernel::Auto,
+                    "head" => GdpKernel::Head,
+                    "default" => GdpKernel::Seq(GdpSeqPlan::DEFAULT),
+                    "l4-g8-ahead" => GdpKernel::Seq(PLAN_L4_G8_AHEAD),
+                    "l4-g16-ahead" => GdpKernel::Seq(PLAN_L4_G16_AHEAD),
+                    other => return Err(format!("--prefill-gdp-plan: unknown plan {other}")),
+                };
+            }
             "--seed" => a.seed = num(val(&mut it, &name)?, &name)?,
             "--max-context" => a.max_context = num(val(&mut it, &name)?, &name)?,
             "--cache-dir" => a.cache_dir = Some(PathBuf::from(val(&mut it, &name)?)),
@@ -244,7 +271,7 @@ fn parse() -> Result<Args, String> {
     if a.chunk == 0 || a.chunk as u64 > u64::from(a.max_context) {
         return Err("--chunk must be in 1..=max-context".into());
     }
-    if a.prefill_chunk == 0 || a.prefill_tflops.is_nan() || a.prefill_tflops <= 0.0 {
+    if a.prefill_chunk == 0 || a.prefill_tflops.is_some_and(|t| t.is_nan() || t <= 0.0) {
         return Err("--prefill-chunk and --prefill-tflops must be positive".into());
     }
     if !(0.01..=1.5).contains(&a.budget) {
@@ -457,10 +484,19 @@ fn vk_options(args: &Args, load: LoadOptions, device: DeviceConfig) -> VkOptions
             args.prefill_threshold
         },
         prefill_chunk: args.prefill_chunk.min(args.max_context),
+        // An explicit start rate wins over the device profile.
         prefill: moe_vk::prefill::run::PrefillOptions {
             cost: moe_vk::prefill::ops::PfCost {
-                flops_per_s: args.prefill_tflops * 1e12,
+                flops_per_s: args.prefill_tflops.unwrap_or(0.2) * 1e12,
                 ..moe_vk::prefill::ops::PfCost::default()
+            },
+            cost_from_device: args.prefill_tflops.is_none(),
+            profile: args.prefill_profile,
+            gdp_kernel: args.prefill_gdp,
+            expert_kernels: if args.prefill_standard_experts {
+                moe_vk::prefill::run::kern2::ExpertKernels::Standard
+            } else {
+                moe_vk::prefill::run::kern2::ExpertKernels::Searched
             },
             ..moe_vk::prefill::run::PrefillOptions::default()
         },
@@ -730,6 +766,9 @@ fn generate(
         "prefill_threshold": vk.prefill_threshold(),
         "prefill_chunk": args.prefill_chunk,
         "prefill_tflops_start": args.prefill_tflops,
+        "prefill_profile": args.prefill_profile,
+        "prefill_standard_experts": args.prefill_standard_experts,
+        "prefill_gdp_plan": args.prefill_gdp.name(),
         "prompt_pass_rows": args.chunk,
     });
 
@@ -1235,6 +1274,16 @@ fn timed(
             .map(|p| p["prefill"]["longest_submission_s"].as_f64().unwrap_or(0.0))
             .fold(0.0, f64::max);
         let rows = get("rows");
+        let mut profile = serde_json::Map::new();
+        for p in &prompt_passes {
+            if let Some(o) = p["prefill"]["profile_s"].as_object() {
+                for (k, v) in o {
+                    let cur = profile.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                    profile.insert(k.clone(), json!(cur + v.as_f64().unwrap_or(0.0)));
+                }
+            }
+        }
+        let profile_s = Value::Object(profile);
         json!({
             "path": if rows > 0.0 { "prefill" } else { "write" },
             "threshold": vk.prefill_threshold(),
@@ -1247,6 +1296,7 @@ fn timed(
             "longest_submission_s": longest,
             "tokens_per_s": prompt.len() as f64 / prompt_s.max(1e-9),
             "tokens_per_s_device": if get("seconds") > 0.0 { rows / get("seconds") } else { 0.0 },
+            "profile_s": profile_s,
             "rates_after_calibration": vk.prefill_options().map(|o| json!({
                 "tflops": o.cost.flops_per_s / 1e12,
                 "gb_per_s": o.cost.bytes_per_s / 1e9,

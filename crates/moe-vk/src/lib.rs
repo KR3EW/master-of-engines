@@ -54,6 +54,7 @@ pub mod norm;
 pub mod pack;
 #[path = "prefill_mod.rs"]
 pub mod prefill;
+pub mod pvariant;
 pub mod requires;
 pub mod selftest;
 pub mod seq;

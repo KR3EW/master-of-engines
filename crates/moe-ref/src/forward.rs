@@ -524,7 +524,13 @@ fn moe(
     let par = model.par();
     let want_mask = sink.row.is_some();
     // 1. Router: the bias is added to the score, not to the logit.
-    let p: Vec<f32> = w.gate.mul_par(z, par).into_iter().map(sigmoid).collect();
+    // The router keeps `f32` inputs under every product rounding.
+    let p: Vec<f32> = w
+        .gate
+        .mul_par(z, par.exact())
+        .into_iter()
+        .map(sigmoid)
+        .collect();
     let keys: Vec<f32> = p.iter().zip(&w.router_bias).map(|(p, b)| p + b).collect();
     // A NaN key counts as +∞; the lower expert index wins a tie.
     let rank = |e: usize| {

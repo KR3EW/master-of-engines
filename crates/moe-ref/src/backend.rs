@@ -107,6 +107,15 @@ impl RefBackend {
         &self.model
     }
 
+    /// Sets how the matrix products of the rows computed from now on round their inputs
+    /// ([`crate::math::ProductRounding`]): every product of the layers and of the MTP block,
+    /// not the router and not the output head. [`crate::math::ProductRounding::F32`] is the
+    /// definition of the model; the others recompute a prefill with FP16 matrix instructions.
+    pub fn set_product_rounding(&mut self, rounding: crate::math::ProductRounding) {
+        let par = self.model.par().with_rounding(rounding);
+        self.model.set_par(par);
+    }
+
     /// Starts recording intermediate values of every row computed from now on (dropping what
     /// was recorded before), or stops recording.
     pub fn set_trace(&mut self, on: bool) {

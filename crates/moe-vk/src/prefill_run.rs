@@ -41,11 +41,16 @@ use crate::trunkgen::TrunkKey;
 
 use super::PageRun;
 use super::attn::{PfAttnKernel, PfAttnKey};
+use super::gdpseq::GdpKernel;
 use super::kern::{
     PC_UNIT_OFFSET, PfDownKey, PfEpilogue, PfKey, PfProdKey, RouteLayout, RowSource, Tiling,
 };
 use super::ops::{Cut, Live, PfCost, Piece, ProdSpec, pipeline, prod_pieces, work};
 use super::plan::{Group, Interruption, Recorded, RunStats, plan};
+#[path = "prefill2_plan.rs"]
+pub mod adapt;
+#[path = "prefill2_kern.rs"]
+pub mod kern2;
 
 /// Largest number of snapshots per chunk.
 pub const MAX_SNAPSHOTS: u32 = 16;
@@ -82,6 +87,13 @@ pub struct PrefillOptions {
     /// loop; same bits). Off by default: no gain measured on the Mac; the
     /// self test measures both on a device.
     pub gdp_split: bool,
+    /// Kernel of the GDP state: the per-head reference (with
+    /// `gdp_registers` and `gdp_split`) or a sequential plan with small
+    /// workgroups (same bits; see [`super::gdpseq`]).
+    pub gdp_kernel: GdpKernel,
+    /// Kernel of the convolution over the rows: the row kernel or a
+    /// row-parallel plan (same bits; see [`super::gdpconv`]).
+    pub gdp_conv: super::gdpconv::ConvKernel,
     /// Device rates for the time estimates.
     pub cost: PfCost,
     /// Time budget per submission (`None`: the device's).
@@ -93,6 +105,21 @@ pub struct PrefillOptions {
     /// Copy the residual streams after every sublayer into a capture buffer
     /// (tests, traces).
     pub capture_streams: bool,
+    /// Rates from the device profile ([`adapt::device_cost`]) instead of
+    /// `cost` when the device is known.
+    pub cost_from_device: bool,
+    /// Upper limit of submissions per chunk (`0`: none); the hard limit per
+    /// submission still holds.
+    pub max_submissions: u32,
+    /// Re-plan the rest of a chunk from its first measured submissions.
+    pub adapt: bool,
+    /// One stage per submission, labelled with the stage (time per kind of
+    /// work; slower, for measurements).
+    pub profile: bool,
+    /// Kernels of the grouped expert products ([`kern2::ExpertKernels`]);
+    /// the searched ones set the expert tiling and the down-projection
+    /// fields themselves. No choice changes a bit.
+    pub expert_kernels: kern2::ExpertKernels,
 }
 
 impl Default for PrefillOptions {
@@ -116,10 +143,17 @@ impl Default for PrefillOptions {
             strict: true,
             gdp_registers: true,
             gdp_split: false,
+            gdp_kernel: GdpKernel::Auto,
+            gdp_conv: super::gdpconv::ConvKernel::Auto,
             cost: PfCost::default(),
             budget_s: None,
             fill: 0.5,
             capture_streams: false,
+            cost_from_device: true,
+            max_submissions: 64,
+            adapt: true,
+            profile: false,
+            expert_kernels: kern2::ExpertKernels::Searched,
         }
     }
 }
@@ -163,16 +197,20 @@ pub struct ChunkRun {
     rec: Recorded,
     report: ChunkReport,
     next: usize,
+    pending: Vec<super::plan::Planned>,
+    scales: adapt::Scales,
+    windows: u32,
+    item_s: Vec<f64>,
 }
 
 impl ChunkRun {
-    /// Submissions of the chunk.
+    /// Submissions of the chunk (as planned now).
     pub fn submissions(&self) -> usize {
-        self.rec.len()
+        self.done() + self.rec.len() - self.next + self.pending.len()
     }
     /// Submissions run so far.
     pub fn done(&self) -> usize {
-        self.next
+        self.item_s.len()
     }
 }
 
@@ -230,7 +268,7 @@ impl PromptRun {
     pub fn chunk_progress(&self) -> Option<(usize, usize, String)> {
         self.current
             .as_ref()
-            .map(|c| (c.next, c.rec.len(), c.rec.label(c.next).to_string()))
+            .map(|c| (c.done(), c.submissions(), c.rec.label(c.next).to_string()))
     }
     /// The chunk the next step begins (first position, rows), if no chunk
     /// runs and rows are left.
@@ -513,7 +551,12 @@ fn region_err(what: &str) -> Error {
 
 impl Prefill {
     /// Prepares the buffers and parameters for `model`.
-    pub fn new(gpu: &mut Gpu, model: &DeviceModel, opts: PrefillOptions) -> Result<Prefill> {
+    pub fn new(gpu: &mut Gpu, model: &DeviceModel, mut opts: PrefillOptions) -> Result<Prefill> {
+        if opts.cost_from_device
+            && let Some(c) = adapt::device_cost(gpu.caps())
+        {
+            opts.cost = c;
+        }
         let desc = &model.desc;
         let d = desc.dim as u32;
         let rows = opts.max_rows;
@@ -521,6 +564,22 @@ impl Prefill {
             return Err(region_err("rows, query batch and context must be positive"));
         }
         opts.dense.check()?;
+        if opts.expert_kernels == kern2::ExpertKernels::Searched
+            && let Some((u, d)) = kern2::fit(
+                &model.moe.experts_shape(),
+                model.moe.clamp,
+                gpu.caps().max_shared_memory_size,
+            )
+        {
+            opts.expert = Tiling {
+                tm: u.tm,
+                tn: u.tn,
+                tmt: u.tmt,
+                tnt: u.tnt,
+                prefetch: true,
+            };
+            (opts.down_tm, opts.down_tqt, opts.down_tnt) = (d.tm, d.tqt, d.tnt);
+        }
         opts.expert.check()?;
         let regions = PfRegions::new(model, rows)?;
         let a = attn_shape(desc, &desc.attn);
@@ -908,8 +967,9 @@ impl Prefill {
     }
 
     /// Corrects the assumed rates from what a chunk measured. Only the
-    /// submissions that carry weight count (estimated at a quarter of the
-    /// largest estimate or more; small ones are dominated by fixed costs);
+    /// submissions that carry weight count (estimated or measured at a
+    /// quarter of the largest or more; small ones are dominated by fixed
+    /// costs);
     /// among them the worst ratio of measured to estimated time decides, so
     /// that the longest submission fits next time. The factor is held to
     /// 0.5..8 per call (rates rise at most twofold per chunk). Returns it.
@@ -921,11 +981,12 @@ impl Prefill {
         if top <= 0.0 {
             return 1.0;
         }
+        let top_s = report.run.seconds.iter().copied().fold(0.0, f64::max);
         let worst = report
             .estimates
             .iter()
             .zip(&report.run.seconds)
-            .filter(|(e, _)| **e >= 0.25 * top)
+            .filter(|(e, g)| **e >= 0.25 * top || **g >= 0.25 * top_s)
             .map(|(e, g)| g / e.max(1e-9))
             .fold(0.0, f64::max);
         if worst <= 0.0 {
@@ -1198,7 +1259,9 @@ impl Prefill {
                     report.dense_macs += p.macs_per_row * u64::from(rows);
                 }
             }
-            let budget = self.budget(gpu);
+            // With re-planning, the first plan cuts at a quarter of the budget:
+            // its first submissions run before any measurement of this chunk.
+            let budget = self.budget(gpu) * if o.adapt { 0.25 } else { 1.0 };
             let planned = plan(&groups, rows, budget, o.cost.seconds_per_dispatch)?;
             report.longest_estimate_s = planned.iter().map(|p| p.est_s).fold(0.0, f64::max);
             report.estimates = planned.iter().map(|p| p.est_s).collect();
@@ -1213,6 +1276,9 @@ impl Prefill {
                     (p.label.clone(), n)
                 })
                 .collect();
+            let (planned, pending) = self.first_window(gpu, planned);
+            report.estimates = planned.iter().chain(&pending).map(|p| p.est_s).collect();
+            report.labels = adapt::labels(planned.iter().chain(&pending));
             let rec = Recorded::record(gpu, planned, o.cost.seconds_per_dispatch)?;
             report.prepare_s = t0.elapsed().as_secs_f64();
             report.run.record_s = rec.record_s;
@@ -1220,6 +1286,10 @@ impl Prefill {
                 rec,
                 report,
                 next: 0,
+                pending,
+                scales: adapt::Scales::default(),
+                windows: 1,
+                item_s: Vec::new(),
             })
         })();
         if result.is_err() {
@@ -1238,8 +1308,12 @@ impl Prefill {
             r.dispatches += s.dispatches;
             r.seconds.extend_from_slice(&s.seconds);
             r.total_s += s.total_s;
+            run.item_s.push(s.seconds.iter().sum());
         }
-        Ok(run.next >= run.rec.len())
+        if run.next >= run.rec.len() && !run.pending.is_empty() {
+            self.next_window(gpu, run)?;
+        }
+        Ok(run.next >= run.rec.len() && run.pending.is_empty())
     }
 
     /// Ends a chunk whose submissions have all run: frees its programs and
@@ -1254,8 +1328,10 @@ impl Prefill {
             rec,
             mut report,
             next,
+            pending,
+            ..
         } = run;
-        let all = next >= rec.len();
+        let all = next >= rec.len() && pending.is_empty();
         rec.free(gpu);
         if !all {
             return Err(region_err(
@@ -1313,7 +1389,6 @@ impl Prefill {
     ) -> Result<ChunkReport> {
         let started = std::time::Instant::now();
         let mut run = self.begin_chunk(gpu, kernels, model, state, base, tokens)?;
-        let total = run.rec.len();
         let mut hook_s = 0.0;
         let result = (|| -> Result<()> {
             loop {
@@ -1324,8 +1399,8 @@ impl Prefill {
                 hook(
                     gpu,
                     &Interruption {
-                        done: run.next,
-                        total,
+                        done: run.done(),
+                        total: run.submissions(),
                         next: run.rec.label(run.next).to_string(),
                         elapsed_s: started.elapsed().as_secs_f64() - hook_s,
                     },
@@ -1875,144 +1950,169 @@ impl Prefill {
                         (work_, r.proj.0, r.proj.1),
                         [0; 5],
                     )?);
-                    let ch = g.channels();
-                    let pipe = pipeline(
-                        gpu,
-                        kernels,
-                        &PfKey::Conv {
-                            channels: ch,
-                            taps: g.taps,
-                        },
-                    )?;
-                    let mut pc = [0u32; PC_WORDS];
-                    pc[1] = r.proj.0;
-                    pc[2] = r.proj.1;
-                    pc[3] = *taps;
-                    pc[4] = pool.slot_base(state.src_slot);
-                    pc[5] = pool.slot_base(state.dst_slot);
-                    pc[6] = self.snap_base;
-                    pc[7] = pool.window_offset(*layer);
-                    pc[10] = 0;
-                    pc[11] = rows;
-                    let units = ch.div_ceil(64);
-                    pieces.push(Piece {
-                        stage: work(
-                            format!("{label} convolution"),
-                            pipe,
-                            [pool.buffer, work_, work_, self.params, self.params],
-                            pc,
-                            1,
-                            units,
-                            0.0,
-                            true,
-                        ),
-                        cut: Cut::Rows,
-                        live: Live::Fixed(units),
-                        row_seconds: o.cost.bytes(f64::from(ch) * 8.0) + 2e-7,
-                        weight_bytes: 0,
-                        macs_per_row: 0,
-                    });
-                    let pipe = pipeline(
-                        gpu,
-                        kernels,
-                        &PfKey::GdpState {
-                            heads: g.heads,
-                            key_dim: g.key_dim,
-                            value_dim: g.value_dim,
-                            steps: g.steps,
-                            eps_bits: eps.to_bits(),
-                            zreg: o.gdp_registers,
-                            split: o.gdp_split,
-                        },
-                    )?;
-                    if o.gdp_split {
-                        let prep = pipeline(
+                    // The convolution over the rows; a row-parallel plan
+                    // keeps its edges in the read-out and inner-value
+                    // regions (adjacent), which nothing reads before the
+                    // GDP state writes the read-out.
+                    let edge_end =
+                        u64::from(r.hidden.0) + u64::from(r.hidden.1) * u64::from(o.max_rows);
+                    let gated_end =
+                        u64::from(r.gated.0) + u64::from(r.gated.1) * u64::from(o.max_rows);
+                    let edge = if gated_end == u64::from(r.hidden.0) {
+                        (r.gated.0, edge_end - u64::from(r.gated.0))
+                    } else {
+                        (r.hidden.0, edge_end - u64::from(r.hidden.0))
+                    };
+                    let cat = super::gdpconv::ConvStages {
+                        pool: pool.buffer,
+                        work: work_,
+                        params: self.params,
+                        proj: r.proj,
+                        taps: *taps,
+                        src_slot: pool.slot_base(state.src_slot),
+                        dst_slot: pool.slot_base(state.dst_slot),
+                        snap_base: self.snap_base,
+                        window: pool.window_offset(*layer),
+                        edge,
+                        rows,
+                    };
+                    pieces.extend(super::gdpconv::conv_pieces(
+                        gpu, kernels, &label, g, o.gdp_conv, &cat, &o.cost,
+                    )?);
+                    let seq_plan = match o.gdp_kernel.resolve(gpu.caps(), rows) {
+                        GdpKernel::Seq(p) => Some(super::gdpseq::usable(p, &g)),
+                        GdpKernel::Head | GdpKernel::Auto => None,
+                    };
+                    // The profile's rate holds for the profile's plans only.
+                    let speedup = match o.gdp_kernel {
+                        GdpKernel::Auto => {
+                            super::gdpseq::profile(gpu.caps()).map(|p| p.state_speedup)
+                        }
+                        _ => None,
+                    };
+                    if let Some(plan) = seq_plan {
+                        let at = super::gdpseq::SeqStages {
+                            pool: pool.buffer,
+                            work: work_,
+                            params: self.params,
+                            proj: r.proj,
+                            norms: r.gdp_norms,
+                            gated: r.gated,
+                            params_base: *sbase,
+                            src_slot: pool.slot_base(state.src_slot),
+                            dst_slot: pool.slot_base(state.dst_slot),
+                            z_offset: pool.z_offset(*layer),
+                            snap_base: self.snap_base,
+                            rows,
+                            max_rows: o.max_rows,
+                            speedup,
+                        };
+                        pieces.extend(super::gdpseq::seq_pieces(
+                            gpu, kernels, &label, g, eps, plan, &at, &o.cost,
+                        )?);
+                    } else {
+                        let pipe = pipeline(
                             gpu,
                             kernels,
-                            &PfKey::GdpPrep {
+                            &PfKey::GdpState {
                                 heads: g.heads,
                                 key_dim: g.key_dim,
                                 value_dim: g.value_dim,
                                 steps: g.steps,
+                                eps_bits: eps.to_bits(),
+                                zreg: o.gdp_registers,
+                                split: o.gdp_split,
                             },
                         )?;
+                        if o.gdp_split {
+                            let prep = pipeline(
+                                gpu,
+                                kernels,
+                                &PfKey::GdpPrep {
+                                    heads: g.heads,
+                                    key_dim: g.key_dim,
+                                    value_dim: g.value_dim,
+                                    steps: g.steps,
+                                },
+                            )?;
+                            let mut pc = [0u32; PC_WORDS];
+                            pc[1] = r.proj.0;
+                            pc[2] = r.proj.1;
+                            pc[12] = r.gdp_norms.0;
+                            pc[13] = r.gdp_norms.1;
+                            pieces.push(units_piece(
+                                work(
+                                    format!("{label} norms"),
+                                    prep,
+                                    [work_, work_, work_, self.params, self.params],
+                                    pc,
+                                    g.heads,
+                                    o.max_rows,
+                                    o.cost.bytes(f64::from(g.proj_rows()) * 4.0),
+                                    true,
+                                ),
+                                Live::Rows,
+                            ));
+                        }
                         let mut pc = [0u32; PC_WORDS];
                         pc[1] = r.proj.0;
                         pc[2] = r.proj.1;
-                        pc[12] = r.gdp_norms.0;
-                        pc[13] = r.gdp_norms.1;
-                        pieces.push(units_piece(
-                            work(
-                                format!("{label} norms"),
-                                prep,
-                                [work_, work_, work_, self.params, self.params],
-                                pc,
-                                g.heads,
-                                o.max_rows,
-                                o.cost.bytes(f64::from(g.proj_rows()) * 4.0),
-                                true,
-                            ),
-                            Live::Rows,
-                        ));
-                    }
-                    let mut pc = [0u32; PC_WORDS];
-                    pc[1] = r.proj.0;
-                    pc[2] = r.proj.1;
-                    pc[3] = *sbase;
-                    pc[4] = pool.slot_base(state.src_slot);
-                    pc[5] = pool.z_offset(*layer);
-                    pc[6] = r.gated.0;
-                    pc[7] = r.gated.1;
-                    pc[8] = pool.slot_base(state.dst_slot);
-                    pc[9] = self.snap_base;
-                    pc[10] = 0;
-                    pc[11] = rows;
-                    pc[12] = r.gdp_norms.0;
-                    pc[13] = r.gdp_norms.1;
-                    pieces.push(Piece {
-                        stage: work(
-                            format!("{label} state"),
-                            pipe,
-                            [pool.buffer, work_, work_, self.params, self.params],
-                            pc,
-                            1,
-                            g.heads,
-                            0.0,
-                            true,
-                        ),
-                        cut: Cut::Rows,
-                        live: Live::Fixed(g.heads),
-                        row_seconds: o.cost.gdp_row_s,
-                        weight_bytes: 0,
-                        macs_per_row: 0,
-                    });
-                    if o.gdp_split {
-                        let post = pipeline(
-                            gpu,
-                            kernels,
-                            &PfKey::GdpPost {
-                                heads: g.heads,
-                                value_dim: g.value_dim,
-                                eps_bits: eps.to_bits(),
-                            },
-                        )?;
-                        let mut pc = [0u32; PC_WORDS];
                         pc[3] = *sbase;
+                        pc[4] = pool.slot_base(state.src_slot);
+                        pc[5] = pool.z_offset(*layer);
                         pc[6] = r.gated.0;
                         pc[7] = r.gated.1;
-                        pieces.push(units_piece(
-                            work(
-                                format!("{label} read-out norm"),
-                                post,
-                                [work_, work_, work_, self.params, self.params],
+                        pc[8] = pool.slot_base(state.dst_slot);
+                        pc[9] = self.snap_base;
+                        pc[10] = 0;
+                        pc[11] = rows;
+                        pc[12] = r.gdp_norms.0;
+                        pc[13] = r.gdp_norms.1;
+                        pieces.push(Piece {
+                            stage: work(
+                                format!("{label} state"),
+                                pipe,
+                                [pool.buffer, work_, work_, self.params, self.params],
                                 pc,
+                                1,
                                 g.heads,
-                                o.max_rows,
-                                o.cost.bytes(f64::from(g.gate_len()) * 8.0),
+                                0.0,
                                 true,
                             ),
-                            Live::Rows,
-                        ));
+                            cut: Cut::Rows,
+                            live: Live::Fixed(g.heads),
+                            row_seconds: o.cost.gdp_row_s,
+                            weight_bytes: 0,
+                            macs_per_row: 0,
+                        });
+                        if o.gdp_split {
+                            let post = pipeline(
+                                gpu,
+                                kernels,
+                                &PfKey::GdpPost {
+                                    heads: g.heads,
+                                    value_dim: g.value_dim,
+                                    eps_bits: eps.to_bits(),
+                                },
+                            )?;
+                            let mut pc = [0u32; PC_WORDS];
+                            pc[3] = *sbase;
+                            pc[6] = r.gated.0;
+                            pc[7] = r.gated.1;
+                            pieces.push(units_piece(
+                                work(
+                                    format!("{label} read-out norm"),
+                                    post,
+                                    [work_, work_, work_, self.params, self.params],
+                                    pc,
+                                    g.heads,
+                                    o.max_rows,
+                                    o.cost.bytes(f64::from(g.gate_len()) * 8.0),
+                                    true,
+                                ),
+                                Live::Rows,
+                            ));
+                        }
                     }
                     pieces.extend(self.prod(
                         gpu,
@@ -2391,21 +2491,30 @@ impl Prefill {
                     };
                     let chunk = cx.arena.buffer(seg.chunk);
                     let ep = ExpertPlan::DEFAULT;
-                    let up = pipeline(
-                        gpu,
-                        kernels,
-                        &PfKey::Prod(PfProdKey {
-                            format: crate::kernelgen::WeightFormat::MXFP4,
-                            cols: es.latent,
-                            lpr: ep.up_local_size / ep.up_group_rows,
-                            tiling: o.expert,
-                            strict: o.strict,
-                            epilogue: PfEpilogue::Act {
-                                clamp_bits: ms.clamp.to_bits(),
-                            },
-                            source: RowSource::Expert { rows: es.hidden },
-                        }),
-                    )?;
+                    let shared = gpu.caps().max_shared_memory_size;
+                    let searched = kern2::fit(&es, ms.clamp, shared).filter(|(u, d)| {
+                        o.expert_kernels == kern2::ExpertKernels::Searched
+                            && (u.tm, u.tn, d.tm) == (o.expert.tm, o.expert.tn, o.down_tm)
+                    });
+                    let up = if let Some((u, _)) = &searched {
+                        kern2::up_pipeline(gpu, kernels, u, &es)?
+                    } else {
+                        pipeline(
+                            gpu,
+                            kernels,
+                            &PfKey::Prod(PfProdKey {
+                                format: crate::kernelgen::WeightFormat::MXFP4,
+                                cols: es.latent,
+                                lpr: ep.up_local_size / ep.up_group_rows,
+                                tiling: o.expert,
+                                strict: o.strict,
+                                epilogue: PfEpilogue::Act {
+                                    clamp_bits: ms.clamp.to_bits(),
+                                },
+                                source: RowSource::Expert { rows: es.hidden },
+                            }),
+                        )?
+                    };
                     let part_tiles = rt.part_tiles();
                     let tile_flops =
                         2.0 * f64::from(o.expert.tn) * f64::from(es.hidden) * f64::from(es.latent);
@@ -2413,7 +2522,12 @@ impl Prefill {
                     let spu =
                         o.cost.flops(tile_flops) + o.cost.bytes(up_bytes) / f64::from(o.expert.tn);
                     let dk = self.down_key(es)?;
-                    let down = pipeline(gpu, kernels, &PfKey::Down(dk))?;
+                    let down = match &searched {
+                        Some((_, d)) if (d.tm, d.tn) == (dk.tm, dk.tn) => {
+                            kern2::down_pipeline(gpu, kernels, d, &es)?
+                        }
+                        _ => pipeline(gpu, kernels, &PfKey::Down(dk))?,
+                    };
                     let mut ups = Vec::new();
                     let mut downs = Vec::new();
                     for k in 0..rt.parts {

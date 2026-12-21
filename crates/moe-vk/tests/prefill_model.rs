@@ -20,6 +20,8 @@ use moe_vk::backend::{VkBackend, VkOptions};
 use moe_vk::gdp::GdpStatePool;
 use moe_vk::kvstore::{KvStore, StorePrecision, StoreShape};
 use moe_vk::model::{DeviceModel, LoadOptions};
+use moe_vk::prefill::gdpconv::{ConvKernel, ConvParPlan};
+use moe_vk::prefill::gdpseq::{GdpKernel, GdpSeqPlan};
 use moe_vk::prefill::plan::Interruption;
 use moe_vk::prefill::run::{ChunkReport, Prefill, PrefillOptions};
 use moe_vk::{DeviceConfig, Gpu, Kernels};
@@ -162,6 +164,27 @@ fn prefill(
             // The variant with the norms outside the sequential loop, on
             // the case in three chunks (same bits either way).
             gdp_split: chunk == 1000,
+            // The per-head reference kernel on the case in three chunks, an
+            // unpacked sequential plan with loops at 512 rows, the default
+            // plan elsewhere (same bits every way).
+            gdp_kernel: match chunk {
+                1000 => GdpKernel::Head,
+                512 => GdpKernel::Seq(GdpSeqPlan {
+                    lanes: 2,
+                    group_rows: 16,
+                    packed: false,
+                    unroll: false,
+                    ahead: false,
+                }),
+                _ => PrefillOptions::default().gdp_kernel,
+            },
+            // The row kernel of the convolution with the per-head kernel,
+            // the row-parallel one elsewhere (same bits).
+            gdp_conv: if chunk == 1000 {
+                ConvKernel::Rows
+            } else {
+                ConvKernel::Par(ConvParPlan::DEFAULT)
+            },
             ..PrefillOptions::default()
         },
     )

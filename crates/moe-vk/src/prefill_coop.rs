@@ -873,6 +873,44 @@ pub fn probe() -> Result<CoopSupport> {
     r
 }
 
+/// Whether the device the kernels run on (`MOE_VK_DEVICE`, otherwise the
+/// first that is not a CPU, as `Gpu::new` chooses) offers the basic and
+/// quad operations of the subgroup in compute shaders (the sequential GDP
+/// kernels with 2 or 4 lanes per state row need them).
+pub fn subgroup_quad() -> Result<bool> {
+    let entry = load_entry()?;
+    let inst = instance(&entry)?;
+    let chosen = || -> Result<vk::PhysicalDevice> {
+        if std::env::var_os("MOE_VK_DEVICE").is_some() {
+            return pick(&inst);
+        }
+        // SAFETY: enumeration and read-only queries on a live instance.
+        let pds = unsafe { inst.enumerate_physical_devices() }.map_err(vk_err("devices"))?;
+        pds.iter()
+            .copied()
+            .find(|pd| {
+                // SAFETY: handle from the enumeration above.
+                unsafe { inst.get_physical_device_properties(*pd) }.device_type
+                    != vk::PhysicalDeviceType::CPU
+            })
+            .or_else(|| pds.first().copied())
+            .ok_or_else(|| Error::Missing("no Vulkan device".into()))
+    };
+    let r = chosen().map(|pd| {
+        let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
+        // SAFETY: read-only query on a physical device of `inst`; the chained
+        // structure lives until the call returns (Vulkan 1.1 core).
+        unsafe { inst.get_physical_device_properties2(pd, &mut p2) };
+        sg.supported_operations
+            .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::QUAD)
+            && sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+    });
+    // SAFETY: nothing created from the instance is alive.
+    unsafe { inst.destroy_instance(None) };
+    r
+}
+
 /// A small device of its own for the family: the extension and its
 /// features enabled, storage buffers, one pipeline at a time, timing by
 /// host clock around submit and fence.

@@ -605,6 +605,7 @@ impl RefModel {
     /// The rows of the output matrix are independent, so they are split over the available
     /// cores ([`RefModel::par`]); every logit is the same left-to-right sum as on one thread.
     pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
-        self.output.mul_par(hidden, self.par)
+        // The output head keeps `f32` inputs under every product rounding.
+        self.output.mul_par(hidden, self.par.exact())
     }
 }
