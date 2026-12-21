@@ -62,7 +62,14 @@
 //! file), `--runs FILE` (one load, a list of runs: see `read_runs`; one JSON
 //! line per run in `--out`), `--gpu-timestamps` (GPU timestamps between the parts of every
 //! write-path pass: GPU seconds per part and per row stage under
-//! `run.gpu_time`; without it the programs are unchanged).
+//! `run.gpu_time`; without it the programs are unchanged),
+//! `--kernel-cache-for this|DEVICE` (do not compute: walk the kernel cache
+//! for the run or the runs. The model is loaded and every step goes through
+//! its programs, so that each kernel is looked up in the cache and, with a
+//! shader compiler, compiled into it; no kernel runs, no result is written,
+//! the report lists the kernels. With a device name the backend reports the
+//! identity of that device and so chooses its kernels; without a compiler
+//! the walk is a check that fails if a kernel is missing).
 //!
 //! Limits: `--max-gpu-bytes N` (stop before allocating when the plan needs
 //! more), `--time-limit S` (no new step after S seconds; a guard ends the
@@ -140,9 +147,11 @@ struct Args {
     probe_rows: Vec<usize>,
     probe_passes: usize,
     prefill_attn_plain: bool,
+    /// `--kernel-cache-for`: walk the kernel cache instead of computing.
+    kernel_cache_for: Option<moe_vk::device::WalkDevice>,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--prefill-attn-plain] [--prefill-rounding exact|device-f16] [--prefill-check ROWS] [--f16-compile-only] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--prefill-attn-plain] [--prefill-rounding exact|device-f16] [--prefill-check ROWS] [--f16-compile-only] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--kernel-cache-for this|radeon-8060s-radv] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -198,6 +207,7 @@ fn parse() -> Result<Args, String> {
         probe_rows: Vec::new(),
         probe_passes: 8,
         prefill_attn_plain: false,
+        kernel_cache_for: None,
     };
     fn val(it: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
         it.next().ok_or(format!("{name} needs a value"))
@@ -272,6 +282,12 @@ fn parse() -> Result<Args, String> {
             "--all-barriers" => a.all_barriers = true,
             "--prefill-attn-plain" => a.prefill_attn_plain = true,
             "--runs" => a.runs = Some(PathBuf::from(val(&mut it, &name)?)),
+            "--kernel-cache-for" => {
+                a.kernel_cache_for = Some(
+                    moe_vk::device::WalkDevice::from_name(&val(&mut it, &name)?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
             "--kernel-tuning" => a.kernel_tuning = val(&mut it, &name)?,
             "--no-bos" => a.bos = false,
             "--quiet" => a.quiet = true,
@@ -455,6 +471,16 @@ fn main() -> ExitCode {
         code = 1;
     }
     report["seconds_total"] = json!(started.elapsed().as_secs_f64());
+    if args.kernel_cache_for.is_some() {
+        // No results of a walk; a cache that lacks a kernel fails it.
+        report = walk_only(&report);
+        let missing = report["kernel_cache_walk"]["missing"]
+            .as_array()
+            .map_or(0, Vec::len);
+        if code == 0 && (missing > 0 || report.get("kernel_cache_walk").is_none()) {
+            code = 1;
+        }
+    }
     let text = format!("{report:#}");
     // With --runs the file holds one line per run; the summary goes to stdout
     // (and, if the list never started, the report as a line of its own).
@@ -641,6 +667,7 @@ fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
         // error on a device without them; not when only filling a cache).
         cooperative: args.prefill_rounding == moe_vk::prefill::f16::PrefillRounding::DeviceF16
             && !args.f16_compile_only,
+        cache_walk: args.kernel_cache_for.clone(),
         ..DeviceConfig::default()
     };
     moe_vk::prefill::f16::set_compile_only(args.f16_compile_only);
@@ -690,7 +717,7 @@ fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
         return 0;
     }
 
-    let gpu = match Gpu::new(device.clone()) {
+    let mut gpu = match Gpu::new(device.clone()) {
         Ok(g) => g,
         Err(e) => {
             report["error"] = json!(format!("no usable device: {e}"));
@@ -698,6 +725,14 @@ fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
         }
     };
     let mut kernels = Kernels::new(args.cache_dir.clone());
+    if args.kernel_cache_for.is_some() {
+        // The walk begins before the model is loaded: nothing runs from here on.
+        if let Err(e) = gpu.begin_cache_walk() {
+            report["error"] = json!(e.to_string());
+            return 2;
+        }
+        kernels.compiler.set_walk(true);
+    }
     report["kernel_compiler"] = json!(kernels.compiler.glslc_available());
     if !kernels.compiler.glslc_available() && args.cache_dir.is_none() {
         report["error"] = json!("no `glslc` and no kernel cache (--cache-dir or MOE_VK_CACHE_DIR)");
@@ -788,6 +823,7 @@ fn generate(
     if over(&started) {
         return Err(Stop::Time);
     }
+    // The compiler goes on in the backend (with what a walk listed so far).
     let k2 = std::mem::replace(kernels, Kernels::new(args.cache_dir.clone()));
     opts.load = load;
     let mut vk = VkBackend::with_model(gpu, k2, model, opts)?;
@@ -887,6 +923,7 @@ fn generate(
             vk.set_kernel_tuning(first)?;
             report["warm_cache"]["kernel_tunings"] = json!(done);
         }
+        note_walk(&vk, report);
         return Ok(true);
     }
     // One untimed pass per program first: the first use of fresh pages and
@@ -933,14 +970,24 @@ fn generate(
     match &args.runs {
         None => {
             let mut vk = vk;
-            let (prompt, generated) = timed(args, &mut vk, report, started)?;
-            if !args.compare {
+            let timed = timed(args, &mut vk, report, started);
+            note_walk(&vk, report);
+            let (prompt, generated) = timed?;
+            // A walk computed nothing that could be compared.
+            if !args.compare || args.kernel_cache_for.is_some() {
                 return Ok(true);
             }
             let recipe = precision(&args.tier).ok().and_then(|(_, r)| r);
             compare(args, recipe, vk, &prompt, &generated, report, &started)
         }
         Some(file) => batch(args, file, vk, report, started),
+    }
+}
+
+/// With a walk over the kernel cache: what it found so far, into the report.
+fn note_walk(vk: &VkBackend, report: &mut Value) {
+    if let Some(walk) = vk.kernel_cache_walk() {
+        report["kernel_cache_walk"] = walk.to_json();
     }
 }
 
@@ -1053,8 +1100,11 @@ fn batch(
         .append(true)
         .open(&out_path)
         .map_err(|e| format!("{}: {e}", out_path.display()))?;
+    let walking = args.kernel_cache_for.is_some();
     let mut line = |v: &Value| -> Result<(), Stop> {
         use std::io::Write as _;
+        // A walk over the kernel cache computed nothing: its lines carry no results.
+        let v = if walking { walk_only(v) } else { v.clone() };
         writeln!(out, "{v}")
             .and_then(|()| out.flush())
             .map_err(|e| Stop::Error(format!("{}: {e}", out_path.display())))
@@ -1106,7 +1156,7 @@ fn batch(
             return Err(e);
         }
         match timed(&a, &mut b, &mut rep, Instant::now()) {
-            Ok((prompt, generated)) if a.compare => {
+            Ok((prompt, generated)) if a.compare && !walking => {
                 // The last run: the reference needs the device's memory.
                 let recipe = precision(&a.tier).ok().and_then(|(_, r)| r);
                 match compare(&a, recipe, b, &prompt, &generated, &mut rep, &started) {
@@ -1148,8 +1198,41 @@ fn batch(
         }
         line(&rep)?;
     }
+    let walk = vk.as_ref().and_then(|b| b.kernel_cache_walk());
     *report = json!({ "batch": file.display().to_string(), "ok": all_ok, "lines": out_path.display().to_string() });
+    if let Some(walk) = walk {
+        report["kernel_cache_walk"] = walk.to_json();
+        line(&json!({ "kernel_cache_walk": walk.to_json() }))?;
+    }
     Ok(all_ok)
+}
+
+/// What a report or a line of a run may say after a walk over the kernel
+/// cache: which run, what stopped it, and the walk. Everything else in it
+/// (tokens, rates, times, comparisons) comes from a device that ran nothing.
+fn walk_only(v: &Value) -> Value {
+    let mut out = json!({
+        "computed": "nothing: this was a walk over the kernel cache",
+    });
+    for key in [
+        "tool",
+        "tier",
+        "name",
+        "batch",
+        "runs",
+        "lines",
+        "kernels",
+        "kernel_compiler",
+        "kernel_cache_walk",
+        "error",
+        "device_lost",
+        "time_limit_reached",
+    ] {
+        if let Some(x) = v.get(key) {
+            out[key] = x.clone();
+        }
+    }
+    out
 }
 
 /// One untimed pass of the prompt-pass program of `a` (row stage of

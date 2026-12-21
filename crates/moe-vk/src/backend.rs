@@ -676,6 +676,49 @@ pub struct VkBackend {
     gpu_totals: BTreeMap<String, f64>,
 }
 
+/// Result of a walk over a kernel cache ([`VkBackend::kernel_cache_walk`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelCacheWalk {
+    /// Whose kernels were compiled (`this`, or a name of
+    /// [`crate::device::WALK_DEVICES`]).
+    pub device: String,
+    /// Kernels the cache lacked and the walk compiled: file name without
+    /// `.spv` and identifier.
+    pub compiled: Vec<(String, String)>,
+    /// Kernels the cache lacks and the walk could not compile (no compiler:
+    /// the walk was a check). A cache with any of these is not complete.
+    pub missing: Vec<(String, String)>,
+    /// Kernels this device could not create (they are in the cache; another
+    /// device may be able to).
+    pub not_created: Vec<String>,
+    /// Submissions the walk skipped.
+    pub skipped_submissions: u64,
+    /// Kernels taken from the cache.
+    pub from_cache: u64,
+}
+
+impl KernelCacheWalk {
+    /// As JSON, for the tools.
+    pub fn to_json(&self) -> serde_json::Value {
+        let list = |v: &[(String, String)]| -> Vec<serde_json::Value> {
+            v.iter()
+                .map(
+                    |(hash, id)| serde_json::json!({ "file": format!("{hash}.spv"), "kernel": id }),
+                )
+                .collect()
+        };
+        serde_json::json!({
+            "device": self.device,
+            "computed": "nothing: kernels were compiled, none ran",
+            "from_cache": self.from_cache,
+            "compiled": list(&self.compiled),
+            "missing": list(&self.missing),
+            "not_created_on_this_device": self.not_created,
+            "skipped_submissions": self.skipped_submissions,
+        })
+    }
+}
+
 impl std::fmt::Debug for VkBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VkBackend")
@@ -695,6 +738,12 @@ impl VkBackend {
     pub fn open(dir: &Path, opts: VkOptions) -> Result<VkBackend> {
         let mut gpu = Gpu::new(opts.device.clone())?;
         let mut kernels = Kernels::new(opts.cache_dir.clone());
+        if gpu.cache_walk().is_some() {
+            // A backend on a device opened for a walk over a kernel cache is
+            // that walk (see `kernel_cache_walk`): loading may record too.
+            gpu.begin_cache_walk()?;
+            kernels.compiler.set_walk(true);
+        }
         // The expert records in the layout the chosen kernels read.
         let mut load = opts.load.clone();
         load.expert_layout = KernelTuning::resolve(
@@ -716,6 +765,10 @@ impl VkBackend {
     ) -> Result<VkBackend> {
         let cost = opts.cost;
         let mut opts = opts;
+        if gpu.cache_walk().is_some() {
+            gpu.begin_cache_walk()?;
+            kernels.compiler.set_walk(true);
+        }
         let tuning = KernelTuning::resolve(
             opts.kernels.as_ref(),
             &gpu.caps().device_name,
@@ -1086,6 +1139,35 @@ impl VkBackend {
     /// The kernel generation of every kind in use.
     pub fn kernel_generations(&self) -> &Generations {
         &self.generations
+    }
+
+    /// The walk over a kernel cache this backend is, if its device was opened
+    /// for one ([`crate::device::DeviceConfig::cache_walk`]): whose kernels,
+    /// what the cache lacked, what this device could not create, and how
+    /// many submissions were skipped. Such a backend goes through its
+    /// programs like any other, so every kernel its configuration needs is
+    /// looked up in the cache and compiled into it where a compiler is there,
+    /// but it runs none of them: everything it hands out (logits, tokens,
+    /// drafts, times) is void. `None` on a backend that computes.
+    pub fn kernel_cache_walk(&self) -> Option<KernelCacheWalk> {
+        let walk = self.gpu.cache_walk()?;
+        let misses = self.kernels.compiler.misses();
+        Some(KernelCacheWalk {
+            device: walk.device.name().to_string(),
+            compiled: misses
+                .iter()
+                .filter(|m| m.compiled)
+                .map(|m| (m.hash.clone(), m.id.clone()))
+                .collect(),
+            missing: misses
+                .iter()
+                .filter(|m| !m.compiled)
+                .map(|m| (m.hash.clone(), m.id.clone()))
+                .collect(),
+            not_created: walk.not_created.clone(),
+            skipped_submissions: walk.skipped_submissions,
+            from_cache: u64::from(self.kernels.compiler.stats.disk_hits),
+        })
     }
 
     /// What the backend computes with, for reports: the tuning (source,

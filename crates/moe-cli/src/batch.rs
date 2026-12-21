@@ -43,6 +43,16 @@ pub struct Args {
     /// Only the runs whose names contain this text.
     #[arg(long)]
     only: Option<String>,
+    /// Do not compute: walk the kernel cache (`--kernel-cache`) for the runs. The model is
+    /// loaded and every run goes through its programs, so that each kernel the runs need is
+    /// looked up in the cache and, where a shader compiler is there, compiled into it; no
+    /// kernel runs and no result is written (the output file gets one line per run that says
+    /// so, and the list of the kernels at the end). `this`: for the device of this machine.
+    /// A device name (`radeon-8060s-radv`): for that device, whose identity the backend
+    /// reports so that it chooses the kernels that device would. Without a shader compiler
+    /// the walk is a check: it lists the kernels the cache lacks and fails if there are any.
+    #[arg(long, value_name = "DEVICE")]
+    kernel_cache_for: Option<String>,
     #[command(flatten)]
     backend: model::BackendArgs,
 }
@@ -308,7 +318,15 @@ fn runs_of(path: &PathBuf) -> Result<Vec<Run>, String> {
 pub fn run(args: &Args) -> Result<String, String> {
     let runs = runs_of(&args.runs)?;
     let t_load = Instant::now();
-    let loaded = model::load(&args.model, None, &args.backend)?;
+    let mut backend_args = args.backend.clone();
+    if let Some(device) = &args.kernel_cache_for {
+        backend_args.cache_walk =
+            Some(moe_vk::device::WalkDevice::from_name(device).map_err(|e| e.to_string())?);
+        // A walk is a matter of the Vulkan backend; never fall back to the reference.
+        backend_args.backend = model::BackendKind::Vulkan;
+    }
+    let walking = backend_args.cache_walk.is_some();
+    let loaded = model::load(&args.model, None, &backend_args)?;
     let load_s = t_load.elapsed().as_secs_f64();
     let base = model::engine_config(&loaded, Policy::Gate);
     let model::Loaded {
@@ -343,6 +361,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     }))?;
     let first_tuning = shared.lock().kernel_tuning().clone();
     let mut done = 0usize;
+    let mut failed = 0usize;
     for r in &runs {
         if args.only.as_deref().is_some_and(|o| !r.name.contains(o)) {
             continue;
@@ -351,8 +370,16 @@ pub fn run(args: &Args) -> Result<String, String> {
         let left = shared.close_all();
         let lost = shared.lock().gpu().is_lost();
         let mut v = match result {
+            // A walk computes nothing: what the run returned is void and not written.
+            Ok(_) if walking => json!({
+                "name": r.name,
+                "kernel_cache_walk": "the programs of this run were walked; nothing was computed",
+            }),
             Ok(v) => v,
-            Err(e) => json!({ "name": r.name, "error": e }),
+            Err(e) => {
+                failed += 1;
+                json!({ "name": r.name, "error": e })
+            }
         };
         v["conversations_closed_after"] = json!(left);
         line(&v)?;
@@ -363,6 +390,35 @@ pub fn run(args: &Args) -> Result<String, String> {
                 r.name
             ));
         }
+    }
+    if let Some(walk) = shared.lock().kernel_cache_walk() {
+        let report = walk.to_json();
+        line(&json!({ "kernel_cache_walk": report }))?;
+        eprintln!(
+            "batch: walked {done} runs for the kernel cache of `{}`: {} kernels from the cache, {} compiled, {} missing, {} not created on this device; nothing was computed",
+            walk.device,
+            walk.from_cache,
+            walk.compiled.len(),
+            walk.missing.len(),
+            walk.not_created.len()
+        );
+        for (hash, id) in &walk.missing {
+            eprintln!("batch: missing in the kernel cache: {hash}.spv ({id})");
+        }
+        if !walk.missing.is_empty() {
+            return Err(format!(
+                "{} kernels are missing in the kernel cache (listed in {})",
+                walk.missing.len(),
+                args.out.display()
+            ));
+        }
+        if failed > 0 {
+            return Err(format!(
+                "{failed} runs ended with an error: the walk did not reach all of their kernels (see {})",
+                args.out.display()
+            ));
+        }
+        return Ok(String::new());
     }
     eprintln!("batch: {done} runs, results in {}", args.out.display());
     Ok(String::new())
