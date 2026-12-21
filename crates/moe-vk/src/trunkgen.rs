@@ -36,6 +36,7 @@
 use crate::error::{Error, Result};
 use crate::kernelgen::{DECODE_FUNCTIONS, RowPlan, WeightFormat, decoder, def, header, stage_ok};
 use crate::mathfn;
+use crate::variant::dense::{DenseVariant, FP8_WORD, rowvec_width};
 use std::fmt::Write as _;
 
 /// Words of one entry of the row table: parent row (or [`RT_NONE`]), word
@@ -129,6 +130,21 @@ pub struct ProdKey {
     pub strict: bool,
     /// Tail per matrix row.
     pub epilogue: Epilogue,
+    /// Kernel variant of the product part ([`DenseVariant::Std`]: the row
+    /// product of `kernelgen` with `plan`; a tile variant keeps the lane
+    /// split of [`RowPlan::WIDE`] and computes several matrix rows per
+    /// workgroup, see [`crate::variant::dense`]).
+    pub variant: DenseVariant,
+}
+
+impl ProdKey {
+    /// Matrix rows one unit (workgroup row of the grid) computes.
+    pub fn rows_per_unit(&self) -> u32 {
+        match self.variant {
+            DenseVariant::Std => self.plan.rows_per_unit(),
+            v => v.rows_per_group(self.rows),
+        }
+    }
 }
 
 /// GDP state kernel.
@@ -268,6 +284,10 @@ pub struct RouterKey {
     pub experts: u32,
     /// Experts per row (at most 32).
     pub top_k: u32,
+    /// Workgroups along z of the down-projection it writes into the
+    /// dispatch counts (0 or 1: one; more: the slices of a kernel
+    /// generation with partial sums).
+    pub down_z: u32,
 }
 
 /// Lanes of the router kernel (fixed: part of the reduction order).
@@ -341,20 +361,30 @@ impl TrunkKey {
                 eps_bits,
             } => format!("trunk-read/d{d}-s{streams}-e{eps_bits:08x}/ls{READ_LS}"),
             TrunkKey::Prod(p) => format!(
-                "trunk-prod/{}/c{}/r{}/{}/{}/{}",
+                "trunk-prod/{}/c{}/r{}/{}/{}/{}{}",
                 p.format.name(),
                 p.cols,
                 p.rows,
                 p.plan.name(),
                 if p.strict { "strict" } else { "fast" },
-                p.epilogue.name()
+                p.epilogue.name(),
+                tile_tag(p.variant, p.rows)
             ),
             TrunkKey::GdpState(g) => format!(
                 "gdp-state/h{}-k{}-v{}-j{}-e{:08x}/r{}",
                 g.heads, g.key_dim, g.value_dim, g.steps, g.eps_bits, g.rows
             ),
             TrunkKey::Embed { d, streams } => format!("embed/d{d}-s{streams}"),
-            TrunkKey::Router(r) => format!("router/e{}-k{}/ls{ROUTER_LS}", r.experts, r.top_k),
+            TrunkKey::Router(r) => format!(
+                "router/e{}-k{}/ls{ROUTER_LS}{}",
+                r.experts,
+                r.top_k,
+                if r.down_z > 1 {
+                    format!("/z{}", r.down_z)
+                } else {
+                    String::new()
+                }
+            ),
             TrunkKey::ReadPair {
                 d,
                 streams,
@@ -396,7 +426,10 @@ impl TrunkKey {
     /// Workgroups along x of one unit.
     pub fn x_groups(&self) -> u32 {
         match self {
-            TrunkKey::Prod(p) => p.plan.grid_width,
+            TrunkKey::Prod(p) => match p.variant {
+                DenseVariant::Std => p.plan.grid_width,
+                _ => 1,
+            },
             TrunkKey::Dual(k) => k.plan.grid_width,
             _ => 1,
         }
@@ -434,6 +467,9 @@ impl TrunkKey {
                         p.cols
                     )));
                 }
+                if p.variant != DenseVariant::Std {
+                    return prod_tile_glsl(p, &self.id());
+                }
                 let mut s = header(p.plan.local_size, p.strict, &self.id());
                 def(&mut s, "R", p.rows);
                 def(&mut s, "NBLK", p.cols / 32);
@@ -446,63 +482,14 @@ impl TrunkKey {
                 def(&mut s, "STAGGER", p.plan.stagger);
                 def(&mut s, "AHEAD", p.plan.ahead);
                 def(&mut s, "RT_WORDS", RT_WORDS);
-                match p.epilogue {
-                    Epilogue::Store => def(&mut s, "EPI", 0),
-                    Epilogue::GdpConv { channels, taps } => {
-                        if channels == 0 || !(2..=8).contains(&taps) {
-                            return Err(Error::Plan(format!(
-                                "convolution: {channels} channels, kernel size {taps} (2..=8)"
-                            )));
-                        }
-                        def(&mut s, "EPI", 1);
-                        def(&mut s, "CONV_CH", channels);
-                        def(&mut s, "KTAPS", taps);
-                    }
-                    Epilogue::Act { clamp_bits } => {
-                        let clamp = f32::from_bits(clamp_bits);
-                        if !(clamp.is_finite() && clamp > 0.0) {
-                            return Err(Error::Plan("activation clamp must be positive".into()));
-                        }
-                        def(&mut s, "EPI", 2);
-                        hexdef(&mut s, "M_CLAMP", clamp);
-                        hexdef(&mut s, "M_INV_CLAMP", 1.0 / clamp);
-                    }
-                    Epilogue::Write {
-                        streams,
-                        d,
-                        store_update,
-                    } => {
-                        if !(1..=8).contains(&streams) || d == 0 {
-                            return Err(Error::Plan(format!(
-                                "write: streams {streams} must be in 1..=8, width {d} positive"
-                            )));
-                        }
-                        def(&mut s, "EPI", 3);
-                        def(&mut s, "NSTREAMS", streams);
-                        def(&mut s, "DMODEL", d);
-                        def(&mut s, "STORE_UPDATE", u32::from(store_update));
-                    }
-                    Epilogue::WriteAdd {
-                        streams,
-                        d,
-                        store_update,
-                    } => {
-                        if !(1..=8).contains(&streams) || d == 0 {
-                            return Err(Error::Plan(format!(
-                                "write: streams {streams} must be in 1..=8, width {d} positive"
-                            )));
-                        }
-                        def(&mut s, "EPI", 4);
-                        def(&mut s, "NSTREAMS", streams);
-                        def(&mut s, "DMODEL", d);
-                        def(&mut s, "STORE_UPDATE", u32::from(store_update));
-                    }
-                }
+                epilogue_defs(&mut s, p.epilogue)?;
                 s.push_str(PROD_BUFFERS);
                 s.push_str(DECODE_FUNCTIONS);
                 s.push_str(&decoder(p.format));
                 s.push_str(&mathfn::glsl());
                 s.push_str(PROD_BODY);
+                s.push_str(PROD_EPILOGUE);
+                s.push_str("}\n");
                 Ok(s)
             }
             TrunkKey::GdpState(g) => {
@@ -583,7 +570,14 @@ impl TrunkKey {
                 def(&mut s, "T_KEYS", t.keys());
                 def(&mut s, "T_CHOSEN", t.chosen());
                 s.push_str(&mathfn::glsl());
-                s.push_str(ROUTER_BODY);
+                if r.down_z > 1 {
+                    s.push_str(&ROUTER_BODY.replace(
+                        "T.t[tb + 6u] = 1u;",
+                        &format!("T.t[tb + 6u] = {}u;", r.down_z),
+                    ));
+                } else {
+                    s.push_str(ROUTER_BODY);
+                }
                 Ok(s)
             }
             TrunkKey::ReadPair {
@@ -669,6 +663,298 @@ impl TrunkKey {
         }
     }
 }
+
+/// Defines of the epilogue of a product kernel.
+fn epilogue_defs(s: &mut String, epilogue: Epilogue) -> Result<()> {
+    match epilogue {
+        Epilogue::Store => def(s, "EPI", 0),
+        Epilogue::GdpConv { channels, taps } => {
+            if channels == 0 || !(2..=8).contains(&taps) {
+                return Err(Error::Plan(format!(
+                    "convolution: {channels} channels, kernel size {taps} (2..=8)"
+                )));
+            }
+            def(s, "EPI", 1);
+            def(s, "CONV_CH", channels);
+            def(s, "KTAPS", taps);
+        }
+        Epilogue::Act { clamp_bits } => {
+            let clamp = f32::from_bits(clamp_bits);
+            if !(clamp.is_finite() && clamp > 0.0) {
+                return Err(Error::Plan("activation clamp must be positive".into()));
+            }
+            def(s, "EPI", 2);
+            hexdef(s, "M_CLAMP", clamp);
+            hexdef(s, "M_INV_CLAMP", 1.0 / clamp);
+        }
+        Epilogue::Write {
+            streams,
+            d,
+            store_update,
+        } => {
+            if !(1..=8).contains(&streams) || d == 0 {
+                return Err(Error::Plan(format!(
+                    "write: streams {streams} must be in 1..=8, width {d} positive"
+                )));
+            }
+            def(s, "EPI", 3);
+            def(s, "NSTREAMS", streams);
+            def(s, "DMODEL", d);
+            def(s, "STORE_UPDATE", u32::from(store_update));
+        }
+        Epilogue::WriteAdd {
+            streams,
+            d,
+            store_update,
+        } => {
+            if !(1..=8).contains(&streams) || d == 0 {
+                return Err(Error::Plan(format!(
+                    "write: streams {streams} must be in 1..=8, width {d} positive"
+                )));
+            }
+            def(s, "EPI", 4);
+            def(s, "NSTREAMS", streams);
+            def(s, "DMODEL", d);
+            def(s, "STORE_UPDATE", u32::from(store_update));
+        }
+    }
+    Ok(())
+}
+
+/// The part of a product key's identifier that names a tile variant (empty
+/// for the standard kernel, so its identifier and text stay as they were).
+fn tile_tag(v: DenseVariant, rows: u32) -> String {
+    match v {
+        DenseVariant::Std => String::new(),
+        DenseVariant::Tile {
+            shuffle,
+            rowvec,
+            fma,
+            word,
+            bfe,
+            w32,
+            ..
+        } => format!(
+            "/tile-g{}{}{}{}{}{}{}",
+            v.rows_per_group(rows),
+            if shuffle { "-shuffle" } else { "" },
+            if rowvec { "-rowvec" } else { "" },
+            if fma { "-fma" } else { "" },
+            if word { "-word" } else { "" },
+            if bfe { "-bfe" } else { "" },
+            if w32 { "-w32" } else { "" }
+        ),
+    }
+}
+
+/// Product with epilogue in a tile variant: 64 lanes per matrix row (the
+/// lane split and tree of [`RowPlan::WIDE`]), `G` matrix rows per workgroup,
+/// unit = one workgroup. The product part is that of
+/// [`crate::variant::dense::kernel`], operation for operation; the epilogue
+/// is the one of the standard product kernel, run per matrix row of the
+/// workgroup.
+fn prod_tile_glsl(p: &ProdKey, id: &str) -> Result<String> {
+    let DenseVariant::Tile {
+        shuffle,
+        rowvec,
+        fma,
+        word,
+        bfe,
+        w32,
+        ..
+    } = p.variant
+    else {
+        return Err(Error::Plan("product: not a tile variant".into()));
+    };
+    if word && p.format != WeightFormat::FP8 {
+        return Err(Error::Plan(
+            "product: the word decoder is for FP8 weights".into(),
+        ));
+    }
+    if bfe && !matches!(p.format.code, crate::kernelgen::Code::Int(_)) {
+        return Err(Error::Plan(
+            "product: the bitfield decoder is for integer codes".into(),
+        ));
+    }
+    if w32 && shuffle {
+        return Err(Error::Plan(
+            "product: subgroups of 32 lanes do not take the shuffle trees".into(),
+        ));
+    }
+    if p.plan.lanes_per_row() != 64 {
+        return Err(Error::Plan(
+            "product: tile variants keep the lane split of the wide plan (64 lanes per row)".into(),
+        ));
+    }
+    let g = p.variant.rows_per_group(p.rows);
+    if !(1..=8).contains(&g) {
+        return Err(Error::Plan(format!(
+            "product: {g} matrix rows per workgroup (1..=8)"
+        )));
+    }
+    let mut s = header(64, p.strict, id);
+    if shuffle {
+        // The extension line must follow the version line.
+        s = s.replacen(
+            "#version 450\n",
+            "#version 450\n#extension GL_KHR_shader_subgroup_shuffle_relative : require\n",
+            1,
+        );
+    }
+    def(&mut s, "R", p.rows);
+    def(&mut s, "G", g);
+    def(&mut s, "GR", g * p.rows);
+    def(&mut s, "NBLK", p.cols / 32);
+    def(&mut s, "BITS", p.format.bits());
+    def(&mut s, "CODE_WORDS", p.format.code_words(p.cols));
+    def(&mut s, "ROW_WORDS", p.format.row_words(p.cols));
+    def(&mut s, "AHEAD", g);
+    def(&mut s, "SHUFFLE", u32::from(shuffle));
+    def(&mut s, "ROWVEC", u32::from(rowvec));
+    def(&mut s, "NV", rowvec_width(p.rows));
+    def(&mut s, "FMA", u32::from(fma));
+    def(&mut s, "RT_WORDS", RT_WORDS);
+    epilogue_defs(&mut s, p.epilogue)?;
+    s.push_str(PROD_BUFFERS);
+    s.push_str(DECODE_FUNCTIONS);
+    s.push_str(&decoder(p.format));
+    if word {
+        s.push_str(FP8_WORD);
+    }
+    if bfe {
+        s.push_str(crate::variant3::dense::BFE_DECODER);
+    }
+    s.push_str(&mathfn::glsl());
+    s.push_str(PROD_TILE_BODY);
+    s.push_str(PROD_EPILOGUE);
+    s.push_str("    }\n}\n");
+    Ok(s)
+}
+
+/// Product part of [`prod_tile_glsl`]. Unit = `G` matrix rows. p1 rows in
+/// this segment, p2 weight base, p4 input base, p5 input stride per row,
+/// p6 output base, p7 output stride, p8 first matrix row of the segment;
+/// the epilogue parameters as in the standard product kernel.
+///
+/// With `ROWVEC` the rows of a column are the components of a vector, as
+/// in the variant of the search; the vectors are assembled from the
+/// row-major inputs of the work buffer (same products, same order).
+const PROD_TILE_BODY: &str = r#"
+shared float sh[LS * GR];
+
+void main() {
+    uint q = gl_LocalInvocationID.x;
+    uint unit = FIRST + gl_WorkGroupID.y;
+    uint r0 = unit * G;
+    uint nrows = pc.p[1];
+    uint m = max(LIVE, 1u);
+    PREC float acc[GR];
+    for (uint e = 0u; e < GR; e++) acc[e] = 0.0;
+    uint xb[R];
+    for (uint n = 0u; n < R; n++) xb[n] = (pc.p[4] + min(n, m - 1u) * pc.p[5]) >> 2u;
+    for (uint k = q; k < NBLK; k += LS) {
+        for (uint g = 0u; g < G; g++) {
+            // Rows past the end of the matrix recompute its last row; their
+            // results are never stored.
+            uint cb = pc.p[2] + min(r0 + g, nrows - 1u) * ROW_WORDS;
+            for (uint i = 0u; i < BITS; i++) blk[g * BITS + i] = W.w[cb + k * BITS + i];
+        }
+#if ROWVEC == 0
+        PREC vec4 t[GR];
+        for (uint e = 0u; e < GR; e++) t[e] = vec4(0.0);
+        for (uint j = 0u; j < 8u; j++) {
+            vec4 xv[R];
+            for (uint n = 0u; n < R; n++) xv[n] = XV.x[xb[n] + k * 8u + j];
+            for (uint g = 0u; g < G; g++) {
+                vec4 v = DEC4(g * BITS, j);
+                for (uint n = 0u; n < R; n++) {
+#if FMA == 1
+                    t[g * R + n] = fma(v, xv[n], t[g * R + n]);
+#else
+                    PREC vec4 prod = v * xv[n];
+                    t[g * R + n] += prod;
+#endif
+                }
+            }
+        }
+        for (uint g = 0u; g < G; g++) {
+            float sc = BLOCK_SCALE(pc.p[2] + min(r0 + g, nrows - 1u) * ROW_WORDS + CODE_WORDS, k);
+            for (uint n = 0u; n < R; n++) {
+                PREC float s01 = t[g * R + n].x + t[g * R + n].y;
+                PREC float s23 = t[g * R + n].z + t[g * R + n].w;
+                PREC float blocksum = s01 + s23;
+#if FMA == 1
+                acc[g * R + n] = fma(sc, blocksum, acc[g * R + n]);
+#else
+                PREC float scaled = sc * blocksum;
+                acc[g * R + n] += scaled;
+#endif
+            }
+        }
+#else
+        // tv[(g * 4 + i) * NV + v] holds rows 4v .. 4v + 3 and sums the
+        // columns c = i mod 4 of the block.
+        PREC vec4 tv[G * 4 * NV];
+        for (uint e = 0u; e < G * 4u * NV; e++) tv[e] = vec4(0.0);
+        for (uint j = 0u; j < 8u; j++) {
+            vec4 xv[4 * NV];
+            for (uint n = 0u; n < 4u * NV; n++) xv[n] = (n < R) ? XV.x[xb[min(n, R - 1u)] + k * 8u + j] : vec4(0.0);
+            for (uint g = 0u; g < G; g++) {
+                vec4 v = DEC4(g * BITS, j);
+                for (uint i = 0u; i < 4u; i++) {
+                    for (uint vv = 0u; vv < NV; vv++) {
+                        vec4 xc = vec4(xv[4u * vv][i], xv[4u * vv + 1u][i], xv[4u * vv + 2u][i], xv[4u * vv + 3u][i]);
+                        // The scalar is widened before it multiplies a vector.
+                        PREC vec4 prod = vec4(v[i]) * xc;
+                        tv[(g * 4u + i) * NV + vv] += prod;
+                    }
+                }
+            }
+        }
+        for (uint g = 0u; g < G; g++) {
+            float sc = BLOCK_SCALE(pc.p[2] + min(r0 + g, nrows - 1u) * ROW_WORDS + CODE_WORDS, k);
+            for (uint vv = 0u; vv < NV; vv++) {
+                PREC vec4 s01 = tv[(g * 4u) * NV + vv] + tv[(g * 4u + 1u) * NV + vv];
+                PREC vec4 s23 = tv[(g * 4u + 2u) * NV + vv] + tv[(g * 4u + 3u) * NV + vv];
+                PREC vec4 blocksum = s01 + s23;
+                PREC vec4 scaled = sc * blocksum;
+                for (uint cmp = 0u; cmp < 4u; cmp++) {
+                    uint n = 4u * vv + cmp;
+                    if (n < R) acc[g * R + n] += scaled[cmp];
+                }
+            }
+        }
+#endif
+    }
+    for (uint e = 0u; e < GR; e++) sh[q * GR + e] = acc[e];
+    barrier();
+#if SHUFFLE == 1
+    // Step 32 through shared memory, then 16 .. 1 by shuffles: lane li < s
+    // adds lane li + s, exactly as the tree below.
+    PREC float v[GR];
+    for (uint e = 0u; e < GR; e++) v[e] = (q < 32u) ? sh[q * GR + e] + sh[(q + 32u) * GR + e] : 0.0;
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        for (uint e = 0u; e < GR; e++) {
+            float o = subgroupShuffleDown(v[e], s);
+            if (q < s) v[e] = v[e] + o;
+        }
+    }
+    if (q != 0u) return;
+    for (uint e = 0u; e < GR; e++) sh[e] = v[e];
+#else
+    for (uint s = LS >> 1u; s > 0u; s >>= 1u) {
+        if (q < s) {
+            for (uint e = 0u; e < GR; e++) sh[q * GR + e] += sh[(q + s) * GR + e];
+        }
+        barrier();
+    }
+    if (q != 0u) return;
+#endif
+    for (uint g = 0u; g < G; g++) {
+        uint row = r0 + g;
+        if (row >= nrows) break;
+        for (uint n = 0u; n < R; n++) acc[n] = sh[g * R + n];
+"#;
 
 /// The decoder of one matrix of a dual product, with its own names.
 fn named_decoder(format: WeightFormat, tag: &str) -> String {
@@ -947,7 +1233,7 @@ void main() {
 /// 2 the expert outputs, 3 the work buffer, 4 the parameters. p1 mix table
 /// base, p2 expert output base, p3 sum base (stride `L`), p4 output base,
 /// p5 output stride, p6 parameter base (factor 1, then `L` gains).
-const MIX_NORM_BODY: &str = r#"
+pub(crate) const MIX_NORM_BODY: &str = r#"
 layout(std430, set = 0, binding = 1) readonly buffer B1 { uint t[]; } T;
 layout(std430, set = 0, binding = 2) readonly buffer B2 { float z[]; } Z;
 layout(std430, set = 0, binding = 3) buffer B3 { float f[]; } F;
@@ -1301,6 +1587,11 @@ void main() {
 #else
     if (!live) return;
 #endif
+"#;
+
+/// The epilogue of a product kernel: `acc[n]` of matrix row `row` (of the
+/// segment) for the rows `n < m` of the pass.
+const PROD_EPILOGUE: &str = r#"
     uint grow = pc.p[8] + row;
 #if EPI == 1
     if (grow < CONV_CH) {
@@ -1372,7 +1663,6 @@ void main() {
         if (n < m) F.f[pc.p[6] + n * pc.p[7] + grow] = acc[n];
     }
 #endif
-}
 "#;
 
 /// GDP state update. Unit = one head; lane `r` owns row `r` of the head's
@@ -1521,6 +1811,7 @@ mod tests {
             plan: RowPlan::WIDE,
             strict: true,
             epilogue,
+            variant: DenseVariant::Std,
         })
     }
 
@@ -1539,6 +1830,12 @@ mod tests {
             TrunkKey::Router(RouterKey {
                 experts: 512,
                 top_k: 10,
+                down_z: 0,
+            }),
+            TrunkKey::Router(RouterKey {
+                experts: 512,
+                top_k: 10,
+                down_z: 32,
             }),
             TrunkKey::ReadPair {
                 d: 3072,
@@ -1600,6 +1897,37 @@ mod tests {
                 },
             ] {
                 keys.push(prod(e, rows));
+                for (_, v) in DenseVariant::catalogue() {
+                    if v == DenseVariant::Std {
+                        continue;
+                    }
+                    let mut k = ProdKey {
+                        format: WeightFormat::FP8,
+                        cols: 3072,
+                        rows,
+                        plan: RowPlan::WIDE,
+                        strict: true,
+                        epilogue: e,
+                        variant: v,
+                    };
+                    if !matches!(v, DenseVariant::Tile { bfe: true, .. }) {
+                        keys.push(TrunkKey::Prod(k));
+                    }
+                    if !matches!(v, DenseVariant::Tile { word: true, .. }) {
+                        k.format = WeightFormat::int(5);
+                        keys.push(TrunkKey::Prod(k));
+                        if let Ok(w) = crate::kernel_choice::dense_variant(&format!(
+                            "{}@w32",
+                            DenseVariant::catalogue()
+                                .into_iter()
+                                .find(|(_, x)| *x == v)
+                                .map_or("", |(n, _)| n)
+                        )) {
+                            k.variant = w;
+                            keys.push(TrunkKey::Prod(k));
+                        }
+                    }
+                }
             }
             keys.push(TrunkKey::GdpState(GdpStateKey {
                 heads: 24,
@@ -1614,11 +1942,37 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_unique_and_generate() {
-        let mut ids = std::collections::HashSet::new();
+    fn every_product_declares_what_its_source_needs() {
         for k in all_keys() {
-            assert!(ids.insert(k.id()), "duplicate key {}", k.id());
+            let found = crate::requires::scan_glsl(&k.glsl().unwrap());
+            let declared = match &k {
+                TrunkKey::Prod(p) => p.variant.requires(),
+                _ => crate::requires::Requires::NONE,
+            };
+            // Basic subgroup built-ins are core in every Vulkan 1.1 device.
+            let found = crate::requires::Requires {
+                subgroup_ops: found.subgroup_ops & !crate::requires::ops::BASIC,
+                ..found
+            };
+            assert!(
+                found.within(declared),
+                "{}: the source needs {found:?}, the variant declares {declared:?}",
+                k.id()
+            );
+        }
+    }
+
+    #[test]
+    fn keys_are_unique_and_generate() {
+        let mut ids = std::collections::HashMap::new();
+        for k in all_keys() {
             let src = k.glsl().unwrap();
+            // Two names of the same tile (`tile` at the stage where it has
+            // four rows and `tile4`) are one kernel.
+            if let Some(prev) = ids.insert(k.id(), src.clone()) {
+                assert_eq!(prev, src, "duplicate key {}", k.id());
+                assert!(matches!(k, TrunkKey::Prod(p) if p.variant != DenseVariant::Std));
+            }
             assert!(src.starts_with("#version 450"));
             assert!(src.contains(&k.id()));
         }
@@ -1686,7 +2040,7 @@ mod tests {
             .glsl()
             .is_err()
         );
-        assert!(prod(Epilogue::Store, 3).glsl().is_err());
+        assert!(prod(Epilogue::Store, 5).glsl().is_err());
         assert!(
             TrunkKey::Read {
                 d: 30,

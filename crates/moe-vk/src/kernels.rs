@@ -15,6 +15,10 @@ use std::path::PathBuf;
 pub struct Kernels {
     /// The GLSL translator with its SPIR-V cache.
     pub compiler: Compiler,
+    /// Build the trunk's small kernels (read, paired read, mix, router, GDP
+    /// state step) from their keys instead of the faster kernels with the
+    /// same bits (see [`crate::trunk::pipeline`]); for comparisons.
+    pub plain_trunk: bool,
     ids: HashMap<KernelKey, PipelineId>,
 }
 
@@ -23,6 +27,7 @@ impl Kernels {
     pub fn new(cache_dir: Option<PathBuf>) -> Kernels {
         Kernels {
             compiler: Compiler::new(cache_dir),
+            plain_trunk: false,
             ids: HashMap::new(),
         }
     }

@@ -469,9 +469,23 @@ pub struct MtpOp {
     counts: [Vec<(usize, u32)>; 3],
     attn: AttnOp,
     experts: ExpertBlock,
+    /// Expert kernel variant of the passes built by [`MtpOp::pass_stages`].
+    expert_variant: crate::kernel_choice::ExpertKernel,
 }
 
 impl MtpOp {
+    /// Chooses the expert kernel variant of the stages that
+    /// [`MtpOp::pass_stages`] builds from now on (the block runs at its
+    /// row stage, see [`MtpSpec::stage`]).
+    pub fn set_expert_variant(&mut self, v: crate::kernel_choice::ExpertKernel) {
+        self.expert_variant = v;
+    }
+
+    /// The expert kernel variant of the pass stages.
+    pub fn expert_variant(&self) -> crate::kernel_choice::ExpertKernel {
+        self.expert_variant
+    }
+
     /// Creates buffers and records the programs. `store` is the block's own
     /// key/value store.
     pub fn new(
@@ -662,6 +676,7 @@ impl MtpOp {
                 counts: [c_pre, c_mid, c_post],
                 attn,
                 experts,
+                expert_variant: crate::kernel_choice::ExpertKernel::STD,
             })
         })();
         if result.is_err() {
@@ -788,28 +803,16 @@ impl MtpOp {
             ));
         };
         let plan = ExpertPlan::DEFAULT;
-        let up_key = crate::kernelgen::KernelKey::ExpertUp {
-            shape: es,
-            rows: stage,
-            local_size: plan.up_local_size,
-            group_rows: plan.up_group_rows,
-            stagger: plan.up_stagger,
-            ahead: plan.up_ahead,
-            strict: self.spec.strict,
-        };
-        let down_key = crate::kernelgen::KernelKey::ExpertDown {
-            shape: es,
-            rows: stage,
-            local_size: plan.down_local_size,
-            skip_zero: true,
-            strict: self.spec.strict,
-        };
+        let variant = self.expert_variant;
+        let groups =
+            crate::choice_expert::router_groups(variant, es, stage, plan, self.spec.strict);
         let router_pipe = crate::trunk::pipeline(
             gpu,
             kernels,
             &crate::trunkgen::TrunkKey::Router(crate::trunkgen::RouterKey {
                 experts: s.experts,
                 top_k: s.top_k,
+                down_z: groups.down_z,
             }),
         )?;
         let mut pc = [0u32; PC_WORDS];
@@ -820,8 +823,8 @@ impl MtpOp {
         pc[5] = (seg.offset / 4) as u32;
         pc[6] = es.record_words();
         pc[7] = s.routed_scale.to_bits();
-        pc[8] = up_key.x_groups();
-        pc[9] = down_key.x_groups();
+        pc[8] = groups.up;
+        pc[9] = groups.down;
         pc[10] = router.2;
         stages.push(Stage::Work(Work {
             label: "mtp router".into(),
@@ -836,70 +839,55 @@ impl MtpOp {
             count_source: counts.fixed(1),
         }));
         let chunk = arena.buffer(seg.chunk);
-        let up = kernels.pipeline(gpu, &up_key)?;
-        let down = kernels.pipeline(gpu, &down_key)?;
-        let mix = kernels.pipeline(
-            gpu,
-            &crate::kernelgen::KernelKey::ExpertMix {
-                shape: es,
-                local_size: 64,
-                strict: self.spec.strict,
-            },
-        )?;
         let items = stage * s.top_k;
-        let mask_words = t.max_items() * es.mask_words();
-        stages.push(Stage::Fill {
-            buffer: eb.mask,
-            offset: u64::from(mb) * 4,
-            bytes: u64::from(mask_words) * 4,
-            value: 0,
-        });
         let isrc = counts.fixed(items);
-        let mut pc = [0u32; PC_WORDS];
-        pc[1] = tb + t.items();
-        pc[4] = l.base(9);
-        pc[5] = s.latent;
-        pc[7] = mb;
-        stages.push(Stage::Indirect {
-            work: Work {
-                label: "mtp experts up".into(),
-                pipeline: up,
-                buffers: [chunk, self.wk, eb.hidden, eb.mask, eb.tables],
-                pc,
-                x_groups: up_key.x_groups(),
-                max_units: items,
-                seconds_per_unit: 0.0,
-                weight_bytes_per_unit: 0,
-                barrier_before: true,
-                count_source: isrc,
+        stages.extend(crate::choice_expert::expert_stages(
+            gpu,
+            kernels,
+            &crate::choice_expert::ExpertOperands {
+                label: "mtp",
+                variant,
+                shape: es,
+                stage,
+                skip: true,
+                strict: self.spec.strict,
+                plan,
+                records: chunk,
+                x: (self.wk, l.base(9), s.latent),
+                eb,
+                tables: (tb, t),
+                mask_base: mb,
+                items_source: isrc,
+                cost: None,
             },
-            args: eb.tables,
-            args_offset: u64::from(tb + t.up_args()) * 4,
-        });
-        let mut pc = [0u32; PC_WORDS];
-        pc[1] = tb + t.items();
-        pc[4] = mb;
-        pc[5] = mb + mask_words;
-        stages.push(Stage::Indirect {
-            work: Work {
-                label: "mtp experts down".into(),
-                pipeline: down,
-                buffers: [chunk, eb.hidden, eb.z, eb.mask, eb.tables],
-                pc,
-                x_groups: down_key.x_groups(),
-                max_units: items,
-                seconds_per_unit: 0.0,
-                weight_bytes_per_unit: 0,
-                barrier_before: true,
-                count_source: isrc,
-            },
-            args: eb.tables,
-            args_offset: u64::from(tb + t.down_args()) * 4,
-        });
+        )?);
+        let slices = variant.slices(es);
+        let mix = if slices > 1 {
+            crate::choice_expert::pipeline_of(
+                gpu,
+                kernels,
+                &crate::variant::expert::mix_slices_glsl(
+                    es,
+                    slices,
+                    crate::variant::rig::Mode::Full,
+                ),
+            )?
+        } else {
+            kernels.pipeline(
+                gpu,
+                &crate::kernelgen::KernelKey::ExpertMix {
+                    shape: es,
+                    local_size: 64,
+                    strict: self.spec.strict,
+                },
+            )?
+        };
         let mut pc = [0u32; PC_WORDS];
         pc[1] = tb + t.mix();
         pc[2] = 0;
         pc[3] = l.base(12);
+        pc[4] = u32::try_from(gpu.buffer_bytes(self.wk)? / 4)
+            .map_err(|_| Error::Range("mtp: work buffer beyond 2^32 words".into()))?;
         stages.push(Stage::Work(Work {
             label: "mtp experts mix".into(),
             pipeline: mix,

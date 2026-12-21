@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+moe-core = { path = "../moe-core" }
 moe-engine = { path = "../moe-engine" }
 moe-format = { path = "../moe-format" }
 moe-pack = { path = "../moe-pack" }
@@ -26,7 +27,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "macros"] }
 
 [dev-dependencies]
-moe-core = { path = "../moe-core" }
 
 [lints]
 workspace = true

@@ -320,6 +320,8 @@ impl Checker {
                 self.read.clear();
                 return;
             }
+            // Timestamps touch no buffer (their pool is reset at the start).
+            Cmd::ResetTimestamps { .. } | Cmd::Timestamp { .. } => return,
             Cmd::Dispatch {
                 pipeline,
                 buffers,
