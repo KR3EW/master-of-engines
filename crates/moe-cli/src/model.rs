@@ -114,6 +114,11 @@ pub struct BackendArgs {
     /// searched ones (same bits).
     #[arg(long)]
     pub prefill_standard_experts: bool,
+    /// Vulkan backend: rounding class of the prefill products: exact (the write path's
+    /// values bit for bit) or device-f16 (FP16 inputs on the device's matrix instructions,
+    /// checked against a bound; needs cooperative matrices).
+    #[arg(long, default_value = "exact")]
+    pub prefill_rounding: String,
     /// Vulkan backend: GDP state kernel of the prefill path: auto (device profile), head,
     /// default, l4-g8-ahead, l4-g16-ahead. Same bits.
     #[arg(long, default_value = "auto")]
@@ -251,6 +256,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             abort_s: args.abort_after,
             fence_timeout_s: args.fence_timeout,
             budget_s: args.budget,
+            cooperative: args.prefill_rounding == "device-f16",
             ..moe_vk::DeviceConfig::default()
         },
         cache_dir: cache,
@@ -289,6 +295,11 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             {
                 p.cost_from_device = false;
             }
+            p.rounding = moe_vk::prefill::f16::PrefillRounding::from_name(&args.prefill_rounding)
+                .ok_or(format!(
+                "--prefill-rounding: unknown class {} (exact, device-f16)",
+                args.prefill_rounding
+            ))?;
             if args.prefill_standard_experts {
                 p.expert_kernels = moe_vk::prefill::run::kern2::ExpertKernels::Standard;
             }

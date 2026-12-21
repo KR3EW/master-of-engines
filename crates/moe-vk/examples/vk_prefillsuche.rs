@@ -1479,7 +1479,7 @@ fn run_experts2(s: &mut Search, d2: &mut Dev2, f: &Forms) {
     let rec = shape.record_words();
     let pairs_max = u64::from(tmax) * u64::from(shape.top_k);
     let x = moe_vk::synth::random_vec((tmax * shape.latent) as usize, 1.0, 77);
-    let made = (|| -> moe_vk::Result<[usize; 6]> {
+    let made = (|| -> moe_vk::Result<[usize; 7]> {
         let w = d2.dev.buffer(u64::from(experts) * u64::from(rec) * 4)?;
         for g in 0..experts.div_ceil(32) {
             let ex = prig::expert_group(shape, g);
@@ -1516,9 +1516,12 @@ fn run_experts2(s: &mut Search, d2: &mut Dev2, f: &Forms) {
             &[(2, x.len() as u64), (3, x.len() as u64 / 2)],
             "cvt-x experts",
         )?;
-        Ok([w, xb, h, z, t, xh])
+        // The inner values as FP16 for the down-projection variants with
+        // FP16 activations (`xh`): they read binding 2 as halves.
+        let h16 = d2.dev.buffer(pairs_max * u64::from(shape.hidden) * 2)?;
+        Ok([w, xb, h, z, t, xh, h16])
     })();
-    let [w, xb, h, z, tb, xhb] = match made {
+    let [w, xb, h, z, tb, xhb, h16b] = match made {
         Ok(b) => b,
         Err(e) => {
             s.failed("f2 expert buffers", &e);
@@ -1526,7 +1529,7 @@ fn run_experts2(s: &mut Search, d2: &mut Dev2, f: &Forms) {
         }
     };
     let free = |d2: &mut Dev2| {
-        for b in [w, xb, h, z, tb, xhb] {
+        for b in [w, xb, h, z, tb, xhb, h16b] {
             d2.dev.destroy(b);
         }
     };
@@ -1603,7 +1606,8 @@ fn run_experts2(s: &mut Search, d2: &mut Dev2, f: &Forms) {
                 match (up, v.asrc) {
                     (true, ActSrc::Half) => xhb,
                     (true, ActSrc::F32) => xb,
-                    _ => h,
+                    (false, ActSrc::Half) => h16b,
+                    (false, ActSrc::F32) => h,
                 },
                 if up { h } else { z },
                 tb,
@@ -1643,6 +1647,26 @@ fn run_experts2(s: &mut Search, d2: &mut Dev2, f: &Forms) {
                     let hv =
                         moe_vk::synth::random_vec(r.pairs.len() * shape.hidden as usize, 0.5, 78);
                     d2.dev.write_f32(h, 0, &hv)?;
+                    if v.asrc == ActSrc::Half {
+                        // The FP16 copy the kernel reads (before, it read
+                        // the f32 values as halves: NaN and nonsense).
+                        let px = d2.pipe("pv-f16/cvt-x", &pf16::cvt_x_glsl(), 32)?;
+                        let words = pairs_max * u64::from(shape.hidden);
+                        let n8 = (words / 8) as u32;
+                        let mut pc = [0u32; 16];
+                        pc[1] = n8;
+                        let dsp = F16Dispatch {
+                            pipeline: px,
+                            buffers: [scratch, w, h, h16b, scratch],
+                            pc,
+                            grid: [
+                                n8.div_ceil(256).min(65535),
+                                n8.div_ceil(256 * 65535).max(1),
+                                1,
+                            ],
+                        };
+                        d2.run(&dsp, &[(2, words), (3, words / 2)], "cvt-h experts")?;
+                    }
                 }
                 let mut per = 1;
                 let mut cal = false;

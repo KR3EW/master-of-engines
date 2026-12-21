@@ -722,13 +722,11 @@ impl VkBackend {
             &gpu.caps().limits(),
         )?;
         let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
-        let prefill_blocked = prefill_block(
-            &generations,
-            model.expert_layout != moe_twin::variant2::Layout::STD,
-        );
+        let prefill_blocked = prefill_block(&generations, model.expert_layout);
         if prefill_blocked.is_some() {
             opts.prefill_threshold = 0;
         }
+        opts.prefill.expert_slice = prefill_expert_slice(&generations);
         let desc = model.desc.clone();
         let regions = Regions::new(&model)?;
         let d = desc.dim as u32;
@@ -1155,12 +1153,17 @@ impl VkBackend {
                 slices,
             )?);
         }
-        self.prefill_blocked = prefill_block(
-            &generations,
-            self.model.expert_layout != moe_twin::variant2::Layout::STD,
-        );
+        self.prefill_blocked = prefill_block(&generations, self.model.expert_layout);
         if self.prefill_blocked.is_some() {
             self.opts.prefill_threshold = 0;
+        }
+        let slice = prefill_expert_slice(&generations);
+        if slice != self.opts.prefill.expert_slice {
+            // The prefill path is built again for the new generation.
+            self.opts.prefill.expert_slice = slice;
+            if let Some(pf) = self.prefill.take() {
+                pf.free(&mut self.gpu);
+            }
         }
         self.tuning = tuning;
         self.generations = generations;
@@ -3877,23 +3880,35 @@ fn write_gpu_totals(opts: &VkOptions, totals: &BTreeMap<String, f64>) {
     }
 }
 
-/// Why the prefill path cannot serve a choice of kernels, if it cannot: its
-/// kernels compute in the standard order on expert records of the standard
-/// layout.
-fn prefill_block(generations: &Generations, other_layout: bool) -> Option<String> {
-    if !generations.is_standard() {
+/// Why the prefill path cannot serve a choice of kernels, if it cannot. Its
+/// dense and GDP kernels compute in the standard order; its expert kernels
+/// in the standard order or in the slices of a `G-slice-<n>` generation, on
+/// records of the standard layout or of the T64 up layout (any down layout).
+fn prefill_block(generations: &Generations, layout: moe_twin::variant2::Layout) -> Option<String> {
+    let expert_ok = generations.expert == "standard" || prefill_expert_slice(generations).is_some();
+    if !expert_ok || generations.dense != "standard" || generations.gdp != "standard" {
         Some(format!(
-            "the prefill path computes in the standard order; kernel generations ({}) read prompts through the write path",
+            "the prefill path computes in the standard order or the expert slice generations; kernel generations ({}) read prompts through the write path",
             generations.summary()
         ))
-    } else if other_layout {
-        Some(
-            "the prefill path reads expert records in the standard layout; with another layout prompts go through the write path"
-                .into(),
-        )
+    } else if !matches!(
+        layout.up,
+        moe_twin::variant2::UpLayout::Std | moe_twin::variant2::UpLayout::T64
+    ) {
+        Some(format!(
+            "the prefill path reads expert records in the layouts ustd and t64, not {}; prompts go through the write path",
+            layout.name()
+        ))
     } else {
         None
     }
+}
+
+/// The slice width of an expert generation `G-slice-<n>` (a multiple of 32),
+/// `None` for the standard order and every other generation.
+fn prefill_expert_slice(generations: &Generations) -> Option<u32> {
+    let n: u32 = generations.expert.strip_prefix("G-slice-")?.parse().ok()?;
+    (n > 0 && n.is_multiple_of(32)).then_some(n)
 }
 
 /// Checks a kernel tuning against a model: names, exactness, one generation

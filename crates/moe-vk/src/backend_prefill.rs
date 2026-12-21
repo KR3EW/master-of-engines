@@ -316,6 +316,12 @@ impl VkBackend {
                         .prefill_profile
                         .entry(crate::prefill::run::adapt::category(label).into())
                         .or_default() += s;
+                    // The stage without layer, part and row range (keys
+                    // `detail/...`; not part of the category sums).
+                    *counters
+                        .prefill_profile
+                        .entry(format!("detail/{}", crate::prefill::f16::label_stem(label)))
+                        .or_default() += s;
                 }
             }
         }
@@ -1132,7 +1138,15 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     let mirror = ctx * (di + 2 * da);
     let scores = qb * ctx;
     let experts_buf = r * top_k * (hidden + latent);
-    (work + attn + mirror + scores + experts_buf) * 4 + (8 << 20)
+    // The rounding class device-f16: the FP16 weight scratch and the copies
+    // of the check of its bound.
+    let f16 = if opts.prefill.rounding == crate::prefill::f16::PrefillRounding::DeviceF16 {
+        crate::prefill::f16::DENSE_SCRATCH_BYTES
+            + opts.prefill.audit.map_or(0, |a| a.max_bytes.max(4096))
+    } else {
+        0
+    };
+    (work + attn + mirror + scores + experts_buf) * 4 + (8 << 20) + f16
 }
 
 impl VkBackend {
@@ -1150,6 +1164,15 @@ impl VkBackend {
     /// if the path exists.
     pub fn prefill_history(&self) -> Option<crate::prefill::run::adapt::History> {
         self.prefill.as_ref().map(Prefill::history)
+    }
+
+    /// The check of the rounding class `DeviceF16` over the copied products
+    /// of the prefill path ([`crate::prefill::f16::check`]), if any.
+    pub fn prefill_f16_check(&self) -> Result<Option<serde_json::Value>> {
+        match self.prefill.as_ref() {
+            Some(p) => p.audit_report(&self.gpu),
+            None => Ok(None),
+        }
     }
 }
 

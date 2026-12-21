@@ -306,6 +306,62 @@ fn order_tables(nblk: u32, lpr: u32) -> String {
     )
 }
 
+/// Identifier of an up-projection kernel on the T64 record layout.
+pub fn prod_id_t64(v: &ProdVariant, kind: &ProdKind) -> String {
+    format!("{}/t64", prod_id(v, kind))
+}
+
+/// The grouped up-projection on records of the T64 up layout
+/// ([`moe_twin::variant2::UpLayout::T64`]: tiles of 64 rows, per chunk of
+/// four blocks the code words block by block for all 64 rows, then one
+/// scale word per row). Same order of operations as [`prod_glsl`]; only the
+/// word addresses differ.
+pub fn prod_glsl_t64(v: &ProdVariant, kind: &ProdKind) -> Result<String> {
+    let ProdKind::ExpertUp { shape } = *kind else {
+        return Err(Error::Plan(
+            "the T64 layout is a layout of expert records".into(),
+        ));
+    };
+    if !shape.hidden.is_multiple_of(64) {
+        return Err(Error::Plan(format!(
+            "the T64 layout needs hidden % 64 == 0, not {}",
+            shape.hidden
+        )));
+    }
+    let base = prod_glsl(v, kind)?;
+    let mut s = base.replacen(&prod_id(v, kind), &prod_id_t64(v, kind), 1);
+    let mut n = 0;
+    for w in 0..64 {
+        for b in 0..4 {
+            let from = format!("W.w[wcb{w} + k_ * BITS + {b}u]");
+            if s.contains(&from) {
+                s = s.replace(&from, &format!("W.w[wbase + T64C(r0 + wr{w}, k_, {b}u)]"));
+                n += 1;
+            }
+        }
+        let from = format!("BLOCK_SCALE(wcb{w} + CODE_WORDS, k_)");
+        if s.contains(&from) {
+            s = s.replace(&from, &format!("T64SC(r0 + wr{w}, k_)"));
+            n += 1;
+        }
+    }
+    if n == 0 || s.contains("W.w[wcb") || s.contains("BLOCK_SCALE(wcb") {
+        return Err(Error::Plan(
+            "T64 up-projection: weight loads not found".into(),
+        ));
+    }
+    let defs = "#define T64_TW (64u * ROW_WORDS)\n\
+#define T64_CW (64u * 17u)\n\
+#define T64C(r, k, b) (((r) >> 6u) * T64_TW + ((k) >> 2u) * T64_CW + ((((k) & 3u) * 64u + ((r) & 63u)) * 4u) + (b))\n\
+#define T64SW(r, m) (((r) >> 6u) * T64_TW + (m) * T64_CW + min(4u, NBLK - 4u * (m)) * 256u + ((r) & 63u))\n\
+#define T64SC(r, k) e8m0((W.w[wbase + T64SW(r, (k) >> 2u)] >> (((k) & 3u) * 8u)) & 255u)\n";
+    let at = s
+        .find("void main()")
+        .ok_or_else(|| Error::Plan("T64 up-projection: no main".into()))?;
+    s.insert_str(at, defs);
+    Ok(s)
+}
+
 /// Generates the GLSL of a product variant.
 pub fn prod_glsl(v: &ProdVariant, kind: &ProdKind) -> Result<String> {
     v.check()?;
@@ -767,8 +823,54 @@ void main() {
 /// per pair), p5 output base (`latent` per pair), p9 tile table base
 /// (binding 5), p15 tile offset.
 pub fn down_glsl(v: &DownVariant, shape: &ExpertShape) -> Result<String> {
+    down_glsl_ext(v, shape, None, None)
+}
+
+/// Identifier of a down-projection kernel of a kernel generation: column
+/// groups of the record (`dg`) and slices of the order of summation.
+pub fn down_id_ext(
+    v: &DownVariant,
+    shape: &ExpertShape,
+    dg: Option<u32>,
+    slice: Option<u32>,
+) -> String {
+    let mut id = down_id(v, shape);
+    if let Some(g) = dg {
+        id.push_str(&format!("/dg{g}"));
+    }
+    if let Some(s) = slice {
+        id.push_str(&format!("/slice{s}"));
+    }
+    id
+}
+
+/// The down-projection on the records of the grouped down layout
+/// ([`moe_twin::variant2::DownLayout::Grouped`], `dg` columns per group)
+/// and/or in the order of a slice generation: the columns summed per slice
+/// of `slice` columns in ascending order from `+0.0`, the slice sums added in
+/// ascending order from `+0.0` ([`moe_twin::variant::expert_down`]). `None`
+/// twice gives the text of [`down_glsl`].
+pub fn down_glsl_ext(
+    v: &DownVariant,
+    shape: &ExpertShape,
+    dg: Option<u32>,
+    slice: Option<u32>,
+) -> Result<String> {
     v.check(shape)?;
-    let id = down_id(v, shape);
+    if let Some(g) = dg
+        && !matches!(g, 1 | 2 | 4 | 8)
+    {
+        return Err(Error::Plan(format!("column groups of {g}: 1, 2, 4 or 8")));
+    }
+    if let Some(sl) = slice
+        && (sl == 0 || !sl.is_multiple_of(v.cs) || sl > shape.hidden)
+    {
+        return Err(Error::Plan(format!(
+            "slices of {sl} columns need a multiple of the staging width {}",
+            v.cs
+        )));
+    }
+    let id = down_id_ext(v, shape, dg, slice);
     let ls = v.threads();
     let mut s = header(ls, true, &id);
     let tq = v.tm / 4;
@@ -788,6 +890,13 @@ pub fn down_glsl(v: &DownVariant, shape: &ExpertShape) -> Result<String> {
         ("TILE_WORDS", crate::prefill::kern::TILE_WORDS),
     ] {
         def(&mut s, n, val);
+    }
+    if let Some(g) = dg {
+        def(&mut s, "DG", g);
+        s.push_str("#define GBW (SBLK_WORDS + 32u * COL_WORDS)\n");
+    }
+    if let Some(sl) = slice {
+        def(&mut s, "SLICE", sl);
     }
     s.push_str(DECODE_FUNCTIONS);
     s.push_str(
@@ -831,6 +940,9 @@ void main() {
         .collect();
     for (g, l) in &outs {
         let _ = writeln!(s, "    PREC vec4 acc_{g}_{l} = vec4(0.0);");
+        if slice.is_some() {
+            let _ = writeln!(s, "    PREC vec4 zs_{g}_{l} = vec4(0.0);");
+        }
     }
     let mut inner = String::new();
     for g in 0..v.tqt {
@@ -858,6 +970,22 @@ void main() {
             );
         }
     }
+    let wload = if dg.is_some() {
+        "            uint sw = base + W2_CODES + (col / 32u) * GBW + 2u * j;\n            uint w = W.w[base + W2_CODES + (col / 32u) * GBW + SBLK_WORDS + ((col & 31u) / DG) * COL_WORDS * DG + j * DG + ((col & 31u) % DG)];"
+    } else {
+        "            uint sw = base + W2_SCALES + (col / 32u) * SBLK_WORDS + 2u * j;\n            uint w = W.w[base + W2_CODES + col * COL_WORDS + j];"
+    };
+    let mut flush = String::new();
+    if slice.is_some() {
+        flush.push_str("        if (((cb + CS) % SLICE) == 0u) {\n");
+        for (g, l) in &outs {
+            let _ = writeln!(
+                flush,
+                "            {{ PREC vec4 t_ = zs_{g}_{l} + acc_{g}_{l}; zs_{g}_{l} = t_; acc_{g}_{l} = vec4(0.0); }}"
+            );
+        }
+        flush.push_str("        }\n");
+    }
     let _ = write!(
         s,
         r#"
@@ -868,8 +996,7 @@ void main() {
             uint wj = idx % (TM / 8u);
             uint col = cb + c;
             uint j = o0 / 8u + wj;
-            uint sw = base + W2_SCALES + (col / 32u) * SBLK_WORDS + 2u * j;
-            uint w = W.w[base + W2_CODES + col * COL_WORDS + j];
+{wload}
             PREC vec4 vlo = mxfp4_x4(w) * e8m0_x4(W.w[sw]);
             PREC vec4 vhi = mxfp4_x4(w >> 16u) * e8m0_x4(W.w[sw + 1u]);
             wd[c * QSTR + 2u * wj] = vlo;
@@ -885,13 +1012,24 @@ void main() {
             for (uint c = 0u; c < CS; c++) {{
 {inner}            }}
         }}
-    }}
+{flush}    }}
 "#
     );
+    if let Some(sl) = slice
+        && !shape.hidden.is_multiple_of(sl)
+    {
+        for (g, l) in &outs {
+            let _ = writeln!(
+                s,
+                "    {{ PREC vec4 t_ = zs_{g}_{l} + acc_{g}_{l}; zs_{g}_{l} = t_; }}"
+            );
+        }
+    }
+    let res = if slice.is_some() { "zs" } else { "acc" };
     for (g, l) in &outs {
         let _ = writeln!(
             s,
-            "    if (nn{l} < nrows) {{ uint zb = pc.p[5] + (p0 + nn{l}) * LATENT + o0 + (tq + {g}u * TGQ) * 4u; Z.z[zb] = acc_{g}_{l}.x; Z.z[zb + 1u] = acc_{g}_{l}.y; Z.z[zb + 2u] = acc_{g}_{l}.z; Z.z[zb + 3u] = acc_{g}_{l}.w; }}"
+            "    if (nn{l} < nrows) {{ uint zb = pc.p[5] + (p0 + nn{l}) * LATENT + o0 + (tq + {g}u * TGQ) * 4u; Z.z[zb] = {res}_{g}_{l}.x; Z.z[zb + 1u] = {res}_{g}_{l}.y; Z.z[zb + 2u] = {res}_{g}_{l}.z; Z.z[zb + 3u] = {res}_{g}_{l}.w; }}"
         );
     }
     s.push_str("}\n");

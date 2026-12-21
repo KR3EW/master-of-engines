@@ -39,5 +39,7 @@ pub mod plan;
 pub use crate::kvstore::prefill_kv::PageRun;
 #[path = "prefill_coop.rs"]
 pub mod coop;
+#[path = "prefill_f16.rs"]
+pub mod f16;
 #[path = "prefill_run.rs"]
 pub mod run;
