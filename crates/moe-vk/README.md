@@ -39,6 +39,10 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
 | `moe_block` | mixture-of-experts sublayer with the router on the device: paired stream read, `[gate; down]` product, router (keys, best experts, weights, item table, dispatch counts), shared expert, routed experts by indirect dispatch, mix with latent norm, up-projection plus shared expert with the stream write |
 | `model` | loading a checkpoint into the arena: dense tensors per precision class (`exact`, bfloat16 as stored, `fast`), experts reordered on all cores |
 | `backend` | `VkBackend`: the pass as one recorded program per row stage (commit of the previous pass, embedding, blocks, final read, head, MTP block), state of the rows, checkpoints, export and import, MTP drafts, counters |
+| `variant`, `variant2`, `variant3`, `variant4` | kernel variants of the device searches, each with the summation order of its standard kernel or with its own scalar twin |
+| `kernel_choice`, `choice_expert` | choice of a variant per kernel kind, row stage and matrix form (options, a JSON file, `--kernel-tuning`); a built-in profile for the Radeon 8060S with RADV, the standard kernels elsewhere |
+| `hazard` | check of every recorded sequence for a read of what an earlier command wrote without a barrier in between (on in builds with debug assertions and with `MOE_VK_CHECK_BARRIERS=1`) |
+| `acceptance` | the rule of `vk_generate --compare-ref`: equal decisions except at near ties, bounds on median, 99th percentile and maximum of the deviation |
 
 ## Rules built in
 
