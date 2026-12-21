@@ -37,6 +37,7 @@
 
 use moe_vk::mathfn::same_bits;
 use moe_vk::prefill::gdpconv::{self, ConvCase, ConvKernel, ConvParKey, ConvParPlan};
+use moe_vk::prefill::gdpfuse::{ConvFuseKey, FusePlan};
 use moe_vk::prefill::gdpseq::{
     self, GdpKernel, GdpPackKey, GdpSeqKey, GdpSeqPlan, LayerCase, LayerRun,
 };
@@ -168,7 +169,13 @@ fn all_sources(shape: GdpShape) -> Vec<(String, String)> {
         },
     ];
     for lanes in [1, 2, 4] {
-        keys.push(PfKey::GdpPack(GdpPackKey { shape, lanes }));
+        for scalars in [false, true] {
+            keys.push(PfKey::GdpPack(GdpPackKey {
+                shape,
+                lanes,
+                scalars,
+            }));
+        }
     }
     // Every candidate and what it becomes without quad operations.
     let mut plans = GdpSeqPlan::candidates();
@@ -179,6 +186,7 @@ fn all_sources(shape: GdpShape) -> Vec<(String, String)> {
         q.lanes = 1;
         plans.push(q);
     }
+    plans.extend(prepacked_plans(&plans));
     for plan in plans {
         if plan.check(&shape).is_ok() {
             keys.push(PfKey::GdpSeq(GdpSeqKey { shape, plan }));
@@ -207,9 +215,38 @@ fn all_sources(shape: GdpShape) -> Vec<(String, String)> {
             }
         }
     }
+    for plan in FusePlan::candidates() {
+        for lanes in [4, 1] {
+            let k = ConvFuseKey {
+                shape,
+                plan: FusePlan { lanes, ..plan },
+            };
+            if let Ok(glsl) = k.glsl() {
+                out.push((k.id(), glsl));
+            }
+        }
+    }
     let bw = moe_vk::variant::search::bandwidth_kernel();
     out.push((bw.id, bw.glsl));
     out
+}
+
+/// The plans of `plans` (packed, unrolled, four lanes) that expect keys
+/// and query packed by the fused convolution.
+fn prepacked_plans(plans: &[GdpSeqPlan]) -> Vec<GdpSeqPlan> {
+    let mut v: Vec<GdpSeqPlan> = Vec::new();
+    for p in plans {
+        if p.packed && p.unroll && p.lanes == 4 && !p.prepacked {
+            let q = GdpSeqPlan {
+                prepacked: true,
+                ..*p
+            };
+            if !v.contains(&q) {
+                v.push(q);
+            }
+        }
+    }
+    v
 }
 
 fn fill_cache(a: &Args) -> ExitCode {
@@ -469,8 +506,15 @@ fn bit_checks(r: &mut Run, plans: &[GdpSeqPlan]) -> Vec<GdpSeqPlan> {
         }
         let k = GdpKernel::Seq(p);
         let mut all = true;
+        // Plans that expect packed keys get the input the fused
+        // convolution leaves.
+        let input = if p.prepacked {
+            gdpseq::prepack_case(&case, p.lanes)
+        } else {
+            case.clone()
+        };
         for seg in [rows.div_ceil(3), rows] {
-            match gdpseq::run_layer_in(&mut r.gpu, &mut r.kernels, &case, k, seg, 0, &mut r.ledger)
+            match gdpseq::run_layer_in(&mut r.gpu, &mut r.kernels, &input, k, seg, 0, &mut r.ledger)
             {
                 Ok(got) => {
                     let c = compare(&got, &want);
@@ -675,6 +719,35 @@ fn summarize(report: &Value, ok: &[String], conv_ok: &[String]) -> Value {
             e["gdp_parts_s_per_chunk_32_layers"] =
                 json!((bu + conv.unwrap_or(0.0)) * 1e-6 * c as f64 * GDP_LAYERS);
         }
+        // The chain of the fused convolution and a plan that expects packed
+        // keys, against the row convolution and the best other plan.
+        let best_of = |pred: &dyn Fn(&str) -> bool| {
+            at.iter()
+                .filter(|v| v["kernel"].as_str().is_some_and(pred))
+                .min_by(|a, b| us(a).total_cmp(&us(b)))
+        };
+        let fused = best_of(&|k| k.starts_with("conv-fused") && conv_ok.iter().any(|o| o == k));
+        let pp = best_of(&|k| {
+            k.strip_prefix("seq-")
+                .is_some_and(|k| k.ends_with("-pp") && ok.iter().any(|o| o == k))
+        });
+        let plain = best_of(&|k| {
+            k.strip_prefix("seq-")
+                .is_some_and(|k| !k.ends_with("-pp") && ok.iter().any(|o| o == k))
+        });
+        if let (Some(f), Some(p)) = (fused, pp) {
+            let chain = us(f) + us(p);
+            e["chain_fused"] = json!({
+                "conv": f["kernel"], "conv_us": us(f), "plan": p["kernel"], "plan_us": us(p),
+                "us": chain, "s_per_chunk_32_layers": chain * 1e-6 * c as f64 * GDP_LAYERS,
+            });
+        }
+        if let (Some(cr), Some(p)) = (conv_rows, plain) {
+            e["chain_plain"] = json!({
+                "plan": p["kernel"], "us": cr + us(p),
+                "s_per_chunk_32_layers": (cr + us(p)) * 1e-6 * c as f64 * GDP_LAYERS,
+            });
+        }
         per_chunk.insert(c.to_string(), e);
     }
     json!({ "per_chunk": per_chunk, "bit_equal_plans": ok, "bit_equal_conv": conv_ok })
@@ -773,8 +846,13 @@ fn main() -> ExitCode {
         }
     }
     r.flush();
-    let plans: Vec<GdpSeqPlan> = gdpseq::device_plans(&shape)
+    let wave_range = r.gpu.subgroup_size_range();
+    let mut all_plans = gdpseq::device_plans(&shape);
+    let pp = prepacked_plans(&all_plans);
+    all_plans.extend(pp);
+    let plans: Vec<GdpSeqPlan> = all_plans
         .into_iter()
+        .filter(|p| p.wave == 0 || wave_range.is_some_and(|(lo, hi)| (lo..=hi).contains(&p.wave)))
         .filter(|p| {
             r.args.only.is_empty()
                 || r.args
@@ -795,10 +873,11 @@ fn main() -> ExitCode {
     let mut conv_ok = Vec::new();
     if r.fatal.is_none() && r.args.parts.iter().any(|p| p == "conv") {
         let case = ConvCase::random(shape, 40, 9, &[5, 30]);
-        let want = gdpconv::twin(&case);
         let mut ks = vec![ConvKernel::Rows];
         ks.extend(ConvParPlan::candidates().into_iter().map(ConvKernel::Par));
+        ks.extend(FusePlan::candidates().into_iter().map(ConvKernel::Fused));
         for k in ks {
+            let want = gdpconv::twin_of(&case, k);
             let mut all = true;
             for seg in [14, 40] {
                 match gdpconv::run_conv_in(
