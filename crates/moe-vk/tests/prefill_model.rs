@@ -139,6 +139,12 @@ struct Prefilled {
     timings_count: bool,
 }
 
+/// The fused convolution of the 2304-row cases.
+const FUSE: moe_vk::prefill::gdpfuse::FusePlan = moe_vk::prefill::gdpfuse::FusePlan {
+    block: 16,
+    lanes: 4,
+};
+
 fn prefill(
     checkpoint: Checkpoint,
     test: &str,
@@ -175,15 +181,22 @@ fn prefill(
                     packed: false,
                     unroll: false,
                     ahead: false,
+                    wave: 0,
+                    prepacked: false,
                 }),
+                // The fused convolution with a plan that expects packed keys.
+                2304 => GdpKernel::Seq(moe_vk::prefill::gdpfuse::prepacked(
+                    GdpSeqPlan::DEFAULT,
+                    FUSE,
+                )),
                 _ => PrefillOptions::default().gdp_kernel,
             },
             // The row kernel of the convolution with the per-head kernel,
             // the row-parallel one elsewhere (same bits).
-            gdp_conv: if chunk == 1000 {
-                ConvKernel::Rows
-            } else {
-                ConvKernel::Par(ConvParPlan::DEFAULT)
+            gdp_conv: match chunk {
+                1000 => ConvKernel::Rows,
+                2304 => ConvKernel::Fused(FUSE),
+                _ => ConvKernel::Par(ConvParPlan::DEFAULT),
             },
             ..PrefillOptions::default()
         },

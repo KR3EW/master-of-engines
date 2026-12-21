@@ -26,6 +26,8 @@ pub mod attn;
 pub mod bench;
 #[path = "prefill_gdpconv.rs"]
 pub mod gdpconv;
+#[path = "prefill_gdpfuse.rs"]
+pub mod gdpfuse;
 #[path = "prefill_gdpseq.rs"]
 pub mod gdpseq;
 #[path = "prefill_gen.rs"]

@@ -305,7 +305,11 @@ fn dump_sources() {
             zreg: true,
             split: false,
         },
-        PfKey::GdpPack(gdpseq::GdpPackKey { shape: s, lanes: 4 }),
+        PfKey::GdpPack(gdpseq::GdpPackKey {
+            shape: s,
+            lanes: 4,
+            scalars: false,
+        }),
     ];
     for plan in GdpSeqPlan::candidates() {
         keys.push(PfKey::GdpSeq(gdpseq::GdpSeqKey { shape: s, plan }));
@@ -424,14 +428,22 @@ fn convolution_kernel_gives_the_bits_of_the_twin() {
         (small, 21, vec![20]),
     ] {
         let case = ConvCase::random(shape, rows, 5, &snaps);
-        let want = gdpconv::twin(&case);
         let mut ks = vec![ConvKernel::Rows];
         ks.extend(
             gdpconv::ConvParPlan::candidates()
                 .into_iter()
                 .map(ConvKernel::Par),
         );
+        for block in [4, 16, 32] {
+            for lanes in [1, 2, 4] {
+                ks.push(ConvKernel::Fused(moe_vk::prefill::gdpfuse::FusePlan {
+                    block: block.max(shape.taps - 1),
+                    lanes,
+                }));
+            }
+        }
         for k in ks {
+            let want = gdpconv::twin_of(&case, k);
             for seg in [rows, 16, 1] {
                 let run =
                     gdpconv::run_conv_in(&mut gpu, &mut kernels, &case, k, seg, 0, &mut ledger)
@@ -446,4 +458,47 @@ fn convolution_kernel_gives_the_bits_of_the_twin() {
         }
     }
     assert_eq!(ledger.held, 0);
+}
+
+/// Plans that expect keys and query packed by the fused convolution, on
+/// such input, against the per-head kernel on the plain input.
+#[test]
+fn prepacked_plans_give_the_bits_of_the_reference() {
+    let Some((mut gpu, mut kernels)) =
+        common::gpu("prepacked_plans_give_the_bits_of_the_reference")
+    else {
+        return;
+    };
+    let mut failures = Vec::new();
+    for shape in [
+        GdpShape::NANO,
+        GdpShape {
+            heads: 2,
+            key_dim: 16,
+            value_dim: 24,
+            steps: 2,
+            taps: 3,
+        },
+    ] {
+        let case = LayerCase::random(shape, 48, 13, &[7, 30]);
+        let want = run_layer(&mut gpu, &mut kernels, &case, GdpKernel::Head, 1, 0).unwrap();
+        for plan in plans(&shape) {
+            if !plan.packed || plan.wave > 0 {
+                continue;
+            }
+            let pp = GdpSeqPlan {
+                prepacked: true,
+                ..plan
+            };
+            let input = gdpseq::prepack_case(&case, pp.lanes);
+            let got = run_layer(&mut gpu, &mut kernels, &input, GdpKernel::Seq(pp), 3, 0).unwrap();
+            compare(
+                &format!("{shape:?} {}", pp.name()),
+                &got,
+                &want,
+                &mut failures,
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
