@@ -13,7 +13,7 @@ Implementation: crate `moe-pack` (`crates/moe-pack`). This document is the
 normative description; the crate's tests check it.
 
 All integers are little-endian. "GB" in this document is 10^9 bytes, "GiB"
-2^30 bytes.
+2^30 bytes. Section numbers refer to the sections of this document.
 
 Version history: version 2 (codec revision 2) stores the block scale of the
 integer formats in 8 bits instead of BF16 (section 3.2), adds the per-tensor
@@ -237,7 +237,8 @@ on the logits of the real model is not measured yet.
 
 ### 3.3 `mxfp4`
 
-Identical to the routed experts of the checkpoint (specification section 3.3):
+Identical to the routed experts of the checkpoint (the format the vendor
+publishes them in):
 two E2M1 codes per byte, the element with the even index in the low nibble;
 `value = E2M1(code) * 2^(scale - 127)` with magnitudes
 `0, 0.5, 1, 1.5, 2, 3, 4, 6` and bit 3 as sign.
