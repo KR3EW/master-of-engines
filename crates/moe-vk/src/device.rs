@@ -810,6 +810,8 @@ pub struct Gpu {
     bufs: Vec<Option<Buf>>,
     pipes: Vec<vk::Pipeline>,
     pipe_keys: HashMap<String, PipelineId>,
+    pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
+    check_barriers: bool,
     sets: HashMap<[BufferId; BINDINGS], vk::DescriptorSet>,
     /// Counters over everything this device ran.
     pub counters: Counters,
@@ -867,6 +869,8 @@ impl Gpu {
                     bufs: Vec::new(),
                     pipes: Vec::new(),
                     pipe_keys: HashMap::new(),
+                    pipe_access: Vec::new(),
+                    check_barriers: crate::hazard::enabled(),
                     sets: HashMap::new(),
                     counters: Counters::default(),
                 })
@@ -1459,6 +1463,7 @@ impl Gpu {
             r.map_err(|(_, e)| vk_err("create compute pipeline")(e))?[0]
         };
         self.pipes.push(pipe);
+        self.pipe_access.push(crate::hazard::spirv_access(spirv));
         let id = PipelineId(self.pipes.len() as u32 - 1);
         self.pipe_keys.insert(key.to_string(), id);
         Ok(id)
@@ -1515,6 +1520,7 @@ impl Gpu {
             r.map_err(|(_, e)| vk_err("create compute pipeline")(e))?[0]
         };
         self.pipes.push(pipe);
+        self.pipe_access.push(crate::hazard::spirv_access(spirv));
         let id = PipelineId(self.pipes.len() as u32 - 1);
         self.pipe_keys.insert(key.to_string(), id);
         Ok(id)
@@ -1577,6 +1583,15 @@ impl Gpu {
 
     /// Records one command buffer per submission. Nothing is executed.
     pub fn record(&mut self, submissions: &[Vec<Cmd>]) -> Result<Recorded> {
+        self.record_checked(submissions, false)
+    }
+
+    /// [`Gpu::record`]; `waited`: the submissions are run one at a time
+    /// with a wait after each.
+    fn record_checked(&mut self, submissions: &[Vec<Cmd>], waited: bool) -> Result<Recorded> {
+        if self.check_barriers {
+            self.check_barriers(submissions, waited)?;
+        }
         let mut rec = Recorded {
             cbs: Vec::new(),
             fences: Vec::new(),
@@ -1589,6 +1604,47 @@ impl Gpu {
             return Err(e);
         }
         Ok(rec)
+    }
+
+    /// Refuses a command list in which a command reads what an earlier one
+    /// wrote without a barrier in between (see [`crate::hazard`]).
+    fn check_barriers(&self, submissions: &[Vec<Cmd>], waited: bool) -> Result<()> {
+        let all = [crate::hazard::Access {
+            read: true,
+            write: true,
+        }; BINDINGS];
+        let access = |p: PipelineId| self.pipe_access.get(p.0 as usize).copied().unwrap_or(all);
+        let name = |p: PipelineId| {
+            self.pipe_keys
+                .iter()
+                .find(|(_, id)| **id == p)
+                .map_or_else(|| format!("pipeline {}", p.0), |(k, _)| k.clone())
+        };
+        let mut checker = crate::hazard::Checker::default();
+        for (s, cmds) in submissions.iter().enumerate() {
+            for (i, c) in cmds.iter().enumerate() {
+                checker.command(s, i, c, &access, &name);
+            }
+            if waited {
+                checker.submission_waited();
+            }
+        }
+        if crate::hazard::report_only() {
+            for f in &checker.found {
+                eprintln!("BARRIER {f}");
+            }
+            for f in &checker.overwrites {
+                eprintln!("BARRIER-OVERWRITE {f}");
+            }
+            return Ok(());
+        }
+        match checker.found.first() {
+            None => Ok(()),
+            Some(first) => Err(Error::Plan(format!(
+                "missing barrier ({} in this sequence), first: {first}",
+                checker.found.len()
+            ))),
+        }
     }
 
     fn record_into(&mut self, submissions: &[Vec<Cmd>], rec: &mut Recorded) -> Result<()> {
@@ -1857,7 +1913,7 @@ impl Gpu {
 
     /// Records, runs once (measured) and frees a command list.
     pub fn run_once(&mut self, submissions: &[Vec<Cmd>]) -> Result<PassStats> {
-        let rec = self.record(submissions)?;
+        let rec = self.record_checked(submissions, true)?;
         let r = self.run(&rec, RunMode::Measured);
         self.free_recorded(rec);
         r
