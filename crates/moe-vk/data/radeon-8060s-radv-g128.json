@@ -98,5 +98,5 @@
       "8": "tile-rowvec"
     }
   },
-  "note": "Measured on the Radeon 8060S with RADV: the expert kernel generation G-slice-128 on the T64 record layout, products per row stage and per form with the bits of the standard kernels. The prefill path reads only the standard layout, so prompts go through the write path."
+  "note": "Measured on the Radeon 8060S with RADV: the expert kernel generation G-slice-128 on the T64 record layout, products per row stage and per form with the bits of the standard kernels. The prefill path reads the same layout in the same order (bit-equal to writing). The built-in profile of this device."
 }

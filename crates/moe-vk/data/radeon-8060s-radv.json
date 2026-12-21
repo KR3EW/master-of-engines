@@ -95,5 +95,5 @@
       "8": "tile-rowvec"
     }
   },
-  "note": "Measured on the Radeon 8060S with RADV: kernels with the bits of the standard kernels (the expert down-projection unrolled, products per row stage and per form); the prefill path stays on."
+  "note": "Measured on the Radeon 8060S with RADV: kernels with the bits of the standard kernels (the expert down-projection unrolled, products per row stage and per form); the prefill path stays on. Named profile `radeon-8060s` (the built-in one is the G-slice-128 profile)."
 }
