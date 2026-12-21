@@ -28,6 +28,18 @@ pub struct CompileStats {
     pub compiled: u32,
 }
 
+/// A kernel the cache directory did not hold when it was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheMiss {
+    /// File name of the kernel in the cache, without `.spv` (the hash of its source).
+    pub hash: String,
+    /// The identifier in the first comment line of the source.
+    pub id: String,
+    /// The kernel was translated (and stored, if the cache can be written);
+    /// `false`: no translation, it is still missing.
+    pub compiled: bool,
+}
+
 /// Translates and caches kernels.
 #[derive(Debug)]
 pub struct Compiler {
@@ -36,6 +48,10 @@ pub struct Compiler {
     memory: HashMap<u64, Vec<u32>>,
     /// Usage statistics.
     pub stats: CompileStats,
+    /// Kernels the cache lacked, in the order they were asked for.
+    misses: Vec<CacheMiss>,
+    /// A walk over the cache ([`Compiler::set_walk`]).
+    walk: bool,
 }
 
 fn fnv1a64(text: &str) -> u64 {
@@ -68,7 +84,25 @@ impl Compiler {
             glslc: std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string()),
             memory: HashMap::new(),
             stats: CompileStats::default(),
+            misses: Vec::new(),
+            walk: false,
         }
+    }
+
+    /// The kernels the cache directory lacked so far, in the order they were
+    /// asked for (once each).
+    pub fn misses(&self) -> &[CacheMiss] {
+        &self.misses
+    }
+
+    /// For a walk over a kernel cache on a device that runs nothing
+    /// ([`crate::device::CacheWalk`]): a kernel that is missing in the cache
+    /// and cannot be translated (no compiler: the walk only checks) does not
+    /// end the walk. It is listed in [`Compiler::misses`] and stands as a
+    /// kernel that does nothing, so that the walk finds every missing kernel
+    /// in one go. Never set on a device that computes.
+    pub fn set_walk(&mut self, walk: bool) {
+        self.walk = walk;
     }
 
     /// Whether the `glslc` program can be started.
@@ -107,7 +141,34 @@ impl Compiler {
             self.memory.insert(hash, w.clone());
             return Ok(w);
         }
-        let bytes = self.run_glslc(glsl)?;
+        // The kernel this cache lacks: named in the error and listed.
+        let id = glsl
+            .lines()
+            .find(|l| l.starts_with("// "))
+            .unwrap_or("")
+            .trim_start_matches("// ")
+            .to_string();
+        let bytes = match self.run_glslc(glsl) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.misses.push(CacheMiss {
+                    hash: format!("{hash:016x}"),
+                    id: id.clone(),
+                    compiled: false,
+                });
+                if self.walk {
+                    let w = crate::device::EMPTY_KERNEL.to_vec();
+                    self.memory.insert(hash, w.clone());
+                    return Ok(w);
+                }
+                return Err(Error::Compile(format!("kernel {hash:016x} `{id}`: {e}")));
+            }
+        };
+        self.misses.push(CacheMiss {
+            hash: format!("{hash:016x}"),
+            id,
+            compiled: true,
+        });
         let w =
             words(&bytes).ok_or_else(|| Error::Compile("glslc produced no valid SPIR-V".into()))?;
         if let (Some(dir), Some(file)) = (&self.cache_dir, &file) {
@@ -177,5 +238,47 @@ mod tests {
     fn rejects_non_spirv() {
         assert!(words(&[0u8; 24]).is_none());
         assert!(words(&[1, 2, 3]).is_none());
+    }
+
+    /// A compiler that cannot be started, as on a machine with a filled
+    /// cache only.
+    fn without_glslc() -> Compiler {
+        Compiler {
+            glslc: "/nonexistent/glslc".into(),
+            ..Compiler::new(None)
+        }
+    }
+
+    const KERNEL: &str = "#version 450\n// generated kernel: probe/a\nvoid main() {}\n";
+
+    /// A kernel the cache lacks, without a compiler: an error that names it.
+    #[test]
+    fn a_missing_kernel_is_named() {
+        let mut c = without_glslc();
+        let e = c.spirv(KERNEL).unwrap_err().to_string();
+        assert!(e.contains("generated kernel: probe/a"), "{e}");
+        assert!(e.contains(&format!("{:016x}", fnv1a64(KERNEL))), "{e}");
+        assert_eq!(c.misses().len(), 1);
+        assert!(!c.misses()[0].compiled);
+    }
+
+    /// The same in a walk over the cache: listed, replaced by the kernel that
+    /// does nothing, and the walk goes on to the next one.
+    #[test]
+    fn a_walk_lists_every_missing_kernel() {
+        let mut c = without_glslc();
+        c.set_walk(true);
+        let other = KERNEL.replace("probe/a", "probe/b");
+        for glsl in [KERNEL, other.as_str(), KERNEL] {
+            assert_eq!(c.spirv(glsl).unwrap(), crate::device::EMPTY_KERNEL.to_vec());
+        }
+        let ids: Vec<&str> = c.misses().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["generated kernel: probe/a", "generated kernel: probe/b"],
+            "each missing kernel once"
+        );
+        assert!(c.misses().iter().all(|m| !m.compiled));
+        assert_eq!(c.misses()[0].hash, format!("{:016x}", fnv1a64(KERNEL)));
     }
 }

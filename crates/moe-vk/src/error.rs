@@ -35,6 +35,10 @@ pub enum Error {
     },
     /// A numerical self check failed.
     Check(String),
+    /// A device opened for a walk over a kernel cache was asked to compute,
+    /// or a walk was asked of a device that computes
+    /// ([`crate::device::CacheWalk`]).
+    CacheWalk(String),
 }
 
 impl fmt::Display for Error {
@@ -53,6 +57,7 @@ impl fmt::Display for Error {
                 "safety stop: a submission took {seconds:.3} s (abort limit {limit:.3} s)"
             ),
             Error::Check(m) => write!(f, "check failed: {m}"),
+            Error::CacheWalk(m) => write!(f, "kernel cache walk: {m}"),
         }
     }
 }

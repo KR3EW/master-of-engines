@@ -81,6 +81,10 @@ pub struct DeviceConfig {
     /// `DeviceF16`. A device without the extension is an error, not a
     /// silent fallback. Off by default.
     pub cooperative: bool,
+    /// Open the device for a walk that fills or checks a kernel cache
+    /// ([`CacheWalk`]) instead of for computing. `None` by default, and never
+    /// taken from the environment: only a tool made for the walk sets it.
+    pub cache_walk: Option<WalkDevice>,
 }
 
 impl Default for DeviceConfig {
@@ -100,6 +104,7 @@ impl Default for DeviceConfig {
             all_barriers: false,
             submission_guard: std::env::var(SUBMISSION_GUARD_ENV).map_or(true, |v| v.trim() != "0"),
             cooperative: false,
+            cache_walk: None,
         }
     }
 }
@@ -577,6 +582,144 @@ fn make_instance_api(entry: &Entry, vk13: bool) -> Result<Instance> {
     }
 }
 
+/// Whose kernels a walk over a kernel cache compiles ([`CacheWalk`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalkDevice {
+    /// The device the walk runs on: its cache is filled or checked without
+    /// running anything.
+    This,
+    /// Another device by its name in [`WALK_DEVICES`]: the device reports
+    /// that identity, so that every choice made from it (the kernel tuning,
+    /// the prefill profiles and tiles) is the one that device makes.
+    Named(String),
+}
+
+impl WalkDevice {
+    /// From a name: `this`, or a name of [`WALK_DEVICES`].
+    pub fn from_name(name: &str) -> Result<WalkDevice> {
+        let name = name.trim();
+        if name == "this" {
+            return Ok(WalkDevice::This);
+        }
+        if WALK_DEVICES.iter().any(|d| d.name == name) {
+            return Ok(WalkDevice::Named(name.to_string()));
+        }
+        let known: Vec<&str> = WALK_DEVICES.iter().map(|d| d.name).collect();
+        Err(Error::Plan(format!(
+            "kernel cache walk: unknown device `{name}` (known: this, {})",
+            known.join(", ")
+        )))
+    }
+
+    /// The name [`WalkDevice::from_name`] reads.
+    pub fn name(&self) -> &str {
+        match self {
+            WalkDevice::This => "this",
+            WalkDevice::Named(n) => n,
+        }
+    }
+}
+
+/// What a walk reports of another device: everything a kernel or a plan is
+/// chosen from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkIdentity {
+    /// Name for [`WalkDevice::Named`].
+    pub name: &'static str,
+    /// Device name as its driver reports it.
+    pub device_name: &'static str,
+    /// Driver name.
+    pub driver_name: &'static str,
+    /// Driver information.
+    pub driver_info: &'static str,
+    /// Subgroup size.
+    pub subgroup_size: u32,
+    /// Subgroup operation classes of compute kernels ([`crate::requires::ops`]).
+    pub subgroup_ops: u32,
+    /// Workgroup memory in bytes.
+    pub shared_bytes: u32,
+}
+
+/// The devices a kernel cache can be walked for on another machine.
+pub const WALK_DEVICES: &[WalkIdentity] = &[WalkIdentity {
+    name: "radeon-8060s-radv",
+    device_name: "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+    driver_name: "radv",
+    driver_info: "Mesa 26.3.2",
+    subgroup_size: 64,
+    // RADV offers every subgroup operation class to compute kernels.
+    subgroup_ops: 0xff,
+    shared_bytes: 65536,
+}];
+
+/// State of a device opened for a walk over a kernel cache
+/// ([`DeviceConfig::cache_walk`]).
+///
+/// A walk goes through the programs of a configuration the way a run does,
+/// so that every kernel the configuration needs is looked up in the kernel
+/// cache (and compiled into it where a compiler is there), but **no kernel
+/// ever runs**: such a device may report the identity of another device, and
+/// a kernel built for that device computes nothing meaningful on this one.
+///
+/// - Every attempt to run a recorded sequence is refused with
+///   [`Error::CacheWalk`].
+/// - Only after [`Gpu::begin_cache_walk`] a run is skipped instead: it
+///   returns at once, nothing is submitted, the buffers keep what the host
+///   wrote. Whoever begins a walk knows that everything read back from the
+///   device from then on is void; the tools that offer a walk write no
+///   results.
+/// - A kernel this device cannot create (for example one that takes more
+///   workgroup memory than it has) or that is missing in the cache while no
+///   compiler is there is replaced by a kernel that does nothing, and listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheWalk {
+    /// Whose kernels are compiled.
+    pub device: WalkDevice,
+    /// [`Gpu::begin_cache_walk`] was called: runs are skipped, not refused.
+    pub begun: bool,
+    /// Submissions skipped so far.
+    pub skipped_submissions: u64,
+    /// Keys of the kernels this device could not create.
+    pub not_created: Vec<String>,
+}
+
+/// An empty compute kernel (`void main() {}`, 64 lanes): stands in, during a
+/// walk over a kernel cache, for a kernel this device cannot create or that
+/// the cache lacks.
+pub(crate) const EMPTY_KERNEL: [u32; 92] = [
+    0x07230203, 0x00010500, 0x000d000b, 0x0000000b, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0005000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x00060010, 0x00000004, 0x00000011,
+    0x00000040, 0x00000001, 0x00000001, 0x00030003, 0x00000002, 0x000001c2, 0x000a0004, 0x475f4c47,
+    0x4c474f4f, 0x70635f45, 0x74735f70, 0x5f656c79, 0x656e696c, 0x7269645f, 0x69746365, 0x00006576,
+    0x00080004, 0x475f4c47, 0x4c474f4f, 0x6e695f45, 0x64756c63, 0x69645f65, 0x74636572, 0x00657669,
+    0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00040047, 0x0000000a, 0x0000000b, 0x00000019,
+    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020,
+    0x00000000, 0x00040017, 0x00000007, 0x00000006, 0x00000003, 0x0004002b, 0x00000006, 0x00000008,
+    0x00000040, 0x0004002b, 0x00000006, 0x00000009, 0x00000001, 0x0006002c, 0x00000007, 0x0000000a,
+    0x00000008, 0x00000009, 0x00000009, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+    0x000200f8, 0x00000005, 0x000100fd, 0x00010038,
+];
+
+/// The capabilities a walk plans with: those of the device itself, or with
+/// the identity of the named device.
+fn walk_caps(mut caps: Capabilities, walk: Option<&WalkDevice>) -> Result<Capabilities> {
+    let Some(WalkDevice::Named(name)) = walk else {
+        return Ok(caps);
+    };
+    let id = WALK_DEVICES
+        .iter()
+        .find(|d| d.name == name)
+        .ok_or_else(|| Error::Plan(format!("kernel cache walk: unknown device `{name}`")))?;
+    caps.device_name = id.device_name.to_string();
+    caps.driver_name = id.driver_name.to_string();
+    caps.driver_info = id.driver_info.to_string();
+    caps.subgroup_size = id.subgroup_size;
+    caps.subgroup_ops = id.subgroup_ops;
+    caps.max_shared_memory_size = id.shared_bytes;
+    Ok(caps)
+}
+
 fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilities> {
     // SAFETY: `pd` belongs to `instance`; all queries are read-only.
     let (props, qf, mem, exts) = unsafe {
@@ -893,6 +1036,8 @@ pub struct Gpu {
     sets: HashMap<[BufferId; BINDINGS], vk::DescriptorSet>,
     /// Timestamp query pool and its size ([`Gpu::enable_timestamps`]).
     ts_pool: Option<(vk::QueryPool, u32)>,
+    /// The walk over a kernel cache this device was opened for, if any.
+    cache_walk: Option<CacheWalk>,
     /// Counters over everything this device ran.
     pub counters: Counters,
 }
@@ -953,7 +1098,6 @@ impl Gpu {
                     dpool,
                     pcache,
                     caps,
-                    cfg,
                     mem_type,
                     fallback_type: fallback,
                     io_type,
@@ -976,6 +1120,13 @@ impl Gpu {
                         .map_or(0x5EED_0001, |d| d.subsec_nanos() ^ d.as_secs() as u32),
                     sets: HashMap::new(),
                     ts_pool: None,
+                    cache_walk: cfg.cache_walk.clone().map(|device| CacheWalk {
+                        device,
+                        begun: false,
+                        skipped_submissions: 0,
+                        not_created: Vec::new(),
+                    }),
+                    cfg,
                     counters: Counters::default(),
                 })
             }
@@ -1028,7 +1179,7 @@ impl Gpu {
                 })
                 .unwrap_or(pds[0]),
         };
-        let caps = query_caps(instance, pd)?;
+        let caps = walk_caps(query_caps(instance, pd)?, cfg.cache_walk.as_ref())?;
         let missing = caps.missing_required_for(cfg.min_buffer_bytes);
         if !missing.is_empty() {
             return Err(Error::Missing(missing.join("; ")));
@@ -1578,6 +1729,45 @@ impl Gpu {
         if let Some(id) = self.pipe_keys.get(key) {
             return Ok(*id);
         }
+        if self.cache_walk.is_some() {
+            // A walk over a kernel cache: a kernel this device cannot create
+            // is replaced by the empty one and listed (its SPIR-V is in the
+            // cache by now, which is what the walk is for; nothing runs).
+            return match self.create_pipeline(key, spirv) {
+                Ok(id) => Ok(id),
+                Err(_) => {
+                    if let Some(walk) = &mut self.cache_walk {
+                        walk.not_created.push(key.to_string());
+                    }
+                    self.create_pipeline(key, &EMPTY_KERNEL)
+                }
+            };
+        }
+        self.create_pipeline(key, spirv)
+    }
+
+    /// The walk over a kernel cache this device was opened for
+    /// ([`DeviceConfig::cache_walk`]), with its counters.
+    pub fn cache_walk(&self) -> Option<&CacheWalk> {
+        self.cache_walk.as_ref()
+    }
+
+    /// Begins the walk: from here on a run is skipped instead of refused
+    /// (see [`CacheWalk`]). An error on a device that was not opened for a
+    /// walk: a device that computes never skips a run.
+    pub fn begin_cache_walk(&mut self) -> Result<()> {
+        match &mut self.cache_walk {
+            Some(walk) => {
+                walk.begun = true;
+                Ok(())
+            }
+            None => Err(Error::CacheWalk(
+                "this device was opened for computing, not for a walk over a kernel cache".into(),
+            )),
+        }
+    }
+
+    fn create_pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
         // SAFETY: `spirv` is a complete SPIR-V module produced by the kernel
         // compiler; module and create-info live until the calls return.
         let pipe = unsafe {
@@ -1710,6 +1900,10 @@ impl Gpu {
             return Err(Error::Range("timestamp queries beyond the pool".into()));
         }
         let mut out = vec![0u64; count as usize];
+        if self.cache_walk.is_some() {
+            // Nothing ran, so no timestamp was written: waiting would never end.
+            return Ok(out);
+        }
         // SAFETY: the range lies in the pool; 64-bit results with wait.
         unsafe {
             self.device.get_query_pool_results(
@@ -2287,6 +2481,24 @@ impl Gpu {
                 what: "run",
                 code: "the device was lost before".into(),
             });
+        }
+        if let Some(walk) = &mut self.cache_walk {
+            // No kernel runs on a device opened for a walk over a kernel cache.
+            if !walk.begun {
+                return Err(Error::CacheWalk(format!(
+                    "the device was opened for a walk over the kernel cache of `{}`: it compiles kernels and runs none",
+                    walk.device.name()
+                )));
+            }
+            // The counters follow the plan, as the callers expect of a run;
+            // what was skipped is counted in the walk.
+            walk.skipped_submissions += rec.cbs.len() as u64;
+            if mode == RunMode::Measured {
+                stats.seconds = vec![0.0; rec.cbs.len()];
+            }
+            stats.finish(0.0, self.cfg.budget_s);
+            self.counters.add_pass(&stats);
+            return Ok(stats);
         }
         let guard = rec.guard.map(|(g, _)| g);
         let tokens = match guard {

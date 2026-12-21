@@ -136,6 +136,10 @@ pub struct BackendArgs {
     /// starts from, in microseconds.
     #[arg(long)]
     pub prefill_gdp_us: Option<f64>,
+    /// Open the Vulkan backend for a walk over its kernel cache instead of for computing
+    /// (`moe batch --kernel-cache-for`); not an option of the command line of its own.
+    #[arg(skip)]
+    pub cache_walk: Option<moe_vk::device::WalkDevice>,
 }
 
 /// A loaded backend of either kind.
@@ -262,6 +266,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             fence_timeout_s: args.fence_timeout,
             budget_s: args.budget,
             cooperative: args.prefill_rounding == "device-f16",
+            cache_walk: args.cache_walk.clone(),
             ..moe_vk::DeviceConfig::default()
         },
         cache_dir: cache,
@@ -580,13 +585,19 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
                 dir.display()
             )
         })?;
-        let name = format!(
+        let mut name = format!(
             "moe-vk (Vulkan, {}, tier {}, kernels {}: {})",
             vk.gpu().caps().device_name,
             args.tier,
             vk.kernel_tuning().name,
             vk.kernel_generations().summary()
         );
+        if let Some(walk) = vk.kernel_cache_walk() {
+            name.push_str(&format!(
+                " [walk over the kernel cache of `{}`: computes nothing]",
+                walk.device
+            ));
+        }
         (AnyBackend::Vulkan(Box::new(vk)), name, context, Some(plan))
     } else {
         let (recipe, as_stored) = tier(&args.tier)?;
