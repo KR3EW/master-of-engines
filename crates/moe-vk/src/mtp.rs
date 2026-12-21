@@ -514,23 +514,8 @@ impl MtpOp {
             let b = |r: usize| layout.base(r);
             let plan = RowPlan::WIDE;
             let w = spec.weights;
-            let vec_stage = |mode: u32, p2: u32, p3: u32, barrier: bool| {
-                let mut pc = [0u32; PC_WORDS];
-                pc[1] = mode;
-                pc[2] = p2;
-                pc[3] = p3;
-                Stage::Work(Work {
-                    label: format!("mtp-vec mode {mode}"),
-                    pipeline: vec,
-                    buffers: [wk, nw, emb_buf, tok, tok],
-                    pc,
-                    x_groups: 1,
-                    max_units: spec.stage,
-                    seconds_per_unit: 0.0,
-                    weight_bytes_per_unit: 0,
-                    barrier_before: barrier,
-                    count_source: 0,
-                })
+            let vec_stage = |mode: u32, p2: u32, p3: u32| {
+                vec_stage(vec, [wk, nw, emb_buf, tok, tok], mode, p2, p3, spec.stage)
             };
             let dense = |gpu: &mut Gpu,
                          kernels: &mut Kernels,
@@ -561,10 +546,10 @@ impl MtpOp {
             let mut c_pre = Vec::new();
             let mut lists = Vec::new();
             for hin in [b(0), b(15)] {
-                let mut stages = vec![vec_stage(0, emb_off, hin, false)];
+                let mut stages = vec![vec_stage(0, emb_off, hin)];
                 let mut sources = 1u32;
                 c_pre = dense(gpu, kernels, w.linear, 1, 2, &mut sources, &mut stages)?;
-                stages.push(vec_stage(1, 0, 0, true));
+                stages.push(vec_stage(1, 0, 0));
                 pre.push(Program::build(gpu, &stages, cost.seconds_per_dispatch)?);
                 lists.push(stages);
             }
@@ -572,7 +557,7 @@ impl MtpOp {
                 .try_into()
                 .map_err(|_| Error::Plan("mtp: programs".into()))?;
             // mid
-            let mut stages = vec![vec_stage(2, 0, 0, false)];
+            let mut stages = vec![vec_stage(2, 0, 0)];
             let mut sources = 1u32;
             let mut c_mid = dense(gpu, kernels, w.gate, 4, 8, &mut sources, &mut stages)?;
             c_mid.extend(dense(
@@ -593,7 +578,7 @@ impl MtpOp {
                 &mut sources,
                 &mut stages,
             )?);
-            stages.push(vec_stage(3, 0, 0, true));
+            stages.push(vec_stage(3, 0, 0));
             c_mid.extend(dense(
                 gpu,
                 kernels,
@@ -606,10 +591,10 @@ impl MtpOp {
             let mid = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
             lists.push(stages);
             // post
-            let mut stages = vec![vec_stage(4, 0, 0, false)];
+            let mut stages = vec![vec_stage(4, 0, 0)];
             let mut sources = 1u32;
             let c_post = dense(gpu, kernels, w.up, 13, 14, &mut sources, &mut stages)?;
-            stages.push(vec_stage(5, 0, 0, true));
+            stages.push(vec_stage(5, 0, 0));
             let post = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
             lists.push(stages);
             let attn = AttnOp::new(
@@ -685,6 +670,13 @@ impl MtpOp {
             }
         }
         result
+    }
+
+    /// Labels of the block's own stages that do not wait for the stages
+    /// before them. Every stage of the block reads what an earlier one wrote,
+    /// so this must be empty.
+    pub fn stages_without_barrier(&self) -> Vec<String> {
+        missing_barriers(self.lists.iter().flatten())
     }
 
     /// The token slots of the rows (host-written, one word per row).
@@ -921,6 +913,15 @@ impl MtpOp {
             count_source: rows,
         }));
         stages.extend(remap(&self.lists[3], counts));
+        // The block is composed after other stages of the pass (the hidden
+        // gather, the head): each of its own stages reads what the stage
+        // before it wrote and has to wait for it.
+        let missing = self.stages_without_barrier();
+        if !missing.is_empty() {
+            return Err(Error::Plan(format!(
+                "mtp: stages without a barrier before them: {missing:?}"
+            )));
+        }
         Ok((stages, src, base))
     }
 
@@ -1120,9 +1121,78 @@ impl MtpOp {
     }
 }
 
+/// A stage of the elementwise and norm kernel of the block (mode `mode`,
+/// push constants `p2`, `p3`). It always waits for the stages before it:
+/// every mode reads what the stage directly before it wrote (mode 0 the
+/// hidden input a gather stage just wrote, mode 2 the attention output of
+/// the output projection, mode 4 the experts' output of the mix, modes 1, 3
+/// and 5 the output of a projection). Without the barrier a device that
+/// lets consecutive dispatches overlap reads stale values; Metal under
+/// MoltenVK runs them one after the other, so it does not show there.
+fn vec_stage(
+    pipeline: PipelineId,
+    buffers: [BufferId; 5],
+    mode: u32,
+    p2: u32,
+    p3: u32,
+    max_units: u32,
+) -> Stage {
+    let mut pc = [0u32; PC_WORDS];
+    pc[1] = mode;
+    pc[2] = p2;
+    pc[3] = p3;
+    Stage::Work(Work {
+        label: format!("mtp-vec mode {mode}"),
+        pipeline,
+        buffers,
+        pc,
+        x_groups: 1,
+        max_units,
+        seconds_per_unit: 0.0,
+        weight_bytes_per_unit: 0,
+        barrier_before: true,
+        count_source: 0,
+    })
+}
+
+/// Labels of the work stages that do not wait for the stages before them.
+fn missing_barriers<'a>(stages: impl Iterator<Item = &'a Stage>) -> Vec<String> {
+    stages
+        .filter_map(|st| match st {
+            Stage::Work(w) | Stage::Indirect { work: w, .. } if !w.barrier_before => {
+                Some(w.label.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a device: every stage of the elementwise kernel of the block
+    /// is recorded with a barrier before it, and the check finds a stage
+    /// without one.
+    #[test]
+    fn every_vector_stage_of_the_block_waits_for_the_one_before() {
+        let buffers = [
+            BufferId(1),
+            BufferId(2),
+            BufferId(3),
+            BufferId(4),
+            BufferId(4),
+        ];
+        let stages: Vec<Stage> = (0..6)
+            .map(|mode| vec_stage(PipelineId(7), buffers, mode, 0, 0, 8))
+            .collect();
+        assert!(missing_barriers(stages.iter()).is_empty());
+        let mut without = stages.clone();
+        if let Stage::Work(w) = &mut without[2] {
+            w.barrier_before = false;
+        }
+        assert_eq!(missing_barriers(without.iter()), ["mtp-vec mode 2"]);
+    }
 
     #[test]
     fn layout_and_router() {

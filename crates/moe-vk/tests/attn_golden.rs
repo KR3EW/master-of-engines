@@ -402,6 +402,11 @@ fn check(cp: Checkpoint) {
         &cost,
     )
     .unwrap();
+    assert!(
+        mtp.stages_without_barrier().is_empty(),
+        "{:?}",
+        mtp.stages_without_barrier()
+    );
     let (hx, hbase) = mtp.head_input();
     let mut head = Head::new(
         &mut gpu,
