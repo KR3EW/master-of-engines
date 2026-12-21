@@ -60,7 +60,6 @@ use crate::error::{Error, Result};
 use crate::ffn::DenseFfn;
 use crate::gdp::{GdpLayerData, GdpMixer, GdpStatePool};
 use crate::head::{Head, HeadChoice, HeadMethod as HeadMethodVk, HeadSpec, SampleSpec};
-use crate::kernel_choice::{Generations, KernelTuning, STAGES};
 use crate::kernelgen::{RowPlan, stage_for};
 use crate::kernels::{CostModel, Kernels};
 use crate::kvstore::{CommitCopy, KvStore, StorePrecision, StoreRow, StoreShape};
@@ -80,7 +79,7 @@ mod prefill_glue;
 pub use prefill_glue::{BackendHook, PrefillDone};
 
 /// Most tokens of a draft short list (the capacity of the MTP head's list).
-const DRAFT_SHORTLIST_CAP: usize = 4096;
+const DRAFT_SHORTLIST_CAP: usize = 2048;
 
 /// Marks a row without a GDP slot of its own (inside a prefill chain).
 const NO_SLOT: u32 = u32::MAX;
@@ -151,25 +150,6 @@ pub struct VkOptions {
     /// the tokens of the conversation makes drafts cheaper but far less
     /// often right, so it only pays with a list of frequent tokens.
     pub draft_shortlist: bool,
-    /// Kernel variants per kernel kind and row stage
-    /// ([`crate::kernel_choice`]); `None`: the built-in choice for the
-    /// device ([`KernelTuning::for_device`]).
-    pub kernels: Option<KernelTuning>,
-    /// Write GPU timestamps between the parts of every pass of the write
-    /// path (expert kernels, the rest of the MoE sublayers, GDP mixers, dense
-    /// feed-forward, attention, head, MTP block, the rest) and add up the
-    /// time per part in [`PassCounters::gpu_seconds`]. Off: the programs have
-    /// no timestamp commands.
-    pub gpu_timestamps: bool,
-    /// With [`VkOptions::gpu_timestamps`]: write the GPU seconds per part,
-    /// summed since the start, and the passes per row stage into this JSON
-    /// file after every pass (for callers that see only the engine).
-    pub gpu_times_file: Option<PathBuf>,
-    /// Accept every expert generation with slices (`G-slice-S` for any
-    /// `S`), not only the generations of the model. For tests on small
-    /// checkpoints whose experts are narrower than the slices of the
-    /// model's generation.
-    pub any_expert_generation: bool,
 }
 
 impl Default for VkOptions {
@@ -193,19 +173,10 @@ impl Default for VkOptions {
             prefill_threshold: 32,
             prefill_chunk: 2048,
             prefill: crate::prefill::run::PrefillOptions::default(),
-            draft_shortlist: DRAFT_SHORTLIST_DEFAULT,
-            kernels: None,
-            any_expert_generation: false,
-            gpu_timestamps: false,
-            gpu_times_file: None,
+            draft_shortlist: false,
         }
     }
 }
-
-/// Whether MTP drafts come from the draft short list by default
-/// ([`VkOptions::draft_shortlist`]). The one switch for the default: it waits
-/// for the acceptance with and without the list measured at the real model.
-pub const DRAFT_SHORTLIST_DEFAULT: bool = false;
 
 /// What one call of `forward` did on the device.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -263,10 +234,6 @@ pub struct PassCounters {
     pub draft_shortlist_steps: u32,
     /// Bytes of the output matrix the draft steps read (also counted in `head_bytes`).
     pub draft_head_bytes: u64,
-    /// GPU seconds per part of the write-path passes
-    /// ([`VkOptions::gpu_timestamps`]), keyed by part, and per row stage
-    /// (`rows<R>/<part>`).
-    pub gpu_seconds: BTreeMap<String, f64>,
 }
 
 impl PassCounters {
@@ -310,7 +277,6 @@ impl PassCounters {
                 "shortlist_steps": self.draft_shortlist_steps,
                 "head_bytes": self.draft_head_bytes,
             },
-            "gpu_seconds": self.gpu_seconds,
         })
     }
 }
@@ -497,13 +463,7 @@ struct PassProgram {
     store_buffers: Vec<usize>,
     captures: Vec<Capture>,
     trace: Option<BufferId>,
-    /// First timestamp query and the part of every interval between two
-    /// consecutive timestamps ([`VkOptions::gpu_timestamps`]).
-    timestamps: Option<(u32, Vec<&'static str>)>,
 }
-
-/// Timestamp queries per program (one block per row stage).
-const TS_PER_PROGRAM: u32 = 512;
 
 impl PassProgram {
     fn free(self, gpu: &mut Gpu) {
@@ -642,15 +602,6 @@ pub struct VkBackend {
     stepping: Option<Box<prefill_glue::Stepping>>,
     /// Draft short lists by conversation ([`Backend::set_draft_shortlist`]).
     draft_lists: HashMap<ConversationId, Vec<TokenId>>,
-    /// The kernel variants in use and their generations.
-    tuning: KernelTuning,
-    generations: Generations,
-    /// Why the prefill path is off for this choice of kernels (a kernel
-    /// generation it does not have), if it is.
-    prefill_blocked: Option<String>,
-    /// GPU seconds per part since the start, and passes per row stage
-    /// ([`VkOptions::gpu_timestamps`]).
-    gpu_totals: BTreeMap<String, f64>,
 }
 
 impl std::fmt::Debug for VkBackend {
@@ -672,14 +623,7 @@ impl VkBackend {
     pub fn open(dir: &Path, opts: VkOptions) -> Result<VkBackend> {
         let mut gpu = Gpu::new(opts.device.clone())?;
         let mut kernels = Kernels::new(opts.cache_dir.clone());
-        // The expert records in the layout the chosen kernels read.
-        let mut load = opts.load.clone();
-        load.expert_layout = opts
-            .kernels
-            .clone()
-            .unwrap_or_else(|| KernelTuning::for_device(&gpu.caps().device_name))
-            .expert_layout()?;
-        let model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
+        let model = DeviceModel::load(&mut gpu, &mut kernels, dir, &opts.load)?;
         Self::with_model(gpu, kernels, model, opts)
     }
 
@@ -691,19 +635,6 @@ impl VkBackend {
         opts: VkOptions,
     ) -> Result<VkBackend> {
         let cost = opts.cost;
-        let mut opts = opts;
-        let tuning = opts
-            .kernels
-            .clone()
-            .unwrap_or_else(|| KernelTuning::for_device(&gpu.caps().device_name));
-        let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
-        let prefill_blocked = prefill_block(
-            &generations,
-            model.expert_layout != moe_twin::variant2::Layout::STD,
-        );
-        if prefill_blocked.is_some() {
-            opts.prefill_threshold = 0;
-        }
         let desc = model.desc.clone();
         let regions = Regions::new(&model)?;
         let d = desc.dim as u32;
@@ -810,11 +741,10 @@ impl VkBackend {
         let eb = if moe.is_empty() && model.mtp.is_none() {
             None
         } else {
-            Some(ExpertBuffers::with_slices(
+            Some(ExpertBuffers::new(
                 &mut gpu,
                 &model.moe,
                 moe.len() as u32 + u32::from(model.mtp.is_some()),
-                slices,
             )?)
         };
         let store_shape = |a: &moe_core::desc::AttnDesc| StoreShape {
@@ -892,7 +822,7 @@ impl VkBackend {
                 .sum();
                 let store = KvStore::new(&mut gpu, store_shape(&md.attn))?;
                 let ms = &model.moe;
-                let mut op = MtpOp::new(
+                let op = MtpOp::new(
                     &mut gpu,
                     &mut kernels,
                     &model.arena,
@@ -921,7 +851,6 @@ impl VkBackend {
                     },
                     &cost,
                 )?;
-                op.set_expert_variant(tuning.expert_at(MAX_STAGE)?);
                 Some(MtpState {
                     op,
                     store,
@@ -964,166 +893,7 @@ impl VkBackend {
             prefill_busy: None,
             stepping: None,
             draft_lists: HashMap::new(),
-            tuning,
-            generations,
-            prefill_blocked,
-            gpu_totals: BTreeMap::new(),
         })
-    }
-
-    /// GPU seconds per part summed since the start (keys as in
-    /// [`PassCounters::gpu_seconds`], plus `passes/rows<R>` and
-    /// `draft_step`), with [`VkOptions::gpu_timestamps`].
-    pub fn gpu_totals(&self) -> &BTreeMap<String, f64> {
-        &self.gpu_totals
-    }
-
-    fn add_gpu_time(&mut self, part: &str, stage: Option<u32>, s: f64) {
-        *self.gpu_totals.entry(part.to_string()).or_insert(0.0) += s;
-        if let Some(st) = stage {
-            *self
-                .gpu_totals
-                .entry(format!("rows{st}/{part}"))
-                .or_insert(0.0) += s;
-        }
-    }
-
-    fn write_gpu_totals(&self) {
-        write_gpu_totals(&self.opts, &self.gpu_totals);
-    }
-
-    /// What the router of MoE sublayer `index` (in model order) chose in the
-    /// last sub-pass of `live` rows: per row the experts in selection order
-    /// and their weights (the inputs of the expert block's weighted sum).
-    pub fn router_choice(&self, index: usize, live: u32) -> Result<(Vec<u32>, Vec<f32>)> {
-        let m = self
-            .moe
-            .get(index)
-            .ok_or_else(|| Error::Range(format!("no MoE sublayer {index}")))?;
-        let eb = self
-            .eb
-            .as_ref()
-            .ok_or_else(|| Error::Plan("expert buffers missing".into()))?;
-        let t = m.shape.tables();
-        let tb = u64::from(eb.table_base(m.layer));
-        let k = m.shape.top_k as usize;
-        let chosen = self
-            .gpu
-            .read_u32(eb.tables, tb + u64::from(t.chosen()), live as usize * k)?;
-        let mix = self.gpu.read_u32(
-            eb.tables,
-            tb + u64::from(t.mix()),
-            live as usize * t.mix_words() as usize,
-        )?;
-        let w = t.mix_words() as usize;
-        let weights = (0..live as usize * k)
-            .map(|i| f32::from_bits(mix[(i / k) * w + 3 + 2 * (i % k)]))
-            .collect();
-        Ok((chosen, weights))
-    }
-
-    /// The record of expert `expert` of MoE sublayer `index` as uploaded
-    /// (see [`moe_twin::expert::ExpertWeights::from_record`]).
-    pub fn expert_record(&self, index: usize, expert: u32) -> Result<Vec<u32>> {
-        let m = self
-            .moe
-            .get(index)
-            .ok_or_else(|| Error::Range(format!("no MoE sublayer {index}")))?;
-        if expert >= m.shape.experts {
-            return Err(Error::Range(format!("no expert {expert}")));
-        }
-        let p = self.model.arena.plan().placement(m.mats.experts)?;
-        let [seg] = p.segments.as_slice() else {
-            return Err(Error::Plan("experts span several arena buffers".into()));
-        };
-        let words = u64::from(m.shape.experts_shape().record_words());
-        self.gpu.read_u32(
-            self.model.arena.buffer(seg.chunk),
-            seg.offset / 4 + u64::from(expert) * words,
-            words as usize,
-        )
-    }
-
-    /// The kernel variants in use.
-    pub fn kernel_tuning(&self) -> &KernelTuning {
-        &self.tuning
-    }
-
-    /// The kernel generation of every kind in use.
-    pub fn kernel_generations(&self) -> &Generations {
-        &self.generations
-    }
-
-    /// What the backend computes with, for reports: the tuning (source,
-    /// variants per kind and row stage), the generations, and whether the
-    /// prefill path is on.
-    pub fn kernel_report(&self) -> serde_json::Value {
-        let shape = (self.model.moe.hidden > 0).then(|| self.model.moe.experts_shape());
-        let mut v = self.tuning.report(shape);
-        v["prefill_path"] = match &self.prefill_blocked {
-            None => serde_json::json!("same order as the write path"),
-            Some(why) => serde_json::json!(format!("off: {why}")),
-        };
-        v
-    }
-
-    /// Switches MTP drafts from the draft short list on or off
-    /// ([`VkOptions::draft_shortlist`]); lists given before stay until the
-    /// next [`Backend::set_draft_shortlist`]. The output is the same either way.
-    pub fn set_draft_shortlist_enabled(&mut self, on: bool) {
-        self.opts.draft_shortlist = on;
-        if !on {
-            self.draft_lists.clear();
-        }
-    }
-
-    /// Switches the kernel variants: every recorded program is dropped and
-    /// built again on next use (the expert buffers grow if the new choice
-    /// needs more room). Only between calls of `forward`; the state of the
-    /// conversations stays.
-    pub fn set_kernel_tuning(&mut self, tuning: KernelTuning) -> Result<()> {
-        if self.pending.is_some() {
-            return Err(Error::Plan(
-                "kernel tuning: commit the pending rows first".into(),
-            ));
-        }
-        let (generations, slices) =
-            check_tuning(&tuning, &self.model, self.opts.any_expert_generation)?;
-        if !generations.is_standard() && !self.convs.is_empty() {
-            return Err(Error::Plan(
-                "kernel tuning: a new kernel generation needs a backend without open conversations"
-                    .into(),
-            ));
-        }
-        for (_, p) in self.programs.drain() {
-            p.free(&mut self.gpu);
-        }
-        if let Some(m) = self.mtp.as_mut() {
-            for (_, p) in m.drafts.drain() {
-                p.free(&mut self.gpu);
-            }
-            m.op.set_expert_variant(tuning.expert_at(MAX_STAGE)?);
-        }
-        if let Some(eb) = self.eb.take() {
-            let layers = eb.layers();
-            eb.free(&mut self.gpu);
-            self.eb = Some(ExpertBuffers::with_slices(
-                &mut self.gpu,
-                &self.model.moe,
-                layers,
-                slices,
-            )?);
-        }
-        self.prefill_blocked = prefill_block(
-            &generations,
-            self.model.expert_layout != moe_twin::variant2::Layout::STD,
-        );
-        if self.prefill_blocked.is_some() {
-            self.opts.prefill_threshold = 0;
-        }
-        self.tuning = tuning;
-        self.generations = generations;
-        Ok(())
     }
 
     /// The device.
@@ -1161,17 +931,6 @@ impl VkBackend {
     /// limit to every following run.
     pub fn set_submission_limits(&mut self, budget_s: f64, abort_s: f64) {
         self.gpu.set_limits(budget_s, abort_s);
-    }
-
-    /// Switches [`crate::DeviceConfig::all_barriers`]: the programs are built
-    /// again on next use (as on [`VkBackend::set_kernel_tuning`]).
-    pub fn set_all_barriers(&mut self, on: bool) -> Result<()> {
-        if self.gpu.config().all_barriers == on {
-            return Ok(());
-        }
-        self.gpu.set_all_barriers(on);
-        let tuning = self.tuning.clone();
-        self.set_kernel_tuning(tuning)
     }
 
     /// The per-submission limits of the device in seconds: the planning
@@ -1279,10 +1038,8 @@ impl VkBackend {
             heads,
             mtp: mtp_state,
             mtp_params,
-            tuning: self_tuning,
             ..
         } = self;
-        let forms = self_tuning.forms_at(stage)?;
         let ctx = TrunkCtx {
             arena: &model.arena,
             cost,
@@ -1291,8 +1048,6 @@ impl VkBackend {
             state: pool.buffer,
             stage,
             strict: opts.strict,
-            kernels: self_tuning.stage_kernels(stage)?,
-            forms: &forms,
         };
         let desc = &model.desc;
         let d = desc.dim as u32;
@@ -1331,7 +1086,6 @@ impl VkBackend {
         let mut commits: Vec<(usize, BufferId)> = Vec::new();
         let mut mtp_section: Option<MtpSection> = None;
         let mut step_table: Vec<(String, usize)> = Vec::new();
-        let mut marks: Vec<(usize, &'static str)> = vec![(0, "rest")];
         let result = (|| -> Result<()> {
             // Commits of the previous pass, before anything writes a
             // pending slot or reads a page.
@@ -1350,15 +1104,6 @@ impl VkBackend {
             let mut paired_read = false;
             for (k, step) in steps.iter().enumerate() {
                 let start = stages.len();
-                let part = match step {
-                    Step::Embed => "rest",
-                    Step::Gdp(..) => "gdp",
-                    Step::Attn(_) => "attention",
-                    Step::Dense(..) => "dense_ffn",
-                    Step::MoePre(_) | Step::MoePost(..) => "moe_other",
-                    Step::Final => "rest",
-                };
-                marks.push((start, part));
                 match step {
                     Step::Embed => {
                         let p = model.arena.plan().placement(model.embedding.placement)?;
@@ -1634,22 +1379,6 @@ impl VkBackend {
                             mr.latent_normed.1,
                             model.moe.latent,
                         );
-                        // The expert block's input and its weighted sum
-                        // before the norm (twin checks of the kernels).
-                        capture(
-                            &mut stages,
-                            format!("experts_in.{q}"),
-                            mr.rl.0 + model.moe.experts,
-                            mr.rl.1,
-                            model.moe.latent,
-                        );
-                        capture(
-                            &mut stages,
-                            format!("experts_out.{q}"),
-                            mr.latent,
-                            model.moe.latent,
-                            model.moe.latent,
-                        );
                         capture(
                             &mut stages,
                             format!("update.{q}"),
@@ -1761,40 +1490,6 @@ impl VkBackend {
                     Step::Final => "final read, head, mtp".to_string(),
                 };
                 step_table.push((label, count_dispatches(&stages[start..])));
-                // Finer parts: the expert kernels inside a MoE sublayer (mask
-                // clear to mix), the head and the MTP block in the last step.
-                let label_of = |s: &Stage| match s {
-                    Stage::Work(w) | Stage::Indirect { work: w, .. } => w.label.clone(),
-                    _ => String::new(),
-                };
-                if matches!(step, Step::MoePost(..)) {
-                    let up = (start..stages.len())
-                        .find(|i| label_of(&stages[*i]).ends_with(" experts up"));
-                    let mix = (start..stages.len())
-                        .rev()
-                        .find(|i| label_of(&stages[*i]).contains(" experts mix"));
-                    if let (Some(u), Some(x)) = (up, mix) {
-                        let u = if u > start && matches!(stages[u - 1], Stage::Fill { .. }) {
-                            u - 1
-                        } else {
-                            u
-                        };
-                        marks.push((u, "experts"));
-                        marks.push((x + 1, "moe_other"));
-                    }
-                }
-                if matches!(step, Step::Final) {
-                    if let Some(h) =
-                        (start..stages.len()).find(|i| label_of(&stages[*i]).starts_with("head"))
-                    {
-                        marks.push((h, "head"));
-                    }
-                    if let Some(m) =
-                        (start..stages.len()).find(|i| label_of(&stages[*i]) == "mtp hidden gather")
-                    {
-                        marks.push((m, "mtp"));
-                    }
-                }
             }
             Ok(())
         })();
@@ -1818,43 +1513,6 @@ impl VkBackend {
                 }
             }
         }
-        let timestamps = if opts.gpu_timestamps {
-            // One timestamp at every mark and one at the end; the interval
-            // after a mark belongs to its part.
-            marks.sort_by_key(|m| m.0);
-            marks.dedup_by(|b, a| {
-                if a.0 == b.0 {
-                    a.1 = b.1;
-                    true
-                } else {
-                    false
-                }
-            });
-            // One block of queries per row stage (1, 2, 4, 8, 3), the draft
-            // step after them.
-            let block = match stage {
-                3 => 4,
-                s => s.trailing_zeros(),
-            };
-            let base = block * TS_PER_PROGRAM;
-            if marks.len() as u32 + 1 > TS_PER_PROGRAM {
-                return Err(Error::Plan("too many timestamps for one program".into()));
-            }
-            gpu.enable_timestamps(6 * TS_PER_PROGRAM)?;
-            let n = marks.len() as u32;
-            stages.push(Stage::Timestamp { query: base + n });
-            for (i, (at, _)) in marks.iter().enumerate().rev() {
-                stages.insert(
-                    *at,
-                    Stage::Timestamp {
-                        query: base + i as u32,
-                    },
-                );
-            }
-            Some((base, marks.iter().map(|m| m.1).collect::<Vec<_>>()))
-        } else {
-            None
-        };
         let program = match Program::build(gpu, &stages, cost.seconds_per_dispatch) {
             Ok(p) => p,
             Err(e) => {
@@ -1883,7 +1541,6 @@ impl VkBackend {
                 .collect(),
             captures,
             trace: trace_buf,
-            timestamps,
         })
     }
 
@@ -2036,27 +1693,6 @@ impl VkBackend {
         let stats = prog
             .program
             .run(&mut self.gpu, &counts, live, self.opts.mode)?;
-        if let Some((base, parts)) = prog.timestamps.clone() {
-            let ticks = self.gpu.read_timestamps(base, parts.len() as u32 + 1)?;
-            let ns = self.gpu.timestamp_period_ns();
-            for (i, part) in parts.iter().enumerate() {
-                let s = ticks[i + 1].saturating_sub(ticks[i]) as f64 * ns * 1e-9;
-                *counters
-                    .gpu_seconds
-                    .entry((*part).to_string())
-                    .or_insert(0.0) += s;
-                *counters
-                    .gpu_seconds
-                    .entry(format!("rows{stage}/{part}"))
-                    .or_insert(0.0) += s;
-                self.add_gpu_time(part, Some(stage), s);
-            }
-            *self
-                .gpu_totals
-                .entry(format!("passes/rows{stage}"))
-                .or_insert(0.0) += 1.0;
-            self.write_gpu_totals();
-        }
         for a in &mut self.attn {
             a.deferred.clear();
         }
@@ -2305,11 +1941,7 @@ impl VkBackend {
         }
         // Long chains of one conversation go through the prefill path, the
         // rest through the recorded programs of the write path.
-        let chains = if self.prefill_blocked.is_some() {
-            Vec::new()
-        } else {
-            self.prefill_chains(&rows, options)
-        };
+        let chains = self.prefill_chains(&rows, options);
         let mut on_prefill = vec![false; n];
         for (_, idx) in &chains {
             for i in idx {
@@ -2717,10 +2349,8 @@ impl VkBackend {
             mtp: mtp_state,
             mtp_params,
             params,
-            opts,
             ..
         } = self;
-        let gpu_timestamps = &opts.gpu_timestamps;
         let m = mtp_state
             .as_ref()
             .ok_or_else(|| Error::Range("the model has no MTP block".into()))?;
@@ -2804,17 +2434,6 @@ impl VkBackend {
                 return Err(e);
             }
         };
-        let timestamps = if *gpu_timestamps {
-            // The whole draft step between two timestamps after the blocks
-            // of the four row stages.
-            let base = 5 * TS_PER_PROGRAM;
-            gpu.enable_timestamps(6 * TS_PER_PROGRAM)?;
-            stages.insert(0, Stage::Timestamp { query: base });
-            stages.push(Stage::Timestamp { query: base + 1 });
-            Some((base, vec!["draft_step"]))
-        } else {
-            None
-        };
         let program = match Program::build(gpu, &stages, cost.seconds_per_dispatch) {
             Ok(p) => p,
             Err(e) => {
@@ -2840,7 +2459,6 @@ impl VkBackend {
                 .collect(),
             captures: Vec::new(),
             trace: None,
-            timestamps,
         })
     }
 
@@ -2969,25 +2587,6 @@ impl VkBackend {
         counts[prog.head_base..prog.head_base + prog.head_sources].copy_from_slice(&hc);
         let stats = prog.program.run(&mut self.gpu, &counts, 1, mode)?;
         self.last.add(&stats);
-        if let Some((base, _)) = prog.timestamps.clone() {
-            let ticks = self.gpu.read_timestamps(base, 2)?;
-            let s =
-                ticks[1].saturating_sub(ticks[0]) as f64 * self.gpu.timestamp_period_ns() * 1e-9;
-            *self
-                .last
-                .gpu_seconds
-                .entry("draft_step".to_string())
-                .or_insert(0.0) += s;
-            *self
-                .gpu_totals
-                .entry("draft_step".to_string())
-                .or_insert(0.0) += s;
-            *self
-                .gpu_totals
-                .entry("passes/draft_step".to_string())
-                .or_insert(0.0) += 1.0;
-            write_gpu_totals(&self.opts, &self.gpu_totals);
-        }
         for a in &mut self.attn {
             a.deferred.clear();
         }
@@ -3678,7 +3277,7 @@ impl Backend for VkBackend {
 
     /// The MTP head draws draft tokens of the conversation from these tokens
     /// only (reading their rows of the output matrix instead of all), when
-    /// it draws on the device. A list longer than the head's capacity (4,096
+    /// it draws on the device. A list longer than the head's capacity (2,048
     /// tokens) or an empty one switches the short list off. The verification
     /// is unchanged, so the output is the same either way.
     fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
@@ -3701,9 +3300,8 @@ impl Backend for VkBackend {
     /// chunk reads the experts its rows choose once), else
     /// [`VkOptions::max_pass_rows`].
     fn prefill_chunk(&self) -> Option<usize> {
-        let path = self.opts.prefill_threshold > 0
-            && self.prefill_blocked.is_none()
-            && self.opts.store_precision == StorePrecision::F32;
+        let path =
+            self.opts.prefill_threshold > 0 && self.opts.store_precision == StorePrecision::F32;
         Some(if path {
             self.opts.prefill_chunk as usize
         } else {
@@ -3721,7 +3319,6 @@ impl Backend for VkBackend {
         self.check_idle(request.conversation)?;
         let base = self.conv(request.conversation)?.tokens.len() as u64;
         let native = self.prefill_usable(&request.options)
-            && self.prefill_blocked.is_none()
             && self.stepping.is_none()
             && request.tokens.len() >= self.opts.prefill_threshold as usize
             && base + request.tokens.len() as u64 <= u64::from(self.opts.max_context);
@@ -3801,84 +3398,6 @@ impl SubmissionEstimate {
     pub fn seconds_at(&self, bytes_per_s: f64) -> f64 {
         self.weight_bytes as f64 / bytes_per_s
     }
-}
-
-/// Writes the GPU seconds per part ([`VkOptions::gpu_times_file`]).
-fn write_gpu_totals(opts: &VkOptions, totals: &BTreeMap<String, f64>) {
-    if let Some(path) = &opts.gpu_times_file {
-        let v = serde_json::json!({
-            "note": "GPU seconds per part summed over all passes since the start; passes/<...> counts passes",
-            "seconds": totals,
-        });
-        // A failed write loses a report, not a result.
-        let _ = std::fs::write(path, v.to_string());
-    }
-}
-
-/// Why the prefill path cannot serve a choice of kernels, if it cannot: its
-/// kernels compute in the standard order on expert records of the standard
-/// layout.
-fn prefill_block(generations: &Generations, other_layout: bool) -> Option<String> {
-    if !generations.is_standard() {
-        Some(format!(
-            "the prefill path computes in the standard order; kernel generations ({}) read prompts through the write path",
-            generations.summary()
-        ))
-    } else if other_layout {
-        Some(
-            "the prefill path reads expert records in the standard layout; with another layout prompts go through the write path"
-                .into(),
-        )
-    } else {
-        None
-    }
-}
-
-/// Checks a kernel tuning against a model: names, exactness, one generation
-/// per kind, the row stages the expert variants can run at; returns the
-/// generations and the slices of the expert down-projection.
-fn check_tuning(
-    tuning: &KernelTuning,
-    model: &DeviceModel,
-    any_generation: bool,
-) -> Result<(Generations, u32)> {
-    let has_experts = model.moe.hidden > 0 && model.moe.latent > 0;
-    let shape = has_experts.then(|| model.moe.experts_shape());
-    let generations = tuning.check(shape)?;
-    let mut slices = 1;
-    if let Some(es) = shape {
-        for stage in STAGES {
-            let v = tuning.expert_at(stage)?;
-            crate::choice_expert::check(v, es, stage)?;
-            slices = slices.max(v.slices(es));
-        }
-    }
-    if tuning.expert_layout()? != model.expert_layout {
-        return Err(Error::Plan(format!(
-            "kernel tuning `{}`: its expert kernels read the layout {} of the expert records, the model was loaded in the layout {} (LoadOptions::expert_layout)",
-            tuning.name,
-            tuning.expert_layout()?.name(),
-            model.expert_layout.name()
-        )));
-    }
-    let allowed = ["standard", "G-slice-128"];
-    let slices_only = generations.expert.starts_with("G-slice-")
-        && !generations.expert["G-slice-".len()..].contains('-');
-    if !allowed.contains(&generations.expert.as_str()) && !(any_generation && slices_only) {
-        return Err(Error::Plan(format!(
-            "kernel tuning `{}`: the expert kernels form the generation {}, which the model does not have (expert generations: {})",
-            tuning.name,
-            generations.expert,
-            allowed.join(", ")
-        )));
-    }
-    if generations.dense != "standard" || generations.gdp != "standard" {
-        return Err(Error::Plan(format!(
-            "kernel tuning `{}`: the products form the generations dense {} / gdp {}; the model has only the standard order for its products",
-            tuning.name, generations.dense, generations.gdp
-        )));
-    }
-    Ok((generations, slices))
 }
 
 /// Per submission of a plan: estimate, weight bytes and dispatches.

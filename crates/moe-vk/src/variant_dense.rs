@@ -47,13 +47,6 @@ pub enum DenseVariant {
         fma: bool,
         /// FP8 codes four at a time through binary16 (same bits; FP8 only).
         word: bool,
-        /// Integer codes by one signed bitfield extract per element (same
-        /// bits; integer formats only).
-        bfe: bool,
-        /// Pipeline with subgroups of 32 lanes where the device offers the
-        /// choice (same bits: the trees run in shared memory; not with
-        /// shuffles).
-        w32: bool,
     },
 }
 
@@ -66,17 +59,6 @@ impl DenseVariant {
             rowvec,
             fma,
             word: false,
-            bfe: false,
-            w32: false,
-        };
-        let bfe = |g, rowvec| DenseVariant::Tile {
-            g,
-            shuffle: false,
-            rowvec,
-            fma: false,
-            word: false,
-            bfe: true,
-            w32: false,
         };
         let word = |g| DenseVariant::Tile {
             g,
@@ -84,8 +66,6 @@ impl DenseVariant {
             rowvec: false,
             fma: false,
             word: true,
-            bfe: false,
-            w32: false,
         };
         vec![
             ("std", DenseVariant::Std),
@@ -98,11 +78,6 @@ impl DenseVariant {
             ("tile-fma", tile(0, false, false, true)),
             ("mirror-word", word(1)),
             ("tile-word", word(0)),
-            ("mirror-bfe", bfe(1, false)),
-            ("tile2-bfe", bfe(2, false)),
-            ("tile4-bfe", bfe(4, false)),
-            ("tile-rowvec-bfe", bfe(0, true)),
-            ("rowvec-g4-bfe", bfe(4, true)),
         ]
     }
 
@@ -185,14 +160,6 @@ pub fn kernel(
     if word && format != WeightFormat::FP8 {
         return Err(Error::Plan("the word decoder is for FP8 weights".into()));
     }
-    if matches!(
-        v,
-        DenseVariant::Tile { bfe: true, .. } | DenseVariant::Tile { w32: true, .. }
-    ) {
-        return Err(Error::Plan(
-            "the search rig of the first round has no bitfield decoder and no subgroup size; the model's product kernels do".into(),
-        ));
-    }
     let g = v.rows_per_group(rows);
     if !(1..=8).contains(&g) {
         return Err(Error::Plan(format!(
@@ -248,7 +215,7 @@ layout(std430, set = 0, binding = 3) writeonly buffer B3 { float y[]; } Y;
 /// code placed into a half float give the element times `2^-8` (subnormal
 /// codes included); the product with 256 is exact. Bytes 0 and 2, 1 and 3
 /// are converted as pairs. Replaces the decoder's `DEC4`.
-pub(crate) const FP8_WORD: &str = r#"
+const FP8_WORD: &str = r#"
 vec4 fp8_x4_word(uint w) {
     uint a = w & 0x00FF00FFu;
     uint b = (w >> 8u) & 0x00FF00FFu;
@@ -489,19 +456,12 @@ mod tests {
             rowvec: false,
             fma: false,
             word: false,
-            bfe: false,
-            w32: false,
         };
         assert_eq!(t.rows_per_group(1), 8);
         assert_eq!(t.rows_per_group(2), 8);
         assert_eq!(t.rows_per_group(4), 4);
         assert_eq!(t.rows_per_group(8), 2);
         for (_, v) in DenseVariant::catalogue() {
-            // The bitfield decoder lives in the model's product kernels only.
-            if matches!(v, DenseVariant::Tile { bfe: true, .. }) {
-                assert!(kernel(v, WeightFormat::int(5), 3072, 1, Mode::Full).is_err());
-                continue;
-            }
             for r in [1, 2, 4, 8] {
                 let k = kernel(v, WeightFormat::FP8, 3072, r, Mode::Full).unwrap();
                 assert!(k.glsl.contains(&k.id));

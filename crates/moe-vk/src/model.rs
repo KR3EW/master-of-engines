@@ -193,14 +193,6 @@ pub struct LoadOptions {
     /// With [`LoadOptions::pack_cache`]: if no matching cache file is there,
     /// pack the checkpoint into one first (and load from it).
     pub write_pack_cache: bool,
-    /// Layout of the expert records ([`moe_twin::variant2::Layout`]; the
-    /// standard one by default). Other layouts are permutations of the
-    /// standard record's words: the up part in tiles of 64 rows (`T64`), the
-    /// down part with the scales of every block of 32 columns next to their
-    /// codes in groups of columns (`Grouped`). The numbering of the inner
-    /// units, and with it the zero-column mask, does not change. Only the
-    /// expert kernels made for a layout can read it.
-    pub expert_layout: moe_twin::variant2::Layout,
 }
 
 impl Default for LoadOptions {
@@ -215,7 +207,6 @@ impl Default for LoadOptions {
             recipe: None,
             pack_cache: None,
             write_pack_cache: false,
-            expert_layout: moe_twin::variant2::Layout::STD,
         }
     }
 }
@@ -364,8 +355,6 @@ pub struct DeviceModel {
     pub report: LoadReport,
     /// The memory plan the load was checked against.
     pub memory: MemoryPlan,
-    /// Layout of the expert records ([`LoadOptions::expert_layout`]).
-    pub expert_layout: moe_twin::variant2::Layout,
 }
 
 fn floats(view: &WeightView<'_>) -> Result<Vec<f32>> {
@@ -1076,13 +1065,9 @@ fn expert_records(
     threads: usize,
     first: usize,
     n: usize,
-    layout: moe_twin::variant2::Layout,
 ) -> Result<Vec<u32>> {
     let words = shape.record_words() as usize;
     let mut out = vec![0u32; n * words];
-    // The permutation into the layout, once for all records.
-    let map = (layout != moe_twin::variant2::Layout::STD).then(|| layout_map(shape, layout));
-    let map = map.as_deref();
     let per = n.div_ceil(threads.max(1)).max(1);
     let result: Result<()> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -1106,12 +1091,6 @@ fn expert_records(
                         s2.raw(),
                         rec,
                     )?;
-                    if let Some(map) = map {
-                        let std = rec.to_vec();
-                        for (from, to) in map.iter().enumerate() {
-                            rec[*to as usize] = std[from];
-                        }
-                    }
                 }
                 Ok(())
             }));
@@ -1124,71 +1103,6 @@ fn expert_records(
     });
     result?;
     Ok(out)
-}
-
-/// Where every word of a standard expert record goes in `layout`: the
-/// permutation `std word -> layout word` ([`moe_twin::variant2`]).
-fn layout_map(shape: ExpertShape, layout: moe_twin::variant2::Layout) -> Vec<u32> {
-    use moe_twin::variant2::{
-        DownLayout, UpLayout, c32_code, c32_scale, chunks, grouped_code, grouped_scale, t64_code,
-        t64_scale,
-    };
-    let s = shape;
-    let mut map: Vec<u32> = (0..s.record_words()).collect();
-    let rw = s.w1_row_words();
-    let (nblk, cw) = (s.latent / 32, s.latent / 8);
-    if layout.up != UpLayout::Std {
-        for r in 0..s.hidden {
-            for b in 0..nblk {
-                for w in 0..4 {
-                    map[(r * rw + b * 4 + w) as usize] = if layout.up == UpLayout::T64 {
-                        t64_code(s, r, b, w)
-                    } else {
-                        c32_code(s, r, b, w)
-                    };
-                }
-            }
-            for k in 0..chunks(s) {
-                map[(r * rw + cw + k) as usize] = if layout.up == UpLayout::T64 {
-                    t64_scale(s, r, k)
-                } else {
-                    c32_scale(s, r, k)
-                };
-            }
-        }
-    }
-    if let DownLayout::Grouped(dg) = layout.down {
-        let (co, so) = (s.w2_code_offset(), s.w2_scale_offset());
-        let (colw, sb) = (s.w2_col_words(), s.w2_scale_block_words());
-        for c in 0..s.hidden {
-            for j in 0..colw {
-                map[(co + c * colw + j) as usize] = grouped_code(s, dg, c, j);
-            }
-        }
-        for cb in 0..s.hidden / 32 {
-            for i in 0..sb {
-                map[(so + cb * sb + i) as usize] = grouped_scale(s, cb, i);
-            }
-        }
-    }
-    map
-}
-
-/// Rearranges a standard expert record into `layout` (a permutation of its
-/// words, the same as `moe_twin::variant2::repack`).
-pub fn to_layout(shape: ExpertShape, layout: moe_twin::variant2::Layout, rec: &mut [u32]) {
-    let std = rec.to_vec();
-    for (from, to) in layout_map(shape, layout).iter().enumerate() {
-        rec[*to as usize] = std[from];
-    }
-}
-
-/// The inverse of [`to_layout`].
-pub fn from_layout(shape: ExpertShape, layout: moe_twin::variant2::Layout, rec: &mut [u32]) {
-    let laid = rec.to_vec();
-    for (from, to) in layout_map(shape, layout).iter().enumerate() {
-        rec[from] = laid[*to as usize];
-    }
 }
 
 /// Decodes rows `first..first + n` of a bfloat16 matrix without scales.
@@ -1539,7 +1453,6 @@ fn run_job(
     mode: UploadMode,
     threads: usize,
     shape: ExpertShape,
-    layout: moe_twin::variant2::Layout,
     buf: &mut Vec<u8>,
     report: &mut LoadReport,
     cache: Option<&moe_pack::PackCache>,
@@ -1634,7 +1547,7 @@ fn run_job(
             while first < n {
                 let k = EXPERT_BATCH.min(n - first);
                 let t = Instant::now();
-                let words = expert_records(moe, shape, threads, first, k, layout)?;
+                let words = expert_records(moe, shape, threads, first, k)?;
                 report.expert_reorder_seconds += t.elapsed().as_secs_f64();
                 buf.clear();
                 buf.extend(words.iter().flat_map(|w| w.to_le_bytes()));
@@ -1799,7 +1712,6 @@ impl DeviceModel {
                     opts.upload,
                     threads,
                     es,
-                    opts.expert_layout,
                     &mut buf,
                     &mut report,
                     cache.as_ref().map(|(c, _)| c),
@@ -1840,7 +1752,6 @@ impl DeviceModel {
             plans: lay.plans,
             report,
             memory,
-            expert_layout: opts.expert_layout,
         })
     }
 

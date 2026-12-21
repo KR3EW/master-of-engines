@@ -64,13 +64,6 @@ pub struct DeviceConfig {
     /// models need; tests with small shapes ask for what they use
     /// ([`DeviceConfig::for_test`]).
     pub min_buffer_bytes: u64,
-    /// Put a full barrier before every dispatch, whatever its stage says
-    /// ([`crate::seq::Work::barrier_before`]). The bits of a correct program
-    /// do not change; a difference against a run without it shows a stage
-    /// that reads what an earlier one wrote without waiting for it (devices
-    /// that overlap dispatches, unlike Metal under MoltenVK). Slower; for
-    /// checks.
-    pub all_barriers: bool,
 }
 
 impl Default for DeviceConfig {
@@ -87,7 +80,6 @@ impl Default for DeviceConfig {
             abort_s: 1.0,
             fence_timeout_s: 20.0,
             min_buffer_bytes: MIN_BUFFER_BYTES,
-            all_barriers: false,
         }
     }
 }
@@ -760,20 +752,6 @@ pub enum Cmd {
         /// Byte count.
         bytes: u64,
     },
-    /// Resets queries `first..first + count` of the timestamp pool
-    /// ([`Gpu::enable_timestamps`]).
-    ResetTimestamps {
-        /// First query.
-        first: u32,
-        /// Number of queries.
-        count: u32,
-    },
-    /// Writes the GPU clock into query `query` of the timestamp pool once
-    /// every earlier command of the submission has finished.
-    Timestamp {
-        /// Query index.
-        query: u32,
-    },
 }
 
 /// A sequence of submissions recorded once and replayed any number of times.
@@ -835,8 +813,6 @@ pub struct Gpu {
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
     check_barriers: bool,
     sets: HashMap<[BufferId; BINDINGS], vk::DescriptorSet>,
-    /// Timestamp query pool and its size ([`Gpu::enable_timestamps`]).
-    ts_pool: Option<(vk::QueryPool, u32)>,
     /// Counters over everything this device ran.
     pub counters: Counters,
 }
@@ -896,7 +872,6 @@ impl Gpu {
                     pipe_access: Vec::new(),
                     check_barriers: crate::hazard::enabled(),
                     sets: HashMap::new(),
-                    ts_pool: None,
                     counters: Counters::default(),
                 })
             }
@@ -1238,11 +1213,6 @@ impl Gpu {
         self.cfg.abort_s = abort_s;
     }
 
-    /// Sets [`DeviceConfig::all_barriers`] for programs built from now on.
-    pub fn set_all_barriers(&mut self, on: bool) {
-        self.cfg.all_barriers = on;
-    }
-
     fn buf(&self, b: BufferId) -> Result<&Buf> {
         self.bufs
             .get(b.0 as usize)
@@ -1561,63 +1531,6 @@ impl Gpu {
         self.pipes.len()
     }
 
-    /// Creates the pool of `count` timestamp queries that
-    /// [`Cmd::Timestamp`] writes into (once; a later call with a larger
-    /// count is an error).
-    pub fn enable_timestamps(&mut self, count: u32) -> Result<()> {
-        if let Some((_, n)) = self.ts_pool {
-            return if count <= n {
-                Ok(())
-            } else {
-                Err(Error::Plan(format!(
-                    "timestamp pool holds {n} queries, {count} wanted"
-                )))
-            };
-        }
-        // SAFETY: plain object creation on our device.
-        let pool = unsafe {
-            self.device.create_query_pool(
-                &vk::QueryPoolCreateInfo::default()
-                    .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(count),
-                None,
-            )
-        }
-        .map_err(vk_err("create query pool"))?;
-        self.ts_pool = Some((pool, count));
-        Ok(())
-    }
-
-    /// Nanoseconds per timestamp tick.
-    pub fn timestamp_period_ns(&self) -> f64 {
-        // SAFETY: query of a property of our physical device.
-        let props = unsafe { self.instance.get_physical_device_properties(self.pd) };
-        f64::from(props.limits.timestamp_period)
-    }
-
-    /// Reads timestamp queries `first..first + count` (ticks) of the last
-    /// run; waits until they are written.
-    pub fn read_timestamps(&self, first: u32, count: u32) -> Result<Vec<u64>> {
-        let (pool, n) = self
-            .ts_pool
-            .ok_or_else(|| Error::Plan("no timestamp pool".into()))?;
-        if first.saturating_add(count) > n {
-            return Err(Error::Range("timestamp queries beyond the pool".into()));
-        }
-        let mut out = vec![0u64; count as usize];
-        // SAFETY: the range lies in the pool; 64-bit results with wait.
-        unsafe {
-            self.device.get_query_pool_results(
-                pool,
-                first,
-                &mut out,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )
-        }
-        .map_err(vk_err("read timestamps"))?;
-        Ok(out)
-    }
-
     /// Writes the Vulkan pipeline cache to the configured file, if any.
     pub fn save_pipeline_cache(&self) -> Result<usize> {
         let Some(path) = &self.cfg.pipeline_cache_file else {
@@ -1888,34 +1801,6 @@ impl Gpu {
                         // SAFETY: ranges checked; usages allow transfer.
                         unsafe { self.device.cmd_copy_buffer(cb, s.buf, d.buf, &region) };
                     }
-                    Cmd::ResetTimestamps { first, count } => {
-                        let (pool, n) = self
-                            .ts_pool
-                            .ok_or_else(|| Error::Plan("no timestamp pool".into()))?;
-                        if first.saturating_add(*count) > n {
-                            return Err(Error::Range("timestamp queries beyond the pool".into()));
-                        }
-                        // SAFETY: range checked, outside a render pass.
-                        unsafe { self.device.cmd_reset_query_pool(cb, pool, *first, *count) };
-                    }
-                    Cmd::Timestamp { query } => {
-                        let (pool, n) = self
-                            .ts_pool
-                            .ok_or_else(|| Error::Plan("no timestamp pool".into()))?;
-                        if *query >= n {
-                            return Err(Error::Range("timestamp query beyond the pool".into()));
-                        }
-                        // SAFETY: query index checked; the pool was reset earlier
-                        // in the same sequence.
-                        unsafe {
-                            self.device.cmd_write_timestamp(
-                                cb,
-                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                                pool,
-                                *query,
-                            )
-                        };
-                    }
                 }
             }
             // SAFETY: `cb` is in the recording state.
@@ -2053,9 +1938,6 @@ impl Drop for Gpu {
             }
             for p in self.pipes.drain(..) {
                 self.device.destroy_pipeline(p, None);
-            }
-            if let Some((pool, _)) = self.ts_pool.take() {
-                self.device.destroy_query_pool(pool, None);
             }
             self.device.destroy_pipeline_cache(self.pcache, None);
             self.device.destroy_descriptor_pool(self.dpool, None);

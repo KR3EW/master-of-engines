@@ -81,13 +81,6 @@ pub enum Stage {
         /// Byte count.
         bytes: u64,
     },
-    /// Writes the GPU clock into timestamp query `query` once everything
-    /// before it has finished (see [`crate::device::Gpu::enable_timestamps`]).
-    /// The program resets the queries it uses at its start.
-    Timestamp {
-        /// Query index.
-        query: u32,
-    },
     /// Fill a buffer range with a constant (for example clearing a mask).
     Fill {
         /// Target buffer.
@@ -120,11 +113,6 @@ pub enum Planned {
     },
     /// Copy, copied from the stage (always behind a barrier).
     Copy {
-        /// Index into the stage list.
-        stage: usize,
-    },
-    /// Timestamp, copied from the stage.
-    Timestamp {
         /// Index into the stage list.
         stage: usize,
     },
@@ -172,7 +160,6 @@ pub fn plan(stages: &[Stage], budget_s: f64, seconds_per_dispatch: f64) -> Resul
     for (si, stage) in stages.iter().enumerate() {
         match stage {
             Stage::Fill { .. } => cur.push(Planned::Fill { stage: si }),
-            Stage::Timestamp { .. } => cur.push(Planned::Timestamp { stage: si }),
             Stage::Copy { .. } => {
                 if !(cur.is_empty() && out.submissions.is_empty()) {
                     cur.push(Planned::Barrier);
@@ -336,52 +323,15 @@ impl Program {
     /// Plans the stages against the device budget, creates the control buffer
     /// and records one command buffer per submission.
     pub fn build(gpu: &mut Gpu, stages: &[Stage], seconds_per_dispatch: f64) -> Result<Program> {
-        let guarded: Vec<Stage>;
-        let stages = if gpu.config().all_barriers {
-            guarded = stages
-                .iter()
-                .cloned()
-                .map(|mut s| {
-                    if let Stage::Work(w) | Stage::Indirect { work: w, .. } = &mut s {
-                        w.barrier_before = true;
-                    }
-                    s
-                })
-                .collect();
-            &guarded[..]
-        } else {
-            stages
-        };
         let plan = plan(stages, gpu.config().budget_s, seconds_per_dispatch)?;
         let ctl =
             gpu.create_io_buffer(u64::from(SLOT_WORDS) * 4 * plan.slots.len().max(1) as u64)?;
         let mut subs: Vec<Vec<Cmd>> = Vec::new();
-        // The timestamp queries of the program, reset at its start.
-        let queries: Vec<u32> = stages
-            .iter()
-            .filter_map(|s| match s {
-                Stage::Timestamp { query } => Some(*query),
-                _ => None,
-            })
-            .collect();
         for sub in &plan.submissions {
             let mut cmds = Vec::new();
-            if subs.is_empty()
-                && let (Some(lo), Some(hi)) = (queries.iter().min(), queries.iter().max())
-            {
-                cmds.push(Cmd::ResetTimestamps {
-                    first: *lo,
-                    count: hi - lo + 1,
-                });
-            }
             for p in sub {
                 match p {
                     Planned::Barrier => cmds.push(Cmd::Barrier),
-                    Planned::Timestamp { stage } => {
-                        if let Stage::Timestamp { query } = &stages[*stage] {
-                            cmds.push(Cmd::Timestamp { query: *query });
-                        }
-                    }
                     Planned::Fill { stage } => {
                         if let Stage::Fill {
                             buffer,

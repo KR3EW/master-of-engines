@@ -522,7 +522,7 @@ vec4 fp8_x4_word(uint w) {
     }
 }
 
-pub(crate) const BFE_DECODER: &str = r#"
+const BFE_DECODER: &str = r#"
 // Element i of a block: a signed bitfield of BITS bits at bit i * BITS of
 // the block's little-endian bit stream.
 float ibfe_at(uint o, uint i) {

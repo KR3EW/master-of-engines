@@ -104,18 +104,16 @@ pub enum KernelKey {
 pub const TOUCH_UNIT_WORDS: u32 = 16384;
 
 pub(crate) fn stage_ok(rows: u32) -> Result<()> {
-    if matches!(rows, 1 | 2 | 3 | 4 | 8) {
+    if matches!(rows, 1 | 2 | 4 | 8) {
         Ok(())
     } else {
-        Err(Error::Plan(format!(
-            "row stage {rows} is not 1, 2, 3, 4 or 8"
-        )))
+        Err(Error::Plan(format!("row stage {rows} is not 1, 2, 4 or 8")))
     }
 }
 
 /// Smallest row stage that holds `live` rows.
 pub fn stage_for(live: u32) -> Result<u32> {
-    [1, 2, 3, 4, 8]
+    [1, 2, 4, 8]
         .into_iter()
         .find(|s| *s >= live.max(1))
         .ok_or_else(|| Error::Range(format!("{live} rows exceed the largest row stage 8")))
@@ -781,7 +779,7 @@ mod tests {
         };
         assert!(KernelKey::Dense(k).glsl().is_err());
         k.cols = 64;
-        k.rows = 5;
+        k.rows = 3;
         assert!(KernelKey::Dense(k).glsl().is_err());
         k.rows = 2;
         k.plan.group_rows = 3;
@@ -789,9 +787,7 @@ mod tests {
         k.plan.group_rows = 1;
         k.format = WeightFormat::int(9);
         assert!(KernelKey::Dense(k).glsl().is_err());
-        assert_eq!(stage_for(3).unwrap(), 3);
-        assert_eq!(stage_for(4).unwrap(), 4);
-        assert_eq!(stage_for(5).unwrap(), 8);
+        assert_eq!(stage_for(3).unwrap(), 4);
         assert_eq!(stage_for(0).unwrap(), 1);
         assert!(stage_for(9).is_err());
     }

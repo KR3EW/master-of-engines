@@ -131,7 +131,6 @@ pub fn kernel(kind: Small, generated: bool, shape: &SmallShape) -> Result<Kernel
         Small::Router => Some(TrunkKey::Router(crate::trunkgen::RouterKey {
             experts: shape.experts,
             top_k: shape.top_k,
-            down_z: 0,
         })),
         Small::Embed => Some(TrunkKey::Embed {
             d: shape.d,

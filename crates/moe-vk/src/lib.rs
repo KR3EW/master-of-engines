@@ -14,9 +14,6 @@
 //! * [`dense`], [`expert`]: the host side of the first kernels.
 //! * [`pack`], [`expert_ref`]: storage schemes and scalar CPU references.
 //! * [`tune`]: grid search over plan parameters with a persistent store.
-//! * [`kernel_choice`], [`choice_expert`]: which kernel variant runs per
-//!   kernel kind and row stage (a tuning file or a device profile), and the
-//!   expert stages of a variant.
 //! * [`selftest`], [`synth`]: self test against the references, short
 //!   measurements, synthetic data.
 //! * [`counters`]: weight bytes, dispatches, submissions and durations.
@@ -24,12 +21,10 @@
 //! Building needs neither a Vulkan device nor a shader compiler. At run
 //! time, kernels need `glslc` (or a filled cache directory) and a device.
 
-pub mod acceptance;
 pub mod arena;
 pub mod attn;
 pub mod attn_selftest;
 pub mod backend;
-pub mod choice_expert;
 pub mod compile;
 pub mod counters;
 pub mod dense;
@@ -41,7 +36,6 @@ pub mod gdp;
 pub mod hazard;
 pub mod head;
 pub mod indexer;
-pub mod kernel_choice;
 pub mod kernelgen;
 pub mod kernels;
 pub mod kvstore;

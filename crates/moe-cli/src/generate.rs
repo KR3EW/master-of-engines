@@ -47,10 +47,6 @@ pub struct Args {
     /// every setting.
     #[arg(long, default_value = "gate", conflicts_with = "no_draft")]
     draft: String,
-    /// Where drafts come from: `all` (every source the model and backend offer), `mtp` (only the
-    /// MTP block) or `lookup` (only earlier occurrences in the conversation).
-    #[arg(long, default_value = "all")]
-    draft_sources: String,
     /// Print one JSON object instead of streaming text: text, tokens, finish reason, seed, the
     /// sampler settings and where they come from, usage, timings and the engine counters.
     #[arg(long)]
@@ -66,17 +62,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         model::parse_draft(&args.draft)?
     };
     let loaded = model::load(&args.model, None, &args.backend)?;
-    let mut config = model::engine_config(&loaded, draft);
-    match args.draft_sources.trim() {
-        "all" => {}
-        "mtp" => config.lookup = false,
-        "lookup" => config.mtp = false,
-        other => {
-            return Err(format!(
-                "draft sources: expected all, mtp or lookup, got {other:?}"
-            ));
-        }
-    }
+    let config = model::engine_config(&loaded, draft);
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;
