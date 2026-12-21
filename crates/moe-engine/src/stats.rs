@@ -76,6 +76,9 @@ pub struct EngineStats {
     pub picked_rows: u64,
     /// Of those, rows the head decided without the full row of logits.
     pub head_shortcuts: u64,
+    /// Checkpoints dropped to stay within what the backend can hold (points to return to;
+    /// reusing a prompt from there recomputes more, nothing else changes).
+    pub checkpoints_dropped: u64,
     /// Generated tokens that were on the draft short list of their conversation before they
     /// appeared, and those that were not.
     pub shortlist_coverage: (u64, u64),
@@ -251,6 +254,7 @@ impl EngineStats {
             "logit_rows_read": self.logit_rows_read,
             "picked_rows": self.picked_rows,
             "head_shortcuts": self.head_shortcuts,
+            "checkpoints_dropped": self.checkpoints_dropped,
             "draft_shortlist": {
                 "hits": self.shortlist_coverage.0,
                 "misses": self.shortlist_coverage.1,

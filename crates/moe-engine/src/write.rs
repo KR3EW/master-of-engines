@@ -31,7 +31,7 @@ use moe_draft::{
 };
 
 use crate::worker::{
-    Adapter, ConvRec, Core, ModelError, Shared, keep_checkpoint, save_checkpoint,
+    Adapter, ConvRec, Core, MAX_CHECKPOINTS, ModelError, Shared, keep_checkpoint, save_checkpoint,
     settle_checkpoints,
 };
 
@@ -305,6 +305,7 @@ impl<B: Backend, C: Choose> ConversationWriter<B, C> {
                 core.backend.open(conversation).map_err(|e| e.to_string())?;
                 core.convs.insert(conversation, ConvRec::new(None, 0));
             }
+            core.make_checkpoint_room(conversation, MAX_CHECKPOINTS + 2);
             let rec = core
                 .convs
                 .get_mut(&conversation)
