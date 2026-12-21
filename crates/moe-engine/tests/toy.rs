@@ -1208,6 +1208,138 @@ fn coupled_drawing_agrees_within_the_bounds_of_the_theory() {
     }
 }
 
+/// A toy backend with the costs of a device on a clock of its own, and that clock for the
+/// engine: a pass costs `pass` whatever its rows (as on a device that computes a pass in
+/// row stages), a step of the draft head a thirtieth of it. Nothing sleeps, so what the gate
+/// learns is the same on every machine.
+fn with_cost(backend: ToyBackend, pass: Duration) -> (ToyBackend, moe_engine::SharedClock) {
+    let clock = std::sync::Arc::new(moe_engine::ManualClock::new());
+    let backend = backend.with_given_cost(
+        std::sync::Arc::clone(&clock),
+        pass,
+        Duration::ZERO,
+        pass / 30,
+    );
+    (backend, clock)
+}
+
+/// Coupled MTP drafts claim the probability they were drawn with, which says little about
+/// whether the target draws the same token. Read through bins, the gate plans with the
+/// acceptance it measured and computes the rows; the output stays that of plain writing.
+///
+/// The gate has no device profile here and learns the cost of a pass from the passes it
+/// measures. That must work whatever the speed of the backend: with passes far shorter
+/// than the gate's planning table says (shorter than its price of a single row), about as
+/// long, and far longer.
+#[test]
+fn the_gate_plans_coupled_drafts_with_their_measured_acceptance() {
+    let vocab = 64;
+    for pass in [
+        Duration::from_micros(100),
+        Duration::from_millis(3),
+        Duration::from_millis(20),
+        Duration::from_millis(900),
+    ] {
+        let mut totals = Vec::new();
+        for claims in [
+            moe_draft::ClaimReading::Scaled,
+            moe_draft::ClaimReading::Binned,
+        ] {
+            let mut total = (0u64, 0u64);
+            for seed in 0..3u64 {
+                let p: Vec<u32> = prompt(seed as u32 + 40, 12)
+                    .iter()
+                    .map(|t| t % vocab as u32)
+                    .collect();
+                let plain = Engine::start(
+                    ToyBackend::new(vocab, 3).with_mtp_error(0.25),
+                    config(Policy::Off),
+                )
+                .unwrap();
+                let (plain, _) = run(&plain, request(&p, 150, SamplerParams::default(), seed));
+                let (backend, clock) =
+                    with_cost(ToyBackend::new(vocab, 3).with_mtp_error(0.25), pass);
+                let engine = Engine::start_with_clock(
+                    backend,
+                    EngineConfig {
+                        draft: Policy::Gate,
+                        lookup: false,
+                        mtp_claims: claims,
+                        ..EngineConfig::default()
+                    },
+                    clock,
+                )
+                .unwrap();
+                let (tokens, _) = run(&engine, request(&p, 150, SamplerParams::default(), seed));
+                assert_eq!(tokens, plain, "{claims:?}, seed {seed}, pass {pass:?}");
+                let (accepted, rows) = mtp_acceptance(&engine);
+                total = (total.0 + accepted, total.1 + rows);
+            }
+            eprintln!(
+                "toy, gate, a pass of {pass:?}, MTP claims read {claims:?}: accepted {}/{}",
+                total.0, total.1
+            );
+            totals.push(total);
+        }
+        // Binned: the drafts are computed and mostly accepted.
+        assert!(totals[1].0 >= 100, "{pass:?}: binned {:?}", totals[1]);
+        assert!(
+            totals[1].0 * 2 > totals[1].1,
+            "{pass:?}: binned {:?}",
+            totals[1]
+        );
+    }
+}
+
+/// Copying from the conversation and the MTP block side by side. With a small vocabulary the
+/// toy model's greedy output soon repeats itself, which the lookup copies; both sources get
+/// rows accepted, and the output is that of plain writing.
+#[test]
+fn lookup_and_mtp_drafts_work_side_by_side() {
+    let vocab = 8;
+    let segment: Vec<u32> = prompt(77, 20).iter().map(|t| t % vocab as u32).collect();
+    let mut p = Vec::new();
+    for _ in 0..4 {
+        p.extend_from_slice(&segment);
+    }
+    for sampler in [SamplerParams::greedy(), SamplerParams::default()] {
+        let plain = Engine::start(
+            ToyBackend::new(vocab, 3).with_mtp_error(0.25),
+            config(Policy::Off),
+        )
+        .unwrap();
+        let (plain, _) = run(&plain, request(&p, 160, sampler.clone(), 5));
+        // The cost of a pass is given, not slept (see `with_cost`).
+        let (backend, clock) = with_cost(
+            ToyBackend::new(vocab, 3).with_mtp_error(0.25),
+            Duration::from_millis(3),
+        );
+        let engine = Engine::start_with_clock(backend, config(Policy::Gate), clock).unwrap();
+        let (tokens, _) = run(&engine, request(&p, 160, sampler.clone(), 5));
+        assert_eq!(tokens, plain, "temperature {}", sampler.temperature);
+        let stats = engine.stats();
+        let by_name = |name: &str| {
+            stats
+                .sources
+                .iter()
+                .find(|s| s.name == name)
+                .map_or(0, |s| s.accepted)
+        };
+        eprintln!(
+            "toy, temperature {}: model {} and lookup {} draft tokens accepted, {} passes for 160 tokens",
+            sampler.temperature,
+            by_name("model"),
+            by_name("lookup"),
+            stats.passes
+        );
+        assert!(by_name("model") > 0);
+        if sampler.temperature == 0.0 {
+            assert!(by_name("lookup") > 0, "a repeating greedy text is copied");
+        }
+        assert!(stats.passes < 160);
+    }
+}
+
 /// A device profile in which passes of more than two rows are dear: the gate never computes
 /// more than two rows, the output stays that of plain writing, and the engine counts its
 /// passes by row count.

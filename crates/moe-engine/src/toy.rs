@@ -105,11 +105,23 @@ pub struct ToyBackend {
     /// Rows of the most recent pass with their tokens.
     pending: Vec<(Row, TokenId)>,
     pass_delay: Duration,
+    /// Given costs: the clock every pass and draft step advances, the cost of a pass
+    /// whatever its rows, per row, and per draft step.
+    given_cost: Option<GivenCost>,
     fail_after_passes: Option<u64>,
     mtp_error: f32,
     fork_fails: bool,
     state_bytes_per_token: Option<u64>,
     counters: std::sync::Arc<ToyCounters>,
+}
+
+/// What a pass and a draft step of the toy cost on a clock the test holds.
+#[derive(Debug)]
+struct GivenCost {
+    clock: std::sync::Arc<moe_draft::ManualClock>,
+    pass: Duration,
+    row: Duration,
+    draft_step: Duration,
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -139,6 +151,7 @@ impl ToyBackend {
             conversations: HashMap::new(),
             pending: Vec::new(),
             pass_delay: Duration::ZERO,
+            given_cost: None,
             fail_after_passes: None,
             mtp_error: 0.0,
             fork_fails: false,
@@ -147,10 +160,35 @@ impl ToyBackend {
         }
     }
 
-    /// Sleeps this long in every pass.
+    /// Sleeps this long in every pass (for tests that need a pass to take real time, for
+    /// example to cancel one that is running). A test of what the draft gate does with the
+    /// cost of a pass uses [`ToyBackend::with_given_cost`] instead: how long a sleep really
+    /// takes differs between machines.
     #[must_use]
     pub fn with_pass_delay(mut self, delay: Duration) -> Self {
         self.pass_delay = delay;
+        self
+    }
+
+    /// Gives the toy the costs of a device, on a clock the test holds: every pass advances
+    /// `clock` by `pass` plus `row` for each of its rows, every step of the "MTP block" by
+    /// `draft_step`. Nothing sleeps. An engine started on the same clock
+    /// ([`crate::Engine::start_with_clock`]) then measures exactly these costs, on every
+    /// machine.
+    #[must_use]
+    pub fn with_given_cost(
+        mut self,
+        clock: std::sync::Arc<moe_draft::ManualClock>,
+        pass: Duration,
+        row: Duration,
+        draft_step: Duration,
+    ) -> Self {
+        self.given_cost = Some(GivenCost {
+            clock,
+            pass,
+            row,
+            draft_step,
+        });
         self
     }
 
@@ -251,6 +289,10 @@ impl ToyBackend {
             draft.hidden.extend(std::iter::repeat_n(0.0, self.desc.dim));
             context.push(token);
         }
+        if let Some(cost) = &self.given_cost {
+            let steps = u32::try_from(draft.tokens.len()).unwrap_or(u32::MAX);
+            cost.clock.advance(cost.draft_step.saturating_mul(steps));
+        }
         Ok(draft)
     }
 
@@ -268,6 +310,11 @@ impl ToyBackend {
         }
         if !self.pass_delay.is_zero() {
             std::thread::sleep(self.pass_delay);
+        }
+        if let Some(cost) = &self.given_cost {
+            let rows = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            cost.clock
+                .advance(cost.pass.saturating_add(cost.row.saturating_mul(rows)));
         }
         let mut output = PassOutput::new(self.desc.dim, self.desc.vocab);
         let hidden = vec![0.0f32; self.desc.dim];

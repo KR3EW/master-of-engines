@@ -49,6 +49,7 @@
 //! assert!(driver.stats().passes <= 40);
 //! ```
 
+mod clock;
 mod driver;
 mod gate;
 mod lookup;
@@ -59,6 +60,7 @@ mod stats;
 mod stop;
 pub mod toy;
 
+pub use clock::{Clock, ManualClock, MonotonicClock, SharedClock};
 pub use driver::{
     Driver, DriverConfig, Error, MAX_CANDIDATES, MAX_PROPOSAL_NODES, MAX_SOURCES, PassReport,
     Policy, generate, next_accepted,

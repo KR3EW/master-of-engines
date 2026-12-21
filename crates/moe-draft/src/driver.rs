@@ -15,8 +15,7 @@
 //! accepted tokens one by one in order and cut the path where generation
 //! without drafts would have stopped.
 
-use std::time::Instant;
-
+use crate::clock::{MonotonicClock, SharedClock};
 use crate::gate::{CostTable, Gate, GateCandidate, GateConfig};
 use crate::model::{
     ConversationId, DraftRequest, DraftSource, DraftToken, ModelDraft, Proposal, Row, RowModel,
@@ -61,8 +60,8 @@ pub struct DriverConfig {
     /// Allow several alternatives for the same position (tree). Without it
     /// only the most likely chain is considered.
     pub tree: bool,
-    /// Measure the wall time of every pass and let the gate refit its cost
-    /// table from it.
+    /// Measure the time of every pass (on the driver's clock, see
+    /// [`Driver::set_clock`]) and let the gate refit its cost table from it.
     pub measure_pass_time: bool,
     /// Initial cost table of the gate.
     pub cost: CostTable,
@@ -209,6 +208,7 @@ pub struct Driver<M: RowModel, P: TokenPicker> {
     stats: Stats,
     scratch: Scratch,
     report: PassReport,
+    clock: SharedClock,
 }
 
 impl<M: RowModel, P: TokenPicker> Driver<M, P> {
@@ -216,7 +216,11 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
     /// model's own draft head.
     pub fn new(model: M, picker: P, cfg: DriverConfig) -> Self {
         let mut gate = Gate::new(cfg.cost, cfg.gate);
-        gate.add_source(model.draft_step_cost_s());
+        let head = gate.add_source(model.draft_step_cost_s());
+        // The model states the cost of its draft head as a planning value of the
+        // cost table; a caller that knows it in seconds on its backend sets it
+        // (`Gate::set_step_cost`).
+        gate.plan_step_cost(head);
         let stats = Stats {
             sources: vec![SourceStats {
                 name: "model".to_owned(),
@@ -234,7 +238,15 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             stats,
             scratch: Scratch::default(),
             report: PassReport::default(),
+            clock: MonotonicClock::shared(),
         }
+    }
+
+    /// The clock passes are timed with ([`DriverConfig::measure_pass_time`]):
+    /// the monotonic clock of the machine unless set. A test with given costs
+    /// sets a [`crate::ManualClock`] that its model advances.
+    pub fn set_clock(&mut self, clock: SharedClock) {
+        self.clock = clock;
     }
 
     /// Adds a draft source and returns its index in the counters and in the
@@ -381,6 +393,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             stats,
             scratch: s,
             report,
+            clock,
         } = self;
         report.rows = 0;
         report.tokens.clear();
@@ -563,12 +576,12 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
 
         // 4. The pass.
         s.picked.clear();
-        let started = cfg.measure_pass_time.then(Instant::now);
+        let started = cfg.measure_pass_time.then(|| clock.seconds());
         model
             .run_pass(&s.rows, picker, &mut s.picked)
             .map_err(Error::Model)?;
         if let Some(t) = started {
-            gate.observe_pass(s.rows.len(), t.elapsed().as_secs_f64());
+            gate.observe_pass(s.rows.len(), clock.seconds() - t);
         }
         if s.picked.len() != s.rows.len() {
             return Err(Error::ModelOutput {
