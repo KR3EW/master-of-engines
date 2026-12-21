@@ -10,7 +10,9 @@ the CPU) and the deterministic elementary functions live in the crate
 `moe-twin`, which depends on nothing but `std`.
 
 Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
-(lavapipe) and on MoltenVK.
+(lavapipe) and on MoltenVK. Kernels that use subgroup operations state what
+they need, and a device that lacks it runs the standard kernels with the same
+bits.
 
 ## Layout
 
@@ -41,6 +43,10 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
 | `backend` | `VkBackend`: the pass as one recorded program per row stage (commit of the previous pass, embedding, blocks, final read, head, MTP block), state of the rows, checkpoints, export and import, MTP drafts, counters |
 | `variant`, `variant2`, `variant3`, `variant4` | kernel variants of the device searches, each with the summation order of its standard kernel or with its own scalar twin |
 | `hazard` | check of every recorded sequence for a read of what an earlier command wrote without a barrier in between (on in builds with debug assertions and with `MOE_VK_CHECK_BARRIERS=1`) |
+| `kernel_choice`, `choice_expert` | which kernel variant runs per kernel kind, row stage and matrix form: a tuning file, a name or the built-in profile of the device (`VkOptions::kernels`, `--kernel-tuning`); the report names the generation of the expert kernels |
+| `requires` | what a kernel variant needs from the device, as data (smallest subgroup, subgroup operations, workgroup memory), and the same read back from a kernel's source; a choice the device cannot honour is an error when it was asked for and falls back to the standard kernels when it came from a built-in profile |
+| `guard` | the kernel of the submission guard: every submission ends with a word the host checks after the fence (`DeviceConfig::submission_guard`, on by default) |
+| `acceptance` | the rule that judges a run against the scalar reference (`vk_generate --compare-ref`) |
 
 ## Rules built in
 
@@ -50,6 +56,9 @@ Only core Vulkan 1.2 is used. The crate runs on RADV, on software Vulkan
   `moe --abort-after`) stops the run with an error. `vk_generate` exempts
   the first use of every program (fresh pages, new kernels) and names both
   limits in its report.
+* A submission the driver reports complete although its last command did not
+  run is an error, not wrong numbers: the host checks a guard word after
+  every fence (`MOE_VK_SUBMISSION_GUARD=0` switches the check off).
 * Buffers stay below 4 GiB.
 * A pass is recorded once per shape and replayed; it runs against the live
   number of rows and items, never against the capacity.
@@ -178,7 +187,7 @@ floats returns the token the host sampler returns. `top_p` and
 log-probabilities need the logit rows on the host.
 
 Draft tokens of the MTP block can come from a short list per conversation
-(`Backend::set_draft_shortlist`, up to 2,048 tokens): the head then reads
+(`Backend::set_draft_shortlist`, up to 4,096 tokens): the head then reads
 only the rows of the listed tokens of the output matrix. The verification
 does not change, so the output is the same with and without the list. The
 list is off by default (`VkOptions::draft_shortlist`): without a list of
