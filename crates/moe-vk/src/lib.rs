@@ -58,6 +58,10 @@ pub mod tune;
 pub mod variant;
 #[path = "variant2_mod.rs"]
 pub mod variant2;
+#[path = "variant3_mod.rs"]
+pub mod variant3;
+#[path = "variant4_mod.rs"]
+pub mod variant4;
 
 /// Scalar twin of the expert block (see [`moe_twin::expert`]).
 pub use moe_twin::expert as expert_ref;

@@ -439,6 +439,35 @@ impl Capabilities {
     }
 }
 
+/// Whether compute pipelines may require a subgroup size, and the range.
+fn size_control_support(
+    instance: &Instance,
+    pd: vk::PhysicalDevice,
+    exts: &[vk::ExtensionProperties],
+) -> Option<(u32, u32)> {
+    if !exts
+        .iter()
+        .any(|e| cstr(&e.extension_name) == "VK_EXT_subgroup_size_control")
+    {
+        return None;
+    }
+    let mut feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+    let mut props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+    // SAFETY: read-only queries; the chained structures live until the calls
+    // return and are only read afterwards.
+    unsafe {
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat);
+        instance.get_physical_device_features2(pd, &mut f2);
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+        instance.get_physical_device_properties2(pd, &mut p2);
+    }
+    (feat.subgroup_size_control == vk::TRUE
+        && props
+            .required_subgroup_size_stages
+            .contains(vk::ShaderStageFlags::COMPUTE))
+    .then_some((props.min_subgroup_size, props.max_subgroup_size))
+}
+
 fn cstr(raw: &[c_char]) -> String {
     // SAFETY: Vulkan guarantees these fixed-size name arrays are NUL-terminated.
     unsafe { CStr::from_ptr(raw.as_ptr()) }
@@ -976,13 +1005,25 @@ impl Gpu {
         {
             ext_names.push(c"VK_KHR_portability_subset".as_ptr());
         }
+        // Required subgroup sizes per pipeline (experiments with 32-lane
+        // waves): enabled when the device offers it; pipelines created with
+        // `pipeline` are not affected.
+        let size_control = size_control_support(instance, pd, &dev_exts).is_some();
+        if size_control {
+            ext_names.push(c"VK_EXT_subgroup_size_control".as_ptr());
+        }
+        let mut size_control_feature =
+            vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qfi)
             .queue_priorities(&prio)];
-        let dci = vk::DeviceCreateInfo::default()
+        let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&ext_names);
+        if size_control {
+            dci = dci.push_next(&mut size_control_feature);
+        }
         let cache_data = cfg
             .pipeline_cache_file
             .as_ref()
@@ -1410,6 +1451,62 @@ impl Gpu {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(self.layout)];
+            let r = self.device.create_compute_pipelines(self.pcache, &ci, None);
+            self.device.destroy_shader_module(module, None);
+            r.map_err(|(_, e)| vk_err("create compute pipeline")(e))?[0]
+        };
+        self.pipes.push(pipe);
+        let id = PipelineId(self.pipes.len() as u32 - 1);
+        self.pipe_keys.insert(key.to_string(), id);
+        Ok(id)
+    }
+
+    /// The subgroup sizes a pipeline may require (`VK_EXT_subgroup_size_control`
+    /// for compute), if the device offers it: `(min, max)`.
+    pub fn subgroup_size_range(&self) -> Option<(u32, u32)> {
+        // SAFETY: read-only query on the physical device of this value.
+        let exts = unsafe { self.instance.enumerate_device_extension_properties(self.pd) }.ok()?;
+        size_control_support(&self.instance, self.pd, &exts)
+    }
+
+    /// As [`Gpu::pipeline`], with a required subgroup size (an experiment
+    /// with other wave widths; the default pipelines keep the driver's
+    /// choice). The key must identify SPIR-V and size together.
+    pub fn pipeline_with_subgroup_size(
+        &mut self,
+        key: &str,
+        spirv: &[u32],
+        size: u32,
+    ) -> Result<PipelineId> {
+        if let Some(id) = self.pipe_keys.get(key) {
+            return Ok(*id);
+        }
+        match self.subgroup_size_range() {
+            Some((lo, hi)) if (lo..=hi).contains(&size) && size.is_power_of_two() => {}
+            other => {
+                return Err(Error::Missing(format!(
+                    "required subgroup size {size}: the device offers {other:?}"
+                )));
+            }
+        }
+        // SAFETY: as in `pipeline`; the chained size structure lives until
+        // the call returns, and the extension was enabled at device creation
+        // (same condition as `subgroup_size_range`).
+        let pipe = unsafe {
+            let module = self
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None)
+                .map_err(vk_err("shader module"))?;
+            let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(size);
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main")
+                .push_next(&mut req);
             let ci = [vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(self.layout)];
