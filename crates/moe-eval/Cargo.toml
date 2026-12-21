@@ -31,7 +31,7 @@ rayon = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a manifest read back must hold the same numbers, to the last bit.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sha2 = "0.10"
+sha2 = "0.11"
 ureq = { version = "3", default-features = false }
 
 [lints]
