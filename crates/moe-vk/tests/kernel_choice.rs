@@ -415,8 +415,10 @@ fn check_generation(checkpoint: Checkpoint) {
     b.set_kernel_tuning(slices_32()).unwrap();
     assert_eq!(b.kernel_generations().expert, "G-slice-32");
     let report = b.kernel_report();
-    assert!(
-        report["prefill_path"].as_str().unwrap().starts_with("off"),
+    // The prefill path has the expert kernels of the slice generations.
+    assert_eq!(
+        report["prefill_path"].as_str().unwrap(),
+        "same order as the write path",
         "{report}"
     );
     // Every expert block against its twin, every row stage.
@@ -550,11 +552,10 @@ fn check_t64(checkpoint: Checkpoint, experts: [&str; 4]) {
     drop(std_b);
     let mut b = backend_support::backend(checkpoint, test, opts(tuning)).unwrap();
     assert_ne!(b.model().expert_layout, moe_twin::variant2::Layout::STD);
-    assert!(
-        b.kernel_report()["prefill_path"]
-            .as_str()
-            .unwrap()
-            .starts_with("off")
+    // The prefill path reads the T64 layout.
+    assert_eq!(
+        b.kernel_report()["prefill_path"].as_str().unwrap(),
+        "same order as the write path"
     );
     let mut values = 0;
     for rows in [1, 2, 3, 4, 8] {

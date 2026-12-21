@@ -126,6 +126,18 @@ pub struct PrefillOptions {
     /// the searched ones set the expert tiling and the down-projection
     /// fields themselves. No choice changes a bit.
     pub expert_kernels: kern2::ExpertKernels,
+    /// Columns per slice of the expert down-projection of the write kernels'
+    /// generation (`G-slice-<n>`; `None`: the standard order). With the
+    /// record layout of the model it selects the expert kernels of the
+    /// prefill path, which then give the bits of that generation.
+    pub expert_slice: Option<u32>,
+    /// Rounding class of the dense and grouped expert products
+    /// ([`super::f16::PrefillRounding`]); `Exact` by default.
+    pub rounding: super::f16::PrefillRounding,
+    /// With the class `DeviceF16`: copy the inputs and outputs of the
+    /// products of the first chunk for the check against the bound
+    /// ([`super::f16::check`]); `None`: no copies.
+    pub audit: Option<super::f16::check::AuditPlan>,
 }
 
 impl Default for PrefillOptions {
@@ -161,6 +173,9 @@ impl Default for PrefillOptions {
             adapt: true,
             profile: false,
             expert_kernels: kern2::ExpertKernels::Searched,
+            rounding: super::f16::PrefillRounding::Exact,
+            audit: None,
+            expert_slice: None,
         }
     }
 }
@@ -555,6 +570,10 @@ pub struct Prefill {
     history: std::sync::Mutex<adapt::History>,
     /// The rates the path started with (before any calibration).
     start_cost: PfCost,
+    /// Copies for the check of the class `DeviceF16`.
+    audit: Option<super::f16::check::Audit>,
+    /// FP16 weight scratch of the class `DeviceF16`.
+    f16_scratch: Option<BufferId>,
 }
 
 fn region_err(what: &str) -> Error {
@@ -592,7 +611,34 @@ impl Prefill {
             };
             (opts.down_tm, opts.down_tqt, opts.down_tnt) = (d.tm, d.tqt, d.tnt);
         }
+        if opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+            // The route tiles of the class' expert kernel for this chunk size.
+            opts.expert.tn = super::f16::expert_for_rows(rows).tn();
+        }
         opts.expert.check()?;
+        // One slice as wide as the experts is the standard order.
+        opts.expert_slice = opts.expert_slice.filter(|s| *s < model.moe.hidden);
+        let generation = kern2::ExpertGeneration {
+            layout: model.expert_layout,
+            slice: opts.expert_slice,
+        };
+        if !generation.is_standard() {
+            generation.check()?;
+            let fits = opts.expert_kernels == kern2::ExpertKernels::Searched
+                && kern2::fit(
+                    &model.moe.experts_shape(),
+                    model.moe.clamp,
+                    gpu.caps().max_shared_memory_size,
+                )
+                .is_some();
+            if !fits || opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+                return Err(region_err(&format!(
+                    "expert layout {} with slices {:?}: only the searched F32 expert kernels read it",
+                    generation.layout.name(),
+                    generation.slice
+                )));
+            }
+        }
         let regions = PfRegions::new(model, rows)?;
         let a = attn_shape(desc, &desc.attn);
         let ak = PfAttnKey {
@@ -784,6 +830,11 @@ impl Prefill {
             };
             let params = p.create(gpu)?.buffer;
             made.push(params);
+            let f16_scratch = if opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+                Some(make(gpu, &mut made, super::f16::DENSE_SCRATCH_BYTES)?)
+            } else {
+                None
+            };
             let capture = if opts.capture_streams {
                 let words = u64::from(regions.streams.1) * r * captures.len() as u64;
                 Some(make(gpu, &mut made, words.max(4) * 4)?)
@@ -815,6 +866,13 @@ impl Prefill {
                 route_shape: (es.latent, es.hidden),
                 history: std::sync::Mutex::new(adapt::History::default()),
                 start_cost: opts.cost,
+                f16_scratch,
+                audit: match opts.audit {
+                    Some(p) if opts.rounding == super::f16::PrefillRounding::DeviceF16 => {
+                        Some(super::f16::check::Audit::new(gpu, p)?)
+                    }
+                    _ => None,
+                },
             })
         })();
         if result.is_err() {
@@ -868,8 +926,25 @@ impl Prefill {
         ]
         .into_iter()
         .chain(self.capture)
+        .chain(self.f16_scratch)
         {
             gpu.destroy_buffer(b);
+        }
+        if let Some(a) = &self.audit {
+            a.free(gpu);
+        }
+    }
+
+    /// The check of the class `DeviceF16` over the copied products
+    /// (`None` without copies).
+    pub fn audit_report(&self, gpu: &Gpu) -> Result<Option<serde_json::Value>> {
+        self.audit.as_ref().map(|a| a.check(gpu)).transpose()
+    }
+
+    fn audit_dense(&self, _gpu: &mut Gpu, cx: &Cx<'_>, spec: &ProdSpec) -> Result<Vec<Piece>> {
+        match &self.audit {
+            Some(a) => a.dense(cx.arena, &self.opts.cost, spec),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -1077,6 +1152,35 @@ impl Prefill {
         y: (BufferId, u32, u32),
         epi_pc: [u32; 5],
     ) -> Result<Vec<Piece>> {
+        if self.opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+            let spec = ProdSpec {
+                label: label.clone(),
+                matrix,
+                tiling: self.opts.dense,
+                strict: self.opts.strict,
+                epilogue,
+                x: x.0,
+                x_base: x.1,
+                x_stride: x.2,
+                y: y.0,
+                y_base: y.1,
+                y_stride: y.2,
+                epi_pc,
+                params: self.params,
+                max_rows: self.opts.max_rows,
+            };
+            let mut out = super::f16::prod_pieces(
+                gpu,
+                kernels,
+                cx.arena,
+                &self.opts.cost,
+                &spec,
+                self.f16_scratch
+                    .map(|b| (b, super::f16::DENSE_SCRATCH_BYTES)),
+            )?;
+            out.extend(self.audit_dense(gpu, cx, &spec)?);
+            return Ok(out);
+        }
         prod_pieces(
             gpu,
             kernels,
@@ -1883,8 +1987,19 @@ impl Prefill {
                         ),
                         Live::Rows,
                     ));
-                    let up_x = ms.hidden.div_ceil(o.expert.tm);
-                    let down_x = ms.latent.div_ceil(self.down_key(ms.experts_shape())?.tm);
+                    let f16 = o.rounding == super::f16::PrefillRounding::DeviceF16;
+                    let up_x = if f16 {
+                        ms.hidden
+                            .div_ceil(super::f16::expert_for_rows(o.max_rows).tm())
+                    } else {
+                        ms.hidden.div_ceil(o.expert.tm)
+                    };
+                    let down_x = if f16 {
+                        ms.latent
+                            .div_ceil(super::f16::expert_for_rows(o.max_rows).tm())
+                    } else {
+                        ms.latent.div_ceil(self.down_key(ms.experts_shape())?.tm)
+                    };
                     let pipe = pipeline(
                         gpu,
                         kernels,
@@ -2536,8 +2651,17 @@ impl Prefill {
                         o.expert_kernels == kern2::ExpertKernels::Searched
                             && (u.tm, u.tn, d.tm) == (o.expert.tm, o.expert.tn, o.down_tm)
                     });
+                    let generation = kern2::ExpertGeneration {
+                        layout: model.expert_layout,
+                        slice: o.expert_slice,
+                    };
+                    if !generation.is_standard() && searched.is_none() {
+                        return Err(region_err(
+                            "an expert generation other than the standard needs the searched kernels",
+                        ));
+                    }
                     let up = if let Some((u, _)) = &searched {
-                        kern2::up_pipeline(gpu, kernels, u, &es)?
+                        kern2::up_pipeline_gen(gpu, kernels, u, &es, &generation)?
                     } else {
                         pipeline(
                             gpu,
@@ -2564,9 +2688,35 @@ impl Prefill {
                     let dk = self.down_key(es)?;
                     let down = match &searched {
                         Some((_, d)) if (d.tm, d.tn) == (dk.tm, dk.tn) => {
-                            kern2::down_pipeline(gpu, kernels, d, &es)?
+                            kern2::down_pipeline_gen(gpu, kernels, d, &es, &generation)?
+                        }
+                        _ if !generation.is_standard() => {
+                            return Err(region_err(
+                                "the searched down-projection does not fit this expert generation",
+                            ));
                         }
                         _ => pipeline(gpu, kernels, &PfKey::Down(dk))?,
+                    };
+                    let f16 = o.rounding == super::f16::PrefillRounding::DeviceF16;
+                    let (up, down, up_x, down_x, spu) = if f16 {
+                        let v = super::f16::expert_for_rows(o.max_rows);
+                        let (u, d) = super::f16::expert_pipelines(gpu, kernels, &es, &v)?;
+                        let t = v.tm();
+                        (
+                            u,
+                            d,
+                            es.hidden.div_ceil(t),
+                            es.latent.div_ceil(t),
+                            spu / super::f16::EXPERT_SPEEDUP,
+                        )
+                    } else {
+                        (
+                            up,
+                            down,
+                            es.hidden.div_ceil(o.expert.tm),
+                            es.latent.div_ceil(dk.tm),
+                            spu,
+                        )
                     };
                     let mut ups = Vec::new();
                     let mut downs = Vec::new();
@@ -2587,7 +2737,7 @@ impl Prefill {
                                     pipeline: up,
                                     buffers: [chunk, work_, self.eh, self.params, self.routeb],
                                     pc,
-                                    x_groups: es.hidden.div_ceil(o.expert.tm),
+                                    x_groups: up_x,
                                     max_units: part_tiles,
                                     seconds_per_unit: spu,
                                     weight_bytes_per_unit: 0,
@@ -2603,7 +2753,8 @@ impl Prefill {
                         pc[2] = (seg.offset / 4) as u32;
                         pc[3] = es.record_words();
                         pc[4] = 0;
-                        pc[5] = 0;
+                        // The class' kernel reads `h` with an explicit stride.
+                        pc[5] = if f16 { es.hidden } else { 0 };
                         pc[9] = rt.tiles();
                         pc[PC_UNIT_OFFSET] = k * part_tiles;
                         downs.push(Piece::plain(
@@ -2613,7 +2764,7 @@ impl Prefill {
                                     pipeline: down,
                                     buffers: [chunk, self.eh, self.ez, self.params, self.routeb],
                                     pc,
-                                    x_groups: es.latent.div_ceil(dk.tm),
+                                    x_groups: down_x,
                                     max_units: part_tiles,
                                     seconds_per_unit: spu,
                                     weight_bytes_per_unit: 0,
@@ -2628,6 +2779,22 @@ impl Prefill {
                     }
                     pieces.extend(ups);
                     pieces.extend(downs);
+                    if f16 && let Some(a) = &self.audit {
+                        pieces.extend(a.experts(
+                            &label,
+                            &o.cost,
+                            &super::f16::check::ExpertIo {
+                                shape: es,
+                                clamp: ms.clamp,
+                                w: (chunk, seg.offset),
+                                experts: ms.experts,
+                                x: (work_, r.rl.0 + ms.experts, r.rl.1, o.max_rows),
+                                route: (self.routeb, rt.counts(), rt.pairs()),
+                                h: self.eh,
+                                z: self.ez,
+                            },
+                        ));
+                    }
                     let mix = kernels.pipeline(
                         gpu,
                         &KernelKey::ExpertMix {

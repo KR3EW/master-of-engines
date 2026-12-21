@@ -36,6 +36,15 @@
 //! every plan gives the same bits), `--sampled` (vendor
 //! sampling: temperature 1, `min_p` 0.005; default greedy), `--seed S`,
 //! `--mtp` (feed the MTP block, draft three tokens at the end),
+//! `--prefill-rounding exact|device-f16` (rounding class of the prefill
+//! products; `device-f16` uses the device's FP16 matrix instructions and
+//! needs cooperative matrices; default `exact`), `--prefill-check ROWS`
+//! (with `device-f16`: copy the inputs and outputs of the products of the
+//! first chunk, ROWS rows each, and check every copied output against the
+//! bound of the class: `run.prompt_path.f16_check`; exit code 1 when an
+//! output lies outside), `--f16-compile-only` (translate the kernels of the
+//! class into the cache without running them: for `--warm-cache` on a
+//! machine without cooperative matrices),
 //! `--compare-ref` (after the timed run: the same tokens through the device
 //! again with logits and trace, the device freed, then through the reference
 //! backend; per position logit deviation, top-1, experts, drawn tokens),
@@ -118,6 +127,9 @@ struct Args {
     prefill_profile: bool,
     prefill_standard_experts: bool,
     prefill_gdp: moe_vk::prefill::gdpseq::GdpKernel,
+    prefill_rounding: moe_vk::prefill::f16::PrefillRounding,
+    prefill_audit: Option<u32>,
+    f16_compile_only: bool,
     chunk_given: bool,
     kernel_tuning: String,
     warm_kernels: bool,
@@ -130,7 +142,7 @@ struct Args {
     prefill_attn_plain: bool,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--prefill-attn-plain] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--prefill-attn-plain] [--prefill-rounding exact|device-f16] [--prefill-check ROWS] [--f16-compile-only] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -173,6 +185,9 @@ fn parse() -> Result<Args, String> {
         prefill_profile: false,
         prefill_standard_experts: false,
         prefill_gdp: moe_vk::prefill::gdpseq::GdpKernel::Auto,
+        prefill_rounding: moe_vk::prefill::f16::PrefillRounding::Exact,
+        prefill_audit: None,
+        f16_compile_only: false,
         chunk_given: false,
         kernel_tuning: "device".into(),
         warm_kernels: false,
@@ -215,6 +230,14 @@ fn parse() -> Result<Args, String> {
             "--prefill-tflops" => a.prefill_tflops = Some(num(val(&mut it, &name)?, &name)?),
             "--prefill-profile" => a.prefill_profile = true,
             "--prefill-standard-experts" => a.prefill_standard_experts = true,
+            "--prefill-rounding" => {
+                let v = val(&mut it, &name)?;
+                a.prefill_rounding = moe_vk::prefill::f16::PrefillRounding::from_name(&v).ok_or(
+                    format!("--prefill-rounding: unknown class {v} (exact, device-f16)"),
+                )?;
+            }
+            "--prefill-check" => a.prefill_audit = Some(num(val(&mut it, &name)?, &name)?),
+            "--f16-compile-only" => a.f16_compile_only = true,
             "--prefill-gdp-plan" => {
                 use moe_vk::prefill::gdpseq::{
                     GdpKernel, GdpSeqPlan, PLAN_L4_G8_AHEAD, PLAN_L4_G16_AHEAD,
@@ -425,7 +448,12 @@ fn main() -> ExitCode {
         });
     }
     let mut report = json!({ "tool": "moe-vk vk_generate", "tier": args.tier });
-    let code = run(&args, &mut report, started);
+    let mut code = run(&args, &mut report, started);
+    // The check of the rounding class device-f16: an output outside the
+    // bound fails the run.
+    if code == 0 && report["run"]["prompt_path"]["f16_check"]["ok"] == json!(false) {
+        code = 1;
+    }
     report["seconds_total"] = json!(started.elapsed().as_secs_f64());
     let text = format!("{report:#}");
     // With --runs the file holds one line per run; the summary goes to stdout
@@ -497,6 +525,13 @@ fn vk_options(args: &Args, load: LoadOptions, device: DeviceConfig) -> VkOptions
             attn_fast: !args.prefill_attn_plain,
             profile: args.prefill_profile,
             gdp_kernel: args.prefill_gdp,
+            rounding: args.prefill_rounding,
+            audit: args
+                .prefill_audit
+                .map(|rows| moe_vk::prefill::f16::check::AuditPlan {
+                    rows,
+                    ..Default::default()
+                }),
             expert_kernels: if args.prefill_standard_experts {
                 moe_vk::prefill::run::kern2::ExpertKernels::Standard
             } else {
@@ -602,8 +637,13 @@ fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
         },
         fence_timeout_s: args.fence_timeout,
         all_barriers: args.all_barriers,
+        // The rounding class device-f16 needs cooperative matrices (an
+        // error on a device without them; not when only filling a cache).
+        cooperative: args.prefill_rounding == moe_vk::prefill::f16::PrefillRounding::DeviceF16
+            && !args.f16_compile_only,
         ..DeviceConfig::default()
     };
+    moe_vk::prefill::f16::set_compile_only(args.f16_compile_only);
     let mut opts = vk_options(args, load.clone(), device.clone());
     opts.gpu_timestamps = args.gpu_timestamps;
     opts.kernels = match kernel_tuning(&args.kernel_tuning) {
@@ -773,6 +813,9 @@ fn generate(
         "prefill_profile": args.prefill_profile,
         "prefill_standard_experts": args.prefill_standard_experts,
         "prefill_gdp_plan": args.prefill_gdp.name(),
+        "prefill_rounding": args.prefill_rounding.name(),
+        "prefill_check_rows": args.prefill_audit,
+        "f16_compile_only": args.f16_compile_only,
         "prompt_pass_rows": args.chunk,
     });
 
@@ -1290,6 +1333,11 @@ fn timed(
         let profile_s = Value::Object(profile);
         json!({
             "path": if rows > 0.0 { "prefill" } else { "write" },
+            "rounding": args.prefill_rounding.name(),
+            "f16_check": match vk.prefill_f16_check() {
+                Ok(v) => v.unwrap_or(Value::Null),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            },
             "threshold": vk.prefill_threshold(),
             "chunk_rows": args.prefill_chunk,
             "pass_rows": args.chunk,

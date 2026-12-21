@@ -76,6 +76,11 @@ pub struct DeviceConfig {
     /// as complete although it did not run to its end becomes an error
     /// instead of silently wrong results. On by default.
     pub submission_guard: bool,
+    /// Enable `VK_KHR_cooperative_matrix` with FP16 arithmetic (Vulkan 1.3
+    /// instance): needed by the prefill products of the rounding class
+    /// `DeviceF16`. A device without the extension is an error, not a
+    /// silent fallback. Off by default.
+    pub cooperative: bool,
 }
 
 impl Default for DeviceConfig {
@@ -94,6 +99,7 @@ impl Default for DeviceConfig {
             min_buffer_bytes: MIN_BUFFER_BYTES,
             all_barriers: false,
             submission_guard: std::env::var(SUBMISSION_GUARD_ENV).map_or(true, |v| v.trim() != "0"),
+            cooperative: false,
         }
     }
 }
@@ -533,6 +539,12 @@ fn load_entry() -> Result<Entry> {
 }
 
 fn make_instance(entry: &Entry) -> Result<Instance> {
+    make_instance_api(entry, false)
+}
+
+/// The instance; with `vk13` for Vulkan 1.3 (SPIR-V 1.6 of the cooperative
+/// matrix kernels).
+fn make_instance_api(entry: &Entry, vk13: bool) -> Result<Instance> {
     // SAFETY: plain query on a loaded entry.
     let exts = unsafe { entry.enumerate_instance_extension_properties(None) }
         .map_err(vk_err("instance extensions"))?;
@@ -547,7 +559,7 @@ fn make_instance(entry: &Entry) -> Result<Instance> {
     }
     let app = vk::ApplicationInfo::default()
         .application_name(c"moe-vk")
-        .api_version(vk::make_api_version(0, 1, 2, 0));
+        .api_version(vk::make_api_version(0, 1, if vk13 { 3 } else { 2 }, 0));
     let ci = vk::InstanceCreateInfo::default()
         .application_info(&app)
         .enabled_extension_names(&names)
@@ -912,7 +924,7 @@ impl Gpu {
     /// Opens the device chosen by `cfg` and checks the required capabilities.
     pub fn new(cfg: DeviceConfig) -> Result<Gpu> {
         let entry = load_entry()?;
-        let instance = make_instance(&entry)?;
+        let instance = make_instance_api(&entry, cfg.cooperative)?;
         match Self::open(&instance, &cfg) {
             Ok(parts) => {
                 let (
@@ -1110,6 +1122,28 @@ impl Gpu {
         }
         let mut size_control_feature =
             vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
+        // Cooperative matrices with FP16 (rounding class `DeviceF16` of the
+        // prefill path): required when asked for.
+        let cooperative = cfg.cooperative;
+        if cooperative {
+            let has_coop = dev_exts
+                .iter()
+                .any(|e| cstr(&e.extension_name) == "VK_KHR_cooperative_matrix");
+            let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut q2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12);
+            // SAFETY: plain query on a live instance and physical device.
+            unsafe { instance.get_physical_device_features2(pd, &mut q2) };
+            let f16 = q12.shader_float16 == vk::TRUE;
+            if !has_coop || !f16 {
+                return Err(Error::Missing(format!(
+                    "cooperative matrices with FP16 are not available on this device (extension {has_coop}, shaderFloat16 {f16})"
+                )));
+            }
+            ext_names.push(c"VK_KHR_cooperative_matrix".as_ptr());
+        }
+        let mut coop_feature =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut f12_feature = vk::PhysicalDeviceVulkan12Features::default().shader_float16(true);
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qfi)
@@ -1119,6 +1153,9 @@ impl Gpu {
             .enabled_extension_names(&ext_names);
         if size_control {
             dci = dci.push_next(&mut size_control_feature);
+        }
+        if cooperative {
+            dci = dci.push_next(&mut coop_feature).push_next(&mut f12_feature);
         }
         let cache_data = cfg
             .pipeline_cache_file

@@ -754,3 +754,112 @@ fn nano_shape_prefill_equals_the_write_path() {
         b.close(conv).expect("close");
     }
 }
+
+/// The expert kernel generation of the built-in profile G-slice-128 (`t64+dg2`:
+/// down-projection in slices of 128 columns, records in the T64 up layout
+/// with column groups of two), behind the backend: a prompt through the
+/// prefill path leaves the bits of the write kernels of that profile token
+/// by token (hidden states of every row, logits of the last, GDP state,
+/// keys, values, indexer keys).
+#[test]
+fn nano_shape_g_slice_128_prefill_equals_the_write_path() {
+    let test = "nano_shape_g_slice_128_prefill_equals_the_write_path";
+    let Some((gpu, mut kernels)) = device(test) else {
+        return;
+    };
+    let dir = checkpoint();
+    let tuning = moe_vk::kernel_choice::KernelTuning::radeon_8060s_g128();
+    let load = LoadOptions {
+        expert_layout: tuning.expert_layout().expect("layout"),
+        ..LoadOptions::default()
+    };
+    let mut gpu = gpu;
+    let model = DeviceModel::load(&mut gpu, &mut kernels, &dir, &load)
+        .unwrap_or_else(|e| panic!("load: {e}"));
+    let mut b = VkBackend::with_model(
+        gpu,
+        kernels,
+        model,
+        VkOptions {
+            max_context: 4096,
+            max_pass_rows: 128,
+            prefill_chunk: 1024,
+            kernels: Some(tuning),
+            ..VkOptions::default()
+        },
+    )
+    .expect("backend");
+    let mut rng = Rng::new("tokens-g128");
+    let tokens: Vec<u32> = (0..1100)
+        .map(|_| (rng.next() % VOCAB as u64) as u32)
+        .collect();
+    let read = |b: &mut VkBackend, conv: u64, pass: usize| {
+        b.open(conv).expect("open");
+        let mut hidden = Vec::new();
+        let mut logits = Vec::new();
+        let mut prefill_rows = 0u32;
+        let parts = tokens.len().div_ceil(pass);
+        for (k, chunk) in tokens.chunks(pass).enumerate() {
+            let last = k + 1 == parts;
+            let rows: Vec<RowRequest> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| RowRequest {
+                    row: Row {
+                        conversation: conv,
+                        position: (k * pass + i) as u64,
+                        parent: (i > 0).then(|| i as u32 - 1),
+                    },
+                    token,
+                    logits: last && i + 1 == chunk.len(),
+                })
+                .collect();
+            let out = b.forward(&rows, &PassOptions::default()).expect("forward");
+            prefill_rows += b.last.prefill_rows;
+            for r in 0..rows.len() {
+                hidden.extend_from_slice(out.hidden(r));
+            }
+            if last {
+                logits = out.logits(rows.len() - 1).expect("logits").to_vec();
+            }
+            let all: Vec<u32> = (0..rows.len() as u32).collect();
+            b.commit(&all).expect("commit");
+        }
+        let state = b.export_state(conv).expect("export");
+        b.close(conv).expect("close");
+        (hidden, logits, state, prefill_rows)
+    };
+    b.set_prefill_threshold(0);
+    let (h0, l0, s0, p0) = read(&mut b, 1, 128);
+    assert_eq!(p0, 0);
+    b.set_prefill_threshold(32);
+    let (h1, l1, s1, p1) = read(&mut b, 2, tokens.len());
+    assert_eq!(p1 as usize, tokens.len(), "rows through the prefill path");
+    let mut failures = Vec::new();
+    let dh = diff(&h1, &h0);
+    if dh > 0 {
+        failures.push(format!("hidden: {dh} of {} differ", h0.len()));
+    }
+    let dl = diff(&l1, &l0);
+    if dl > 0 {
+        failures.push(format!("logits: {dl} differ"));
+    }
+    for (i, (x, y)) in s1.gdp.iter().zip(&s0.gdp).enumerate() {
+        let d = diff(&x.z, &y.z) + diff(&x.window, &y.window);
+        if d > 0 {
+            failures.push(format!("gdp {i}: {d} differ"));
+        }
+    }
+    for (i, (x, y)) in s1.attn.iter().zip(&s0.attn).enumerate() {
+        let d = diff(&x.k, &y.k) + diff(&x.v, &y.v) + diff(&x.ki, &y.ki);
+        if d > 0 {
+            failures.push(format!("attention {i}: {d} differ"));
+        }
+    }
+    println!(
+        "nano g-slice-128 t64+dg2, {} tokens: {} hidden values compared, failures {failures:?}",
+        tokens.len(),
+        h0.len()
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+}

@@ -121,6 +121,84 @@ pub fn down_pipeline(
     gpu.pipeline(&pf32::down_id(v, shape), &spirv)
 }
 
+/// What the expert kernels of the prefill path read and in which order:
+/// the record layout of the model and the slices of the down-projection of
+/// the write kernels' generation (`None`: one slice, the standard order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertGeneration {
+    /// Record layout.
+    pub layout: moe_twin::variant2::Layout,
+    /// Columns per slice of the down-projection.
+    pub slice: Option<u32>,
+}
+
+impl ExpertGeneration {
+    /// The standard layout and order.
+    pub const STANDARD: ExpertGeneration = ExpertGeneration {
+        layout: moe_twin::variant2::Layout::STD,
+        slice: None,
+    };
+
+    /// Whether the standard kernels of the prefill path can serve it.
+    pub fn is_standard(&self) -> bool {
+        *self == Self::STANDARD
+    }
+
+    /// Checks that the searched kernels can read and sum it.
+    pub fn check(&self) -> Result<()> {
+        use moe_twin::variant2::UpLayout;
+        if !matches!(self.layout.up, UpLayout::Std | UpLayout::T64) {
+            return Err(crate::error::Error::Plan(format!(
+                "the prefill path reads the expert layouts ustd and t64, not {}",
+                self.layout.name()
+            )));
+        }
+        Ok(())
+    }
+
+    fn dg(&self) -> Option<u32> {
+        match self.layout.down {
+            moe_twin::variant2::DownLayout::Std => None,
+            moe_twin::variant2::DownLayout::Grouped(g) => Some(g),
+        }
+    }
+}
+
+/// Pipeline of the grouped up-projection variant for a generation.
+pub fn up_pipeline_gen(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    v: &ProdVariant,
+    shape: &ExpertShape,
+    g: &ExpertGeneration,
+) -> Result<PipelineId> {
+    g.check()?;
+    if g.layout.up == moe_twin::variant2::UpLayout::Std {
+        return up_pipeline(gpu, kernels, v, shape);
+    }
+    let kind = ProdKind::ExpertUp { shape: *shape };
+    let glsl = pf32::prod_glsl_t64(v, &kind)?;
+    let spirv = kernels.compiler.spirv(&glsl)?;
+    gpu.pipeline(&pf32::prod_id_t64(v, &kind), &spirv)
+}
+
+/// Pipeline of the grouped down-projection variant for a generation.
+pub fn down_pipeline_gen(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    v: &DownVariant,
+    shape: &ExpertShape,
+    g: &ExpertGeneration,
+) -> Result<PipelineId> {
+    g.check()?;
+    if g.is_standard() {
+        return down_pipeline(gpu, kernels, v, shape);
+    }
+    let glsl = pf32::down_glsl_ext(v, shape, g.dg(), g.slice)?;
+    let spirv = kernels.compiler.spirv(&glsl)?;
+    gpu.pipeline(&pf32::down_id_ext(v, shape, g.dg(), g.slice), &spirv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

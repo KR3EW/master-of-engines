@@ -82,6 +82,11 @@ impl Compiler {
             .unwrap_or(false)
     }
 
+    /// The directory of the kernel cache, if any.
+    pub fn cache_dir(&self) -> Option<&std::path::Path> {
+        self.cache_dir.as_deref()
+    }
+
     /// Returns SPIR-V for a compute shader source.
     pub fn spirv(&mut self, glsl: &str) -> Result<Vec<u32>> {
         let hash = fnv1a64(glsl);
