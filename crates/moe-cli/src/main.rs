@@ -1,5 +1,6 @@
 //! The `moe` command line tool.
 
+mod batch;
 mod generate;
 mod inspect;
 mod model;
@@ -44,6 +45,9 @@ enum Command {
     /// (default 30); a second signal stops at once. Refuses to start, naming the missing files,
     /// if the model directory is incomplete.
     Serve(serve::Args),
+    /// Load a model once and answer a list of prompts with different draft settings, one JSON
+    /// line per run (Vulkan backend; for measurements).
+    Batch(batch::Args),
 }
 
 fn main() -> ExitCode {
@@ -52,6 +56,7 @@ fn main() -> ExitCode {
         Command::Inspect { dir, json } => inspect::run(dir, *json).map_err(|e| e.to_string()),
         Command::Generate(args) => generate::run(args),
         Command::Serve(args) => serve::run(args),
+        Command::Batch(args) => batch::run(args),
     };
     match result {
         Ok(text) => {

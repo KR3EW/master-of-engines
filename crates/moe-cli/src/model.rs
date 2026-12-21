@@ -55,11 +55,30 @@ pub struct BackendArgs {
     /// backend with a safety stop.
     #[arg(long, default_value_t = 1.0)]
     pub abort_after: f64,
+    /// Vulkan backend: longest wait for a submission in seconds; a device that does not answer
+    /// in this time is treated as lost.
+    #[arg(long, default_value_t = 20.0)]
+    pub fence_timeout: f64,
     /// Vulkan backend with a recipe tier (fast-v0, dense8-v0, a recipe file): take the packed
     /// weights from the `moe-pack` cache file of this checkpoint and recipe in this directory
     /// instead of packing them while loading; without one, pack the checkpoint into it first.
     #[arg(long)]
     pub pack_cache: Option<PathBuf>,
+    /// Vulkan backend: kernel variants per kernel kind and row stage: `device` (the built-in
+    /// choice for the device), `standard`, `radeon-8060s`, `radeon-8060s-g128`, or a tuning file (.json). The
+    /// kernel generations in use are part of the backend name.
+    #[arg(long, default_value = "device")]
+    pub kernel_tuning: String,
+    /// Vulkan backend: draw MTP draft tokens from the draft short list of a conversation (frequent
+    /// tokens plus the tokens of the conversation) instead of the whole vocabulary. The output
+    /// is the same either way.
+    #[arg(long)]
+    pub draft_shortlist: bool,
+    /// Vulkan backend: GPU timestamps between the parts of every pass (expert kernels, MoE rest,
+    /// GDP, dense feed-forward, attention, head, MTP, draft step); the seconds per part, summed
+    /// since the start, go to this JSON file after every pass.
+    #[arg(long)]
+    pub gpu_timestamps: Option<PathBuf>,
 }
 
 /// A loaded backend of either kind.
@@ -159,6 +178,7 @@ fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend
         device: moe_vk::DeviceConfig {
             pipeline_cache_file: cache.as_ref().map(|d| d.join("pipelines.bin")),
             abort_s: args.abort_after,
+            fence_timeout_s: args.fence_timeout,
             ..moe_vk::DeviceConfig::default()
         },
         cache_dir: cache,
@@ -175,6 +195,11 @@ fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend
                     .unwrap_or(u32::MAX)
                     .clamp(1, context.max(1))
             }),
+        draft_shortlist: args.draft_shortlist || VkOptions::default().draft_shortlist,
+        gpu_timestamps: args.gpu_timestamps.is_some(),
+        gpu_times_file: args.gpu_timestamps.clone(),
+        kernels: moe_vk::kernel_choice::KernelTuning::from_arg(&args.kernel_tuning)
+            .map_err(|e| format!("--kernel-tuning: {e}"))?,
         ..VkOptions::default()
     };
     VkBackend::open(dir, opts).map_err(|e| e.to_string())
@@ -258,9 +283,11 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
             )
         })?;
         let name = format!(
-            "moe-vk (Vulkan, {}, tier {})",
+            "moe-vk (Vulkan, {}, tier {}, kernels {}: {})",
             vk.gpu().caps().device_name,
-            args.tier
+            args.tier,
+            vk.kernel_tuning().name,
+            vk.kernel_generations().summary()
         );
         (AnyBackend::Vulkan(Box::new(vk)), name, context)
     } else {

@@ -24,7 +24,7 @@ use crate::arena::Arena;
 use crate::device::{BINDINGS, BufferId, Gpu, PC_WORDS};
 use crate::error::{Error, Result};
 use crate::expert::ExpertPlan;
-use crate::kernelgen::{ExpertShape, ITEM_WORDS, KernelKey};
+use crate::kernelgen::{ExpertShape, ITEM_WORDS};
 use crate::kernels::Kernels;
 use crate::norm::{ReadSpec, push_read_params, read_param_bytes, read_stage};
 use crate::seq::{Stage, Work};
@@ -166,6 +166,17 @@ pub struct ExpertBuffers {
 impl ExpertBuffers {
     /// Creates the buffers for `layers` sublayers of one shape.
     pub fn new(gpu: &mut Gpu, shape: &MoeShape, layers: u32) -> Result<ExpertBuffers> {
+        Self::with_slices(gpu, shape, layers, 1)
+    }
+
+    /// Creates the buffers with room for `slices` partial sums per expert
+    /// output (a kernel generation with slices of the down-projection).
+    pub fn with_slices(
+        gpu: &mut Gpu,
+        shape: &MoeShape,
+        layers: u32,
+        slices: u32,
+    ) -> Result<ExpertBuffers> {
         let t = shape.tables();
         let e = shape.experts_shape();
         let items = u64::from(t.max_items());
@@ -177,7 +188,7 @@ impl ExpertBuffers {
             for words in [
                 n * u64::from(region_words),
                 items * u64::from(e.hidden),
-                items * u64::from(e.latent),
+                items * u64::from(e.latent) * u64::from(slices.max(1)),
                 n * u64::from(mask_region_words),
             ] {
                 made.push(gpu.create_buffer(words * 4)?);
@@ -449,16 +460,22 @@ impl MoeSublayer {
             )));
         };
         let es = s.experts_shape();
+        let groups = crate::choice_expert::router_groups(
+            ctx.kernels.expert,
+            es,
+            ctx.stage,
+            self.plan,
+            ctx.strict,
+        );
         let pipe = pipeline(
             gpu,
             kernels,
             &TrunkKey::Router(RouterKey {
                 experts: s.experts,
                 top_k: s.top_k,
+                down_z: groups.down_z,
             }),
         )?;
-        let up_key = self.up_key(ctx.stage, ctx.strict);
-        let down_key = self.down_key(ctx.stage, ctx.strict);
         let mut pc = [0u32; PC_WORDS];
         pc[1] = r.rl.0;
         pc[2] = r.rl.1;
@@ -467,8 +484,8 @@ impl MoeSublayer {
         pc[5] = (seg.offset / 4) as u32;
         pc[6] = es.record_words();
         pc[7] = s.routed_scale.to_bits();
-        pc[8] = up_key.x_groups();
-        pc[9] = down_key.x_groups();
+        pc[8] = groups.up;
+        pc[9] = groups.down;
         let buffers: [BufferId; BINDINGS - 1] =
             [ctx.work, eb.tables, ctx.params, ctx.params, ctx.params];
         let _ = ROUTER_LS;
@@ -485,28 +502,6 @@ impl MoeSublayer {
             count_source: counts.fixed(1),
         }));
         Ok(stages)
-    }
-
-    fn up_key(&self, stage: u32, strict: bool) -> KernelKey {
-        KernelKey::ExpertUp {
-            shape: self.shape.experts_shape(),
-            rows: stage,
-            local_size: self.plan.up_local_size,
-            group_rows: self.plan.up_group_rows,
-            stagger: self.plan.up_stagger,
-            ahead: self.plan.up_ahead,
-            strict,
-        }
-    }
-
-    fn down_key(&self, stage: u32, strict: bool) -> KernelKey {
-        KernelKey::ExpertDown {
-            shape: self.shape.experts_shape(),
-            rows: stage,
-            local_size: self.plan.down_local_size,
-            skip_zero: self.skip_zero,
-            strict,
-        }
     }
 
     /// The stages that run after the mixer of the block.
@@ -570,76 +565,53 @@ impl MoeSublayer {
             )));
         };
         let chunk = ctx.arena.buffer(seg.chunk);
-        let up_key = self.up_key(ctx.stage, ctx.strict);
-        let down_key = self.down_key(ctx.stage, ctx.strict);
-        let up = kernels.pipeline(gpu, &up_key)?;
-        let down = kernels.pipeline(gpu, &down_key)?;
-
         let items = ctx.stage * s.top_k;
-        let up_bytes = u64::from(es.w2_code_offset()) * 4;
-        let down_bytes = u64::from(es.record_words() - es.w2_code_offset()) * 4;
-        let mask_words = t.max_items() * es.mask_words();
-        stages.push(Stage::Fill {
-            buffer: eb.mask,
-            offset: u64::from(mb) * 4,
-            bytes: u64::from(mask_words) * 4,
-            value: 0,
-        });
         let source = counts.fixed(items);
-        let mut pc = [0u32; PC_WORDS];
-        pc[1] = tb + t.items();
-        pc[4] = r.rl.0 + s.experts;
-        pc[5] = r.rl.1;
-        pc[6] = 0;
-        pc[7] = mb;
-        stages.push(Stage::Indirect {
-            work: Work {
-                label: format!("{} experts up", self.name),
-                pipeline: up,
-                buffers: [chunk, ctx.work, eb.hidden, eb.mask, eb.tables],
-                pc,
-                x_groups: up_key.x_groups(),
-                max_units: items,
-                seconds_per_unit: ctx.cost.seconds(up_bytes),
-                weight_bytes_per_unit: 0,
-                barrier_before: true,
-                count_source: source,
-            },
-            args: eb.tables,
-            args_offset: u64::from(tb + t.up_args()) * 4,
-        });
-        let mut pc = [0u32; PC_WORDS];
-        pc[1] = tb + t.items();
-        pc[2] = 0;
-        pc[3] = 0;
-        pc[4] = mb;
-        pc[5] = mb + mask_words;
-        stages.push(Stage::Indirect {
-            work: Work {
-                label: format!("{} experts down", self.name),
-                pipeline: down,
-                buffers: [chunk, eb.hidden, eb.z, eb.mask, eb.tables],
-                pc,
-                x_groups: down_key.x_groups(),
-                max_units: items,
-                seconds_per_unit: ctx.cost.seconds(down_bytes),
-                weight_bytes_per_unit: 0,
-                barrier_before: true,
-                count_source: source,
-            },
-            args: eb.tables,
-            args_offset: u64::from(tb + t.down_args()) * 4,
-        });
-        // Weighted sum of the expert outputs and its norm, one dispatch.
-        let mix = pipeline(
+        let variant = ctx.kernels.expert;
+        stages.extend(crate::choice_expert::expert_stages(
             gpu,
             kernels,
-            &TrunkKey::MixNorm {
-                latent: s.latent,
-                top_k: s.top_k,
-                eps_bits: s.eps.to_bits(),
+            &crate::choice_expert::ExpertOperands {
+                label: &self.name,
+                variant,
+                shape: es,
+                stage: ctx.stage,
+                skip: self.skip_zero,
+                strict: ctx.strict,
+                plan: self.plan,
+                records: chunk,
+                x: (ctx.work, r.rl.0 + s.experts, r.rl.1),
+                eb,
+                tables: (tb, t),
+                mask_base: mb,
+                items_source: source,
+                cost: Some(ctx.cost),
             },
-        )?;
+        )?);
+        let slices = variant.slices(es);
+        // Weighted sum of the expert outputs and its norm, one dispatch.
+        let mix = if slices > 1 {
+            crate::choice_expert::pipeline_of(
+                gpu,
+                kernels,
+                &crate::choice_expert::mix_norm_slices_glsl(
+                    s.latent,
+                    s.top_k,
+                    s.eps.to_bits(),
+                    slices,
+                )?,
+            )?
+        } else {
+            pipeline(
+                gpu,
+                kernels,
+                &TrunkKey::MixNorm {
+                    latent: s.latent,
+                    top_k: s.top_k,
+                    eps_bits: s.eps.to_bits(),
+                },
+            )?
+        };
         let mut pc = [0u32; PC_WORDS];
         pc[1] = tb + t.mix();
         pc[2] = 0;
@@ -678,8 +650,20 @@ impl MoeSublayer {
         let (up, w2) = (self.mats.up, self.mats.shared_w2);
         let pu = ctx.arena.plan().placement(up.placement)?;
         let pw = ctx.arena.plan().placement(w2.placement)?;
+        // A tile variant of the products replaces the dual kernel by two
+        // tile products (`u = up . latent + shared`, the same sum).
         if let ([su], [sw]) = (pu.segments.as_slice(), pw.segments.as_slice())
             && up.plan == w2.plan
+            && [up, w2].iter().all(|m| {
+                crate::kernel_choice::variant_for_form(
+                    ctx.forms,
+                    m.format,
+                    m.cols,
+                    m.rows,
+                    m.plan,
+                    ctx.kernels.dense,
+                ) == crate::variant::dense::DenseVariant::Std
+            })
         {
             let key = TrunkKey::Dual(DualKey {
                 a: (up.format, up.cols),

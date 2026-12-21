@@ -9,6 +9,7 @@
 use crate::arena::Arena;
 use crate::device::{BINDINGS, BufferId, Gpu, PC_WORDS, PipelineId};
 use crate::error::{Error, Result};
+use crate::kernel_choice::StageKernels;
 use crate::kernelgen::{RowPlan, WeightFormat};
 use crate::kernels::{CostModel, Kernels};
 use crate::seq::{Stage, Work};
@@ -20,10 +21,166 @@ pub const MAX_STAGE: u32 = 8;
 pub const ROW_TABLE_BASE: u32 = 0;
 
 /// Builds (or fetches) the pipeline of a trunk kernel.
+///
+/// The stream read, the paired read, the expert mix, the router and the GDP
+/// state step run the kernels of the trunk searches ([`crate::variant3::gdp`],
+/// [`crate::variant4::small`]): the same bindings, push constants and order
+/// of operations as the kernels of their keys, with loops unrolled, values
+/// held in registers and the router's selections as subgroup maxima under a
+/// total order (the same bits; 2-7x faster on the target device). The state
+/// step keeps the state in shared memory at 2, 3 and 8 rows where the device
+/// has room for it. A shape those kernels do not take keeps the kernel of
+/// the key, as does [`Kernels::plain_trunk`].
 pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &TrunkKey) -> Result<PipelineId> {
+    if let TrunkKey::GdpState(k) = key
+        && !kernels.plain_trunk
+        && matches!(k.rows, 2 | 3 | 8)
+        && let Ok(src) = crate::variant3::gdp::state_kernel(
+            crate::variant3::gdp::StateV::Gen {
+                lds: true,
+                shuffle: false,
+            },
+            &moe_twin::trunk::GdpShape {
+                heads: k.heads,
+                key_dim: k.key_dim,
+                value_dim: k.value_dim,
+                steps: k.steps,
+                taps: 4,
+            },
+            f32::from_bits(k.eps_bits),
+            k.rows,
+        )
+    {
+        // The state in shared memory is chosen by the device's limit: its
+        // SPIR-V goes into the cache on every device, so a cache filled on a
+        // device with less shared memory serves one with more. Best effort.
+        let _ = kernels.compiler.spirv(&src.glsl);
+    }
+    if let Some(src) = (!kernels.plain_trunk)
+        .then(|| fast_trunk_kernel(gpu, key))
+        .flatten()
+    {
+        let spirv = kernels.compiler.spirv(&src.glsl)?;
+        return gpu.pipeline(&src.id, &spirv);
+    }
     let glsl = key.glsl()?;
     let spirv = kernels.compiler.spirv(&glsl)?;
+    // Products of a variant with subgroups of 32 lanes, where the device
+    // lets the pipeline choose (same bits; otherwise the driver's choice).
+    if let TrunkKey::Prod(p) = key
+        && matches!(
+            p.variant,
+            crate::variant::dense::DenseVariant::Tile { w32: true, .. }
+        )
+        && gpu
+            .subgroup_size_range()
+            .is_some_and(|(lo, hi)| lo <= 32 && 32 <= hi)
+    {
+        return gpu.pipeline_with_subgroup_size(&key.id(), &spirv, 32);
+    }
     gpu.pipeline(&key.id(), &spirv)
+}
+
+/// The faster kernel with the same bits for a key, if there is one.
+fn fast_trunk_kernel(gpu: &Gpu, key: &TrunkKey) -> Option<crate::variant::rig::KernelSrc> {
+    use crate::variant3::gdp::{ReadV, StateV, read_kernel, state_kernel, state_shared_bytes};
+    use crate::variant4::small::{Small, SmallShape, kernel};
+    let small = |kind, shape: SmallShape| kernel(kind, true, &shape).ok();
+    let none = SmallShape {
+        d: 0,
+        streams: 0,
+        latent: 0,
+        experts: 0,
+        top_k: 0,
+        eps: 0.0,
+    };
+    match *key {
+        TrunkKey::Read {
+            d,
+            streams,
+            eps_bits,
+        } => read_kernel(
+            ReadV::Pre { shuffle: false },
+            d,
+            streams,
+            f32::from_bits(eps_bits),
+        )
+        .ok(),
+        TrunkKey::ReadPair {
+            d,
+            streams,
+            eps_bits,
+        } => small(
+            Small::ReadPair,
+            SmallShape {
+                d,
+                streams,
+                eps: f32::from_bits(eps_bits),
+                ..none
+            },
+        ),
+        TrunkKey::MixNorm {
+            latent,
+            top_k,
+            eps_bits,
+        } => small(
+            Small::MixNorm,
+            SmallShape {
+                latent,
+                top_k,
+                eps: f32::from_bits(eps_bits),
+                ..none
+            },
+        ),
+        TrunkKey::Router(r) => {
+            let mut src = small(
+                Small::Router,
+                SmallShape {
+                    experts: r.experts,
+                    top_k: r.top_k,
+                    ..none
+                },
+            )?;
+            if r.down_z > 1 {
+                // The slices of a kernel generation with partial sums: the
+                // same count the standard router writes for that key.
+                let from = "T.t[tb + 6u] = 1u;";
+                if src.glsl.matches(from).count() != 1 {
+                    return None;
+                }
+                src.glsl = src
+                    .glsl
+                    .replace(from, &format!("T.t[tb + 6u] = {}u;", r.down_z));
+                src.id = format!("{}/z{}", src.id, r.down_z);
+            }
+            Some(src)
+        }
+        TrunkKey::GdpState(k) => {
+            let shape = moe_twin::trunk::GdpShape {
+                heads: k.heads,
+                key_dim: k.key_dim,
+                value_dim: k.value_dim,
+                steps: k.steps,
+                taps: 4,
+            };
+            let lds = StateV::Gen {
+                lds: true,
+                shuffle: false,
+            };
+            let v = if matches!(k.rows, 2 | 3 | 8)
+                && state_shared_bytes(lds, &shape) <= gpu.caps().max_shared_memory_size
+            {
+                lds
+            } else {
+                StateV::Gen {
+                    lds: false,
+                    shuffle: true,
+                }
+            };
+            state_kernel(v, &shape, f32::from_bits(k.eps_bits), k.rows).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Where the live unit count of a stage comes from.
@@ -295,6 +452,13 @@ pub struct TrunkCtx<'a> {
     pub stage: u32,
     /// `precise` accumulation in the products.
     pub strict: bool,
+    /// Kernel variants of the products at this row stage (see
+    /// [`crate::kernel_choice`]); [`StageKernels::STANDARD`] keeps the
+    /// standard kernels.
+    pub kernels: StageKernels,
+    /// Product variants by form at this row stage
+    /// ([`crate::kernel_choice::KernelTuning::dense_by_form`]).
+    pub forms: &'a [(String, crate::variant::dense::DenseVariant)],
 }
 
 /// A product with an epilogue, as one stage per arena segment.
@@ -343,14 +507,27 @@ pub fn prod_stages_from(
     counts: &mut CountSources,
 ) -> Result<Vec<Stage>> {
     let m = spec.matrix;
-    let key = TrunkKey::Prod(ProdKey {
+    let wanted = crate::kernel_choice::variant_for_form(
+        ctx.forms,
+        m.format,
+        m.cols,
+        m.rows,
+        m.plan,
+        match spec.epilogue {
+            Epilogue::GdpConv { .. } => ctx.kernels.gdp,
+            _ => ctx.kernels.dense,
+        },
+    );
+    let pk = ProdKey {
         format: m.format,
         cols: m.cols,
         rows: ctx.stage,
         plan: m.plan,
         strict: ctx.strict,
         epilogue: spec.epilogue,
-    });
+        variant: crate::kernel_choice::product_variant(wanted, m.format, m.plan),
+    };
+    let key = TrunkKey::Prod(pk);
     let pipeline = pipeline(gpu, kernels, &key)?;
     let p = ctx.arena.plan().placement(m.placement)?;
     let row_bytes = u64::from(m.format.row_words(m.cols)) * 4;
@@ -367,7 +544,7 @@ pub fn prod_stages_from(
             spec.label, m.cols
         )));
     }
-    let rows_per_unit = m.plan.rows_per_unit();
+    let rows_per_unit = pk.rows_per_unit();
     let unit_bytes = u64::from(rows_per_unit) * row_bytes;
     let mut stages = Vec::new();
     for (i, seg) in p.segments.iter().enumerate() {
@@ -395,7 +572,7 @@ pub fn prod_stages_from(
             pipeline,
             buffers,
             pc,
-            x_groups: m.plan.grid_width,
+            x_groups: key.x_groups(),
             max_units: n_units,
             seconds_per_unit: ctx.cost.seconds(unit_bytes),
             // Whole units would over-count the last, partial one; the owner

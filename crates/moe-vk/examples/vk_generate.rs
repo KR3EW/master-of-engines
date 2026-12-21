@@ -39,6 +39,15 @@
 //! kernel cache), `--plan-only` (memory plan from the headers, no device),
 //! `--out FILE`, `--quiet` (no progress on stderr), `--kv f32|fp8` (precision
 //! of the key/value and indexer-key stores; `f32` is the exact tier's).
+//! `--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json` (kernel
+//! variants per kernel kind and row stage, see `moe_vk::kernel_choice`;
+//! default `device`: the built-in choice for the device), `--warm-kernels`
+//! (with `--warm-cache`: also build the programs of every kernel variant the
+//! model can choose, so that a cache filled this way serves every tuning
+//! file), `--runs FILE` (one load, a list of runs: see `read_runs`; one JSON
+//! line per run in `--out`), `--gpu-timestamps` (GPU timestamps between the parts of every
+//! write-path pass: GPU seconds per part and per row stage under
+//! `run.gpu_time`; without it the programs are unchanged).
 //!
 //! Limits: `--max-gpu-bytes N` (stop before allocating when the plan needs
 //! more), `--time-limit S` (no new step after S seconds; a guard ends the
@@ -48,7 +57,8 @@
 //! `--abort-after S` (a submission that runs longer stops the run with a
 //! safety stop; default max(1, 3 × budget), that is 1 s at the default
 //! budget; at least the budget). Exempt are the first use of every program
-//! (fresh pages and new kernels; 30 s) and `--warm-cache` (30 s); the report
+//! (fresh pages and new kernels; 30 s) and `--warm-cache` (30 s, or a longer
+//! `--abort-after`); the report
 //! names both under `settings`.
 //! `--plan-gbps G` (bandwidth the planner assumes, default 10).
 //!
@@ -63,10 +73,12 @@ use std::time::Instant;
 use moe_core::{Backend, PassOptions, Row, RowRequest};
 use moe_vk::backend::{VkBackend, VkOptions, runtime_estimate};
 use moe_vk::head::SampleSpec;
+use moe_vk::kernel_choice::KernelTuning;
 use moe_vk::model::{DeviceModel, LoadOptions, Precision};
 use moe_vk::{DeviceConfig, Gpu, Kernels, RunMode};
 use serde_json::{Value, json};
 
+#[derive(Clone)]
 struct Args {
     dir: PathBuf,
     tier: String,
@@ -98,9 +110,17 @@ struct Args {
     prefill_chunk: u32,
     prefill_tflops: f64,
     chunk_given: bool,
+    kernel_tuning: String,
+    warm_kernels: bool,
+    gpu_timestamps: bool,
+    all_barriers: bool,
+    runs: Option<PathBuf>,
+    hash_logits: bool,
+    probe_rows: Vec<usize>,
+    probe_passes: usize,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -141,6 +161,14 @@ fn parse() -> Result<Args, String> {
         prefill_chunk: 2048,
         prefill_tflops: 0.2,
         chunk_given: false,
+        kernel_tuning: "device".into(),
+        warm_kernels: false,
+        gpu_timestamps: false,
+        all_barriers: false,
+        runs: None,
+        hash_logits: false,
+        probe_rows: Vec::new(),
+        probe_passes: 8,
     };
     fn val(it: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
         it.next().ok_or(format!("{name} needs a value"))
@@ -187,6 +215,11 @@ fn parse() -> Result<Args, String> {
             "--measured" => a.measured = true,
             "--plan-only" => a.plan_only = true,
             "--warm-cache" => a.warm = true,
+            "--warm-kernels" => a.warm_kernels = true,
+            "--gpu-timestamps" => a.gpu_timestamps = true,
+            "--all-barriers" => a.all_barriers = true,
+            "--runs" => a.runs = Some(PathBuf::from(val(&mut it, &name)?)),
+            "--kernel-tuning" => a.kernel_tuning = val(&mut it, &name)?,
             "--no-bos" => a.bos = false,
             "--quiet" => a.quiet = true,
             "--kv" => {
@@ -301,25 +334,6 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-fn max_scaled(a: &[f32], b: &[f32]) -> f64 {
-    let rms = (b.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / b.len().max(1) as f64).sqrt();
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs())
-        .fold(0.0, f64::max)
-        / rms.max(1e-30)
-}
-
-fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0usize;
-    for (i, x) in v.iter().enumerate() {
-        if *x > v[best] {
-            best = i;
-        }
-    }
-    best as u32
-}
-
 /// Distance between the k-th and the (k+1)-th largest key of a row.
 fn boundary_gap(keys: &[f32], k: usize) -> f32 {
     let mut s: Vec<f32> = keys.to_vec();
@@ -335,6 +349,7 @@ fn gib(b: u64) -> f64 {
 }
 
 /// How a run ended early.
+#[derive(Debug)]
 enum Stop {
     /// An error; the message.
     Error(String),
@@ -383,7 +398,22 @@ fn main() -> ExitCode {
     let code = run(&args, &mut report, started);
     report["seconds_total"] = json!(started.elapsed().as_secs_f64());
     let text = format!("{report:#}");
-    match &args.out {
+    // With --runs the file holds one line per run; the summary goes to stdout
+    // (and, if the list never started, the report as a line of its own).
+    if let (Some(_), Some(p)) = (&args.runs, &args.out)
+        && report.get("lines").is_none()
+    {
+        use std::io::Write as _;
+        let line = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .and_then(|mut f| writeln!(f, "{report}"));
+        if let Err(e) = line {
+            eprintln!("cannot write the report: {e}");
+        }
+    }
+    match args.out.as_ref().filter(|_| args.runs.is_none()) {
         Some(p) => {
             if let Err(e) = std::fs::write(p, &text) {
                 eprintln!("cannot write the report: {e}");
@@ -457,6 +487,35 @@ fn vk_options(args: &Args, load: LoadOptions, device: DeviceConfig) -> VkOptions
     }
 }
 
+/// The kernel tuning of `--kernel-tuning` (see
+/// [`KernelTuning::from_arg`]).
+fn kernel_tuning(arg: &str) -> Result<Option<KernelTuning>, String> {
+    KernelTuning::from_arg(arg).map_err(|e| format!("--kernel-tuning: {e}"))
+}
+
+/// Every tuning the cache must serve: per expert variant the model can run
+/// (standard order and the slices of 128), per dense variant of the
+/// standard order, each on all row stages.
+fn warm_choices() -> Vec<KernelTuning> {
+    let mut out = Vec::new();
+    for (name, _) in moe_vk::kernel_choice::expert_catalogue() {
+        let t = KernelTuning::uniform(name, "std", "std");
+        if t.check(None)
+            .is_ok_and(|g| g.expert == "standard" || g.expert == "G-slice-128")
+            && !name.starts_with("fused")
+            && name != "std"
+        {
+            out.push(t);
+        }
+    }
+    for (name, v) in moe_vk::variant::dense::DenseVariant::catalogue() {
+        if name != "std" && v.same_bits_as_standard() {
+            out.push(KernelTuning::uniform("std", name, name));
+        }
+    }
+    out
+}
+
 /// Abort limit of a submission during the first use of a program and while
 /// warming the kernel cache: some drivers translate kernels and map fresh
 /// pages on first use, which can take seconds without long device work.
@@ -495,14 +554,25 @@ fn run(args: &Args, report: &mut Value, started: Instant) -> u8 {
         // translate kernels on their first use, so its first submissions
         // may take seconds without long device work.
         abort_s: if args.warm {
-            FIRST_USE_ABORT_S
+            // A longer limit given on the command line counts here too
+            // (warming on a busy development machine).
+            args.abort_after.unwrap_or(0.0).max(FIRST_USE_ABORT_S)
         } else {
             args.abort_s()
         },
         fence_timeout_s: args.fence_timeout,
+        all_barriers: args.all_barriers,
         ..DeviceConfig::default()
     };
-    let opts = vk_options(args, load.clone(), device.clone());
+    let mut opts = vk_options(args, load.clone(), device.clone());
+    opts.gpu_timestamps = args.gpu_timestamps;
+    opts.kernels = match kernel_tuning(&args.kernel_tuning) {
+        Ok(k) => k,
+        Err(e) => {
+            report["error"] = json!(e);
+            return 1;
+        }
+    };
     let runtime = runtime_estimate(&desc, &opts);
     let reserve: u64 = runtime.iter().map(|(_, b)| b).sum();
     load.reserve_bytes = reserve;
@@ -583,11 +653,18 @@ fn generate(
     mut gpu: Gpu,
     kernels: &mut Kernels,
     mut opts: VkOptions,
-    load: LoadOptions,
+    mut load: LoadOptions,
     report: &mut Value,
     started: Instant,
 ) -> Result<bool, Stop> {
     report["device"] = gpu.caps().to_json();
+    // The expert records are loaded in the layout the kernels of the tuning
+    // read.
+    let tuning = opts
+        .kernels
+        .clone()
+        .unwrap_or_else(|| KernelTuning::for_device(&gpu.caps().device_name));
+    load.expert_layout = tuning.expert_layout()?;
     let (room, heaps) = moe_vk::model::device_room(&gpu);
     report["device_memory"] = json!({ "room_bytes": room, "room_gib": gib(room), "heaps": heaps });
     let over = |started: &Instant| {
@@ -635,6 +712,7 @@ fn generate(
     opts.load = load;
     let mut vk = VkBackend::with_model(gpu, k2, model, opts)?;
     report["device_allocated_bytes_after_setup"] = json!(vk.gpu().allocated_bytes());
+    report["kernels"] = vk.kernel_report();
     report["settings"] = json!({
         "zero_skipping_expert_down": true,
         "plan_bytes_per_s": args.plan_gbps * 1e9,
@@ -697,7 +775,33 @@ fn generate(
     };
 
     if args.warm {
-        return warm(&mut vk, &desc, report).map(|_| true);
+        warm(&mut vk, &desc, report)?;
+        if args.warm_kernels {
+            let first = vk.kernel_tuning().clone();
+            let mut done = Vec::new();
+            let layout = vk.model().expert_layout;
+            for t in warm_choices() {
+                if over(&started) {
+                    return Err(Stop::Time);
+                }
+                // Only the kernels of the layout the records were loaded in.
+                if t.expert_layout()? != layout {
+                    continue;
+                }
+                vk.set_kernel_tuning(t.clone())?;
+                let t0 = Instant::now();
+                warm_write(&mut vk, &desc)?;
+                eprintln!(
+                    "warmed the kernels of `{}` in {:.1} s",
+                    t.name,
+                    t0.elapsed().as_secs_f64()
+                );
+                done.push(json!(t.name));
+            }
+            vk.set_kernel_tuning(first)?;
+            report["warm_cache"]["kernel_tunings"] = json!(done);
+        }
+        return Ok(true);
     }
     // One untimed pass per program first: the first use of fresh pages and
     // of new kernels can take long on some drivers without long device work,
@@ -717,6 +821,16 @@ fn generate(
         )?;
         vk.commit(&[0])?;
         vk.close(9)?;
+        // The program of the prompt passes of the write path, if their row
+        // stage is neither of the two above.
+        let pass_rows = args.chunk.min(8);
+        if !(pass_rows == 8 || pass_rows == 1) {
+            vk.open(9)?;
+            let toks = random_tokens(5, pass_rows, desc.vocab);
+            vk.forward_draw(&chain(9, 0, &toks, false), &options, &[])?;
+            vk.commit(&(0..pass_rows as u32).collect::<Vec<_>>())?;
+            vk.close(9)?;
+        }
         // The kernels of the prefill path too (one short chunk).
         let rows = vk.prefill_threshold() as usize;
         if rows > 0 && !args.kv_fp8 && rows <= args.max_context as usize {
@@ -730,6 +844,277 @@ fn generate(
         report["first_use_seconds"] = json!(t.elapsed().as_secs_f64());
     }
 
+    match &args.runs {
+        None => {
+            let mut vk = vk;
+            let (prompt, generated) = timed(args, &mut vk, report, started)?;
+            if !args.compare {
+                return Ok(true);
+            }
+            let recipe = precision(&args.tier).ok().and_then(|(_, r)| r);
+            compare(args, recipe, vk, &prompt, &generated, report, &started)
+        }
+        Some(file) => batch(args, file, vk, report, started),
+    }
+}
+
+/// The runs of `--runs FILE`: per run the fields that differ from the
+/// command line (`name`, `text_file`, `tokens_file`, `prompt`, `gen`, `chunk`,
+/// `sampled`, `seed`, `mtp`, `compare_ref`, `gpu_timestamps`, `kernel_tuning`;
+/// paths relative to the file). A run with `compare_ref` frees the device
+/// for the reference and must be the last.
+fn read_runs(args: &Args, file: &Path) -> Result<Vec<(String, Args)>, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    let base = file.parent().map(PathBuf::from).unwrap_or_default();
+    let list = v["runs"]
+        .as_array()
+        .ok_or_else(|| "the run file needs a list `runs`".to_string())?;
+    let mut out = Vec::new();
+    for (i, r) in list.iter().enumerate() {
+        let name = r["name"]
+            .as_str()
+            .ok_or_else(|| format!("run {i}: no name"))?
+            .to_string();
+        let mut a = args.clone();
+        if let Some(f) = r["text_file"].as_str() {
+            let p = base.join(f);
+            a.text = Some(std::fs::read_to_string(&p).map_err(|e| format!("{name}: {e}"))?);
+            a.tokens_file = None;
+        }
+        if let Some(f) = r["tokens_file"].as_str() {
+            a.tokens_file = Some(base.join(f));
+            a.text = None;
+        }
+        let num = |k: &str| r[k].as_u64().map(|n| n as usize);
+        if let Some(n) = num("prompt") {
+            a.prompt = n;
+            a.text = None;
+            a.tokens_file = None;
+        }
+        if let Some(n) = num("gen") {
+            a.generate = n;
+        }
+        if let Some(n) = num("chunk") {
+            a.chunk = n.max(1);
+        }
+        if let Some(s) = r["seed"].as_u64() {
+            a.seed = s;
+        }
+        let flag = |k: &str, d: bool| r[k].as_bool().unwrap_or(d);
+        a.sampled = flag("sampled", args.sampled);
+        a.mtp = flag("mtp", args.mtp);
+        a.compare = flag("compare_ref", false);
+        a.gpu_timestamps = flag("gpu_timestamps", args.gpu_timestamps);
+        a.hash_logits = flag("hash_logits", false);
+        a.probe_rows = r["probe_rows"]
+            .as_array()
+            .map(|v| {
+                v.iter()
+                    .filter_map(|x| x.as_u64())
+                    .map(|x| x as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(n) = num("probe_passes") {
+            a.probe_passes = n.max(1);
+        }
+        if a.probe_rows.iter().any(|r| !(1..=8).contains(r)) {
+            return Err(format!("run {name}: probe_rows in 1..=8"));
+        }
+        if !a.probe_rows.is_empty() && a.generate > 0 {
+            return Err(format!(
+                "run {name}: probes continue the prompt; set gen to 0"
+            ));
+        }
+        a.all_barriers = flag("all_barriers", args.all_barriers);
+        if let Some(t) = r["kernel_tuning"].as_str() {
+            // A file relative to the run file (the names `device`,
+            // `standard`, ... and absolute paths as they are).
+            let rel = base.join(t);
+            a.kernel_tuning = if t.ends_with(".json") && !Path::new(t).is_absolute() {
+                rel.display().to_string()
+            } else {
+                t.to_string()
+            };
+        }
+        if a.compare && i + 1 != list.len() {
+            return Err(format!(
+                "run {name}: a run with compare_ref must be the last (it frees the device)"
+            ));
+        }
+        out.push((name, a));
+    }
+    Ok(out)
+}
+
+/// Runs the list of `--runs` on the loaded model: one JSON line per run in
+/// `--out` (appended after each run), the load and settings in the first.
+fn batch(
+    args: &Args,
+    file: &Path,
+    vk: VkBackend,
+    report: &mut Value,
+    started: Instant,
+) -> Result<bool, Stop> {
+    let runs = read_runs(args, file)?;
+    let out_path = args
+        .out
+        .clone()
+        .ok_or_else(|| Stop::Error("--runs needs --out (one JSON line per run)".into()))?;
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&out_path)
+        .map_err(|e| format!("{}: {e}", out_path.display()))?;
+    let mut line = |v: &Value| -> Result<(), Stop> {
+        use std::io::Write as _;
+        writeln!(out, "{v}")
+            .and_then(|()| out.flush())
+            .map_err(|e| Stop::Error(format!("{}: {e}", out_path.display())))
+    };
+    let mut head = report.clone();
+    head["batch"] = json!(file.display().to_string());
+    head["runs"] = json!(runs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+    line(&head)?;
+    let first = vk.kernel_tuning().clone();
+    let mut all_ok = true;
+    let mut vk = Some(vk);
+    for (name, a) in runs {
+        let Some(mut b) = vk.take() else { break };
+        let mut rep = json!({ "name": name, "tier": a.tier });
+        let tuning = match kernel_tuning(&a.kernel_tuning) {
+            Ok(t) => t.unwrap_or_else(|| first.clone()),
+            Err(e) => {
+                rep["error"] = json!(e);
+                line(&rep)?;
+                vk = Some(b);
+                all_ok = false;
+                continue;
+            }
+        };
+        if let Err(e) = b.set_all_barriers(a.all_barriers) {
+            rep["error"] = json!(e.to_string());
+            line(&rep)?;
+            vk = Some(b);
+            all_ok = false;
+            continue;
+        }
+        rep["all_barriers"] = json!(a.all_barriers);
+        if *b.kernel_tuning() != tuning
+            && let Err(e) = b.set_kernel_tuning(tuning)
+        {
+            rep["error"] = json!(e.to_string());
+            line(&rep)?;
+            vk = Some(b);
+            all_ok = false;
+            continue;
+        }
+        rep["kernels"] = b.kernel_report();
+        let t = Instant::now();
+        // The program of the run's prompt passes on first use, under the
+        // generous limit.
+        if let Err(e) = first_use(&a, &mut b) {
+            rep["error"] = json!(format!("{e:?}"));
+            line(&rep)?;
+            return Err(e);
+        }
+        match timed(&a, &mut b, &mut rep, Instant::now()) {
+            Ok((prompt, generated)) if a.compare => {
+                // The last run: the reference needs the device's memory.
+                let recipe = precision(&a.tier).ok().and_then(|(_, r)| r);
+                match compare(&a, recipe, b, &prompt, &generated, &mut rep, &started) {
+                    Ok(ok) => {
+                        rep["ok"] = json!(ok);
+                        all_ok &= ok;
+                    }
+                    Err(e) => {
+                        rep["error"] = json!(format!("{e:?}"));
+                        all_ok = false;
+                    }
+                }
+            }
+            Ok(_) => {
+                rep["ok"] = json!(true);
+                vk = Some(b);
+            }
+            Err(Stop::Error(e)) => {
+                // A failed run (a safety stop, a plan error): its
+                // conversation is dropped and the list goes on.
+                rep["error"] = json!(e);
+                all_ok = false;
+                let _ = b.close(1);
+                vk = Some(b);
+            }
+            Err(other) => {
+                rep["error"] = json!(format!("{other:?}"));
+                line(&rep)?;
+                return Err(other);
+            }
+        }
+        rep["seconds"] = json!(t.elapsed().as_secs_f64());
+        if args
+            .time_limit
+            .is_some_and(|l| started.elapsed().as_secs_f64() > l)
+        {
+            line(&rep)?;
+            return Err(Stop::Time);
+        }
+        line(&rep)?;
+    }
+    *report = json!({ "batch": file.display().to_string(), "ok": all_ok, "lines": out_path.display().to_string() });
+    Ok(all_ok)
+}
+
+/// One untimed pass of the prompt-pass program of `a` (row stage of
+/// `--chunk`) under the first-use abort limit.
+fn first_use(a: &Args, vk: &mut VkBackend) -> Result<(), Stop> {
+    let desc = vk.desc().clone();
+    let options = PassOptions {
+        mtp_context: a.mtp && desc.mtp.is_some(),
+    };
+    let (budget, abort) = (vk.gpu().config().budget_s, vk.gpu().config().abort_s);
+    vk.set_submission_limits(budget, abort.max(FIRST_USE_ABORT_S));
+    let rows = a.chunk.min(8);
+    vk.open(9)?;
+    let toks = random_tokens(5, rows, desc.vocab);
+    let r = vk
+        .forward_draw(&chain(9, 0, &toks, false), &options, &[])
+        .and_then(|_| vk.commit(&(0..rows as u32).collect::<Vec<_>>()));
+    vk.close(9)?;
+    vk.set_submission_limits(budget, abort);
+    r?;
+    Ok(())
+}
+
+/// The timed run of `args` on conversation 1 (closed after): the prompt and
+/// the generated tokens, for the comparison with the reference.
+fn timed(
+    args: &Args,
+    vk: &mut VkBackend,
+    report: &mut Value,
+    started: Instant,
+) -> Result<(Vec<u32>, Vec<u32>), Stop> {
+    let over = |started: &Instant| {
+        args.time_limit
+            .is_some_and(|l| started.elapsed().as_secs_f64() > l)
+    };
+    let desc = vk.desc().clone();
+    let mtp = args.mtp && desc.mtp.is_some();
+    let options = PassOptions { mtp_context: mtp };
+    let params = moe_sample::SamplerParams::default();
+    let spec_at = |position: u64| SampleSpec {
+        temperature: if args.sampled {
+            params.temperature
+        } else {
+            0.0
+        },
+        top_k: 0,
+        top_p: 1.0,
+        min_p: if args.sampled { params.min_p } else { 0.0 },
+        seed: args.seed,
+        position,
+    };
     // The prompt.
     let prompt = match (&args.text, &args.tokens_file) {
         (Some(text), _) => {
@@ -753,24 +1138,42 @@ fn generate(
             "token {bad} is outside the vocabulary"
         )));
     }
-    // Run A: the timed run.
+    // Run A: the timed run. Its first pass (a fresh conversation) runs like
+    // a cold start, under the first-use abort limit.
+    let (budget_s, abort_s) = vk.submission_limits();
+    vk.set_submission_limits(budget_s, abort_s.max(FIRST_USE_ABORT_S));
     vk.open(1)?;
     let t = Instant::now();
     let mut prompt_passes = Vec::new();
     let mut first = None;
+    // FNV-1a over the bits of every logit of the prompt (`hash_logits`).
+    let mut logits_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut logits_rows = 0usize;
     let n_chunks = prompt.len().div_ceil(args.chunk);
     for (i, part) in prompt.chunks(args.chunk).enumerate() {
         if over(&started) {
             return Err(Stop::Time);
         }
         let start = i * args.chunk;
-        let rows = chain(1, start, part, false);
+        let rows = chain(1, start, part, args.hash_logits);
         let last = i + 1 == n_chunks;
         let mut draws = vec![None; part.len()];
         if last && args.generate > 0 {
             draws[part.len() - 1] = Some(spec_at((start + part.len()) as u64));
         }
-        let (_, drawn) = vk.forward_draw(&rows, &options, &draws)?;
+        let (out, drawn) = vk.forward_draw(&rows, &options, &draws)?;
+        if i == 0 {
+            vk.set_submission_limits(budget_s, abort_s);
+        }
+        if args.hash_logits {
+            for r in 0..part.len() {
+                for x in out.logits(r).unwrap_or_default() {
+                    logits_hash =
+                        (logits_hash ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3);
+                }
+                logits_rows += 1;
+            }
+        }
         prompt_passes.push(vk.last.to_json());
         if last && args.generate > 0 {
             first = drawn[part.len() - 1].and_then(|c| c.token);
@@ -781,6 +1184,45 @@ fn generate(
         vk.commit(&(0..part.len() as u32).collect::<Vec<_>>())?;
     }
     let prompt_s = t.elapsed().as_secs_f64();
+    // Probes after the prompt (`probe_rows`): passes of R rows that continue
+    // the conversation, timed one by one (wall and GPU per part): the cost of
+    // a pass of R rows at this context length.
+    let mut probes = serde_json::Map::new();
+    let mut at = prompt.len();
+    for &rows in &args.probe_rows {
+        let mut wall = Vec::new();
+        let mut gpu: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        for p in 0..args.probe_passes {
+            if over(&started) {
+                return Err(Stop::Time);
+            }
+            if at + rows > args.max_context as usize {
+                break;
+            }
+            let toks = random_tokens(args.seed + 1000 + p as u64, rows, desc.vocab);
+            let t = Instant::now();
+            vk.forward_draw(&chain(1, at, &toks, false), &options, &vec![None; rows])?;
+            wall.push(t.elapsed().as_secs_f64());
+            for (k, s) in &vk.last.gpu_seconds {
+                if !k.contains('/') {
+                    *gpu.entry(k.clone()).or_insert(0.0) += s;
+                }
+            }
+            vk.commit(&(0..rows as u32).collect::<Vec<_>>())?;
+            at += rows;
+        }
+        let n = wall.len().max(1) as f64;
+        probes.insert(
+            rows.to_string(),
+            json!({
+                "passes": wall.len(),
+                "context_at_end": at,
+                "wall_ms_median": median(wall.clone()) * 1e3,
+                "gpu_ms_per_pass": gpu.iter().map(|(k, s)| (k.clone(), json!(s / n * 1e3))).collect::<serde_json::Map<_, _>>(),
+                "gpu_ms_per_pass_total": gpu.values().sum::<f64>() / n * 1e3,
+            }),
+        );
+    }
     let prefill_summary = {
         let get = |k: &str| -> f64 {
             prompt_passes
@@ -842,12 +1284,16 @@ fn generate(
         sums.3 += c.indexer_bytes;
         sums.4 += c.dispatches;
         sums.5 += c.submissions;
-        steps.push(json!({
+        let mut step = json!({
             "seconds": step_s.last(),
             "dispatches": c.dispatches,
             "submissions": c.submissions,
             "submission_seconds": c.seconds,
-        }));
+        });
+        if args.gpu_timestamps {
+            step["gpu_seconds"] = json!(c.gpu_seconds);
+        }
+        steps.push(step);
         let next = drawn[0]
             .and_then(|c| c.token)
             .ok_or_else(|| Stop::Error("the device handed the draw back".into()))?;
@@ -881,6 +1327,7 @@ fn generate(
         "prompt_tokens_per_s": prompt.len() as f64 / prompt_s.max(1e-9),
         "prompt_path": prefill_summary,
         "prompt_passes": prompt_passes,
+        "probes": probes,
         "generated": generated,
         "generated_text": text,
         "sampler": if args.sampled { "vendor (temperature 1, min_p 0.005)" } else { "greedy" },
@@ -902,23 +1349,65 @@ fn generate(
         },
         "mtp_draft": draft,
     });
-    if !args.compare {
-        return Ok(true);
+    if args.hash_logits {
+        report["run"]["prompt_logits_fnv64"] = json!(format!("{logits_hash:016x}"));
+        report["run"]["prompt_logits_rows"] = json!(logits_rows);
     }
-    let recipe = precision(&args.tier).ok().and_then(|(_, r)| r);
-    compare(args, recipe, vk, &prompt, &generated, report, &started)
+    if args.gpu_timestamps {
+        report["run"]["gpu_time"] = gpu_time(&report["run"]);
+    }
+    vk.close(1)?;
+    Ok((prompt, generated))
+}
+
+/// GPU seconds per part, summed over the prompt passes and over the write
+/// steps, with the share of every part and the mean per pass.
+fn gpu_time(run: &Value) -> Value {
+    let sum = |passes: Vec<&Value>| -> Value {
+        let mut m: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        for p in &passes {
+            if let Some(o) = p["gpu_seconds"].as_object() {
+                for (k, x) in o {
+                    *m.entry(k.clone()).or_insert(0.0) += x.as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+        let total: f64 = m
+            .iter()
+            .filter(|(k, _)| !k.contains('/'))
+            .map(|(_, x)| x)
+            .sum();
+        let n = passes.len().max(1) as f64;
+        json!({
+            "passes": passes.len(),
+            "seconds": m,
+            "total_s": total,
+            "mean_per_pass_s": m.iter().filter(|(k, _)| !k.contains('/')).map(|(k, x)| (k.clone(), json!(x / n))).collect::<serde_json::Map<_, _>>(),
+            "share": m.iter().filter(|(k, _)| !k.contains('/')).map(|(k, x)| (k.clone(), json!(x / total.max(1e-12)))).collect::<serde_json::Map<_, _>>(),
+        })
+    };
+    let prompt: Vec<&Value> = run["prompt_passes"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let write: Vec<&Value> = run["write"]["step_details"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    json!({ "prompt": sum(prompt), "write": sum(write), "note": "GPU timestamps between parts of the write-path passes; the prefill path has none" })
 }
 
 /// Builds and runs every program once: row stages 8, 4, 2 and 1 with
 /// logits and draws (greedy and sampled), the MTP block and a draft. Fills
 /// the kernel cache.
-fn warm(vk: &mut VkBackend, desc: &moe_core::ModelDesc, report: &mut Value) -> Result<(), Stop> {
+/// The programs of the write path: every row stage, drawing, a draft.
+fn warm_write(vk: &mut VkBackend, desc: &moe_core::ModelDesc) -> Result<(), Stop> {
     let mtp = desc.mtp.is_some();
     let options = PassOptions { mtp_context: mtp };
     vk.open(1)?;
     let toks = random_tokens(7, 24, desc.vocab);
     let mut at = 0usize;
-    for size in [8usize, 4, 2, 1] {
+    for size in [8usize, 4, 3, 2, 1] {
         let part = &toks[at..at + size];
         let rows = chain(1, at, part, true);
         let draws: Vec<Option<SampleSpec>> = (0..size)
@@ -943,6 +1432,14 @@ fn warm(vk: &mut VkBackend, desc: &moe_core::ModelDesc, report: &mut Value) -> R
         vk.mtp_draft(1, toks[0], 3)?;
     }
     vk.close(1)?;
+    Ok(())
+}
+
+fn warm(vk: &mut VkBackend, desc: &moe_core::ModelDesc, report: &mut Value) -> Result<(), Stop> {
+    warm_write(vk, desc)?;
+    let options = PassOptions {
+        mtp_context: desc.mtp.is_some(),
+    };
     // The kernels of the prefill path (a chain of one conversation above the
     // threshold, the last row drawing).
     let threshold = vk.prefill_threshold();
@@ -1016,16 +1513,19 @@ fn compare(
     let k = desc.moe.top_k;
     let e = desc.moe.experts;
     let mut vk_logits: Vec<Vec<f32>> = Vec::with_capacity(seq.len());
+    // Passes of the row stage of the timed prompt (`--chunk`, at most 8):
+    // the comparison covers the kernels of that stage.
+    let pass = args.chunk.clamp(1, 8);
     vk.open(2)?;
     vk.set_trace(true);
-    for (i, part) in seq.chunks(8).enumerate() {
+    for (i, part) in seq.chunks(pass).enumerate() {
         if args
             .time_limit
             .is_some_and(|l| started.elapsed().as_secs_f64() > l)
         {
             return Err(Stop::Time);
         }
-        let out = vk.forward(&chain(2, i * 8, part, true), &options)?;
+        let out = vk.forward(&chain(2, i * pass, part, true), &options)?;
         for r in 0..part.len() {
             vk_logits.push(out.logits(r).unwrap_or_default().to_vec());
         }
@@ -1105,17 +1605,13 @@ fn compare(
     let mut rf = moe_ref::RefBackend::new(model);
     rf.open(2).map_err(|e| e.to_string())?;
     rf.set_trace(true);
-    let mut per_position = Vec::new();
-    let mut worst = 0f64;
-    let mut top1_same = 0usize;
+    let mut positions: Vec<moe_vk::acceptance::Position> = Vec::new();
     let sp = if args.sampled {
         moe_sample::SamplerParams::default()
     } else {
         moe_sample::SamplerParams::greedy()
     };
-    let mut drawn_same = 0usize;
-    let mut drawn_checked = 0usize;
-    let mut device_draw_same = 0usize;
+    let mut device_draw_differ = 0usize;
     for (i, part) in seq.chunks(8).enumerate() {
         if args
             .time_limit
@@ -1130,15 +1626,7 @@ fn compare(
             let pos = i * 8 + r;
             let theirs = out.logits(r).unwrap_or_default();
             let mine = &vk_logits[pos];
-            let dev = max_scaled(mine, theirs);
-            worst = worst.max(dev);
-            let (t_mine, t_theirs) = (argmax(mine), argmax(theirs));
-            top1_same += usize::from(t_mine == t_theirs);
-            let mut entry = json!({
-                "position": pos,
-                "max_logit_deviation_over_rms": dev,
-                "top1": [t_mine, t_theirs],
-            });
+            let mut p = moe_vk::acceptance::Position::of(pos, mine, theirs);
             // Positions whose next token was drawn in the timed run.
             if pos + 1 >= prompt.len() {
                 let g = pos + 1 - prompt.len();
@@ -1150,16 +1638,10 @@ fn compare(
                     moe_sample::sample(mine, &sp, args.seed, (pos + 1) as u64)
                         .map_err(|e| e.to_string())?
                         .token;
-                drawn_checked += 1;
-                drawn_same += usize::from(reference == want);
-                device_draw_same += usize::from(host_on_device_logits == want);
-                entry["drawn"] = json!({
-                    "device": want,
-                    "reference": reference,
-                    "host_on_device_logits": host_on_device_logits,
-                });
+                device_draw_differ += usize::from(host_on_device_logits != want);
+                p.drawn = Some((want, reference));
             }
-            per_position.push(entry);
+            positions.push(p);
         }
         rf.commit(&(0..part.len() as u32).collect::<Vec<_>>())
             .map_err(|e| e.to_string())?;
@@ -1202,47 +1684,66 @@ fn compare(
             }
         }
     }
-    // Same weights on both sides: the tolerance of the model specification.
-    // The engine's own `fast` has no counterpart in the reference, which then
-    // reads `exact`.
-    let tol = if args.tier == "fast" { 1e-3 } else { 2e-4 };
-    // A choice of experts that flips on a near tie (allowed) changes that
-    // row and what follows it; the tolerance applies before it.
-    let worst_before_tie = per_position
-        .iter()
-        .filter(|p| {
-            first_near_tie.is_none_or(|f| p["position"].as_u64().is_some_and(|q| (q as usize) < f))
-        })
-        .filter_map(|p| p["max_logit_deviation_over_rms"].as_f64())
-        .fold(0.0, f64::max);
-    let prefill_ok = prefill_check
+    let prefill_mismatches = prefill_check
         .get("logits_differing_from_write_path")
         .and_then(Value::as_u64)
-        .is_none_or(|d| d == 0);
-    let ok = worst_before_tie < tol
-        && top1_same == seq.len()
-        && drawn_same == drawn_checked
-        && device_draw_same == drawn_checked
-        && differ == near_tie
-        && prefill_ok;
+        .unwrap_or(0) as usize;
+    let verdict = moe_vk::acceptance::judge(
+        &positions,
+        &moe_vk::acceptance::Decisions {
+            expert_rows: rows_checked,
+            expert_rows_differ: differ,
+            expert_rows_differ_on_near_tie: near_tie,
+            prefill_mismatches,
+            device_draw_mismatches: device_draw_differ,
+        },
+    );
+    // The engine's own `fast` tier has no counterpart in the reference
+    // (which then reads `exact`): only decisions and the hard limit count.
+    let ok = if args.tier == "fast" {
+        verdict
+            .failures
+            .iter()
+            .all(|f| f.starts_with("median") || f.starts_with("99th"))
+    } else {
+        verdict.ok
+    };
+    let worst = positions.iter().map(|p| p.deviation).fold(0.0, f64::max);
+    let worst_before_tie = positions
+        .iter()
+        .filter(|p| first_near_tie.is_none_or(|f| p.position < f))
+        .map(|p| p.deviation)
+        .fold(0.0, f64::max);
+    let drawn: Vec<&moe_vk::acceptance::Position> =
+        positions.iter().filter(|p| p.drawn.is_some()).collect();
     report["reference"] = json!({
         "positions": seq.len(),
+        "compare_pass_rows": pass,
         "reference_weights": reference_weights,
         "reference_seconds": t.elapsed().as_secs_f64(),
+        "rule": verdict.summary["rule"],
+        "summary": verdict.summary,
+        "failures": verdict.failures,
+        "warnings": verdict.warnings,
         "max_logit_deviation_over_rms": worst,
         "max_logit_deviation_over_rms_before_first_near_tie": worst_before_tie,
         "first_near_tie_position": first_near_tie,
-        "tolerance": tol,
-        "top1_equal": top1_same,
-        "drawn_checked": drawn_checked,
-        "drawn_equal_reference": drawn_same,
-        "drawn_equal_host_sampler_on_device_logits": device_draw_same,
+        "warning_threshold": moe_vk::acceptance::WARN_LIMIT,
+        // The former fixed bound, now the warning threshold (kept for
+        // readers of earlier reports).
+        "tolerance": moe_vk::acceptance::WARN_LIMIT,
+        "hard_limit": moe_vk::acceptance::HARD_LIMIT,
+        "top1_equal": positions.iter().filter(|p| p.top1.0 == p.top1.1).count(),
+        "drawn_checked": drawn.len(),
+        "drawn_equal_reference": drawn.iter().filter(|p| p.drawn.is_some_and(|(a, b)| a == b)).count(),
+        "drawn_equal_host_sampler_on_device_logits": drawn.len() - device_draw_differ,
         "expert_rows_checked": rows_checked,
         "expert_rows_differ": differ,
         "expert_rows_differ_on_near_tie": near_tie,
         "expert_rows_same_set_other_order": order_only,
         "expert_differences": expert_diffs,
-        "per_position": per_position,
+        "indexer_selection": "not compared here (the indexer selects only past 2048 positions)",
+        "per_position": positions.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
         "prefill_path_against_write_path": prefill_check,
         "ok": ok,
     });

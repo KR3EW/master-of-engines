@@ -219,6 +219,8 @@ impl Trunk {
                     state: pool.as_ref().map_or(params.buffer, |p| p.buffer),
                     stage: opts.stage,
                     strict: opts.strict,
+                    kernels: crate::kernel_choice::StageKernels::STANDARD,
+                    forms: &[],
                 };
                 let mut counts = CountSources::new();
                 let mut stages = Vec::new();

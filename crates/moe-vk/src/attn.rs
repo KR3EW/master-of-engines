@@ -1124,9 +1124,9 @@ impl AttnOp {
         if st.key_dim != s.head_dim || st.idx_dim != s.idx_dim || st.max_rows < spec.stage {
             return Err(Error::Range("attention: store shape does not match".into()));
         }
-        if !matches!(spec.stage, 1 | 2 | 4 | 8) {
+        if !matches!(spec.stage, 1 | 2 | 3 | 4 | 8) {
             return Err(Error::Plan(format!(
-                "row stage {} is not 1, 2, 4 or 8",
+                "row stage {} is not 1, 2, 3, 4 or 8",
                 spec.stage
             )));
         }
@@ -1213,7 +1213,7 @@ impl AttnOp {
         let cost = self.cost;
         let nbuf = store.buffers();
         let ppb = store.shape().pages_per_buffer;
-        if stage > spec.stage || !matches!(stage, 1 | 2 | 4 | 8) {
+        if stage > spec.stage || !matches!(stage, 1 | 2 | 3 | 4 | 8) {
             return Err(Error::Plan(format!(
                 "attention: row stage {stage} above the stage {} of the buffers",
                 spec.stage

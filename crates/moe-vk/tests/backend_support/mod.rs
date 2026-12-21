@@ -399,7 +399,30 @@ pub fn backend(
     test: &str,
     opts: moe_vk::backend::VkOptions,
 ) -> Option<moe_vk::backend::VkBackend> {
+    backend_with(checkpoint, test, opts, false)
+}
+
+/// [`backend`], with the trunk's small kernels built from their keys when
+/// `plain_trunk` is set (`moe_vk::Kernels::plain_trunk`).
+#[allow(dead_code)]
+pub fn backend_with(
+    checkpoint: Checkpoint,
+    test: &str,
+    opts: moe_vk::backend::VkOptions,
+    plain_trunk: bool,
+) -> Option<moe_vk::backend::VkBackend> {
     let dir = checkpoint.dir()?;
+    // `MOE_VK_KERNEL_TUNING` runs a test with other kernel variants
+    // (`standard`, `radeon-8060s`, a tuning file); tests that choose their
+    // own keep theirs.
+    let mut opts = opts;
+    if opts.kernels.is_none()
+        && let Some(arg) = std::env::var_os("MOE_VK_KERNEL_TUNING").filter(|v| !v.is_empty())
+    {
+        let arg = arg.to_string_lossy().into_owned();
+        opts.kernels = moe_vk::kernel_choice::KernelTuning::from_arg(&arg)
+            .unwrap_or_else(|e| panic!("MOE_VK_KERNEL_TUNING: {e}"));
+    }
     let gpu = match moe_vk::Gpu::new(test_device(&opts.device)) {
         Ok(g) => g,
         Err(e) => {
@@ -413,12 +436,20 @@ pub fn backend(
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("moe-vk-test-cache"));
     let mut kernels = moe_vk::Kernels::new(Some(cache));
+    kernels.plain_trunk = plain_trunk;
     if !kernels.compiler.glslc_available() && given.is_none() {
         eprintln!("SKIP {test}: no `glslc` (install shaderc) and no MOE_VK_CACHE_DIR");
         return None;
     }
     let mut gpu = gpu;
-    let model = moe_vk::model::DeviceModel::load(&mut gpu, &mut kernels, &dir, &opts.load)
+    let mut load = opts.load.clone();
+    load.expert_layout = opts
+        .kernels
+        .clone()
+        .unwrap_or_else(|| moe_vk::kernel_choice::KernelTuning::for_device(&gpu.caps().device_name))
+        .expert_layout()
+        .unwrap_or_else(|e| panic!("kernel tuning: {e}"));
+    let model = moe_vk::model::DeviceModel::load(&mut gpu, &mut kernels, &dir, &load)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     Some(
         moe_vk::backend::VkBackend::with_model(gpu, kernels, model, opts)
