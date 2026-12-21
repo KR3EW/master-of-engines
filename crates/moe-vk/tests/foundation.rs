@@ -165,6 +165,80 @@ fn a_long_sequence_is_split_and_still_correct() {
     arena.free(&mut gpu);
 }
 
+/// An upper bound of the abort limit holds for the limit the device is opened
+/// with and against every later raise (an upload, a first use), and a
+/// submission that takes longer than it stops the run. The environment may
+/// hold a bound of its own (`MOE_VK_MAX_ABORT_S`, on a shared device); the
+/// smaller one counts.
+#[test]
+fn the_bound_of_the_abort_limit_holds_against_later_raises() {
+    let test = "the_bound_of_the_abort_limit_holds_against_later_raises";
+    let config = |bound: f64| DeviceConfig {
+        max_abort_s: Some(bound),
+        ..DeviceConfig::for_test(common::SMALL_SHAPES_MIN_BUFFER_BYTES)
+    };
+    let mut gpu = match Gpu::new(config(0.2)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP {test}: no usable Vulkan device ({e})");
+            return;
+        }
+    };
+    let bound = gpu.abort_bound().seconds().expect("a bound");
+    assert!(bound <= 0.2, "{bound}");
+    // Opened with the default limit (or a limit raised for the tests): under the bound.
+    assert_eq!(gpu.config().abort_s, bound);
+    let budget = gpu.config().budget_s;
+    // A raise is lowered to the bound, a limit below it stays, and a raise
+    // after that is lowered again.
+    gpu.set_limits(budget, 30.0);
+    assert_eq!(gpu.config().abort_s, bound);
+    gpu.set_limits(budget, 0.5 * bound);
+    assert_eq!(gpu.config().abort_s, 0.5 * bound);
+    gpu.set_limits(budget, f64::INFINITY);
+    assert_eq!(gpu.config().abort_s, bound);
+    assert_eq!(gpu.config().budget_s, budget, "the budget is not bounded");
+    // Work within the bound runs.
+    let buffer = gpu.create_buffer(64).unwrap();
+    let fill = vec![vec![moe_vk::device::Cmd::Fill {
+        buffer,
+        offset: 0,
+        bytes: 64,
+        value: 5,
+    }]];
+    if common::timings_count(&gpu) {
+        gpu.run_once(&fill).unwrap();
+        assert_eq!(gpu.read_u32(buffer, 0, 1).unwrap(), vec![5]);
+    }
+    drop(gpu);
+    // A bound no submission can keep: the run stops although the limit was
+    // raised to half a minute afterwards.
+    let mut gpu = Gpu::new(config(1e-9)).unwrap();
+    gpu.set_limits(budget, 30.0);
+    let buffer = gpu.create_buffer(64).unwrap();
+    let fill = vec![vec![moe_vk::device::Cmd::Fill {
+        buffer,
+        offset: 0,
+        bytes: 64,
+        value: 5,
+    }]];
+    match gpu.run_once(&fill).unwrap_err() {
+        moe_vk::Error::SafetyStop { limit, .. } => assert!(limit <= 1e-9, "{limit}"),
+        other => panic!("unexpected error: {other}"),
+    }
+    // Without a bound of its own a device has the bound of the environment, or none.
+    let gpu = Gpu::new(DeviceConfig::for_test(
+        common::SMALL_SHAPES_MIN_BUFFER_BYTES,
+    ))
+    .unwrap();
+    match gpu.abort_bound().seconds() {
+        Some(env) => assert!(gpu.config().abort_s <= env),
+        None => {
+            assert!(std::env::var_os(moe_vk::device::MAX_ABORT_ENV).is_none_or(|v| v.is_empty()))
+        }
+    }
+}
+
 #[test]
 fn kernels_are_cached_by_key() {
     let Some((mut gpu, mut kernels)) = common::gpu("kernel cache") else {

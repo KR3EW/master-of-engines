@@ -85,6 +85,10 @@ pub struct DeviceConfig {
     /// ([`CacheWalk`]) instead of for computing. `None` by default, and never
     /// taken from the environment: only a tool made for the walk sets it.
     pub cache_walk: Option<WalkDevice>,
+    /// Upper bound of the abort limit, in seconds ([`AbortBound`]): together
+    /// with the bound of the environment ([`MAX_ABORT_ENV`]) the smaller one
+    /// holds. `None` (the default): only the environment's.
+    pub max_abort_s: Option<f64>,
 }
 
 impl Default for DeviceConfig {
@@ -105,6 +109,7 @@ impl Default for DeviceConfig {
             submission_guard: std::env::var(SUBMISSION_GUARD_ENV).map_or(true, |v| v.trim() != "0"),
             cooperative: false,
             cache_walk: None,
+            max_abort_s: None,
         }
     }
 }
@@ -122,6 +127,73 @@ pub const MIN_BUFFER_BYTES: u64 = 256 << 20;
 /// submission takes far longer than on a GPU). Only
 /// [`DeviceConfig::for_test`] reads it; the engine and its tools never do.
 pub const TEST_ABORT_ENV: &str = "MOE_VK_TEST_ABORT_S";
+
+/// Environment variable with an upper bound, in seconds, of the abort limit
+/// per submission: for a shared device whose owner allows only short
+/// submissions. Every [`Gpu::new`] reads it ([`AbortBound`]). A value that is
+/// not a positive number of seconds is an error, not "no bound".
+pub const MAX_ABORT_ENV: &str = "MOE_VK_MAX_ABORT_S";
+
+/// An upper bound of the abort limit per submission of a device.
+///
+/// The bound only ever tightens: an abort limit above it is lowered to it,
+/// one below it stays as it is, and nothing raises a limit. It holds for the
+/// limit a device is opened with and for every later change
+/// ([`Gpu::set_limits`]), also for the changes that raise the limit on
+/// purpose for a while (the upload of a model, the first use of the
+/// kernels): under a bound such a submission ends with a safety stop when it
+/// takes longer. The soft budget, the planning target, is not changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbortBound(Option<f64>);
+
+impl AbortBound {
+    /// No bound.
+    pub const NONE: AbortBound = AbortBound(None);
+
+    /// The bound of a value of [`MAX_ABORT_ENV`] (`None`: the variable is not
+    /// set, or empty).
+    pub fn parse(value: Option<&str>) -> Result<AbortBound> {
+        let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(AbortBound::NONE);
+        };
+        match text.parse::<f64>() {
+            Ok(s) if s.is_finite() && s > 0.0 => Ok(AbortBound(Some(s))),
+            _ => Err(Error::Plan(format!(
+                "{MAX_ABORT_ENV}={text:?} is not a positive number of seconds; the bound of the abort limit must be clear"
+            ))),
+        }
+    }
+
+    /// The bound of the environment.
+    pub fn from_env() -> Result<AbortBound> {
+        match std::env::var(MAX_ABORT_ENV) {
+            Ok(v) => Self::parse(Some(&v)),
+            Err(std::env::VarError::NotPresent) => Ok(AbortBound::NONE),
+            Err(e) => Err(Error::Plan(format!("{MAX_ABORT_ENV}: {e}"))),
+        }
+    }
+
+    /// This bound and `seconds` (if any and a positive number): the smaller.
+    pub fn and(self, seconds: Option<f64>) -> AbortBound {
+        match (self.0, seconds.filter(|s| s.is_finite() && *s > 0.0)) {
+            (Some(a), Some(b)) => AbortBound(Some(a.min(b))),
+            (a, b) => AbortBound(a.or(b)),
+        }
+    }
+
+    /// The bound in seconds, if there is one.
+    pub fn seconds(self) -> Option<f64> {
+        self.0
+    }
+
+    /// `abort_s` under the bound: never above it, never raised.
+    pub fn apply(self, abort_s: f64) -> f64 {
+        match self.0 {
+            Some(bound) if abort_s.is_nan() || abort_s > bound => bound,
+            _ => abort_s,
+        }
+    }
+}
 
 impl DeviceConfig {
     /// The configuration of a device test: the default, with
@@ -1038,6 +1110,8 @@ pub struct Gpu {
     ts_pool: Option<(vk::QueryPool, u32)>,
     /// The walk over a kernel cache this device was opened for, if any.
     cache_walk: Option<CacheWalk>,
+    /// Upper bound of the abort limit, for every change of it.
+    abort_bound: AbortBound,
     /// Counters over everything this device ran.
     pub counters: Counters,
 }
@@ -1068,6 +1142,12 @@ fn guard_word(submission: usize, which: u64) -> u64 {
 impl Gpu {
     /// Opens the device chosen by `cfg` and checks the required capabilities.
     pub fn new(cfg: DeviceConfig) -> Result<Gpu> {
+        // The bound of the abort limit, before anything can run.
+        let abort_bound = AbortBound::from_env()?.and(cfg.max_abort_s);
+        let cfg = DeviceConfig {
+            abort_s: abort_bound.apply(cfg.abort_s),
+            ..cfg
+        };
         let entry = load_entry()?;
         let instance = make_instance_api(&entry, cfg.cooperative)?;
         match Self::open(&instance, &cfg) {
@@ -1127,6 +1207,7 @@ impl Gpu {
                         not_created: Vec::new(),
                     }),
                     cfg,
+                    abort_bound,
                     counters: Counters::default(),
                 })
             }
@@ -1487,10 +1568,16 @@ impl Gpu {
         vk_err(what)(code)
     }
 
-    /// Changes the per-submission limits (seconds).
+    /// Changes the per-submission limits (seconds). The abort limit stays
+    /// under the bound the device was opened with ([`AbortBound`]).
     pub fn set_limits(&mut self, budget_s: f64, abort_s: f64) {
         self.cfg.budget_s = budget_s;
-        self.cfg.abort_s = abort_s;
+        self.cfg.abort_s = self.abort_bound.apply(abort_s);
+    }
+
+    /// The upper bound of the abort limit this device was opened with.
+    pub fn abort_bound(&self) -> AbortBound {
+        self.abort_bound
     }
 
     /// Sets [`DeviceConfig::all_barriers`] for programs built from now on.
@@ -2617,6 +2704,73 @@ impl Drop for Gpu {
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At the bound, just below, just above: the bound lowers what lies above
+    /// it and touches nothing else.
+    #[test]
+    fn the_abort_bound_only_tightens() {
+        let bound = AbortBound::parse(Some("0.3")).unwrap();
+        assert_eq!(bound.seconds(), Some(0.3));
+        // The default limit, a limit raised for tests, a limit raised for an upload.
+        for above in [0.300_000_1, 1.0, 10.0, 120.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(bound.apply(above), 0.3, "{above}");
+        }
+        for at_or_below in [0.3, 0.299_999_9, 0.25, 0.001, 0.0] {
+            assert_eq!(bound.apply(at_or_below), at_or_below);
+        }
+        // Without a bound every limit stays.
+        for any in [0.0, 0.3, 1.0, 120.0] {
+            assert_eq!(AbortBound::NONE.apply(any), any);
+        }
+        // Applying it again changes nothing.
+        assert_eq!(bound.apply(bound.apply(30.0)), 0.3);
+    }
+
+    /// Two bounds: the smaller holds; a bound never widens another.
+    #[test]
+    fn of_two_abort_bounds_the_smaller_holds() {
+        let env = AbortBound::parse(Some("0.3")).unwrap();
+        assert_eq!(env.and(None), env);
+        assert_eq!(env.and(Some(0.2)).seconds(), Some(0.2));
+        assert_eq!(env.and(Some(0.3)).seconds(), Some(0.3));
+        assert_eq!(env.and(Some(5.0)).seconds(), Some(0.3));
+        assert_eq!(AbortBound::NONE.and(Some(0.2)).seconds(), Some(0.2));
+        assert_eq!(AbortBound::NONE.and(None), AbortBound::NONE);
+        // A bound that is no positive number of seconds does not count.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(env.and(Some(bad)), env, "{bad}");
+        }
+    }
+
+    /// What the variable may hold: nothing, or a positive number of seconds.
+    /// Anything else is an error, so that a mistyped bound is never read as
+    /// "no bound".
+    #[test]
+    fn the_abort_bound_of_the_environment_must_be_clear() {
+        assert_eq!(AbortBound::parse(None).unwrap(), AbortBound::NONE);
+        assert_eq!(AbortBound::parse(Some("")).unwrap(), AbortBound::NONE);
+        assert_eq!(AbortBound::parse(Some("  ")).unwrap(), AbortBound::NONE);
+        assert_eq!(
+            AbortBound::parse(Some(" 0.3 ")).unwrap().seconds(),
+            Some(0.3)
+        );
+        assert_eq!(AbortBound::parse(Some("2")).unwrap().seconds(), Some(2.0));
+        assert_eq!(
+            AbortBound::parse(Some("1e-3")).unwrap().seconds(),
+            Some(0.001)
+        );
+        for bad in [
+            "0", "-0.3", "0,3", "0.3s", "300ms", "nan", "inf", "none", "off",
+        ] {
+            let e = AbortBound::parse(Some(bad)).unwrap_err();
+            assert!(e.to_string().contains(MAX_ABORT_ENV), "{bad}: {e}");
         }
     }
 }
