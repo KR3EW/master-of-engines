@@ -51,6 +51,11 @@ pub struct BackendArgs {
     /// prompt is read in short steps either way, so other conversations keep writing.
     #[arg(long)]
     pub prefill_chunk: Option<usize>,
+    /// Largest number of rows of a write pass (default 64). Prompts the prefill path does not
+    /// take (for example with a kernel tuning whose expert kernels the prefill path lacks) are
+    /// read through the write path in chunks of this many rows.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub max_pass_rows: u32,
     /// Vulkan backend: a device submission that runs longer than this many seconds stops the
     /// backend with a safety stop.
     #[arg(long, default_value_t = 1.0)]
@@ -261,9 +266,9 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
         },
         cache_dir: cache,
         max_context: context,
-        // Write passes of at most 64 rows; prompts go through the prefill path in chunks of
+        // Write passes of at most `--max-pass-rows` rows; prompts go through the prefill path in chunks of
         // `prefill_chunk` rows, and the engine keeps a few conversations.
-        max_pass_rows: 64,
+        max_pass_rows: args.max_pass_rows,
         max_conversations: 8,
         max_checkpoints: args.max_checkpoints.max(1),
         prefill_trace: args.prefill_trace.clone(),
@@ -369,7 +374,8 @@ fn load_vulkan(
     let mut opts = vulkan_options(args, context)?;
     let mut plan = vulkan_plan(dir, &mut opts)?;
     let mut backend = VkBackend::open(dir, opts).map_err(|e| e.to_string())?;
-    let seconds = warm_up(&mut backend).map_err(|e| format!("first use of the kernels: {e}"))?;
+    let seconds = warm_up(&mut backend, args.max_pass_rows as usize)
+        .map_err(|e| format!("first use of the kernels: {e}"))?;
     plan["first_use_seconds"] = serde_json::json!(seconds);
     Ok((backend, plan))
 }
@@ -384,7 +390,7 @@ const FIRST_USE_ABORT_S: f64 = 30.0;
 /// device work; without this a tight `--abort-after` would stop the backend in the first
 /// request. Returns the seconds it took. Changes no state the engine sees (its conversations
 /// are closed again).
-fn warm_up(vk: &mut VkBackend) -> Result<f64, moe_vk::Error> {
+fn warm_up(vk: &mut VkBackend, max_rows: usize) -> Result<f64, moe_vk::Error> {
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
 
@@ -406,11 +412,11 @@ fn warm_up(vk: &mut VkBackend) -> Result<f64, moe_vk::Error> {
             })
             .collect()
     };
-    // Write passes of every row stage, then one row alone.
+    // Write passes of every row stage up to `--max-pass-rows`, then one row alone.
     let write_passes = |vk: &mut VkBackend, conversation: u64, mut at: usize, seed: u64| {
         let toks = warm_tokens(seed, 8 + 4 + 2 + 1 + 4, vocab);
         let mut next = 0;
-        for size in [8usize, 4, 2, 1] {
+        for size in [8usize, 4, 2, 1].into_iter().filter(|&n| n <= max_rows) {
             let rows = warm_chain(conversation, at, &toks[next..next + size], true);
             vk.forward_draw(&rows, &options, &draws(at, size))?;
             vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
