@@ -231,7 +231,8 @@ impl RefBackend {
                     committed: committed_mtp,
                     pending,
                 };
-                let (h_out, row) = mtp_step(model, request.token, previous, &view, &mut sink)?;
+                let (h_out, row) =
+                    mtp_step(model, request.token, previous, &view, &mut sink, false)?;
                 state.mtp = Some(row);
                 mtp_hidden = Some(h_out);
             }
@@ -259,6 +260,52 @@ impl RefBackend {
             states,
         });
         Ok(PickedPass { output, picks })
+    }
+
+    /// The draft logits of one MTP step after the committed end of a conversation for a pair
+    /// the caller chooses: `token` with `hidden` (`None`: the hidden state of the last committed
+    /// position, as a draft pairs them), and with `swap_inputs` the hidden state placed before
+    /// the embedding. Keeps nothing. A probe of the pairing of the draft block: the model's own
+    /// pairing is the one of [`Backend::mtp_draft`].
+    pub fn mtp_probe(
+        &mut self,
+        conversation: ConversationId,
+        token: TokenId,
+        hidden: Option<&[f32]>,
+        swap_inputs: bool,
+    ) -> Result<Vec<f32>> {
+        let RefBackend {
+            model,
+            conversations,
+            stats,
+            ..
+        } = self;
+        let state = conversations
+            .get(&conversation)
+            .ok_or(Error::UnknownConversation(conversation))?;
+        let Some(committed) = &state.mtp else {
+            return Err(Error::Mtp("the model has no MTP block".into()));
+        };
+        if state.is_empty() || !mtp_context_complete(state) {
+            return Err(Error::Mtp(
+                "a probe needs a conversation computed with MTP context from its start".into(),
+            ));
+        }
+        let h = hidden.unwrap_or(&state.last_hidden);
+        if h.len() != model.desc().dim {
+            return Err(Error::Mtp(format!("a hidden state of {} values", h.len())));
+        }
+        let mut sink = Sink {
+            trace: None,
+            stats,
+            row: None,
+        };
+        let view = RowsView {
+            committed,
+            pending: Vec::new(),
+        };
+        let (h_out, _) = mtp_step(model, token, h, &view, &mut sink, swap_inputs)?;
+        Ok(model.logits(&h_out))
     }
 
     /// The draft loop behind [`Backend::mtp_draft`] and [`Backend::mtp_draft_with`]: every
@@ -302,7 +349,7 @@ impl RefBackend {
                 committed,
                 pending: rows.iter().collect(),
             };
-            let (h_out, row) = mtp_step(model, token, &hidden, &view, &mut sink)?;
+            let (h_out, row) = mtp_step(model, token, &hidden, &view, &mut sink, false)?;
             let Some(pick) = choose(position, &model.logits(&h_out)) else {
                 break;
             };

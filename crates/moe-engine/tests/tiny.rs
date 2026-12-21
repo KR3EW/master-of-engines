@@ -232,9 +232,15 @@ fn accepted_drafts_give_exactly_the_tokens_of_plain_writing() {
             assert_eq!(source.name, "prediction");
             // The gate decides from measured pass times, so its counts vary from run to run.
             let least = if draft == Policy::Gate { 1 } else { 20 };
+            // At temperature 1 the coupled MTP drafts of this model are always right (its
+            // logits are nearly flat, so the shared noise decides); the gate then gives rows to
+            // them that would otherwise go to the prediction. Count the accepted drafts of both.
+            let all: u64 = stats.sources.iter().map(|s| s.accepted).sum();
+            // Without the MTP source the prediction alone must carry the old count.
+            let from_prediction = if mtp { 1 } else { least };
             assert!(
-                source.accepted >= least,
-                "sampler {case}, {draft:?}, mtp {mtp}: {} accepted",
+                source.accepted >= from_prediction && all >= least,
+                "sampler {case}, {draft:?}, mtp {mtp}: {} of {all} accepted from the prediction",
                 source.accepted
             );
             assert_eq!(stats.passes + stats.accepted_draft_rows, 64);

@@ -17,8 +17,10 @@ use std::collections::{HashMap, VecDeque};
 /// Default number of frequent tokens kept.
 pub const DEFAULT_FREQUENT: usize = 32_768;
 
-/// Default number of distinct tokens kept per conversation.
-pub const DEFAULT_CONTEXT: usize = 1_024;
+/// Default number of distinct tokens kept per conversation (prompt and output, the most
+/// recent ones). With [`crate::DEFAULT_BUILTIN_TOKENS`] frequent tokens a list holds at most
+/// 4,096 tokens.
+pub const DEFAULT_CONTEXT: usize = 2_048;
 
 #[derive(Clone, Debug, Default)]
 struct ConvList {

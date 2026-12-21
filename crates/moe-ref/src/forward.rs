@@ -678,13 +678,16 @@ pub(crate) fn forward_row<'a>(
 }
 
 /// One step of the MTP draft block for the pair (`token`, `h_in`). Returns `h_out` and the
-/// row the step adds to the MTP attention.
+/// row the step adds to the MTP attention. `swap_inputs` puts the hidden state before the
+/// embedding in the input of `mtp_linear` (a probe of the pairing; the model uses the
+/// embedding first).
 pub(crate) fn mtp_step(
     model: &RefModel,
     token: TokenId,
     h_in: &[f32],
     rows: &RowsView<'_>,
     sink: &mut Sink<'_>,
+    swap_inputs: bool,
 ) -> Result<(Vec<f32>, AttnRow)> {
     let Some(mtp) = &model.mtp else {
         return Err(Error::Mtp("the model has no MTP block".into()));
@@ -692,8 +695,13 @@ pub(crate) fn mtp_step(
     let eps = model.desc().norm_eps;
     let par = model.par();
     // Embedding first, then the hidden state.
-    let mut pair = rms_norm(&model.embedding_row(token)?, &mtp.norm_e, eps);
-    pair.extend(rms_norm(h_in, &mtp.norm_h, eps));
+    let e = rms_norm(&model.embedding_row(token)?, &mtp.norm_e, eps);
+    let h = rms_norm(h_in, &mtp.norm_h, eps);
+    let pair: Vec<f32> = if swap_inputs {
+        h.into_iter().chain(e).collect()
+    } else {
+        e.into_iter().chain(h).collect()
+    };
     let x0 = mtp.linear.mul_par(&pair, par);
     sink.floats("mtp.x0", None, &x0);
     let a = rms_norm(&x0, &mtp.attention_norm, eps);

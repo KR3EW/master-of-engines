@@ -694,6 +694,22 @@ impl MtpOp {
         missing_barriers(self.lists.iter().flatten())
     }
 
+    /// The stages that keep the block's own attention rows up to date for context rows: the
+    /// stages of [`MtpOp::pass_stages`] up to and including the one that writes the keys,
+    /// values and indexer keys of the rows into the pending slots of the store (`attn-post`).
+    /// The rest (the attention of the rows, the output projection, router, experts, final
+    /// norm) only makes the block's output, which a later draft never reads: a draft step
+    /// computes its own first row. Same kernels as the full block, so the stored rows are the
+    /// same bits.
+    pub fn keep_keys(stages: &mut Vec<Stage>) -> Result<()> {
+        let end = stages
+            .iter()
+            .position(|st| matches!(st, Stage::Work(w) if w.label == "attn-post"))
+            .ok_or_else(|| Error::Plan("mtp: no stage writes the keys".into()))?;
+        stages.truncate(end + 1);
+        Ok(())
+    }
+
     /// The token slots of the rows (host-written, one word per row).
     pub fn token_buffer(&self) -> BufferId {
         self.tok
