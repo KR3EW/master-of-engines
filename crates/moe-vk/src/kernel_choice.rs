@@ -595,17 +595,18 @@ impl KernelTuning {
     }
 
     /// The choice measured on the Radeon 8060S (RADV) by the kernel and
-    /// trunk searches that keeps the prefill path: the expert kernels of the
-    /// standard order, products per row stage and per form, all with the bits
-    /// of the standard kernels.
+    /// trunk searches with the expert kernels of the standard order:
+    /// products per row stage and per form, all with the bits of the
+    /// standard kernels.
     pub fn radeon_8060s() -> KernelTuning {
         Self::builtin(RADEON_8060S)
     }
 
-    /// The faster choice on the Radeon 8060S with the expert kernel
-    /// generation G-slice-128 on the T64 record layout (`t64+dg2`): the
-    /// prefill path reads only the standard layout, so prompts go through
-    /// the write path (slower prompts, faster writing).
+    /// The built-in choice on the Radeon 8060S (RADV): the expert kernel
+    /// generation G-slice-128 on the T64 record layout (`t64+dg2`), products
+    /// per row stage and per form with the bits of the standard kernels. The
+    /// prefill path reads the same layout in the same order, so prompts read
+    /// there have the bits of prompts written.
     pub fn radeon_8060s_g128() -> KernelTuning {
         Self::builtin(RADEON_8060S_G128)
     }
@@ -637,11 +638,11 @@ impl KernelTuning {
         }
     }
 
-    /// The built-in choice for a device: the measured profile on the
+    /// The built-in choice for a device: the G-slice-128 profile on the
     /// Radeon 8060S with RADV, the standard kernels elsewhere.
     pub fn for_device(device_name: &str) -> KernelTuning {
         if device_name.contains("Radeon 8060S") && device_name.contains("RADV") {
-            Self::radeon_8060s()
+            Self::radeon_8060s_g128()
         } else {
             Self::standard()
         }
@@ -939,15 +940,33 @@ impl KernelTuning {
             dense: dense_gen("dense", &self.dense)?,
             gdp: dense_gen("gdp", &self.gdp)?,
         };
-        if let Some(d) = &self.declared
-            && *d != gens
-        {
-            return Err(Error::Plan(format!(
-                "kernel tuning `{}` declares the generations ({}) but its variants form ({})",
-                self.name,
-                d.summary(),
-                gens.summary()
-            )));
+        if let Some(d) = &self.declared {
+            // Slices as wide as the experts or wider are one slice: on such a
+            // model (a test model with narrow experts) the kernels of a slice
+            // generation compute in the standard order, and a profile that
+            // declares the generation is still right.
+            let one_slice = shape.is_some_and(|sh| {
+                d.expert
+                    .strip_prefix("G-slice-")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| sh.hidden <= n)
+            });
+            let expected = Generations {
+                expert: if one_slice {
+                    STANDARD.to_string()
+                } else {
+                    d.expert.clone()
+                },
+                ..d.clone()
+            };
+            if expected != gens {
+                return Err(Error::Plan(format!(
+                    "kernel tuning `{}` declares the generations ({}) but its variants form ({})",
+                    self.name,
+                    d.summary(),
+                    gens.summary()
+                )));
+            }
         }
         Ok(gens)
     }
@@ -997,8 +1016,31 @@ mod tests {
         );
         assert_eq!(
             KernelTuning::for_device("AMD Radeon 8060S Graphics (RADV STRIX_HALO)"),
-            KernelTuning::radeon_8060s()
+            KernelTuning::radeon_8060s_g128()
         );
+    }
+
+    /// The built-in profile of a device must load every model there, also a
+    /// test model whose experts are narrower than the slices it declares.
+    #[test]
+    fn a_slice_profile_fits_a_model_with_narrow_experts() {
+        let profile = KernelTuning::radeon_8060s_g128();
+        assert_eq!(profile.check(Some(SHAPE)).unwrap().expert, "G-slice-128");
+        for hidden in [64, 128] {
+            let narrow = ExpertShape {
+                latent: 32,
+                hidden,
+                top_k: 10,
+            };
+            let g = profile.check(Some(narrow)).unwrap();
+            assert_eq!(g.expert, STANDARD, "hidden {hidden}");
+        }
+        // A declaration the variants do not form on a wide model stays an error.
+        let wrong = KernelTuning {
+            declared: profile.declared.clone(),
+            ..KernelTuning::standard()
+        };
+        assert!(wrong.check(Some(SHAPE)).is_err());
     }
 
     #[test]
