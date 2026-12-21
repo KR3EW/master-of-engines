@@ -31,9 +31,23 @@ pub struct EngineConfig {
     /// the logits of every row and draw here. The tokens are the same either way.
     pub backend_picks: bool,
     /// The most frequent tokens of the traffic, most frequent first, for the draft short list
-    /// ([`crate::DraftShortlist`]); the tokens of each conversation are added to it. Empty: only
-    /// the conversation's tokens.
+    /// ([`crate::DraftShortlist`]); the tokens of each conversation are added to it. Empty: the
+    /// first [`EngineConfig::shortlist_builtin`] tokens of the built-in list of the model family
+    /// ([`crate::builtin_frequent`]).
     pub shortlist_frequent: Vec<u32>,
+    /// Tokens taken from the built-in frequency list when `shortlist_frequent` is empty; `0`:
+    /// only the conversation's tokens. Whether a backend reads its drafts from the list at all
+    /// is the backend's setting; the output is the same either way.
+    pub shortlist_builtin: usize,
+    /// How the gate reads the confidence the backend reports for MTP draft tokens
+    /// ([`moe_draft::ClaimReading`]). `Binned` (the default) plans with the acceptance measured
+    /// per depth in the conversation and uses the confidence only to order the tokens: a token
+    /// drawn with the same noise as the target is accepted far more often than its drawn
+    /// probability says.
+    pub mtp_claims: moe_draft::ClaimReading,
+    /// Pass times by row count the draft gate starts from ([`crate::cost`]): by default the
+    /// built-in profile of the device named in `backend_name`, if there is one.
+    pub cost: crate::cost::CostChoice,
     /// Upper limit of rows in a writing pass.
     pub max_rows_per_pass: usize,
     /// Prompt tokens read per chunk; `0` (the default): the backend's preference
@@ -74,6 +88,9 @@ impl Default for EngineConfig {
             mtp_coupled: true,
             backend_picks: true,
             shortlist_frequent: Vec::new(),
+            shortlist_builtin: crate::frequent::DEFAULT_BUILTIN_TOKENS,
+            mtp_claims: moe_draft::ClaimReading::Binned,
+            cost: crate::cost::CostChoice::Builtin,
             max_rows_per_pass: 16,
             prefill_chunk: 0,
             max_active: 4,

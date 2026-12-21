@@ -170,6 +170,11 @@ pub struct VkOptions {
     /// checkpoints whose experts are narrower than the slices of the
     /// model's generation.
     pub any_expert_generation: bool,
+    /// Compute the whole MTP block for the context rows of a pass (and return its output in
+    /// [`PassOutput::mtp_hidden`]); `false`: only what later drafts read, the block's keys,
+    /// values and indexer keys of the rows (same bits). Tracing always computes the whole
+    /// block.
+    pub mtp_context_output: bool,
 }
 
 impl Default for VkOptions {
@@ -179,7 +184,11 @@ impl Default for VkOptions {
             device: DeviceConfig::default(),
             cache_dir: None,
             max_context: 8192,
-            max_pass_rows: 128,
+            // Every conversation, every row of a pass and every checkpoint holds one slot of
+            // GDP state, and all slots lie in one buffer (at most 4 GiB). With the full model
+            // (32 GDP layers, 31.6 MB per slot) 8 + 64 + 8 = 80 slots take 2.5 GiB; 128 rows
+            // would not fit (`tests/tool_plan.rs` checks the defaults against the full shape).
+            max_pass_rows: 64,
             max_conversations: 8,
             max_checkpoints: 8,
             page_tokens: 256,
@@ -198,6 +207,7 @@ impl Default for VkOptions {
             any_expert_generation: false,
             gpu_timestamps: false,
             gpu_times_file: None,
+            mtp_context_output: false,
         }
     }
 }
@@ -583,6 +593,9 @@ struct MtpSection {
     tab: BufferId,
     rows_source: usize,
     sources: std::ops::Range<usize>,
+    /// Count sources of the block that no recorded stage reads (the stages after the keys
+    /// when only the keys are kept); they stay at zero.
+    idle: Vec<usize>,
 }
 
 /// What a sub-pass returned.
@@ -1744,6 +1757,21 @@ impl VkBackend {
                                 rows_source,
                                 &mut counts,
                             )?;
+                            let mut ms = ms;
+                            if !(trace || opts.mtp_context_output) {
+                                crate::mtp::MtpOp::keep_keys(&mut ms)?;
+                            }
+                            let used: std::collections::HashSet<usize> = ms
+                                .iter()
+                                .filter_map(|st| match st {
+                                    Stage::Work(w) => Some(w.count_source),
+                                    _ => None,
+                                })
+                                .chain(std::iter::once(rows_source))
+                                .collect();
+                            let idle = (first..counts.len())
+                                .filter(|c| !used.contains(c))
+                                .collect();
                             stages.extend(ms);
                             mtp_section = Some(MtpSection {
                                 src,
@@ -1751,6 +1779,7 @@ impl VkBackend {
                                 tab,
                                 rows_source,
                                 sources: first..counts.len(),
+                                idle,
                             });
                         }
                     }
@@ -2006,6 +2035,9 @@ impl VkBackend {
                     )?;
                     counts[sec.attn_base..sec.attn_base + sec.src.sources]
                         .copy_from_slice(&prep.counts);
+                    for &c in &sec.idle {
+                        counts[c] = 0;
+                    }
                     counters.mtp_bytes += self.mtp_bytes;
                 }
                 _ => {
@@ -2157,10 +2189,11 @@ impl VkBackend {
                 }
             }
         }
-        // MTP outputs (the interface returns them) and traces.
+        // MTP outputs (returned when the block computed them) and traces.
         let mut mtp_hidden = Vec::new();
         if let (Some(mr), Some(m)) = (mtp_rows, &self.mtp)
             && !mr.rows.is_empty()
+            && (trace || self.opts.mtp_context_output)
         {
             for k in 0..mr.rows.len() as u32 {
                 mtp_hidden.push(m.op.read(&self.gpu, MtpRegion::HiddenOut, k)?);
@@ -2471,7 +2504,7 @@ impl VkBackend {
                 if let Some(mr) = &mtp_rows {
                     for (k, i) in mr.index.iter().enumerate() {
                         pending.has_mtp[*i] = true;
-                        mtp_out[*i] = Some(so.mtp_hidden[k].clone());
+                        mtp_out[*i] = so.mtp_hidden.get(k).cloned();
                     }
                     pending.last_mtp_rows = mr.index.clone();
                 }
@@ -2791,6 +2824,7 @@ impl VkBackend {
                     tab,
                     rows_source,
                     sources: first..counts.len(),
+                    idle: Vec::new(),
                 },
                 base,
                 n,

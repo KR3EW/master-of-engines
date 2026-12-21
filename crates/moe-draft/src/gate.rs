@@ -34,6 +34,37 @@ use std::collections::{BinaryHeap, HashMap};
 /// the last bucket.
 pub const DEPTH_BUCKETS: usize = 16;
 
+/// Number of bins over the claimed probability of a source whose claims are
+/// read through bins ([`ClaimReading::Binned`]).
+pub const CLAIM_BINS: usize = 10;
+
+/// Decay of the bin statistics per observation of a depth bucket (a window of
+/// about 200 observations: bins need more data than one rate).
+const BIN_DECAY: f64 = 0.995;
+
+/// Weight, in observations, with which a bin starts from the rate of its depth.
+const BIN_WEIGHT: f64 = 8.0;
+
+/// How the gate turns the probability a source claims for a token into the
+/// probability it plans with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ClaimReading {
+    /// The claim times a correction factor learnt per source, depth and
+    /// conversation (observed hits over the sum of the claims). Right for a
+    /// source whose claim is a probability that is off by a factor.
+    #[default]
+    Scaled,
+    /// The acceptance measured per depth in the conversation, times how much
+    /// more or less often tokens with a claim in the same bin were right than
+    /// the tokens of that depth on average (learnt over all conversations).
+    /// The claim only has to order the tokens; a claim that says nothing
+    /// leaves the measured acceptance. Right for drafts drawn with the same
+    /// noise as the target, whose drawn probability says little about whether
+    /// the target draws the same token.
+    Binned,
+}
+
 /// Time model of a pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CostTable {
@@ -69,6 +100,53 @@ impl Default for CostTable {
         Self::planning_baseline()
     }
 }
+
+/// Measured pass times of a device by row count: the time of a pass with
+/// `r` rows is `pass_s[r - 1]`. Backends compute a pass in fixed row stages
+/// (a pass of three rows can cost as much as one of four, a pass of five as
+/// much as one of eight), so the time per further row is neither constant nor
+/// growing smoothly; a gate with a profile chooses rows and draft depths by
+/// the rate of the whole pass instead of a constant price per row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostProfile {
+    /// Seconds of a pass with 1, 2, ... rows (at least one entry; beyond the
+    /// last entry the last step is continued linearly).
+    pub pass_s: Vec<f64>,
+}
+
+impl CostProfile {
+    /// A profile from pass times; `None` if empty or not finite and positive.
+    pub fn new(pass_s: Vec<f64>) -> Option<Self> {
+        (!pass_s.is_empty() && pass_s.iter().all(|t| t.is_finite() && *t > 0.0))
+            .then_some(Self { pass_s })
+    }
+
+    /// Time of a pass with `rows` rows (at least one).
+    pub fn pass_seconds(&self, rows: usize) -> f64 {
+        let n = self.pass_s.len();
+        let r = rows.max(1);
+        if r <= n {
+            return self.pass_s[r - 1];
+        }
+        let last = self.pass_s[n - 1];
+        let step = if n >= 2 {
+            (last - self.pass_s[n - 2]).max(0.0)
+        } else {
+            last
+        };
+        last + (r - n) as f64 * step
+    }
+}
+
+/// Decay of the measured pass time per row count (per observation of that
+/// row count).
+const PROFILE_DECAY: f64 = 0.9;
+
+/// Weight, in observations, of the profile's own value for a row count.
+const PROFILE_WEIGHT: f64 = 3.0;
+
+/// A pass slower than this many times the profile's value is not learnt from.
+const PROFILE_OUTLIER: f64 = 4.0;
 
 /// Settings of the gate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,6 +200,17 @@ struct SourceState {
     hits: [f64; DEPTH_BUCKETS],
     claimed: [f64; DEPTH_BUCKETS],
     asks: u64,
+    reading: ClaimReading,
+    bin_trials: [[f64; CLAIM_BINS]; DEPTH_BUCKETS],
+    bin_hits: [[f64; CLAIM_BINS]; DEPTH_BUCKETS],
+}
+
+fn claim_bin(claimed: f64) -> usize {
+    if claimed.is_finite() {
+        ((claimed.clamp(0.0, 1.0) * CLAIM_BINS as f64) as usize).min(CLAIM_BINS - 1)
+    } else {
+        0
+    }
 }
 
 /// Acceptance statistics of one source within one conversation.
@@ -167,6 +256,10 @@ pub struct Gate {
     /// Statistics per conversation and source; start from the shared ones.
     conversations: HashMap<u64, Vec<ConvSourceState>>,
     conversation_weight: f64,
+    /// Pass times by row count, if the gate plans with a device profile.
+    profile: Option<CostProfile>,
+    /// Observed pass times by row count: (decayed weight, decayed sum).
+    observed: Vec<(f64, f64)>,
 }
 
 #[derive(PartialEq)]
@@ -212,6 +305,8 @@ impl Gate {
             last_rate: 0.0,
             conversations: HashMap::new(),
             conversation_weight: DEFAULT_CONVERSATION_WEIGHT,
+            profile: None,
+            observed: Vec::new(),
         };
         gate.set_cost_table(cost);
         gate
@@ -238,6 +333,52 @@ impl Gate {
         };
     }
 
+    /// Plans with pass times by row count from `profile` (measured on the
+    /// device), corrected by the pass times observed since
+    /// ([`observe_pass`](Self::observe_pass)), instead of the linear cost
+    /// table. Rows and draft depths are then chosen by the rate of the whole
+    /// pass. `None` returns to the linear table.
+    pub fn set_cost_profile(&mut self, profile: Option<CostProfile>) {
+        self.profile = profile;
+        self.observed.clear();
+    }
+
+    /// The device profile the gate plans with, if any.
+    pub fn cost_profile(&self) -> Option<&CostProfile> {
+        self.profile.as_ref()
+    }
+
+    /// Time of a pass with `rows` rows as the gate expects it: from the
+    /// profile and the observed pass times if there is a profile, else from
+    /// the linear cost table.
+    pub fn expected_pass_seconds(&self, rows: usize) -> f64 {
+        let Some(profile) = &self.profile else {
+            return self.cost.pass_seconds(rows);
+        };
+        let r = rows.max(1);
+        let prior = profile.pass_seconds(r);
+        // Row counts not observed yet scale with how far the observed ones
+        // are from the profile.
+        let (mut obs, mut prof) = (0.0, 0.0);
+        for (i, &(w, sum)) in self.observed.iter().enumerate() {
+            if w > 0.0 {
+                obs += sum;
+                prof += w * profile.pass_seconds(i + 1);
+            }
+        }
+        let scale = if prof > 0.0 {
+            (obs / prof).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        match self.observed.get(r - 1) {
+            Some(&(w, sum)) if w > 0.0 => {
+                (sum + PROFILE_WEIGHT * prior * scale) / (w + PROFILE_WEIGHT)
+            }
+            _ => prior * scale,
+        }
+    }
+
     /// Registers a source and returns its index.
     pub fn add_source(&mut self, step_cost_s: f64) -> usize {
         self.sources.push(SourceState {
@@ -246,8 +387,24 @@ impl Gate {
             hits: [0.0; DEPTH_BUCKETS],
             claimed: [0.0; DEPTH_BUCKETS],
             asks: 0,
+            reading: ClaimReading::Scaled,
+            bin_trials: [[0.0; CLAIM_BINS]; DEPTH_BUCKETS],
+            bin_hits: [[0.0; CLAIM_BINS]; DEPTH_BUCKETS],
         });
         self.sources.len() - 1
+    }
+
+    /// How the claims of `source` are read ([`ClaimReading::Scaled`] unless
+    /// set).
+    pub fn set_claim_reading(&mut self, source: usize, reading: ClaimReading) {
+        if let Some(s) = self.sources.get_mut(source) {
+            s.reading = reading;
+        }
+    }
+
+    /// How the claims of `source` are read.
+    pub fn claim_reading(&self, source: usize) -> Option<ClaimReading> {
+        self.sources.get(source).map(|s| s.reading)
     }
 
     /// Sets the cost of one draft step of `source`.
@@ -284,6 +441,20 @@ impl Gate {
         if rows == 0 || !seconds.is_finite() || seconds <= 0.0 {
             return;
         }
+        // A pass far slower than the profile expects is the first use of a row stage (its
+        // program is recorded then) or a hiccup of the machine, not its price.
+        let outlier = self
+            .profile
+            .as_ref()
+            .is_some_and(|p| seconds > PROFILE_OUTLIER * p.pass_seconds(rows));
+        if self.profile.is_some() && rows <= 64 && !outlier {
+            if self.observed.len() < rows {
+                self.observed.resize(rows, (0.0, 0.0));
+            }
+            let o = &mut self.observed[rows - 1];
+            o.0 = o.0 * PROFILE_DECAY + 1.0;
+            o.1 = o.1 * PROFILE_DECAY + seconds;
+        }
         let n = rows as f64;
         let d = self.cfg.cost_decay.clamp(0.0, 1.0);
         let f = &mut self.fit;
@@ -317,6 +488,81 @@ impl Gate {
         s.trials[b] = s.trials[b] * decay + 1.0;
         s.hits[b] = s.hits[b] * decay + if hit { 1.0 } else { 0.0 };
         s.claimed[b] = s.claimed[b] * decay + claimed.clamp(0.0, 1.0);
+        for k in 0..CLAIM_BINS {
+            s.bin_trials[b][k] *= BIN_DECAY;
+            s.bin_hits[b][k] *= BIN_DECAY;
+        }
+        let k = claim_bin(claimed);
+        s.bin_trials[b][k] += 1.0;
+        s.bin_hits[b][k] += if hit { 1.0 } else { 0.0 };
+    }
+
+    /// Acceptance of `source` at bucket `b` over all conversations, starting
+    /// from `prior` with the weight of `prior_weight` observations (pooled over
+    /// the depths first). Like the scaled reading, a source is taken at its
+    /// word until it has been observed.
+    fn shared_rate(&self, s: &SourceState, b: usize, prior: f64) -> f64 {
+        let w = self.cfg.prior_weight.max(1e-6);
+        let (pool_h, pool_n): (f64, f64) = (s.hits.iter().sum(), s.trials.iter().sum());
+        let pool = (pool_h + w * prior.clamp(0.0, 1.0)) / (pool_n + w);
+        (s.hits[b] + w * pool) / (s.trials[b] + w)
+    }
+
+    /// The claim a source typically makes at bucket `b` (its observed mean,
+    /// `prior_accept` before any observation).
+    fn typical_claim(&self, s: &SourceState, b: usize) -> f64 {
+        let (pool_n, pool_c): (f64, f64) = (s.trials.iter().sum(), s.claimed.iter().sum());
+        if s.trials[b] > 0.5 {
+            s.claimed[b] / s.trials[b]
+        } else if pool_n > 0.5 {
+            pool_c / pool_n
+        } else {
+            self.cfg.prior_accept
+        }
+    }
+
+    /// Acceptance of `source` at bucket `b` in `conversation`, starting from
+    /// the shared one.
+    fn conv_rate(
+        &self,
+        conversation: Option<u64>,
+        s: &SourceState,
+        source: usize,
+        b: usize,
+        prior: f64,
+    ) -> f64 {
+        let shared = self.shared_rate(s, b, prior);
+        let Some(c) = conversation.and_then(|c| self.conv_state(c, source)) else {
+            return shared;
+        };
+        let w = self.conversation_weight;
+        let (pool_h, pool_n): (f64, f64) = (c.hits.iter().sum(), c.trials.iter().sum());
+        let pool = (pool_h + w * shared) / (pool_n + w);
+        (c.hits[b] + w * pool) / (c.trials[b] + w)
+    }
+
+    /// [`ClaimReading::Binned`]: the conversation's acceptance at this depth
+    /// times the relative acceptance of the claim's bin.
+    fn binned(&self, conversation: Option<u64>, source: usize, depth: u32, claimed: f64) -> f64 {
+        let Some(s) = self.sources.get(source) else {
+            return 0.0;
+        };
+        let b = bucket(depth);
+        let prior = if claimed.is_finite() {
+            claimed.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rate = self.conv_rate(conversation, s, source, b, prior);
+        let shared = self.shared_rate(s, b, prior);
+        let k = claim_bin(claimed);
+        let factor = if shared > 1e-9 {
+            let bin = (s.bin_hits[b][k] + BIN_WEIGHT * shared) / (s.bin_trials[b][k] + BIN_WEIGHT);
+            bin / shared
+        } else {
+            1.0
+        };
+        (rate * factor).clamp(0.0, 0.999)
     }
 
     /// How strongly a conversation's own acceptance statistics start from the
@@ -397,8 +643,11 @@ impl Gate {
         } else {
             0.0
         };
-        if self.sources.get(source).is_none() {
+        let Some(s) = self.sources.get(source) else {
             return 0.0;
+        };
+        if s.reading == ClaimReading::Binned {
+            return self.binned(Some(conversation), source, depth, claimed);
         }
         (claimed * self.conv_calibration(conversation, source, bucket(depth))).clamp(0.0, 0.999)
     }
@@ -427,6 +676,16 @@ impl Gate {
     /// Typical probability of a token of `source` at `depth` in
     /// `conversation`.
     fn typical_in(&self, conversation: u64, source: usize, depth: u32) -> f64 {
+        if let Some(s) = self
+            .sources
+            .get(source)
+            .filter(|s| s.reading == ClaimReading::Binned)
+        {
+            let b = bucket(depth);
+            return self
+                .conv_rate(Some(conversation), s, source, b, self.typical_claim(s, b))
+                .clamp(0.0, 0.999);
+        }
         let Some(c) = self.conv_state(conversation, source) else {
             return self.typical(source, depth);
         };
@@ -455,6 +714,9 @@ impl Gate {
         let Some(s) = self.sources.get(source) else {
             return 0.0;
         };
+        if s.reading == ClaimReading::Binned {
+            return self.binned(None, source, depth, claimed);
+        }
         (claimed * self.calibration(s, bucket(depth))).clamp(0.0, 0.999)
     }
 
@@ -488,6 +750,12 @@ impl Gate {
         let Some(s) = self.sources.get(source) else {
             return 0.0;
         };
+        if s.reading == ClaimReading::Binned {
+            let b = bucket(depth);
+            return self
+                .shared_rate(s, b, self.typical_claim(s, b))
+                .clamp(0.0, 0.999);
+        }
         let b = bucket(depth);
         let (pool_n, pool_c): (f64, f64) = (s.trials.iter().sum(), s.claimed.iter().sum());
         let claimed = if s.trials[b] > 0.5 {
@@ -553,24 +821,51 @@ impl Gate {
         if step <= 0.0 || max_depth == 0 {
             return max_depth;
         }
-        let mut tokens = mandatory_rows.max(1) as f64;
-        let mut time = self.cost.pass_seconds(mandatory_rows.max(1));
+        let m = mandatory_rows.max(1);
+        let mut tokens = m as f64;
+        let mut time = self.expected_pass_seconds(m);
         let cost = self.cost.row_s + step;
         let mut p = 1.0;
         let mut depth = 0;
         let mut adds = false;
-        for k in 1..=max_depth {
-            p *= match conversation {
-                Some(c) => self.typical_in(c, source, k as u32),
-                None => self.typical(source, k as u32),
-            };
-            if p > cost * tokens / time {
+        if self.profile.is_some() {
+            // The depth with the best rate of the whole pass: rows can be
+            // cheap or dear depending on the row stage they fall into.
+            let base_rate = tokens / time;
+            let mut best = base_rate;
+            let mut reach = Vec::with_capacity(max_depth);
+            for k in 1..=max_depth {
+                p *= match conversation {
+                    Some(c) => self.typical_in(c, source, k as u32),
+                    None => self.typical(source, k as u32),
+                };
+                reach.push(p);
                 tokens += p;
-                time += cost;
-                depth = k;
-                adds |= covered.get(k - 1).is_none_or(|&c| c < p);
-            } else {
-                break;
+                let t = self.expected_pass_seconds(m + k) + k as f64 * step;
+                if tokens / t > best * (1.0 + 1e-9) {
+                    best = tokens / t;
+                    depth = k;
+                }
+            }
+            adds = reach
+                .iter()
+                .take(depth)
+                .enumerate()
+                .any(|(k, &p)| covered.get(k).is_none_or(|&c| c < p));
+        } else {
+            for k in 1..=max_depth {
+                p *= match conversation {
+                    Some(c) => self.typical_in(c, source, k as u32),
+                    None => self.typical(source, k as u32),
+                };
+                if p > cost * tokens / time {
+                    tokens += p;
+                    time += cost;
+                    depth = k;
+                    adds |= covered.get(k - 1).is_none_or(|&c| c < p);
+                } else {
+                    break;
+                }
             }
         }
         if !adds {
@@ -597,6 +892,10 @@ impl Gate {
         max_rows: usize,
         out: &mut Vec<u32>,
     ) {
+        if self.profile.is_some() {
+            self.select_by_profile(candidates, mandatory_rows, max_rows, out);
+            return;
+        }
         let mut tokens = mandatory_rows.max(1) as f64;
         let mut time = self.cost.pass_seconds(mandatory_rows.max(1));
         let mut rows = mandatory_rows;
@@ -628,6 +927,54 @@ impl Gate {
             }
         }
         self.last_rate = tokens / time;
+    }
+
+    /// [`select`](Self::select) with a device profile: the candidates in the
+    /// order of their probability (parents first), then the prefix with the
+    /// best rate of the whole pass.
+    fn select_by_profile(
+        &mut self,
+        candidates: &[GateCandidate],
+        mandatory_rows: usize,
+        max_rows: usize,
+        out: &mut Vec<u32>,
+    ) {
+        let m = mandatory_rows.max(1);
+        let mut order: Vec<(u32, f64)> = Vec::new();
+        let mut heap = BinaryHeap::new();
+        for (i, c) in candidates.iter().enumerate() {
+            if c.parent.is_none() && c.eligible && c.p_reach.is_finite() && c.p_reach > 0.0 {
+                heap.push(HeapItem {
+                    p: c.p_reach,
+                    index: i as u32,
+                });
+            }
+        }
+        while let Some(top) = heap.pop() {
+            if mandatory_rows + order.len() >= max_rows {
+                break;
+            }
+            order.push((top.index, top.p));
+            for (i, c) in candidates.iter().enumerate() {
+                if c.parent == Some(top.index) && c.eligible && c.p_reach.is_finite() {
+                    heap.push(HeapItem {
+                        p: c.p_reach.min(top.p),
+                        index: i as u32,
+                    });
+                }
+            }
+        }
+        let mut tokens = m as f64;
+        let mut best = (tokens / self.expected_pass_seconds(m), 0usize);
+        for (n, &(_, p)) in order.iter().enumerate() {
+            tokens += p;
+            let rate = tokens / self.expected_pass_seconds(m + n + 1);
+            if rate > best.0 * (1.0 + 1e-9) {
+                best = (rate, n + 1);
+            }
+        }
+        out.extend(order.iter().take(best.1).map(|(i, _)| *i));
+        self.last_rate = best.0;
     }
 }
 
@@ -804,5 +1151,144 @@ mod tests {
             "covered all the way"
         );
         assert!(g.draft_depth(s, 16, 8, &[]) <= 1);
+    }
+
+    /// A claim that says nothing about the outcome (here: always low, as the
+    /// drawn probability of a coupled draft often is) is read as the measured
+    /// acceptance, per depth and per conversation.
+    #[test]
+    fn binned_claims_follow_the_measured_acceptance() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let s = g.add_source(0.0);
+        g.set_claim_reading(s, ClaimReading::Binned);
+        assert_eq!(g.claim_reading(s), Some(ClaimReading::Binned));
+        let mut rng = crate::toy::TestRng(3);
+        for _ in 0..400 {
+            let claim = 0.02 + 0.1 * (rng.below(100) as f64 / 100.0);
+            g.record_in(1, s, 1, claim, rng.below(100) < 80);
+            g.record_in(2, s, 1, claim, rng.below(100) < 30);
+            g.record_in(1, s, 2, claim, rng.below(100) < 60);
+        }
+        let (a, b, a2) = (
+            g.p_accept_in(1, s, 1, 0.05),
+            g.p_accept_in(2, s, 1, 0.05),
+            g.p_accept_in(1, s, 2, 0.05),
+        );
+        assert!((0.68..0.92).contains(&a), "{a}");
+        assert!((0.18..0.42).contains(&b), "{b}");
+        assert!((0.45..0.75).contains(&a2), "{a2}");
+        // The scaled reading would plan with a tenth of that.
+        let mut scaled = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let t = scaled.add_source(0.0);
+        for _ in 0..400 {
+            scaled.record_in(1, t, 1, 0.05, true);
+        }
+        assert!(scaled.p_accept_in(1, t, 1, 0.5) > 0.99 * 0.999);
+        assert!(
+            scaled.p_accept_in(1, t, 1, 0.005) < 0.2,
+            "proportional to the claim"
+        );
+    }
+
+    /// A claim that orders the tokens moves the planned probability with it.
+    #[test]
+    fn binned_claims_keep_the_order_of_an_informative_claim() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let s = g.add_source(0.0);
+        g.set_claim_reading(s, ClaimReading::Binned);
+        let mut rng = crate::toy::TestRng(5);
+        for _ in 0..2000 {
+            let claim = rng.below(1000) as f64 / 1000.0;
+            // Right with probability 0.2 + 0.7 * claim.
+            let hit = (rng.below(1000) as f64) < 1000.0 * (0.2 + 0.7 * claim);
+            g.record_in(1, s, 1, claim, hit);
+        }
+        let low = g.p_accept_in(1, s, 1, 0.05);
+        let high = g.p_accept_in(1, s, 1, 0.95);
+        // Bins start from the mean of their depth, so the ends are pulled inwards a little.
+        assert!(low < 0.42 && high > 0.7 && high - low > 0.3, "{low} {high}");
+        // Typical depth decisions use the measured rate.
+        assert!((0.4..0.7).contains(&g.typical_in(1, s, 1)));
+    }
+
+    /// A made-up device that computes passes in stages of 1, 2, 4 and 8 rows, as
+    /// ratios to a pass with one row.
+    const STAGED: [f64; 8] = [1.0, 1.3, 2.2, 2.2, 8.5, 8.5, 8.5, 8.5];
+
+    /// The time of a pass with one row on that device.
+    const STAGED_UNIT_S: f64 = 0.04;
+
+    fn staged_profile() -> CostProfile {
+        CostProfile::new(STAGED.iter().map(|r| r * STAGED_UNIT_S).collect()).unwrap()
+    }
+
+    /// With a profile, rows are chosen by the rate of the whole pass: a long
+    /// chain of likely rows is cut where the next row stage gets dear.
+    #[test]
+    fn profile_cuts_rows_at_the_dear_row_stage() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let cands = chain(&[0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92]);
+        let mut out = Vec::new();
+        g.select(&cands, 1, 16, &mut out);
+        assert_eq!(out.len(), 7, "linear table: every likely row");
+        g.set_cost_profile(Some(staged_profile()));
+        out.clear();
+        g.select(&cands, 1, 16, &mut out);
+        assert_eq!(out, vec![0, 1, 2], "up to the end of the four-row stage");
+        // Unlikely rows: none.
+        out.clear();
+        g.select(&chain(&[0.2, 0.1]), 1, 16, &mut out);
+        assert!(out.is_empty());
+        assert!(CostProfile::new(Vec::new()).is_none());
+        assert!(CostProfile::new(vec![0.01, f64::NAN]).is_none());
+        // Beyond the table: the last step continues.
+        let p = CostProfile::new(vec![0.01, 0.02]).unwrap();
+        assert!((p.pass_seconds(4) - 0.04).abs() < 1e-12);
+    }
+
+    #[test]
+    fn profile_draft_depth_weighs_step_cost_and_stages() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        g.set_cost_profile(Some(staged_profile()));
+        let dear = g.add_source(0.005);
+        let cheap = g.add_source(0.0005);
+        for _ in 0..200 {
+            g.record(dear, 1, 0.6, true);
+            g.record(dear, 2, 0.6, false);
+            g.record(cheap, 1, 0.9, true);
+            g.record(cheap, 2, 0.9, true);
+            g.record(cheap, 3, 0.9, true);
+        }
+        let cfg = GateConfig {
+            explore_every: 0,
+            ..GateConfig::default()
+        };
+        g.cfg = cfg;
+        assert_eq!(g.draft_depth(dear, 1, 4, &[]), 1);
+        assert_eq!(g.draft_depth(cheap, 1, 4, &[]), 3);
+    }
+
+    #[test]
+    fn observed_pass_times_correct_the_profile() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        g.set_cost_profile(Some(staged_profile()));
+        let profile = staged_profile();
+        assert!((g.expected_pass_seconds(2) - profile.pass_seconds(2)).abs() < 1e-12);
+        // Passes of two rows take nearly twice as long as the profile says.
+        let slow = 1.9 * profile.pass_seconds(2);
+        for _ in 0..30 {
+            g.observe_pass(2, slow);
+        }
+        let two = g.expected_pass_seconds(2);
+        assert!((two - slow).abs() < 1e-9, "{two}");
+        // Unobserved row counts follow the observed ratio.
+        let four = g.expected_pass_seconds(4);
+        assert!(four > 1.8 * profile.pass_seconds(4), "{four}");
+        // The first use of a row stage (many times the profile) is not its price.
+        let one = g.expected_pass_seconds(1);
+        g.observe_pass(1, 12.0 * profile.pass_seconds(1));
+        assert!((g.expected_pass_seconds(1) - one).abs() < 1e-12);
+        g.set_cost_profile(None);
+        assert!((g.expected_pass_seconds(2) - g.cost_table().pass_seconds(2)).abs() < 1e-12);
     }
 }

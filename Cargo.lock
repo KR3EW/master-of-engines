@@ -536,10 +536,12 @@ dependencies = [
  "moe-core",
  "moe-draft",
  "moe-format",
+ "moe-pack",
  "moe-ref",
  "moe-sample",
  "moe-server",
  "moe-tokenizer",
+ "moe-vk",
  "serde_json",
  "tokio",
 ]

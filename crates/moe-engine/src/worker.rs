@@ -111,6 +111,8 @@ pub(crate) struct Counters {
     picked_rows: u64,
     head_shortcuts: u64,
     shortlists_sent: u64,
+    /// Writing passes by row count (index `rows - 1`): passes and seconds.
+    passes_by_rows: Vec<(u64, f64)>,
 }
 
 /// The backend and everything that mirrors its state.
@@ -551,7 +553,14 @@ impl<B: Backend> RowModel for Adapter<B> {
                 return Err(ModelError::Sample(message));
             }
         }
-        core.counters.pass_seconds += started.elapsed().as_secs_f64();
+        let seconds = started.elapsed().as_secs_f64();
+        core.counters.pass_seconds += seconds;
+        let n = rows.len().clamp(1, 64);
+        if core.counters.passes_by_rows.len() < n {
+            core.counters.passes_by_rows.resize(n, (0, 0.0));
+        }
+        core.counters.passes_by_rows[n - 1].0 += 1;
+        core.counters.passes_by_rows[n - 1].1 += seconds;
         core.rows.clear();
         core.rows.extend_from_slice(rows);
         core.picked.clone_from(picked);
@@ -727,6 +736,8 @@ struct Worker<B: Backend> {
     totals: Totals,
     stats: Arc<Mutex<EngineStats>>,
     queued: Arc<AtomicUsize>,
+    /// Name of the device profile the gate started from (empty without one).
+    cost_profile_name: String,
 }
 
 /// A seed for a request that brought none. 53 bits, so that it survives JSON clients that
@@ -903,6 +914,11 @@ impl<B: Backend> Worker<B> {
         let prefill_chunk = effective_prefill_chunk(&config, &backend);
         let desc = backend.desc();
         let vocab = u32::try_from(desc.vocab).unwrap_or(u32::MAX);
+        let frequent = if config.shortlist_frequent.is_empty() {
+            crate::frequent::builtin_frequent(desc.family(), desc.vocab, config.shortlist_builtin)
+        } else {
+            config.shortlist_frequent.clone()
+        };
         let drafting = config.draft != Policy::Off;
         let mtp_depth = match (&desc.mtp, drafting && config.mtp) {
             (Some(mtp), true) => u32::try_from(mtp.depth).unwrap_or(u32::MAX),
@@ -914,7 +930,7 @@ impl<B: Backend> Worker<B> {
                 mtp_context: mtp_depth > 0,
             },
         )));
-        let shared = Rc::new(Shared::new(&config.shortlist_frequent));
+        let shared = Rc::new(Shared::new(&frequent));
         let adapter = Adapter {
             core: Rc::clone(&core),
             shared: Rc::clone(&shared),
@@ -923,16 +939,36 @@ impl<B: Backend> Worker<B> {
             mtp_coupled: config.mtp_coupled,
             backend_picks: config.backend_picks,
         };
+        let device_cost = crate::cost::resolve(&config.cost, &config.backend_name);
+        // The profile's limit of rows per pass with drafts (passes of more
+        // rows cost far more per row on that device).
+        let max_rows = device_cost
+            .as_ref()
+            .and_then(|c| c.max_rows)
+            .map_or(config.max_rows_per_pass, |m| {
+                m.min(config.max_rows_per_pass)
+            })
+            .max(1);
         let mut driver = Driver::new(
             adapter,
             Picker(Rc::clone(&shared)),
             DriverConfig {
                 policy: config.draft,
-                max_rows_per_pass: config.max_rows_per_pass.max(1),
+                max_rows_per_pass: max_rows,
                 measure_pass_time: true,
                 ..DriverConfig::default()
             },
         );
+        // Source 0 of the gate is the model's own draft head.
+        driver.gate_mut().set_claim_reading(0, config.mtp_claims);
+        if let Some(cost) = &device_cost {
+            driver
+                .gate_mut()
+                .set_cost_profile(Some(cost.profile.clone()));
+            if mtp_depth > 0 {
+                driver.gate_mut().set_step_cost(0, cost.draft_step_s);
+            }
+        }
         if drafting {
             // Cannot fail: the driver takes far more sources than these.
             if config.lookup {
@@ -941,6 +977,7 @@ impl<B: Backend> Worker<B> {
             let _ = driver.add_source(Box::new(PredictionSource(Rc::clone(&shared))));
         }
         Worker {
+            cost_profile_name: device_cost.map(|c| c.name).unwrap_or_default(),
             config,
             prefill_chunk,
             core,
@@ -1560,6 +1597,23 @@ impl<B: Backend> Worker<B> {
             prefill_seconds: core.counters.prefill_seconds,
             pass_seconds: core.counters.pass_seconds,
             mtp_seconds: core.counters.mtp_seconds,
+            passes_by_rows: core
+                .counters
+                .passes_by_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (n, _))| *n > 0)
+                .map(|(i, &(passes, seconds))| crate::stats::PassBucket {
+                    rows: i as u32 + 1,
+                    passes,
+                    seconds,
+                })
+                .collect(),
+            cost_profile: self
+                .driver
+                .gate()
+                .cost_profile()
+                .map(|_| self.cost_profile_name.clone()),
             seeds_chosen: self.totals.seeds_chosen,
             last_seed: self.totals.last_seed,
             sources: driver

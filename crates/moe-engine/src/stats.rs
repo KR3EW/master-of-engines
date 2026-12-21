@@ -21,6 +21,17 @@ pub struct SourceCounters {
     pub accepted_by_depth: Vec<u64>,
 }
 
+/// Writing passes with one row count ([`EngineStats::passes_by_rows`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PassBucket {
+    /// Rows of the pass.
+    pub rows: u32,
+    /// Passes with that many rows.
+    pub passes: u64,
+    /// Their seconds.
+    pub seconds: f64,
+}
+
 /// Counters of an engine since its start.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineStats {
@@ -134,6 +145,11 @@ pub struct EngineStats {
     pub pass_seconds: f64,
     /// Seconds in MTP draft calls.
     pub mtp_seconds: f64,
+    /// Writing passes by row count: how often and how long (the device profile of the gate
+    /// can be read off these).
+    pub passes_by_rows: Vec<PassBucket>,
+    /// Name of the device profile the draft gate started from, if any.
+    pub cost_profile: Option<String>,
     /// Seeds the engine chose itself.
     pub seeds_chosen: u64,
     /// Seed of the most recent request.
@@ -161,6 +177,18 @@ impl EngineStats {
                 })
             })
             .collect();
+        let passes_by_rows: Vec<Value> = self
+            .passes_by_rows
+            .iter()
+            .map(|b| {
+                let ms = if b.passes > 0 {
+                    b.seconds * 1e3 / b.passes as f64
+                } else {
+                    0.0
+                };
+                json!({"rows": b.rows, "passes": b.passes, "seconds": b.seconds, "ms_per_pass": ms})
+            })
+            .collect();
         let prefill = json!({
             "chunk": self.prefill_chunk,
             "steps": self.prefill_steps,
@@ -185,7 +213,7 @@ impl EngineStats {
             "max_s": self.first_token_max_s,
             "last_s": self.first_token_last_s,
         });
-        json!({
+        let mut value = json!({
             "requests": self.requests,
             "completed": self.completed,
             "cancelled": self.cancelled,
@@ -242,7 +270,10 @@ impl EngineStats {
             "seeds_chosen": self.seeds_chosen,
             "last_seed": self.last_seed,
             "draft_sources": sources,
-        })
+        });
+        value["passes_by_rows"] = Value::Array(passes_by_rows);
+        value["cost_profile"] = json!(self.cost_profile);
+        value
     }
 }
 

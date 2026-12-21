@@ -70,10 +70,11 @@ pub struct BackendArgs {
     #[arg(long, default_value = "device")]
     pub kernel_tuning: String,
     /// Vulkan backend: draw MTP draft tokens from the draft short list of a conversation (frequent
-    /// tokens plus the tokens of the conversation) instead of the whole vocabulary. The output
-    /// is the same either way.
-    #[arg(long)]
-    pub draft_shortlist: bool,
+    /// tokens plus the tokens of the conversation) instead of the whole vocabulary: `on`, `off`
+    /// or `auto` (on for the packed tiers, off for `exact` and `bf16`). The output is the same
+    /// either way; the list only changes how often drafts are accepted.
+    #[arg(long, default_value = "auto")]
+    pub draft_shortlist: String,
     /// Vulkan backend: GPU timestamps between the parts of every pass (expert kernels, MoE rest,
     /// GDP, dense feed-forward, attention, head, MTP, draft step); the seconds per part, summed
     /// since the start, go to this JSON file after every pass.
@@ -195,7 +196,7 @@ fn load_vulkan(dir: &Path, args: &BackendArgs, context: u32) -> Result<VkBackend
                     .unwrap_or(u32::MAX)
                     .clamp(1, context.max(1))
             }),
-        draft_shortlist: args.draft_shortlist || VkOptions::default().draft_shortlist,
+        draft_shortlist: shortlist_on(&args.draft_shortlist, &args.tier)?,
         gpu_timestamps: args.gpu_timestamps.is_some(),
         gpu_times_file: args.gpu_timestamps.clone(),
         kernels: moe_vk::kernel_choice::KernelTuning::from_arg(&args.kernel_tuning)
@@ -393,6 +394,19 @@ pub fn parse_bytes(value: &str) -> Result<u64, String> {
         .ok()
         .and_then(|n| n.checked_mul(1u64 << shift))
         .ok_or_else(|| format!("expected a byte count like 512M or 8G, got {value:?}"))
+}
+
+/// Whether MTP drafts come from the draft short list: `on`, `off`, or `auto` (on for the
+/// packed tiers, where it was measured to raise the acceptance, off for `exact` and `bf16`).
+pub fn shortlist_on(value: &str, tier: &str) -> Result<bool, String> {
+    match value.trim() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        "auto" => Ok(!matches!(tier, "exact" | "bf16" | "as-stored")),
+        other => Err(format!(
+            "draft short list: expected on, off or auto, got {other:?}"
+        )),
+    }
 }
 
 /// Parses a draft setting: `gate`, `off`, `all` or a fixed depth.

@@ -1207,3 +1207,135 @@ fn coupled_drawing_agrees_within_the_bounds_of_the_theory() {
         }
     }
 }
+
+/// A device profile in which passes of more than two rows are dear: the gate never computes
+/// more than two rows, the output stays that of plain writing, and the engine counts its
+/// passes by row count.
+#[test]
+fn a_device_profile_keeps_passes_in_the_cheap_row_stages() {
+    let vocab = 8;
+    let segment: Vec<u32> = prompt(77, 20).iter().map(|t| t % vocab as u32).collect();
+    let mut p = Vec::new();
+    for _ in 0..4 {
+        p.extend_from_slice(&segment);
+    }
+    let profile = moe_draft::CostProfile::new(
+        [2.0, 2.2, 60.0, 60.0, 90.0, 90.0, 90.0, 90.0]
+            .iter()
+            .map(|ms| ms / 1000.0)
+            .collect(),
+    )
+    .unwrap();
+    let plain = Engine::start(ToyBackend::new(vocab, 3), config(Policy::Off)).unwrap();
+    let (plain, _) = run(&plain, request(&p, 160, SamplerParams::greedy(), 5));
+    for (cost, limited) in [
+        (moe_engine::CostChoice::Off, false),
+        (
+            moe_engine::CostChoice::Given(moe_engine::DeviceCost {
+                name: "test".into(),
+                profile: profile.clone(),
+                draft_step_s: 0.0005,
+                max_rows: None,
+            }),
+            true,
+        ),
+    ] {
+        let engine = Engine::start(
+            ToyBackend::new(vocab, 3).with_pass_delay(Duration::from_millis(2)),
+            EngineConfig {
+                draft: Policy::Gate,
+                cost,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (tokens, _) = run(&engine, request(&p, 160, SamplerParams::greedy(), 5));
+        assert_eq!(tokens, plain);
+        let stats = engine.stats();
+        let largest = stats.passes_by_rows.iter().map(|b| b.rows).max().unwrap();
+        let passes: u64 = stats.passes_by_rows.iter().map(|b| b.passes).sum();
+        assert_eq!(passes, stats.passes);
+        eprintln!(
+            "toy, profile {}: {} passes, largest {largest} rows",
+            limited, stats.passes
+        );
+        if limited {
+            assert!(largest <= 2, "{:?}", stats.passes_by_rows);
+            assert_eq!(stats.cost_profile.as_deref(), Some("test"));
+            assert!(stats.to_json()["passes_by_rows"].is_array());
+        } else {
+            assert!(largest > 2);
+            assert_eq!(stats.cost_profile, None);
+        }
+    }
+}
+
+/// The MTP block's drafts are accepted as often with the lookup source present as without it
+/// (on a text that rarely repeats, so the lookup proposes little).
+#[test]
+fn mtp_acceptance_does_not_depend_on_the_lookup_source() {
+    let vocab = 64;
+    for sampler in [SamplerParams::greedy(), SamplerParams::default()] {
+        let mut rates = Vec::new();
+        for lookup in [false, true] {
+            let mut total = (0u64, 0u64);
+            for seed in 0..3u64 {
+                let p: Vec<u32> = prompt(seed as u32 + 60, 12)
+                    .iter()
+                    .map(|t| t % vocab as u32)
+                    .collect();
+                let engine = Engine::start(
+                    ToyBackend::new(vocab, 3).with_mtp_error(0.25),
+                    EngineConfig {
+                        draft: Policy::FixedDepth(3),
+                        lookup,
+                        ..EngineConfig::default()
+                    },
+                )
+                .unwrap();
+                run(&engine, request(&p, 150, sampler.clone(), seed));
+                let (a, r) = mtp_acceptance(&engine);
+                total = (total.0 + a, total.1 + r);
+            }
+            let rate = total.0 as f64 / total.1.max(1) as f64;
+            eprintln!(
+                "toy, temperature {}, lookup {lookup}: MTP {}/{} = {rate:.3}",
+                sampler.temperature, total.0, total.1
+            );
+            rates.push(rate);
+        }
+        assert!(rates[1] > 0.8 * rates[0], "{rates:?}");
+    }
+}
+
+/// The profile's limit of rows per pass holds for every policy, even where
+/// the pass times alone would ask for more rows.
+#[test]
+fn the_profiles_row_limit_holds() {
+    let vocab = 64;
+    let p = prompt(11, 40);
+    let flat = moe_draft::CostProfile::new(vec![0.002; 8]).unwrap();
+    let plain = Engine::start(ToyBackend::new(vocab, 3), config(Policy::Off)).unwrap();
+    let (plain, _) = run(&plain, request(&p, 120, SamplerParams::greedy(), 5));
+    for draft in [Policy::Gate, Policy::All, Policy::FixedDepth(7)] {
+        let engine = Engine::start(
+            ToyBackend::new(vocab, 3),
+            EngineConfig {
+                draft,
+                cost: moe_engine::CostChoice::Given(moe_engine::DeviceCost {
+                    name: "flat".into(),
+                    profile: flat.clone(),
+                    draft_step_s: 0.0001,
+                    max_rows: Some(4),
+                }),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (tokens, _) = run(&engine, request(&p, 120, SamplerParams::greedy(), 5));
+        assert_eq!(tokens, plain);
+        let stats = engine.stats();
+        let largest = stats.passes_by_rows.iter().map(|b| b.rows).max().unwrap();
+        assert!(largest <= 4, "{draft:?}: {:?}", stats.passes_by_rows);
+    }
+}

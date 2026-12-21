@@ -27,7 +27,9 @@
 //!
 //! The feature `server` (on by default) adds the implementation of `moe_server::Engine`.
 
+pub mod cost;
 mod engine;
+pub mod frequent;
 #[cfg(feature = "server")]
 mod serve;
 pub mod shortlist;
@@ -37,9 +39,11 @@ mod types;
 mod worker;
 pub mod write;
 
+pub use cost::{CostChoice, DeviceCost, builtin_cost};
 pub use engine::{Engine, Generation, SubmitError};
+pub use frequent::{DEFAULT_BUILTIN_TOKENS, builtin_frequent};
 pub use shortlist::DraftShortlist;
-pub use stats::{EngineStats, SourceCounters};
+pub use stats::{EngineStats, PassBucket, SourceCounters};
 pub use types::{EngineConfig, Event, Finish, Request, Summary, TokenLogprob};
 pub use write::{CheckedToken, Choose, ConversationWriter, StepReport, WriteConfig, WriteError};
 

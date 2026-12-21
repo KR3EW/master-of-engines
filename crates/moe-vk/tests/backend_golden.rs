@@ -449,6 +449,8 @@ fn check_model(checkpoint: Checkpoint, test: &str) {
                 ..LoadOptions::default()
             },
             max_context: 4096,
+            // The golden files hold the output of the MTP block on its context rows.
+            mtp_context_output: true,
             ..VkOptions::default()
         };
         let Some(mut backend) = backend_support::backend(checkpoint, test, opts) else {

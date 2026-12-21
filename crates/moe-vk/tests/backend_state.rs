@@ -15,6 +15,8 @@ use moe_vk::backend::{VkBackend, VkOptions};
 fn opts() -> VkOptions {
     VkOptions {
         max_context: 4096,
+        // These tests compare the output of the MTP block on its context rows.
+        mtp_context_output: true,
         ..VkOptions::default()
     }
 }

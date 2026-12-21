@@ -64,8 +64,8 @@ pub use driver::{
     Policy, generate, next_accepted,
 };
 pub use gate::{
-    AcceptanceEstimate, CostTable, DEFAULT_CONVERSATION_WEIGHT, DEPTH_BUCKETS, Gate, GateCandidate,
-    GateConfig,
+    AcceptanceEstimate, CLAIM_BINS, ClaimReading, CostProfile, CostTable,
+    DEFAULT_CONVERSATION_WEIGHT, DEPTH_BUCKETS, Gate, GateCandidate, GateConfig,
 };
 pub use lookup::{LookupConfig, LookupIndex, LookupSource, Match};
 pub use model::{
