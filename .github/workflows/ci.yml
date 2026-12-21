@@ -103,12 +103,13 @@ jobs:
       # Here that must not happen: the wrapper fails the job if the output has such a
       # hint. --show-output is needed because the harness hides the output of passing
       # tests. Two variables are provided by jobs of their own further down
-      # (nano-headers, vulkan) and are therefore allowed to be missing here. One more
-      # names an optional local setup that CI does not provide: the rescaled test
-      # checkpoint as a directory (the reference tests derive it themselves).
+      # (nano-headers, vulkan) and are therefore allowed to be missing here. Two more
+      # name optional local setups that CI does not provide: the rescaled test
+      # checkpoint as a directory (the reference tests derive it themselves) and a
+      # synthetic checkpoint in the widths of a real model (too large for CI).
       - name: cargo test (a test that skips itself fails the job)
         env:
-          ALLOW_MISSING: MOE_NANO_HEADERS_DIR MOE_VK_CACHE_DIR MOE_TINY_X32_MODEL_DIR
+          ALLOW_MISSING: MOE_NANO_HEADERS_DIR MOE_VK_CACHE_DIR MOE_TINY_X32_MODEL_DIR MOE_NANO_SYNTH_DIR
           FORBID: "SKIPPED: python3 is not available"
         run: bash .github/scripts/test-no-skips.sh cargo test --workspace --locked -- --show-output
 
@@ -200,14 +201,17 @@ jobs:
   #
   # lavapipe allows buffers of 128 MiB. Tests with small shapes ask the device for what
   # they use (64 MiB); tests with the shapes of a real model ask for 256 MiB and skip
-  # themselves here, and only those are allowed to (ALLOW_SKIP names them). A software
-  # device needs far longer per submission than a GPU, so the abort limit per submission
-  # of the tests is raised for this job only (MOE_VK_TEST_ABORT_S, read by the tests).
+  # themselves here, and only those are allowed to (ALLOW_SKIP names them, and the test
+  # that needs a synthetic checkpoint in the real widths, MOE_NANO_SYNTH_DIR, which is
+  # too large for CI). A software device needs far longer per submission than a GPU, so
+  # the abort limit per submission of the tests is raised for this job only
+  # (MOE_VK_TEST_ABORT_S, read by the tests).
   #
-  # Three parts run side by side, split by the first letter of the test file: the kernel
-  # variants of the device searches (tests/v*.rs), the prefill path (tests/p*.rs) and
-  # everything else (the unit tests and all other test files). Together they cover every
-  # test target; a new test file lands in one of them by its name.
+  # Five parts run side by side, split by the name of the test file: the kernel variants
+  # of the device searches (tests/v*.rs), the kernel choice (tests/k*.rs), the prefill
+  # path (tests/p*.rs), the backend end to end (tests/backend_*.rs) and the kernels (the
+  # unit tests and all other test files). Every test file belongs to exactly one part; a
+  # new one lands in a part by its name.
   vulkan:
     name: vulkan on lavapipe (${{ matrix.part }})
     runs-on: ubuntu-latest
@@ -215,7 +219,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [backend, prefill, variants]
+        part: [backend, choice, kernels, prefill, variants]
     permissions:
       contents: read
     steps:
@@ -254,14 +258,31 @@ jobs:
           PART: ${{ matrix.part }}
           MOE_VK_TEST_ABORT_S: "120"
           FORBID: "^SKIP "
-          ALLOW_SKIP: "^SKIP nano_shape_prefill_equals_the_write_path: no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)$"
+          ALLOW_MISSING: MOE_NANO_SYNTH_DIR
+          ALLOW_SKIP: "^SKIP (nano_shape_prefill_equals_the_write_path: no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)|slices_of_128_match_the_twin_in_the_real_widths: MOE_NANO_SYNTH_DIR is not set)$"
         run: |
-          case "$PART" in
-            backend) targets=(--lib --test '[!pv]*') ;;
-            prefill) targets=(--test 'p*') ;;
-            variants) targets=(--test 'v*') ;;
-            *) echo "unknown part $PART" >&2; exit 2 ;;
-          esac
+          targets=()
+          if [ "$PART" = kernels ]; then
+            targets+=(--lib)
+          fi
+          for file in crates/moe-vk/tests/*.rs; do
+            name="$(basename "$file" .rs)"
+            case "$name" in
+              v*) part=variants ;;
+              k*) part=choice ;;
+              p*) part=prefill ;;
+              backend_*) part=backend ;;
+              *) part=kernels ;;
+            esac
+            if [ "$part" = "$PART" ]; then
+              targets+=(--test "$name")
+            fi
+          done
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "no test target for part $PART" >&2
+            exit 2
+          fi
+          echo "part $PART: ${targets[*]}"
           bash .github/scripts/test-no-skips.sh cargo test --locked --no-fail-fast -p moe-vk "${targets[@]}" -- --show-output
 
   deny:
@@ -284,7 +305,7 @@ jobs:
           arguments: --all-features --locked
 
   # One stable name for branch rules: green only if every blocking job succeeded. The
-  # jobs `nano-headers` and `vulkan` are deliberately not listed.
+  # job `nano-headers` is deliberately not listed.
   ci:
     name: ci
     if: ${{ always() }}
