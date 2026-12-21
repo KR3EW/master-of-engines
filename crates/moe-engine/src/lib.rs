@@ -47,5 +47,5 @@ pub use stats::{EngineStats, PassBucket, SourceCounters};
 pub use types::{EngineConfig, Event, Finish, Request, Summary, TokenLogprob};
 pub use write::{CheckedToken, Choose, ConversationWriter, StepReport, WriteConfig, WriteError};
 
-pub use moe_draft::Policy;
+pub use moe_draft::{ManualClock, Policy, SharedClock};
 pub use moe_sample::SamplerParams;

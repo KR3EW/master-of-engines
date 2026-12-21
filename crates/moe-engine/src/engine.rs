@@ -119,6 +119,24 @@ impl Engine {
     where
         B: Backend + Send + 'static,
     {
+        Self::start_with_clock(backend, config, moe_draft::MonotonicClock::shared())
+    }
+
+    /// [`Engine::start`] with the clock the worker times its writing passes and draft steps
+    /// with, which is what the draft gate learns the costs of the backend from. A test with a
+    /// backend of given costs passes the clock that backend advances
+    /// ([`crate::toy::ToyBackend::with_given_cost`]); the tokens never depend on the clock.
+    ///
+    /// # Errors
+    /// If the thread cannot be started.
+    pub fn start_with_clock<B>(
+        backend: B,
+        config: EngineConfig,
+        clock: moe_draft::SharedClock,
+    ) -> std::io::Result<Engine>
+    where
+        B: Backend + Send + 'static,
+    {
         let vocab = backend.desc().vocab;
         let prefill_chunk = worker::effective_prefill_chunk(&config, &backend);
         let recommended = match &config.recommended_sampling {
@@ -148,7 +166,7 @@ impl Engine {
             let stats = Arc::clone(&stats);
             std::thread::Builder::new()
                 .name("moe-engine".to_owned())
-                .spawn(move || worker::run(backend, config, rx, stats, queued))?
+                .spawn(move || worker::run(backend, config, rx, stats, queued, clock))?
         };
         Ok(Engine {
             config,

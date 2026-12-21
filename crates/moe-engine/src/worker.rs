@@ -479,6 +479,8 @@ pub(crate) struct Adapter<B: Backend> {
     pub(crate) mtp_coupled: bool,
     /// Let the backend draw the tokens of writing rows (else read the logits and draw here).
     pub(crate) backend_picks: bool,
+    /// The clock passes and draft steps are timed with (the driver's clock).
+    pub(crate) clock: moe_draft::SharedClock,
 }
 
 impl<B: Backend> RowModel for Adapter<B> {
@@ -512,7 +514,7 @@ impl<B: Backend> RowModel for Adapter<B> {
     ) -> Result<(), ModelError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        let started = Instant::now();
+        let started = self.clock.seconds();
         self.shared.row_logprobs.borrow_mut().clear();
         self.shared.error.borrow_mut().take();
         picked.clear();
@@ -613,7 +615,7 @@ impl<B: Backend> RowModel for Adapter<B> {
                 return Err(ModelError::Sample(message));
             }
         }
-        let seconds = started.elapsed().as_secs_f64();
+        let seconds = self.clock.seconds() - started;
         core.counters.pass_seconds += seconds;
         let n = rows.len().clamp(1, 64);
         if core.counters.passes_by_rows.len() < n {
@@ -682,7 +684,7 @@ impl<B: Backend> RowModel for Adapter<B> {
                 continue;
             }
             let steps = request.depth.min(self.mtp_depth) as usize;
-            let started = Instant::now();
+            let started = self.clock.seconds();
             let result = if self.mtp_coupled {
                 let mut picker = MtpPicker(&self.shared);
                 core.backend
@@ -695,7 +697,7 @@ impl<B: Backend> RowModel for Adapter<B> {
             };
             match result {
                 Ok((probabilities, tokens)) => {
-                    let seconds = started.elapsed().as_secs_f64();
+                    let seconds = self.clock.seconds() - started;
                     core.counters.mtp_calls += 1;
                     core.counters.mtp_steps += tokens.len() as u64;
                     core.counters.mtp_seconds += seconds;
@@ -971,6 +973,7 @@ impl<B: Backend> Worker<B> {
         config: EngineConfig,
         stats: Arc<Mutex<EngineStats>>,
         queued: Arc<AtomicUsize>,
+        clock: moe_draft::SharedClock,
     ) -> Self {
         let prefill_chunk = effective_prefill_chunk(&config, &backend);
         let desc = backend.desc();
@@ -999,6 +1002,7 @@ impl<B: Backend> Worker<B> {
             mtp_depth,
             mtp_coupled: config.mtp_coupled,
             backend_picks: config.backend_picks,
+            clock: Arc::clone(&clock),
         };
         let device_cost = crate::cost::resolve(&config.cost, &config.backend_name);
         // The profile's limit of rows per pass with drafts (passes of more
@@ -1020,6 +1024,7 @@ impl<B: Backend> Worker<B> {
                 ..DriverConfig::default()
             },
         );
+        driver.set_clock(clock);
         // Source 0 of the gate is the model's own draft head.
         driver.gate_mut().set_claim_reading(0, config.mtp_claims);
         if let Some(cost) = &device_cost {
@@ -1776,8 +1781,9 @@ pub(crate) fn run<B: Backend>(
     rx: Receiver<Command>,
     stats: Arc<Mutex<EngineStats>>,
     queued: Arc<AtomicUsize>,
+    clock: moe_draft::SharedClock,
 ) {
-    let mut worker = Worker::new(backend, config, stats, queued);
+    let mut worker = Worker::new(backend, config, stats, queued, clock);
     worker.publish();
     'serve: loop {
         if worker.idle() {

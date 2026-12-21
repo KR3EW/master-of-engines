@@ -66,6 +66,11 @@ pub enum ClaimReading {
 }
 
 /// Time model of a pass.
+///
+/// A gate without a device profile starts from such a table and refits it from the
+/// passes it observes ([`Gate::observe_pass`]). What the starting table then stands for is
+/// its shape, the share of a pass that one further row costs; its level follows the
+/// observed passes from the first one on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CostTable {
     /// Time of a pass that does not depend on the number of rows (dense
@@ -138,6 +143,23 @@ impl CostProfile {
     }
 }
 
+/// Weight, in observations, of each of the two pseudo-observations the fit of the
+/// cost table starts from (they reproduce the starting table and decay with every
+/// observed pass).
+const FIT_PRIOR_WEIGHT: f64 = 4.0;
+
+/// Row counts of the two pseudo-observations.
+const FIT_PRIOR_ROWS: (usize, usize) = (1, 9);
+
+/// Least price of a further row the fit accepts, as a share of the mean observed
+/// pass: a slope that the measurements put at zero or below still leaves a row a
+/// price, so that hopeless candidates are not computed.
+const MIN_ROW_SHARE: f64 = 0.01;
+
+/// Observed drafts after which the step cost of a source with a planned cost
+/// ([`Gate::plan_step_cost`]) follows a moving average.
+const STEP_SETTLE: u32 = 4;
+
 /// Decay of the measured pass time per row count (per observation of that
 /// row count).
 const PROFILE_DECAY: f64 = 0.9;
@@ -196,6 +218,12 @@ pub struct GateCandidate {
 #[derive(Debug, Clone)]
 struct SourceState {
     step_cost_s: f64,
+    /// The step cost is a planning value in the units of the starting cost
+    /// table ([`Gate::plan_step_cost`]): until a draft of the source was
+    /// observed it follows the level of the observed passes.
+    step_planned: bool,
+    /// Drafts of the source observed since its step cost was planned.
+    step_seen: u32,
     trials: [f64; DEPTH_BUCKETS],
     hits: [f64; DEPTH_BUCKETS],
     claimed: [f64; DEPTH_BUCKETS],
@@ -236,7 +264,9 @@ pub struct AcceptanceEstimate {
     pub calibration: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Decayed sums of the observed passes: weights, rows, rows squared, seconds,
+/// rows times seconds.
+#[derive(Debug, Clone, Copy, Default)]
 struct Fit {
     s0: f64,
     s1: f64,
@@ -250,6 +280,11 @@ struct Fit {
 pub struct Gate {
     cfg: GateConfig,
     cost: CostTable,
+    /// The table the fit started from: the shape of a pass before any pass
+    /// with drafts was observed.
+    prior: CostTable,
+    /// What is left of the weight of the starting table's pseudo-observations.
+    prior_weight: f64,
     sources: Vec<SourceState>,
     fit: Fit,
     last_rate: f64,
@@ -294,14 +329,10 @@ impl Gate {
         let mut gate = Self {
             cfg,
             cost,
+            prior: cost,
+            prior_weight: FIT_PRIOR_WEIGHT,
             sources: Vec::new(),
-            fit: Fit {
-                s0: 0.0,
-                s1: 0.0,
-                s2: 0.0,
-                t0: 0.0,
-                t1: 0.0,
-            },
+            fit: Fit::default(),
             last_rate: 0.0,
             conversations: HashMap::new(),
             conversation_weight: DEFAULT_CONVERSATION_WEIGHT,
@@ -321,16 +352,9 @@ impl Gate {
     /// running fit restarts from the new values.
     pub fn set_cost_table(&mut self, cost: CostTable) {
         self.cost = cost;
-        // Two pseudo-observations (1 and 9 rows) that reproduce the table.
-        let (w, a, b) = (4.0, 1.0, 9.0);
-        let (ta, tb) = (cost.pass_seconds(1), cost.pass_seconds(9));
-        self.fit = Fit {
-            s0: 2.0 * w,
-            s1: w * (a + b),
-            s2: w * (a * a + b * b),
-            t0: w * (ta + tb),
-            t1: w * (a * ta + b * tb),
-        };
+        self.prior = cost;
+        self.prior_weight = FIT_PRIOR_WEIGHT;
+        self.fit = Fit::default();
     }
 
     /// Plans with pass times by row count from `profile` (measured on the
@@ -383,6 +407,8 @@ impl Gate {
     pub fn add_source(&mut self, step_cost_s: f64) -> usize {
         self.sources.push(SourceState {
             step_cost_s: sanitize_cost(step_cost_s),
+            step_planned: false,
+            step_seen: 0,
             trials: [0.0; DEPTH_BUCKETS],
             hits: [0.0; DEPTH_BUCKETS],
             claimed: [0.0; DEPTH_BUCKETS],
@@ -407,27 +433,81 @@ impl Gate {
         self.sources.get(source).map(|s| s.reading)
     }
 
-    /// Sets the cost of one draft step of `source`.
+    /// Sets the cost of one draft step of `source`, in seconds on this backend
+    /// (measured, or from a device profile).
     pub fn set_step_cost(&mut self, source: usize, step_cost_s: f64) {
         if let Some(s) = self.sources.get_mut(source) {
             s.step_cost_s = sanitize_cost(step_cost_s);
+            s.step_planned = false;
+            s.step_seen = 0;
+        }
+    }
+
+    /// Marks the step cost of `source` as a planning value that belongs to the
+    /// starting cost table: a share of a pass, not seconds on this backend. Until
+    /// a draft of the source was observed, the gate plans with that cost scaled
+    /// to the level of the observed passes; the first observed drafts then
+    /// replace it ([`observe_draft`](Self::observe_draft)). For the model's own
+    /// draft head on a backend without a device profile: with its planning
+    /// value in seconds, a backend with passes shorter than that value would
+    /// never ask the head and so never learn what a step really costs.
+    pub fn plan_step_cost(&mut self, source: usize) {
+        if let Some(s) = self.sources.get_mut(source) {
+            s.step_planned = true;
+            s.step_seen = 0;
         }
     }
 
     /// Records that `source` reported `seconds` for a proposal of `steps`
-    /// tokens; the cost per step follows as a moving average.
+    /// tokens; the cost per step follows as a moving average. For a source
+    /// with a planned step cost ([`plan_step_cost`](Self::plan_step_cost)) the
+    /// first four observations count differently: the cost is the
+    /// smallest of them (the first use of a draft program can take many times
+    /// its price), and the moving average starts from there.
     pub fn observe_draft(&mut self, source: usize, steps: usize, seconds: f64) {
         let Some(s) = self.sources.get_mut(source) else {
             return;
         };
         if steps > 0 && seconds.is_finite() && seconds >= 0.0 {
-            s.step_cost_s += 0.1 * (seconds / steps as f64 - s.step_cost_s);
+            let step = seconds / steps as f64;
+            if s.step_planned && s.step_seen < STEP_SETTLE {
+                s.step_cost_s = if s.step_seen == 0 {
+                    step
+                } else {
+                    s.step_cost_s.min(step)
+                };
+                s.step_seen += 1;
+            } else {
+                s.step_cost_s += 0.1 * (step - s.step_cost_s);
+            }
         }
     }
 
-    /// Cost of one draft step of `source`.
+    /// Cost of one draft step of `source` as the gate plans with it.
     pub fn step_cost(&self, source: usize) -> f64 {
-        self.sources.get(source).map_or(0.0, |s| s.step_cost_s)
+        let Some(s) = self.sources.get(source) else {
+            return 0.0;
+        };
+        if s.step_planned && s.step_seen == 0 {
+            s.step_cost_s * self.level()
+        } else {
+            s.step_cost_s
+        }
+    }
+
+    /// How long a pass with one row takes against what the starting cost table
+    /// says (1 before any pass was observed, and with a device profile, whose
+    /// costs are set in seconds).
+    fn level(&self) -> f64 {
+        if self.profile.is_some() {
+            return 1.0;
+        }
+        let level = self.cost.pass_seconds(1) / self.prior.pass_seconds(1);
+        if level.is_finite() && level > 0.0 {
+            level
+        } else {
+            1.0
+        }
     }
 
     /// Tokens per second the last planned pass was expected to deliver.
@@ -437,6 +517,16 @@ impl Gate {
 
     /// Records the measured time of a pass over `rows` rows and refits the
     /// cost table (decayed least squares on `base + rows * row`).
+    ///
+    /// The fit starts from two pseudo-observations that reproduce the starting
+    /// table. They say how the time of a pass grows with its rows, not how fast
+    /// the backend is: they are scaled to the level of the observed passes. A
+    /// backend whose passes are far shorter or longer than the starting table
+    /// says therefore keeps the table's threshold for a first draft row until
+    /// passes with different row counts show what a row really costs. (With
+    /// pseudo-observations in seconds, a backend with passes shorter than the
+    /// table's price of one row would never be given a draft row, and so
+    /// would never show the gate a pass that corrects it.)
     pub fn observe_pass(&mut self, rows: usize, seconds: f64) {
         if rows == 0 || !seconds.is_finite() || seconds <= 0.0 {
             return;
@@ -463,17 +553,58 @@ impl Gate {
         f.s2 = f.s2 * d + n * n;
         f.t0 = f.t0 * d + seconds;
         f.t1 = f.t1 * d + n * seconds;
-        let det = f.s0 * f.s2 - f.s1 * f.s1;
-        // Without spread in the row counts only the level can be fitted.
-        if det > 1e-3 * f.s0 * f.s0 {
-            let row = (f.s0 * f.t1 - f.s1 * f.t0) / det;
-            if row.is_finite() && row > 0.0 {
-                self.cost.row_s = row;
+        self.prior_weight *= d;
+        let f = self.fit;
+        // The level: the observed passes against what the starting table says for the
+        // same row counts.
+        let predicted = self.prior.pass_base_s * f.s0 + self.prior.row_s * f.s1;
+        let level = if predicted > 0.0 && predicted.is_finite() {
+            f.t0 / predicted
+        } else {
+            1.0
+        };
+        let w = self.prior_weight;
+        let (a, b) = (FIT_PRIOR_ROWS.0 as f64, FIT_PRIOR_ROWS.1 as f64);
+        let ta = level * self.prior.pass_seconds(FIT_PRIOR_ROWS.0);
+        let tb = level * self.prior.pass_seconds(FIT_PRIOR_ROWS.1);
+        let s0 = f.s0 + 2.0 * w;
+        let s1 = f.s1 + w * (a + b);
+        let s2 = f.s2 + w * (a * a + b * b);
+        let t0 = f.t0 + w * (ta + tb);
+        let t1 = f.t1 + w * (a * ta + b * tb);
+        let det = s0 * s2 - s1 * s1;
+        let fitted = if det > 1e-3 * s0 * s0 {
+            Some((s0 * t1 - s1 * t0) / det).filter(|row| row.is_finite())
+        } else {
+            None
+        };
+        match fitted {
+            Some(row) => {
+                let row = row.max(MIN_ROW_SHARE * f.t0 / f.s0);
+                let base = (t0 - row * s1) / s0;
+                if base.is_finite() && base >= 0.0 {
+                    self.cost = CostTable {
+                        pass_base_s: base,
+                        row_s: row,
+                    };
+                } else if s1 > 0.0 && (t0 / s1).is_finite() {
+                    // The time grows at least in proportion to the rows.
+                    self.cost = CostTable {
+                        pass_base_s: 0.0,
+                        row_s: t0 / s1,
+                    };
+                }
             }
-        }
-        let base = (f.t0 - self.cost.row_s * f.s1) / f.s0;
-        if base.is_finite() {
-            self.cost.pass_base_s = base.max(0.0);
+            None => {
+                // Without spread in the row counts only the level can be fitted: the
+                // table keeps its shape.
+                let now = self.cost.pass_base_s + self.cost.row_s * s1 / s0;
+                let factor = t0 / s0 / now;
+                if factor.is_finite() && factor > 0.0 {
+                    self.cost.pass_base_s *= factor;
+                    self.cost.row_s *= factor;
+                }
+            }
         }
     }
 
@@ -815,9 +946,10 @@ impl Gate {
         max_depth: usize,
         covered: &[f64],
     ) -> usize {
-        let Some(step) = self.sources.get(source).map(|s| s.step_cost_s) else {
+        if source >= self.sources.len() {
             return 0;
-        };
+        }
+        let step = self.step_cost(source);
         if step <= 0.0 || max_depth == 0 {
             return max_depth;
         }
@@ -1121,6 +1253,140 @@ mod tests {
             (c.pass_seconds(1) - 0.030).abs() < 1e-4 && c.row_s > 0.0,
             "{c:?}"
         );
+    }
+
+    /// The probability from which a first draft row is computed next to one
+    /// mandatory row, found by bisection.
+    fn first_row_threshold(g: &mut Gate) -> f64 {
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..40 {
+            let mid = 0.5 * (low + high);
+            let mut out = Vec::new();
+            g.select(&chain(&[mid]), 1, 16, &mut out);
+            if out.is_empty() {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        high
+    }
+
+    /// A backend without a profile, whatever its speed: passes of one row alone
+    /// move the level of the table, not the share of a pass a further row costs.
+    /// The gate keeps offering draft rows and so gets to see passes with more
+    /// rows.
+    #[test]
+    fn the_level_of_the_passes_does_not_shut_off_drafts() {
+        let planned = first_row_threshold(&mut Gate::new(
+            CostTable::planning_baseline(),
+            GateConfig::default(),
+        ));
+        assert!((0.21..0.23).contains(&planned), "{planned}");
+        let unit = CostTable::planning_baseline().pass_seconds(1);
+        // Passes far shorter than the table's price of one row, about as long,
+        // and far longer than the table's pass.
+        for factor in [0.01, 0.05, 0.2, 1.0, 5.0, 100.0] {
+            let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+            for passes in 1..=1000 {
+                g.observe_pass(1, factor * unit);
+                if [1, 2, 10, 100, 1000].contains(&passes) {
+                    let now = first_row_threshold(&mut g);
+                    assert!(
+                        (now - planned).abs() < 1e-6,
+                        "level {factor}, {passes} passes: {now}"
+                    );
+                    let one = g.cost_table().pass_seconds(1);
+                    assert!(
+                        (one / (factor * unit) - 1.0).abs() < 1e-9,
+                        "level {factor}, {passes} passes: {one}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Passes with different row counts show what a row costs on the backend:
+    /// nearly nothing (a pass that costs the same whatever its rows), or as
+    /// much as a pass (a backend that computes row after row).
+    #[test]
+    fn mixed_passes_teach_the_price_of_a_row() {
+        let unit = 0.05 * CostTable::planning_baseline().pass_seconds(1);
+        let mut flat = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let mut serial = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        for i in 0..300 {
+            let rows = 1 + i % 4;
+            flat.observe_pass(rows, unit);
+            serial.observe_pass(rows, rows as f64 * unit);
+        }
+        let (flat_at, serial_at) = (
+            first_row_threshold(&mut flat),
+            first_row_threshold(&mut serial),
+        );
+        assert!(flat_at < 0.05, "{flat_at}");
+        assert!(serial_at > 0.9, "{serial_at}");
+        // Passes of one row alone from here on: the learnt shape stays, also when
+        // the level moves.
+        for i in 0..3100 {
+            let level = if i < 3000 { 1.0 } else { 3.0 };
+            flat.observe_pass(1, level * unit);
+            serial.observe_pass(1, level * unit);
+        }
+        let (flat_then, serial_then) = (
+            first_row_threshold(&mut flat),
+            first_row_threshold(&mut serial),
+        );
+        assert!(flat_then < 0.05, "{flat_then}");
+        assert!(serial_then > 0.9, "{serial_then}");
+        for g in [&flat, &serial] {
+            let one = g.cost_table().pass_seconds(1);
+            assert!(one > 2.5 * unit && one < 3.0 * unit, "{one}");
+        }
+    }
+
+    /// The planning value of a draft step belongs to the starting table: on a
+    /// backend with far shorter passes the head is still asked, and its first
+    /// observed drafts say what a step costs there.
+    #[test]
+    fn a_planned_step_cost_follows_the_level_until_it_is_observed() {
+        let table = CostTable::planning_baseline();
+        let cfg = GateConfig {
+            explore_every: 0,
+            ..GateConfig::default()
+        };
+        let pass = 0.01 * table.pass_seconds(1);
+        // In seconds, the planning value of a step is several passes of this backend.
+        assert!(CostTable::PLANNING_MODEL_DRAFT_STEP_S > 4.0 * pass);
+        let mut fixed = Gate::new(table, cfg);
+        let f = fixed.add_source(CostTable::PLANNING_MODEL_DRAFT_STEP_S);
+        let mut planned = Gate::new(table, cfg);
+        let p = planned.add_source(CostTable::PLANNING_MODEL_DRAFT_STEP_S);
+        planned.plan_step_cost(p);
+        assert_eq!(planned.step_cost(p), fixed.step_cost(f), "nothing observed");
+        for g in [&mut fixed, &mut planned] {
+            for _ in 0..50 {
+                g.observe_pass(1, pass);
+            }
+        }
+        assert_eq!(fixed.draft_depth(f, 1, 3, &[]), 0);
+        assert!(planned.draft_depth(p, 1, 3, &[]) >= 1);
+        let share = CostTable::PLANNING_MODEL_DRAFT_STEP_S / table.pass_seconds(1);
+        assert!((planned.step_cost(p) / pass - share).abs() < 1e-9);
+        // The first use takes long, the drafts after it show the price.
+        planned.observe_draft(p, 2, 2.0 * 40.0 * pass);
+        assert!((planned.step_cost(p) - 40.0 * pass).abs() < 1e-12);
+        planned.observe_draft(p, 2, 2.0 * 0.02 * pass);
+        assert!((planned.step_cost(p) - 0.02 * pass).abs() < 1e-12);
+        for _ in 0..40 {
+            planned.observe_draft(p, 1, 0.03 * pass);
+        }
+        let now = planned.step_cost(p);
+        assert!((now / pass - 0.03).abs() < 0.002, "{}", now / pass);
+        // A cost set in seconds stays as it is.
+        planned.set_step_cost(p, 0.25);
+        assert_eq!(planned.step_cost(p), 0.25);
+        planned.observe_draft(p, 1, 0.35);
+        assert!((planned.step_cost(p) - 0.26).abs() < 1e-12);
     }
 
     #[test]
