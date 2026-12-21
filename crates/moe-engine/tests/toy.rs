@@ -484,6 +484,11 @@ fn cancelling_stops_the_work_and_keeps_the_engine_usable() {
         .generate(request(&long, 10, SamplerParams::default(), 1))
         .unwrap();
     assert!(matches!(generation.recv(), Some(Event::Prompt { .. })));
+    // Cancel once two chunks are read, so that a resuming point exists (the prompt is
+    // read step by step; a handle dropped before the first step leaves nothing to keep).
+    wait_until("two chunks of the prompt to be read", || {
+        slow.stats().prefill_rows >= 128
+    });
     drop(generation);
     wait_until("the cancelled prompt to leave", || {
         slow.stats().cancelled == 2
