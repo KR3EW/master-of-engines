@@ -139,10 +139,10 @@ pub const MAX_ABORT_ENV: &str = "MOE_VK_MAX_ABORT_S";
 /// The bound only ever tightens: an abort limit above it is lowered to it,
 /// one below it stays as it is, and nothing raises a limit. It holds for the
 /// limit a device is opened with and for every later change
-/// ([`Gpu::set_limits`]), also for the changes that raise the limit on
-/// purpose for a while (the upload of a model, the first use of the
-/// kernels): under a bound such a submission ends with a safety stop when it
-/// takes longer. The soft budget, the planning target, is not changed.
+/// ([`Gpu::set_limits`]), also for a caller that allows more for a while (a
+/// tool that gives the first use of the kernels a limit of its own): under a
+/// bound such a submission ends with a safety stop when it takes longer. The
+/// soft budget, the planning target, is not changed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AbortBound(Option<f64>);
 

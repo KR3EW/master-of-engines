@@ -233,9 +233,10 @@ Environment: `MOE_VULKAN_LIB` (path of the loader library), `MOE_VK_DEVICE`
 used by the tests; a filled cache replaces the compiler), `MOE_VK_MAX_ABORT_S`
 (an upper bound in seconds of the abort limit per submission, for a shared
 device whose owner allows only short submissions: every device is opened
-under it and no later change of the limit goes above it, also not the raises
-for an upload or a first use; it only ever tightens, and a value that is not
-a positive number is an error).
+under it and no later change of the limit goes above it; it only ever
+tightens, and a value that is not a positive number is an error). The abort
+limit is the caller's: loading a model changes no limit, its upload
+submissions run under the one that is set.
 
 ## Filling and checking a kernel cache
 

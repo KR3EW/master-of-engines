@@ -823,8 +823,6 @@ struct Planner<'w> {
 const PIECE_BYTES: u64 = 32 << 20;
 /// Experts reordered and uploaded per batch.
 const EXPERT_BATCH: usize = 32;
-/// Abort limit of one upload submission in seconds (see `load_with`).
-const UPLOAD_ABORT_S: f64 = 10.0;
 
 impl<'w> Planner<'w> {
     fn add_group(&mut self, g: WeightGroup, bytes: u64) {
@@ -1777,14 +1775,15 @@ impl DeviceModel {
         let total = memory.weight_bytes;
         let mut buf = Vec::new();
         let jobs = std::mem::take(&mut lay.planner.jobs);
-        // An upload submission copies at most the staging size (64 MiB, a
-        // few milliseconds of device work); its wall clock includes the
-        // first use of fresh pages of the target buffer, which the driver
-        // provides at submission and which can take a second for a buffer
-        // of 4 GiB. The abort limit is meant for device work, so it is
-        // raised for the uploads and restored afterwards.
-        let (budget_s, abort_s) = (gpu.config().budget_s, gpu.config().abort_s);
-        gpu.set_limits(budget_s, abort_s.max(UPLOAD_ABORT_S));
+        // The upload submissions run under the abort limit of the caller,
+        // like every other submission: the load changes no limit. An upload
+        // submission copies at most the staging size, which is little device
+        // work, but its wall clock includes the first use of fresh pages of
+        // the target buffer, which a driver provides at submission and
+        // which can take long for a large buffer. A caller whose limit is
+        // too tight for that gets a safety stop here and decides itself: a
+        // limit of its own for the load, or `UploadMode::Direct`, where the
+        // host writes the pages and the upload submits nothing.
         let result = (|| -> Result<()> {
             let mut done = 0u64;
             for job in &jobs {
@@ -1815,7 +1814,6 @@ impl DeviceModel {
             }
             Ok(())
         })();
-        gpu.set_limits(budget_s, abort_s);
         if let Err(e) = result {
             if !gpu.is_lost() {
                 arena.free(gpu);
