@@ -507,6 +507,9 @@ pub fn selftest(gpu: &mut Gpu, kernels: &mut Kernels, measure: bool) -> Value {
             Err(e) => gdp[k] = json!(e.to_string()),
         }
     }
+    // Every kernel of the GDP state (reference and sequential plans), the
+    // bit check of each plan and the best one.
+    gdp["kernels"] = super::gdpseq::selftest_section(gpu, kernels, &chunks, 5);
     out["gdp_sequential"] = gdp;
     // Shapes of Mistral 5 Nano: GDP input projections (BF16), feed-forward
     // w1 (FP8), GDP output (BF16, two rows per workgroup on the write path).

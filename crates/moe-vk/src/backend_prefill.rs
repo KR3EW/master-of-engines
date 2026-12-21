@@ -294,6 +294,22 @@ impl VkBackend {
             counters.trunk_bytes += r.trunk_bytes;
             counters.expert_bytes += r.expert_bytes;
             counters.expert_items += r.experts_used.iter().map(|e| u64::from(*e)).sum::<u64>();
+            *counters
+                .prefill_profile
+                .entry("recording".into())
+                .or_default() += r.run.record_s;
+            *counters
+                .prefill_profile
+                .entry("host_prepare".into())
+                .or_default() += r.prepare_s;
+            if r.labels.len() == r.run.seconds.len() {
+                for ((label, _), s) in r.labels.iter().zip(&r.run.seconds) {
+                    *counters
+                        .prefill_profile
+                        .entry(crate::prefill::run::adapt::category(label).into())
+                        .or_default() += s;
+                }
+            }
         }
     }
 

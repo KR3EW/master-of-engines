@@ -266,6 +266,8 @@ pub struct PassCounters {
     pub prefill_longest_s: f64,
     /// Rows read again after a commit that kept only part of a prefill chain.
     pub prefill_recomputed_rows: u32,
+    /// Prefill: seconds per kind of work (profile runs) and of recording.
+    pub prefill_profile: BTreeMap<String, f64>,
     /// Draft steps of the MTP block.
     pub draft_steps: u32,
     /// Of those, steps whose token the head drew from the draft short list of the
@@ -314,6 +316,7 @@ impl PassCounters {
                 "seconds": self.prefill_seconds,
                 "longest_submission_s": self.prefill_longest_s,
                 "recomputed_rows": self.prefill_recomputed_rows,
+                "profile_s": self.prefill_profile,
             },
             "draft": {
                 "steps": self.draft_steps,

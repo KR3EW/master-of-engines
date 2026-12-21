@@ -20,6 +20,7 @@ use moe_vk::backend::{VkBackend, VkOptions};
 use moe_vk::gdp::GdpStatePool;
 use moe_vk::kvstore::{KvStore, StorePrecision, StoreShape};
 use moe_vk::model::{DeviceModel, LoadOptions};
+use moe_vk::prefill::gdpconv::{ConvKernel, ConvParPlan};
 use moe_vk::prefill::plan::Interruption;
 use moe_vk::prefill::run::{Prefill, PrefillOptions};
 use moe_vk::{DeviceConfig, Gpu, Kernels};
@@ -558,6 +559,9 @@ fn nano_shape_prefill_equals_the_write_path() {
                 max_rows: 2304,
                 max_context: 4096,
                 capture_streams: true,
+                // The row-parallel convolution in the real shape (the
+                // default on a device without profile is the row kernel).
+                gdp_conv: ConvKernel::Par(ConvParPlan::DEFAULT),
                 ..PrefillOptions::default()
             },
         )
