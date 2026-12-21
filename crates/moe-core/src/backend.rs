@@ -522,6 +522,13 @@ pub trait Backend {
         None
     }
 
+    /// How many checkpoints the backend can hold at once over all conversations, or `None`
+    /// if it sets no limit. The engine keeps fewer: taking a checkpoint beyond the limit is an
+    /// error.
+    fn checkpoint_capacity(&self) -> Option<usize> {
+        None
+    }
+
     /// Bytes a checkpoint holds, or `None` if the backend cannot tell.
     fn checkpoint_bytes(&self, checkpoint: &Self::Checkpoint) -> Option<u64> {
         let _ = checkpoint;

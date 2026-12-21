@@ -1363,3 +1363,134 @@ fn tasks_on_one_system_text_reuse_it_up_to_where_they_part() {
     let (_, third) = run(&held, request(&task(13), 4, SamplerParams::default(), 3));
     assert_eq!(third.cached_tokens, 700, "{third:?}");
 }
+
+/// A checkpoint of [`Limited`]: counted while it lives.
+struct LimitedCheckpoint {
+    inner: usize,
+    live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for LimitedCheckpoint {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A backend that holds at most `capacity` checkpoints at once (like the state pool of the
+/// Vulkan backend) and refuses one more.
+struct Limited {
+    toy: ToyBackend,
+    capacity: usize,
+    live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    most: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl moe_core::Backend for Limited {
+    type Error = moe_engine::toy::ToyError;
+    type Checkpoint = std::sync::Arc<LimitedCheckpoint>;
+
+    fn desc(&self) -> &moe_core::ModelDesc {
+        self.toy.desc()
+    }
+    fn open(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.toy.open(c)
+    }
+    fn close(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.toy.close(c)
+    }
+    fn committed_len(&self, c: u64) -> Option<u64> {
+        self.toy.committed_len(c)
+    }
+    fn forward(
+        &mut self,
+        rows: &[moe_core::RowRequest],
+        options: &moe_core::PassOptions,
+    ) -> Result<moe_core::PassOutput, Self::Error> {
+        self.toy.forward(rows, options)
+    }
+    fn commit(&mut self, rows: &[u32]) -> Result<(), Self::Error> {
+        self.toy.commit(rows)
+    }
+    fn checkpoint(&mut self, c: u64) -> Result<Self::Checkpoint, Self::Error> {
+        let live = self.live.load(Ordering::Relaxed);
+        assert!(
+            live < self.capacity,
+            "checkpoint {} of at most {}",
+            live + 1,
+            self.capacity
+        );
+        let inner = self.toy.checkpoint(c)?;
+        self.live.fetch_add(1, Ordering::Relaxed);
+        self.most.fetch_max(live + 1, Ordering::Relaxed);
+        Ok(std::sync::Arc::new(LimitedCheckpoint {
+            inner,
+            live: self.live.clone(),
+        }))
+    }
+    fn rollback(&mut self, c: u64, checkpoint: &Self::Checkpoint) -> Result<(), Self::Error> {
+        self.toy.rollback(c, &checkpoint.inner)
+    }
+    fn export_state(&self, c: u64) -> Result<moe_core::ConversationState, Self::Error> {
+        self.toy.export_state(c)
+    }
+    fn import_state(
+        &mut self,
+        c: u64,
+        state: moe_core::ConversationState,
+    ) -> Result<(), Self::Error> {
+        self.toy.import_state(c, state)
+    }
+    fn mtp_draft(
+        &mut self,
+        c: u64,
+        first: u32,
+        steps: usize,
+    ) -> Result<moe_core::MtpDraft, Self::Error> {
+        self.toy.mtp_draft(c, first, steps)
+    }
+    fn checkpoint_capacity(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+}
+
+/// Long prompts read in chunks of a few rows (as a backend reads them through its write
+/// passes) and many held conversations never ask the backend for more checkpoints than it can
+/// hold: the engine drops checkpoints of idle conversations first, and a long prompt gets
+/// resuming points far apart. The tokens stay those of an engine without the limit.
+#[test]
+fn the_engine_keeps_the_checkpoints_within_what_the_backend_holds() {
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let config = EngineConfig {
+        prefill_chunk: 4,
+        max_held: 8,
+        ..EngineConfig::default()
+    };
+    let limited = Engine::start(
+        Limited {
+            toy: ToyBackend::new(VOCAB, 3),
+            capacity: 6,
+            live: live.clone(),
+            most: most.clone(),
+        },
+        config.clone(),
+    )
+    .unwrap();
+    let free = Engine::start(ToyBackend::new(VOCAB, 3), config).unwrap();
+    let shared = prompt(90, 2500);
+    for i in 0..10u32 {
+        let mut p = if i % 2 == 0 {
+            shared.clone()
+        } else {
+            prompt(91 + i, 300)
+        };
+        p.extend_from_slice(&prompt(100 + i, 20));
+        let r = || request(&p, 8, SamplerParams::greedy(), 1);
+        let (got, summary) = run(&limited, r());
+        let (want, _) = run(&free, r());
+        assert_eq!(got, want, "request {i}");
+        assert_eq!(summary.finish, Finish::Length, "request {i}");
+    }
+    assert!(most.load(Ordering::Relaxed) <= 6);
+    assert!(limited.stats().checkpoints_dropped > 0);
+}

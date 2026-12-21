@@ -37,7 +37,7 @@ pub(crate) enum Command {
 }
 
 /// Checkpoints kept per conversation.
-const MAX_CHECKPOINTS: usize = 8;
+pub(crate) const MAX_CHECKPOINTS: usize = 8;
 
 /// Tokens per page of the stores the pinned checkpoints round down to ([`ConvRec::pinned`]).
 const PIN_PAGE: usize = 256;
@@ -121,6 +121,8 @@ pub(crate) struct Counters {
     shortlists_sent: u64,
     /// Writing passes by row count (index `rows - 1`): passes and seconds.
     passes_by_rows: Vec<(u64, f64)>,
+    /// Checkpoints dropped to stay within what the backend can hold.
+    checkpoints_dropped: u64,
 }
 
 /// The backend and everything that mirrors its state.
@@ -145,6 +147,56 @@ pub(crate) struct Core<B: Backend> {
 }
 
 impl<B: Backend> Core<B> {
+    /// Keeps the checkpoints of all conversations within what the backend can hold
+    /// ([`Backend::checkpoint_capacity`]) with `reserve` more to come for `keep`: drops
+    /// checkpoints of other idle conversations first (inner ones before the last, the
+    /// conversation with the most first), then inner ones of `keep`. A checkpoint is only a
+    /// point to return to; dropping one costs recomputation, never correctness. Pinned
+    /// checkpoints (where cached prompts part) go last.
+    pub(crate) fn make_checkpoint_room(&mut self, keep: u64, reserve: usize) {
+        let Some(capacity) = self.backend.checkpoint_capacity() else {
+            return;
+        };
+        let held = |c: &HashMap<u64, ConvRec<B::Checkpoint>>| -> usize {
+            c.values()
+                .map(|r| r.checkpoints.len() + r.ahead.len())
+                .sum()
+        };
+        while held(&self.convs) + reserve > capacity {
+            // The victim: an idle other conversation with the most checkpoints, else `keep`.
+            let victim = self
+                .convs
+                .iter()
+                .filter(|(id, r)| **id != keep && !r.busy && !r.checkpoints.is_empty())
+                .max_by_key(|(_, r)| r.checkpoints.len())
+                .map(|(id, _)| *id)
+                .or_else(|| {
+                    self.convs
+                        .get(&keep)
+                        .filter(|r| r.checkpoints.len() > 1)
+                        .map(|_| keep)
+                });
+            let Some(id) = victim else { break };
+            let Some(rec) = self.convs.get_mut(&id) else {
+                break;
+            };
+            let n = rec.checkpoints.len();
+            // Inner unpinned first (the last one is where the conversation stands), then the
+            // last one of an idle conversation, then pinned ones.
+            let pick = (0..n.saturating_sub(1))
+                .find(|&i| !rec.pinned.contains(&rec.checkpoints[i].0))
+                .or_else(|| (id != keep).then(|| n - 1))
+                .or_else(|| (n > 1).then_some(0));
+            match pick {
+                Some(i) => {
+                    rec.checkpoints.remove(i);
+                    self.counters.checkpoints_dropped += 1;
+                }
+                None => break,
+            }
+        }
+    }
+
     /// A core without conversations.
     pub(crate) fn new(backend: B, options: PassOptions) -> Self {
         Core {
@@ -1377,6 +1429,8 @@ impl<B: Backend> Worker<B> {
         {
             let mut guard = core.borrow_mut();
             let core = &mut *guard;
+            // Room for the checkpoint of this step and the one at the end of the prompt.
+            core.make_checkpoint_room(job.conv, 2);
             let rec = core
                 .convs
                 .get_mut(&job.conv)
@@ -1621,6 +1675,7 @@ impl<B: Backend> Worker<B> {
             logit_rows_read: core.counters.logit_rows_read,
             picked_rows: core.counters.picked_rows,
             head_shortcuts: core.counters.head_shortcuts,
+            checkpoints_dropped: core.counters.checkpoints_dropped,
             shortlist_coverage: self.shared.shortlist.borrow().coverage(),
             shortlists_sent: core.counters.shortlists_sent,
             prompt_tokens: self.totals.prompt_tokens,

@@ -3839,6 +3839,12 @@ impl Backend for VkBackend {
     fn checkpoint_bytes(&self, _checkpoint: &VkCheckpoint) -> Option<u64> {
         Some(self.pool.slot_bytes())
     }
+
+    /// The state pool has room for the open conversations, the rows of one
+    /// pass and [`VkOptions::max_checkpoints`] checkpoints.
+    fn checkpoint_capacity(&self) -> Option<usize> {
+        Some(self.opts.max_checkpoints as usize)
+    }
 }
 
 /// One submission of a recorded program, as planned.
