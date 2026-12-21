@@ -127,9 +127,10 @@ struct Args {
     hash_logits: bool,
     probe_rows: Vec<usize>,
     probe_passes: usize,
+    prefill_attn_plain: bool,
 }
 
-const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
+const USAGE: &str = "usage: vk_generate <model-dir> [--tier exact|bf16|fast|fast-v0|dense8-v0|FILE.json] [--text T | --text-file F | --tokens F | --prompt N] [--gen N] [--chunk N] [--sampled] [--seed S] [--mtp] [--compare-ref] [--measured] [--max-context N] [--cache-dir D] [--warm-cache] [--plan-only] [--max-gpu-bytes N] [--time-limit S] [--fence-timeout S] [--budget S] [--abort-after S] [--plan-gbps G] [--no-bos] [--kv f32|fp8] [--write-path] [--prefill-threshold N] [--prefill-chunk N] [--prefill-tflops X] [--prefill-profile] [--prefill-standard-experts] [--prefill-gdp-plan P] [--prefill-attn-plain] [--kernel-tuning device|standard|radeon-8060s|radeon-8060s-g128|radeon-8060s-standard-order|FILE.json] [--warm-kernels] [--gpu-timestamps] [--all-barriers] [--runs FILE.json] [--quiet] [--out FILE]";
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
@@ -181,6 +182,7 @@ fn parse() -> Result<Args, String> {
         hash_logits: false,
         probe_rows: Vec::new(),
         probe_passes: 8,
+        prefill_attn_plain: false,
     };
     fn val(it: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
         it.next().ok_or(format!("{name} needs a value"))
@@ -245,6 +247,7 @@ fn parse() -> Result<Args, String> {
             "--warm-kernels" => a.warm_kernels = true,
             "--gpu-timestamps" => a.gpu_timestamps = true,
             "--all-barriers" => a.all_barriers = true,
+            "--prefill-attn-plain" => a.prefill_attn_plain = true,
             "--runs" => a.runs = Some(PathBuf::from(val(&mut it, &name)?)),
             "--kernel-tuning" => a.kernel_tuning = val(&mut it, &name)?,
             "--no-bos" => a.bos = false,
@@ -491,6 +494,7 @@ fn vk_options(args: &Args, load: LoadOptions, device: DeviceConfig) -> VkOptions
                 ..moe_vk::prefill::ops::PfCost::default()
             },
             cost_from_device: args.prefill_tflops.is_none(),
+            attn_fast: !args.prefill_attn_plain,
             profile: args.prefill_profile,
             gdp_kernel: args.prefill_gdp,
             expert_kernels: if args.prefill_standard_experts {

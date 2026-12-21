@@ -10,7 +10,11 @@
 //!   persistent pipelines and the abort rule.
 //! * [`rig`]: data in the real shapes, routes by expert, the checks
 //!   against the twins and the timed passes of the search.
+//! * [`attn`]: the attention of a prefill chunk stage by stage, and
+//!   bit-equal variants of its stages.
 
+#[path = "prefill4_attn.rs"]
+pub mod attn;
 #[path = "pvariant_dev.rs"]
 pub mod dev;
 #[path = "pvariant_f16.rs"]

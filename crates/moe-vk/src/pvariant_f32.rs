@@ -985,6 +985,29 @@ pub fn dense_variants() -> Vec<ProdVariant> {
     ]
 }
 
+/// Round 4, dense, bit-equal: the round-1 winner `c-64x64-4x4-g8` with more
+/// blocks per barrier pair, other launch bands, taller and wider tiles, and
+/// without prefetch.
+pub fn dense_variants_r4() -> Vec<ProdVariant> {
+    use Class::BitEqual as B;
+    use Inner::CompMajor as C;
+    let mut v = vec![
+        pv("c-64x64-4x4-g8", 64, 64, 4, 4, 1, 8, C, false, B),
+        pv("c-64x64-4x4-g8-k2", 64, 64, 4, 4, 2, 8, C, false, B),
+        pv("c-64x64-4x4-g8-k4", 64, 64, 4, 4, 4, 8, C, false, B),
+        pv("c-64x64-4x4-g16", 64, 64, 4, 4, 1, 16, C, false, B),
+        pv("c-64x64-4x4-g32", 64, 64, 4, 4, 1, 32, C, false, B),
+        pv("c-64x128-4x8-g8", 64, 128, 4, 8, 1, 8, C, false, B),
+        pv("c-128x64-8x4-g8-k2", 128, 64, 8, 4, 2, 8, C, false, B),
+        pv("c-32x128-2x8-g16", 32, 128, 2, 8, 1, 16, C, false, B),
+        pv("c-64x32-4x2-g8", 64, 32, 4, 2, 1, 8, C, false, B),
+    ];
+    let mut np = pv("c-64x64-4x4-g8-np", 64, 64, 4, 4, 1, 8, C, false, B);
+    np.prefetch = false;
+    v.push(np);
+    v
+}
+
 /// The expert up-projection variants of the search (`tn` is the tile
 /// height of their routing).
 pub fn up_variants() -> Vec<ProdVariant> {

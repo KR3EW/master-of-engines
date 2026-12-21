@@ -58,6 +58,12 @@ pub const MAX_SNAPSHOTS: u32 = 16;
 /// How a [`Prefill`] is set up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrefillOptions {
+    /// Attention kernels of the prefill path: the weighted sums with every
+    /// key read once per lane (`kloop`) and the selection of the best
+    /// positions by subgroup scans ([`crate::pvariant::attn`]); the same
+    /// operations in the same order, so the same bits. `false`: the kernels
+    /// of [`PfAttnKey`].
+    pub attn_fast: bool,
     /// Largest number of rows of a chunk.
     pub max_rows: u32,
     /// Largest context of a conversation (the mirror and the score rows).
@@ -125,6 +131,7 @@ pub struct PrefillOptions {
 impl Default for PrefillOptions {
     fn default() -> Self {
         PrefillOptions {
+            attn_fast: true,
             max_rows: 2048,
             max_context: 8192,
             query_batch: 256,
@@ -2281,8 +2288,10 @@ impl Prefill {
                             PfAttnKernel::Score
                         }),
                     )?;
-                    let select_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Select))?;
-                    let chunk_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Chunk))?;
+                    let select_pipe =
+                        build_attn_fast(gpu, kernels, &akey(PfAttnKernel::Select), o.attn_fast)?;
+                    let chunk_pipe =
+                        build_attn_fast(gpu, kernels, &akey(PfAttnKernel::Chunk), o.attn_fast)?;
                     let sum_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Sum))?;
                     let mut q0 = 0u32;
                     while q0 < rows {
@@ -2878,6 +2887,38 @@ impl Prefill {
     pub fn fills_mtp(&self) -> bool {
         self.mtp.is_some()
     }
+}
+
+/// [`build_attn`], with the selection and the weighted sums of the faster
+/// kernels of the same bits when `fast` (strict keys only).
+fn build_attn_fast(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    key: &PfAttnKey,
+    fast: bool,
+) -> Result<crate::device::PipelineId> {
+    if fast && key.strict {
+        let (glsl, id) = match key.kernel {
+            PfAttnKernel::Select
+                if crate::pvariant::attn::select_scan_requires()
+                    .unmet(&gpu.caps().limits())
+                    .is_none() =>
+            {
+                (
+                    crate::pvariant::attn::select_scan_glsl(key.shape, key.context)?,
+                    crate::pvariant::attn::select_scan_id(key.shape, key.context),
+                )
+            }
+            PfAttnKernel::Chunk => (
+                crate::pvariant::attn::chunk_kloop_glsl(key.shape, key.context)?,
+                format!("{}/kloop", key.id()),
+            ),
+            _ => return build_attn(gpu, kernels, key),
+        };
+        let spirv = kernels.compiler.spirv(&glsl)?;
+        return gpu.pipeline(&id, &spirv);
+    }
+    build_attn(gpu, kernels, key)
 }
 
 fn build_attn(

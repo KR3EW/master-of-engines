@@ -19,7 +19,8 @@
 //! statistics and internal representations of every kernel), `--device N`,
 //! `--quick`, `--fill-cache`, `--dump-glsl DIR`, `--round 2` (the second
 //! family's round-2 variants: the round-1 winners as references),
-//! `--round 3` (experts only: the bit decode of the weights),
+//! `--round 3` (experts only: the bit decode of the weights), `--round 4`
+//! (first family, dense: bit-equal variants around `c-64x64-4x4-g8`),
 //! `--probe-only` (only the peak and the probe of the matrix instruction),
 //! `--probe-bits` (only the peak and the bit-pattern probe: chosen products,
 //! repeats, reverse order), `--min-bandwidth G` (quiet
@@ -266,7 +267,12 @@ fn k1_list(a: &Args, kind: &str, lds: u32) -> Vec<K1> {
     match kind {
         "dense" => {
             out.push(K1::Dense(None));
-            for v in pf32::dense_variants() {
+            let list = if a.round == 4 {
+                pf32::dense_variants_r4()
+            } else {
+                pf32::dense_variants()
+            };
+            for v in list {
                 if wanted(a, v.name) && v.shared_bytes() <= lds {
                     out.push(K1::Dense(Some(v)));
                 }
