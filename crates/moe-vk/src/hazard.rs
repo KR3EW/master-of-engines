@@ -18,10 +18,15 @@
 //! therefore reported even when the two ranges happen not to overlap; such
 //! a pair needs a barrier anyway or a reason it does not.
 //!
-//! Two dispatches of the same pipeline with the same buffers whose push
-//! constants differ only in the control slot (word 0) and the unit offset
-//! (word 15) are parts of one stage the planner cut along its units; they
-//! are independent by construction and never reported against each other.
+//! Two dispatches of the same kernel are parts of one stage, and not
+//! reported against each other, in two cases only ([`same_stage`]): pieces of
+//! a stage the planner cut along its units (everything equal but the control
+//! slot and the unit offset), and parts of one matrix over the segments of
+//! its arena placement, for the kernels named in [`MATRIX_SEGMENT_KERNELS`]
+//! (they differ only in the words and the binding that select the segment).
+//! Any other pair of the same kernel without a barrier, for example a chain
+//! where one layer reads what the same kernel wrote for the layer before,
+//! is reported.
 //!
 //! Every recorded sequence counts from its start: a sequence is replayed
 //! only after the previous one has finished (its fences were waited for).
@@ -186,27 +191,71 @@ struct Touch {
     lo: u64,
     hi: u64,
     by: String,
-    part: Option<Part>,
+    cmd: Option<DispatchKey>,
 }
 
-/// What makes two dispatches parts of one stage.
-type Part = (PipelineId, [BufferId; BINDINGS], [u32; PC_WORDS]);
+/// Kernel, buffers and push constants of a dispatch.
+type DispatchKey = (PipelineId, [BufferId; BINDINGS], [u32; PC_WORDS]);
 
-fn part_of(cmd: &Cmd) -> Option<Part> {
-    match cmd {
-        Cmd::Dispatch {
-            pipeline,
-            buffers,
-            pc,
-            ..
-        } => {
-            let mut p = *pc;
-            p[0] = 0;
-            p[PC_WORDS - 1] = 0;
-            Some((*pipeline, *buffers, p))
-        }
-        _ => None,
+/// Push-constant word with the first unit of a piece (prefill kernels).
+const UNIT_OFFSET_WORD: usize = PC_WORDS - 1;
+
+/// Kernels that run one matrix in parts over the segments of its arena
+/// placement, with a barrier only before the first part. The parts differ
+/// only in the push-constant words of [`SEGMENT_WORDS`] (rows of the segment,
+/// word offset of its weights, first row) and in the buffer at
+/// [`SEGMENT_BINDING`] (the arena chunk); input and output bases are the same,
+/// and every part writes only its own output rows. Each entry names the
+/// places that cut a matrix this way.
+pub const MATRIX_SEGMENT_KERNELS: &[(&str, &str)] = &[
+    ("trunk-prod/", "trunk.rs: the products of the trunk"),
+    (
+        "dense/",
+        "dense.rs: `DenseOp` and `dense_stages` (attention, MTP)",
+    ),
+    (
+        "head-logits/",
+        "head.rs: logits of all rows and the list of the head",
+    ),
+    (
+        "pf-prod/",
+        "prefill_ops.rs: `prod_pieces` of the prefill path",
+    ),
+];
+/// See [`MATRIX_SEGMENT_KERNELS`].
+pub const SEGMENT_WORDS: [usize; 3] = [1, 2, 8];
+/// See [`MATRIX_SEGMENT_KERNELS`].
+pub const SEGMENT_BINDING: usize = 1;
+
+/// How two dispatches of one kernel without a barrier between them are
+/// independent, if they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameStage {
+    /// Pieces of one stage cut along its units: everything equal but the
+    /// control slot (word 0) and the unit offset of the prefill kernels.
+    Pieces,
+    /// Parts of one matrix over the segments of its placement (a declared
+    /// kernel of [`MATRIX_SEGMENT_KERNELS`]).
+    Segments,
+}
+
+/// Whether `a` and `b` (same kernel `name`) are parts of one stage.
+pub fn same_stage(a: &DispatchKey, b: &DispatchKey, name: &str) -> Option<SameStage> {
+    if a.0 != b.0 {
+        return None;
     }
+    let pcs: Vec<usize> = (1..PC_WORDS).filter(|i| a.2[*i] != b.2[*i]).collect();
+    let bufs: Vec<usize> = (0..BINDINGS).filter(|i| a.1[*i] != b.1[*i]).collect();
+    if bufs.is_empty() && pcs.iter().all(|w| *w == UNIT_OFFSET_WORD) {
+        return Some(SameStage::Pieces);
+    }
+    let declared = MATRIX_SEGMENT_KERNELS
+        .iter()
+        .any(|(prefix, _)| name.starts_with(prefix));
+    (declared
+        && pcs.iter().all(|w| SEGMENT_WORDS.contains(w))
+        && bufs.iter().all(|b| *b == SEGMENT_BINDING))
+    .then_some(SameStage::Segments)
 }
 
 /// The follower of one recorded sequence.
@@ -221,10 +270,25 @@ pub struct Checker {
     /// between (reported, not refused: at whole-buffer granularity two
     /// dispatches into different ranges of one buffer look the same).
     pub overwrites: Vec<String>,
+    /// Reads of what an earlier dispatch of the same stage wrote, excused by
+    /// [`same_stage`] (listed for reports).
+    pub excused: Vec<String>,
 }
 
-fn overlaps(t: &Touch, buffer: BufferId, lo: u64, hi: u64, part: &Option<Part>) -> bool {
-    t.buffer == buffer && lo < t.hi && t.lo < hi && (part.is_none() || t.part != *part)
+fn key_of(cmd: &Cmd) -> Option<DispatchKey> {
+    match cmd {
+        Cmd::Dispatch {
+            pipeline,
+            buffers,
+            pc,
+            ..
+        } => Some((*pipeline, *buffers, *pc)),
+        _ => None,
+    }
+}
+
+fn overlaps(t: &Touch, buffer: BufferId, lo: u64, hi: u64) -> bool {
+    t.buffer == buffer && lo < t.hi && t.lo < hi
 }
 
 impl Checker {
@@ -245,9 +309,9 @@ impl Checker {
         access: &dyn Fn(PipelineId) -> [Access; BINDINGS],
         name: &dyn Fn(PipelineId) -> String,
     ) {
-        let part = part_of(cmd);
         let mut reads: Vec<(BufferId, u64, u64)> = Vec::new();
         let mut writes: Vec<(BufferId, u64, u64)> = Vec::new();
+        let mine = key_of(cmd);
         let what = match cmd {
             Cmd::Barrier => {
                 self.written.clear();
@@ -298,16 +362,25 @@ impl Checker {
                 )
             }
         };
+        let excuse = |t: &Touch| match (&mine, &t.cmd) {
+            (Some(a), Some(b)) => same_stage(a, b, &name(a.0)),
+            _ => None,
+        };
         for (b, lo, hi) in &reads {
-            if let Some(t) = self
-                .written
-                .iter()
-                .find(|t| overlaps(t, *b, *lo, *hi, &part))
-            {
-                self.found.push(format!(
-                    "submission {sub}, command {idx}: {what} reads buffer {} written by {} without a barrier in between",
-                    b.0, t.by
-                ));
+            for t in self.written.iter().filter(|t| overlaps(t, *b, *lo, *hi)) {
+                match excuse(t) {
+                    None => {
+                        self.found.push(format!(
+                            "submission {sub}, command {idx}: {what} reads buffer {} written by {} without a barrier in between",
+                            b.0, t.by
+                        ));
+                        break;
+                    }
+                    Some(kind) => self.excused.push(format!(
+                        "{what} reads buffer {} written by {} ({kind:?})",
+                        b.0, t.by
+                    )),
+                }
             }
         }
         for (b, lo, hi) in &writes {
@@ -316,7 +389,7 @@ impl Checker {
                 .iter()
                 .map(|t| (t, "read"))
                 .chain(self.written.iter().map(|t| (t, "written")))
-                .find(|(t, _)| overlaps(t, *b, *lo, *hi, &part));
+                .find(|(t, _)| overlaps(t, *b, *lo, *hi) && excuse(t).is_none());
             if let Some((t, how)) = earlier {
                 self.overwrites.push(format!(
                     "submission {sub}, command {idx}: {what} writes buffer {} {how} by {} without a barrier in between",
@@ -324,22 +397,23 @@ impl Checker {
                 ));
             }
         }
-        for (b, lo, hi) in reads {
+        let by = format!("{what} (submission {sub}, command {idx})");
+        for (buffer, lo, hi) in reads {
             self.read.push(Touch {
-                buffer: b,
+                buffer,
                 lo,
                 hi,
-                by: format!("{what} (submission {sub}, command {idx})"),
-                part,
+                by: by.clone(),
+                cmd: mine,
             });
         }
-        for (b, lo, hi) in writes {
+        for (buffer, lo, hi) in writes {
             self.written.push(Touch {
-                buffer: b,
+                buffer,
                 lo,
                 hi,
-                by: format!("{what} (submission {sub}, command {idx})"),
-                part,
+                by: by.clone(),
+                cmd: mine,
             });
         }
     }
@@ -348,7 +422,6 @@ impl Checker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::PC_WORDS;
 
     /// A module by hand: binding 1 loaded, binding 2 stored, binding 3
     /// declared and unused.
@@ -466,8 +539,13 @@ layout(std430, set = 0, binding = 1) readonly buffer A { float a[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer B { float b[]; };
 void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
 "#;
+        // Two kernels: the same kernel twice counts as two parts of one stage.
         let p = gpu
             .pipeline("hazard-test", &c.spirv(src).expect("compile"))
+            .expect("pipeline");
+        let src2 = src.replace("+ 1.0", "+ 2.0");
+        let q = gpu
+            .pipeline("hazard-test-2", &c.spirv(&src2).expect("compile"))
             .expect("pipeline");
         let bufs: Vec<BufferId> = (0..3)
             .map(|_| gpu.create_buffer(256).expect("buffer"))
@@ -477,7 +555,7 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
             b[1] = from;
             b[2] = to;
             Cmd::Dispatch {
-                pipeline: p,
+                pipeline: if from == bufs[0] { p } else { q },
                 buffers: b,
                 pc: [0; PC_WORDS],
                 grid: GridSrc::Fixed([1, 1, 1]),
@@ -583,14 +661,74 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
         k.command(0, 0, &part(0, 0, 5), &acc, &name);
         k.command(0, 1, &part(1, 40, 5), &acc, &name);
         assert!(k.found.is_empty() && k.overwrites.is_empty());
-        // Another push constant: another stage, reported.
-        k.command(0, 2, &part(2, 0, 6), &acc, &name);
+        // Another kernel reading what they wrote: reported.
+        let mut other = part(2, 0, 6);
+        if let Cmd::Dispatch { pipeline, .. } = &mut other {
+            *pipeline = PipelineId(2);
+        }
+        k.command(0, 2, &other, &acc, &name);
         assert_eq!(k.found.len(), 1);
+        // The same kernel with another push constant (a chain, not a piece):
+        // reported.
+        let mut k = Checker::default();
+        k.command(0, 0, &part(0, 0, 5), &acc, &name);
+        k.command(0, 1, &part(1, 0, 6), &acc, &name);
+        assert_eq!(k.found.len(), 1, "{:?}", k.found);
         // A wait after a submission completes everything before it.
         let mut k = Checker::default();
         k.command(0, 0, &part(0, 0, 5), &acc, &name);
         k.submission_waited();
-        k.command(1, 0, &part(0, 0, 6), &acc, &name);
+        k.command(1, 0, &other, &acc, &name);
         assert!(k.found.is_empty());
+    }
+
+    #[test]
+    fn segments_of_one_matrix_only_for_declared_kernels() {
+        let acc = |_: PipelineId| {
+            let mut a = [Access::default(); BINDINGS];
+            a[1] = Access {
+                read: true,
+                write: false,
+            };
+            a[2] = Access {
+                read: true,
+                write: false,
+            };
+            a[3] = Access {
+                read: true,
+                write: true,
+            };
+            a
+        };
+        // `x` and `y` in one work buffer 9; the weights in chunk 7 or 8.
+        let seg = |chunk: u32, first_row: u32, x_base: u32| {
+            let mut pc = [0u32; PC_WORDS];
+            pc[1] = 64;
+            pc[2] = first_row * 16;
+            pc[4] = x_base;
+            pc[6] = 4096;
+            pc[8] = first_row;
+            let mut buffers = [BufferId(9); BINDINGS];
+            buffers[0] = BufferId(0);
+            buffers[1] = BufferId(chunk);
+            Cmd::Dispatch {
+                pipeline: PipelineId(3),
+                buffers,
+                pc,
+                grid: GridSrc::Fixed([1, 1, 1]),
+            }
+        };
+        for (kernel, declared) in [("dense/bf16/c32", true), ("attn-chunk/x", false)] {
+            let name = |_: PipelineId| kernel.to_string();
+            let mut k = Checker::default();
+            k.command(0, 0, &seg(7, 0, 0), &acc, &name);
+            k.command(0, 1, &seg(8, 64, 0), &acc, &name);
+            assert_eq!(k.found.is_empty(), declared, "{kernel}: {:?}", k.found);
+            // Another input base: a chain of the same kernel, always reported.
+            let mut k = Checker::default();
+            k.command(0, 0, &seg(7, 0, 0), &acc, &name);
+            k.command(0, 1, &seg(8, 64, 4096), &acc, &name);
+            assert!(!k.found.is_empty(), "{kernel}");
+        }
     }
 }
