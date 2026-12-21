@@ -195,10 +195,8 @@ jobs:
         run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-format --test real_headers -- --show-output
 
   # Vulkan tests on a software device (lavapipe) with the tiny test models: the kernels
-  # against their scalar twins and the golden values, and the backend end to end. The crate
-  # moe-vk is still being built, so this job does not block yet: it is not part of `ci`.
-  # Make it blocking by removing `continue-on-error` and adding it to the `needs` of `ci`
-  # once it has been green several times in a row.
+  # against their scalar twins and the golden values, and the backend end to end. Part of
+  # `ci`: a pull request that breaks a kernel on a real Vulkan driver does not merge.
   #
   # lavapipe allows buffers of 128 MiB. Tests with small shapes ask the device for what
   # they use (64 MiB); tests with the shapes of a real model ask for 256 MiB and skip
@@ -206,10 +204,9 @@ jobs:
   # device needs far longer per submission than a GPU, so the abort limit per submission
   # of the tests is raised for this job only (MOE_VK_TEST_ABORT_S, read by the tests).
   vulkan:
-    name: vulkan on lavapipe (not blocking)
+    name: vulkan on lavapipe
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    continue-on-error: true
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -280,6 +277,7 @@ jobs:
       - build-linux-x86_64
       - msrv
       - deny
+      - vulkan
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

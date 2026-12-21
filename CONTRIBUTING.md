@@ -65,6 +65,9 @@ If you changed something under `leaderboard/`:
 python3 -m unittest discover -s leaderboard/tools/tests -t leaderboard/tools
 ```
 
+The CI also runs the tests of `moe-vk` on a software Vulkan device (lavapipe, Linux) with the tiny test model;
+locally they need a Vulkan driver and `glslc` (see [crates/moe-vk/README.md](crates/moe-vk/README.md)).
+
 New dependencies need a permissive license (MIT, Apache-2.0, BSD, ISC, Unicode, Zlib) and a reason. Machine-learning,
 tokenizer and model-format libraries are not accepted: writing that code is the point of the project. `deny.toml`
 checks both.
