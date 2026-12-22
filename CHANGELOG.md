@@ -49,6 +49,7 @@
   filled it almost completely, although the driver needs it for page tables; this is the
   likely cause, not a proven one. Buffers now come from system memory there. The start checks
   the room first and, if it is too small, ends with a message that says what is missing.
+- `moe-bench` could name an older commit as its own after a new commit on the same branch.
 - `moe-bench` did not notice requests of others on a `moe` server while it measured.
 
 ## 0.1.0
