@@ -133,6 +133,7 @@ impl moe_server::Engine for Engine {
                 .max_rows
                 .max(config.copy.wide_rows)
                 .min(config.max_rows_per_pass),
+            "copy_edits": config.copy.edits,
             "sure_source": config.sure_source,
             "prefill_chunk": self.prefill_chunk(),
         }))

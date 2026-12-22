@@ -53,6 +53,7 @@
 mod clock;
 mod copy;
 mod driver;
+mod edits;
 mod gate;
 mod lookup;
 mod model;

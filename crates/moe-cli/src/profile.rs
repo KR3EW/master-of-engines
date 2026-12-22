@@ -258,6 +258,9 @@ pub struct Profile {
     /// Rows of a pass that verifies text copied from the conversation; 0: off.
     #[serde(default)]
     pub copy_rows: usize,
+    /// Propose a change again where the copied text has the same tokens.
+    #[serde(default)]
+    pub copy_edits: bool,
     /// Never switch the draft short list off: the panel of frequent rows backs it up.
     #[serde(default)]
     pub keep_shortlist: bool,
@@ -325,6 +328,7 @@ impl Profile {
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
+            || (v.copy_edits && v.copy_rows == 0)
             || (v.keep_shortlist && v.write["fast"].get("draft_panel").is_none())
             || !CHUNKS.contains(&p.chunk)
             || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
@@ -614,7 +618,7 @@ mod tests {
         let mut o = VkOptions::default();
         a.configure(&mut o).unwrap();
         assert_eq!((a.policy().as_str(), a.copy_rows), ("1-2", 4));
-        assert!(a.keep_shortlist);
+        assert!(a.keep_shortlist && !a.copy_edits);
         assert!(a.chain && a.direct);
         assert_eq!(a.write["fast"]["gdp_state"], "quad-wide");
         assert_eq!(a.write["fast"]["gdp_input"], "tile-any");
@@ -652,6 +656,11 @@ mod tests {
             wrong[key] = bad.into();
             assert!(Profile::parse(&wrong.to_string()).is_err(), "{key} {bad}");
         }
+        let mut edits = v.clone();
+        edits["copy_edits"] = true.into();
+        assert!(Profile::parse(&edits.to_string()).unwrap().copy_edits);
+        edits["copy_rows"] = 0.into();
+        assert!(Profile::parse(&edits.to_string()).is_err());
         for (part, entries) in wide.as_object().unwrap() {
             for key in entries.as_object().unwrap().keys() {
                 let mut partial = v.clone();

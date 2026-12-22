@@ -214,6 +214,7 @@ fn random_case(rng: &mut TestRng) -> Case {
             start: 1 + rng.below(9) as usize,
             min_match: 1 + rng.below(4) as usize,
             resume: rng.below(6) as usize,
+            edits: (picker.seed / 9).is_multiple_of(2),
         },
         sure_source: [0.0, 0.3, 0.75][rng.below(3) as usize],
     };

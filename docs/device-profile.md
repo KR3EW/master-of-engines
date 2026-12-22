@@ -27,6 +27,11 @@ With 8, one conversation that writes alone gets eight rows where they pay: the s
 tokens that were right lately is weighed against the measured time of such a pass. Where edits
 are dense, or eight rows are too slow, it stays with four. Several conversations share four.
 
+`--copy-edits` (`"copy_edits":true` in a run or a profile) repeats a change while copying: once
+a word was renamed or a field added, the same change is proposed where the source has the same
+tokens again. It counts the places that stayed unchanged and stops as soon as more of its
+proposals were wrong than right. The preset leaves it off.
+
 Three more switches with the same output either way; the preset has the second:
 
 - `--sure-source` (`"sure_source":true` in a run) leaves out the step of the draft head

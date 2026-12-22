@@ -74,6 +74,11 @@ pub struct BackendArgs {
     /// profile says, else 0.
     #[arg(long, value_parser = parse_copy_rows)]
     pub copy_rows: Option<usize>,
+    /// While copying, propose a change again where the conversation has the same tokens: a
+    /// renamed word, a field added to every entry. The output is the same either way. Needs
+    /// copied rows.
+    #[arg(long)]
+    pub copy_edits: bool,
     /// Leave out the step of the draft head where the text so far already names the next
     /// token with a learned rate of at least 75 percent. The output is the same either way.
     #[arg(long)]
@@ -218,6 +223,8 @@ pub struct Loaded {
     pub prefill_chunk: Option<usize>,
     /// `--copy-rows`.
     pub copy_rows: usize,
+    /// `--copy-edits`.
+    pub copy_edits: bool,
     /// `--sure-source`.
     pub sure_source: bool,
     /// `--keep-shortlist`.
@@ -1244,6 +1251,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         memory_plan,
         prefill_chunk: args.prefill_chunk,
         copy_rows: copy_rows(args),
+        copy_edits: args.copy_edits || args.profile.as_ref().is_some_and(|p| p.copy_edits),
         sure_source: args.sure_source,
         keep_shortlist: args.keep_shortlist
             || args.profile.as_ref().is_some_and(|p| p.keep_shortlist),
@@ -1401,7 +1409,10 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         } else {
             EngineConfig::default().max_rows_per_pass
         },
-        copy: moe_engine::CopyConfig::up_to(loaded.copy_rows),
+        copy: moe_engine::CopyConfig {
+            edits: loaded.copy_edits,
+            ..moe_engine::CopyConfig::up_to(loaded.copy_rows)
+        },
         sure_source: if loaded.sure_source { SURE } else { 0.0 },
         shortlist_keep: loaded.keep_shortlist,
         // The engine takes the vendor's recommendation from the model description.

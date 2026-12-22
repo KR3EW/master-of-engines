@@ -628,6 +628,7 @@ fn copied_chains_give_exactly_the_tokens_of_plain_writing() {
                         start,
                         min_match,
                         resume: 2,
+                        edits: wide_rows > 0,
                     },
                     max_rows_per_pass: 128,
                     ..EngineConfig::default()

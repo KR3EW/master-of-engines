@@ -14,6 +14,7 @@
 //! chains" depends on the pass alone: a backend must compute the rows of a long chain with
 //! the same bits as single rows (see [`CopyConfig::max_rows`]).
 
+use crate::edits::Edits;
 use crate::lookup::LookupIndex;
 use crate::model::Token;
 
@@ -36,6 +37,9 @@ pub struct CopyConfig {
     /// more broke and the output goes on close behind the break: an edited name, a corrected
     /// word. At least `start`: every run is confirmed alike.
     pub resume: usize,
+    /// Propose a change again where the source comes to the same tokens: a renamed word, a
+    /// field added to every entry.
+    pub edits: bool,
 }
 
 /// How far from the break of a run its continuation is looked for, in tokens.
@@ -52,6 +56,7 @@ impl Default for CopyConfig {
             start: 8,
             min_match: 3,
             resume: 3,
+            edits: false,
         }
     }
 }
@@ -144,6 +149,13 @@ pub(crate) struct CopyState {
     /// Right and wrong predictions within runs that carry chains, older ones counting less.
     held: f64,
     broken: f64,
+    edits: Edits,
+    /// Inside the new text of an edit: which one, and how many of its tokens are written.
+    inside: Option<(usize, usize)>,
+    /// First source token copied so far.
+    from: usize,
+    /// First output token (as an index of the source) behind the break of `broke`.
+    changed: usize,
     /// Tokens for the next pass after the mandatory row.
     pub(crate) chain: Vec<Token>,
 }
@@ -161,6 +173,10 @@ impl CopyState {
             resumed: false,
             held: 0.0,
             broken: 0.0,
+            edits: Edits::default(),
+            inside: None,
+            from: usize::MAX,
+            changed: 0,
             chain: Vec::new(),
         }
     }
@@ -169,9 +185,19 @@ impl CopyState {
     pub(crate) fn observe(&mut self, cfg: &CopyConfig, tokens: &[Token]) {
         self.chain.clear();
         for &t in tokens {
-            match self.at {
-                Some(at) if self.index.tokens().get(at + 1) == Some(&t) => {
-                    self.at = Some(at + 1);
+            let source = self.index.tokens();
+            // Without edits this is the next token of the source.
+            let next = self
+                .at
+                .and_then(|at| self.edits.next(source, at, self.inside));
+            match (self.at, next) {
+                (Some(at), Some(step)) if step.token == t => {
+                    if cfg.edits {
+                        self.from = self.from.min(at);
+                        self.edits.followed(source, at, &step);
+                    }
+                    self.at = Some(step.at);
+                    self.inside = step.inside;
                     self.confirmed += 1;
                     self.since += 1;
                     if self.confirmed == cfg.start {
@@ -181,7 +207,19 @@ impl CopyState {
                         self.broken *= KEEP;
                     }
                 }
-                Some(at) => {
+                // An edit was proposed, and the output went on copying.
+                (Some(at), _) if self.inside.is_none() && source.get(at + 1) == Some(&t) => {
+                    self.edits.refused(source, at);
+                    self.held *= KEEP;
+                    self.broken = self.broken * KEEP + 1.0;
+                    self.at = Some(at + 1);
+                    self.confirmed = cfg.min_match;
+                    self.since += 1;
+                    self.resumed = true;
+                }
+                (Some(at), _) => {
+                    let at = self.edits.left(at, self.inside);
+                    self.inside = None;
                     if self.confirmed >= cfg.start || self.resumed {
                         self.held *= KEEP;
                         self.broken = self.broken * KEEP + 1.0;
@@ -194,6 +232,7 @@ impl CopyState {
                             cfg.start
                         };
                     self.broke = if long {
+                        self.changed = source.len();
                         Some(at + 1)
                     } else {
                         self.broke.filter(|_| !self.resumed)
@@ -203,7 +242,7 @@ impl CopyState {
                     self.confirmed = 0;
                     self.since = 0;
                 }
-                None => self.since += 1,
+                (None, _) => self.since += 1,
             }
             self.index.push(t);
             // Until the run carries a chain, the longest repetition wins; matches never
@@ -213,13 +252,18 @@ impl CopyState {
                     && self.confirmed < cfg.min_match.max(cfg.resume)
                     && let Some(end) = self.behind_the_break(cfg)
                 {
+                    self.inside = None;
+                    if cfg.edits {
+                        self.learn(end, cfg.min_match.max(1));
+                    }
                     self.at = Some(end);
                     self.confirmed = cfg.min_match;
                     self.resumed = true;
                     continue;
                 }
                 let limit = self.since.min(cfg.start.max(cfg.min_match) + 24);
-                if let Some(m) = self.index.longest_match(limit, 8)
+                if self.inside.is_none()
+                    && let Some(m) = self.index.longest_match(limit, 8)
                     && m.len > self.confirmed
                 {
                     self.resumed &= self.at == Some(m.end);
@@ -227,6 +271,20 @@ impl CopyState {
                     self.confirmed = m.len;
                 }
             }
+        }
+    }
+
+    /// Learns the change between the last break and the `n` newest tokens, which repeat the
+    /// source up to `end`.
+    fn learn(&mut self, end: usize, n: usize) {
+        let source = self.index.tokens();
+        let (cut, put) = (end + 1 - n, source.len() - n);
+        if let Some(broke) = self.broke
+            && broke <= cut
+            && self.changed <= put
+        {
+            let edits = &mut self.edits;
+            edits.learn(source, broke..cut, self.changed..put, self.from);
         }
     }
 
@@ -265,7 +323,19 @@ impl CopyState {
             rows
         };
         let len = rows.saturating_sub(1).min(budget);
-        if len > 0 {
+        // Only a chain that comes to an edit differs from the continuation of the source.
+        let (mut place, mut edited) = ((at, self.inside), self.inside.is_some());
+        while cfg.edits && self.chain.len() < len {
+            let source = self.index.tokens();
+            let Some(step) = self.edits.next(source, place.0, place.1) else {
+                break;
+            };
+            edited |= step.inside.is_some() || step.at != place.0 + 1;
+            self.chain.push(step.token);
+            place = (step.at, step.inside);
+        }
+        if len > 0 && !edited {
+            self.chain.clear();
             let from = crate::lookup::Match {
                 end: at,
                 len: self.confirmed,
@@ -337,6 +407,46 @@ mod tests {
         let plain = CopyConfig::rows(4);
         s.plan(&plain, 99, 1.0);
         assert_eq!(s.chain.len(), 3);
+    }
+
+    /// A renamed word breaks the first chain only; with the switch off it breaks every one.
+    #[test]
+    fn a_repeated_edit_keeps_the_chain() {
+        // Ten sentences of 20 tokens, each with the word 7 in the middle.
+        let line = |i: Token| (0..20).map(move |k| if k == 10 { 7 } else { 100 * (i + 1) + k });
+        let prompt: Vec<Token> = (0..10).flat_map(line).collect();
+        let output: Vec<Token> = prompt
+            .iter()
+            .flat_map(|&t| if t == 7 { vec![8, 9] } else { vec![t] })
+            .collect();
+        let accepted = |edits: bool| {
+            let cfg = CopyConfig {
+                edits,
+                ..CopyConfig::rows(4)
+            };
+            let mut s = CopyState::new(&cfg, &prompt);
+            let (mut at, mut rows, mut passes) = (0, 0, 0);
+            while at < output.len() {
+                s.plan(&cfg, output.len() - at - 1, 2.0);
+                let right = s
+                    .chain
+                    .iter()
+                    .zip(&output[at..])
+                    .take_while(|(a, b)| a == b);
+                let n = right.count() + 1;
+                rows += n - 1;
+                passes += 1;
+                let new = output[at..(at + n).min(output.len())].to_vec();
+                s.observe(&cfg, &new);
+                at += n;
+            }
+            (rows, passes)
+        };
+        let (plain, edited) = (accepted(false), accepted(true));
+        assert!(
+            edited.0 > plain.0 && edited.1 + 10 < plain.1,
+            "{plain:?} {edited:?}"
+        );
     }
 
     #[test]
