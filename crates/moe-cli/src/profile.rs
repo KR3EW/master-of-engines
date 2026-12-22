@@ -6,6 +6,13 @@ use moe_vk::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+
+/// Most bytes the profile takes on the device. All buffers are system memory on this class of
+/// machine (128 GB), so its free memory is the limit, not the size of a heap: about 103 GB
+/// are available after the start of a server system; 16 GB of them stay free for everything
+/// else and 2 GB go to the process itself. The load checks what is really free again.
+const MAX_DEVICE_BYTES: u64 = 85_000_000_000;
+
 pub const KEYS: &str = include_str!("radeon-8060s.keys");
 /// Where archives with the listed modules are published, if a version has one.
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
@@ -456,8 +463,8 @@ impl BackendArgs {
         self.backend = BackendKind::Vulkan;
         self.max_gpu_bytes = Some(
             self.max_gpu_bytes
-                .unwrap_or(74_200_000_000)
-                .min(74_200_000_000),
+                .unwrap_or(MAX_DEVICE_BYTES)
+                .min(MAX_DEVICE_BYTES),
         );
         self.budget = self.budget.min(0.2);
         self.profile = Some(profile);

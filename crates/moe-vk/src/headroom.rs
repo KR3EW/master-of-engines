@@ -14,7 +14,7 @@ use crate::{Error, Result};
 /// Distance to the end of the memory of the device a load keeps.
 pub const DEVICE_MARGIN: u64 = 4_000_000_000;
 /// Memory that stays available to the rest of the machine.
-pub const HOST_MARGIN: u64 = 10 << 30;
+pub const HOST_MARGIN: u64 = 16_000_000_000;
 /// Free fixed memory a load starts with, and again before the working buffers.
 pub const TABLES_AT_START: u64 = 256 << 20;
 /// Free fixed memory below which no further large buffer is made.

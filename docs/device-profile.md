@@ -172,7 +172,7 @@ the firmware sets aside (VRAM, often 512 MiB or 1 GiB). When it is full the driv
 buffers and reports nothing, and the next submission can lose the device. MoE therefore takes its
 buffers from system memory there, which is the same physical memory, and checks the room
 before the weights are uploaded and again before the working buffers: 256 MiB of the fixed part,
-the memory plan plus 4 GB for the GPU, and the plan plus 10 GiB of available system memory. A
+the memory plan plus 4 GB for the GPU, and the plan plus 16 GB of available system memory. A
 start waits up to 60 seconds for an earlier process to give its memory back. After that it ends
 with `not started:` and the reason. The numbers come from the driver under `/sys`; where it
 reports none, only the heap budget is checked.
@@ -188,23 +188,25 @@ The profile runs one active request at a time unless `--users` says otherwise.
 `moe serve --users N` (1, 2, 4 or 8) writes up to N conversations at the same time, each up
 to `--max-context` tokens long. State, pages and resume points of all of them are created
 at startup and counted by the memory plan, which refuses what does not fit. The longest
-supported contexts that fit with the preset: 49152 for two users, 32768 for four, 16384 for
-eight (20480 with `--prefill-chunk 8192`).
+supported contexts that fit with the preset: 65536 for up to four users, 49152 for
+eight.
 
 Every write pass holds at most one row per user, plus one draft row each if drafts are on.
 `--pass-rule` says how the users share it:
 
 - `count` (default): by the number of writing users. Up to two draft one row each, three
-  share one draft in turn, four and five write without drafts and at most four per pass, six
-  and more write without drafts in one pass. With six users two passes of up to four would
-  give a larger sum; in one pass everybody writes at the same, higher speed.
+  share one draft in turn, and from four on nobody drafts. Up to six write with at most four
+  per pass and take turns, so that everybody gets the same number of rows; seven and more
+  write in one pass.
 - `limits`: `--pass-users` (default 4) is the largest number of users in a pass; with more
   writing they take turns, so nobody waits longer than one round. `--draft-users` (default
   1, at most 4) is the largest number of writing users with whom drafts are computed. All
   drafting users get the same depth, and only if eight rows hold them all. Either option
   alone selects this rule.
 
-A request can override the choice of drafts with `"draft": true` or `false`.
+A request can override the choice of drafts with `"draft": true` or `false`. Where a text is
+copied from the conversation, two users get the copied token as their draft row, and with
+three the one draft row goes to the user who copies. From four on there is no room for it.
 `"pass_rule"` in a request replaces the setting while every writing request carries the same
 value.
 
