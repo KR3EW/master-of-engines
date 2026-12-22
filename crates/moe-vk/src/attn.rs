@@ -1094,6 +1094,8 @@ pub struct AttnSources {
     src_pending: usize,
     src_chunks: usize,
     block_pages: u32,
+    tile_cap: u32,
+    chunk_cap: u32,
     src_tiles: Vec<usize>,
     /// Number of sources.
     pub sources: usize,
@@ -1133,9 +1135,24 @@ pub struct AttnOp {
     kvc: BufferId,
     part: BufferId,
     built: Option<Built>,
+    /// Pages of context the programs are recorded for (`None`: all the
+    /// store and the layout have room for).
+    reach: Option<u32>,
 }
 
 impl AttnOp {
+    /// Records later stages for passes over at most `pages` pages of all
+    /// conversations together. The offsets and the kernels stay those of
+    /// the full capacity; only what the planner must allow for shrinks, so
+    /// a short conversation does not pay for the longest one.
+    pub fn set_reach(&mut self, pages: Option<u32>) {
+        self.reach = pages;
+    }
+
+    fn capped(&self, pages: u32) -> u32 {
+        self.reach.map_or(pages, |r| r.clamp(1, pages))
+    }
+
     /// Creates the work buffers and records the program for the current
     /// pool buffers of `store`.
     pub fn new(
@@ -1207,6 +1224,7 @@ impl AttnOp {
             kvc: ids[5],
             part: ids[6],
             built: None,
+            reach: None,
         };
         if let Err(e) = op.rebuild(gpu, kernels, arena, store) {
             op.free(gpu);
@@ -1217,7 +1235,8 @@ impl AttnOp {
 
     /// Words of the table buffer for the current pool buffers of `store`.
     pub fn table_words(&self, store: &KvStore) -> u32 {
-        self.layout.tl() + (store.buffers() as u32 * store.shape().pages_per_buffer + RMAX) * 4
+        self.layout.tl()
+            + (store.buffers() as u32 * self.capped(store.shape().pages_per_buffer) + RMAX) * 4
     }
 
     /// Builds the stages of the sublayer up to the combination of the
@@ -1240,7 +1259,9 @@ impl AttnOp {
         let strict = spec.strict;
         let cost = self.cost;
         let nbuf = store.buffers();
-        let ppb = store.shape().pages_per_buffer;
+        // Tiles per pool buffer and chunks per row of one pass.
+        let ppb = self.capped(store.shape().pages_per_buffer);
+        let chunks = self.capped(l.max_pages);
         if stage > spec.stage || !matches!(stage, 1 | 2 | 3 | 4 | 8) {
             return Err(Error::Plan(format!(
                 "attention: row stage {stage} above the stage {} of the buffers",
@@ -1455,7 +1476,7 @@ impl AttnOp {
                     [sc, hist, tab, tab, tab],
                     pcs(&[(1, level)]),
                     grid_rows,
-                    l.max_pages.div_ceil(block_pages),
+                    chunks.div_ceil(block_pages),
                     chunk_s,
                     src_chunks,
                 ));
@@ -1466,7 +1487,7 @@ impl AttnOp {
                 [sc, hist, tab, tab, tab],
                 pcs(&[]),
                 grid_rows,
-                l.max_pages.div_ceil(block_pages),
+                chunks.div_ceil(block_pages),
                 chunk_s,
                 src_chunks,
             ));
@@ -1476,7 +1497,7 @@ impl AttnOp {
                 [sc, hist, tab, sel, sel],
                 pcs(&[]),
                 grid_rows,
-                l.max_pages.div_ceil(block_pages),
+                chunks.div_ceil(block_pages),
                 chunk_s,
                 src_chunks,
             ));
@@ -1548,6 +1569,8 @@ impl AttnOp {
                     src_pending,
                     src_chunks,
                     block_pages,
+                    tile_cap: ppb,
+                    chunk_cap: chunks,
                     src_tiles,
                     sources: sources as usize,
                 },
@@ -1701,14 +1724,17 @@ impl AttnOp {
         let pass: PassLayout = store.plan_pass(rows)?.clone();
         let l = self.layout;
         let s = l.shape;
-        let ppb = store.shape().pages_per_buffer;
+        let ppb = src.tile_cap;
         let live = rows.len() as u32;
         if pass.groups.len() > GMAX as usize {
             return Err(Error::Range(
                 "attention: too many conversations in a pass".into(),
             ));
         }
-        let mut table = vec![0u32; (l.tl() + (src.buffers as u32 * ppb + RMAX) * 4) as usize];
+        // Row records, page tables and tiles; only what this pass uses is
+        // written (the capacity of a long context is far larger).
+        let mut table = vec![0u32; l.pg() as usize];
+        let mut parts: Vec<(u32, Vec<u32>)> = Vec::new();
         let mut selecting = 0u32;
         let mut chunks = 0u32;
         let mut gather_bytes = 0u64;
@@ -1750,20 +1776,20 @@ impl AttnOp {
         // the same place becomes one tile for all their rows.
         let mut tiles: Vec<BTreeMap<(u32, u32, u32), u32>> = vec![BTreeMap::new(); src.buffers];
         for (g, group) in pass.groups.iter().enumerate() {
+            let mut list = Vec::with_capacity(group.pages.len() * 2);
             for (p, page) in group.pages.iter().enumerate() {
                 let first = p as u32 * l.page;
                 if first >= group.committed {
                     break;
                 }
                 let (buf, slot) = store.locate(*page);
-                let at = (l.pg() + (g as u32 * l.max_pages + p as u32) * 2) as usize;
-                table[at] = buf;
-                table[at + 1] = slot * store.shape().kv_page_words();
+                list.extend([buf, slot * store.shape().kv_page_words()]);
                 if select_mask[g] != 0 {
                     let count = l.page.min(group.committed - first);
                     *tiles[buf as usize].entry((slot, first, count)).or_insert(0) |= select_mask[g];
                 }
             }
+            parts.push((l.pg() + g as u32 * l.max_pages * 2, list));
         }
         let mut counts = vec![0u32; src.sources];
         counts[src.src_rows] = live;
@@ -1775,29 +1801,35 @@ impl AttnOp {
         for (source, units) in &src.dense_qi {
             counts[*source] = if selecting > 0 { *units } else { 0 };
         }
+        if chunks > src.chunk_cap || tiles.iter().any(|t| t.len() > src.tile_cap as usize) {
+            return Err(Error::Plan(
+                "attention: the stages were built for a shorter context".into(),
+            ));
+        }
         let mut expected = 0u64;
         for (b, list) in tiles.iter().enumerate() {
-            let base = (l.tl() + b as u32 * ppb * 4) as usize;
-            for (i, ((slot, first, count), mask)) in list.iter().enumerate() {
-                let at = base + i * 4;
-                table[at] = slot * store.shape().idx_page_words();
-                table[at + 1] = *count;
-                table[at + 2] = *first;
-                table[at + 3] = *mask;
+            let mut out = Vec::with_capacity(list.len() * 4);
+            for ((slot, first, count), mask) in list {
+                out.extend([slot * store.shape().idx_page_words(), *count, *first, *mask]);
                 expected += u64::from(*count);
             }
+            parts.push((l.tl() + b as u32 * ppb * 4, out));
             counts[src.src_tiles[b]] = list.len() as u32;
         }
-        let pend = (l.tl() + src.buffers as u32 * ppb * 4) as usize;
+        let mut pending = vec![0u32; (RMAX * 4) as usize];
         for (r, row) in pass.rows.iter().enumerate() {
             if row.context() > s.topk {
-                table[pend + r * 4 + 1] = row.path.len() as u32;
-                table[pend + r * 4 + 2] = row.committed;
-                table[pend + r * 4 + 3] = 1 << r;
+                pending[r * 4 + 1] = row.path.len() as u32;
+                pending[r * 4 + 2] = row.committed;
+                pending[r * 4 + 3] = 1 << r;
                 expected += row.path.len() as u64;
             }
         }
+        parts.push((l.tl() + src.buffers as u32 * ppb * 4, pending));
         gpu.write_u32(tab, 0, &table)?;
+        for (at, words) in &parts {
+            gpu.write_u32(tab, u64::from(*at), words)?;
+        }
         let key_bytes = u64::from(l.irec()) * 4;
         Ok(AttnPrepared {
             counts,

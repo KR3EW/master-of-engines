@@ -38,6 +38,8 @@ fn run(answer: Answer, mode: RunMode) -> (bool, bool, u64) {
     null_driver::take_submissions(answer);
     let failed = gpu.run(&work, mode).is_err();
     let lost = gpu.is_lost();
+    // Kernels that still run must not find other tables than they began with.
+    assert_eq!(gpu.write_u32(a, 0, &[1]).is_err(), lost);
     gpu.free_recorded(work);
     gpu.destroy_buffer(a);
     gpu.destroy_buffer(b);

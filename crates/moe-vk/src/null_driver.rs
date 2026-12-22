@@ -321,6 +321,42 @@ functions! {
             _ => {}
         });
     }
+    get_features(_p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceFeatures) {
+        *out = vk::PhysicalDeviceFeatures {
+            shader_int16: vk::TRUE,
+            shader_int64: vk::TRUE,
+            sparse_binding: vk::TRUE,
+            sparse_residency_buffer: vk::TRUE,
+            ..Default::default()
+        };
+    }
+    /// Segments are host memory like everything else; who uses a range without one is found by
+    /// the checks of the backend.
+    bind_sparse(_q: vk::Queue, _n: u32, _info: *const c_void, _f: vk::Fence) -> vk::Result {
+        UNDER_WAY.fetch_add(1, Ordering::SeqCst);
+        vk::Result::SUCCESS
+    }
+    submit(_q: vk::Queue, n: u32, _s: *const c_void, _f: vk::Fence) -> vk::Result {
+        let refused = ANSWER.load(Ordering::SeqCst) == Answer::Refused as u64;
+        if refused && UNDER_WAY.load(Ordering::SeqCst) > 0 {
+            return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+        }
+        UNDER_WAY.fetch_add(u64::from(n), Ordering::SeqCst);
+        vk::Result::SUCCESS
+    }
+    wait_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence, _all: vk::Bool32, _ns: u64) -> vk::Result {
+        match ANSWER.load(Ordering::SeqCst) {
+            a if a == Answer::RunsOut as u64 => vk::Result::TIMEOUT,
+            a if a == Answer::WaitFails as u64 => vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            _ => {
+                UNDER_WAY.store(0, Ordering::SeqCst);
+                vk::Result::SUCCESS
+            }
+        }
+    }
+    reset_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence) -> vk::Result {
+        vk::Result::SUCCESS
+    }
     cooperative_shapes(_p: vk::PhysicalDevice, count: *mut u32, out: *mut vk::CooperativeMatrixPropertiesKHR<'static>) -> vk::Result {
         let shape = vk::CooperativeMatrixPropertiesKHR::default()
             .m_size(16)
@@ -335,7 +371,9 @@ functions! {
     }
     queue_families(_p: vk::PhysicalDevice, count: *mut u32, out: *mut vk::QueueFamilyProperties) {
         let family = vk::QueueFamilyProperties {
-            queue_flags: vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+            queue_flags: vk::QueueFlags::COMPUTE
+                | vk::QueueFlags::TRANSFER
+                | vk::QueueFlags::SPARSE_BINDING,
             queue_count: 1,
             timestamp_valid_bits: 64,
             ..Default::default()
@@ -372,27 +410,6 @@ functions! {
     /// Every object without a state of its own: a number.
     create_object(_d: vk::Device, _ci: *const c_void, _host: Host, out: *mut u64) -> vk::Result {
         *out = NEXT.fetch_add(1, Ordering::Relaxed);
-        vk::Result::SUCCESS
-    }
-    submit(_q: vk::Queue, n: u32, _s: *const c_void, _f: vk::Fence) -> vk::Result {
-        let refused = ANSWER.load(Ordering::SeqCst) == Answer::Refused as u64;
-        if refused && UNDER_WAY.load(Ordering::SeqCst) > 0 {
-            return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
-        }
-        UNDER_WAY.fetch_add(u64::from(n), Ordering::SeqCst);
-        vk::Result::SUCCESS
-    }
-    wait_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence, _all: vk::Bool32, _ns: u64) -> vk::Result {
-        match ANSWER.load(Ordering::SeqCst) {
-            a if a == Answer::RunsOut as u64 => vk::Result::TIMEOUT,
-            a if a == Answer::WaitFails as u64 => vk::Result::ERROR_OUT_OF_HOST_MEMORY,
-            _ => {
-                UNDER_WAY.store(0, Ordering::SeqCst);
-                vk::Result::SUCCESS
-            }
-        }
-    }
-    reset_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence) -> vk::Result {
         vk::Result::SUCCESS
     }
     destroy_object(_d: vk::Device, _object: u64, _host: Host) {
@@ -523,6 +540,11 @@ fn function(name: &CStr) -> vk::PFN_vkVoidFunction {
         b"vkGetPhysicalDeviceProperties" => get_properties,
         b"vkGetPhysicalDeviceProperties2" => get_properties2,
         b"vkGetPhysicalDeviceFeatures2" => get_features2,
+        b"vkGetPhysicalDeviceFeatures" => get_features,
+        b"vkQueueBindSparse" => bind_sparse,
+        b"vkWaitForFences" => wait_fences,
+        b"vkQueueSubmit" => submit,
+        b"vkResetFences" => reset_fences,
         b"vkGetPhysicalDeviceQueueFamilyProperties" => queue_families,
         b"vkGetPhysicalDeviceMemoryProperties" => get_memory,
         b"vkGetPhysicalDeviceMemoryProperties2" => get_memory2,
@@ -546,9 +568,6 @@ fn function(name: &CStr) -> vk::PFN_vkVoidFunction {
         b"vkCreateShaderModule" => create_object,
         b"vkDestroyShaderModule" => destroy_object,
         b"vkCreateFence" => create_object,
-        b"vkQueueSubmit" => submit,
-        b"vkWaitForFences" => wait_fences,
-        b"vkResetFences" => reset_fences,
         b"vkDestroyFence" => destroy_object,
         b"vkCreateQueryPool" => create_object,
         b"vkDestroyQueryPool" => destroy_object,

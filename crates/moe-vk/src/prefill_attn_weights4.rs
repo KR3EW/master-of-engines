@@ -65,6 +65,29 @@ pub(super) fn union_own(key: &UnionKey) -> Result<(String, String)> {
     supported(key)?;
     let (old, mut g) = key.union_glsl()?;
     let id = format!("{old}/own");
+    if key.windowed() {
+        for (from, to) in [
+            (
+                "shared uint bm[BMW];\n",
+                format!("{}shared uint om[TILE * OWNW];\nshared uint bm[BMW];\n", own_defs(key)),
+            ),
+            (
+                "    if (lane == 0u) total = 0u;\n",
+                "    if (lane == 0u) total = 0u;\n    for (uint i = lane; i < TILE * OWNW; i += LS) om[i] = 0u;\n".into(),
+            ),
+            (
+                "                if (i < wn) TAB.t[TAB_RK + u * TOPK + j] = pre[i] + uint(bitCount(bm[i] & ((1u << (s & 31u)) - 1u)));\n",
+                "                if (i < wn) {\n                    uint r = pre[i] + uint(bitCount(bm[i] & ((1u << (s & 31u)) - 1u)));\n                    TAB.t[TAB_RK + u * TOPK + j] = r;\n                    atomicOr(om[t * OWNW + (r >> 5u)], 1u << (r & 31u));\n                }\n".into(),
+            ),
+            (
+                "    if (lane == 0u) {\n        TAB.t[tile * 4u] = total;",
+                "    for (uint i = lane; i < rows * OWNW; i += LS) TAB.t[TAB_OWN + row0 * OWNW + i] = om[i];\n    if (lane == 0u) {\n        TAB.t[tile * 4u] = total;".into(),
+            ),
+        ] {
+            g = replace_once(&g, from, &to, "membership bits of a long context")?;
+        }
+        return Ok((id.clone(), g.replacen(&old, &id, 1)));
+    }
     for (from, to) in [
         ("shared uint bm[BMW];\n", format!("{}shared uint om[TILE * OWNW];\nshared uint bm[BMW];\n", own_defs(key))),
         (
@@ -362,6 +385,13 @@ mod tests {
             weights_peaks(&key).unwrap(),
         ] {
             assert!(g.contains(&id) && id.contains("-p192"), "{id}");
+        }
+        for context in [1 << 17, 1 << 18, 1 << 20] {
+            let long = UnionKey { context, ..key };
+            let (id, g) = union_own(&long).unwrap();
+            assert!(g.contains(&id) && g.contains("atomicOr(om["), "{id}");
+            let r = long.requirements(&Products::Peaks(DENSE_WHX));
+            assert!(r.shared_bytes <= 1 << 16, "{r:?}");
         }
         // Nothing but the tables grows with the bits; the rows of products
         // and weights stop being a power of two apart.

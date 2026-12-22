@@ -643,6 +643,8 @@ pub struct Prefill {
     pub(crate) cache: super::plan::reuse::Cache,
     opts: PrefillOptions,
     regions: PfRegions,
+    /// Shape of the attention layers.
+    attention: moe_twin::attn::AttnShape,
     aw: AwRegions,
     route: RouteLayout,
     work: BufferId,
@@ -702,6 +704,69 @@ pub struct Prefill {
 
 fn region_err(what: &str) -> Error {
     Error::Plan(format!("prefill: {what}"))
+}
+
+/// Rates and history of the prefill planner ([`Prefill::learned`]).
+#[derive(Debug, Clone)]
+pub struct Learned {
+    cost: PfCost,
+    start: PfCost,
+    history: adapt::History,
+}
+
+/// Bytes of the copy of the context and of the scores of a query batch.
+fn context_sizes(
+    a: &moe_twin::attn::AttnShape,
+    opts: &PrefillOptions,
+    rows: u32,
+    context: u32,
+) -> [u64; 2] {
+    let ctx = u64::from(context);
+    let batch = opts.query_batch.min(rows);
+    let scores = if opts.index_coop {
+        super::index_coop::scores_bytes(batch, context, opts.index_long_from)
+    } else {
+        (u64::from(batch) * ctx).max(4) * 4
+    };
+    [
+        (ctx * u64::from(a.idx_dim + 2 * a.head_dim)).max(4) * 4,
+        scores,
+    ]
+}
+
+/// Bytes of the packed indexer keys and of the buffers for long rows, with `index_coop`.
+fn index_sizes(opts: &PrefillOptions, context: u32, layers: u32, topk: u32) -> (u64, Vec<u64>) {
+    if !opts.index_coop {
+        return (0, Vec::new());
+    }
+    let long = if context > opts.index_long_from {
+        super::index_coop::long_bytes(context, layers, topk).to_vec()
+    } else {
+        Vec::new()
+    };
+    (super::index_coop::bytes(context), long)
+}
+
+/// Bytes of the buffers that depend on the context ([`Prefill::set_context`]).
+pub fn context_bytes(model: &DeviceModel, opts: &PrefillOptions, context: u32) -> u64 {
+    let a = attn_shape(&model.desc, &model.desc.attn);
+    let batch = opts.query_batch;
+    let union = opts.attn_union.map_or(0, |u| {
+        super::f16::attn::UnionKey {
+            pad: u.products.pad(),
+            shape: a,
+            tile: u.tile.max(1),
+            batch: u.batch.clamp(1, batch.max(1)),
+            context,
+        }
+        .bytes_for(&u.products)
+    });
+    let layers = model.desc.count(moe_core::desc::SublayerKind::Attention) as u32;
+    let (keys, long) = index_sizes(opts, context, layers, a.topk);
+    context_sizes(&a, opts, batch, context).iter().sum::<u64>()
+        + union
+        + keys
+        + long.iter().sum::<u64>()
 }
 
 impl Prefill {
@@ -1091,6 +1156,7 @@ impl Prefill {
             Ok(Prefill {
                 cache: Default::default(),
                 opts: opts.clone(),
+                attention: a,
                 regions,
                 aw,
                 route,
@@ -1145,6 +1211,78 @@ impl Prefill {
     pub fn reset_learning(&mut self) {
         self.opts.cost = self.start_cost;
         *self.history.get_mut().unwrap_or_else(|e| e.into_inner()) = adapt::History::default();
+    }
+
+    /// What the planner learned, to be given to a path built later.
+    pub fn learned(&self) -> Learned {
+        Learned {
+            cost: self.opts.cost,
+            start: self.start_cost,
+            history: self.history(),
+        }
+    }
+
+    /// Goes on with what an earlier path on this device learned.
+    pub fn set_learned(&mut self, l: Learned) {
+        self.opts.cost = l.cost;
+        self.start_cost = l.start;
+        *self.history.get_mut().unwrap_or_else(|e| e.into_inner()) = l.history;
+    }
+
+    /// Sizes everything that depends on the context for `context` tokens
+    /// (no chunk may be recorded). The other buffers and what was learned
+    /// stay.
+    pub fn set_context(&mut self, gpu: &mut Gpu, context: u32) -> Result<()> {
+        let context = context.max(self.opts.max_rows);
+        if context == self.opts.max_context {
+            return Ok(());
+        }
+        let a = self.attention;
+        let [mirror, scores] = context_sizes(&a, &self.opts, self.opts.max_rows, context);
+        let layers = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::Attn { .. }))
+            .count() as u32;
+        let (keys, long) = index_sizes(&self.opts, context, layers, a.topk);
+        let limit = gpu.caps().max_buffer_bytes();
+        if [mirror, scores, keys]
+            .iter()
+            .chain(&long)
+            .any(|b| *b > limit)
+        {
+            return Err(region_err("the context needs a buffer above the limit"));
+        }
+        self.cache.clear(gpu);
+        *self.union_last.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        // The old buffers go first: both would not always fit.
+        gpu.destroy_buffer(self.mirror);
+        gpu.destroy_buffer(self.scores);
+        self.mirror = gpu.create_buffer_uninit(mirror)?;
+        self.scores = gpu.create_buffer_uninit(scores)?;
+        for b in
+            (self.index_keys.take().into_iter()).chain(self.index_long.take().into_iter().flatten())
+        {
+            gpu.destroy_buffer(b);
+        }
+        if keys > 0 {
+            self.index_keys = Some(gpu.create_buffer_uninit(keys)?);
+        }
+        if !long.is_empty() {
+            // Zeroed: the first long rows start from lists that give no floor.
+            let made: Vec<BufferId> = long
+                .iter()
+                .map(|b| gpu.create_buffer(*b))
+                .collect::<Result<_>>()?;
+            self.index_long = made.try_into().ok();
+        }
+        if let Some((key, bufs, products)) = &mut self.union {
+            bufs.free(gpu);
+            key.context = context;
+            *bufs = super::f16::attn::UnionBufs::new_for(gpu, key, products)?;
+        }
+        self.opts.max_context = context;
+        Ok(())
     }
 
     /// The options.

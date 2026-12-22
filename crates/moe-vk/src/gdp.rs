@@ -66,6 +66,9 @@ pub struct GdpStatePool {
     layers: u32,
     slots: u32,
     free: Vec<u32>,
+    /// The buffer has its full size and gets memory from outside, this many
+    /// slots at a time ([`GdpStatePool::new_virtual`]).
+    group: Option<u32>,
 }
 
 impl GdpStatePool {
@@ -86,7 +89,81 @@ impl GdpStatePool {
             layers,
             slots,
             free: (0..slots).rev().collect(),
+            group: None,
         })
+    }
+
+    /// Largest number of slots one buffer can address.
+    pub fn most_slots(shape: &GdpShape, layers: u32) -> u32 {
+        let words = u64::from(shape.layer_words()) * u64::from(layers.max(1));
+        (u64::from(u32::MAX / 4) / words.max(1)).min(1 << 20) as u32
+    }
+
+    /// Creates a pool with addresses for up to `slots` slots and memory for
+    /// none; [`GdpStatePool::add_slots`] hands them out in groups of
+    /// [`GdpStatePool::group`]. The buffer never changes, so recorded
+    /// programs stay valid.
+    pub fn new_virtual(
+        gpu: &mut Gpu,
+        shape: GdpShape,
+        layers: u32,
+        slots: u32,
+    ) -> Result<GdpStatePool> {
+        shape.check()?;
+        let slot = u64::from(shape.layer_words()) * u64::from(layers.max(1)) * 4;
+        // Memory comes in pieces of 64 KiB.
+        let mut group = 8u64;
+        while !(group * slot).is_multiple_of(1 << 16) {
+            group *= 2;
+        }
+        let limit = gpu.caps().max_buffer_bytes() / slot;
+        let most = u64::from(Self::most_slots(&shape, layers)).min(limit) / group * group;
+        let slots = u64::from(slots).next_multiple_of(group).min(most);
+        if slots == 0 {
+            return Err(Error::Range("state pool: slots too large".into()));
+        }
+        let (buffer, align) = gpu.create_sparse_buffer(slots * slot)?;
+        if !(1u64 << 16).is_multiple_of(align) {
+            gpu.destroy_buffer(buffer);
+            return Err(Error::Missing("sparse buffers in pieces of 64 KiB".into()));
+        }
+        Ok(GdpStatePool {
+            buffer,
+            shape,
+            layers,
+            slots: slots as u32,
+            free: Vec::new(),
+            group: Some(group as u32),
+        })
+    }
+
+    /// Slots that get memory together (0: the pool does not grow).
+    pub fn group(&self) -> u32 {
+        self.group.unwrap_or(0)
+    }
+
+    /// Range of the buffer that holds `count` slots from `first`.
+    pub fn part(&self, first: u32, count: u32) -> crate::device::sparse::SegmentPart {
+        crate::device::sparse::SegmentPart {
+            buffer: self.buffer,
+            offset: u64::from(self.slot_base(first)) * 4,
+            bytes: self.slot_bytes() * u64::from(count),
+        }
+    }
+
+    /// Hands out slots that have memory now.
+    pub fn add_slots(&mut self, first: u32, count: u32) {
+        self.free.extend(first..first + count);
+    }
+
+    /// Takes free slots back; `false` (and nothing changes) if one is in use.
+    pub fn remove_slots(&mut self, first: u32, count: u32) -> bool {
+        let range = first..first + count;
+        if !range.clone().all(|s| self.free.contains(&s)) {
+            return false;
+        }
+        self.free.retain(|s| !range.contains(s));
+        true
     }
 
     /// The shape the pool was created for.
@@ -128,6 +205,12 @@ impl GdpStatePool {
 
     /// Takes a free slot.
     pub fn alloc(&mut self) -> Result<u32> {
+        if self.group.is_some()
+            && let Some(at) = (0..self.free.len()).min_by_key(|i| self.free[*i])
+        {
+            // The lowest, so that the end can go back.
+            return Ok(self.free.swap_remove(at));
+        }
         self.free
             .pop()
             .ok_or_else(|| Error::Range(format!("state pool: all {} slots are in use", self.slots)))

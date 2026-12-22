@@ -395,7 +395,7 @@ impl UnionKey {
     }
 
     fn bitmap_words(&self) -> u32 {
-        self.context.div_ceil(32)
+        self.context.min(WINDOW).div_ceil(32)
     }
 
     /// Word offset of the lists in the table buffer (after four words per
@@ -525,11 +525,34 @@ impl UnionKey {
 
     /// Identifier and GLSL of the union kernel (unit: a tile).
     pub fn union_glsl(&self) -> Result<(String, String)> {
+        self.union_source(false)
+    }
+
+    /// The union kernel of the products that find their own peaks: also one
+    /// membership bit per row and list entry, from word
+    /// [`UnionKey::tab_words`] on.
+    pub fn union_own_glsl(&self) -> Result<(String, String)> {
+        self.union_source(true)
+    }
+
+    /// Whether the bitmap of the context is merged window by window.
+    pub(crate) fn windowed(&self) -> bool {
+        self.context > WINDOW
+    }
+
+    fn union_source(&self, own: bool) -> Result<(String, String)> {
+        if own {
+            return weights4::union_own(self);
+        }
         self.check()?;
         let id = format!("pf16/attn-union/{}", self.id_tail());
         let mut o = header(LS_UNION, true, &id);
         self.defs(&mut o);
-        o.push_str(UNION);
+        o.push_str(if self.windowed() {
+            UNION_WINDOWS
+        } else {
+            UNION
+        });
         Ok((id, o))
     }
 
@@ -622,6 +645,85 @@ float h2f(uint h) {
     uint sign = (h & 0x8000u) << 16u;
     if (e == 0u) return uintBitsToFloat(sign | floatBitsToUint(float(m) * uintBitsToFloat(0x33800000u)));
     return uintBitsToFloat(sign | ((e + 112u) << 23u) | (m << 13u));
+}
+"#;
+
+/// Positions whose bitmap fits workgroup memory at once; longer contexts
+/// are merged window by window.
+const WINDOW: u32 = 1 << 17;
+
+/// [`UNION`] for contexts beyond [`WINDOW`]: the same lists and indices,
+/// the bitmap covers `BMW` words at a time.
+const UNION_WINDOWS: &str = r#"
+shared uint bm[BMW];
+shared uint pre[BMW];
+shared uint total;
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint tile = UNIT;
+    uint row0 = tile * TILE;
+    uint nq = NQ;
+    if (row0 >= nq) return;
+    uint rows = min(TILE, nq - row0);
+    uint cmax = pc.p[5] + pc.p[9] + row0 + rows;
+    uint words = (cmax + 31u) >> 5u;
+    uint ub = TAB_UL + tile * UCAP;
+    if (lane == 0u) total = 0u;
+    for (uint w0 = 0u; w0 < words; w0 += BMW) {
+        uint wn = min(BMW, words - w0);
+        for (uint i = lane; i < wn; i += LS) bm[i] = 0u;
+        barrier();
+        for (uint t = 0u; t < rows; t++) {
+            uint u = row0 + t;
+            uint cnt = pc.p[5] + pc.p[9] + u + 1u;
+            if (cnt > TOPK) {
+                for (uint j = lane; j < TOPK; j += LS) {
+                    uint s = AWU.u[pc.p[10] + u * TOPK + j];
+                    uint w = (s >> 5u) - w0;
+                    if (w < wn) atomicOr(bm[w], 1u << (s & 31u));
+                }
+            } else if (w0 == 0u) {
+                for (uint i = lane; i < ((cnt + 31u) >> 5u); i += LS) {
+                    uint m = (i * 32u + 32u <= cnt) ? 0xFFFFFFFFu : ((1u << (cnt & 31u)) - 1u);
+                    atomicOr(bm[i], m);
+                }
+            }
+        }
+        barrier();
+        if (lane == 0u) {
+            uint run = total;
+            for (uint i = 0u; i < wn; i++) {
+                pre[i] = run;
+                run += uint(bitCount(bm[i]));
+            }
+            total = run;
+        }
+        barrier();
+        for (uint i = lane; i < wn; i += LS) {
+            uint w = bm[i];
+            uint r = pre[i];
+            while (w != 0u) {
+                TAB.t[ub + r] = (w0 + i) * 32u + uint(findLSB(w));
+                r++;
+                w &= w - 1u;
+            }
+        }
+        for (uint t = 0u; t < rows; t++) {
+            uint u = row0 + t;
+            uint cnt = pc.p[5] + pc.p[9] + u + 1u;
+            uint J = min(cnt, TOPK);
+            for (uint j = lane; j < J; j += LS) {
+                uint s = cnt > TOPK ? AWU.u[pc.p[10] + u * TOPK + j] : j;
+                uint i = (s >> 5u) - w0;
+                if (i < wn) TAB.t[TAB_RK + u * TOPK + j] = pre[i] + uint(bitCount(bm[i] & ((1u << (s & 31u)) - 1u)));
+            }
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        TAB.t[tile * 4u] = total;
+        TAB.t[tile * 4u + 1u] = rows * AH;
+    }
 }
 "#;
 
@@ -1177,8 +1279,14 @@ impl UnionBufs {
             key.xh_halves() * 2,
             key.lg_words() * 4,
         ];
-        for bytes in sizes {
-            match gpu.create_buffer(bytes.max(16)) {
+        for (i, bytes) in sizes.into_iter().enumerate() {
+            // The copy of the context (1) is written before it is read.
+            let buffer = if i == 1 {
+                gpu.create_buffer_uninit(bytes.max(16))
+            } else {
+                gpu.create_buffer(bytes.max(16))
+            };
+            match buffer {
                 Ok(b) => made.push(b),
                 Err(e) => {
                     for b in made {

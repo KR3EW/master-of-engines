@@ -13,7 +13,10 @@ use super::{KvStore, PageId, no_conv};
 use crate::device::{BufferId, Gpu};
 use crate::error::{Error, Result};
 
-/// A run of consecutive tokens of a conversation inside one page.
+/// Tokens of a run over several pages: one copy stays far inside a submission.
+const MAX_RUN: u64 = 8192;
+
+/// A run of consecutive tokens of a conversation at consecutive places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageRun {
     /// Position of the first token of the run.
@@ -45,7 +48,18 @@ impl KvStore {
         while pos < to {
             let page = conv.pages[(pos / pt) as usize];
             let within = pos % pt;
-            let count = (pt - within).min(to - pos);
+            let mut count = (pt - within).min(to - pos);
+            // In one buffer with addresses for everything, pages that follow
+            // each other are one run.
+            let mut last = page;
+            while self.virtual_pools
+                && pos + count < to
+                && count < MAX_RUN
+                && conv.pages[((pos + count) / pt) as usize] == last + 1
+            {
+                last += 1;
+                count += pt.min(to - pos - count);
+            }
             out.push(PageRun {
                 first: pos,
                 count,

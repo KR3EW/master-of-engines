@@ -59,6 +59,9 @@ pub struct DeviceConfig {
     /// tables, results) into CPU-cached host memory where the device offers
     /// it, instead of write-combined memory of the device-local heap.
     pub io_host_cached: bool,
+    /// Open the device for buffers whose memory arrives later ([`sparse`]),
+    /// if it can.
+    pub sparse_buffers: bool,
     /// File the Vulkan pipeline cache is loaded from and saved to.
     pub pipeline_cache_file: Option<PathBuf>,
     /// Soft limit per submission in seconds (planning target and report).
@@ -114,6 +117,7 @@ impl Default for DeviceConfig {
                 .ok()
                 .and_then(|v| v.parse().ok()),
             memory: MemoryPreference::Auto,
+            sparse_buffers: false,
             dedicated_compute_queue: false,
             io_host_cached: true,
             pipeline_cache_file: None,
@@ -1057,11 +1061,58 @@ pub fn probe() -> Result<Vec<Capabilities>> {
     out
 }
 
+#[path = "device_sparse.rs"]
+pub mod sparse;
+
 struct Buf {
     buf: vk::Buffer,
+    /// Null for a sparse buffer: its memory belongs to segments.
     mem: vk::DeviceMemory,
     ptr: *mut u8,
     size: u64,
+    /// Sparse buffer: the bound ranges (offset, bytes, host mapping).
+    bound: Option<Vec<(u64, u64, *mut u8)>>,
+}
+
+impl Buf {
+    /// Walks the host mappings of `offset..offset + len`; every byte must be
+    /// backed by memory.
+    fn host(
+        &self,
+        offset: u64,
+        len: usize,
+        mut f: impl FnMut(*mut u8, usize, usize),
+    ) -> Result<()> {
+        let end = offset.checked_add(len as u64).filter(|e| *e <= self.size);
+        let Some(end) = end else {
+            return Err(Error::Range(format!(
+                "host access of {len} bytes at {offset} in a buffer of {}",
+                self.size
+            )));
+        };
+        let Some(bound) = &self.bound else {
+            // SAFETY: the mapping covers the whole buffer, range checked above.
+            f(unsafe { self.ptr.add(offset as usize) }, 0, len);
+            return Ok(());
+        };
+        let mut at = offset;
+        while at < end {
+            let Some((o, n, p)) = bound.iter().find(|(o, n, _)| at >= *o && at < o + n) else {
+                return Err(Error::Range(format!(
+                    "host access at byte {at} of a buffer without memory there"
+                )));
+            };
+            let take = (o + n).min(end) - at;
+            // SAFETY: `at` lies inside this mapped range and `take` ends in it.
+            f(
+                unsafe { p.add((at - o) as usize) },
+                (at - offset) as usize,
+                take as usize,
+            );
+            at += take;
+        }
+        Ok(())
+    }
 }
 
 /// Where a dispatch takes its workgroup counts from.
@@ -1145,6 +1196,8 @@ pub struct Recorded {
     fences: Vec<vk::Fence>,
     dispatches: Vec<u32>,
     buffers: Vec<BufferId>,
+    /// Ranges of sparse buffers its copies and fills use.
+    ranges: Vec<(BufferId, u64, u64)>,
     /// Buffer of the guard words, and whether this sequence owns it (longer
     /// than the shared buffer of the device).
     guard: Option<(BufferId, bool)>,
@@ -1193,6 +1246,7 @@ pub struct Gpu {
     fallbacks: u32,
     pd: vk::PhysicalDevice,
     memory_budget_ext: bool,
+    sparse: sparse::Sparse,
     lost: bool,
     bufs: Vec<Option<Buf>>,
     pipes: Vec<vk::Pipeline>,
@@ -1282,6 +1336,7 @@ impl Gpu {
                     source,
                     pd,
                     memory_budget_ext,
+                    sparse,
                 ) = parts;
                 Ok(Gpu {
                     _entry: entry,
@@ -1299,6 +1354,7 @@ impl Gpu {
                     fallbacks: 0,
                     pd,
                     memory_budget_ext,
+                    sparse,
                     lost: false,
                     bufs: Vec::new(),
                     pipes: Vec::new(),
@@ -1354,6 +1410,7 @@ impl Gpu {
         Option<crate::headroom::Source>,
         vk::PhysicalDevice,
         bool,
+        sparse::Sparse,
     )> {
         // SAFETY: instance is valid.
         let pds = unsafe { instance.enumerate_physical_devices() }
@@ -1511,11 +1568,30 @@ impl Gpu {
             .vulkan_memory_model(true)
             .shader_float16(true);
         let prio = [1.0f32];
-        let qci = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(qfi)
-            .queue_priorities(&prio)];
+        // Buffers whose memory arrives later need a queue that binds it; a
+        // family of its own lets that run beside the kernels.
+        let sparse_family = cfg
+            .sparse_buffers
+            .then(|| sparse::family(instance, pd, &qf, qfi))
+            .flatten();
+        let mut qci = vec![
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(qfi)
+                .queue_priorities(&prio),
+        ];
+        if let Some(f) = sparse_family.filter(|f| *f != qfi) {
+            qci.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(f)
+                    .queue_priorities(&prio),
+            );
+        }
+        let features = vk::PhysicalDeviceFeatures::default()
+            .sparse_binding(sparse_family.is_some())
+            .sparse_residency_buffer(sparse_family.is_some());
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
+            .enabled_features(&features)
             .enabled_extension_names(&ext_names);
         if size_control {
             dci = dci.push_next(&mut size_control_feature);
@@ -1614,6 +1690,7 @@ impl Gpu {
                     source,
                     pd,
                     memory_budget_ext,
+                    sparse::Sparse::new(sparse_family, qfi),
                 )),
                 Err(e) => {
                     device.destroy_device(None);
@@ -1924,6 +2001,7 @@ impl Gpu {
                         mem,
                         ptr,
                         size,
+                        bound: None,
                     }
                 }
                 (b, m) => {
@@ -1967,7 +2045,9 @@ impl Gpu {
                 }
             }
             if let Some(vb) = self.bufs.get_mut(b.0 as usize).and_then(Option::take) {
-                self.device.unmap_memory(vb.mem);
+                if vb.bound.is_none() {
+                    self.device.unmap_memory(vb.mem);
+                }
                 self.device.destroy_buffer(vb.buf, None);
                 self.device.free_memory(vb.mem, None);
             }
@@ -1976,42 +2056,26 @@ impl Gpu {
 
     /// Writes bytes into a buffer through the host mapping.
     pub fn write_bytes(&mut self, b: BufferId, offset: u64, data: &[u8]) -> Result<()> {
-        let vb = self.buf(b)?;
-        if offset
-            .checked_add(data.len() as u64)
-            .is_none_or(|end| end > vb.size)
-        {
-            return Err(Error::Range(format!(
-                "write of {} bytes at {offset} into buffer of {}",
-                data.len(),
-                vb.size
-            )));
+        if self.lost {
+            // Kernels may still be running and read tables of indices from here: what they
+            // have begun with stays as it is.
+            return Err(Error::Vk {
+                what: "write",
+                code: "the device was lost before".into(),
+            });
         }
-        // SAFETY: range checked above; the mapping covers the whole buffer.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), vb.ptr.add(offset as usize), data.len())
-        };
-        Ok(())
+        self.buf(b)?.host(offset, data.len(), |ptr, at, n| {
+            // SAFETY: `host` hands out ranges inside live mappings only.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().add(at), ptr, n) }
+        })
     }
 
     /// Reads bytes from a buffer through the host mapping.
     pub fn read_bytes(&self, b: BufferId, offset: u64, out: &mut [u8]) -> Result<()> {
-        let vb = self.buf(b)?;
-        if offset
-            .checked_add(out.len() as u64)
-            .is_none_or(|end| end > vb.size)
-        {
-            return Err(Error::Range(format!(
-                "read of {} bytes at {offset} from buffer of {}",
-                out.len(),
-                vb.size
-            )));
-        }
-        // SAFETY: range checked above; the mapping covers the whole buffer.
-        unsafe {
-            std::ptr::copy_nonoverlapping(vb.ptr.add(offset as usize), out.as_mut_ptr(), out.len())
-        };
-        Ok(())
+        self.buf(b)?.host(offset, out.len(), |ptr, at, n| {
+            // SAFETY: `host` hands out ranges inside live mappings only.
+            unsafe { std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().add(at), n) }
+        })
     }
 
     /// Writes 32-bit words at a word offset.
@@ -2367,6 +2431,27 @@ impl Gpu {
         let mut rec = Recorded {
             measured_decode: false,
             details: submissions.iter().map(|v| audit::info(v)).collect(),
+            ranges: submissions
+                .iter()
+                .flatten()
+                .flat_map(|c| match c {
+                    Cmd::Copy {
+                        src,
+                        src_offset,
+                        dst,
+                        dst_offset,
+                        bytes,
+                    } => vec![(*src, *src_offset, *bytes), (*dst, *dst_offset, *bytes)],
+                    Cmd::Fill {
+                        buffer,
+                        offset,
+                        bytes,
+                        ..
+                    } => vec![(*buffer, *offset, *bytes)],
+                    _ => Vec::new(),
+                })
+                .filter(|(b, _, _)| self.buf(*b).is_ok_and(|b| b.bound.is_some()))
+                .collect(),
             used: if audit::active() {
                 submissions
                     .iter()
@@ -2887,6 +2972,13 @@ impl Gpu {
                 code: "the device was lost before".into(),
             });
         }
+        for (b, offset, bytes) in &rec.ranges {
+            if !self.has_memory(*b, *offset, *bytes) {
+                return Err(Error::Range(format!(
+                    "a copy or fill uses {bytes} bytes at {offset} of a buffer without memory there"
+                )));
+            }
+        }
         if let Some(walk) = &mut self.cache_walk
             && !crate::null_driver::takes_submissions()
         {
@@ -3068,7 +3160,9 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         if self.lost {
             // A device that stopped answering may still be running work that
-            // uses these objects: leave them to the process exit.
+            // uses these objects: leave them to the process exit, and the
+            // library whose code it runs.
+            std::mem::forget(self._entry.clone());
             return;
         }
         // SAFETY: orderly teardown of objects this struct owns; the device is
@@ -3080,10 +3174,13 @@ impl Drop for Gpu {
                 audit::stop(e)
             }
             for vb in self.bufs.drain(..).flatten() {
-                self.device.unmap_memory(vb.mem);
+                if vb.bound.is_none() {
+                    self.device.unmap_memory(vb.mem);
+                }
                 self.device.destroy_buffer(vb.buf, None);
                 self.device.free_memory(vb.mem, None);
             }
+            self.sparse.free_all(&self.device);
             for p in self.pipes.drain(..) {
                 self.device.destroy_pipeline(p, None);
             }

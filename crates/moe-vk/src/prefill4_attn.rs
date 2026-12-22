@@ -407,12 +407,12 @@ pub fn attention_stages(
                 Stage::Chunk | Stage::ChunkKloop => (k.chunks(), rows),
                 Stage::Sum => ((shape.heads * shape.head_dim / 4).div_ceil(64), rows),
             };
-            // Cautious estimates per unit (a row or a tile): submissions stay
-            // short on any device.
+            // Estimates per unit (a row or a tile): with every unit running
+            // alone a submission still stays below a tenth of a second.
             let per_unit = match st {
-                Stage::Score(t) => 2e-4 * f64::from(t.max(1)) * f64::from(context) / 8192.0,
+                Stage::Score(t) => 1e-5 * f64::from(t.max(1)) * f64::from(context) / 8192.0,
                 Stage::Select | Stage::SelectScan | Stage::SelectScanHist => {
-                    2e-3 * f64::from(context) / 8192.0
+                    1e-5 * f64::from(context) / 8192.0
                 }
                 Stage::Chunk | Stage::ChunkKloop => 2e-3,
                 Stage::Sum => 2e-4,

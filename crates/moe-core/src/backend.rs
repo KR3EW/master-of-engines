@@ -530,6 +530,59 @@ pub trait Backend {
         None
     }
 
+    /// How many more tokens could be stored now if the machine gave what it can spare
+    /// (`u64::MAX`: the backend sets no limit of its own). Takes nothing.
+    fn tokens_left(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Makes room for `tokens` more tokens, taking memory if needed. `false`: there is none;
+    /// the caller closes an idle conversation and asks again, or ends a request. Never a
+    /// fault of the device.
+    fn make_room(&mut self, tokens: u64) -> Result<bool, Self::Error> {
+        let _ = tokens;
+        Ok(true)
+    }
+
+    /// Upkeep of the conversation memory between passes; `idle`: nothing is being read or
+    /// written. `true`: the machine is short of memory and idle conversations should go.
+    fn tend_memory(&mut self, idle: bool) -> Result<bool, Self::Error> {
+        let _ = idle;
+        Ok(false)
+    }
+
+    /// Lets conversations use part of the memory that is kept free for the rest of the machine
+    /// (`on`), or not any more. `true`: that changed something. The engine asks for it before
+    /// it closes a long conversation that would take many minutes to read again.
+    fn dip_into_reserve(&mut self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+
+    /// Whether conversations hold part of that memory now. The engine then closes what is
+    /// cheap to read again until they do not.
+    fn below_reserve(&self) -> bool {
+        false
+    }
+
+    /// Gives memory back that no conversation needs now (work buffers for reading prompts).
+    /// `true`: there was some. Asked before a conversation is closed for memory; never while
+    /// a prompt is being read.
+    fn spare_buffers(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// [`Backend::tokens_left`] for a prompt that is still to be read: less by the buffers that
+    /// were given back ([`Backend::spare_buffers`]) and are needed for it again.
+    fn tokens_left_reading(&self) -> u64 {
+        self.tokens_left()
+    }
+
+    /// Whether the backend wants [`Backend::tend_memory`] called while nothing runs.
+    fn tends_memory(&self) -> bool {
+        false
+    }
+
     /// Bytes a checkpoint holds, or `None` if the backend cannot tell.
     fn checkpoint_bytes(&self, checkpoint: &Self::Checkpoint) -> Option<u64> {
         let _ = checkpoint;
@@ -560,6 +613,63 @@ pub trait Backend {
     ) -> Result<bool, Self::Error> {
         let _ = (conversation, image, point);
         Ok(false)
+    }
+
+    /// Tokens of the pages [`Backend::read_page`] hands out; `None` (the default): the backend
+    /// cannot, and the methods below are not called.
+    fn page_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// The rows of whole page `page` of a conversation as raw words. They depend on the tokens
+    /// up to the end of the page and on nothing else.
+    fn read_page(
+        &mut self,
+        conversation: ConversationId,
+        page: usize,
+    ) -> Result<Option<Vec<u32>>, Self::Error> {
+        let _ = (conversation, page);
+        Ok(None)
+    }
+
+    /// The state at `checkpoint` with the rows after the last whole page, as raw words.
+    fn read_state(
+        &mut self,
+        conversation: ConversationId,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<Option<Vec<u32>>, Self::Error> {
+        let _ = (conversation, checkpoint);
+        Ok(None)
+    }
+
+    /// Opens a conversation that is about to be filled with what [`Backend::read_page`] and
+    /// [`Backend::read_state`] gave for `tokens`. `false`: no room, nothing is open.
+    fn fill_begin(
+        &mut self,
+        conversation: ConversationId,
+        tokens: &[TokenId],
+    ) -> Result<bool, Self::Error> {
+        let _ = (conversation, tokens);
+        Ok(false)
+    }
+
+    /// Whole page `page` of a conversation that is being filled. Other conversations may be
+    /// read and written in between.
+    fn fill_page(
+        &mut self,
+        conversation: ConversationId,
+        page: usize,
+        words: &[u32],
+    ) -> Result<(), Self::Error> {
+        let _ = (conversation, page, words);
+        Ok(())
+    }
+
+    /// The state, after all pages: the conversation is what it was. Until then it can only be
+    /// closed.
+    fn fill_end(&mut self, conversation: ConversationId, words: &[u32]) -> Result<(), Self::Error> {
+        let _ = (conversation, words);
+        Ok(())
     }
 
     /// Creates conversation `to` as a copy of conversation `from`: at the position of

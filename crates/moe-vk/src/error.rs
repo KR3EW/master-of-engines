@@ -37,6 +37,9 @@ pub enum Error {
     },
     /// The machine has too little memory left; nothing went wrong on the device.
     Memory(String),
+    /// The memory for more conversation tokens is not there (the limit is
+    /// reached, or the machine needs it). The device is fine.
+    NoRoom(String),
     /// A numerical self check failed.
     Check(String),
     /// A device opened for a walk over a kernel cache was asked to compute,
@@ -62,6 +65,7 @@ impl fmt::Display for Error {
                 "safety stop: a submission took {seconds:.3} s (abort limit {limit:.3} s)"
             ),
             Error::Memory(m) => f.write_str(m),
+            Error::NoRoom(m) => write!(f, "out of conversation memory: {m}"),
             Error::Check(m) => write!(f, "check failed: {m}"),
             Error::CacheWalk(m) => write!(f, "kernel cache walk: {m}"),
         }

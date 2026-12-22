@@ -26,6 +26,7 @@
 //! values as `f32` (what the rows of the same pass read) followed by the
 //! encoded record; committing copies the record as it is.
 
+use crate::device::sparse::SegmentPart;
 use crate::device::{BufferId, Cmd, Gpu};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -250,7 +251,11 @@ pub struct KvStore {
     idx_bufs: Vec<BufferId>,
     kv_bufs: Vec<BufferId>,
     refs: Vec<u32>,
-    free: Vec<PageId>,
+    /// Pages with memory and no owner, lowest id first.
+    free: std::collections::BTreeSet<PageId>,
+    /// The pools have their full size from the start and get memory in
+    /// segments from outside ([`KvStore::new_virtual`]).
+    virtual_pools: bool,
     pend_kv: BufferId,
     pend_idx: BufferId,
     stage_kv: BufferId,
@@ -275,7 +280,8 @@ impl KvStore {
             idx_bufs: Vec::new(),
             kv_bufs: Vec::new(),
             refs: Vec::new(),
-            free: Vec::new(),
+            free: Default::default(),
+            virtual_pools: false,
             pend_kv,
             pend_idx,
             stage_kv,
@@ -284,6 +290,96 @@ impl KvStore {
             pass: PassLayout::default(),
             stats: StoreStats::default(),
         })
+    }
+
+    /// Creates an empty store with one pool buffer pair of
+    /// `shape.pages_per_buffer` pages that has addresses but no memory.
+    /// Pages exist from [`KvStore::add_pages`] on; the number of buffers
+    /// never changes, so recorded programs stay valid while the store grows.
+    pub fn new_virtual(gpu: &mut Gpu, shape: StoreShape) -> Result<KvStore> {
+        let mut s = Self::new(gpu, shape)?;
+        s.virtual_pools = true;
+        let pages = u64::from(shape.pages_per_buffer);
+        for (words, idx) in [
+            (shape.idx_page_words(), true),
+            (shape.kv_page_words(), false),
+        ] {
+            match gpu.create_sparse_buffer(pages * u64::from(words) * 4) {
+                Ok((b, _)) if idx => s.idx_bufs.push(b),
+                Ok((b, _)) => s.kv_bufs.push(b),
+                Err(e) => {
+                    s.free(gpu);
+                    return Err(e);
+                }
+            }
+        }
+        s.refs = vec![0; shape.pages_per_buffer as usize];
+        Ok(s)
+    }
+
+    /// The ranges of the pool buffers that hold `count` pages from `first`.
+    pub fn page_parts(&self, first: PageId, count: u32) -> [SegmentPart; 2] {
+        let part = |buffer, words: u32| SegmentPart {
+            buffer,
+            offset: u64::from(first) * u64::from(words) * 4,
+            bytes: u64::from(count) * u64::from(words) * 4,
+        };
+        [
+            part(self.idx_bufs[0], self.shape.idx_page_words()),
+            part(self.kv_bufs[0], self.shape.kv_page_words()),
+        ]
+    }
+
+    /// Hands out `count` pages from `first`, which have memory now.
+    pub fn add_pages(&mut self, first: PageId, count: u32) {
+        self.free.extend(first..first + count);
+    }
+
+    /// Takes pages without owner back before their memory goes; `false`
+    /// (and nothing changes) if one of them is in use.
+    pub fn remove_pages(&mut self, first: PageId, count: u32) -> bool {
+        let range = first..first + count;
+        if range.clone().any(|p| !self.free.contains(&p)) {
+            return false;
+        }
+        for p in range {
+            self.free.remove(&p);
+        }
+        true
+    }
+
+    /// Gives every used page of `first..first + count` a free page below
+    /// `first` and changes the page tables; the caller copies the content
+    /// (old page, new page) before anything reads or writes the store.
+    pub fn plan_moves(&mut self, first: PageId, count: u32) -> Result<Vec<(PageId, PageId)>> {
+        let used: Vec<PageId> = (first..first + count)
+            .filter(|p| self.page_refs(*p) > 0)
+            .collect();
+        let target: Vec<PageId> = self.free.range(..first).take(used.len()).copied().collect();
+        if target.len() < used.len() {
+            return Err(Error::NoRoom("no free pages to move to".into()));
+        }
+        let moves: Vec<(PageId, PageId)> = used.into_iter().zip(target).collect();
+        let to: HashMap<PageId, PageId> = moves.iter().copied().collect();
+        for (from, to) in &moves {
+            self.free.remove(to);
+            self.refs[*to as usize] = std::mem::take(&mut self.refs[*from as usize]);
+            self.free.insert(*from);
+        }
+        for c in self.convs.values_mut() {
+            for p in &mut c.pages {
+                if let Some(n) = to.get(p) {
+                    *p = *n;
+                }
+            }
+        }
+        self.pass = PassLayout::default();
+        Ok(moves)
+    }
+
+    /// Pages that can be handed out without new memory.
+    pub fn free_pages(&self) -> usize {
+        self.free.len()
     }
 
     /// The shape.
@@ -413,7 +509,7 @@ impl KvStore {
         let r = &mut self.refs[page as usize];
         *r -= 1;
         if *r == 0 {
-            self.free.push(page);
+            self.free.insert(page);
         }
     }
 
@@ -491,18 +587,22 @@ impl KvStore {
         self.idx_bufs.push(idx);
         self.kv_bufs.push(kv);
         self.refs.resize(self.refs.len() + ppb as usize, 0);
-        // Lowest id first.
-        self.free.extend((first..first + ppb).rev());
+        self.free.extend(first..first + ppb);
         Ok(())
     }
 
     fn alloc_page(&mut self, gpu: &mut Gpu) -> Result<PageId> {
+        if self.free.is_empty() && self.virtual_pools {
+            return Err(Error::NoRoom(
+                "the conversation memory has no free page".into(),
+            ));
+        }
         if self.free.is_empty() {
             self.grow(gpu)?;
         }
         let page = self
             .free
-            .pop()
+            .pop_first()
             .ok_or_else(|| Error::Plan("store: no page".into()))?;
         self.refs[page as usize] = 1;
         self.stats.pages_allocated += 1;
