@@ -30,8 +30,15 @@ pub struct PipelineId(pub u32);
 /// Where host-visible buffers are allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPreference {
-    /// Host-visible memory of the device-local heap (default; where weights belong).
+    /// [`MemoryPreference::System`] on an integrated GPU that offers it, else
+    /// [`MemoryPreference::DeviceLocal`] (default).
+    Auto,
+    /// Host-visible memory of the device-local heap.
     DeviceLocal,
+    /// Host-visible, write-combined system memory outside the device-local heap. On an
+    /// integrated AMD GPU it is the same memory, but it leaves the small fixed part free, the
+    /// only place for page tables ([`crate::headroom`]).
+    System,
     /// Host-visible, CPU-cached memory outside the device-local heap.
     Host,
 }
@@ -98,7 +105,7 @@ impl Default for DeviceConfig {
             device_index: std::env::var("MOE_VK_DEVICE")
                 .ok()
                 .and_then(|v| v.parse().ok()),
-            memory: MemoryPreference::DeviceLocal,
+            memory: MemoryPreference::Auto,
             dedicated_compute_queue: false,
             io_host_cached: true,
             pipeline_cache_file: None,
@@ -118,6 +125,82 @@ impl Default for DeviceConfig {
 /// Environment variable that switches the submission guard off (`0`) in the
 /// default configuration; device tests always use it.
 pub const SUBMISSION_GUARD_ENV: &str = "MOE_VK_SUBMISSION_GUARD";
+
+/// Memory types by use, as indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoryTypes {
+    main: u32,
+    fallback: Option<u32>,
+    io: Option<u32>,
+    /// `main` is system memory beside a device-local heap of the same memory.
+    system: bool,
+}
+
+/// Picks the memory types; `None` without a host-visible one.
+fn choose_types(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    want: MemoryPreference,
+    integrated: bool,
+) -> Option<MemoryTypes> {
+    use vk::MemoryPropertyFlags as F;
+    let types = &mem.memory_types[..mem.memory_type_count as usize];
+    let heap_size = |t: &vk::MemoryType| mem.memory_heaps[t.heap_index as usize].size;
+    // Types with AMD's uncached flags bypass the GPU caches and are never
+    // chosen; of several equal types the first wins.
+    let usable = |t: &vk::MemoryType| {
+        let f = t.property_flags;
+        // Coherent: host writes and reads need no explicit flush.
+        f.contains(F::HOST_VISIBLE | F::HOST_COHERENT)
+            && !f.intersects(F::DEVICE_UNCACHED_AMD | F::DEVICE_COHERENT_AMD)
+    };
+    let find = |wanted: &dyn Fn(F) -> bool| {
+        types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| usable(t) && wanted(t.property_flags))
+            .max_by_key(|(i, t)| (heap_size(t), std::cmp::Reverse(*i)))
+            .map(|(i, _)| i as u32)
+    };
+    let cached = |f: F| f.contains(F::HOST_CACHED);
+    let local = |f: F| f.contains(F::DEVICE_LOCAL);
+    if want == MemoryPreference::System || want == MemoryPreference::Auto && integrated {
+        // Without a device-local heap beside it there is nothing to keep free.
+        let beside = types.iter().any(|t| local(t.property_flags));
+        if let Some(main) = find(&|f| !local(f) && !cached(f)).filter(|_| beside) {
+            return Some(MemoryTypes {
+                main,
+                // Never back into the fixed part.
+                fallback: None,
+                io: find(&|f| !local(f) && cached(f)),
+                system: true,
+            });
+        }
+    }
+    let want_local = want != MemoryPreference::Host;
+    let pick = |local_first: bool| {
+        types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| usable(t))
+            .max_by_key(|(i, t)| {
+                let f = t.property_flags;
+                (
+                    local(f) == local_first,
+                    cached(f),
+                    heap_size(t),
+                    std::cmp::Reverse(*i),
+                )
+            })
+            .map(|(i, _)| i as u32)
+    };
+    let main = pick(want_local)?;
+    Some(MemoryTypes {
+        main,
+        fallback: pick(!want_local).filter(|f| *f != main),
+        io: find(&cached),
+        system: false,
+    })
+}
 
 /// Smallest size of the largest buffer a device must offer by default:
 /// enough for the arena chunks and work buffers of real models.
@@ -1088,9 +1171,9 @@ pub struct Gpu {
     pcache: vk::PipelineCache,
     caps: Capabilities,
     cfg: DeviceConfig,
-    mem_type: u32,
-    fallback_type: Option<u32>,
-    io_type: Option<u32>,
+    types: MemoryTypes,
+    /// Where the free memory of the card is read, if buffers lie in system memory.
+    source: Option<crate::headroom::Source>,
     fallbacks: u32,
     pd: vk::PhysicalDevice,
     memory_budget_ext: bool,
@@ -1166,9 +1249,8 @@ impl Gpu {
                     dpool,
                     pcache,
                     caps,
-                    mem_type,
-                    fallback,
-                    io_type,
+                    types,
+                    source,
                     pd,
                     memory_budget_ext,
                 ) = parts;
@@ -1183,9 +1265,8 @@ impl Gpu {
                     dpool,
                     pcache,
                     caps,
-                    mem_type,
-                    fallback_type: fallback,
-                    io_type,
+                    types,
+                    source,
                     fallbacks: 0,
                     pd,
                     memory_budget_ext,
@@ -1238,9 +1319,8 @@ impl Gpu {
         vk::DescriptorPool,
         vk::PipelineCache,
         Capabilities,
-        u32,
-        Option<u32>,
-        Option<u32>,
+        MemoryTypes,
+        Option<crate::headroom::Source>,
         vk::PhysicalDevice,
         bool,
     )> {
@@ -1294,52 +1374,29 @@ impl Gpu {
                 .ok_or_else(|| Error::NoDevice("no compute queue".into()))?,
         } as u32;
 
-        let types = &mem.memory_types[..mem.memory_type_count as usize];
-        let heap_size = |t: &vk::MemoryType| mem.memory_heaps[t.heap_index as usize].size;
-        // Types with AMD's uncached flags bypass the GPU caches and are never
-        // chosen; of several equal types the first wins.
-        let usable = |t: &vk::MemoryType| {
-            let f = t.property_flags;
-            // Coherent: host writes and reads need no explicit flush.
-            f.contains(
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            ) && !f.intersects(
-                vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD
-                    | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD,
-            )
-        };
-        let want_local = cfg.memory == MemoryPreference::DeviceLocal;
-        let pick = |local_first: bool| {
-            types
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| usable(t))
-                .max_by_key(|(i, t)| {
-                    let f = t.property_flags;
-                    let local = f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-                    let cached = f.contains(vk::MemoryPropertyFlags::HOST_CACHED);
-                    (
-                        local == local_first,
-                        cached,
-                        heap_size(t),
-                        std::cmp::Reverse(*i),
-                    )
-                })
-                .map(|(i, _)| i as u32)
-        };
-        let mem_type =
-            pick(want_local).ok_or_else(|| Error::Missing("no host-visible memory type".into()))?;
-        let fallback = pick(!want_local).filter(|f| *f != mem_type);
-        let io_type = types
+        // SAFETY: handle from the enumeration above.
+        let integrated = unsafe { instance.get_physical_device_properties(pd) }.device_type
+            == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let types = choose_types(&mem, cfg.memory, integrated)
+            .ok_or_else(|| Error::Missing("no host-visible memory type".into()))?;
+        // What the card itself reports; the heaps of an integrated GPU are made up.
+        let source = dev_exts
             .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                usable(t)
-                    && t.property_flags
-                        .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+            .any(|e| cstr(&e.extension_name) == "VK_EXT_pci_bus_info")
+            .then(|| {
+                let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+                let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+                // SAFETY: read-only query; the chained structure lives across the call.
+                unsafe { instance.get_physical_device_properties2(pd, &mut props) };
+                crate::headroom::Source::of_card(
+                    pci.pci_domain,
+                    pci.pci_bus,
+                    pci.pci_device,
+                    pci.pci_function,
+                )
             })
-            .max_by_key(|(i, t)| (heap_size(t), std::cmp::Reverse(*i)))
-            .map(|(i, _)| i as u32);
+            .flatten()
+            .filter(|_| types.system);
 
         let memory_budget_ext = dev_exts
             .iter()
@@ -1488,9 +1545,8 @@ impl Gpu {
                     dpool,
                     pcache,
                     caps,
-                    mem_type,
-                    fallback,
-                    io_type,
+                    types,
+                    source,
                     pd,
                     memory_budget_ext,
                 )),
@@ -1515,8 +1571,8 @@ impl Gpu {
     /// Memory type indices in use: for weights and device-side work, the
     /// fallback when an allocation there fails, and for host-exchanged data.
     pub fn memory_types_used(&self) -> (u32, Option<u32>, Option<u32>) {
-        let io = self.io_type.filter(|_| self.cfg.io_host_cached);
-        (self.mem_type, self.fallback_type, io)
+        let io = self.types.io.filter(|_| self.cfg.io_host_cached);
+        (self.types.main, self.types.fallback, io)
     }
 
     /// Number of buffers that had to use the fallback memory type.
@@ -1538,7 +1594,8 @@ impl Gpu {
 
     /// Size, and where the driver reports them (`VK_EXT_memory_budget`),
     /// budget and usage of the heaps the buffers of this device come from
-    /// (the memory types for device-side data and its fallback).
+    /// (the memory types for device-side data and its fallback). An integrated
+    /// GPU shows one memory as several heaps, so there it is all of them.
     pub fn memory_heaps(&self) -> Vec<HeapState> {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut props = vk::PhysicalDeviceMemoryProperties2::default();
@@ -1554,7 +1611,13 @@ impl Gpu {
         let mem = props.memory_properties;
         let has_budget = self.memory_budget_ext;
         let mut heaps: Vec<u32> = Vec::new();
-        for t in std::iter::once(self.mem_type).chain(self.fallback_type) {
+        let all = 0..if self.types.system {
+            mem.memory_type_count
+        } else {
+            0
+        };
+        let used = std::iter::once(self.types.main).chain(self.types.fallback);
+        for t in used.chain(all) {
             if let Some(ty) = mem.memory_types.get(t as usize)
                 && !heaps.contains(&ty.heap_index)
             {
@@ -1632,6 +1695,41 @@ impl Gpu {
         self.alloc(bytes, true, true)
     }
 
+    /// Refuses a large buffer while the fixed memory still has room for page tables. Nothing
+    /// tells afterwards: a buffer the kernel could not map looks like any other.
+    fn check_tables(&self, bytes: u64) -> Result<()> {
+        use crate::headroom::{LARGE_BUFFER, TABLES_AT_LEAST};
+        let free = self.source.as_ref().filter(|_| bytes >= LARGE_BUFFER);
+        match free.and_then(|s| s.fixed()) {
+            Some(free) if free < TABLES_AT_LEAST + bytes / 512 => Err(Error::Memory(format!(
+                "stopped before a buffer of {} MB: only {} MB of the fixed GPU memory are free for page tables. Close other programs that use the GPU, or restart the machine",
+                bytes / 1_000_000,
+                free / 1_000_000
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Waits until `need` more bytes fit into the memory of the machine, at most
+    /// [`crate::headroom::WAIT`]; an error that says what is short otherwise. Checks nothing
+    /// where the driver of the card reports nothing.
+    pub fn wait_for_room(&self, need: u64) -> Result<()> {
+        let Some(source) = &self.source else {
+            return Ok(());
+        };
+        crate::headroom::wait_for(
+            || source.room(),
+            need,
+            crate::headroom::WAIT,
+            std::thread::sleep,
+        )
+    }
+
+    /// Where the free memory of the card is read ([`crate::headroom`]).
+    pub fn room_source(&self) -> Option<&crate::headroom::Source> {
+        self.source.as_ref()
+    }
+
     fn alloc(&mut self, bytes: u64, zero: bool, io: bool) -> Result<BufferId> {
         let size = bytes.max(16).next_multiple_of(16);
         if size > self.caps.max_buffer_bytes() {
@@ -1640,6 +1738,7 @@ impl Gpu {
                 self.caps.max_buffer_bytes()
             )));
         }
+        self.check_tables(size)?;
         // SAFETY: standard buffer creation; every handle is checked before use
         // and released again on the error paths.
         let vb = unsafe {
@@ -1660,7 +1759,7 @@ impl Gpu {
                 .map_err(vk_err("create buffer"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let mut mem = Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
-            if let (true, true, Some(t)) = (io, self.cfg.io_host_cached, self.io_type)
+            if let (true, true, Some(t)) = (io, self.cfg.io_host_cached, self.types.io)
                 && req.memory_type_bits & (1 << t) != 0
             {
                 mem = self.device.allocate_memory(
@@ -1675,11 +1774,11 @@ impl Gpu {
                     audit::stop(e)
                 }
             }
-            if mem.is_err() && req.memory_type_bits & (1 << self.mem_type) != 0 {
+            if mem.is_err() && req.memory_type_bits & (1 << self.types.main) != 0 {
                 mem = self.device.allocate_memory(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(req.size)
-                        .memory_type_index(self.mem_type),
+                        .memory_type_index(self.types.main),
                     None,
                 );
                 if audit::active()
@@ -1688,7 +1787,7 @@ impl Gpu {
                     audit::stop(e)
                 }
             }
-            if let (Err(_), Some(fb)) = (&mem, self.fallback_type)
+            if let (Err(_), Some(fb)) = (&mem, self.types.fallback)
                 && req.memory_type_bits & (1 << fb) != 0
             {
                 mem = self.device.allocate_memory(
@@ -2876,6 +2975,84 @@ impl Drop for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory(
+        heaps: &[u64],
+        types: &[(u32, vk::MemoryPropertyFlags)],
+    ) -> vk::PhysicalDeviceMemoryProperties {
+        let mut m = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: heaps.len() as u32,
+            memory_type_count: types.len() as u32,
+            ..Default::default()
+        };
+        for (h, &size) in m.memory_heaps.iter_mut().zip(heaps) {
+            h.size = size;
+        }
+        for (t, &(heap_index, property_flags)) in m.memory_types.iter_mut().zip(types) {
+            *t = vk::MemoryType {
+                property_flags,
+                heap_index,
+            };
+        }
+        m
+    }
+
+    /// On an integrated GPU no buffer may come from the device-local heap, where the page
+    /// tables need the room; elsewhere nothing changes.
+    #[test]
+    fn an_integrated_gpu_keeps_its_fixed_memory_free() {
+        use vk::MemoryPropertyFlags as F;
+        let (v, c, w) = (
+            F::HOST_VISIBLE | F::HOST_COHERENT,
+            F::HOST_CACHED,
+            F::DEVICE_LOCAL,
+        );
+        // As RADV lists an integrated GPU: a third as heap 0, two thirds as heap 1.
+        let apu = memory(
+            &[39 << 30, 78 << 30],
+            &[
+                (1, w),
+                (1, w),
+                (0, v),
+                (1, w | v),
+                (1, w | v),
+                (0, v | c),
+                (0, v | c),
+            ],
+        );
+        let auto = choose_types(&apu, MemoryPreference::Auto, true).unwrap();
+        let want = MemoryTypes {
+            main: 2,
+            fallback: None,
+            io: Some(5),
+            system: true,
+        };
+        assert_eq!(auto, want);
+        let before = choose_types(&apu, MemoryPreference::DeviceLocal, true).unwrap();
+        assert_eq!(
+            (before.main, before.fallback, before.system),
+            (3, Some(5), false)
+        );
+        // The same list on a card with memory of its own.
+        assert_eq!(
+            choose_types(&apu, MemoryPreference::Auto, false),
+            Some(before)
+        );
+        // One heap for all: nothing to choose, whatever the device is.
+        let one = memory(&[16 << 30], &[(0, w), (0, w | v | c)]);
+        let auto = choose_types(&one, MemoryPreference::Auto, true).unwrap();
+        assert_eq!((auto.main, auto.system), (1, false));
+        let software = memory(&[16 << 30], &[(0, v | c)]);
+        assert!(
+            !choose_types(&software, MemoryPreference::Auto, true)
+                .unwrap()
+                .system
+        );
+        assert_eq!(
+            choose_types(&memory(&[1], &[(0, w)]), MemoryPreference::Auto, true),
+            None
+        );
+    }
 
     /// At the bound, just below, just above: the bound lowers what lies above
     /// it and touches nothing else.

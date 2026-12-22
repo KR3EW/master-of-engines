@@ -847,17 +847,10 @@ impl VkBackend {
             crate::prefill::f16::pair::vector::check_device(&gpu)?;
         }
         if replay.is_some() && opts.prefill.pair.is_some() {
-            let free = gpu
-                .memory_heaps()
-                .iter()
-                .filter(|h| h.device_local)
-                .filter_map(|h| Some(h.budget?.saturating_sub(h.usage?)))
-                .max()
-                .ok_or_else(|| Error::Plan("device-local heap budget unavailable".into()))?;
-            let limit = free
-                .checked_sub(4_000_000_000)
-                .ok_or_else(|| Error::Plan("insufficient device headroom".into()))?;
-            load.max_device_bytes = Some(load.max_device_bytes.unwrap_or(limit).min(limit));
+            // The load below keeps its distance to what the heaps report.
+            if gpu.memory_heaps().iter().any(|h| h.budget.is_none()) {
+                return Err(Error::Plan("heap budget unavailable".into()));
+            }
         }
         let model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
         Self::with_model(gpu, kernels, model, opts)
@@ -870,6 +863,9 @@ impl VkBackend {
         model: DeviceModel,
         opts: VkOptions,
     ) -> Result<VkBackend> {
+        // The weights are there; again before the state and the working buffers, which are
+        // many and need page tables of their own.
+        gpu.wait_for_room(opts.load.reserve_bytes)?;
         let cost = opts.cost;
         let mut opts = opts;
         if gpu.cache_walk().is_some() {

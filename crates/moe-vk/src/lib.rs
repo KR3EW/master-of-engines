@@ -45,6 +45,7 @@ pub mod gdp;
 pub mod guard;
 pub mod hazard;
 pub mod head;
+pub mod headroom;
 pub mod indexer;
 pub mod kernel_choice;
 pub mod kernelgen;

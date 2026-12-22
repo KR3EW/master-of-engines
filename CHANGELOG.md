@@ -38,6 +38,10 @@
   conversation with the same long beginning read it again.
 - One late fence after a tiny submission could make the prompt planner cut every later
   chunk into its smallest pieces.
+- A start could fail on integrated GPUs with a small fixed part of memory (VRAM). The buffers
+  filled it almost completely, although the driver needs it for page tables; this is the
+  likely cause, not a proven one. Buffers now come from system memory there. The start checks
+  the room first and, if it is too small, ends with a message that says what is missing.
 - `moe-bench` did not notice requests of others on a `moe` server while it measured.
 
 ## 0.1.0

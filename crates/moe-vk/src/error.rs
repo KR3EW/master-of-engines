@@ -35,6 +35,8 @@ pub enum Error {
         /// The abort limit in seconds.
         limit: f64,
     },
+    /// The machine has too little memory left; nothing went wrong on the device.
+    Memory(String),
     /// A numerical self check failed.
     Check(String),
     /// A device opened for a walk over a kernel cache was asked to compute,
@@ -59,6 +61,7 @@ impl fmt::Display for Error {
                 f,
                 "safety stop: a submission took {seconds:.3} s (abort limit {limit:.3} s)"
             ),
+            Error::Memory(m) => f.write_str(m),
             Error::Check(m) => write!(f, "check failed: {m}"),
             Error::CacheWalk(m) => write!(f, "kernel cache walk: {m}"),
         }

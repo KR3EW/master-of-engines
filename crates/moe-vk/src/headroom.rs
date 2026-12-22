@@ -1,0 +1,228 @@
+//! What the machine can still give a model, read before memory is taken.
+//!
+//! On an integrated AMD GPU everything lives in system memory, except that page tables come
+//! from a small fixed part of it (VRAM, often 512 MiB or 1 GiB) and from nowhere else. When
+//! that part is full the kernel cannot enter a new buffer into the tables. It says so in its
+//! log only: the allocation succeeds, and the next submission can lose the device. So the room is
+//! read before buffers are made, and a start that does not fit ends with a sentence instead.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::{Error, Result};
+
+/// Distance to the end of the memory of the device a load keeps.
+pub const DEVICE_MARGIN: u64 = 4_000_000_000;
+/// Memory that stays available to the rest of the machine.
+pub const HOST_MARGIN: u64 = 10 << 30;
+/// Free fixed memory a load starts with, and again before the working buffers.
+pub const TABLES_AT_START: u64 = 256 << 20;
+/// Free fixed memory below which no further large buffer is made.
+pub const TABLES_AT_LEAST: u64 = 64 << 20;
+/// Buffers from this size on are checked one by one.
+pub const LARGE_BUFFER: u64 = 1 << 20;
+/// Longest wait for the memory of a process that has just ended.
+pub const WAIT: Duration = Duration::from_secs(60);
+
+/// Free bytes; `None` where the system does not tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Room {
+    /// System memory available without swapping.
+    pub host: Option<u64>,
+    /// System memory the GPU may still map (GTT).
+    pub mapped: Option<u64>,
+    /// The fixed part of the GPU (VRAM), where page tables live.
+    pub fixed: Option<u64>,
+}
+
+/// Where the numbers of one card are read.
+#[derive(Debug, Clone)]
+pub struct Source {
+    meminfo: PathBuf,
+    card: PathBuf,
+}
+
+impl Source {
+    /// The card at a PCI address, if its driver reports its memory.
+    pub(crate) fn of_card(domain: u32, bus: u32, device: u32, function: u32) -> Option<Source> {
+        Self::at(
+            Path::new("/proc/meminfo"),
+            &Path::new("/sys/bus/pci/devices")
+                .join(format!("{domain:04x}:{bus:02x}:{device:02x}.{function:x}")),
+        )
+    }
+
+    fn at(meminfo: &Path, card: &Path) -> Option<Source> {
+        let s = Source {
+            meminfo: meminfo.into(),
+            card: card.into(),
+        };
+        s.fixed().is_some().then_some(s)
+    }
+
+    fn free(&self, what: &str) -> Option<u64> {
+        let read = |k: &str| -> Option<u64> {
+            let path = self.card.join(format!("mem_info_{what}_{k}"));
+            std::fs::read_to_string(path).ok()?.trim().parse().ok()
+        };
+        Some(read("total")?.saturating_sub(read("used")?))
+    }
+
+    /// Free bytes of the fixed part.
+    pub fn fixed(&self) -> Option<u64> {
+        self.free("vram")
+    }
+
+    /// All numbers now.
+    pub fn room(&self) -> Room {
+        let host = std::fs::read_to_string(&self.meminfo).ok().and_then(|t| {
+            let line = t.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+            line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+        });
+        Room {
+            host: host.map(|kib| kib * 1024),
+            mapped: self.free("gtt"),
+            fixed: self.fixed(),
+        }
+    }
+}
+
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / 1e9
+}
+
+/// Why `need` more bytes must not be taken, in words for the user.
+pub fn refusal(room: Room, need: u64) -> Option<String> {
+    let short = |have: Option<u64>, least: u64| have.filter(|&h| h < least);
+    if let Some(have) = short(room.fixed, TABLES_AT_START) {
+        return Some(format!(
+            "only {} MB of the fixed GPU memory are free, {} MB are needed for page tables",
+            have / 1_000_000,
+            TABLES_AT_START / 1_000_000
+        ));
+    }
+    if let Some(have) = short(room.mapped, need + DEVICE_MARGIN) {
+        return Some(format!(
+            "the GPU can take {:.1} GB more, {:.1} GB are needed ({:.1} GB of them stay free)",
+            gb(have),
+            gb(need + DEVICE_MARGIN),
+            gb(DEVICE_MARGIN)
+        ));
+    }
+    if let Some(have) = short(room.host, need + HOST_MARGIN) {
+        return Some(format!(
+            "{:.1} GB of system memory are available, {:.1} GB are needed ({:.1} GB of them for the rest of the system)",
+            gb(have),
+            gb(need + HOST_MARGIN),
+            gb(HOST_MARGIN)
+        ));
+    }
+    None
+}
+
+/// Waits until `need` bytes fit: a process that ended gives its memory back with a delay.
+pub(crate) fn wait_for(
+    mut room: impl FnMut() -> Room,
+    need: u64,
+    longest: Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<()> {
+    const STEP: Duration = Duration::from_millis(500);
+    let mut waited = Duration::ZERO;
+    loop {
+        let Some(why) = refusal(room(), need) else {
+            return Ok(());
+        };
+        if waited >= longest {
+            return Err(Error::Memory(format!(
+                "not started: {why}. No model computation has run. Close other programs that use the GPU or memory, or restart the machine, and try again"
+            )));
+        }
+        if waited.is_zero() {
+            eprintln!("waiting up to {} s for memory: {why}", longest.as_secs());
+        }
+        pause(STEP);
+        waited += STEP;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FREE: Room = Room {
+        host: Some(105_900_000_000),
+        mapped: Some(116_400_000_000),
+        fixed: Some(918_800_000),
+    };
+    const NEED: u64 = 72_634_510_344;
+
+    #[test]
+    fn each_kind_of_memory_can_refuse() {
+        assert_eq!(refusal(FREE, NEED), None);
+        // Enough of everything but the fixed part.
+        let full = Room {
+            fixed: Some(8_000_000),
+            ..FREE
+        };
+        assert!(refusal(full, 0).unwrap().contains("only 8 MB of the fixed"));
+        let held = Room {
+            mapped: Some(NEED + DEVICE_MARGIN - 1),
+            ..FREE
+        };
+        assert!(refusal(held, NEED).unwrap().contains("76.6 GB are needed"));
+        let busy = Room {
+            host: Some(NEED + HOST_MARGIN - 1),
+            ..FREE
+        };
+        assert!(refusal(busy, NEED).unwrap().contains("system memory"));
+        // A system that tells nothing is not refused.
+        assert_eq!(refusal(Room::default(), NEED), None);
+    }
+
+    #[test]
+    fn a_start_waits_for_memory_that_comes_back() {
+        let held = Room {
+            mapped: Some(43_000_000_000),
+            ..FREE
+        };
+        let mut reads = 0;
+        let mut slept = Duration::ZERO;
+        let room = || {
+            reads += 1;
+            if reads < 6 { held } else { FREE }
+        };
+        wait_for(room, NEED, WAIT, |d| slept += d).unwrap();
+        assert_eq!((reads, slept), (6, Duration::from_millis(2500)));
+        let mut slept = Duration::ZERO;
+        let e = wait_for(|| held, NEED, WAIT, |d| slept += d).unwrap_err();
+        assert_eq!(slept, WAIT);
+        assert!(
+            e.to_string()
+                .starts_with("not started: the GPU can take 43.0 GB more")
+        );
+        assert!(!e.is_device_lost());
+    }
+
+    #[test]
+    fn the_numbers_of_a_card_are_read() {
+        let dir = std::env::temp_dir().join(format!("moe-headroom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let meminfo = dir.join("meminfo");
+        put("meminfo", "MemTotal: 9 kB\nMemAvailable:   2000 kB\n");
+        assert!(Source::at(&meminfo, &dir).is_none());
+        put("mem_info_vram_total", "1073741824\n");
+        put("mem_info_vram_used", "154935296\n");
+        put("mem_info_gtt_total", "1000\n");
+        put("mem_info_gtt_used", "400\n");
+        let room = Source::at(&meminfo, &dir).unwrap().room();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let want = Room {
+            host: Some(2_048_000),
+            mapped: Some(600),
+            fixed: Some(918_806_528),
+        };
+        assert_eq!(room, want);
+    }
+}

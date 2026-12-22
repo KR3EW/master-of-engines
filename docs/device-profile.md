@@ -106,6 +106,16 @@ translated again from their sources with equal bytes.
 
 ## Admission and memory
 
+On an integrated AMD GPU page tables can only live in the small fixed part of the memory that
+the firmware sets aside (VRAM, often 512 MiB or 1 GiB). When it is full the driver cannot map new
+buffers and reports nothing, and the next submission can lose the device. MoE therefore takes its
+buffers from system memory there, which is the same physical memory, and checks the room
+before the weights are uploaded and again before the working buffers: 256 MiB of the fixed part,
+the memory plan plus 4 GB for the GPU, and the plan plus 10 GiB of available system memory. A
+start waits up to 60 seconds for an earlier process to give its memory back. After that it ends
+with `not started:` and the reason. The numbers come from the driver under `/sys`; where it
+reports none, only the heap budget is checked.
+
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
 workspace and resident panels. At 24576 it requires about 70.6 GB plus 4 GB of

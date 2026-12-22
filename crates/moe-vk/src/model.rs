@@ -1737,13 +1737,17 @@ impl DeviceModel {
                 gib(max)
             )));
         }
+        // A small model keeps a small distance.
+        let margin = crate::headroom::DEVICE_MARGIN.min(need / 2);
+        gpu.wait_for_room(need)?;
         let (room, heaps) = device_room(gpu);
-        if need > room {
+        if need + margin > room {
             return Err(Error::Plan(format!(
-                "the model needs {:.2} GiB on the device ({:.2} GiB weights, {:.2} GiB for state and work), the device has room for {:.2} GiB (heaps: {heaps})",
+                "the model needs {:.2} GiB on the device ({:.2} GiB weights, {:.2} GiB for state and work) and {:.2} GiB of distance, the device has room for {:.2} GiB (heaps: {heaps})",
                 gib(need),
                 gib(memory.weight_bytes),
                 gib(opts.reserve_bytes),
+                gib(margin),
                 gib(room)
             )));
         }
