@@ -16,6 +16,7 @@
 //! without drafts would have stopped.
 
 use crate::clock::{MonotonicClock, SharedClock};
+use crate::copy::{CopyConfig, CopyState};
 use crate::gate::{CostTable, Gate, GateCandidate, GateConfig, SecondStep};
 use crate::model::{
     ConversationId, DraftRequest, DraftSource, DraftToken, ModelDraft, Proposal, Row, RowModel,
@@ -32,6 +33,8 @@ pub const MAX_CANDIDATES: usize = 64;
 pub const MAX_SOURCES: usize = 31;
 
 const NONE: u32 = u32::MAX;
+/// Source of a candidate that belongs to a copied chain.
+const COPY: u32 = u32::MAX;
 
 /// How rows are chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,6 +85,15 @@ pub struct DriverConfig {
     pub cost: CostTable,
     /// Settings of the gate.
     pub gate: GateConfig,
+    /// Long chains while the output repeats the conversation. They are used for a
+    /// conversation that is written alone, with their own limit of rows; every policy but
+    /// [`Policy::Off`] uses them. Off by default.
+    pub copy: CopyConfig,
+    /// Leave out the draft step of the model where a source without draft cost knows the
+    /// next token at least this surely (learned rate, not the claim of the source). The
+    /// step costs about a twelfth of a pass, so a sure guess is worth more without it.
+    /// 0: never.
+    pub sure_source: f64,
 }
 
 impl Default for DriverConfig {
@@ -97,6 +109,8 @@ impl Default for DriverConfig {
             measure_pass_time: false,
             cost: CostTable::planning_baseline(),
             gate: GateConfig::default(),
+            copy: CopyConfig::default(),
+            sure_source: 0.0,
         }
     }
 }
@@ -189,6 +203,7 @@ struct Conversation {
     /// Whether a second draft step pays, and whether this pass had one.
     second: SecondStep,
     drafted_two: bool,
+    copy: Option<CopyState>,
 }
 
 #[derive(Debug, Clone)]
@@ -331,13 +346,16 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             pending: Vec::new(),
             second: SecondStep::default(),
             drafted_two: false,
+            copy: (self.cfg.copy.on() && self.cfg.policy != Policy::Off && finish.is_none())
+                .then(|| CopyState::new(&self.cfg.copy, prompt)),
         });
         Ok(())
     }
 
     /// Drafts for one conversation: `Some(true)` also with more running conversations than
     /// [`DriverConfig::draft_conversations`], `Some(false)` never, `None` as the driver is set.
-    /// The rows still have to fit the pass. The output is the same either way.
+    /// `Some(false)` keeps copied chains out as well ([`DriverConfig::copy`]). The rows still
+    /// have to fit the pass. The output is the same either way.
     pub fn set_draft(&mut self, conversation: ConversationId, draft: Option<bool>) {
         if let Some(i) = self.index_of(conversation) {
             self.conversations[i].draft = draft;
@@ -491,8 +509,34 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
 
         // 1. Proposals of all sources, merged into one tree per conversation.
         s.cands.clear();
+        let mut copying = false;
         for (slot, &ci) in s.active.iter().enumerate() {
             let conv = &mut conversations[ci];
+            // A copied chain is the whole pass of a conversation that is alone.
+            if let Some(copy) = conv.copy.as_mut().filter(|c| !c.chain.is_empty()) {
+                let valid = copy.chain.iter().take_while(|t| **t < vocab).count();
+                copy.chain.truncate(if running == 1 { valid } else { 0 });
+                if !copy.chain.is_empty() {
+                    copying = true;
+                    conv.model_draft.clear();
+                    for (k, &token) in copy.chain.iter().enumerate() {
+                        s.cands.push(Cand {
+                            slot: slot as u32,
+                            token,
+                            parent: k.checked_sub(1).map(|p| p as u32),
+                            depth: k as u32 + 1,
+                            p_cond: 1.0,
+                            p_reach: 1.0,
+                            primary: COPY,
+                            child_sum: 1.0,
+                            best_child: NONE,
+                            chain: true,
+                            row: NONE,
+                        });
+                    }
+                    continue;
+                }
+            }
             let budget = usize::try_from(conv.stop.remaining().saturating_sub(1))
                 .unwrap_or(usize::MAX)
                 .min(cfg.max_draft_len);
@@ -586,6 +630,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         // 2. Choose the rows.
         s.selected.clear();
         match policy {
+            _ if copying => s.selected.extend(0..s.cands.len() as u32),
             Policy::Off => {}
             Policy::Gate => {
                 s.gcands.clear();
@@ -674,10 +719,14 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 token: cand.token,
                 parent: Some(parent_row),
             });
-            bump(
-                &mut stats.sources[cand.primary as usize].rows_by_depth,
-                cand.depth,
-            );
+            if cand.primary == COPY {
+                stats.copy.rows += 1;
+            } else {
+                bump(
+                    &mut stats.sources[cand.primary as usize].rows_by_depth,
+                    cand.depth,
+                );
+            }
             s.cands[c as usize].row = row;
             s.row_cand.push(c);
         }
@@ -740,13 +789,17 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                     break;
                 };
                 let cand = &s.cands[s.row_cand[next as usize] as usize];
-                if gate.step_cost(cand.primary as usize) <= 0.0 {
-                    free_rows += 1;
+                if cand.primary == COPY {
+                    stats.copy.accepted += 1;
+                } else {
+                    if gate.step_cost(cand.primary as usize) <= 0.0 {
+                        free_rows += 1;
+                    }
+                    bump(
+                        &mut stats.sources[cand.primary as usize].accepted_by_depth,
+                        cand.depth,
+                    );
                 }
-                bump(
-                    &mut stats.sources[cand.primary as usize].accepted_by_depth,
-                    cand.depth,
-                );
                 stats.accepted_draft_rows += 1;
                 row = next;
             }
@@ -761,9 +814,27 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             for source in sources.iter_mut() {
                 source.observe(conv.id, &conv.tokens[first_new..]);
             }
+            if copying {
+                stats.copy.passes += 1;
+                if conv.finish.is_none() && conv.tokens.len() - first_new < s.rows.len() {
+                    stats.copy.broken += 1;
+                }
+            }
             if conv.finish.is_some() {
                 conv.pending.clear();
+                conv.copy = None;
                 continue;
+            }
+            if let Some(copy) = &mut conv.copy {
+                copy.observe(&cfg.copy, &conv.tokens[first_new..]);
+                if running == 1 && conv.draft != Some(false) {
+                    let left = conv.stop.remaining().saturating_sub(1);
+                    copy.plan(&cfg.copy, usize::try_from(left).unwrap_or(usize::MAX));
+                }
+                // The next pass is known already: the draft head has nothing to add.
+                if !copy.chain.is_empty() {
+                    continue;
+                }
             }
             let max = (model.max_draft_depth() as usize)
                 .min(cfg.max_draft_len)
@@ -786,7 +857,28 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 Policy::All => max,
                 Policy::Off => 0,
             };
-            if depth > 0 {
+            // A free source that is nearly sure of the next token takes the pass alone.
+            let sure = cfg.sure_source > 0.0
+                && depth == 1
+                && (1..=sources.len()).any(|id| {
+                    if gate.step_cost(id) > 0.0 {
+                        return false;
+                    }
+                    s.proposal.clear();
+                    sources[id - 1].propose(conv.id, &conv.tokens, 1, &mut s.proposal);
+                    s.proposal.nodes.iter().any(|n| {
+                        n.parent.is_none()
+                            && n.token < vocab
+                            && gate.p_accept_in(
+                                conv.id,
+                                id,
+                                1,
+                                f64::from(n.p_accept.clamp(0.0, 1.0)),
+                            ) >= cfg.sure_source
+                    })
+                });
+            stats.sure_passes += u64::from(sure);
+            if depth > 0 && !sure {
                 s.requests.push(DraftRequest {
                     row,
                     depth: depth as u32,

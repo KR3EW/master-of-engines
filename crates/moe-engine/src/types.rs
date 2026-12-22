@@ -91,6 +91,18 @@ pub struct EngineConfig {
     /// Pass times by row count the draft gate starts from ([`crate::cost`]): by default the
     /// built-in profile of the device named in `backend_name`, if there is one.
     pub cost: crate::cost::CostChoice,
+    /// Long verified chains while the output repeats the conversation (edited code, corrected
+    /// or quoted text). Off by default. The engine holds them to `max_rows_per_pass`, the
+    /// passes a backend computes with the same bits as single rows, so the output is the same
+    /// with and without them.
+    pub copy: moe_draft::CopyConfig,
+    /// Leave out the draft step where the text itself (lookup) knows the next token at least
+    /// this surely; 0, the default: never. The output is the same either way.
+    pub sure_source: f64,
+    /// Never switch a draft short list off. For backends that score a fixed panel of frequent
+    /// tokens besides the list: the share of missing tokens knows only the list, so it says
+    /// nothing about what the draft head can reach.
+    pub shortlist_keep: bool,
     /// Upper limit of rows in a writing pass.
     pub max_rows_per_pass: usize,
     /// Rows a pass with drafts may have, in place of the limit of the device's cost profile.
@@ -168,6 +180,9 @@ impl Default for EngineConfig {
             mtp_claims: moe_draft::ClaimReading::Binned,
             mtp_chain_s: None,
             cost: crate::cost::CostChoice::Builtin,
+            copy: moe_draft::CopyConfig::default(),
+            sure_source: 0.0,
+            shortlist_keep: false,
             max_rows_per_pass: 16,
             max_draft_rows: None,
             pass_rule: PassRule::Limits,

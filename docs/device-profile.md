@@ -13,8 +13,27 @@ moe batch --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
 
 A minimal `runs.json` is `{"runs":[{"name":"example","prompt":"Count to five."}]}`.
 Use `--draft off` on the server or `"draft":"off"` in a run to disable proposals.
-The preset uses a one-row draft chain at depth one, a shortlist, joined GDP input
-and quad GDP state. The draft head scores a compact panel of 32768 frequent rows
+
+While the output repeats the conversation (edited files, corrected or quoted text), up to
+four rows per pass verify the copied tokens. A chain starts after eight repeated tokens and
+ends with the first wrong one; close behind a changed word it starts again after three. The
+rows take the write path, so the output does not change. It works for one writing request at a
+time; `"draft": false` in a request keeps it out. `--copy-rows` (or `"copy_rows"` in a run, or
+`copy_rows` in a profile) sets the rows, 0 turns it off. The counters are under
+`copied_chains`.
+
+Three more switches, off by default, with the same output either way:
+
+- `--sure-source` (`"sure_source":true` in a run) leaves out the step of the draft head
+  where the text so far names the next token with a learned rate of at least 75 percent.
+- `--keep-shortlist` (`"keep_shortlist":true`, also in a profile) never switches the draft short list off.
+  The rule that does it counts the list alone, not the panel of frequent rows the
+  preset scores with it.
+- `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a
+  cached buffer and skips the counters of the kernels.
+
+The preset proposes one or two draft rows per pass, whichever its confidence and the measured
+times make faster, with a shortlist, tiled GDP input and quad GDP state. The draft head scores a compact panel of 32768 frequent rows
 plus the tokens of the conversation, then draws from the 64 best original rows.
 All proposed tokens are verified, so these approximations never reach the output. No environment settings are required. Instead
 of the preset name, `--device-profile` accepts a copy of the
@@ -76,11 +95,13 @@ above half that limit returns to the unfolded plan.
 
 Two-row passes run in the order `chains`, passes of three to eight too with `wide`
 (`write.fast.decode_order`): the mixer and the routed experts of a block run side by side. The preset also has the kernels for three rows
-and the faster products that come with them, at depth one. A profile of its own may
+and the faster products that come with them. A profile of its own may
 change these settings; the output bits are the same with each:
 
 - `radeon-8060s.wide.json` holds the order `wide` and the kernels for passes of up to eight
   rows. Take all entries of that file, on top of `radeon-8060s.rows3.json`, or none.
+- `radeon-8060s.any.json` holds the products for two to four rows that keep the activations in
+  registers. Take all entries, on top of `radeon-8060s.wide.json`, or none.
 - Without `decode_order` two-row passes keep the plain order.
 - `write` as in `radeon-8060s.write.json` has neither the order nor the kernels of
   `radeon-8060s.rows3.json`. Take all entries of that file or none.

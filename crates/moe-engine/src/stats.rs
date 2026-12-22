@@ -122,6 +122,11 @@ pub struct EngineStats {
     pub shortlists_off: u64,
     /// Passes with draft rows of which none was accepted.
     pub fruitless_passes: u64,
+    /// Copied chains ([`crate::EngineConfig::copy`]): passes, draft rows, accepted rows and
+    /// chains that ended with a wrong token. Their rows are also in `draft_rows`.
+    pub copied: moe_draft::CopyStats,
+    /// Passes whose draft step was left out for a sure free source.
+    pub sure_passes: u64,
     /// Prompt tokens over all requests.
     pub prompt_tokens: u64,
     /// Prompt tokens taken from held conversations.
@@ -345,6 +350,13 @@ impl EngineStats {
             ),
         });
         value["fruitless_passes"] = json!(self.fruitless_passes);
+        value["copied_chains"] = json!({
+            "passes": self.copied.passes,
+            "rows": self.copied.rows,
+            "accepted_rows": self.copied.accepted,
+            "broken": self.copied.broken,
+        });
+        value["draft_steps_left_out"] = json!(self.sure_passes);
         value["cost_profile"] = json!(self.cost_profile);
         value
     }

@@ -68,6 +68,10 @@ pub struct Stats {
     pub fruitless_passes: u64,
     /// Per source; index 0 is the model's own draft head.
     pub sources: Vec<SourceStats>,
+    /// Copied chains ([`CopyConfig`](crate::CopyConfig)); their rows are in no source.
+    pub copy: crate::copy::CopyStats,
+    /// Passes whose draft step was left out ([`crate::DriverConfig::sure_source`]).
+    pub sure_passes: u64,
 }
 
 impl Stats {

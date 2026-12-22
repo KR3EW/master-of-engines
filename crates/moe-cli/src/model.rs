@@ -68,6 +68,21 @@ pub struct BackendArgs {
     /// prompt is read in short steps either way, so other conversations keep writing.
     #[arg(long)]
     pub prefill_chunk: Option<usize>,
+    /// Verify up to this many rows per pass while the output repeats the conversation (edited
+    /// code, corrected or quoted text); 0: off. The output is the same either way. At most the
+    /// widest writing pass of the backend: 8 on the Vulkan backend. Default: what the device
+    /// profile says, else 0.
+    #[arg(long, value_parser = parse_copy_rows)]
+    pub copy_rows: Option<usize>,
+    /// Leave out the step of the draft head where the text so far already names the next
+    /// token with a learned rate of at least 75 percent. The output is the same either way.
+    #[arg(long)]
+    pub sure_source: bool,
+    /// Keep drafting from the short list and the panel of frequent tokens whatever share of
+    /// the text is missing from the list. For profiles with a draft panel. The output is the
+    /// same either way.
+    #[arg(long)]
+    pub keep_shortlist: bool,
     /// Largest number of rows of a write pass (default 64). Prompts the prefill path does not
     /// take (for example with a kernel tuning whose expert kernels the prefill path lacks) are
     /// read through the write path in chunks of this many rows.
@@ -191,6 +206,12 @@ pub struct Loaded {
     pub memory_plan: Option<serde_json::Value>,
     /// `--prefill-chunk`, if given.
     pub prefill_chunk: Option<usize>,
+    /// `--copy-rows`.
+    pub copy_rows: usize,
+    /// `--sure-source`.
+    pub sure_source: bool,
+    /// `--keep-shortlist`.
+    pub keep_shortlist: bool,
     pub backend_name: String,
     pub vulkan: bool,
     pub tokenizer: Tekken,
@@ -1062,6 +1083,13 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         backend,
         memory_plan,
         prefill_chunk: args.prefill_chunk,
+        copy_rows: args
+            .copy_rows
+            .or(args.profile.as_ref().map(|p| p.copy_rows))
+            .unwrap_or(0),
+        sure_source: args.sure_source,
+        keep_shortlist: args.keep_shortlist
+            || args.profile.as_ref().is_some_and(|p| p.keep_shortlist),
         backend_name,
         vulkan: use_vulkan,
         tokenizer,
@@ -1179,6 +1207,21 @@ pub fn parse_draft(value: &str) -> Result<Policy, String> {
     }
 }
 
+/// Parses `--copy-rows`: 0 or 2 to 8, the widest pass every backend computes with the bits of
+/// single rows. Longer chains would have to go through the prompt path, which rounds
+/// differently on some devices.
+pub fn parse_copy_rows(value: &str) -> Result<usize, String> {
+    match value.trim().parse::<usize>() {
+        Ok(n) if n == 0 || (2..=8).contains(&n) => Ok(n),
+        _ => Err(format!("copy rows: expected 0 or 2 to 8, got {value:?}")),
+    }
+}
+
+/// Rate from which `--sure-source` leaves out the draft step. A pass is worth 1 + rate
+/// tokens; without the step it is about 8 percent shorter, which pays from here on even
+/// against a draft head that is right nine times in ten.
+pub const SURE: f64 = 0.75;
+
 /// Engine settings for a loaded model.
 pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
     EngineConfig {
@@ -1194,6 +1237,9 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         } else {
             EngineConfig::default().max_rows_per_pass
         },
+        copy: moe_engine::CopyConfig::rows(loaded.copy_rows),
+        sure_source: if loaded.sure_source { SURE } else { 0.0 },
+        shortlist_keep: loaded.keep_shortlist,
         // The engine takes the vendor's recommendation from the model description.
         recommended_sampling: None,
         // 0: the backend's preference.
@@ -1221,6 +1267,15 @@ pub fn exact_reuse(loaded: &Loaded) -> moe_engine::ExactReuse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_rows_stay_within_an_exact_pass() {
+        assert_eq!(parse_copy_rows("0"), Ok(0));
+        assert_eq!(parse_copy_rows("8"), Ok(8));
+        for bad in ["1", "9", "32", "-1", "x"] {
+            assert!(parse_copy_rows(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn strict_first_use() {

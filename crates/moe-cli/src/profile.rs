@@ -205,6 +205,12 @@ pub struct Profile {
     /// Choose between one and two draft rows in every pass (with `draft` 2).
     #[serde(default)]
     pub one_or_two: bool,
+    /// Rows of a pass that verifies text copied from the conversation; 0: off.
+    #[serde(default)]
+    pub copy_rows: usize,
+    /// Never switch the draft short list off: the panel of frequent rows backs it up.
+    #[serde(default)]
+    pub keep_shortlist: bool,
     pub chain: bool,
     pub direct: bool,
     /// Fold write passes into the fewest submissions the admission proves.
@@ -248,6 +254,8 @@ impl Profile {
         let p = &v.prefill;
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
+            || !(v.copy_rows == 0 || (2..=4).contains(&v.copy_rows))
+            || (v.keep_shortlist && v.write["fast"].get("draft_panel").is_none())
             || !CHUNKS.contains(&p.chunk)
             || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
             || (matches!(p.pair.as_str(), "h128r" | "h128v") && !p.pdense_x)
@@ -313,6 +321,22 @@ impl Profile {
                     for (key, value) in entries.as_object().ok_or("invalid profile")? {
                         into.insert(key.clone(), value.clone());
                     }
+                }
+            }
+        }
+        if fast.get("host_read").is_some_and(|o| o == "lean") {
+            allowed["fast"]["host_read"] = "lean".into();
+        }
+        // The kernels that hold the activations for two and three rows as well: all of them,
+        // on top of those for up to eight.
+        if fast.get("gdp_input").is_some_and(|k| k == "tile-any") {
+            let more: serde_json::Value =
+                serde_json::from_str(include_str!("radeon-8060s.any.json"))
+                    .map_err(|e| e.to_string())?;
+            for (part, entries) in more.as_object().ok_or("invalid profile")? {
+                let into = allowed[part].as_object_mut().ok_or("invalid profile")?;
+                for (key, value) in entries.as_object().ok_or("invalid profile")? {
+                    into.insert(key.clone(), value.clone());
                 }
             }
         }
@@ -493,10 +517,11 @@ mod tests {
         let a = Profile::parse(include_str!("radeon-8060s.json")).unwrap();
         let mut o = VkOptions::default();
         a.configure(&mut o).unwrap();
-        assert_eq!(a.draft, 1);
+        assert_eq!((a.policy().as_str(), a.copy_rows), ("1-2", 4));
+        assert!(!a.keep_shortlist);
         assert!(a.chain && a.direct);
         assert_eq!(a.write["fast"]["gdp_state"], "quad-wide");
-        assert_eq!(a.write["fast"]["gdp_input"], "tile");
+        assert_eq!(a.write["fast"]["gdp_input"], "tile-any");
         assert_eq!(a.write["fast"]["draft_rows"], "one");
         assert!(
             o.prefill.pair.is_some()
@@ -512,6 +537,25 @@ mod tests {
         assert_eq!(a.write["fast"]["decode_order"], "wide");
         let wide: serde_json::Value =
             serde_json::from_str(include_str!("radeon-8060s.wide.json")).unwrap();
+        // Those that hold the activations for two and three rows come on top, all or none.
+        let any: serde_json::Value =
+            serde_json::from_str(include_str!("radeon-8060s.any.json")).unwrap();
+        for (part, entries) in any.as_object().unwrap() {
+            for (key, value) in entries.as_object().unwrap() {
+                assert_eq!(&v["write"][part][key], value, "{part} {key}");
+                let mut partial = v.clone();
+                partial["write"][part][key] = "std".into();
+                assert!(
+                    Profile::parse(&partial.to_string()).is_err(),
+                    "{part} {key}"
+                );
+            }
+        }
+        for (key, bad) in [("copy_rows", 1), ("copy_rows", 8)] {
+            let mut wrong = v.clone();
+            wrong[key] = bad.into();
+            assert!(Profile::parse(&wrong.to_string()).is_err(), "{key} {bad}");
+        }
         for (part, entries) in wide.as_object().unwrap() {
             for key in entries.as_object().unwrap().keys() {
                 let mut partial = v.clone();
@@ -523,6 +567,10 @@ mod tests {
             }
         }
         v["write"] = serde_json::from_str(include_str!("radeon-8060s.write.json")).unwrap();
+        v["draft"] = 1.into();
+        v["one_or_two"] = false.into();
+        v["copy_rows"] = 0.into();
+        v["keep_shortlist"] = false.into();
         v["write"]["fast"]["decode_order"] = "chains".into();
         let rows3: serde_json::Value =
             serde_json::from_str(include_str!("radeon-8060s.rows3.json")).unwrap();
@@ -565,7 +613,12 @@ mod tests {
             sized["write"]["fast"]["draft_panel"] = panel.into();
             assert!(Profile::parse(&sized.to_string()).is_err(), "{panel}");
         }
-        // The preset has the order and the kernels for three rows, at depth one.
+        let mut lean = v.clone();
+        lean["write"]["fast"]["host_read"] = "lean".into();
+        assert!(Profile::parse(&lean.to_string()).is_ok());
+        lean["write"]["fast"]["host_read"] = "none".into();
+        assert!(Profile::parse(&lean.to_string()).is_err());
+        // The same kernels at depth one, without copied chains.
         assert!(!a.one_or_two && a.policy() == "1" && a.write["fast"]["decode_order"] == "chains");
         assert_eq!(a.write["expert"]["4"], "t64+dg2-live-mix-weave-r3");
         let more: serde_json::Value =

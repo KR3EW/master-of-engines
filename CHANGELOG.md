@@ -13,6 +13,9 @@
 - `moe serve --hold N` reuses what was read before and still gives the tokens of a cold read:
   the next turn of a chat, common beginnings of different chats, also of users who are being
   served. `--park-bytes` keeps more conversations in host memory.
+- The profile chooses between one and two draft rows (`1-2`) and writes copied text in chains
+  of up to four rows (`copy_rows`), with new kernels for two to eight rows. `--copy-rows 0`
+  switches the chains off. The tokens stay the same.
 
 ## 0.1.1
 
