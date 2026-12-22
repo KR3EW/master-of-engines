@@ -72,11 +72,13 @@ commands and their order do not change. `startup.write_plans` in the memory plan
 lists the submissions for each count of rows and whether they are folded. A later pass
 above half that limit returns to the unfolded plan.
 
-Two-row passes run in the order `chains` (`write.fast.decode_order`): the mixer and the
-routed experts of a block run side by side. The preset also has the kernels for three rows
+Two-row passes run in the order `chains`, passes of three to eight too with `wide`
+(`write.fast.decode_order`): the mixer and the routed experts of a block run side by side. The preset also has the kernels for three rows
 and the faster products that come with them, at depth one. A profile of its own may
 change these settings; the output bits are the same with each:
 
+- `radeon-8060s.wide.json` holds the order `wide` and the kernels for passes of up to eight
+  rows. Take all entries of that file, on top of `radeon-8060s.rows3.json`, or none.
 - Without `decode_order` two-row passes keep the plain order.
 - `write` as in `radeon-8060s.write.json` has neither the order nor the kernels of
   `radeon-8060s.rows3.json`. Take all entries of that file or none.

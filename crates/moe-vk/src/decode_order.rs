@@ -43,20 +43,28 @@ pub struct DecodeOrder {
     pub attn: bool,
     /// Draft context beside the head.
     pub head: bool,
+    /// Passes of three to eight rows too.
+    pub wide: bool,
 }
 
 impl DecodeOrder {
     /// Names a tuning can give.
-    pub const NAMES: [&'static str; 2] = ["std", "chains"];
+    pub const NAMES: [&'static str; 3] = ["std", "chains", "wide"];
 
     /// The order of a name of [`DecodeOrder::NAMES`].
     pub fn from_name(name: &str) -> DecodeOrder {
-        let on = name == "chains";
+        let on = name == "chains" || name == "wide";
         DecodeOrder {
             gdp: on,
             attn: on,
             head: on,
+            wide: name == "wide",
         }
+    }
+
+    /// Whether passes of a row stage are ordered.
+    pub fn at(self, stage: u32) -> bool {
+        stage == 2 || (stage > 2 && self.wide)
     }
 
     /// Whether anything differs from the stock order.

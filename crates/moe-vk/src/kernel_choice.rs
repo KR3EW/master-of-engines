@@ -102,6 +102,8 @@ pub struct ExpertKernel {
     pub live_rows: bool,
     /// Include the unpadded three-row path in the live specialization.
     pub live_three: bool,
+    /// The woven pair at four and eight rows too.
+    pub wide_rows: bool,
     /// Parallelize the latent mix without changing its reduction order.
     pub wide_mix: bool,
     /// Interleave the two-row shared branch with routed expert work.
@@ -116,6 +118,7 @@ impl ExpertKernel {
         down_groups: None,
         live_rows: false,
         live_three: false,
+        wide_rows: false,
         wide_mix: false,
         weave: false,
     };
@@ -322,6 +325,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
         down_groups: None,
         live_rows: false,
         live_three: false,
+        wide_rows: false,
         wide_mix: false,
         weave: false,
     };
@@ -351,6 +355,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
                 down_groups: None,
                 live_rows: false,
                 live_three: false,
+                wide_rows: false,
                 wide_mix: false,
                 weave: false,
             },
@@ -364,6 +369,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
         ("t64+dg2-live-mix-r3", 2),
         ("t64+dg2-live-mix-weave", 2),
         ("t64+dg2-live-mix-weave-r3", 2),
+        ("t64+dg2-live-mix-weave-wide", 2),
         ("t64+dg4", 4),
         ("t64+dg8", 8),
     ] {
@@ -377,7 +383,8 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
                 }),
                 down_groups: Some(dg),
                 live_rows: name.starts_with("t64+dg2-live"),
-                live_three: name.ends_with("-r3"),
+                live_three: name.ends_with("-r3") || name.ends_with("-wide"),
+                wide_rows: name.ends_with("-wide"),
                 wide_mix: name.starts_with("t64+dg2-live-mix"),
                 weave: name.contains("-weave"),
             },

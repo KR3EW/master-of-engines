@@ -36,7 +36,7 @@ pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &TrunkKey) -> Result<
         && kernels.fast.gdp_quad
         && !kernels.plain_trunk
         && (k.heads, k.key_dim, k.value_dim, k.steps) == (24, 128, 64, 3)
-        && (1..=4).contains(&k.rows)
+        && (k.rows <= 4 || kernels.fast.gdp_quad_wide)
     {
         crate::variant3::quad_state::check(gpu.caps())?;
         let src = crate::variant3::quad_state::kernel(f32::from_bits(k.eps_bits), k.rows)?;

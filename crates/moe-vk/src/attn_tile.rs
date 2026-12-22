@@ -6,10 +6,10 @@ use crate::{
 };
 
 /// The tile uses the original row-major input and keeps the 64-lane tree.
-pub fn key(d: DenseKey, outputs: u32) -> Option<ProdKey> {
+pub fn key(d: DenseKey, outputs: u32, wide: bool) -> Option<ProdKey> {
     if !d.strict
         || d.plan != RowPlan::WIDE
-        || !(1..=4).contains(&d.rows)
+        || (d.rows > 4 && !wide)
         || d.cols != 3072
         || !((outputs == 4608 && d.format == WeightFormat::int_e4m4(6))
             || (outputs == 512 && d.format == WeightFormat::int_e4m4(8)))

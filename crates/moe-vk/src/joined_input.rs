@@ -13,7 +13,7 @@ use std::fmt::Write;
 
 /// Two outputs per lane, four live rows, 64 lanes of partial sums.
 pub const NEEDS: Requires = Requires {
-    shared_bytes: 2048,
+    shared_bytes: 4096,
     subgroup_ops: crate::requires::ops::BASIC | crate::requires::ops::SHUFFLE,
     ..Requires::NONE
 };
@@ -25,10 +25,11 @@ pub const STRIPS: u32 = 32;
 /// Push constants of the GDP product plus p3 gate offset, p12 down offset,
 /// p13 shortcut input, p14 gate output and p15 shortcut output stride.
 pub fn kernel(rows: u32, strict: bool) -> Result<KernelSrc> {
-    if !(1..=4).contains(&rows) {
+    if !matches!(rows, 1..=4 | 8) {
         return Err(Error::Plan("joined input rows".into()));
     }
-    let id = format!("joined-input/fold32/r{rows}/strict{strict}");
+    let half = if rows == 8 { "/half4" } else { "" };
+    let id = format!("joined-input/fold32/r{rows}/strict{strict}{half}");
     let mut extra=crate::kernelgen::header(64,strict,&id).replacen("#version 450", "#version 450\n#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_shuffle : require",1);
     let q4 = WeightFormat::int_e4m4(4);
     writeln!(
@@ -154,6 +155,34 @@ void main() {
 "#);
     extra.push_str(trunkgen::PROD_EPILOGUE);
     extra.push_str("    }\n}\n");
+    if rows == 8 {
+        // One read of the codes, the sums of four rows at a time: the inputs
+        // of eight rows at once would cost registers. Same terms, same order.
+        for (from, to) in [
+            (
+                "        PREC vec4 t[2*R];\n        for(uint i=0u;i<2*R;i++) t[i]=vec4(0.0);",
+                "        for(uint h=0u;h<R;h+=4u) {\n        PREC vec4 t[8];\n        for(uint i=0u;i<8u;i++) t[i]=vec4(0.0);",
+            ),
+            (
+                "for(uint n=0u;n<R;n++) {\n                uint xb=(pc.p[4]+min(n,m-1u)",
+                "for(uint n=0u;n<4u;n++) {\n                uint xb=(pc.p[4]+min(h+n,m-1u)",
+            ),
+            ("t[R+n]+=", "t[4u+n]+="),
+            (
+                "for(uint n=0u;n<R;n++) {\n                vec4 v=t[g*R+n];",
+                "for(uint n=0u;n<4u;n++) {\n                vec4 v=t[g*4u+n];",
+            ),
+            (
+                "sums[g*R+n]+=term;\n            }\n        }\n",
+                "sums[g*R+h+n]+=term;\n            }\n        }\n        }\n",
+            ),
+        ] {
+            if extra.matches(from).count() != 1 {
+                return Err(Error::Plan("joined input source changed".into()));
+            }
+            extra = extra.replacen(from, to, 1);
+        }
+    }
     Ok(KernelSrc { id, glsl: extra })
 }
 
@@ -182,6 +211,7 @@ pub(crate) fn join(
     counts: &mut CountSources,
     pre: &[Stage],
     mixer: &[Stage],
+    tile: Option<super::mixer_input::Tile>,
 ) -> Result<Option<Vec<Stage>>> {
     let [Stage::Work(g), Stage::Work(d), Stage::Work(router)] = pre else {
         return Ok(None);
@@ -204,7 +234,13 @@ pub(crate) fn join(
     {
         return Ok(None);
     }
-    let src = kernel(ctx.stage, ctx.strict)?;
+    let (src, width) = match tile {
+        Some(t) => (
+            super::mixer_input::kernel(ctx.stage, ctx.strict, t)?,
+            t.width(),
+        ),
+        None => (kernel(ctx.stage, ctx.strict)?, WIDTH),
+    };
     let mut joint = p.clone();
     joint.pipeline = gpu.pipeline(&src.id, &kernels.compiler.spirv(&src.glsl)?)?;
     joint.label.push_str(" + shortcut products");
@@ -212,7 +248,7 @@ pub(crate) fn join(
     joint.pc[12..16].copy_from_slice(&[d.pc[2], g.pc[4], g.pc[6], g.pc[7]]);
     joint.buffers[1] = g.buffers[0];
     joint.max_units = STRIPS;
-    joint.x_groups = WIDTH;
+    joint.x_groups = width;
     joint.seconds_per_unit = [p, g, d]
         .iter()
         .map(|w| w.seconds_per_unit * f64::from(w.max_units))
@@ -232,7 +268,7 @@ mod tests {
     #[test]
     fn compile_joined_inputs() {
         let mut kernels = crate::kernels::for_test("compile_joined_inputs");
-        for r in 1..=4 {
+        for r in [1, 2, 3, 4, 8] {
             let k = kernel(r, true).unwrap();
             assert!(k.glsl.contains("subgroupShuffleXor"));
             assert!(crate::requires::scan_glsl(&k.glsl).within(NEEDS));

@@ -1735,7 +1735,31 @@ impl VkBackend {
                         let s = if let Some(tail) = joined_tail.take() {
                             tail
                         } else {
-                            let mut s = m.stages(gpu, kernels, &ctx, &w, pool, &mut counts)?;
+                            let tile = (ctx.strict && !kernels.plain_trunk)
+                                .then(|| {
+                                    crate::variant3::mixer_input::pick(kernels.fast, stage, false)
+                                })
+                                .flatten()
+                                .filter(|_| crate::variant3::mixer_input::fits(m));
+                            let tiled = match tile {
+                                Some(t) => {
+                                    let mut tmp = CountSources::new();
+                                    let s = m.stages(gpu, kernels, &ctx, &w, pool, &mut tmp)?;
+                                    crate::variant3::mixer_input::replace(
+                                        gpu,
+                                        kernels,
+                                        &ctx,
+                                        &mut counts,
+                                        s,
+                                        t,
+                                    )?
+                                }
+                                None => None,
+                            };
+                            let mut s = match tiled {
+                                Some(s) => s,
+                                None => m.stages(gpu, kernels, &ctx, &w, pool, &mut counts)?,
+                            };
                             if paired_read {
                                 // The paired read of the block wrote `a` already.
                                 s.remove(0);
@@ -1928,7 +1952,8 @@ impl VkBackend {
                         if kernels.fast.gdp_joined
                             && ctx.strict
                             && !kernels.plain_trunk
-                            && (2..=4).contains(&stage)
+                            && (stage <= 4 || kernels.fast.gdp_joined_wide)
+                            && stage > 1
                             && let Some(Step::Gdp(g, _)) = steps.get(k + 1)
                             && crate::variant3::joined_input::supports(g, m)
                         {
@@ -1942,6 +1967,7 @@ impl VkBackend {
                                 &mut counts,
                                 &pre,
                                 &mix,
+                                crate::variant3::mixer_input::pick(kernels.fast, stage, true),
                             )? {
                                 joined_tail = Some(joined.split_off(2));
                                 stages.extend(joined);
@@ -2202,7 +2228,7 @@ impl VkBackend {
         // barrier behind its router any more.
         let order = kernels.fast.decode_order;
         let mut done = (0, 0, 0);
-        if stage == 2 && !trace && !opts.gpu_timestamps_fine {
+        if order.at(stage) && !trace && !opts.gpu_timestamps_fine {
             done = crate::decode_order::apply(order, &mut stages, &mut marks);
         }
         let mut routers = 0;
