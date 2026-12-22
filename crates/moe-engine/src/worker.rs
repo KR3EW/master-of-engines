@@ -76,6 +76,8 @@ pub(crate) struct ConvRec<C> {
     /// shared a longer prefix with another conversation than any checkpoint covered had to
     /// read again (the end of a common system text) and the last whole page before it.
     pub(crate) pinned: Vec<usize>,
+    /// Tokens of the last prompt read into it.
+    pub(crate) asked: usize,
 }
 
 impl<C> ConvRec<C> {
@@ -89,6 +91,7 @@ impl<C> ConvRec<C> {
             key,
             ahead: Vec::new(),
             pinned: Vec::new(),
+            asked: 0,
         }
     }
 }
@@ -1359,17 +1362,26 @@ impl<B: Backend> Worker<B> {
             // Up to its last checkpoint the prompt repeats the held conversation, and what the
             // model wrote after it is not continued from with exact reuse: nothing is lost by
             // going on in place, and the turns of one chat do not fill the places of others.
+            // The same holds for a prompt that goes on from the end of the last one but not
+            // with the answer as it was read again: a copy would keep only that answer, and
+            // take the place of another chat.
+            let near = self
+                .config
+                .exact_reuse
+                .as_ref()
+                .map_or(0, |e| e.slack + e.step);
             if core.exact
                 && !owned_by_other
                 && let Some(i) = checkpoint
                 && let Some(rec) = core.convs.get_mut(&source)
                 && !rec.busy
-                && i + 1 == rec.checkpoints.len()
+                && (i + 1 == rec.checkpoints.len() || rec.asked > 0 && reuse + near >= rec.asked)
             {
                 core.backend
                     .rollback(source, &rec.checkpoints[i].1)
                     .map_err(checked)?;
                 rec.tokens.truncate(reuse);
+                rec.checkpoints.truncate(i + 1);
                 rec.busy = true;
                 rec.last_used = clock;
                 rec.key = key.or(rec.key);
@@ -1399,6 +1411,7 @@ impl<B: Backend> Worker<B> {
                     key,
                     ahead: Vec::new(),
                     pinned: Vec::new(),
+                    asked: 0,
                 };
                 save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
                 core.convs.insert(id, copy);
@@ -1448,6 +1461,7 @@ impl<B: Backend> Worker<B> {
                 key,
                 ahead: Vec::new(),
                 pinned: Vec::new(),
+                asked: 0,
             },
         );
         Ok((id, 0))
@@ -1485,6 +1499,9 @@ impl<B: Backend> Worker<B> {
             let common = self.longest_common(&request.prompt);
             match self.place(&request.prompt, request.cache_key) {
                 Ok((conv, reuse)) => {
+                    if let Some(rec) = self.core.borrow_mut().convs.get_mut(&conv) {
+                        rec.asked = request.prompt.len();
+                    }
                     // Another request shared more of this prompt than any checkpoint covered
                     // (two tasks on one long system text): keep a checkpoint where they part,
                     // so that the next one on the same text starts there.
