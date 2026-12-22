@@ -16,6 +16,11 @@
 - The profile chooses between one and two draft rows (`1-2`) and writes copied text in chains
   of up to four rows (`copy_rows`), with new kernels for two to eight rows. `--copy-rows 0`
   switches the chains off. The tokens stay the same.
+- Two users who copy get the copied token as their draft row; with three users the row that is
+  left goes to one who copies.
+- The memory limit of the profile follows the free memory of the machine: 16 GB stay free for
+  the rest of the system. That allows 65536 tokens per user for up to four users and 49152 for
+  eight.
 
 ## 0.1.1
 
