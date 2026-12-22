@@ -87,3 +87,16 @@ impl CostModel {
         bytes as f64 / self.weight_bytes_per_s
     }
 }
+
+/// Kernels for a unit test that translates generated sources, or a hint and `None`
+/// without `glslc`. Checks of the source text stay outside of it and always run. The CI
+/// job that installs `glslc` runs the same tests and refuses the hint.
+#[cfg(test)]
+pub(crate) fn for_test(test: &str) -> Option<Kernels> {
+    let kernels = Kernels::new(None);
+    if !kernels.compiler.glslc_available() {
+        eprintln!("SKIP {test}: no `glslc` (install shaderc)");
+        return None;
+    }
+    Some(kernels)
+}

@@ -107,11 +107,17 @@ jobs:
       # name optional local setups that CI does not provide: the rescaled test
       # checkpoint as a directory (the reference tests derive it themselves) and a
       # synthetic checkpoint in the widths of a real model (too large for CI).
+      #
+      # There is no `glslc` here on purpose: the workspace must build and pass without a
+      # shader compiler. Unit tests that translate shaders check the source text here and
+      # print a SKIP line for the translation. The job `vulkan` (part kernels) has
+      # `glslc`, runs the same tests and refuses that line. --no-fail-fast shows every
+      # broken test target in one run.
       - name: cargo test (a test that skips itself fails the job)
         env:
           ALLOW_MISSING: MOE_NANO_HEADERS_DIR MOE_VK_CACHE_DIR MOE_TINY_X32_MODEL_DIR MOE_NANO_SYNTH_DIR
           FORBID: "SKIPPED: python3 is not available"
-        run: bash .github/scripts/test-no-skips.sh cargo test --workspace --locked -- --show-output
+        run: bash .github/scripts/test-no-skips.sh cargo test --workspace --locked --no-fail-fast -- --show-output
 
       # The accuracy tool's bindings to the reference backend sit behind a feature so that
       # the crate builds without them; lint and test that feature here.

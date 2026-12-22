@@ -162,9 +162,11 @@ mod tests {
         let Products::Packed(v) = p else {
             panic!("expected packed")
         };
-        let k = Kernels::new(None);
-        for values in [false, true] {
-            let (_, s) = product(&AttnShape::NANO, &v, values).unwrap();
+        let sources = [false, true].map(|values| product(&AttnShape::NANO, &v, values).unwrap().1);
+        let Some(k) = crate::kernels::for_test("wide_packed_layout") else {
+            return;
+        };
+        for s in sources {
             super::super::super::spirv(&k, &s).unwrap();
         }
     }
@@ -190,12 +192,15 @@ mod tests {
             batch: 256,
             context: 18432,
         };
-        let mut k = Kernels::new(None);
-        for (_, src) in [
+        let sources = [
             pack(&key).unwrap(),
             product(&key.shape, &DENSE_WHX, false).unwrap(),
             product(&key.shape, &DENSE_WHX, true).unwrap(),
-        ] {
+        ];
+        let Some(mut k) = crate::kernels::for_test("compile_packed") else {
+            return;
+        };
+        for (_, src) in sources {
             k.compiler.spirv(&src).unwrap();
         }
     }

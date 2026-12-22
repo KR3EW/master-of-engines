@@ -231,11 +231,14 @@ mod tests {
     use super::*;
     #[test]
     fn compile_joined_inputs() {
+        let mut kernels = crate::kernels::for_test("compile_joined_inputs");
         for r in 1..=4 {
             let k = kernel(r, true).unwrap();
             assert!(k.glsl.contains("subgroupShuffleXor"));
             assert!(crate::requires::scan_glsl(&k.glsl).within(NEEDS));
-            crate::Kernels::new(None).compiler.spirv(&k.glsl).unwrap();
+            if let Some(kernels) = &mut kernels {
+                kernels.compiler.spirv(&k.glsl).unwrap();
+            }
         }
         assert!(kernel(5, true).is_err());
     }

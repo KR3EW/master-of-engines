@@ -112,6 +112,21 @@ fn sequential_plans_give_the_bits_of_the_reference() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Rows of the long chunk: 2048, or the largest multiple of 64 whose work buffer the
+/// device can bind (software devices allow 128 MiB).
+fn long_chunk_rows(shape: GdpShape, max_buffer_bytes: u64) -> u32 {
+    let per_row = gdpseq::layer_bytes(&LayerCase::random(shape, 1, 11, &[]))[1];
+    let fit = max_buffer_bytes / per_row / 64 * 64;
+    fit.min(2048) as u32
+}
+
+#[test]
+fn long_chunk_fits_the_buffer_limit() {
+    for (limit, rows) in [(128 << 20, 1664), (256 << 20, 2048), (4 << 30, 2048)] {
+        assert_eq!(long_chunk_rows(GdpShape::NANO, limit), rows);
+    }
+}
+
 /// Nano shape over a long chunk, cut into 5 submissions, snapshots inside.
 #[test]
 fn sequential_plans_over_a_long_chunk() {
@@ -119,7 +134,10 @@ fn sequential_plans_over_a_long_chunk() {
         return;
     };
     let shape = GdpShape::NANO;
-    let case = LayerCase::random(shape, 2048, 11, &[1023, 2047]);
+    let rows = long_chunk_rows(shape, gpu.caps().max_buffer_bytes());
+    assert!(rows >= 1024, "{rows} rows are not a long chunk");
+    eprintln!("long chunk: {rows} rows");
+    let case = LayerCase::random(shape, rows, 11, &[rows / 2 - 1, rows - 1]);
     let want = run_layer(&mut gpu, &mut kernels, &case, GdpKernel::Head, 1, 0).unwrap();
     let mut failures = Vec::new();
     for plan in plans(&shape) {

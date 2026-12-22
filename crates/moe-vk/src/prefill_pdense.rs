@@ -243,14 +243,10 @@ mod tests {
     use super::*;
     #[test]
     fn k_major_roundtrip() {
-        let kernels = Kernels::new(None);
         let (_, cv) = weight(WeightFormat::BF16, 1536).unwrap();
         let (_, mm) = source(&PANEL, WeightFormat::BF16, 1536, &PfEpilogue::Store).unwrap();
         assert!(cv.contains("pc.p[7] * 64u"));
         assert!(mm.contains("mrows * KD"));
-        for shader in [cv, mm] {
-            spirv(&kernels, &shader).unwrap();
-        }
         for m in [192u32, 3072] {
             for r in 0..m {
                 for kb in 0..48u32 {
@@ -263,6 +259,12 @@ mod tests {
                 }
             }
         }
+        let Some(kernels) = crate::kernels::for_test("k_major_roundtrip") else {
+            return;
+        };
+        for shader in [cv, mm] {
+            spirv(&kernels, &shader).unwrap();
+        }
     }
     #[test]
     fn act_pair_is_packed() {
@@ -271,7 +273,9 @@ mod tests {
         };
         let (_, g) = source(&DENSE_WHX128, WeightFormat::FP8, 3072, &epi).unwrap();
         assert!(g.contains("packFloat2x16(pair)"));
-        spirv(&Kernels::new(None), &g).unwrap();
+        if let Some(kernels) = crate::kernels::for_test("act_pair_is_packed") {
+            spirv(&kernels, &g).unwrap();
+        }
     }
     #[test]
     fn split_outputs() {
@@ -281,7 +285,7 @@ mod tests {
     }
     #[test]
     fn full_and_partial_fragments() {
-        let kernels = Kernels::new(None);
+        let mut sources = Vec::new();
         for (k, epi) in [
             (
                 1536,
@@ -304,9 +308,15 @@ mod tests {
                 let (_, g) = source(&v, WeightFormat::BF16, k, &epi).unwrap();
                 assert!(g.contains("coopMatLoad(prev"));
                 assert!(g.contains("scr_s[slot + e_]"));
-                spirv(&kernels, &g).unwrap();
+                sources.push(g);
             }
         }
-        spirv(&kernels, &live_x().unwrap().1).unwrap();
+        sources.push(live_x().unwrap().1);
+        let Some(kernels) = crate::kernels::for_test("full_and_partial_fragments") else {
+            return;
+        };
+        for g in sources {
+            spirv(&kernels, &g).unwrap();
+        }
     }
 }

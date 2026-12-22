@@ -176,6 +176,7 @@ mod tests {
     use super::*;
     #[test]
     fn register_state_limits() {
+        let mut kernels = crate::kernels::for_test("register_state_limits");
         for r in 1..=4 {
             let k = kernel(1e-5, r).unwrap();
             assert!(k.glsl.contains(&format!("#define ROWS {r}")));
@@ -184,7 +185,9 @@ mod tests {
                 crate::requires::scan_shared_bytes(&k.glsl),
                 Some(NEEDS.shared_bytes)
             );
-            crate::Kernels::new(None).compiler.spirv(&k.glsl).unwrap();
+            if let Some(kernels) = &mut kernels {
+                kernels.compiler.spirv(&k.glsl).unwrap();
+            }
         }
         assert!(kernel(1e-5, 0).is_err());
         assert!(kernel(1e-5, 5).is_err());
