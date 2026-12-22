@@ -817,12 +817,19 @@ const NOT_COUNTERS: &[&str] = &[
     "longest_step_s",
     "mtp_mean_confidence",
     "last_seed",
+    "conversations",
+    "longest_s",
+    "ms_per_pass",
+    "computed_tokens_per_s",
+    "effective_tokens_per_s",
 ];
 
 /// The change of every numeric counter between two snapshots of the engine's counters, with
 /// the shape of the snapshot; unchanged counters, texts, flags and the fields named in
-/// [`NOT_COUNTERS`] are left out. Lists (such as the draft sources) are compared element by
-/// element. `None` if nothing changed or a snapshot is missing.
+/// [`NOT_COUNTERS`] are left out, and so is what fell, because a counter never does. Rates are
+/// those of the change ([`add_rates`]). Lists (such as the draft sources) are compared element
+/// by element, passes by their number of rows. `None` if nothing changed or a snapshot is
+/// missing.
 fn counter_delta(
     before: &serde_json::Value,
     after: &serde_json::Value,
@@ -831,14 +838,14 @@ fn counter_delta(
     match (before, after) {
         (Value::Number(a), Value::Number(b)) => {
             if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
-                (a != b).then(|| json!(b - a))
+                (b > a).then(|| json!(b - a))
             } else {
                 let change = ((b.as_f64()? - a.as_f64()?) * 1e6).round() / 1e6;
-                (change.abs() > 0.0).then(|| json!(change))
+                (change > 0.0).then(|| json!(change))
             }
         }
         (Value::Object(a), Value::Object(b)) => {
-            let map: serde_json::Map<String, Value> = b
+            let mut map: serde_json::Map<String, Value> = b
                 .iter()
                 .filter(|(key, _)| !NOT_COUNTERS.contains(&key.as_str()))
                 .filter_map(|(key, after)| {
@@ -846,7 +853,29 @@ fn counter_delta(
                     counter_delta(before, after).map(|d| (key.clone(), d))
                 })
                 .collect();
+            add_rates(&mut map);
             (!map.is_empty()).then_some(Value::Object(map))
+        }
+        // Passes by their number of rows: a number that is new moves the others.
+        (Value::Array(a), Value::Array(b)) if b.iter().any(|e| e.get("passes").is_some()) => {
+            let none = json!({"passes": 0, "seconds": 0.0});
+            let list: Vec<Value> = b
+                .iter()
+                .filter_map(|after| {
+                    let rows = after.get("rows")?;
+                    let before = a.iter().find(|e| e.get("rows") == Some(rows));
+                    let mut change = counter_delta(before.unwrap_or(&none), after)?;
+                    change["rows"] = rows.clone();
+                    let (n, s) = (change.get("passes"), change.get("seconds"));
+                    if let (Some(n), Some(s)) =
+                        (n.and_then(Value::as_f64), s.and_then(Value::as_f64))
+                    {
+                        change["ms_per_pass"] = json!((s * 1e6 / n).round() / 1e3);
+                    }
+                    Some(change)
+                })
+                .collect();
+            (!list.is_empty()).then_some(Value::Array(list))
         }
         (Value::Array(a), Value::Array(b)) => {
             let list: Vec<Value> = b
@@ -863,6 +892,36 @@ fn counter_delta(
                 .then_some(Value::Array(list))
         }
         _ => None,
+    }
+}
+
+/// Puts the rates of a change next to its sums: tokens over seconds of this change, never the
+/// difference of two rates.
+fn add_rates(change: &mut serde_json::Map<String, serde_json::Value>) {
+    let sum = |keys: [&str; 2]| -> f64 {
+        let value = |k| change.get(k).and_then(serde_json::Value::as_f64);
+        keys.into_iter().filter_map(value).sum()
+    };
+    let rate = |of: f64, seconds: f64| {
+        (of > 0.0 && seconds > 0.0).then(|| (of / seconds * 1e3).round() / 1e3)
+    };
+    let rates = [
+        (
+            "computed_tokens_per_s",
+            rate(sum(["computed_tokens", ""]), sum(["computed_seconds", ""])),
+        ),
+        (
+            "effective_tokens_per_s",
+            rate(
+                sum(["computed_tokens", "reused_tokens"]),
+                sum(["computed_seconds", "reuse_seconds"]),
+            ),
+        ),
+    ];
+    for (key, value) in rates {
+        if let Some(value) = value {
+            change.insert(key.into(), json!(value));
+        }
     }
 }
 
@@ -1825,6 +1884,42 @@ mod tests {
                 "sources": [{"rows": 4}]}))
         );
         assert_eq!(counter_delta(&before, &before), None);
+    }
+
+    /// The log of a request once named rates below zero: the difference of two running rates,
+    /// and passes compared with those of another number of rows.
+    #[test]
+    fn rates_of_a_change_are_its_tokens_over_its_seconds() {
+        let passes = |list: &[(u32, u32, f64)]| {
+            let one = |&(rows, passes, seconds): &(u32, u32, f64)| {
+                json!({"rows": rows, "passes": passes, "seconds": seconds,
+                    "ms_per_pass": seconds * 1e3 / f64::from(passes)})
+            };
+            list.iter().map(one).collect::<Vec<_>>()
+        };
+        let rates = |tokens: u32, seconds: f64, reused: u32| {
+            json!({"computed_tokens": tokens, "computed_seconds": seconds,
+                "computed_tokens_per_s": f64::from(tokens) / seconds,
+                "reused_tokens": reused, "reuse_seconds": 0.0,
+                "effective_tokens_per_s": f64::from(tokens + reused) / seconds})
+        };
+        let before = json!({"prompt_rates": rates(8000, 4.0, 0),
+            "passes_by_rows": passes(&[(1, 10, 0.2), (4, 100, 3.0)]),
+            "parked": {"conversations": 3, "bytes": 900}});
+        let after = json!({"prompt_rates": rates(8100, 4.5, 900),
+            "passes_by_rows": passes(&[(1, 10, 0.2), (2, 5, 0.11), (4, 120, 3.62)]),
+            "parked": {"conversations": 1, "bytes": 300}});
+        assert_eq!(
+            counter_delta(&before, &after),
+            Some(json!({
+                "prompt_rates": {"computed_tokens": 100, "computed_seconds": 0.5,
+                    "computed_tokens_per_s": 200.0, "reused_tokens": 900,
+                    "effective_tokens_per_s": 2000.0},
+                "passes_by_rows": [
+                    {"rows": 2, "passes": 5, "seconds": 0.11, "ms_per_pass": 22.0},
+                    {"rows": 4, "passes": 20, "seconds": 0.62, "ms_per_pass": 31.0}],
+            }))
+        );
     }
     use super::*;
 
