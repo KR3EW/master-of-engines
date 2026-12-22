@@ -27,6 +27,8 @@ pub struct Kernels {
     /// (set per recorded pass).
     pub skip_update: bool,
     ids: HashMap<KernelKey, PipelineId>,
+    /// Pipelines by what their source is made from ([`Kernels::made`]).
+    made: HashMap<String, PipelineId>,
 }
 
 impl Kernels {
@@ -38,6 +40,7 @@ impl Kernels {
             fast: crate::variant8::FastChoice::default(),
             skip_update: false,
             ids: HashMap::new(),
+            made: HashMap::new(),
         }
     }
 
@@ -50,6 +53,25 @@ impl Kernels {
         let spirv = self.compiler.spirv(&glsl)?;
         let id = gpu.pipeline(&key.id(), &spirv)?;
         self.ids.insert(*key, id);
+        Ok(id)
+    }
+
+    /// The pipeline `make` built from the same `parts` before, or builds it now. A prompt asks
+    /// for the kernels of every layer again; writing their sources only to find the pipeline
+    /// under the name took longer than all the rest of its recording. `parts` must hold
+    /// everything the source and the wave size depend on.
+    pub(crate) fn made(
+        &mut self,
+        gpu: &mut Gpu,
+        parts: std::fmt::Arguments<'_>,
+        make: impl FnOnce(&mut Gpu, &mut Kernels) -> Result<PipelineId>,
+    ) -> Result<PipelineId> {
+        let parts = parts.to_string();
+        if let Some(id) = self.made.get(&parts) {
+            return Ok(*id);
+        }
+        let id = make(gpu, self)?;
+        self.made.insert(parts, id);
         Ok(id)
     }
 

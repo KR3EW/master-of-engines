@@ -145,12 +145,14 @@ pub(crate) fn pair_pipelines(
         pair::check_device(gpu, packed)?;
     }
     let mut make = |up| {
-        let (id, g) = if vector {
-            vector_source(shape, up)?
-        } else {
-            pair_source(shape, up, packed, fast)?
-        };
-        pipeline(gpu, kernels, &id, &g, 32)
+        let parts = format_args!("record pair {up} {shape:?} {packed} {fast} {vector}");
+        made(gpu, kernels, parts, 32, || {
+            if vector {
+                vector_source(shape, up)
+            } else {
+                pair_source(shape, up, packed, fast)
+            }
+        })
     };
     Ok((make(true)?, make(false)?))
 }
@@ -163,8 +165,8 @@ pub(crate) fn pipelines(
 ) -> Result<(PipelineId, PipelineId)> {
     ensure_deterministic(gpu, kernels)?;
     let mut build = |up| {
-        let (id, g) = source(v, shape, up)?;
-        pipeline(gpu, kernels, &id, &g, v.subgroup)
+        let parts = format_args!("record {up} {v:?} {shape:?}");
+        made(gpu, kernels, parts, v.subgroup, || source(v, shape, up))
     };
     Ok((build(true)?, build(false)?))
 }

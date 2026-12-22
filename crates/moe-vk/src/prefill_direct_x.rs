@@ -217,8 +217,8 @@ pub(crate) fn read(
     {
         return Err(Error::Plan("pdense_x unsupported shape".into()));
     }
-    let (id, glsl) = source(mode);
-    let pipe = pipeline(gpu, kernels, &id, &glsl, 0)?;
+    let parts = format_args!("direct x {mode}");
+    let pipe = made(gpu, kernels, parts, 0, || Ok(source(mode)))?;
     Ok(Piece::plain(
         work(
             format!("{label} packed read"),
@@ -313,10 +313,11 @@ void main() {"#,
 pub(crate) fn post_pipe(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
-    src: (String, String),
+    parts: std::fmt::Arguments<'_>,
+    src: impl FnOnce() -> Result<(String, String)>,
 ) -> Result<PipelineId> {
-    let (id, glsl) = post(src)?;
-    pipeline(gpu, kernels, &id, &glsl, 0)
+    let parts = format_args!("post {parts}");
+    made(gpu, kernels, parts, 0, || post(src()?))
 }
 
 #[cfg(test)]

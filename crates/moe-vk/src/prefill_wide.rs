@@ -242,8 +242,11 @@ pub(crate) fn apply(
         params: w.buffers[3],
         max_rows: spec.max_rows,
     };
-    let (id, glsl) = source(form, m.format, m.cols, &spec.epilogue)?;
-    let pipe = pipeline(gpu, kernels, &id, &glsl, v.subgroup)?;
+    let (format, cols, epilogue) = (m.format, m.cols, &spec.epilogue);
+    let parts = format_args!("wide {form:?} {format:?} {cols} {epilogue:?}");
+    let pipe = made(gpu, kernels, parts, v.subgroup, || {
+        source(form, format, cols, epilogue)
+    })?;
     piece.stage = dense_stage(
         w.label,
         pipe,

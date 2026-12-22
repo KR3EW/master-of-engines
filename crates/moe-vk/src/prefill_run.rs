@@ -3209,8 +3209,12 @@ impl Prefill {
                         {
                             return Err(region_err("invalid GDP post"));
                         }
-                        post.pipeline =
-                            super::f16::direct_x::post_pipe(gpu, kernels, (key.id(), key.glsl()?))?;
+                        post.pipeline = super::f16::direct_x::post_pipe(
+                            gpu,
+                            kernels,
+                            format_args!("{key:?}"),
+                            || Ok((key.id(), key.glsl()?)),
+                        )?;
                         post.pc[12] = r.read.0;
                     }
                     pieces.extend(self.prod_at(
@@ -3312,7 +3316,8 @@ impl Prefill {
                             super::f16::direct_x::post_pipe(
                                 gpu,
                                 kernels,
-                                (prep.id(), prep.glsl()?),
+                                format_args!("{prep:?}"),
+                                || Ok((prep.id(), prep.glsl()?)),
                             )?
                         } else {
                             build_attn(gpu, kernels, &prep)?
@@ -3410,7 +3415,8 @@ impl Prefill {
                         Some(super::f16::direct_x::post_pipe(
                             gpu,
                             kernels,
-                            key.norm_glsl()?,
+                            format_args!("{key:?}"),
+                            || key.norm_glsl(),
                         )?)
                     } else {
                         None
@@ -3888,15 +3894,22 @@ impl Prefill {
                                 o.expert_listed,
                                 o.expert_tile_rows,
                             );
-                            let (aid, ag) = super::f16::sparse::active_glsl(&es)?;
-                            let aspirv = kernels.compiler.spirv(&ag)?;
-                            let ap = gpu.pipeline(&aid, &aspirv)?;
-                            let mut listed_src = super::f16::sparse::down_compact_glsl(&v, &es)?;
-                            if o.expert_units {
-                                listed_src = super::f16::sparse::skip_empty_units(&listed_src)?;
-                            }
-                            let (cid, cg) = listed_src;
-                            let cp = super::f16::pipeline(gpu, kernels, &cid, &cg, v.subgroup)?;
+                            let parts = format_args!("active columns {es:?}");
+                            let ap = kernels.made(gpu, parts, |gpu, kernels| {
+                                let (id, glsl) = super::f16::sparse::active_glsl(&es)?;
+                                let spirv = kernels.compiler.spirv(&glsl)?;
+                                gpu.pipeline(&id, &spirv)
+                            })?;
+                            let units = o.expert_units;
+                            let parts = format_args!("listed {units} {v:?} {es:?}");
+                            let cp = super::f16::made(gpu, kernels, parts, v.subgroup, || {
+                                let source = super::f16::sparse::down_compact_glsl(&v, &es)?;
+                                if units {
+                                    super::f16::sparse::skip_empty_units(&source)
+                                } else {
+                                    Ok(source)
+                                }
+                            })?;
                             Some((lb, ap, cp))
                         }
                         _ => None,

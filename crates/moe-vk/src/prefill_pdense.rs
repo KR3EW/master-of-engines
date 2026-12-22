@@ -192,13 +192,16 @@ pub(crate) fn pair(
         } else {
             DENSE_WHX
         };
-        let (id, glsl) = source(&v, m.format, m.cols, &spec.epilogue)?;
-        let (id, glsl) = if resident_weight {
-            resident::strip_source((id, glsl))?
-        } else {
-            (id, glsl)
-        };
-        w.pipeline = pipeline(gpu, kernels, &id, &glsl, v.subgroup)?;
+        let (format, cols, epilogue) = (m.format, m.cols, &spec.epilogue);
+        let parts = format_args!("panel {resident_weight} {v:?} {format:?} {cols} {epilogue:?}");
+        w.pipeline = made(gpu, kernels, parts, v.subgroup, || {
+            let source = source(&v, format, cols, epilogue)?;
+            if resident_weight {
+                resident::strip_source(source)
+            } else {
+                Ok(source)
+            }
+        })?;
         w.pc[7] = width / 2;
     } else {
         if m.cols != width

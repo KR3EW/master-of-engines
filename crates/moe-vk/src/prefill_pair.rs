@@ -80,8 +80,10 @@ pub fn products_variant(
 ) -> Result<(PipelineId, PipelineId)> {
     check_device(gpu, packed)?;
     let mut make = |up| {
-        let (id, g) = source_variant(shape, up, packed, fast)?;
-        pipeline(gpu, kernels, &id, &g, 32)
+        let parts = format_args!("pair {up} {shape:?} {packed} {fast}");
+        made(gpu, kernels, parts, 32, || {
+            source_variant(shape, up, packed, fast)
+        })
     };
     Ok((make(true)?, make(false)?))
 }

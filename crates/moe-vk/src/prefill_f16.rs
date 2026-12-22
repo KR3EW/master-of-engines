@@ -718,6 +718,26 @@ pub fn pipeline(
     }
 }
 
+/// [`pipeline`] of the kernel `source` writes, which is asked only once per `parts`
+/// ([`Kernels::made`]): everything the source depends on.
+pub(crate) fn made(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    parts: std::fmt::Arguments<'_>,
+    subgroup: u32,
+    source: impl FnOnce() -> Result<(String, String)>,
+) -> Result<PipelineId> {
+    let only = compile_only();
+    kernels.made(
+        gpu,
+        format_args!("pf16 {parts} wave {subgroup} {only}"),
+        |gpu, kernels| {
+            let (id, glsl) = source()?;
+            pipeline(gpu, kernels, &id, &glsl, subgroup)
+        },
+    )
+}
+
 /// Inputs, outputs and tail parameters of a dense product dispatch.
 #[derive(Debug, Clone, Copy)]
 pub struct DenseIo {
@@ -841,12 +861,15 @@ pub fn prod_pieces(
     {
         let panel = pdense::select(mode, &spec.label, m.rows, m.cols);
         if resident_weight.is_none() {
-            let (cid, cg) = if panel == Some(pdense::PANEL) {
-                pdense::weight(m.format, m.cols)?
-            } else {
-                cvt_glsl(m.format, m.cols)?
-            };
-            let cpipe = pipeline(gpu, kernels, &cid, &cg, 0)?;
+            let strips = panel == Some(pdense::PANEL);
+            let parts = format_args!("weight {strips} {:?} {}", m.format, m.cols);
+            let cpipe = made(gpu, kernels, parts, 0, || {
+                if strips {
+                    pdense::weight(m.format, m.cols)
+                } else {
+                    cvt_glsl(m.format, m.cols)
+                }
+            })?;
             for (i, seg) in p.segments.iter().enumerate() {
                 let lanes = seg.units as u32 * (m.cols / 32);
                 let mut pc = [0u32; PC_WORDS];
@@ -886,12 +909,10 @@ pub fn prod_pieces(
                     && spec.x_stride.is_multiple_of(8)
                     && spec.x_base.is_multiple_of(8) =>
             {
-                let (xid, xg) = if panel.is_some() {
-                    pdense::live_x()?
-                } else {
-                    cvtx_glsl()?
-                };
-                let xpipe = pipeline(gpu, kernels, &xid, &xg, 0)?;
+                let live = panel.is_some();
+                let xpipe = made(gpu, kernels, format_args!("x {live}"), 0, || {
+                    if live { pdense::live_x() } else { cvtx_glsl() }
+                })?;
                 let n8 = if panel.is_some() {
                     spec.max_rows * (m.cols / 8)
                 } else {
@@ -945,31 +966,37 @@ pub fn prod_pieces(
             }
             _ => (DENSE_WH, io),
         };
-        let (id, glsl) = if panel == Some(v) {
-            if !compile_only()
-                && (gpu.caps().max_shared_memory_size
-                    < v.shared_bytes(&F16Kind::Dense {
-                        format: m.format,
-                        cols: m.cols,
-                    }) + v.subgroups() * 1024
-                    || !gpu
-                        .subgroup_size_range()
-                        .is_some_and(|(lo, hi)| (lo..=hi).contains(&v.subgroup)))
-            {
-                return Err(Error::Missing(
-                    "dense panel needs shared storage and wave size control".into(),
-                ));
+        let staged = panel == Some(v);
+        if staged
+            && !compile_only()
+            && (gpu.caps().max_shared_memory_size
+                < v.shared_bytes(&F16Kind::Dense {
+                    format: m.format,
+                    cols: m.cols,
+                }) + v.subgroups() * 1024
+                || !gpu
+                    .subgroup_size_range()
+                    .is_some_and(|(lo, hi)| (lo..=hi).contains(&v.subgroup)))
+        {
+            return Err(Error::Missing(
+                "dense panel needs shared storage and wave size control".into(),
+            ));
+        }
+        let stripped = resident_weight.is_some();
+        let (format, cols, epilogue) = (m.format, m.cols, &spec.epilogue);
+        let parts = format_args!("dense {staged} {stripped} {v:?} {format:?} {cols} {epilogue:?}");
+        let pipe = made(gpu, kernels, parts, v.subgroup, || {
+            let source = if staged {
+                pdense::source(&v, format, cols, epilogue)?
+            } else {
+                dense_glsl(&v, format, cols, epilogue)?
+            };
+            if stripped {
+                resident::strip_source(source)
+            } else {
+                Ok(source)
             }
-            pdense::source(&v, m.format, m.cols, &spec.epilogue)?
-        } else {
-            dense_glsl(&v, m.format, m.cols, &spec.epilogue)?
-        };
-        let (id, glsl) = if resident_weight.is_some() {
-            resident::strip_source((id, glsl))?
-        } else {
-            (id, glsl)
-        };
-        let pipe = pipeline(gpu, kernels, &id, &glsl, v.subgroup)?;
+        })?;
         DENSE_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1014,8 +1041,11 @@ pub fn prod_pieces(
         return Ok(out);
     }
     let v = DENSE;
-    let (id, glsl) = dense_glsl(&v, m.format, m.cols, &spec.epilogue)?;
-    let pipe = pipeline(gpu, kernels, &id, &glsl, v.subgroup)?;
+    let (format, cols, epilogue) = (m.format, m.cols, &spec.epilogue);
+    let parts = format_args!("packed {v:?} {format:?} {cols} {epilogue:?}");
+    let pipe = made(gpu, kernels, parts, v.subgroup, || {
+        dense_glsl(&v, format, cols, epilogue)
+    })?;
     for (i, seg) in p.segments.iter().enumerate() {
         let seg_rows = seg.units as u32;
         let units = seg_rows.div_ceil(v.tm());
@@ -1098,11 +1128,13 @@ pub fn expert_pipelines_units(
     v: &F16Variant,
 ) -> Result<(PipelineId, PipelineId)> {
     det::ensure_deterministic(gpu, kernels)?;
-    let (iu, gu) = sparse::skip_empty_units(&expert_glsl(v, shape, true)?)?;
-    let (id, gd) = sparse::skip_empty_units(&expert_glsl(v, shape, false)?)?;
-    let up = pipeline(gpu, kernels, &iu, &gu, v.subgroup)?;
-    let down = pipeline(gpu, kernels, &id, &gd, v.subgroup)?;
-    Ok((up, down))
+    let mut make = |up: bool| {
+        let parts = format_args!("expert units {up} {v:?} {shape:?}");
+        made(gpu, kernels, parts, v.subgroup, || {
+            sparse::skip_empty_units(&expert_glsl(v, shape, up)?)
+        })
+    };
+    Ok((make(true)?, make(false)?))
 }
 
 /// Pipelines of the grouped expert kernels (up, down) of the class, variant
@@ -1114,11 +1146,13 @@ pub fn expert_pipelines(
     v: &F16Variant,
 ) -> Result<(PipelineId, PipelineId)> {
     det::ensure_deterministic(gpu, kernels)?;
-    let (iu, gu) = expert_glsl(v, shape, true)?;
-    let (id, gd) = expert_glsl(v, shape, false)?;
-    let up = pipeline(gpu, kernels, &iu, &gu, v.subgroup)?;
-    let down = pipeline(gpu, kernels, &id, &gd, v.subgroup)?;
-    Ok((up, down))
+    let mut make = |up: bool| {
+        let parts = format_args!("expert {up} {v:?} {shape:?}");
+        made(gpu, kernels, parts, v.subgroup, || {
+            expert_glsl(v, shape, up)
+        })
+    };
+    Ok((make(true)?, make(false)?))
 }
 
 /// Every kernel source of the class for a model's dense matrices

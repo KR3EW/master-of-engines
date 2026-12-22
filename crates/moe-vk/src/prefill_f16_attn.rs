@@ -1231,42 +1231,41 @@ pub fn pipelines(
     products: &Products,
 ) -> Result<UnionPipes> {
     key.supported(gpu, products).map_err(Error::Missing)?;
-    let plain = |gpu: &mut Gpu, kernels: &mut Kernels, src: (String, String)| {
-        if let Some(p) = gpu.known_pipeline(&src.0) {
-            return Ok(p);
-        }
-        let spirv = kernels.compiler.spirv(&src.1)?;
-        gpu.pipeline(&src.0, &spirv)
+    type Source<'a> = &'a dyn Fn() -> Result<(String, String)>;
+    let plain = |gpu: &mut Gpu, kernels: &mut Kernels, part: &str, source: Source<'_>| {
+        let parts = format_args!("union {part} {key:?} {products:?}");
+        kernels.made(gpu, parts, |gpu, kernels| {
+            let (id, glsl) = source()?;
+            if let Some(p) = gpu.known_pipeline(&id) {
+                return Ok(p);
+            }
+            let spirv = kernels.compiler.spirv(&glsl)?;
+            gpu.pipeline(&id, &spirv)
+        })
     };
     let peaks = matches!(products, Products::Peaks(_));
-    let union = plain(
-        gpu,
-        kernels,
+    let union = plain(gpu, kernels, "positions", &|| {
         if peaks {
-            weights4::union_own(key)?
+            weights4::union_own(key)
         } else {
-            key.union_glsl()?
-        },
-    )?;
-    let gather = plain(
-        gpu,
-        kernels,
+            key.union_glsl()
+        }
+    })?;
+    let gather = plain(gpu, kernels, "gather", &|| {
         if products.packs() {
-            packed::pack(key)?
+            packed::pack(key)
         } else {
-            key.gather_glsl()?
-        },
-    )?;
-    let soft = plain(
-        gpu,
-        kernels,
+            key.gather_glsl()
+        }
+    })?;
+    let soft = plain(gpu, kernels, "weights", &|| {
         if peaks {
-            weights4::weights_peaks(key)?
+            weights4::weights_peaks(key)
         } else {
-            packed::soft(key, *products)?
-        },
-    )?;
-    let norm = plain(gpu, kernels, key.norm_glsl()?)?;
+            packed::soft(key, *products)
+        }
+    })?;
+    let norm = plain(gpu, kernels, "norm", &|| key.norm_glsl())?;
     let (qk, wv) = match products {
         Products::Coop(v) | Products::CoopGather(v) | Products::Packed(v) | Products::Peaks(v) => {
             super::ensure_deterministic(gpu, kernels)?;
@@ -1277,30 +1276,27 @@ pub fn pipelines(
             } else {
                 product_glsl
             };
-            let (iq, gq) = if peaks {
-                weights4::product_peaks(key, v)?
-            } else {
-                make(&key.shape, v, false)?
+            let mut product = |values: bool| {
+                let parts = format_args!("union product {values} {key:?} {products:?}");
+                super::made(gpu, kernels, parts, v.subgroup, || {
+                    if peaks && !values {
+                        weights4::product_peaks(key, v)
+                    } else {
+                        make(&key.shape, v, values)
+                    }
+                })
             };
-            let (iw, gw) = make(&key.shape, v, true)?;
-            (
-                super::pipeline(gpu, kernels, &iq, &gq, v.subgroup)?,
-                super::pipeline(gpu, kernels, &iw, &gw, v.subgroup)?,
-            )
+            (product(false)?, product(true)?)
         }
         Products::Twin { tm, tn } | Products::TwinGather { tm, tn } => {
             let g = products.gathers();
             (
-                plain(
-                    gpu,
-                    kernels,
-                    twin_product_glsl_opts(&key.shape, *tm, *tn, false, g)?,
-                )?,
-                plain(
-                    gpu,
-                    kernels,
-                    twin_product_glsl_opts(&key.shape, *tm, *tn, true, g)?,
-                )?,
+                plain(gpu, kernels, "twin scores", &|| {
+                    twin_product_glsl_opts(&key.shape, *tm, *tn, false, g)
+                })?,
+                plain(gpu, kernels, "twin values", &|| {
+                    twin_product_glsl_opts(&key.shape, *tm, *tn, true, g)
+                })?,
             )
         }
     };

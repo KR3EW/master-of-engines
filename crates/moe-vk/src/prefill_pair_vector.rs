@@ -99,8 +99,8 @@ pub fn products(
 ) -> Result<(PipelineId, PipelineId)> {
     check_device(gpu)?;
     let mut make = |up| {
-        let (id, g) = source(shape, up)?;
-        pipeline(gpu, kernels, &id, &g, 32)
+        let parts = format_args!("pair vector {up} {shape:?}");
+        made(gpu, kernels, parts, 32, || source(shape, up))
     };
     Ok((make(true)?, make(false)?))
 }
