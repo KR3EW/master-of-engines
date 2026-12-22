@@ -417,29 +417,88 @@ impl KvStore {
         }
     }
 
+    /// Creates pool buffers until the store has at least `pages` pages, so that programs
+    /// recorded afterwards stay valid while conversations grow.
+    pub fn reserve(&mut self, gpu: &mut Gpu, pages: usize) -> Result<()> {
+        while self.refs.len() < pages {
+            self.grow(gpu)?;
+        }
+        Ok(())
+    }
+
+    /// Gives a conversation its own copy of every page it shares.
+    pub fn separate(&mut self, gpu: &mut Gpu, conversation: u64) -> Result<()> {
+        let pages = self
+            .pages(conversation)
+            .ok_or_else(|| no_conv(conversation))?
+            .to_vec();
+        let s = self.shape;
+        for (i, old) in pages.into_iter().enumerate() {
+            if self.page_refs(old) < 2 {
+                continue;
+            }
+            let new = self.alloc_page(gpu)?;
+            self.copy_page(gpu, old, new, u64::from(s.page_tokens))?;
+            self.release(old);
+            self.convs
+                .get_mut(&conversation)
+                .ok_or_else(|| no_conv(conversation))?
+                .pages[i] = new;
+            self.stats.pages_copied += 1;
+        }
+        Ok(())
+    }
+
+    /// Copies the first `tokens` rows of a page through the staging page, because a copy
+    /// command needs two different buffers.
+    fn copy_page(&self, gpu: &mut Gpu, old: PageId, new: PageId, tokens: u64) -> Result<()> {
+        let s = self.shape;
+        let (src_i, off_i) = self.idx_at(old, 0);
+        let (dst_i, new_i) = self.idx_at(new, 0);
+        let (src_k, off_k) = self.kv_at(old, 0);
+        let (dst_k, new_k) = self.kv_at(new, 0);
+        let ib = tokens * u64::from(s.idx_row_words()) * 4;
+        let kb = tokens * u64::from(s.kv_row_words()) * 4;
+        gpu.run_once(&[
+            vec![
+                copy(src_i, off_i, self.stage_idx, 0, ib),
+                copy(src_k, off_k, self.stage_kv, 0, kb),
+            ],
+            vec![
+                copy(self.stage_idx, 0, dst_i, new_i, ib),
+                copy(self.stage_kv, 0, dst_k, new_k, kb),
+            ],
+        ])?;
+        Ok(())
+    }
+
+    fn grow(&mut self, gpu: &mut Gpu) -> Result<()> {
+        let ppb = self.shape.pages_per_buffer;
+        // The device writes these pages (commit copies) before anything
+        // reads them; the host never touches them.
+        let idx =
+            gpu.create_buffer_uninit(u64::from(ppb) * u64::from(self.shape.idx_page_words()) * 4)?;
+        let kv = match gpu
+            .create_buffer_uninit(u64::from(ppb) * u64::from(self.shape.kv_page_words()) * 4)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                gpu.destroy_buffer(idx);
+                return Err(e);
+            }
+        };
+        let first = self.idx_bufs.len() as u32 * ppb;
+        self.idx_bufs.push(idx);
+        self.kv_bufs.push(kv);
+        self.refs.resize(self.refs.len() + ppb as usize, 0);
+        // Lowest id first.
+        self.free.extend((first..first + ppb).rev());
+        Ok(())
+    }
+
     fn alloc_page(&mut self, gpu: &mut Gpu) -> Result<PageId> {
         if self.free.is_empty() {
-            let ppb = self.shape.pages_per_buffer;
-            // The device writes these pages (commit copies) before anything
-            // reads them; the host never touches them.
-            let idx = gpu.create_buffer_uninit(
-                u64::from(ppb) * u64::from(self.shape.idx_page_words()) * 4,
-            )?;
-            let kv = match gpu
-                .create_buffer_uninit(u64::from(ppb) * u64::from(self.shape.kv_page_words()) * 4)
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    gpu.destroy_buffer(idx);
-                    return Err(e);
-                }
-            };
-            let first = self.idx_bufs.len() as u32 * ppb;
-            self.idx_bufs.push(idx);
-            self.kv_bufs.push(kv);
-            self.refs.resize(self.refs.len() + ppb as usize, 0);
-            // Lowest id first.
-            self.free.extend((first..first + ppb).rev());
+            self.grow(gpu)?;
         }
         let page = self
             .free
@@ -612,28 +671,11 @@ impl KvStore {
             } else {
                 let old = tail.ok_or_else(|| Error::Plan("store: page table is short".into()))?;
                 if self.refs[old as usize] > 1 {
-                    // Shared, partly filled page: this conversation gets its
-                    // own copy (through a staging page, because a copy
-                    // command needs two different buffers).
+                    // Shared, partly filled page: this conversation gets its own copy.
                     let new = self.alloc_page(gpu)?;
-                    let (src_i, off_i) = self.idx_at(old, 0);
-                    let (dst_i, new_i) = self.idx_at(new, 0);
-                    let (src_k, off_k) = self.kv_at(old, 0);
-                    let (dst_k, new_k) = self.kv_at(new, 0);
-                    let ib = within * u64::from(s.idx_row_words()) * 4;
-                    let kb = within * u64::from(s.kv_row_words()) * 4;
                     // Earlier row copies of this commit never target this
                     // page: it is the conversation's first append here.
-                    gpu.run_once(&[
-                        vec![
-                            copy(src_i, off_i, self.stage_idx, 0, ib),
-                            copy(src_k, off_k, self.stage_kv, 0, kb),
-                        ],
-                        vec![
-                            copy(self.stage_idx, 0, dst_i, new_i, ib),
-                            copy(self.stage_kv, 0, dst_k, new_k, kb),
-                        ],
-                    ])?;
+                    self.copy_page(gpu, old, new, within)?;
                     self.release(old);
                     let c = self.convs.get_mut(&id).ok_or_else(|| no_conv(id))?;
                     let end = c.pages.len() - 1;

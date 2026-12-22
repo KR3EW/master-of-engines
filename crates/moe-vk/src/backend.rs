@@ -126,6 +126,10 @@ pub struct VkOptions {
     pub page_tokens: u32,
     /// Pages per pool buffer of the stores (their growth step).
     pub pages_per_buffer: u32,
+    /// Create the pages of every conversation up front instead of on demand
+    /// ([`VkOptions::for_users`]): the recorded passes then stay valid while
+    /// several conversations grow.
+    pub reserve_pages: bool,
     /// Precision of the stores (keys, values, indexer keys).
     pub store_precision: StorePrecision,
     /// `precise` arithmetic in the products.
@@ -220,6 +224,7 @@ impl Default for VkOptions {
             max_checkpoints: 8,
             page_tokens: 256,
             pages_per_buffer: 64,
+            reserve_pages: false,
             store_precision: StorePrecision::F32,
             strict: true,
             skip_zero: true,
@@ -239,6 +244,25 @@ impl Default for VkOptions {
             mtp_context_output: false,
             prefill_trace: None,
         }
+    }
+}
+
+impl VkOptions {
+    /// Sizes stores, state pool and checkpoints for `users` conversations of
+    /// [`VkOptions::max_context`] tokens at the same time, one finished one kept for reuse
+    /// and one being opened. One user leaves the options as they are.
+    pub fn for_users(&mut self, users: u32) {
+        if users < 2 {
+            return;
+        }
+        self.max_conversations = users + 2;
+        // Per conversation: every chunk end, the end of the prompt and two pinned points.
+        // The prompt path takes a slot only while a write pass keeps its room.
+        let each = self.max_context.div_ceil(self.prefill_chunk.max(1)) + 2;
+        self.max_checkpoints = self.max_checkpoints.max(each * (users + 1) + 1);
+        self.pages_per_buffer =
+            self.max_context.div_ceil(self.page_tokens.max(1)) * self.max_conversations;
+        self.reserve_pages = true;
     }
 }
 
@@ -1005,6 +1029,11 @@ impl VkBackend {
                 slices,
             )?)
         };
+        let reserved = if opts.reserve_pages {
+            (opts.max_context.div_ceil(opts.page_tokens.max(1)) * opts.max_conversations) as usize
+        } else {
+            0
+        };
         let store_shape = |a: &moe_core::desc::AttnDesc| StoreShape {
             key_dim: a.head_dim as u32,
             idx_dim: a.indexer_dim as u32,
@@ -1015,7 +1044,8 @@ impl VkBackend {
         };
         let mut attn = Vec::new();
         for (position, at, norms, read_base, write_base) in attn_specs {
-            let store = KvStore::new(&mut gpu, store_shape(&desc.attn))?;
+            let mut store = KvStore::new(&mut gpu, store_shape(&desc.attn))?;
+            store.reserve(&mut gpu, reserved)?;
             let shape = attn_shape(&desc, &desc.attn);
             let op = AttnOp::new(
                 &mut gpu,
@@ -1078,7 +1108,8 @@ impl VkBackend {
                 .iter()
                 .map(|r| u64::from(r.rows) * u64::from(r.format.row_words(r.cols)) * 4)
                 .sum();
-                let store = KvStore::new(&mut gpu, store_shape(&md.attn))?;
+                let mut store = KvStore::new(&mut gpu, store_shape(&md.attn))?;
+                store.reserve(&mut gpu, reserved)?;
                 let ms = &model.moe;
                 let mut op = MtpOp::new(
                     &mut gpu,
@@ -1337,6 +1368,21 @@ impl VkBackend {
             Some(why) => serde_json::json!(format!("off: {why}")),
         };
         v
+    }
+
+    /// Gives a forked conversation its own copy of every page it shares. The state stays the
+    /// same; a rehearsal reads as much memory as conversations that share nothing.
+    pub fn separate(&mut self, conversation: ConversationId) -> Result<()> {
+        self.check_idle(conversation)?;
+        self.discard()?;
+        self.flush_commits()?;
+        for a in &mut self.attn {
+            a.store.separate(&mut self.gpu, conversation)?;
+        }
+        if let Some(m) = &mut self.mtp {
+            m.store.separate(&mut self.gpu, conversation)?;
+        }
+        Ok(())
     }
 
     /// Drop isolated recordings before switching to normal packing.
