@@ -77,7 +77,10 @@ pub fn run(args: &Args) -> Result<String, String> {
                     let file = dir.0.join(format!("profile-{i}.json"));
                     let result = std::fs::write(&file, text)
                         .map_err(|e| format!("{}: {e}", file.display()))
-                        .and_then(|()| walk(&dir.0, &file, *context, *chunk))
+                        .and_then(|()| {
+                            let screened = name.starts_with(profile::SCREENED);
+                            walk(&dir.0, &file, *context, *chunk, screened)
+                        })
                         .map_err(|e| format!("settings {name}: {e}"));
                     if result.is_err() {
                         next.store(settings.len(), Ordering::Relaxed);
@@ -135,7 +138,13 @@ type Recorded = Vec<(moe_vk::compile::KernelSource, Vec<String>)>;
 
 /// Opens the backend for one setting, runs the same warm-up as a server and
 /// reads prompts of every kind of length.
-fn walk(dir: &Path, file: &Path, context: u32, chunk: usize) -> Result<Recorded, String> {
+fn walk(
+    dir: &Path,
+    file: &Path,
+    context: u32,
+    chunk: usize,
+    screened: bool,
+) -> Result<Recorded, String> {
     use clap::Parser as _;
     let mut args = Options::try_parse_from([
         "kernels".as_ref(),
@@ -152,6 +161,12 @@ fn walk(dir: &Path, file: &Path, context: u32, chunk: usize) -> Result<Recorded,
     .backend;
     args.resolve_profile()?;
     args.kernel_cache = None;
+    if screened {
+        let vocab = crate::prepare::vocab(dir)?;
+        args.screen = Some(std::sync::Arc::new(
+            moe_vk::head::screen::ScreenData::blank(vocab),
+        ));
+    }
     args.cache_walk = Some(moe_vk::device::WalkDevice::Named(
         moe_vk::device::WALK_DEVICES[0].name.to_owned(),
     ));

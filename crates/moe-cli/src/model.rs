@@ -113,6 +113,16 @@ pub struct BackendArgs {
     /// kernel generations in use are part of the backend name.
     #[arg(long, default_value = "device")]
     pub kernel_tuning: String,
+    /// Vulkan backend: screen the output matrix. Tokens that provably cannot win are not computed
+    /// exactly; the drawn tokens are the same. Needs a file made from this checkpoint and recipe
+    /// (0.5 GB) in this directory; without a directory in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`.
+    /// `moe serve` makes it at the first start, which takes some minutes, and again if it is
+    /// damaged. Needs subgroups of 64 lanes. Off without this option.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "auto")]
+    pub head_screen: Option<PathBuf>,
+    /// The checked file of `head_screen`.
+    #[arg(skip)]
+    pub screen: Option<std::sync::Arc<moe_vk::head::screen::ScreenData>>,
     /// Vulkan backend: draw MTP draft tokens from the draft short list of a conversation (frequent
     /// tokens plus the tokens of the conversation) instead of the whole vocabulary: `on`, `off`
     /// or `auto` (on for the packed tiers, off for `exact` and `bf16`). The output is the same
@@ -249,6 +259,11 @@ fn tier(name: &str) -> Result<(Option<moe_pack::Recipe>, bool), String> {
     }
 }
 
+/// The recipe of a tier; `None` for the stored weights.
+pub fn recipe(name: &str) -> Result<Option<moe_pack::Recipe>, String> {
+    Ok(tier(name)?.0)
+}
+
 /// Why the Vulkan backend cannot run here, or `None` if a device and a way to the kernels
 /// (shader compiler or kernel cache) are present.
 fn vulkan_unusable(cache: &Option<PathBuf>) -> Option<String> {
@@ -320,10 +335,12 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             fence_timeout_s: args.fence_timeout,
             budget_s: args.budget,
             cooperative: args.prefill_rounding == "device-f16",
+            integer_dot: args.screen.is_some(),
             cache_walk: args.cache_walk.clone(),
             ..moe_vk::DeviceConfig::default()
         },
         cache_dir: cache,
+        head_screen: args.screen.clone(),
         max_context: context,
         // Write passes of at most `--max-pass-rows` rows; prompts go through the prefill path in chunks of
         // `prefill_chunk` rows, and the engine keeps a few conversations.
@@ -447,6 +464,18 @@ fn vulkan_plan(
     Ok(json)
 }
 
+/// The arguments for a memory plan. The sizes of the screen are known before its file is read or
+/// made.
+fn planned(dir: &Path, args: &BackendArgs) -> Result<BackendArgs, String> {
+    let mut args = args.clone();
+    if args.head_screen.is_some() && args.screen.is_none() {
+        args.screen = Some(std::sync::Arc::new(
+            moe_vk::head::screen::ScreenData::blank(crate::prepare::vocab(dir)?),
+        ));
+    }
+    Ok(args)
+}
+
 /// Most finished conversations `moe serve` holds.
 pub const MAX_HELD: u32 = 64;
 
@@ -470,6 +499,7 @@ pub fn held_that_fit(
     check_dir(dir)?;
     let context = context_length(dir).min(args.max_context);
     let users = u64::from(args.users.unwrap_or(1));
+    let args = &planned(dir, args)?;
     let need = |held: u32| -> Result<(u64, u64, u64), String> {
         let sized = BackendArgs {
             hold: Some(held),
@@ -519,7 +549,7 @@ pub fn free_for_a_load() -> Option<u64> {
 pub fn plan_only(dir: &Path, args: &BackendArgs) -> Result<serde_json::Value, String> {
     check_dir(dir)?;
     let context = context_length(dir).min(args.max_context);
-    let mut opts = vulkan_options(args, context)?;
+    let mut opts = vulkan_options(&planned(dir, args)?, context)?;
     vulkan_plan(dir, &mut opts, args.hold)
 }
 
@@ -545,11 +575,7 @@ fn load_vulkan(
     let mut backend = VkBackend::open_replay(
         dir,
         opts,
-        if args.profile.is_some() && args.cache_walk.is_none() {
-            Some(crate::profile::KEYS)
-        } else {
-            None
-        },
+        (args.profile.is_some() && args.cache_walk.is_none()).then_some(crate::profile::KEYS),
     )
     .map_err(crate::profile::open_error)?;
     let rr = &backend.model().report;
@@ -899,6 +925,25 @@ fn warm_up(
                 }
                 write_passes(vk, copy, want, 9, vendor)?;
                 vk.close(copy)?;
+                if vk.has_head_screen() {
+                    // The same row stages drawing without logits: the screened head.
+                    vk.fork(conversation, copy, None)?;
+                    let (mut at, mut next) = (want, 0);
+                    let toks = warm_tokens(11, 8 + 4 + 3 + 2 + 1, vocab);
+                    for size in [8usize, 4, 3, 2, 1].into_iter().filter(|&n| n <= max_rows) {
+                        let rows = warm_chain(copy, at, &toks[next..next + size], false);
+                        vk.forward_draw(&rows, &options, &draws(at, size, vendor))?;
+                        if vk.last.head_screened_rows != size as u32 {
+                            return Err(moe_vk::Error::Plan(
+                                "the screened head was not exercised".into(),
+                            ));
+                        }
+                        vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
+                        at += size;
+                        next += size;
+                    }
+                    vk.close(copy)?;
+                }
                 vk.fork(conversation, copy, None)?;
                 let rows = warm_chain(copy, want, &[1], true);
                 vk.forward_draw(
@@ -1119,6 +1164,11 @@ pub fn check_dir(dir: &Path) -> Result<(), String> {
 /// the path.
 pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Loaded, String> {
     check_dir(dir)?;
+    let mut args = args.clone();
+    if args.head_screen.is_some() && args.screen.is_none() {
+        args.screen = Some(crate::prepare::Screen::of(dir, &args)?.open()?);
+    }
+    let args = &args;
     let cache = args.kernel_cache_dir();
     let use_vulkan = match args.backend {
         BackendKind::Reference => false,

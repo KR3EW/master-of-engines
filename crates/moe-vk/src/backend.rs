@@ -152,6 +152,10 @@ pub struct VkOptions {
     pub store_precision: StorePrecision,
     /// `precise` arithmetic in the products.
     pub strict: bool,
+    /// Screened output head: the prepared second form of the output matrix
+    /// ([`crate::head::screen::ScreenData`]). The drawn tokens do not change; rows it cannot
+    /// serve use the full head. `None`: always the full head.
+    pub head_screen: Option<std::sync::Arc<crate::head::screen::ScreenData>>,
     /// Skip the columns of the expert down-projection whose inner value is
     /// zero (same bits as the dense variant).
     pub skip_zero: bool,
@@ -248,6 +252,7 @@ impl Default for VkOptions {
             reuse: false,
             store_precision: StorePrecision::F32,
             strict: true,
+            head_screen: None,
             skip_zero: true,
             mode: RunMode::Batched,
             device_counters: true,
@@ -368,6 +373,10 @@ pub struct PassCounters {
     /// Of those, steps whose token the head drew from the draft short list of the
     /// conversation ([`Backend::set_draft_shortlist`]) instead of the whole vocabulary.
     pub draft_shortlist_steps: u32,
+    /// Rows drawn by the screened head ([`VkOptions::head_screen`]).
+    pub head_screened_rows: u32,
+    /// Rows of those it handed to the full head.
+    pub head_screen_fallbacks: u32,
     /// Bytes of the output matrix the draft steps read (also counted in `head_bytes`).
     pub draft_head_bytes: u64,
     /// GPU seconds per part of the write-path passes
@@ -385,7 +394,7 @@ impl PassCounters {
 
     /// The counters as JSON.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut json = serde_json::json!({
             "rows": self.rows,
             "subpasses": self.subpasses,
             "dispatches": self.dispatches,
@@ -419,7 +428,14 @@ impl PassCounters {
                 "head_bytes": self.draft_head_bytes,
             },
             "gpu_seconds": self.gpu_seconds,
-        })
+        });
+        if self.head_screened_rows > 0 {
+            json["head_screen"] = serde_json::json!({
+                "rows": self.head_screened_rows,
+                "fallbacks": self.head_screen_fallbacks,
+            });
+        }
+        json
     }
 }
 
@@ -782,6 +798,7 @@ pub struct VkBackend {
     programs: HashMap<(u32, bool), PassProgram>,
     decode_pack: decode_one::Book,
     heads: HashMap<u32, Head>,
+    screen: Option<crate::head::screen::ScreenBuffers>,
     mtp: Option<MtpState>,
     convs: HashMap<ConversationId, Conv>,
     pending: Option<Pending>,
@@ -1221,6 +1238,13 @@ impl VkBackend {
             Some(resident) => resident,
             None => build_resident(&mut gpu, &model, &mut kernels, &opts)?,
         };
+        let screen = match opts.head_screen.take() {
+            None => None,
+            Some(s) => {
+                s.check_source(&gpu, &model.arena, model.output)?;
+                Some(s.upload(&mut gpu)?)
+            }
+        };
         Ok(VkBackend {
             resident,
             gpu,
@@ -1242,6 +1266,7 @@ impl VkBackend {
             programs: HashMap::new(),
             decode_pack: decode_one::Book::default(),
             heads: HashMap::new(),
+            screen,
             mtp,
             convs: HashMap::new(),
             pending: None,
@@ -2438,6 +2463,11 @@ impl VkBackend {
         })
     }
 
+    /// Whether passes without logits draw from the screened head where it serves the draw.
+    pub fn has_head_screen(&self) -> bool {
+        self.screen.is_some()
+    }
+
     fn ensure_head(&mut self, stage: u32) -> Result<()> {
         if !self.heads.contains_key(&stage) {
             let h = Head::new(
@@ -2449,10 +2479,11 @@ impl VkBackend {
                     lowres: None,
                     eps: Vec::new(),
                     stage,
-                    cap: 2048,
+                    cap: if self.screen.is_some() { 4096 } else { 2048 },
                     strict: self.opts.strict,
                     x: self.work,
                     x_base: self.regions.hidden,
+                    screen: self.screen,
                 },
                 &self.cost,
             )?;
@@ -2585,7 +2616,10 @@ impl VkBackend {
         let hc = head.pass_counts(&mut self.gpu, live, logits, draws)?;
         counts[prog.head_base..prog.head_base + prog.head_sources].copy_from_slice(&hc);
         if logits || draws.is_some() {
-            counters.head_bytes += head.matrix_bytes();
+            counters.head_bytes += match draws {
+                Some(d) if !logits && head.screens(d) => head.screen_bytes(),
+                _ => head.matrix_bytes(),
+            };
         }
         let stats = prog
             .program
@@ -3021,8 +3055,38 @@ impl VkBackend {
                     }
                 }
                 if want_draw {
-                    let ch = head.read_draws(&self.gpu, live)?;
+                    let mut ch = head.read_draws(&self.gpu, live)?;
                     counters.host_read_bytes += u64::from(live) * 32;
+                    // A screened head that could not decide: the full head on the same rows.
+                    let over = |c: &&HeadChoice| c.fallback.is_some();
+                    if !want_logits
+                        && let Some(specs) = specs.as_deref()
+                        && head.screens(specs)
+                    {
+                        for c in ch.iter_mut().filter(|c| c.fallback.is_none()) {
+                            c.method = HeadMethodVk::Screened;
+                        }
+                        counters.head_screened_rows += live;
+                        counters.head_screen_fallbacks += ch.iter().filter(over).count() as u32;
+                    }
+                    if !want_logits
+                        && ch.iter().any(|c| c.fallback.is_some())
+                        && let Some(specs) = specs.as_deref()
+                        && head.screens(specs)
+                    {
+                        let head = self
+                            .heads
+                            .get_mut(&so.stage)
+                            .ok_or_else(|| Error::Plan("head".into()))?;
+                        (ch, _) = head.sample(
+                            &mut self.gpu,
+                            HeadMethodVk::Full,
+                            specs,
+                            &[],
+                            self.opts.mode,
+                        )?;
+                        counters.head_bytes += head.matrix_bytes();
+                    }
                     for (r, c) in ch.into_iter().enumerate() {
                         if draws[sub_idx[r]].is_some() {
                             choices[sub_idx[r]] = Some(c);
@@ -3447,6 +3511,7 @@ impl VkBackend {
                     strict: self.opts.strict,
                     x: buf,
                     x_base: base,
+                    screen: None,
                 },
                 &self.cost,
             )?;
@@ -4660,7 +4725,7 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     let stage = if opts.reuse { image::STAGE_BYTES } else { 0 };
     let other = (512u64 << 20) + stage;
     let head = u64::from(MAX_STAGE) * desc.vocab as u64 * 4 * 4 + d * 4 * 64;
-    vec![
+    let mut parts = vec![
         ("gdp_state_pool", pool),
         ("kv_and_indexer_stores", kv),
         ("head_buffers", head),
@@ -4673,7 +4738,11 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
                 .and_then(|k| k.fast.get("draft_panel")?.parse().ok())
                 .map_or(0, crate::head::panel_bytes),
         ),
-    ]
+    ];
+    if let Some(s) = &opts.head_screen {
+        parts.push(("head_screen", s.device_bytes()));
+    }
+    parts
 }
 
 /// Whether the head can draw for these sampler settings on the device (no

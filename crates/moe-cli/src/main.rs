@@ -5,6 +5,7 @@ mod generate;
 mod inspect;
 mod kernels;
 mod model;
+mod prepare;
 mod profile;
 mod serve;
 

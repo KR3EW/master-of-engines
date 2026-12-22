@@ -421,6 +421,7 @@ fn check(cp: Checkpoint) {
             strict: true,
             x: hx,
             x_base: hbase,
+            screen: None,
         },
         &cost,
     )

@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static IDENTITY: OnceLock<WalkIdentity> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-const EXTENSIONS: [&CStr; 3] = [
+const EXTENSIONS: [&CStr; 4] = [
     c"VK_KHR_cooperative_matrix",
+    c"VK_KHR_shader_integer_dot_product",
     c"VK_EXT_subgroup_size_control",
     c"VK_EXT_memory_budget",
 ];
@@ -262,6 +263,10 @@ functions! {
             vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES => {
                 let f = &mut *p.cast::<vk::PhysicalDeviceSubgroupSizeControlFeatures<'_>>();
                 f.subgroup_size_control = vk::TRUE;
+            }
+            vk::StructureType::PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES => {
+                let f = &mut *p.cast::<vk::PhysicalDeviceShaderIntegerDotProductFeatures<'_>>();
+                f.shader_integer_dot_product = vk::TRUE;
             }
             vk::StructureType::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR => {
                 let f = &mut *p.cast::<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'_>>();

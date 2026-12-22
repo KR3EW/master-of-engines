@@ -83,6 +83,9 @@ pub struct Args {
     /// half of that. 0: one submission of the prompt, then one pass.
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=2000))]
     read_pause_ms: Option<u32>,
+    /// Set by the server for the process that prepares the file of `--head-screen`.
+    #[arg(long, hide = true, requires = "head_screen")]
+    prepare_head_screen: bool,
     /// TCP port to bind on the configured host.
     #[arg(long)]
     port: Option<u16>,
@@ -229,11 +232,32 @@ pub fn run(args: &Args) -> Result<String, String> {
             error
         }
     })?;
+    let mut preparing = None;
+    if backend.head_screen.is_some() {
+        let screen = crate::prepare::Screen::of(&args.model, &backend)?;
+        if args.prepare_head_screen {
+            backend.head_screen = None;
+            preparing = Some(screen);
+        } else {
+            backend.screen = Some(screen.open_or_make()?);
+        }
+    }
+    // Two processes, two traces.
+    let trace = args.submission_trace.as_ref().map(|file| {
+        if preparing.is_some() {
+            file.with_extension("prepare.jsonl")
+        } else {
+            file.clone()
+        }
+    });
     moe_vk::audit::start_guarded(
-        args.submission_trace.as_deref(),
+        trace.as_deref(),
         backend.profile.as_ref().is_some_and(|p| p.direct),
     )?;
     moe_engine::enable_audit();
+    if let Some(screen) = preparing {
+        return screen.make(&args.model, &backend);
+    }
     let loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));

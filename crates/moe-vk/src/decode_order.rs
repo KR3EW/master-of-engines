@@ -360,8 +360,11 @@ fn push_phases(stages: &[Stage], phases: &[Phase], out: &mut Vec<Stage>, marks: 
 
 /// The draft context beside the head: `[logits, scans.., context..]`
 /// becomes pieces of the logits, each with one phase of the context, then
-/// the rest of the logits and the scans.
-fn head_beside(stages: &[Stage], at: usize) -> Option<(Vec<Stage>, usize)> {
+/// the rest of the logits and the scans. `screen` is the first step of a
+/// screened head and what follows it, taken from in front of the logits: the
+/// step is cut the same way (a pass gives live units to one of the two), the
+/// others wait for its last piece.
+fn head_beside(stages: &[Stage], at: usize, screen: &[Stage]) -> Option<(Vec<Stage>, usize)> {
     let Stage::Work(logits) = &stages[at] else {
         return None;
     };
@@ -392,15 +395,21 @@ fn head_beside(stages: &[Stage], at: usize) -> Option<(Vec<Stage>, usize)> {
         }
         phases.last_mut()?.push(s.clone());
     }
+    let first = match screen {
+        [] => None,
+        [Stage::Work(w), ..] if w.max_units >= 48 => Some(w),
+        _ => return None,
+    };
     let small = logits.max_units / 48;
     let mut next = 0;
     let mut out = Vec::new();
-    let piece = |first: u32, end: u32| {
-        let mut work = logits.clone();
-        work.barrier_before = true;
+    let piece = |of: &Work, first: u32, end: u32, barrier: bool| {
+        let mut work = of.clone();
+        work.barrier_before = barrier;
         work.max_units = end;
         Stage::Piece { work, first }
     };
+    let mut seen = 0;
     for mut phase in phases {
         // A product of the block takes about as long as a tenth of the head.
         let heavy = phase
@@ -410,14 +419,26 @@ fn head_beside(stages: &[Stage], at: usize) -> Option<(Vec<Stage>, usize)> {
         if small == 0 || end >= logits.max_units {
             return None;
         }
-        out.push(piece(next, end));
+        if let Some(w) = first {
+            let units = w.max_units / 48 * if heavy { 5 } else { 1 };
+            if seen + units >= w.max_units {
+                return None;
+            }
+            out.push(piece(w, seen, seen + units, true));
+            seen += units;
+        }
+        out.push(piece(logits, next, end, first.is_none()));
         next = end;
         for s in &mut phase {
             set_barrier(s, false);
         }
         out.extend(phase);
     }
-    out.push(piece(next, logits.max_units));
+    if let Some(w) = first {
+        out.push(piece(w, seen, w.max_units, true));
+        out.extend_from_slice(&screen[1..]);
+    }
+    out.push(piece(logits, next, logits.max_units, true));
     out.extend_from_slice(scans);
     Some((out, stages.len()))
 }
@@ -458,8 +479,13 @@ pub(crate) fn apply(
         }
         if order.head
             && matches!(&stages[i], Stage::Work(w) if w.label == "head-logits")
-            && let Some((list, end)) = head_beside(stages, i)
+            && let cut = out
+                .iter()
+                .position(|s| work_of(s).is_some_and(|w| w.label == "head-screen first"))
+                .unwrap_or(out.len())
+            && let Some((list, end)) = head_beside(stages, i, &out[cut..])
         {
+            out.truncate(cut);
             done.2 += 1;
             new_marks.push((out.len(), "head"));
             out.extend(list);
@@ -600,6 +626,59 @@ mod tests {
             assert_eq!(labels(&s), labels(&list));
             assert_eq!(barriers(&s), after);
             assert!(m.windows(2).all(|w| w[0].0 < w[1].0));
+        }
+    }
+
+    #[test]
+    fn a_screened_head_is_cut_the_same_way() {
+        let mut first = work("head-screen first", true);
+        if let Stage::Work(w) = &mut first {
+            w.max_units = 128;
+        }
+        let mut s = vec![fill(), work("head-screen rotate", true), first];
+        s.push(work("head-screen seed", true));
+        s.push(work("head-resolve", true));
+        let before = s.len();
+        s.extend(head());
+        let whole = s.clone();
+        let mut m = vec![(0, "head"), (before + 4, "mtp")];
+        let done = apply(DecodeOrder::from_name("chains"), &mut s, &mut m);
+        assert_eq!(done, (0, 0, 1));
+        // Every unit of both heads once, in order; the exact head's last piece waits for the
+        // draw of the screened one, whose stages follow the last piece of its first step.
+        for (label, end) in [("head-screen first", 128), ("head-logits", 4096)] {
+            let mut next = 0;
+            for p in &s {
+                if let Stage::Piece { work, first } = p
+                    && work.label == label
+                {
+                    assert_eq!(*first, next);
+                    next = work.max_units;
+                }
+            }
+            assert_eq!(next, end, "{label}");
+        }
+        let at = |l: &str| {
+            s.iter()
+                .rposition(|s| work_of(s).is_some_and(|w| w.label == l))
+        };
+        assert!(at("head-screen first") < at("head-screen seed"));
+        assert!(at("head-screen seed") < at("head-logits"));
+        assert!(
+            matches!(&s[at("head-logits").unwrap()], Stage::Piece { work, .. } if work.barrier_before)
+        );
+        for l in [
+            "head-screen seed",
+            "attn-post",
+            "head-scan",
+            "dense/i8 rows 0..",
+        ] {
+            let n = |s: &[Stage]| {
+                s.iter()
+                    .filter(|s| work_of(s).is_some_and(|w| w.label == l))
+                    .count()
+            };
+            assert_eq!(n(&s), n(&whole), "{l}");
         }
     }
 

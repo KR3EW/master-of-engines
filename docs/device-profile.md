@@ -217,6 +217,28 @@ workspace and resident panels. At 24576 it requires at least 70.5 GB plus 4 GB o
 free device headroom, and up to 85 GB where that much is free, for finished conversations. The live heap budget is checked before weight upload.
 The profile runs one active request at a time unless `--users` says otherwise.
 
+## Screening the output matrix
+
+`--head-screen [DIR]` reads about half of the bytes of the output matrix in most write passes.
+Off by default. The matrix is stored a second time in rotated coordinates with two and four
+bits; an upper bound of every logit then rules out the tokens that cannot win. What is left is
+computed with the ordinary weights and drawn as always, so the tokens are the same with and
+without it. Rows whose list becomes too long use the full matrix.
+
+- **The file.** It is made on this machine from the checkpoint and is not part of a release:
+  `head-screen-<key>.bin`, 535 MB, in `DIR`, or without `DIR` in `$XDG_CACHE_HOME/moe` or
+  `~/.cache/moe`. The key names the checkpoint and the recipe.
+- **First start.** `moe serve` starts itself once more, loads the model, reads 16 short built-in
+  texts, writes the file and then starts as usual. This takes some minutes and up to 2.5 GB of
+  host memory beside the model.
+- **Later starts** check size, SHA-256, checkpoint and recipe, and compare the file with the
+  matrix on the device. A damaged file is made again.
+- **If it cannot be made,** the start ends with the reason. Without the option the server starts
+  as before.
+- **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
+- **Not used** in a pass where a row asks for `logprobs`, `top_k`, `logit_bias` or `top_p` below
+  1: these need every logit.
+
 ## Several users
 
 Start lines, memory for each number of users and what is reused between requests:

@@ -94,7 +94,11 @@ pub(crate) fn verify(dir: &Path, list: &str) -> Result<HashMap<String, Vec<u32>>
             changed.push(e.name.to_owned());
             continue;
         }
-        match crate::compile::words(&bytes).filter(|w| crate::audit::supported_module(w, true)) {
+        // The modules of the screened head are part of every cache; a device opened without
+        // `integer_dot` refuses them once more.
+        match crate::compile::words(&bytes).filter(|w| {
+            crate::audit::supported_module(w, true) || crate::audit::supported_dot_module(w)
+        }) {
             Some(w) => {
                 modules.insert(e.name.to_owned(), w);
             }

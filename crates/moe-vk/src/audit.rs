@@ -267,6 +267,27 @@ pub(crate) fn supported_module(w: &[u32], cooperative: bool) -> bool {
     }
     false
 }
+/// Modules of the screened head, for a device opened with
+/// [`crate::device::DeviceConfig::integer_dot`]: subgroup basics, arithmetic, ballot and shuffle
+/// and packed byte dot products (all queried there), in the GLSL memory model.
+pub(crate) fn supported_dot_module(w: &[u32]) -> bool {
+    let mut i = 5;
+    while i < w.len() {
+        let n = (w[i] >> 16) as usize;
+        if n == 0 || i + n > w.len() {
+            return false;
+        }
+        match w[i] & 65535 {
+            10 if n > 1 => (),
+            11 if n > 2 => (),
+            17 if n == 2 && matches!(w[i + 1], 1 | 61 | 63 | 64 | 65 | 6018 | 6019) => (),
+            14 => return n == 3 && w[i + 1] == 0 && w[i + 2] == 1,
+            _ => return false,
+        }
+        i += n;
+    }
+    false
+}
 fn exact_module(w: &[u32]) -> bool {
     let mut i = 5;
     while i < w.len() {
@@ -296,6 +317,26 @@ fn cooperative_modules_need_the_enabled_memory_model() {
     assert!(supported_module(&w, true));
     w[10] = 5346;
     assert!(!supported_module(&w, true));
+}
+#[test]
+fn dot_modules_allow_nothing_else() {
+    let module = |caps: &[u32], model: u32| {
+        let mut w = vec![0; 5];
+        for c in caps {
+            w.extend([(2 << 16) | 17, *c]);
+        }
+        w.extend([(3 << 16) | 14, 0, model]);
+        w
+    };
+    let m = module(&[1, 61, 63, 64, 65, 6018, 6019], 1);
+    assert!(supported_dot_module(&m));
+    // Without the switch neither kind of device takes it.
+    assert!(!supported_module(&m, true));
+    for c in [9, 5345, 6022, 6017] {
+        assert!(!supported_dot_module(&module(&[1, c], 1)));
+    }
+    assert!(!supported_dot_module(&module(&[1], 3)));
+    assert!(!supported_dot_module(&m[..m.len() - 1]));
 }
 #[test]
 fn exact_only() {

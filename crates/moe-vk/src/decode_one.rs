@@ -362,7 +362,9 @@ fn identical(a: &Output, b: &Output) -> bool {
                     && x.fallback == y.fallback
                     && x.method == y.method
                     && x.score.to_bits() == y.score.to_bits()
-                    && x.confidence.to_bits() == y.confidence.to_bits()
+                    // The screened head sums over its list in the order the device wrote it.
+                    && (x.method == crate::head::HeadMethod::Screened
+                        || x.confidence.to_bits() == y.confidence.to_bits())
                     && x.max_logit.to_bits() == y.max_logit.to_bits()
                     && x.candidates == y.candidates
                     && x.scores_evaluated == y.scores_evaluated
@@ -618,6 +620,72 @@ impl VkBackend {
                 .entries
                 .retain(|e| e.rows != rows || e.tuning != self.tuning);
             self.drop_decode(rows);
+        }
+        // Passes without logits draw from the screened head: the same plan with other live
+        // counts. It needs its own complete proof, or the plan stays unfolded for both.
+        if self.screen.is_some()
+            && let Some(mut recipe) = accepted.take()
+        {
+            let quick: Vec<RowRequest> = requests
+                .iter()
+                .map(|r| RowRequest {
+                    logits: false,
+                    ..*r
+                })
+                .collect();
+            let n = recipe.selected.submissions.len();
+            self.decode_pack.entries.push(recipe);
+            let name = self.tuning.name.clone();
+            let mut reference = None;
+            let level = rehearse(
+                8,
+                3.,
+                (self.opts.patient_rehearsal, again),
+                &mut || {
+                    let output = self.forward_draw(&quick, opts, draws)?;
+                    let same = self.last.head_screened_rows == rows
+                        && self.last.seconds.len() == n
+                        && reference.as_ref().is_none_or(|r| identical(r, &output));
+                    reference.get_or_insert(output);
+                    self.discard()?;
+                    Ok((same, self.last.seconds.clone()))
+                },
+                &mut |attempt, s| {
+                    eprintln!(
+                        "decode-one screened R{rows} {name} try={attempt} end={:?} warm={:?} counted={:?}",
+                        s.end, s.warm, s.counted
+                    );
+                },
+            )?;
+            recipe = self
+                .decode_pack
+                .entries
+                .pop()
+                .ok_or_else(|| Error::Plan("decode-one lost rehearsal".into()))?;
+            self.drop_decode(rows);
+            if level.end == End::Full && level.peak.len() == n {
+                for (i, e) in recipe.selected.est_seconds.iter_mut().enumerate() {
+                    *e = e.max(3. * level.peak[i]).max(2. * level.warm[i]);
+                }
+                accepted = Some(recipe);
+            } else {
+                eprintln!(
+                    "decode-one refused R{rows} {}: screened head {:?}",
+                    self.tuning.name, level.end
+                );
+                // As for the plan itself: other bits refuse it for good, slow repeats alone
+                // leave it the one other round.
+                match level.end {
+                    End::Slow if self.opts.patient_rehearsal => {
+                        let open = (self.tuning.clone(), rows);
+                        if !self.decode_pack.open.contains(&open) {
+                            self.decode_pack.open.push(open);
+                        }
+                    }
+                    End::Slow | End::Over => {}
+                    End::Full | End::Changed => refused = true,
+                }
+            }
         }
         if let Some(recipe) = accepted {
             eprintln!(

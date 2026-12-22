@@ -52,6 +52,8 @@ pub(crate) use dlist::{PANEL_SIZES, panel_bytes};
 mod draft_draw;
 #[path = "head_keep.rs"]
 pub mod keep;
+#[path = "head_screen.rs"]
+pub mod screen;
 
 /// Lanes per workgroup of the head kernels.
 pub const HEAD_LS: u32 = 64;
@@ -971,6 +973,9 @@ pub enum HeadMethod {
     Presorted,
     /// Exact logits of the short list only. **Draft approximation.**
     Shortlist,
+    /// Two proven bounds from the rotated copy, exact logits of what is left. Exact (falls
+    /// back to `Full`); see [`screen`].
+    Screened,
 }
 
 /// Sampling parameters of one row (the fields of `moe-sample`'s parameters
@@ -1078,6 +1083,8 @@ pub struct HeadSpec {
     pub x: BufferId,
     /// Word offset of the hidden states (multiple of 4).
     pub x_base: u32,
+    /// The rotated copy, if the screened method is wanted.
+    pub screen: Option<screen::ScreenBuffers>,
 }
 
 /// A recorded head stage.
@@ -1097,11 +1104,21 @@ pub struct Head {
     p_pre: Option<Program>,
     p_short: Program,
     short_stages: Vec<Stage>,
+    screened: Option<Screened>,
     dense: Vec<(usize, u32)>,
     dense_pre: Vec<(usize, u32)>,
     sources: usize,
     row_bytes: u64,
     bound_bytes: u64,
+}
+
+/// Program and stages of the screened method with its own buffers.
+#[derive(Debug)]
+struct Screened {
+    program: Program,
+    stages: Vec<Stage>,
+    sources: screen::Sources,
+    buffers: [BufferId; 4],
 }
 
 const SRC_ROWS: usize = 0;
@@ -1339,6 +1356,44 @@ impl Head {
             short.push(resolve(1, 1, 0));
             let p_short = Program::build_write(gpu, &short, cost.seconds_per_dispatch)?;
             let short_stages = short.clone();
+            let screened = match &spec.screen {
+                None => None,
+                Some(w) => {
+                    let y = mk(gpu, rows * 4 * u64::from(layout.dim), false)?;
+                    let state = mk(gpu, screen::STATE_WORDS, false)?;
+                    let bounds = mk(gpu, rows * v, false)?;
+                    let left = mk(gpu, rows * v * 2, false)?;
+                    let own = screen::Own {
+                        x: (spec.x, spec.x_base),
+                        fl,
+                        tab,
+                        y,
+                        state,
+                        bounds,
+                        list: left,
+                    };
+                    let mut listed = Vec::new();
+                    list(&mut listed);
+                    let (stages, used) = screen::stages(
+                        gpu,
+                        kernels,
+                        &layout,
+                        strict,
+                        w,
+                        &own,
+                        &listed,
+                        resolve(1, 1, 0),
+                        cost,
+                        &mut sources,
+                    )?;
+                    Some(Screened {
+                        program: Program::build_write(gpu, &stages, cost.seconds_per_dispatch)?,
+                        stages,
+                        sources: used,
+                        buffers: [y, state, bounds, left],
+                    })
+                }
+            };
             let mut dense_pre = Vec::new();
             let mut bound_bytes = 0;
             let p_pre = match spec.lowres {
@@ -1396,6 +1451,7 @@ impl Head {
                 p_pre,
                 p_short,
                 short_stages,
+                screened,
                 dense,
                 dense_pre,
                 sources: sources as usize,
@@ -1417,7 +1473,12 @@ impl Head {
     /// first stage waits for everything before it (the head reads the rows
     /// the stages in front of it wrote).
     pub fn pass_stages(&self) -> (Vec<Stage>, usize) {
-        let mut stages = self.full_stages.clone();
+        // A program may hold both methods: a pass gives live units to one of them.
+        let mut stages = self
+            .screened
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.stages.clone());
+        stages.extend(self.full_stages.iter().cloned());
         if let Some(Stage::Work(w)) = stages.first_mut() {
             w.barrier_before = true;
         }
@@ -1449,6 +1510,9 @@ impl Head {
                     any_topk |= w[0] & 2 != 0;
                 }
                 gpu.write_u32(self.tab, u64::from(l.rp()), &words)?;
+                if !logits && let Some(c) = self.screen_counts(live, &words) {
+                    return Ok(c);
+                }
                 Ok(self.counts(live, any_topk, false))
             }
             None if logits => {
@@ -1457,6 +1521,36 @@ impl Head {
             }
             None => Ok(vec![0; self.sources]),
         }
+    }
+
+    /// Live units of the screened method, if there is one and it serves every row: greedy, or
+    /// a temperature with or without `min_p` (`words` are the parameters of the rows).
+    fn screen_counts(&self, live: u32, words: &[u32]) -> Option<Vec<u32>> {
+        let s = self.screened.as_ref()?;
+        let rows = words.chunks(RP_WORDS as usize);
+        if rows.into_iter().any(|w| w[0] & 10 != 0) {
+            return None;
+        }
+        let mut c = vec![0u32; self.sources];
+        c[s.sources.one] = 1;
+        c[s.sources.first] = self.layout.vocab / screen::FIRST_UNIT;
+        c[s.sources.rows] = live;
+        Some(c)
+    }
+
+    /// Bytes the first step of the screened method reads per pass (the later steps depend on
+    /// the tokens left); zero without a screen.
+    pub fn screen_bytes(&self) -> u64 {
+        self.spec.screen.map_or(0, |s| s.first_bytes)
+    }
+
+    /// Whether a pass with these draws runs the screened method.
+    pub fn screens(&self, specs: &[SampleSpec]) -> bool {
+        self.screened.is_some()
+            && specs.iter().all(|s| {
+                let mut w = [0u32; RP_WORDS as usize];
+                self.params(s, self.layout.vocab, &mut w) && w[0] & 10 == 0
+            })
     }
 
     /// The draws of the last pass of [`Head::pass_stages`].
@@ -1571,6 +1665,10 @@ impl Head {
             HeadMethod::Full => self.p_full.plan.dispatches(),
             HeadMethod::Presorted => self.p_pre.as_ref().map_or(0, |p| p.plan.dispatches()),
             HeadMethod::Shortlist => self.p_short.plan.dispatches(),
+            HeadMethod::Screened => self
+                .screened
+                .as_ref()
+                .map_or(0, |s| s.program.plan.dispatches()),
         }
     }
 
@@ -1799,6 +1897,31 @@ impl Head {
                 }
                 res
             }
+            HeadMethod::Screened => {
+                let counts = self.screen_counts(live, &words);
+                let mut res = match (&self.screened, counts) {
+                    (Some(s), Some(c)) => {
+                        let stats = s.program.run(gpu, &c, live, mode)?;
+                        add(&mut pass, stats);
+                        self.read_results(gpu, live, HeadMethod::Screened)?
+                    }
+                    (None, _) => return Err(Error::Plan("head: no screen was given".into())),
+                    (_, None) => full(self, gpu, &mut pass)?,
+                };
+                if res
+                    .iter()
+                    .any(|c| c.method == HeadMethod::Screened && c.fallback.is_some())
+                {
+                    let again = full(self, gpu, &mut pass)?;
+                    for (a, b) in res.iter_mut().zip(again) {
+                        if a.fallback.is_some() {
+                            pass.fallbacks += 1;
+                            *a = b;
+                        }
+                    }
+                }
+                res
+            }
             HeadMethod::Shortlist => {
                 self.check_shortlist(shortlist)?;
                 self.write_shortlist(gpu, live, shortlist)?;
@@ -1837,6 +1960,12 @@ impl Head {
         self.p_logits.free(gpu);
         self.p_full.free(gpu);
         self.p_short.free(gpu);
+        if let Some(s) = self.screened {
+            s.program.free(gpu);
+            for b in s.buffers {
+                gpu.destroy_buffer(b);
+            }
+        }
         if let Some(p) = self.p_pre {
             p.free(gpu);
         }

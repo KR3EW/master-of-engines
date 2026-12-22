@@ -92,6 +92,9 @@ pub struct DeviceConfig {
     /// `DeviceF16`. A device without the extension is an error, not a
     /// silent fallback. Off by default.
     pub cooperative: bool,
+    /// Enable integer dot products of packed bytes (`shaderIntegerDotProduct`): needed by the
+    /// screened output head. A device without them is an error. Off by default.
+    pub integer_dot: bool,
     /// Open the device for a walk that fills or checks a kernel cache
     /// ([`CacheWalk`]) instead of for computing. `None` by default, and never
     /// taken from the environment: only a tool made for the walk sets it.
@@ -119,6 +122,7 @@ impl Default for DeviceConfig {
             all_barriers: false,
             submission_guard: std::env::var(SUBMISSION_GUARD_ENV).map_or(true, |v| v.trim() != "0"),
             cooperative: false,
+            integer_dot: false,
             cache_walk: None,
             max_abort_s: None,
         }
@@ -1460,6 +1464,37 @@ impl Gpu {
         }
         let mut coop_feature =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        if cfg.integer_dot {
+            let ext = dev_exts
+                .iter()
+                .any(|e| cstr(&e.extension_name) == "VK_KHR_shader_integer_dot_product");
+            let mut dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+            let mut groups = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut q2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut dot);
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut groups);
+            if ext {
+                // SAFETY: plain queries on a live instance and physical device; the structures
+                // outlive the calls.
+                unsafe {
+                    instance.get_physical_device_features2(pd, &mut q2);
+                    instance.get_physical_device_properties2(pd, &mut p2);
+                }
+            }
+            let need = vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::SHUFFLE;
+            if dot.shader_integer_dot_product != vk::TRUE
+                || !groups.supported_operations.contains(need)
+            {
+                return Err(Error::Missing(
+                    "the screened output head needs integer dot products and subgroup ballot, arithmetic and shuffle".into(),
+                ));
+            }
+            ext_names.push(c"VK_KHR_shader_integer_dot_product".as_ptr());
+        }
+        let mut dot_feature = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+            .shader_integer_dot_product(true);
         let mut f12_feature = vk::PhysicalDeviceVulkan12Features::default()
             .vulkan_memory_model(true)
             .shader_float16(true);
@@ -1475,6 +1510,9 @@ impl Gpu {
         }
         if cooperative {
             dci = dci.push_next(&mut coop_feature).push_next(&mut f12_feature);
+        }
+        if cfg.integer_dot {
+            dci = dci.push_next(&mut dot_feature);
         }
         let cache_data = cfg
             .pipeline_cache_file
@@ -2029,7 +2067,10 @@ impl Gpu {
     }
 
     fn create_pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
-        if audit::active() && !audit::supported_module(spirv, self.cfg.cooperative) {
+        if audit::active()
+            && !audit::supported_module(spirv, self.cfg.cooperative)
+            && !(self.cfg.integer_dot && audit::supported_dot_module(spirv))
+        {
             audit::stop(format_args!("unsupported module {key}"))
         }
         self.note_pipeline(key, spirv);
@@ -2080,7 +2121,10 @@ impl Gpu {
         if let Some(id) = self.pipe_keys.get(key) {
             return Ok(*id);
         }
-        if audit::active() && !audit::supported_module(spirv, self.cfg.cooperative) {
+        if audit::active()
+            && !audit::supported_module(spirv, self.cfg.cooperative)
+            && !(self.cfg.integer_dot && audit::supported_dot_module(spirv))
+        {
             audit::stop(format_args!("unsupported module {key}"))
         }
         match self.subgroup_size_range() {

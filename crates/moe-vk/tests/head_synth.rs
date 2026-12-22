@@ -222,6 +222,7 @@ fn rig(test: &str, cap: u32, bits: u8) -> Option<Rig> {
             strict: true,
             x,
             x_base: 0,
+            screen: None,
         },
         &CostModel::default(),
     )

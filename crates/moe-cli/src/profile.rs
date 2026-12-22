@@ -56,6 +56,9 @@ const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 /// Contexts the profile accepts.
 const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
 
+/// Name of the settings that [`settings`] lists for `--head-screen`.
+pub const SCREENED: &str = "head-screen";
+
 /// Everything the profile accepts, as name, profile text, context and chunk capacity: what the
 /// list of modules must cover (`moe kernels`). The preset with every context and chunk, and every
 /// alternative of the prompt path and of the write path once; alternatives whose kernels depend on
@@ -83,6 +86,8 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             Ok(())
         };
     add("preset".into(), &preset, &CONTEXTS, &CHUNKS)?;
+    // `--head-screen`: other kernels of the head, which depend on nothing else here.
+    add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
     // of `attn_merged` depend on the context.
     for (wide, merged, fold, contexts) in [

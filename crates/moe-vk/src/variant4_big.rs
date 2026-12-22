@@ -317,6 +317,7 @@ impl HeadBench {
                     strict: true,
                     x,
                     x_base: 0,
+                    screen: None,
                 },
                 cost,
             )
