@@ -139,11 +139,17 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let flags: String = [x, ppair, resident, next, pmix].map(on).iter().collect();
         add(format!("prompt-{pair}-{flags}"), &v, contexts, &CHUNKS[..1])?;
     }
-    // Write path: the kernels for three rows (as in the preset) or the expert products of two rows,
-    // each in both orders, and the choices that can be left out.
+    // Write path: the preset, whose kernels for wide passes come all together, then without
+    // them the kernels for three rows or the expert products of two rows, each in both orders,
+    // and the choices that can be left out.
     let two_rows: Value =
         serde_json::from_str(include_str!("radeon-8060s.write.json")).map_err(|e| e.to_string())?;
+    let layer = |text: &str| serde_json::from_str::<Value>(text).map_err(|e| e.to_string());
+    let rows3 = layer(include_str!("radeon-8060s.rows3.json"))?;
+    let wide = layer(include_str!("radeon-8060s.wide.json"))?;
     let experts = [
+        ("preset", true),
+        ("wide", true),
         ("rows3", true),
         ("rows3", false),
         ("weave", true),
@@ -162,9 +168,25 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
                 if panel.is_some() && !rows {
                     continue; // The panel serves the one-row draft chain only.
                 }
+                let whole = matches!(expert, "preset" | "wide");
+                if whole && !(state && input && rows) {
+                    continue;
+                }
                 let mut v = preset.clone();
-                if expert != "rows3" {
+                if expert != "preset" {
                     v["write"] = two_rows.clone();
+                }
+                let layers: &[&Value] = match expert {
+                    "wide" => &[&rows3, &wide],
+                    "rows3" => &[&rows3],
+                    _ => &[],
+                };
+                for entries in layers.iter().filter_map(|l| l.as_object()).flatten() {
+                    if let (Some(into), Some(more)) =
+                        (v["write"][entries.0].as_object_mut(), entries.1.as_object())
+                    {
+                        into.extend(more.clone());
+                    }
                 }
                 if expert == "plain" {
                     v["write"]["expert"]["2"] = "t64+dg2-live-mix".into();
@@ -177,6 +199,7 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
                 }
                 if let Some(fast) = v["write"]["fast"].as_object_mut() {
                     match chains {
+                        _ if whole => None,
                         true => fast.insert("decode_order".into(), "chains".into()),
                         false => fast.remove("decode_order"),
                     };
@@ -199,7 +222,15 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
                 let flags: String = [state, input, rows].map(on).iter().collect();
                 let order = if chains { "chains" } else { "plain" };
                 let name = format!("write-{expert}-{order}-{}-{flags}", panel.unwrap_or("none"));
-                add(name, &v, &[24576], &CHUNKS[..1])?;
+                // The attention kernel of the narrow passes depends on the context, on no other
+                // choice here; the preset has another one.
+                let every = (expert, chains, panel) == ("rows3", true, Some("32768"));
+                let contexts = if every && state && input {
+                    &CONTEXTS[..]
+                } else {
+                    &CONTEXTS[3..4]
+                };
+                add(name, &v, contexts, &CHUNKS[..1])?;
             }
         }
     }
