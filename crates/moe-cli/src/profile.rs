@@ -641,6 +641,41 @@ mod tests {
         assert!(parse(&["--prefill-chunk", "2048"]).is_err());
     }
     #[test]
+    fn users_size_the_backend() {
+        let sized = |extra: &[&str]| {
+            let a = parse(extra).unwrap();
+            let mut o = VkOptions {
+                max_context: a.max_context,
+                max_pass_rows: a.max_pass_rows,
+                max_checkpoints: a.max_checkpoints,
+                prefill_chunk: a.prefill_chunk.unwrap() as u32,
+                ..VkOptions::default()
+            };
+            a.profile.as_ref().unwrap().configure(&mut o).unwrap();
+            o.for_users(a.users.unwrap_or(1));
+            o
+        };
+        let one = sized(&[]);
+        assert_eq!(
+            (
+                one.max_conversations,
+                one.max_checkpoints,
+                one.pages_per_buffer
+            ),
+            (3, 8, 288)
+        );
+        assert!(!one.reserve_pages);
+        assert_eq!(sized(&["--users", "1"]).max_conversations, 3);
+        let eight = sized(&["--users", "8", "--max-context", "16384"]);
+        // Four points for each of eight users and one finished conversation, and one spare.
+        assert_eq!((eight.max_conversations, eight.max_checkpoints), (10, 37));
+        assert_eq!(eight.pages_per_buffer, 640);
+        assert!(eight.reserve_pages);
+        for bad in ["0", "3", "16"] {
+            assert!(parse(&["--users", bad]).is_err());
+        }
+    }
+    #[test]
     fn incompatible_settings_are_not_silently_overridden() {
         for (k, v) in [
             ("--tier", "exact"),

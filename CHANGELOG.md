@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `moe serve --users 2|4|8` writes several conversations at the same time, each with its own
+  context of up to `--max-context` tokens; the default stays one. Every write pass holds rows
+  of several users, with kernels for passes of up to eight rows. How they share it follows
+  their number, or `--pass-users` and `--draft-users`. `--read-pause-ms` says how long they
+  wait while a prompt is read. Requests can choose with `draft` and `pass_rule`. The tokens
+  of an answer do not depend on who else is served.
+
 ## 0.1.1
 
 **Read this before you update from 0.1.0:**

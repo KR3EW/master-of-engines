@@ -54,8 +54,8 @@ nothing, and a slow submission with a short estimate counts only when a second o
 confirms it. Otherwise one late fence would cut every later chunk into tiny pieces.
 
 Two-row generation passes join the shared products with the experts. With
-`"one": true` startup folds each write pass of one to four rows into fewer
-submissions. A folded plan is admitted only if eight counted rehearsals in a row give
+`"one": true` startup folds each write pass of one to four rows (and of eight with
+several users) into fewer submissions. A folded plan is admitted only if eight counted rehearsals in a row give
 identical bits and three times the longest submission of each stays below 99 ms. Two warm
 passes run before them, because the first pass after a new recording follows a pause of
 the device and is often slower. They must give the same bits, and twice their time must
@@ -158,7 +158,41 @@ The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
 workspace and resident panels. At 24576 it requires about 70.4 GB plus 4 GB of
 free device headroom. The live heap budget is checked before weight upload.
-The profile runs one active request at a time.
+The profile runs one active request at a time unless `--users` says otherwise.
+
+## Several users
+
+`moe serve --users N` (1, 2, 4 or 8) writes up to N conversations at the same time, each up
+to `--max-context` tokens long. State, pages and resume points of all of them are created
+at startup and counted by the memory plan, which refuses what does not fit. The longest
+supported contexts that fit with the preset: 49152 for two users, 32768 for four, 16384 for
+eight (20480 with `--prefill-chunk 8192`).
+
+Every write pass holds at most one row per user, plus one draft row each if drafts are on.
+`--pass-rule` says how the users share it:
+
+- `count` (default): by the number of writing users. Up to two draft one row each, three
+  share one draft in turn, four and five write without drafts and at most four per pass, six
+  and more write without drafts in one pass. With six users two passes of up to four would
+  give a larger sum; in one pass everybody writes at the same, higher speed.
+- `limits`: `--pass-users` (default 4) is the largest number of users in a pass; with more
+  writing they take turns, so nobody waits longer than one round. `--draft-users` (default
+  1, at most 4) is the largest number of writing users with whom drafts are computed. All
+  drafting users get the same depth, and only if eight rows hold them all. Either option
+  alone selects this rule.
+
+A request can override the choice of drafts with `"draft": true` or `false`.
+`"pass_rule"` in a request replaces the setting while every writing request carries the same
+value.
+
+Prompts are read one at a time in the order of arrival. While others write, reading goes on
+for up to `--read-pause-ms` milliseconds (default 200, half of it for a prompt above 2048
+tokens); then each of them gets a token. A longer pause shortens the wait for the first
+token and makes the gaps of the writing users longer. 0 writes a pass after every
+submission of a prompt.
+
+Startup rehearses rows of different conversations that share no page: every count of rows up
+to eight, twice isolated and once at half the budget.
 
 Startup checks and pins every listed module before opening the device. No
 runtime compiler is used. Two isolated passes and a half-budget pass exercise

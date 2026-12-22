@@ -35,6 +35,11 @@ pub struct BackendArgs {
     pub device_profile: Option<String>,
     #[arg(skip)]
     pub profile: Option<crate::profile::Profile>,
+    /// Conversations written at the same time: 1, 2, 4 or 8. Each may be `--max-context`
+    /// tokens long; the memory plan counts all of them. Default: 1 with a device profile, else
+    /// what the engine takes. More than one is for `moe serve` on the Vulkan backend.
+    #[arg(long, value_parser = parse_users)]
+    pub users: Option<u32>,
     /// Backend: auto (Vulkan if a suitable device is present, else the reference), reference
     /// or vulkan.
     #[arg(long, value_enum, default_value = "auto")]
@@ -353,6 +358,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     if let Some(profile) = &args.profile {
         profile.configure(&mut options)?;
     }
+    options.for_users(args.users.unwrap_or(1));
     Ok(options)
 }
 
@@ -474,6 +480,7 @@ fn load_vulkan(
             args.max_pass_rows as usize,
             args.profile.as_ref().is_some_and(|p| p.chain),
             args.profile.as_ref().is_some_and(|p| p.one),
+            args.users.unwrap_or(1),
         )
         .map_err(|e| format!("first use: {e}"))?;
         if !isolated {
@@ -670,6 +677,7 @@ fn warm_up(
     max_rows: usize,
     chain: bool,
     one: bool,
+    users: u32,
 ) -> Result<(f64, Vec<u32>), moe_vk::Error> {
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
@@ -771,7 +779,7 @@ fn warm_up(
             for vendor in [false, true] {
                 vk.fork(conversation, copy, None)?;
                 // After both isolated rounds, at the longest prefix.
-                if one && i == 1 && vendor && moe_vk::audit::in_bundled_warmup() {
+                if one && users == 1 && i == 1 && vendor && moe_vk::audit::in_bundled_warmup() {
                     let toks = warm_tokens(9, 4, vocab);
                     for n in 1..=4 {
                         vk.qualify_decode(
@@ -793,11 +801,99 @@ fn warm_up(
                 vk.commit(&[0])?;
                 vk.close(copy)?;
             }
+            if users > 1 {
+                let fold = one && i == 1 && moe_vk::audit::in_bundled_warmup();
+                warm_users(vk, conversation, want, users as usize, fold, chain, &draws)?;
+            }
             vk.close(conversation)?;
         }
         Ok(())
     })();
     result.map(|()| (started.elapsed().as_secs_f64(), two_rows))
+}
+
+/// Rows of `n` in total over conversations that all stand at their entry of `at`, handed out
+/// in turn: every conversation gets its first row before any gets a second one, as the
+/// driver lays them out.
+fn warm_spread(
+    conversations: &[(u64, usize)],
+    n: usize,
+    tokens: &[u32],
+) -> Vec<moe_core::RowRequest> {
+    let users = conversations.len();
+    (0..n)
+        .map(|i| moe_core::RowRequest {
+            row: moe_core::Row {
+                conversation: conversations[i % users].0,
+                position: (conversations[i % users].1 + i / users) as u64,
+                parent: (i >= users).then(|| (i - users) as u32),
+            },
+            token: tokens[i],
+            logits: true,
+        })
+        .collect()
+}
+
+/// The passes of several users: copies of `source` that share no page, so that a pass reads
+/// as much context as with unrelated conversations. Every count of rows up to eight that
+/// `users` conversations with at most one draft each can fill, and every count of users with
+/// a draft each. With `fold` the plans of the row stages are proved on such rows first.
+fn warm_users(
+    vk: &mut VkBackend,
+    source: u64,
+    want: usize,
+    users: usize,
+    fold: bool,
+    chain: bool,
+    draws: &dyn Fn(usize, usize, bool) -> Vec<Option<moe_vk::head::SampleSpec>>,
+) -> Result<(), moe_vk::Error> {
+    use moe_core::{Backend as _, PassOptions};
+    let desc = vk.desc();
+    let (vocab, mtp) = (desc.vocab, desc.mtp.is_some());
+    let options = PassOptions { mtp_context: mtp };
+    let tokens = warm_tokens(10, 8, vocab);
+    let mut convs: Vec<(u64, usize)> = Vec::new();
+    for k in 0..users as u64 {
+        vk.fork(source, 201 + k, None)?;
+        vk.separate(201 + k)?;
+        convs.push((201 + k, want));
+    }
+    if fold {
+        for n in [1, 2, 3, 4, 8].into_iter().filter(|&n| n <= 2 * users) {
+            let rows = warm_spread(&convs, n, &tokens);
+            vk.qualify_decode(&rows, &options, &draws(want, n, false))?;
+        }
+    }
+    let mut forms: Vec<(usize, usize)> = (2..=8.min(2 * users)).map(|n| (n, users)).collect();
+    forms.extend((2..users.min(5)).map(|u| (2 * u, u)));
+    if users > 3 {
+        // Three users, one of them with a draft.
+        forms.push((4, 3));
+    }
+    for (k, (n, u)) in forms.into_iter().enumerate() {
+        let rows = warm_spread(&convs[..u], n, &tokens);
+        vk.forward_draw(&rows, &options, &draws(want, n, k % 2 == 1))?;
+        vk.commit(&(0..n as u32).collect::<Vec<_>>())?;
+        for (i, c) in convs[..u].iter_mut().enumerate() {
+            c.1 += (n - i.min(n)).div_ceil(u);
+        }
+    }
+    if mtp {
+        // Drafts of two conversations in turn, each from its own list.
+        for (k, c) in convs[..2].iter().enumerate() {
+            let first = (k * 1000).min(vocab / 4) as u32;
+            let last = (first as usize + 2048).min(vocab) as u32;
+            let list: Vec<u32> = std::iter::once(0).chain(first.max(1)..last).collect();
+            vk.set_draft_shortlist(c.0, &list);
+        }
+        for c in [convs[0], convs[1], convs[0], convs[1]] {
+            vk.mtp_draft(c.0, tokens[0], if chain { 1 } else { 2 })?;
+        }
+    }
+    for c in convs {
+        vk.close(c.0)?;
+    }
+    Ok(())
 }
 
 /// A chain of rows of one conversation from position `start`.
@@ -1036,6 +1132,17 @@ pub fn parse_bytes(value: &str) -> Result<u64, String> {
         .ok()
         .and_then(|n| n.checked_mul(1u64 << shift))
         .ok_or_else(|| format!("expected a byte count like 512M or 8G, got {value:?}"))
+}
+
+/// Parses `--users`.
+fn parse_users(value: &str) -> Result<u32, String> {
+    match value {
+        "1" => Ok(1),
+        "2" => Ok(2),
+        "4" => Ok(4),
+        "8" => Ok(8),
+        _ => Err("expected 1, 2, 4 or 8".into()),
+    }
 }
 
 /// Whether MTP drafts come from the draft short list: `on`, `off`, or `auto` (on for the
