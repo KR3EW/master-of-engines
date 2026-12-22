@@ -1317,7 +1317,10 @@ impl Prefill {
     /// that the longest submission fits next time. The factor is held to
     /// 0.5..8 per call (rates rise at most twofold per chunk). Returns it.
     pub fn calibrate(&mut self, report: &ChunkReport) -> f64 {
-        if report.estimates.len() != report.run.seconds.len() || report.estimates.is_empty() {
+        if report.estimates.len() != report.run.seconds.len()
+            || report.estimates.len() != report.labels.len()
+            || report.estimates.is_empty()
+        {
             return 1.0;
         }
         let top = report.estimates.iter().copied().fold(0.0, f64::max);
@@ -1329,8 +1332,12 @@ impl Prefill {
             .estimates
             .iter()
             .zip(&report.run.seconds)
-            .filter(|(e, g)| **e >= 0.25 * top || **g >= 0.25 * top_s)
-            .map(|(e, g)| g / e.max(1e-9))
+            .zip(&report.labels)
+            // Copies and fills alone say nothing about the rates.
+            .filter(|((e, g), (_, kernels))| {
+                *kernels > 0 && (**e >= 0.25 * top || **g >= 0.25 * top_s)
+            })
+            .map(|((e, g), _)| g / e.max(1e-9))
             .fold(0.0, f64::max);
         if worst <= 0.0 {
             return 1.0;

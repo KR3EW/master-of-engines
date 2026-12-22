@@ -350,7 +350,13 @@ pub struct History {
     pub calib: f64,
     /// Chunks aborted so far.
     pub aborts: u32,
+    /// Ratios of short submissions seen once per pipeline ([`History::learn`]).
+    short: HashMap<u32, f64>,
 }
+
+/// Estimates below this (in seconds) say little about a rate: a single late fence of an
+/// otherwise idle device is many times longer.
+const SHORT_ESTIMATE: f64 = 1e-3;
 
 impl Default for History {
     fn default() -> Self {
@@ -359,6 +365,7 @@ impl Default for History {
             global: 0.0,
             calib: 1.0,
             aborts: 0,
+            short: HashMap::new(),
         }
     }
 }
@@ -366,6 +373,12 @@ impl Default for History {
 impl History {
     /// Learns from submissions that ran: planned submissions, their
     /// estimates in the planner's units (unscaled) and measured seconds.
+    ///
+    /// Copies and fills alone teach nothing: no kernel ran, and their estimate is close
+    /// to zero, so that one late fence would count as a device millions of times slower
+    /// and cut every later piece to its smallest unit. A slow submission with a short
+    /// estimate counts for a kernel once a second one confirms it, with the smaller of
+    /// the two ratios.
     pub fn learn(&mut self, items: &[Planned], estimates: &[f64], seconds: &[f64]) {
         let n = items.len().min(estimates.len()).min(seconds.len());
         let top_e = estimates[..n].iter().copied().fold(0.0, f64::max);
@@ -377,11 +390,21 @@ impl History {
                 continue;
             }
             let r = g / e * self.calib;
-            self.global = self.global.max(r);
             for st in &items[i].stages {
                 if let Stage::Work(w) | Stage::Indirect { work: w, .. } = st {
-                    let v = self.per.entry(w.pipeline.0).or_insert(0.0);
-                    *v = v.max(r);
+                    let r = if e < SHORT_ESTIMATE {
+                        let first = self.short.entry(w.pipeline.0).or_insert(0.0);
+                        let confirmed = first.min(r);
+                        *first = first.max(r);
+                        confirmed
+                    } else {
+                        r
+                    };
+                    if r > 0.0 {
+                        let v = self.per.entry(w.pipeline.0).or_insert(0.0);
+                        *v = v.max(r);
+                        self.global = self.global.max(r);
+                    }
                 }
             }
         }
@@ -901,6 +924,38 @@ mod tests {
         let mut h2 = History::default();
         h2.learn(&seen, &[0.04], &[0.001]);
         assert!(h2.per.is_empty());
+    }
+
+    /// One late fence after a copy of a few bytes once made the planner cut a prompt into
+    /// millions of pieces.
+    #[test]
+    fn a_late_fence_of_a_tiny_submission_does_not_cut_the_next_chunk() {
+        let fill = Planned {
+            label: "f".into(),
+            stages: vec![Stage::Fill {
+                buffer: BufferId(0),
+                offset: 0,
+                bytes: 2048,
+                value: 0,
+            }],
+            live: vec![0],
+            est_s: 2.7e-10,
+        };
+        let (budget, cap) = (0.1, 0.15);
+        let mut hist = History::default();
+        hist.learn(&[fill], &[2.7e-10], &[0.0024]);
+        assert_eq!(first_cut_budget(budget, cap, &hist), 0.025);
+        let small = [one(kernel(5, 1, 2e-5), 1, 2e-5)];
+        hist.learn(&small, &[2e-5], &[0.0024]);
+        assert_eq!(first_cut_budget(budget, cap, &hist), 0.025);
+        // A second one confirms the kernel, with the smaller ratio.
+        hist.learn(&small, &[2e-5], &[0.004]);
+        assert!((hist.worst(&small[0].stages[0]) - 120.0).abs() < 1e-9);
+        assert!((first_cut_budget(budget, cap, &hist) - cap / 120.0).abs() < 1e-12);
+        // A submission that carries weight counts at once.
+        let long = [one(kernel(6, 4, 0.005), 4, 0.02)];
+        hist.learn(&long, &[0.02], &[0.2]);
+        assert!((hist.worst(&long[0].stages[0]) - 10.0).abs() < 1e-9);
     }
 
     #[test]
