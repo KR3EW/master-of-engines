@@ -462,6 +462,7 @@ fn load_vulkan(
             &mut backend,
             args.max_pass_rows as usize,
             args.profile.as_ref().is_some_and(|p| p.chain),
+            args.profile.as_ref().is_some_and(|p| p.one),
         )
         .map_err(|e| format!("first use: {e}"))?;
         if !isolated {
@@ -472,8 +473,15 @@ fn load_vulkan(
         backend.reset_prefill_learning();
     }
     backend.set_submission_limits(args.budget, args.abort_after);
+    if args.profile.as_ref().is_some_and(|p| p.one) {
+        backend.set_decode_one(true).map_err(|e| e.to_string())?;
+    }
     backend.set_draft_shortlist_enabled(shortlist);
     moe_vk::audit::advance();
+    if args.profile.is_some() {
+        plan["startup"]["write_plans"] =
+            serde_json::json!(backend.record_decode().map_err(|e| e.to_string())?);
+    }
     plan["startup"]["round_seconds"] = serde_json::json!(rounds);
     plan["kernels"] = backend.kernel_report();
     if let Some(p) = &args.profile {
@@ -505,6 +513,7 @@ fn warm_up(
     vk: &mut VkBackend,
     max_rows: usize,
     chain: bool,
+    one: bool,
 ) -> Result<(f64, Vec<u32>), moe_vk::Error> {
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
@@ -605,6 +614,17 @@ fn warm_up(
             let copy = conversation + 100;
             for vendor in [false, true] {
                 vk.fork(conversation, copy, None)?;
+                // After both isolated rounds, at the longest prefix.
+                if one && i == 1 && vendor && moe_vk::audit::in_bundled_warmup() {
+                    let toks = warm_tokens(9, 4, vocab);
+                    for n in 1..=4 {
+                        vk.qualify_decode(
+                            &warm_chain(copy, want, &toks[..n], true),
+                            &options,
+                            &draws(want, n, vendor),
+                        )?;
+                    }
+                }
                 write_passes(vk, copy, want, 9, vendor)?;
                 vk.close(copy)?;
                 vk.fork(conversation, copy, None)?;

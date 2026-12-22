@@ -2,20 +2,22 @@
   "draft": 1,
   "chain": true,
   "direct": true,
+  "one": true,
   "prefill": {
     "chunk": 8192,
-    "pair": "h128x",
+    "pair": "h128v",
     "ppair": true,
     "resident": true,
     "next": true,
-    "pmix": false
+    "pmix": false,
+    "pdense_x": true
   },
   "write": {
     "moe_kernel_tuning": 1,
     "name": "radeon-8060s",
     "expert": {
       "1": "t64+dg2",
-      "2": "t64+dg2-live-mix-r3",
+      "2": "t64+dg2-live-mix-weave",
       "4": "t64+dg2-live-mix-r3",
       "8": "t64+dg2"
     },
@@ -143,7 +145,8 @@
       "dattn_tile": "tile",
       "gdp_state": "quad",
       "gdp_input": "joined",
-      "draft_rows": "one"
+      "draft_rows": "one",
+      "draft_panel": "32768"
     }
   }
 }

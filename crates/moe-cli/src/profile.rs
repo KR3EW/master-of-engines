@@ -6,12 +6,17 @@ use moe_vk::{
 };
 use serde::Deserialize;
 pub const KEYS: &str = include_str!("radeon-8060s.keys");
+/// Row capacities of a prompt chunk the sealed inventory was walked for.
+const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub draft: usize,
     pub chain: bool,
     pub direct: bool,
+    /// Fold write passes into the fewest submissions the admission proves.
+    #[serde(default)]
+    pub one: bool,
     prefill: Prompt,
     write: serde_json::Value,
 }
@@ -24,14 +29,18 @@ struct Prompt {
     resident: bool,
     next: bool,
     pmix: bool,
+    #[serde(default)]
+    pdense_x: bool,
 }
 impl Profile {
     fn parse(text: &str) -> Result<Self, String> {
         let v: Self = serde_json::from_str(text).map_err(|e| format!("device profile: {e}"))?;
         let p = &v.prefill;
         if !(1..=3).contains(&v.draft)
-            || !matches!(p.chunk, 4096 | 8192)
-            || !matches!(p.pair.as_str(), "s96" | "h128x")
+            || !CHUNKS.contains(&p.chunk)
+            || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
+            || (matches!(p.pair.as_str(), "h128r" | "h128v") && !p.pdense_x)
+            || (p.pdense_x && !(p.pair != "s96" && p.next && p.ppair && !p.pmix))
             || (p.next && !p.resident)
         {
             return Err("unsupported device profile".into());
@@ -42,7 +51,7 @@ impl Profile {
             .map_err(|e| e.to_string())?
             .write;
         let fast = &v.write["fast"];
-        for opt in ["gdp_state", "gdp_input", "draft_rows"] {
+        for opt in ["gdp_state", "gdp_input", "draft_rows", "draft_panel"] {
             if fast.get(opt).is_none() {
                 allowed["fast"]
                     .as_object_mut()
@@ -58,6 +67,14 @@ impl Profile {
                 .as_object_mut()
                 .ok_or("invalid dense profile")?
                 .retain(|key, _| !key.contains("/m"));
+        }
+        if v.write["expert"]["2"] == "t64+dg2-live-mix-r3" {
+            allowed["expert"]["2"] = "t64+dg2-live-mix-r3".into();
+        }
+        if let Some(panel) = fast.get("draft_panel")
+            && (panel == "16384" || panel == "32768")
+        {
+            allowed["fast"]["draft_panel"] = panel.clone();
         }
         if v.write != allowed || v.chain != fast.get("draft_rows").is_some() {
             return Err("unplanned write settings for the sealed device profile".into());
@@ -77,10 +94,12 @@ impl Profile {
         o.max_conversations = 3;
         let p = &mut o.prefill;
         p.attn_union = Some(UnionOptions::parse("4,256,p64")?);
-        p.pair = Some(if self.prefill.pair == "s96" {
-            Choice::S96
-        } else {
-            Choice::H128x
+        p.pdense_x = self.prefill.pdense_x;
+        p.pair = Some(match self.prefill.pair.as_str() {
+            "s96" => Choice::S96,
+            "h128r" => Choice::H128r,
+            "h128v" => Choice::H128v,
+            _ => Choice::H128x,
         });
         p.pdense = Some("mixed");
         p.pdense_pair = true;
@@ -131,14 +150,15 @@ impl BackendArgs {
         } else {
             profile.prefill.chunk
         });
-        if !matches!(chunk, 4096 | 8192) {
-            return Err("profile chunk must be 4096 or 8192".into());
+        if !CHUNKS.contains(&chunk) {
+            return Err(format!("profile chunk must be one of {CHUNKS:?}"));
         }
         let p = &profile.prefill;
         let supported = match (p.pair.as_str(), chunk) {
             ("s96", 4096) => !p.ppair && !p.resident && !p.next,
             ("h128x", 4096) => !p.pmix && (!p.resident || p.ppair || p.next),
-            ("h128x", 8192) => !p.pmix && p.resident && p.ppair && p.next,
+            ("h128r" | "h128v", _) => p.pdense_x,
+            ("h128x", 8192..) => !p.pmix && p.resident && p.ppair && p.next,
             _ => false,
         };
         if !supported {
@@ -173,6 +193,28 @@ impl BackendArgs {
 mod tests {
     use super::*;
     #[test]
+    fn integrated_prompt_choices() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("radeon-8060s.json")).unwrap();
+        for (pair, expected) in [
+            ("h128x", Choice::H128x),
+            ("h128r", Choice::H128r),
+            ("h128v", Choice::H128v),
+        ] {
+            v["prefill"]["pair"] = pair.into();
+            v["prefill"]["pdense_x"] = true.into();
+            let a = Profile::parse(&v.to_string()).unwrap();
+            let mut opts = VkOptions::default();
+            a.configure(&mut opts).unwrap();
+            assert!(opts.prefill.pdense_x && opts.prefill.pair == Some(expected));
+            v["prefill"]["pdense_x"] = false.into();
+            assert_eq!(Profile::parse(&v.to_string()).is_ok(), pair == "h128x");
+        }
+        v["prefill"]["pdense_x"] = true.into();
+        v["prefill"]["next"] = false.into();
+        assert!(Profile::parse(&v.to_string()).is_err());
+    }
+    #[test]
     fn profile_is_complete() {
         let a = Profile::parse(include_str!("radeon-8060s.json")).unwrap();
         let mut o = VkOptions::default();
@@ -190,6 +232,26 @@ mod tests {
         );
         let mut v: serde_json::Value =
             serde_json::from_str(include_str!("radeon-8060s.json")).unwrap();
+        assert!(a.one);
+        assert!(a.prefill.pdense_x && o.prefill.pair == Some(Choice::H128v));
+        assert_eq!(a.write["expert"]["2"], "t64+dg2-live-mix-weave");
+        assert_eq!(a.write["fast"]["draft_panel"], "32768");
+        let mut plain = v.clone();
+        plain["one"] = false.into();
+        plain["write"]["expert"]["2"] = "t64+dg2-live-mix-r3".into();
+        plain["write"]["fast"]
+            .as_object_mut()
+            .unwrap()
+            .remove("draft_panel");
+        assert!(!Profile::parse(&plain.to_string()).unwrap().one);
+        let mut sized = v.clone();
+        for panel in ["16384", "32768"] {
+            sized["write"]["fast"]["draft_panel"] = panel.into();
+            let p = Profile::parse(&sized.to_string()).unwrap();
+            p.configure(&mut VkOptions::default()).unwrap();
+        }
+        sized["write"]["fast"]["draft_panel"] = "4096".into();
+        assert!(Profile::parse(&sized.to_string()).is_err());
         let mut unplanned = v.clone();
         unplanned["write"]["dense"]["1"] = "tile2".into();
         assert!(Profile::parse(&unplanned.to_string()).is_err());
@@ -217,6 +279,13 @@ mod tests {
     fn defaults_and_context_fallback() {
         let a = parse(&[]).unwrap();
         assert_eq!((a.max_context, a.prefill_chunk), (24576, Some(8192)));
+        for chunk in ["10240", "12288"] {
+            let a = parse(&["--prefill-chunk", chunk]).unwrap();
+            assert_eq!(a.prefill_chunk.unwrap().to_string(), chunk);
+        }
+        assert!(parse(&["--prefill-chunk", "16384"]).is_err());
+        // The attention joins four rows at a time. Chunks that end elsewhere round differently.
+        assert!(CHUNKS.iter().all(|c| c % 4 == 0));
         assert_eq!(
             parse(&["--max-context", "8192"]).unwrap().prefill_chunk,
             Some(4096)
