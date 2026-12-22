@@ -113,7 +113,13 @@ pub fn run(args: &Args) -> Result<String, String> {
         .or_else(|| backend.profile.as_ref().map(|p| p.draft.to_string()))
         .or_else(|| std::env::var("MOE_DRAFT").ok())
         .unwrap_or_else(|| "gate".into());
-    let draft = model::parse_draft(&draft_text)?;
+    let draft = model::parse_draft(&draft_text).map_err(|error| {
+        if args.draft.is_none() && backend.profile.is_none() {
+            format!("MOE_DRAFT: {error}")
+        } else {
+            error
+        }
+    })?;
     moe_vk::audit::start_guarded(
         args.submission_trace.as_deref(),
         backend.profile.as_ref().is_some_and(|p| p.direct),

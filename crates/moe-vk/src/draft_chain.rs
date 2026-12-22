@@ -212,7 +212,7 @@ impl VkBackend {
                 stages.insert(0, Stage::Timestamp { query: base });
                 stages.push(Stage::Timestamp { query: base + 1 });
             }
-            let program = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
+            let program = Program::build_write(gpu, &stages, cost.seconds_per_dispatch)?;
             if program.plan.submissions.len() != 1 || program.plan.longest_estimate() >= 0.099 {
                 program.free(gpu);
                 return Err(Error::Plan("chain exceeds one guarded submission".into()));

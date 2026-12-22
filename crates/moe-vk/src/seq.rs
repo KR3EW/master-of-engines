@@ -336,6 +336,34 @@ impl Program {
     /// Plans the stages against the device budget, creates the control buffer
     /// and records one command buffer per submission.
     pub fn build(gpu: &mut Gpu, stages: &[Stage], seconds_per_dispatch: f64) -> Result<Program> {
+        Self::build_with_budget(
+            gpu,
+            stages,
+            seconds_per_dispatch,
+            gpu.config().budget_s,
+            false,
+        )
+    }
+
+    /// Use the same packing limit for admission and later write recordings.
+    pub(crate) fn build_write(
+        gpu: &mut Gpu,
+        stages: &[Stage],
+        seconds_per_dispatch: f64,
+    ) -> Result<Program> {
+        let priced = crate::audit::active();
+        let budget = gpu.config().budget_s;
+        let budget = if priced { budget.min(0.075) } else { budget };
+        Self::build_with_budget(gpu, stages, seconds_per_dispatch, budget, priced)
+    }
+
+    fn build_with_budget(
+        gpu: &mut Gpu,
+        stages: &[Stage],
+        seconds_per_dispatch: f64,
+        budget: f64,
+        priced: bool,
+    ) -> Result<Program> {
         let guarded: Vec<Stage>;
         let stages = if gpu.config().all_barriers {
             guarded = stages
@@ -352,7 +380,7 @@ impl Program {
         } else {
             stages
         };
-        let plan = plan(stages, gpu.config().budget_s, seconds_per_dispatch)?;
+        let plan = plan(stages, budget, seconds_per_dispatch)?;
         let ctl =
             gpu.create_io_buffer(u64::from(SLOT_WORDS) * 4 * plan.slots.len().max(1) as u64)?;
         let mut subs: Vec<Vec<Cmd>> = Vec::new();
@@ -469,6 +497,13 @@ impl Program {
                 return Err(e);
             }
         };
+        // Half-budget recordings are retained for requests. A lost estimate
+        // must never silently turn a write pass into individual dispatches.
+        if priced && !crate::audit::single() && rec.submissions() != subs.len() {
+            gpu.free_recorded(rec);
+            gpu.destroy_buffer(ctl);
+            return Err(Error::Plan("recording differs from priced plan".into()));
+        }
         Ok(Program {
             plan,
             ctl,

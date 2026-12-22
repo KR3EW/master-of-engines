@@ -564,7 +564,11 @@ impl MtpOp {
                 let mut sources = 1u32;
                 c_pre = dense(gpu, kernels, w.linear, 1, 2, &mut sources, &mut stages)?;
                 stages.push(vec_stage(1, 0, 0));
-                pre.push(Program::build(gpu, &stages, cost.seconds_per_dispatch)?);
+                pre.push(Program::build_write(
+                    gpu,
+                    &stages,
+                    cost.seconds_per_dispatch,
+                )?);
                 lists.push(stages);
             }
             let pre: [Program; 2] = pre
@@ -602,14 +606,14 @@ impl MtpOp {
                 &mut sources,
                 &mut stages,
             )?);
-            let mid = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
+            let mid = Program::build_write(gpu, &stages, cost.seconds_per_dispatch)?;
             lists.push(stages);
             // post
             let mut stages = vec![vec_stage(4, 0, 0)];
             let mut sources = 1u32;
             let c_post = dense(gpu, kernels, w.up, 13, 14, &mut sources, &mut stages)?;
             stages.push(vec_stage(5, 0, 0));
-            let post = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
+            let post = Program::build_write(gpu, &stages, cost.seconds_per_dispatch)?;
             lists.push(stages);
             let attn = AttnOp::new(
                 gpu,

@@ -1376,15 +1376,19 @@ impl<B: Backend> Worker<B> {
     /// Ends the job at `index`. With `keep_state` the conversation stays in the backend for
     /// prefix reuse; without, it is closed (after a failure its state is unknown).
     fn finish(&mut self, index: usize, finish: Finish, keep_state: bool) {
+        if let Finish::Error(ref e) = finish {
+            audit_failure(e);
+        }
+        self.finish_job(index, finish, keep_state);
+    }
+
+    fn finish_job(&mut self, index: usize, finish: Finish, keep_state: bool) {
         let mut job = self.jobs.remove(index);
         self.driver.remove(job.conv);
         self.shared.picks.borrow_mut().remove(&job.conv);
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         self.clock += 1;
-        if let Finish::Error(ref e) = finish {
-            audit_failure(e);
-        }
         let mut keep_state = keep_state && !(auditing() && matches!(finish, Finish::Cancelled));
         {
             let mut guard = self.core.borrow_mut();
@@ -1710,8 +1714,10 @@ impl<B: Backend> Worker<B> {
 
     /// Ends everything; used when the engine stops.
     fn abort_all(&mut self, message: &str) {
+        // Shutdown interrupts the stream, but is not a backend fault. Cleanup
+        // still checks every prefill abort and close operation.
         for index in (0..self.jobs.len()).rev() {
-            self.finish(index, Finish::Error(message.to_owned()), false);
+            self.finish_job(index, Finish::Error(message.to_owned()), false);
         }
         while let Some((request, mut sink, _)) = self.waiting.pop_front() {
             self.queued.fetch_sub(1, Ordering::Relaxed);

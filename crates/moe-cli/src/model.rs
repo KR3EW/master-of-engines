@@ -458,12 +458,15 @@ fn load_vulkan(
         if !isolated {
             backend.set_submission_limits(args.budget * 0.5, args.abort_after);
         }
-        let elapsed = warm_up(
+        let (elapsed, two_rows) = warm_up(
             &mut backend,
             args.max_pass_rows as usize,
             args.profile.as_ref().is_some_and(|p| p.chain),
         )
         .map_err(|e| format!("first use: {e}"))?;
+        if !isolated {
+            plan["startup"]["two_row_submissions"] = serde_json::json!(two_rows);
+        }
         rounds.push(elapsed);
         seconds += elapsed;
         backend.reset_prefill_learning();
@@ -498,7 +501,11 @@ pub fn first_use_limit(abort_after: f64, first_use: Option<f64>) -> Result<f64, 
 /// drivers without long device work; done here, it does not fall into the first request. It
 /// runs under the abort limit the backend has: this function changes no limit. Returns the
 /// seconds it took. Changes no state the engine sees (its conversations are closed again).
-fn warm_up(vk: &mut VkBackend, max_rows: usize, chain: bool) -> Result<f64, moe_vk::Error> {
+fn warm_up(
+    vk: &mut VkBackend,
+    max_rows: usize,
+    chain: bool,
+) -> Result<(f64, Vec<u32>), moe_vk::Error> {
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
 
@@ -523,13 +530,17 @@ fn warm_up(vk: &mut VkBackend, max_rows: usize, chain: bool) -> Result<f64, moe_
             .collect()
     };
     // Write passes of every row stage up to `--max-pass-rows`, then one row alone.
-    let write_passes =
+    let mut two_rows = Vec::new();
+    let mut write_passes =
         |vk: &mut VkBackend, conversation: u64, mut at: usize, seed: u64, vendor: bool| {
             let toks = warm_tokens(seed, 8 + 4 + 3 + 2 + 1 + 1, vocab);
             let mut next = 0;
             for size in [8usize, 4, 3, 2, 1].into_iter().filter(|&n| n <= max_rows) {
                 let rows = warm_chain(conversation, at, &toks[next..next + size], true);
                 vk.forward_draw(&rows, &options, &draws(at, size, vendor))?;
+                if size == 2 {
+                    two_rows.push(vk.last.submissions);
+                }
                 vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
                 at += size;
                 next += size;
@@ -610,7 +621,7 @@ fn warm_up(vk: &mut VkBackend, max_rows: usize, chain: bool) -> Result<f64, moe_
         }
         Ok(())
     })();
-    result.map(|()| started.elapsed().as_secs_f64())
+    result.map(|()| (started.elapsed().as_secs_f64(), two_rows))
 }
 
 /// A chain of rows of one conversation from position `start`.

@@ -68,6 +68,9 @@ impl Profile {
         let tuning = moe_vk::kernel_choice::KernelTuning::from_json(&self.write)
             .map_err(|e| e.to_string())?;
         o.kernels = Some(tuning);
+        // Price the write path separately from prefill. Keep a full bundle
+        // below the byte capacity of the generic request planner.
+        o.cost.weight_bytes_per_s = 26e9;
         // A release cache may be mounted read-only. Do not mix driver-private
         // pipeline blobs with the portable verified modules.
         o.device.pipeline_cache_file = None;

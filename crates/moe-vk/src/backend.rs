@@ -2214,7 +2214,7 @@ impl VkBackend {
         } else {
             None
         };
-        let program = match Program::build(gpu, &stages, cost.seconds_per_dispatch) {
+        let program = match Program::build_write(gpu, &stages, cost.seconds_per_dispatch) {
             Ok(p) => p,
             Err(e) => {
                 for t in owned_tabs {
@@ -3192,7 +3192,7 @@ impl VkBackend {
         } else {
             None
         };
-        let program = match Program::build(gpu, &stages, cost.seconds_per_dispatch) {
+        let program = match Program::build_write(gpu, &stages, cost.seconds_per_dispatch) {
             Ok(p) => p,
             Err(e) => {
                 for t in owned {

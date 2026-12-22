@@ -1308,19 +1308,19 @@ impl Head {
                     }));
                 }
             };
-            let p_logits = Program::build(gpu, &all_stages, cost.seconds_per_dispatch)?;
+            let p_logits = Program::build_write(gpu, &all_stages, cost.seconds_per_dispatch)?;
             let mut full = all_stages.clone();
             full.push(clear.clone());
             full.push(scan(p_floor, log, 1, SRC_SCAN));
             full.push(scan(p_kth, log, 1, SRC_KTH));
             full.push(scan(p_cand, log, 1, SRC_SCAN));
             full.push(resolve(0, 0, 1));
-            let p_full = Program::build(gpu, &full, cost.seconds_per_dispatch)?;
+            let p_full = Program::build_write(gpu, &full, cost.seconds_per_dispatch)?;
             let full_stages = full.clone();
             let mut short = Vec::new();
             list(&mut short);
             short.push(resolve(1, 1, 0));
-            let p_short = Program::build(gpu, &short, cost.seconds_per_dispatch)?;
+            let p_short = Program::build_write(gpu, &short, cost.seconds_per_dispatch)?;
             let short_stages = short.clone();
             let mut dense_pre = Vec::new();
             let mut bound_bytes = 0;
@@ -1357,7 +1357,11 @@ impl Head {
                     stages.push(scan(p_cand, loga, 0, SRC_SCAN));
                     list(&mut stages);
                     stages.push(resolve(1, 0, 1));
-                    Some(Program::build(gpu, &stages, cost.seconds_per_dispatch)?)
+                    Some(Program::build_write(
+                        gpu,
+                        &stages,
+                        cost.seconds_per_dispatch,
+                    )?)
                 }
             };
             Ok(Head {
