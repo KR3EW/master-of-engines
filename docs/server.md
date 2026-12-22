@@ -356,7 +356,7 @@ request. Values in a request always win over defaults.
 | `MOE_API_KEY` | unset | no | If set, every route except `/health` needs `Authorization: Bearer <key>`. Compared in constant time, never logged |
 | `MOE_ALLOW_UNAUTHENTICATED` | `0` | no | `1` allows a bind outside loopback without `MOE_API_KEY`. Reported at start (`unauthenticated_bind`) |
 | `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
-| `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024). `moe serve` takes the number the engine shares its passes between if this is unset: 4, or always 1 with a device profile |
+| `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024). `moe serve` takes the number the engine shares its passes between if this is unset: 4, or `--users` (default 1) with a device profile. Leave it unset there: the memory is planned for `--users` |
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
 | `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
 | `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
