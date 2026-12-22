@@ -649,6 +649,9 @@ pub fn spirv(kernels: &Kernels, glsl: &str) -> Result<Vec<u32>> {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    if let Some(words) = kernels.compiler.record(h, true, glsl) {
+        return Ok(words);
+    }
     if let Some(result) = kernels.compiler.pinned(h, true) {
         return result;
     }

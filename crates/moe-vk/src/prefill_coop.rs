@@ -715,29 +715,7 @@ impl CoopSupport {
     }
 }
 
-fn load_entry() -> Result<ash::Entry> {
-    // SAFETY: loading the system Vulkan loader; its initialisers are trusted.
-    unsafe {
-        if let Ok(path) = std::env::var("MOE_VULKAN_LIB") {
-            return ash::Entry::load_from(path).map_err(|e| Error::Loader(e.to_string()));
-        }
-        let first = ash::Entry::load();
-        if let Ok(e) = first {
-            return Ok(e);
-        }
-        for path in [
-            "/opt/homebrew/lib/libvulkan.dylib",
-            "/usr/local/lib/libvulkan.dylib",
-        ] {
-            if std::path::Path::new(path).exists()
-                && let Ok(e) = ash::Entry::load_from(path)
-            {
-                return Ok(e);
-            }
-        }
-        first.map_err(|e| Error::Loader(e.to_string()))
-    }
-}
+use crate::device::load_entry;
 
 fn vk_err(what: &'static str) -> impl Fn(vk::Result) -> Error {
     move |r| Error::Vk {

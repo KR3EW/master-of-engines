@@ -1,0 +1,226 @@
+//! `moe kernels`: the sources of every kernel the device profile can ask for.
+//!
+//! The kernels are generated at run time from the shapes of the model, the
+//! settings of the profile and the properties of the device. This command goes
+//! through all of it with a driver that computes nothing
+//! ([`moe_vk::null_driver`]) and a checkpoint that consists of headers, and
+//! writes down what was asked for. It needs neither a GPU nor a shader compiler
+//! nor weights. The list of modules in this repository must name exactly these
+//! kernels; a test compares them.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+
+use crate::model::BackendArgs;
+use crate::profile;
+
+/// Names, formats and shapes of the tensors of Mistral 5 Nano, and its parameters.
+const SHAPES: &str = include_str!("nemochonk-nano-shapes.json");
+
+/// Arguments of `moe kernels`.
+#[derive(clap::Args)]
+pub struct Args {
+    /// New directory for the sources (`<module>.glsl`) and `kernels.json`, which names the
+    /// generator keys and the settings of each.
+    #[arg(long)]
+    out: PathBuf,
+    /// Only the settings whose name contains this text (for a quick look; not the full set).
+    #[arg(long)]
+    only: Option<String>,
+}
+
+#[derive(clap::Parser)]
+struct Options {
+    #[command(flatten)]
+    backend: BackendArgs,
+}
+
+struct Kernel {
+    glsl: String,
+    keys: Vec<String>,
+    /// The first settings that asked for it, and how many did.
+    first: String,
+    settings: usize,
+}
+
+/// A directory that goes away with the value.
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn run(args: &Args) -> Result<String, String> {
+    std::fs::create_dir(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+    let dir = Scratch(std::env::temp_dir().join(format!("moe-kernels-{}", std::process::id())));
+    write_headers(&dir.0)?;
+    let mut settings = profile::settings()?;
+    settings.retain(|s| args.only.as_ref().is_none_or(|o| s.0.contains(o)));
+    // Every setting is a backend of its own; the results are merged in the order of the list.
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(BTreeMap::new());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((name, text, context, chunk)) = settings.get(i) else {
+                        break;
+                    };
+                    let file = dir.0.join(format!("profile-{i}.json"));
+                    let result = std::fs::write(&file, text)
+                        .map_err(|e| format!("{}: {e}", file.display()))
+                        .and_then(|()| walk(&dir.0, &file, *context, *chunk))
+                        .map_err(|e| format!("settings {name}: {e}"));
+                    if result.is_err() {
+                        next.store(settings.len(), Ordering::Relaxed);
+                    }
+                    let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+                    done.insert(i, result);
+                }
+            });
+        }
+    });
+    let mut all: BTreeMap<String, Kernel> = BTreeMap::new();
+    let walked = settings.len();
+    for (i, result) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for (source, keys) in result? {
+            let k = all.entry(source.module).or_insert_with(|| Kernel {
+                glsl: source.glsl,
+                keys: Vec::new(),
+                first: settings[i].0.clone(),
+                settings: 0,
+            });
+            k.settings += 1;
+            for key in keys {
+                if !k.keys.contains(&key) {
+                    k.keys.push(key);
+                }
+            }
+        }
+    }
+    let mut list = Vec::new();
+    for (module, k) in &mut all {
+        k.keys.sort();
+        let file = args.out.join(format!("{module}.glsl"));
+        std::fs::write(&file, &k.glsl).map_err(|e| format!("{}: {e}", file.display()))?;
+        list.push(json!({
+            "module": module,
+            "generator_keys": k.keys,
+            "first_settings": k.first,
+            "settings": k.settings,
+        }));
+    }
+    let report = json!({
+        "format": 1,
+        "profile": profile::NAME,
+        "moe_version": env!("CARGO_PKG_VERSION"),
+        "settings": walked,
+        "kernels": list,
+    });
+    let file = args.out.join("kernels.json");
+    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    std::fs::write(&file, text + "\n").map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(format!("{} kernels from {walked} settings", all.len()))
+}
+
+type Recorded = Vec<(moe_vk::compile::KernelSource, Vec<String>)>;
+
+/// Opens the backend for one setting, runs the same warm-up as a server and
+/// reads prompts of every kind of length.
+fn walk(dir: &Path, file: &Path, context: u32, chunk: usize) -> Result<Recorded, String> {
+    use clap::Parser as _;
+    let mut args = Options::try_parse_from([
+        "kernels".as_ref(),
+        "--device-profile".as_ref(),
+        file.as_os_str(),
+        "--max-context".as_ref(),
+        context.to_string().as_ref(),
+        "--prefill-chunk".as_ref(),
+        chunk.to_string().as_ref(),
+        "--max-pass-rows".as_ref(),
+        "32".as_ref(),
+    ])
+    .map_err(|e| e.to_string())?
+    .backend;
+    args.resolve_profile()?;
+    args.kernel_cache = None;
+    args.cache_walk = Some(moe_vk::device::WalkDevice::Named(
+        moe_vk::device::WALK_DEVICES[0].name.to_owned(),
+    ));
+    crate::model::record_kernels(dir, &args, context)
+}
+
+/// Writes the checkpoint: the parameters, and one file of the real size whose
+/// header is complete and whose data is a hole.
+fn write_headers(dir: &Path) -> Result<(), String> {
+    let bad = || "invalid table of shapes".to_owned();
+    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let shapes: Value = serde_json::from_str(SHAPES).map_err(|e| e.to_string())?;
+    let experts = shapes["experts"].as_u64().ok_or_else(bad)?;
+    let mut header = serde_json::Map::new();
+    let mut at = 0u64;
+    for t in shapes["tensors"].as_array().ok_or_else(bad)? {
+        let name = t[0].as_str().ok_or_else(bad)?;
+        let dtype = t[1].as_str().ok_or_else(bad)?;
+        let elements: u64 = t[2]
+            .as_array()
+            .ok_or_else(bad)?
+            .iter()
+            .filter_map(Value::as_u64)
+            .product();
+        let bytes = elements
+            * match dtype {
+                "F32" => 4,
+                "BF16" => 2,
+                "U8" => 1,
+                _ => return Err(bad()),
+            };
+        let layers = match t[3].as_str() {
+            Some(ranges) => numbers(ranges).ok_or_else(bad)?,
+            None => vec![0],
+        };
+        for layer in layers {
+            let name = name.replace('#', &layer.to_string());
+            let copies = if name.contains('*') { experts } else { 1 };
+            for e in 0..copies {
+                header.insert(
+                    name.replace('*', &e.to_string()),
+                    json!({"dtype": dtype, "shape": t[2], "data_offsets": [at, at + bytes]}),
+                );
+                at += bytes;
+            }
+        }
+    }
+    std::fs::create_dir(dir).map_err(io)?;
+    std::fs::write(dir.join("params.json"), shapes["params"].to_string()).map_err(io)?;
+    let mut text = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    // The data of a safetensors file starts at a multiple of eight bytes.
+    text.resize(text.len().next_multiple_of(8), b' ');
+    let mut file = (text.len() as u64).to_le_bytes().to_vec();
+    file.append(&mut text);
+    moe_format::testing::write_header_placeholder(
+        dir.join("consolidated.safetensors"),
+        &file,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// `1,4-6` is 1, 4, 5, 6.
+fn numbers(ranges: &str) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    for r in ranges.split(',') {
+        let (a, b) = r.split_once('-').unwrap_or((r, r));
+        out.extend(a.parse::<u64>().ok()?..=b.parse::<u64>().ok()?);
+    }
+    Some(out)
+}

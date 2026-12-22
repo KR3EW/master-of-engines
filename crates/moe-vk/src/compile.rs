@@ -40,6 +40,15 @@ pub struct CacheMiss {
     pub compiled: bool,
 }
 
+/// A kernel a walk asked for, kept by [`Compiler::record_sources`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelSource {
+    /// File name of its module in a kernel cache.
+    pub module: String,
+    /// The generated GLSL.
+    pub glsl: String,
+}
+
 /// Translates and caches kernels.
 #[derive(Debug)]
 pub struct Compiler {
@@ -53,6 +62,9 @@ pub struct Compiler {
     misses: Vec<CacheMiss>,
     /// A walk over the cache ([`Compiler::set_walk`]).
     walk: bool,
+    /// The sources asked for, instead of translating them. Behind a lock because the
+    /// kernels of the prefill path are translated through a shared reference.
+    recorded: Option<std::sync::Mutex<Vec<KernelSource>>>,
 }
 
 fn fnv1a64(text: &str) -> u64 {
@@ -88,7 +100,48 @@ impl Compiler {
             stats: CompileStats::default(),
             misses: Vec::new(),
             walk: false,
+            recorded: None,
         }
+    }
+
+    /// From now on keeps the source of every kernel that is asked for and
+    /// translates none: each gets a kernel that does nothing. For a walk that
+    /// writes down the sources; never on a device that computes.
+    pub fn record_sources(&mut self) {
+        self.recorded = Some(Default::default());
+    }
+
+    /// What [`Compiler::record_sources`] kept, once per source.
+    pub fn recorded_sources(&self) -> Vec<KernelSource> {
+        self.recorded.as_ref().map_or_else(Vec::new, |r| {
+            r.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        })
+    }
+
+    /// Keeps a source and returns its stand-in: a kernel that does nothing and
+    /// carries the number of the source plus one where SPIR-V names its
+    /// generator, so that the device can tell which source a pipeline has.
+    pub(crate) fn record(&self, hash: u64, coop: bool, glsl: &str) -> Option<Vec<u32>> {
+        let mut list = self
+            .recorded
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let suffix = if coop { ".coop.spv" } else { ".spv" };
+        let module = format!("{hash:016x}{suffix}");
+        let at = list
+            .iter()
+            .position(|s| s.module == module)
+            .unwrap_or_else(|| {
+                list.push(KernelSource {
+                    module,
+                    glsl: glsl.to_owned(),
+                });
+                list.len() - 1
+            });
+        let mut words = crate::device::EMPTY_KERNEL.to_vec();
+        words[2] = at as u32 + 1;
+        Some(words)
     }
 
     /// The kernels the cache directory lacked so far, in the order they were
@@ -153,6 +206,9 @@ impl Compiler {
     /// Returns SPIR-V for a compute shader source.
     pub fn spirv(&mut self, glsl: &str) -> Result<Vec<u32>> {
         let hash = fnv1a64(glsl);
+        if let Some(words) = self.record(hash, false, glsl) {
+            return Ok(words);
+        }
         if let Some(result) = self.pinned(hash, false) {
             self.stats.memory_hits += 1;
             return result;

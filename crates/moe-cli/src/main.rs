@@ -3,6 +3,7 @@
 mod batch;
 mod generate;
 mod inspect;
+mod kernels;
 mod model;
 mod profile;
 mod serve;
@@ -49,6 +50,11 @@ enum Command {
     /// Load a model once and answer a list of prompts with different draft settings, one JSON
     /// line per run (Vulkan backend; for measurements).
     Batch(batch::Args),
+    /// Write the sources of every kernel the device profile can ask for.
+    ///
+    /// Opens no device, starts no compiler and needs no model: for building the kernel cache
+    /// of a release and for checking where its modules come from (docs/device-profile.md).
+    Kernels(kernels::Args),
 }
 
 fn main() -> ExitCode {
@@ -58,6 +64,7 @@ fn main() -> ExitCode {
         Command::Generate(args) => generate::run(args),
         Command::Serve(args) => serve::run(args),
         Command::Batch(args) => batch::run(args),
+        Command::Kernels(args) => kernels::run(args),
     };
     match result {
         Ok(text) => {

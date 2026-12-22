@@ -674,7 +674,10 @@ fn cstr(raw: &[c_char]) -> String {
         .into_owned()
 }
 
-fn load_entry() -> Result<Entry> {
+pub(crate) fn load_entry() -> Result<Entry> {
+    if let Some(entry) = crate::null_driver::entry() {
+        return Ok(entry);
+    }
     // SAFETY: loading the system Vulkan loader; its initialisers are trusted.
     unsafe {
         if let Ok(path) = std::env::var("MOE_VULKAN_LIB") {
@@ -837,6 +840,9 @@ pub struct CacheWalk {
     pub skipped_submissions: u64,
     /// Keys of the kernels this device could not create.
     pub not_created: Vec<String>,
+    /// Number (word 2 of the SPIR-V) and key of every pipeline: connects the
+    /// keys to the sources of [`crate::compile::Compiler::record_sources`].
+    pub(crate) pipelines: Vec<(u32, String)>,
 }
 
 /// An empty compute kernel (`void main() {}`, 64 lanes): stands in, during a
@@ -1236,6 +1242,11 @@ impl Gpu {
             abort_s: abort_bound.apply(cfg.abort_s),
             ..cfg
         };
+        if crate::null_driver::enabled() && cfg.cache_walk.is_none() {
+            return Err(Error::CacheWalk(
+                "the driver in use computes nothing: it only opens devices for a walk".into(),
+            ));
+        }
         let entry = load_entry()?;
         let instance = make_instance_api(&entry, cfg.cooperative)?;
         match Self::open(&instance, &cfg) {
@@ -1292,6 +1303,7 @@ impl Gpu {
                         begun: false,
                         skipped_submissions: 0,
                         not_created: Vec::new(),
+                        pipelines: Vec::new(),
                     }),
                     cfg,
                     abort_bound,
@@ -1824,7 +1836,9 @@ impl Gpu {
             match (bound, mapped) {
                 (Ok(()), Ok(p)) => {
                     let ptr = p.cast::<u8>();
-                    if zero {
+                    // The memory of the driver that computes nothing is zero as it is; to
+                    // write to it would only make the host provide the pages.
+                    if zero && !crate::null_driver::enabled() {
                         // Fresh memory has undefined content; work buffers rely on zeros.
                         std::ptr::write_bytes(ptr, 0, size as usize);
                     }
@@ -1999,10 +2013,18 @@ impl Gpu {
         }
     }
 
+    /// Keeps the number and the key of a pipeline for the report of a walk.
+    fn note_pipeline(&mut self, key: &str, spirv: &[u32]) {
+        if let (Some(walk), Some(number)) = (&mut self.cache_walk, spirv.get(2)) {
+            walk.pipelines.push((*number, key.to_string()));
+        }
+    }
+
     fn create_pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
         if audit::active() && !audit::supported_module(spirv, self.cfg.cooperative) {
             audit::stop(format_args!("unsupported module {key}"))
         }
+        self.note_pipeline(key, spirv);
         // SAFETY: `spirv` is a complete SPIR-V module produced by the kernel
         // compiler; module and create-info live until the calls return.
         let pipe = unsafe {
@@ -2061,6 +2083,7 @@ impl Gpu {
                 )));
             }
         }
+        self.note_pipeline(key, spirv);
         // SAFETY: as in `pipeline`; the chained size structure lives until
         // the call returns, and the extension was enabled at device creation
         // (same condition as `subgroup_size_range`).

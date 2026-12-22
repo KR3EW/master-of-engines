@@ -5,6 +5,7 @@ use moe_vk::{
     prefill::f16::{attn::UnionOptions, pair::Choice},
 };
 use serde::Deserialize;
+use serde_json::Value;
 pub const KEYS: &str = include_str!("radeon-8060s.keys");
 /// Where archives with the listed modules are published, if a version has one.
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
@@ -32,8 +33,167 @@ pub fn open_error(e: moe_vk::Error) -> String {
     )
 }
 
+/// Name of the built-in profile.
+pub const NAME: &str = "radeon-8060s";
+const PRESET: &str = include_str!("radeon-8060s.json");
+
 /// Row capacities of a prompt chunk the sealed inventory was walked for.
 const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
+/// Contexts the profile accepts.
+const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
+
+/// Everything the profile accepts, as name, profile text, context and chunk capacity: what the
+/// list of modules must cover (`moe kernels`). The preset with every context and chunk, and every
+/// alternative of the prompt path and of the write path once; alternatives whose kernels depend on
+/// the context with every context.
+pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
+    let preset: Value = serde_json::from_str(PRESET).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut add =
+        |name: String, v: &Value, contexts: &[u32], chunks: &[usize]| -> Result<(), String> {
+            let text = v.to_string();
+            Profile::parse(&text).map_err(|e| format!("{name}: {e}"))?;
+            for &context in contexts {
+                for chunk in chunks.iter().filter(|c| (**c as u32) < context) {
+                    if (context, *chunk) == (65536, 12288) {
+                        continue; // Refused by the memory plan.
+                    }
+                    out.push((
+                        format!("{name}/c{context}/p{chunk}"),
+                        text.clone(),
+                        context,
+                        *chunk,
+                    ));
+                }
+            }
+            Ok(())
+        };
+    add("preset".into(), &preset, &CONTEXTS, &CHUNKS)?;
+    // The three switches on top of the packed operands: alone and together. The attention kernels
+    // of `attn_merged` depend on the context.
+    for (wide, merged, fold, contexts) in [
+        (true, false, true, &CONTEXTS[..]),
+        (false, true, true, &CONTEXTS[3..4]),
+        (true, true, false, &CONTEXTS[3..4]),
+        (false, false, false, &CONTEXTS[3..4]),
+    ] {
+        let mut v = preset.clone();
+        for (key, on) in [
+            ("pdense_wide", wide),
+            ("attn_merged", merged),
+            ("gdp_fold", fold),
+        ] {
+            v["prefill"][key] = on.into();
+        }
+        let on = |b: bool| if b { '1' } else { '0' };
+        let flags: String = [wide, merged, fold].map(on).iter().collect();
+        add(format!("switches-{flags}"), &v, contexts, &CHUNKS[..1])?;
+    }
+    // Prompt path: pair, packed operands, then ppair, resident, next, pmix. The attention kernels
+    // depend on the context and on the packed operands, not on the other choices.
+    for (pair, x, [ppair, resident, next, pmix], contexts) in [
+        ("h128x", true, [true, true, true, false], &CONTEXTS[3..4]),
+        ("h128r", true, [true, true, true, false], &CONTEXTS[3..4]),
+        ("h128x", false, [true, true, true, false], &CONTEXTS[..]),
+        (
+            "h128x",
+            false,
+            [false, false, false, false],
+            &CONTEXTS[3..4],
+        ),
+        ("h128x", false, [true, false, false, false], &CONTEXTS[3..4]),
+        ("h128x", false, [true, true, false, false], &CONTEXTS[3..4]),
+        ("h128x", false, [false, true, true, false], &CONTEXTS[3..4]),
+        ("s96", false, [false, false, false, false], &CONTEXTS[3..4]),
+        ("s96", false, [false, false, false, true], &CONTEXTS[3..4]),
+    ] {
+        let mut v = preset.clone();
+        let p = &mut v["prefill"];
+        p["pair"] = pair.into();
+        for (key, on) in [
+            ("pdense_x", x),
+            ("ppair", ppair),
+            ("resident", resident),
+            ("next", next),
+            ("pmix", pmix),
+        ] {
+            p[key] = on.into();
+        }
+        if !x {
+            for key in ["pdense_wide", "attn_merged", "gdp_fold"] {
+                p[key] = false.into();
+            }
+        }
+        let on = |b: bool| if b { '1' } else { '0' };
+        let flags: String = [x, ppair, resident, next, pmix].map(on).iter().collect();
+        add(format!("prompt-{pair}-{flags}"), &v, contexts, &CHUNKS[..1])?;
+    }
+    // Write path: the kernels for three rows (as in the preset) or the expert products of two rows,
+    // each in both orders, and the choices that can be left out.
+    let two_rows: Value =
+        serde_json::from_str(include_str!("radeon-8060s.write.json")).map_err(|e| e.to_string())?;
+    let experts = [
+        ("rows3", true),
+        ("rows3", false),
+        ("weave", true),
+        ("weave", false),
+        ("r3", false),
+        ("plain", false),
+    ];
+    for (expert, chains) in experts {
+        for panel in [Some("32768"), Some("16384"), None] {
+            for [state, input, rows] in [
+                [true; 3],
+                [false, true, true],
+                [true, false, false],
+                [false; 3],
+            ] {
+                if panel.is_some() && !rows {
+                    continue; // The panel serves the one-row draft chain only.
+                }
+                let mut v = preset.clone();
+                if expert != "rows3" {
+                    v["write"] = two_rows.clone();
+                }
+                if expert == "plain" {
+                    v["write"]["expert"]["2"] = "t64+dg2-live-mix".into();
+                    v["write"]["expert"]["4"] = "t64+dg2-live-mix".into();
+                    if let Some(forms) = v["write"]["dense_by_form"].as_object_mut() {
+                        forms.retain(|key, _| !key.contains("/m"));
+                    }
+                } else if expert == "r3" {
+                    v["write"]["expert"]["2"] = "t64+dg2-live-mix-r3".into();
+                }
+                if let Some(fast) = v["write"]["fast"].as_object_mut() {
+                    match chains {
+                        true => fast.insert("decode_order".into(), "chains".into()),
+                        false => fast.remove("decode_order"),
+                    };
+                    for (key, on) in [
+                        ("gdp_state", state),
+                        ("gdp_input", input),
+                        ("draft_rows", rows),
+                    ] {
+                        if !on {
+                            fast.remove(key);
+                        }
+                    }
+                    match panel {
+                        Some(n) => fast.insert("draft_panel".into(), n.into()),
+                        None => fast.remove("draft_panel"),
+                    };
+                }
+                v["chain"] = rows.into();
+                let on = |b: bool| if b { '1' } else { '0' };
+                let flags: String = [state, input, rows].map(on).iter().collect();
+                let order = if chains { "chains" } else { "plain" };
+                let name = format!("write-{expert}-{order}-{}-{flags}", panel.unwrap_or("none"));
+                add(name, &v, &[24576], &CHUNKS[..1])?;
+            }
+        }
+    }
+    Ok(out)
+}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -188,8 +348,8 @@ impl BackendArgs {
         let Some(name) = &self.device_profile else {
             return Ok(());
         };
-        let profile = if name == "radeon-8060s" {
-            Profile::parse(include_str!("radeon-8060s.json"))?
+        let profile = if name == NAME {
+            Profile::parse(PRESET)?
         } else {
             Profile::parse(&std::fs::read_to_string(name).map_err(|e| format!("{name}: {e}"))?)?
         };
@@ -205,10 +365,7 @@ impl BackendArgs {
             || self.prefill_gdp_us.is_some()
             || self.prefill_profile
             || self.max_pass_rows < 8
-            || !matches!(
-                self.max_context,
-                8192 | 16384 | 20480 | 24576 | 32768 | 49152 | 65536
-            )
+            || !CONTEXTS.contains(&self.max_context)
             || !self.budget.is_finite()
             || self.max_checkpoints < 8
             || self.gpu_timestamps.is_some()

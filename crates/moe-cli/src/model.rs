@@ -433,6 +433,7 @@ fn load_vulkan(
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
         return Err("device profile exceeds the memory limit".into());
     }
+    opts.record_sources = moe_vk::null_driver::enabled();
     let shortlist = opts.draft_shortlist;
     let start = std::time::Instant::now();
     let mut backend = VkBackend::open_replay(
@@ -459,7 +460,10 @@ fn load_vulkan(
         backend.set_draft_chain(p.chain);
         backend.set_draft_shortlist_in_step(true);
     }
-    for isolated in [true, true, false] {
+    // The first two rounds prove every kernel by itself; to ask for the kernels one is enough.
+    let first = if moe_vk::null_driver::enabled() { 2 } else { 0 };
+    for isolated in &[true, true, false][first..] {
+        let isolated = *isolated;
         moe_vk::audit::advance();
         backend.warm_mode(isolated);
         if !isolated {
@@ -480,7 +484,8 @@ fn load_vulkan(
         backend.reset_prefill_learning();
     }
     backend.set_submission_limits(args.budget, args.abort_after);
-    if args.profile.as_ref().is_some_and(|p| p.one) {
+    // Folding changes the submissions, not the kernels, and needs measured rehearsals.
+    if args.profile.as_ref().is_some_and(|p| p.one) && !moe_vk::null_driver::enabled() {
         backend.set_decode_one(true).map_err(|e| e.to_string())?;
     }
     backend.set_draft_shortlist_enabled(shortlist);
@@ -500,6 +505,150 @@ fn load_vulkan(
     plan["first_use_seconds"] = serde_json::json!(seconds);
     plan["first_use_abort_after_s"] = serde_json::json!(first_use);
     Ok((backend, plan))
+}
+
+/// For `moe kernels`: goes through the start of a server, prompts of every kind of length and
+/// what an engine does with conversations, without computing anything, and returns the sources of
+/// the kernels asked for.
+pub fn record_kernels(
+    dir: &Path,
+    args: &BackendArgs,
+    context: u32,
+) -> Result<Vec<(moe_vk::compile::KernelSource, Vec<String>)>, String> {
+    use moe_core::Backend as _;
+    let (mut vk, _) = load_vulkan(dir, args, context)?;
+    let chunk = args.prefill_chunk.unwrap_or(4096);
+    let longest = context as usize - 32;
+    let mut lengths = vec![1, 21, 31, 32, 33, 516, 1005, 1899, 2047, 2048, 2049, 3000];
+    lengths.extend(
+        [1, 2, 3]
+            .iter()
+            .flat_map(|n| [n * chunk - 1, n * chunk, n * chunk + 1]),
+    );
+    lengths.extend([4095, 4096, 4097, chunk + 516, chunk + 2049]);
+    lengths.extend([longest - 7, longest]);
+    lengths.retain(|n| *n <= longest);
+    for (i, n) in lengths.into_iter().enumerate() {
+        let conversation = 1000 + i as u64;
+        vk.open(conversation)
+            .and_then(|()| read_prompt(&mut vk, conversation, n, chunk))
+            .and_then(|()| vk.close(conversation))
+            .map_err(|e| format!("prompt of {n} tokens: {e}"))?;
+    }
+    // Which kernels this needs does not depend on the context.
+    if context == 24576 {
+        use_conversations(&mut vk, chunk, args.max_pass_rows as usize)
+            .map_err(|e| format!("conversations: {e}"))?;
+    }
+    Ok(vk.recorded_kernels())
+}
+
+fn read_prompt(
+    vk: &mut VkBackend,
+    conversation: u64,
+    n: usize,
+    chunk: usize,
+) -> Result<(), moe_vk::Error> {
+    use moe_core::Backend as _;
+    let tokens = warm_tokens(8, n, vk.desc().vocab);
+    let end = vk.committed_len(conversation).unwrap_or(0) + n as u64;
+    let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
+        conversation,
+        tokens,
+        options: moe_core::PassOptions { mtp_context: true },
+        checkpoints_at: vec![end],
+        outputs: Vec::new(),
+        chunk,
+    })?;
+    while !vk.prefill_step(&mut task)?.done {}
+    Ok(())
+}
+
+/// Passes of few and of many rows from one and from two conversations, with every kind of draw,
+/// at a short and at a long position; drafts, checkpoints, copies and a prompt in the middle.
+fn use_conversations(
+    vk: &mut VkBackend,
+    chunk: usize,
+    max_rows: usize,
+) -> Result<(), moe_vk::Error> {
+    use moe_core::{Backend as _, PassOptions};
+    use moe_vk::head::SampleSpec;
+    let vocab = vk.desc().vocab;
+    let kinds = [
+        None,
+        Some((0.0, 0, 1.0, 0.0)),
+        Some((1.0, 0, 1.0, 0.005)),
+        Some((0.7, 40, 1.0, 0.0)),
+        Some((0.7, 0, 0.9, 0.0)),
+    ];
+    let (a, b) = (1u64, 2u64);
+    vk.open(a)?;
+    vk.open(b)?;
+    for (start, mtp_context) in [(5, true), (2300, true), (chunk + 3, true), (7, false)] {
+        // Room for the passes and prompts of this round.
+        let after = vk.committed_len(a).unwrap_or(0) as usize + start + 5 * max_rows + 3100;
+        if after > vk.max_context() as usize {
+            continue;
+        }
+        for c in [a, b] {
+            read_prompt(vk, c, start, chunk)?;
+        }
+        let options = PassOptions { mtp_context };
+        for n in [1, 2, 3, 4, 7, 8, 13, 32]
+            .into_iter()
+            .filter(|n| *n <= max_rows)
+        {
+            for (k, kind) in kinds.iter().enumerate() {
+                let toks = warm_tokens(n as u64, n, vocab);
+                // Even rounds share the pass between both conversations.
+                let first = if n % 2 == 0 && k % 2 == 0 { n / 2 } else { n };
+                let at = |c| vk.committed_len(c).unwrap_or(0) as usize;
+                let mut rows = warm_chain(a, at(a), &toks[..first], k == 0);
+                let mut second = warm_chain(b, at(b), &toks[first..], k == 0);
+                for r in &mut second {
+                    r.row.parent = r.row.parent.map(|p| p + first as u32);
+                }
+                rows.append(&mut second);
+                let draws: Vec<_> = rows
+                    .iter()
+                    .map(|r| {
+                        kind.map(|(temperature, top_k, top_p, min_p)| SampleSpec {
+                            temperature,
+                            top_k,
+                            top_p,
+                            min_p,
+                            seed: 1,
+                            position: r.row.position + 1,
+                        })
+                    })
+                    .collect();
+                if k == 0 {
+                    vk.forward(&rows, &options)?;
+                } else {
+                    vk.forward_draw(&rows, &options, &draws)?;
+                }
+                vk.commit(&[0])?;
+            }
+        }
+        if mtp_context {
+            for steps in 1..=3 {
+                vk.mtp_draft(a, toks_first(vocab), steps)?;
+            }
+            let checkpoint = vk.checkpoint(a)?;
+            vk.fork(a, 3, Some(&checkpoint))?;
+            read_prompt(vk, 3, 100, chunk)?;
+            read_prompt(vk, a, 70, chunk)?;
+            vk.rollback(a, &checkpoint)?;
+            read_prompt(vk, a, 3001, chunk)?;
+            vk.close(3)?;
+        }
+    }
+    vk.close(a)?;
+    vk.close(b)
+}
+
+fn toks_first(vocab: usize) -> u32 {
+    warm_tokens(3, 1, vocab)[0]
 }
 
 /// One limit from upload to shutdown.

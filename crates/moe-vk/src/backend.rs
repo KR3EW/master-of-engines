@@ -110,6 +110,10 @@ pub struct VkOptions {
     pub device: DeviceConfig,
     /// Directory of the kernel cache (SPIR-V and pipelines).
     pub cache_dir: Option<PathBuf>,
+    /// On a device opened for a walk ([`DeviceConfig::cache_walk`]): keep the
+    /// sources of all kernels and translate none
+    /// ([`VkBackend::recorded_kernels`]). Without effect on other devices.
+    pub record_sources: bool,
     /// Largest context of a conversation (tokens).
     pub max_context: u32,
     /// Largest number of rows of one call of `forward`.
@@ -205,6 +209,7 @@ impl Default for VkOptions {
             load: LoadOptions::default(),
             device: DeviceConfig::default(),
             cache_dir: None,
+            record_sources: false,
             max_context: 8192,
             // Every conversation, every row of a pass and every checkpoint holds one slot of
             // GDP state, and all slots lie in one buffer (at most 4 GiB). With the full model
@@ -834,6 +839,9 @@ impl VkBackend {
             // that walk (see `kernel_cache_walk`): loading may record too.
             gpu.begin_cache_walk()?;
             kernels.compiler.set_walk(true);
+            if opts.record_sources {
+                kernels.compiler.record_sources();
+            }
         }
         // The expert records in the layout the chosen kernels read.
         let mut load = opts.load.clone();
@@ -1289,6 +1297,28 @@ impl VkBackend {
             skipped_submissions: walk.skipped_submissions,
             from_cache: u64::from(self.kernels.compiler.stats.disk_hits),
         })
+    }
+
+    /// The sources of all kernels a walk asked for and the keys their pipelines
+    /// have, if the backend was opened with [`VkOptions::record_sources`].
+    pub fn recorded_kernels(&self) -> Vec<(crate::compile::KernelSource, Vec<String>)> {
+        let mut out: Vec<_> = self
+            .kernels
+            .compiler
+            .recorded_sources()
+            .into_iter()
+            .map(|s| (s, Vec::new()))
+            .collect();
+        for (number, key) in self.gpu.cache_walk().iter().flat_map(|w| &w.pipelines) {
+            if let Some((_, keys)) = (*number as usize)
+                .checked_sub(1)
+                .and_then(|i| out.get_mut(i))
+                && !keys.contains(key)
+            {
+                keys.push(key.clone());
+            }
+        }
+        out
     }
 
     /// What the backend computes with, for reports: the tuning (source,

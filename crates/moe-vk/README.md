@@ -24,6 +24,7 @@ that needs `VK_KHR_cooperative_matrix`.
 | `seq` | planning: stages are cut into chunks and packed into submissions below the time budget; dispatches take their counts from a control buffer |
 | `kernelgen` | GLSL kernels assembled from format decoders, product skeletons and plan parameters; one key per kernel |
 | `cache_list` | the list of modules a device profile may run, and the exact check of a kernel cache against it |
+| `null_driver` | a Vulkan driver that computes nothing, inside the process: `moe kernels` writes down the sources of all kernels with it |
 | `compile`, `kernels` | GLSL to SPIR-V through `glslc` at run time, cached in memory and on disk; pipelines cached by key |
 | `dense`, `expert` | host side of the kernels |
 | `pack`, `expert_ref` | storage layouts and scalar references (re-exported from `moe-twin`) |

@@ -191,7 +191,9 @@ pub fn ensure_deterministic(gpu: &mut Gpu, kernels: &mut Kernels) -> Result<()> 
             return if *ok { Ok(()) } else { Err(refused(&name)) };
         }
     }
-    let d = determinism(gpu, kernels)?;
+    let mut d = determinism(gpu, kernels)?;
+    // With the driver that computes nothing only the kernels were asked for.
+    d.deterministic |= crate::null_driver::enabled();
     *CHECKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((name.clone(), d.deterministic));
     if d.deterministic {
         Ok(())

@@ -1778,7 +1778,11 @@ impl DeviceModel {
         };
         let total = memory.weight_bytes;
         let mut buf = Vec::new();
-        let jobs = std::mem::take(&mut lay.planner.jobs);
+        let mut jobs = std::mem::take(&mut lay.planner.jobs);
+        if crate::null_driver::enabled() {
+            // Nothing computes with the weights: the checkpoint may be headers alone.
+            jobs.clear();
+        }
         // The upload submissions run under the abort limit of the caller,
         // like every other submission: the load changes no limit. An upload
         // submission copies at most the staging size, which is little device
@@ -1824,7 +1828,7 @@ impl DeviceModel {
             }
             return Err(e);
         }
-        report.dense_bytes -= report.embedding_bytes;
+        report.dense_bytes = report.dense_bytes.saturating_sub(report.embedding_bytes);
         report.upload_seconds = up_start.elapsed().as_secs_f64();
         report.arena_buffers = arena.plan().chunk_bytes().len();
         report.seconds = start.elapsed().as_secs_f64();
