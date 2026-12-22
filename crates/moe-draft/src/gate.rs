@@ -207,7 +207,7 @@ impl Default for GateConfig {
 const SECOND_WINDOW: f64 = 16.0;
 
 /// While the second step does not pay, it is still drafted every this many passes.
-const SECOND_PROBE: u32 = 16;
+const SECOND_PROBE: u32 = 32;
 
 /// Whether the draft head takes a second step in a conversation
 /// ([`crate::Policy::OneOrTwo`]). It does as long as the running mean of its surplus is

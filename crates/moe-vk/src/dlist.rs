@@ -123,9 +123,14 @@ impl Panel {
         Ok(())
     }
 }
-// Keep the built-in prefix. The tail continues the mixed frequency ranking
-// over the same project sources (moe-engine/examples/frequent_tokens, --keep
-// 40960), then token merge order. No prompts or continuations are inputs.
+// The first 19,872 rows continue the mixed frequency ranking of the project
+// sources (moe-engine/examples/frequent_tokens, --keep 40960), mostly code.
+// The rest are the most frequent other tokens of German and English chats
+// (OASST2, Apache-2.0), EU documents (CC BY 4.0) and the evaluation corpus
+// (CC0), both languages with the same weight. How to build it again:
+// moe-engine/examples/draft_words.rs; the sources with their hashes:
+// moe-vk/data/draft-words-sources.json. Only the ranking of token numbers is
+// kept. No answers of the model are inputs.
 fn order(n: usize, vocab: u32) -> Result<Vec<u32>> {
     if vocab != 262144 || !PANEL_SIZES.contains(&n) {
         return Err(Error::Plan(

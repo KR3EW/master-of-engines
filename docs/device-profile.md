@@ -22,7 +22,7 @@ time; `"draft": false` in a request keeps it out. `--copy-rows` (or `"copy_rows"
 `copy_rows` in a profile) sets the rows, 0 turns it off. The counters are under
 `copied_chains`.
 
-Three more switches, off by default, with the same output either way:
+Three more switches with the same output either way; the preset has the second:
 
 - `--sure-source` (`"sure_source":true` in a run) leaves out the step of the draft head
   where the text so far names the next token with a learned rate of at least 75 percent.
