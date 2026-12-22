@@ -747,6 +747,9 @@ fn tile_tag(v: DenseVariant, rows: u32) -> String {
     }
 }
 
+#[path = "compact_up.rs"]
+pub mod compact_up;
+
 /// Product with epilogue in a tile variant: 64 lanes per matrix row (the
 /// lane split and tree of [`RowPlan::WIDE`]), `G` matrix rows per workgroup,
 /// unit = one workgroup. The product part is that of
@@ -754,6 +757,10 @@ fn tile_tag(v: DenseVariant, rows: u32) -> String {
 /// is the one of the standard product kernel, run per matrix row of the
 /// workgroup.
 fn prod_tile_glsl(p: &ProdKey, id: &str) -> Result<String> {
+    tile_source(p, id, 64, PROD_TILE_BODY)
+}
+
+fn tile_source(p: &ProdKey, id: &str, lanes: u32, body: &str) -> Result<String> {
     let DenseVariant::Tile {
         shuffle,
         rowvec,
@@ -792,7 +799,7 @@ fn prod_tile_glsl(p: &ProdKey, id: &str) -> Result<String> {
             "product: {g} matrix rows per workgroup (1..=8)"
         )));
     }
-    let mut s = header(64, p.strict, id);
+    let mut s = header(lanes, p.strict, id);
     if shuffle {
         // The extension line must follow the version line.
         s = s.replacen(
@@ -825,7 +832,7 @@ fn prod_tile_glsl(p: &ProdKey, id: &str) -> Result<String> {
         s.push_str(crate::variant3::dense::BFE_DECODER);
     }
     s.push_str(&mathfn::glsl());
-    s.push_str(PROD_TILE_BODY);
+    s.push_str(body);
     s.push_str(PROD_EPILOGUE);
     s.push_str("    }\n}\n");
     Ok(s)
@@ -957,7 +964,7 @@ void main() {
 "#;
 
 /// The decoder of one matrix of a dual product, with its own names.
-fn named_decoder(format: WeightFormat, tag: &str) -> String {
+pub(crate) fn named_decoder(format: WeightFormat, tag: &str) -> String {
     decoder(format)
         .replace("blk", &format!("blk{tag}"))
         .replace("DEC4", &format!("DEC4{tag}"))
@@ -972,7 +979,7 @@ fn named_decoder(format: WeightFormat, tag: &str) -> String {
 
 /// The product loop of one matrix of a dual product: partial sums by slot,
 /// exactly the loop of the product kernel.
-fn dual_loop(tag: &str) -> String {
+pub(crate) fn dual_loop(tag: &str) -> String {
     format!(
         r#"
     for (uint n = 0u; n < R; n++) acc{tag}[n] = 0.0;
@@ -1591,7 +1598,7 @@ void main() {
 
 /// The epilogue of a product kernel: `acc[n]` of matrix row `row` (of the
 /// segment) for the rows `n < m` of the pass.
-const PROD_EPILOGUE: &str = r#"
+pub(crate) const PROD_EPILOGUE: &str = r#"
     uint grow = pc.p[8] + row;
 #if EPI == 1
     if (grow < CONV_CH) {

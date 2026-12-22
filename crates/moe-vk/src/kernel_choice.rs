@@ -37,7 +37,10 @@
 //! ```
 //!
 //! Keys of a kind are row stages or `*` (every stage not named); a missing
-//! kind keeps the standard kernels. `generation` is optional: when present,
+//! kind keeps the standard kernels. An optional object `fast` names kernels
+//! of the write path that keep the bits of the kernel they replace
+//! (`{"router": "group", "attn_chunk": "kloop", "attn_gather": "wide8"}`,
+//! see [`crate::variant8`]). `generation` is optional: when present,
 //! loading fails unless the variants form exactly these generations.
 
 use crate::error::{Error, Result};
@@ -95,6 +98,12 @@ pub struct ExpertKernel {
     /// columns ([`crate::variant2::expert::down_grouped_glsl`], slices of the
     /// variant) instead of the variant's.
     pub down_groups: Option<u32>,
+    /// Specialize T64/DG2 by the number of rows sharing a record.
+    pub live_rows: bool,
+    /// Include the unpadded three-row path in the live specialization.
+    pub live_three: bool,
+    /// Parallelize the latent mix without changing its reduction order.
+    pub wide_mix: bool,
 }
 
 impl ExpertKernel {
@@ -103,6 +112,9 @@ impl ExpertKernel {
         variant: ExpertVariant::STD,
         t64: None,
         down_groups: None,
+        live_rows: false,
+        live_three: false,
+        wide_mix: false,
     };
 
     /// The layout of the expert records the kernels read.
@@ -305,6 +317,9 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
         variant: v,
         t64: None,
         down_groups: None,
+        live_rows: false,
+        live_three: false,
+        wide_mix: false,
     };
     let mut out: Vec<(&'static str, ExpertKernel)> = ExpertVariant::catalogue()
         .into_iter()
@@ -330,12 +345,18 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
                     inputs_in_shared,
                 }),
                 down_groups: None,
+                live_rows: false,
+                live_three: false,
+                wide_mix: false,
             },
         ));
     }
     for (name, dg) in [
         ("t64+dg1", 1),
         ("t64+dg2", 2),
+        ("t64+dg2-live", 2),
+        ("t64+dg2-live-mix", 2),
+        ("t64+dg2-live-mix-r3", 2),
         ("t64+dg4", 4),
         ("t64+dg8", 8),
     ] {
@@ -348,6 +369,9 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
                     inputs_in_shared: false,
                 }),
                 down_groups: Some(dg),
+                live_rows: name.starts_with("t64+dg2-live"),
+                live_three: name.ends_with("-r3"),
+                wide_mix: name.starts_with("t64+dg2-live-mix"),
             },
         ));
     }
@@ -488,6 +512,10 @@ pub struct KernelTuning {
     pub dense_by_form: std::collections::BTreeMap<String, [String; 4]>,
     /// Generations the source declared (checked by [`KernelTuning::check`]).
     pub declared: Option<Generations>,
+    /// Kernels of the write path chosen by name, each with the bits of the
+    /// kernel it replaces (`key -> name`, see [`crate::variant8`]); empty:
+    /// the standard kernels.
+    pub fast: std::collections::BTreeMap<String, String>,
 }
 
 fn four(name: &str) -> [String; 4] {
@@ -533,6 +561,9 @@ impl KernelTuning {
                     },
                 ));
             }
+        }
+        if let Ok(f) = self.fast_choice() {
+            out.extend(f.requires());
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup();
@@ -591,6 +622,7 @@ impl KernelTuning {
             gdp: four("std"),
             dense_by_form: Default::default(),
             declared: None,
+            fast: Default::default(),
         }
     }
 
@@ -635,6 +667,7 @@ impl KernelTuning {
                 dense: STANDARD.into(),
                 gdp: STANDARD.into(),
             }),
+            fast: Default::default(),
         }
     }
 
@@ -671,6 +704,7 @@ impl KernelTuning {
             gdp: four(gdp),
             dense_by_form: Default::default(),
             declared: None,
+            fast: Default::default(),
         }
     }
 
@@ -699,6 +733,7 @@ impl KernelTuning {
                 "dense_by_form",
                 "generation",
                 "source",
+                "fast",
             ]
             .contains(&k.as_str())
             {
@@ -772,6 +807,18 @@ impl KernelTuning {
                 })
             }
         };
+        let mut fast = std::collections::BTreeMap::new();
+        if let Some(f) = obj.get("fast") {
+            let f = f
+                .as_object()
+                .ok_or_else(|| bad("`fast` must be an object".into()))?;
+            for (k, v) in f {
+                let name = v
+                    .as_str()
+                    .ok_or_else(|| bad(format!("`fast.{k}` must be a string")))?;
+                fast.insert(k.clone(), name.to_string());
+            }
+        }
         let t = KernelTuning {
             name: obj
                 .get("name")
@@ -783,6 +830,7 @@ impl KernelTuning {
             gdp: kind("gdp")?,
             dense_by_form,
             declared,
+            fast,
         };
         // Names and classes are checked now; the shape-dependent parts when
         // the model is known.
@@ -832,7 +880,15 @@ impl KernelTuning {
         if let Some(g) = &self.declared {
             out["generation"] = g.to_json();
         }
+        if !self.fast.is_empty() {
+            out["fast"] = json!(self.fast);
+        }
         out
+    }
+
+    /// The kernels of the write path chosen by name ([`KernelTuning::fast`]).
+    pub fn fast_choice(&self) -> Result<crate::variant8::FastChoice> {
+        crate::variant8::FastChoice::from_names(&self.fast)
     }
 
     /// The layout of the expert records the expert kernels read.
@@ -872,6 +928,7 @@ impl KernelTuning {
     /// hidden units, which only matters for the name of the standard
     /// order).
     pub fn check(&self, shape: Option<ExpertShape>) -> Result<Generations> {
+        self.fast_choice()?;
         let hidden = shape.map_or(4096, |s| s.hidden);
         let mut eg: Option<String> = None;
         let mut layouts = std::collections::HashSet::new();

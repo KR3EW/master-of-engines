@@ -13,5 +13,7 @@
 pub mod dense;
 #[path = "variant3_gdp.rs"]
 pub mod gdp;
+pub mod joined_input;
+pub mod quad_state;
 #[path = "variant3_search.rs"]
 pub mod search;

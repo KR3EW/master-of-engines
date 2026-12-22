@@ -590,7 +590,14 @@ impl MoeSublayer {
         )?);
         let slices = variant.slices(es);
         // Weighted sum of the expert outputs and its norm, one dispatch.
-        let mix = if slices > 1 {
+        let mix = if variant.wide_mix && s.latent == 768 && s.top_k == 10 && slices == 32 {
+            crate::choice_expert::live::check_mix(gpu)?;
+            crate::choice_expert::pipeline_of(
+                gpu,
+                kernels,
+                &crate::choice_expert::live::wide_mix(s.eps.to_bits())?,
+            )?
+        } else if slices > 1 {
             crate::choice_expert::pipeline_of(
                 gpu,
                 kernels,

@@ -74,6 +74,12 @@ pub mod variant2;
 pub mod variant3;
 #[path = "variant4_mod.rs"]
 pub mod variant4;
+#[path = "variant5_mod.rs"]
+pub mod variant5;
+#[path = "variant7_mod.rs"]
+pub mod variant7;
+#[path = "variant8_mod.rs"]
+pub mod variant8;
 
 /// Scalar twin of the expert block (see [`moe_twin::expert`]).
 pub use moe_twin::expert as expert_ref;

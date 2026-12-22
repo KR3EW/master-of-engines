@@ -19,6 +19,10 @@ pub struct Kernels {
     /// state step) from their keys instead of the faster kernels with the
     /// same bits (see [`crate::trunk::pipeline`]); for comparisons.
     pub plain_trunk: bool,
+    /// Kernels chosen by name in the kernel tuning, each with the bits of
+    /// the kernel it replaces ([`crate::variant8`]); the default keeps the
+    /// standard kernels.
+    pub fast: crate::variant8::FastChoice,
     ids: HashMap<KernelKey, PipelineId>,
 }
 
@@ -28,6 +32,7 @@ impl Kernels {
         Kernels {
             compiler: Compiler::new(cache_dir),
             plain_trunk: false,
+            fast: crate::variant8::FastChoice::default(),
             ids: HashMap::new(),
         }
     }

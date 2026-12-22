@@ -25,6 +25,11 @@
 use crate::attn::AttnLayout;
 use crate::kernelgen::header;
 
+#[path = "indexer_block.rs"]
+pub mod block;
+#[path = "indexer_stream.rs"]
+pub mod stream;
+
 /// Lanes per workgroup of the indexer kernels. The histogram scan relies on
 /// `LS * 32 == 2048`.
 pub const IDX_LS: u32 = 64;

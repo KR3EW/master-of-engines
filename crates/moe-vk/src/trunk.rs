@@ -33,6 +33,17 @@ pub const ROW_TABLE_BASE: u32 = 0;
 /// the key, as does [`Kernels::plain_trunk`].
 pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &TrunkKey) -> Result<PipelineId> {
     if let TrunkKey::GdpState(k) = key
+        && kernels.fast.gdp_quad
+        && !kernels.plain_trunk
+        && (k.heads, k.key_dim, k.value_dim, k.steps) == (24, 128, 64, 3)
+        && (1..=4).contains(&k.rows)
+    {
+        crate::variant3::quad_state::check(gpu.caps())?;
+        let src = crate::variant3::quad_state::kernel(f32::from_bits(k.eps_bits), k.rows)?;
+        let spirv = kernels.compiler.spirv(&src.glsl)?;
+        return gpu.pipeline(&src.id, &spirv);
+    }
+    if let TrunkKey::GdpState(k) = key
         && !kernels.plain_trunk
         && matches!(k.rows, 2 | 3 | 8)
         && let Ok(src) = crate::variant3::gdp::state_kernel(
@@ -55,6 +66,21 @@ pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &TrunkKey) -> Result<
         // SPIR-V goes into the cache on every device, so a cache filled on a
         // device with less shared memory serves one with more. Best effort.
         let _ = kernels.compiler.spirv(&src.glsl);
+    }
+    // The router with the grouping by all lanes, where a tuning chose it and
+    // the device takes it (the same table, see `crate::variant8`).
+    if let TrunkKey::Router(r) = key
+        && kernels.fast.router_group
+        && !kernels.plain_trunk
+        && gpu.caps().max_work_group_invocations >= crate::variant8::ROUTER_GROUP_LANES
+        && gpu.caps().max_work_group_size[0] >= crate::variant8::ROUTER_GROUP_LANES
+        && crate::variant8::ROUTER_GROUP_REQUIRES
+            .unmet(&gpu.caps().limits())
+            .is_none()
+        && let Some(src) = router_group_kernel(r)
+    {
+        let spirv = kernels.compiler.spirv(&src.glsl)?;
+        return gpu.pipeline(&src.id, &spirv);
     }
     if let Some(src) = (!kernels.plain_trunk)
         .then(|| fast_trunk_kernel(gpu, key))
@@ -103,6 +129,33 @@ pub fn fast_trunk_requires(key: &TrunkKey) -> crate::requires::Requires {
         },
         _ => Requires::NONE,
     }
+}
+
+/// The router with the grouping by all lanes for a router key, with the
+/// slice count the standard router writes for that key.
+pub fn router_group_kernel(
+    r: &crate::trunkgen::RouterKey,
+) -> Option<crate::variant::rig::KernelSrc> {
+    let mut src = crate::variant7::attn::router_group(&crate::variant4::small::SmallShape {
+        d: 0,
+        streams: 0,
+        latent: 0,
+        experts: r.experts,
+        top_k: r.top_k,
+        eps: 0.0,
+    })
+    .ok()?;
+    if r.down_z > 1 {
+        let from = "T.t[tb + 6u] = 1u;";
+        if src.glsl.matches(from).count() != 1 {
+            return None;
+        }
+        src.glsl = src
+            .glsl
+            .replace(from, &format!("T.t[tb + 6u] = {}u;", r.down_z));
+        src.id = format!("{}/z{}", src.id, r.down_z);
+    }
+    Some(src)
 }
 
 /// The faster kernel with the same bits for a key, if there is one.
@@ -551,8 +604,15 @@ pub fn prod_stages_from(
         epilogue: spec.epilogue,
         variant: crate::kernel_choice::product_variant(wanted, m.format, m.plan),
     };
+    let (pk, pipeline) = if let Some((compact, id, glsl)) =
+        crate::trunkgen::compact_up::select(pk, m.rows, ctx.forms)?
+    {
+        let words = kernels.compiler.spirv(&glsl)?;
+        (compact, gpu.pipeline(&id, &words)?)
+    } else {
+        (pk, pipeline(gpu, kernels, &TrunkKey::Prod(pk))?)
+    };
     let key = TrunkKey::Prod(pk);
-    let pipeline = pipeline(gpu, kernels, &key)?;
     let p = ctx.arena.plan().placement(m.placement)?;
     let row_bytes = u64::from(m.format.row_words(m.cols)) * 4;
     if p.unit_bytes != row_bytes || p.units != u64::from(m.rows) {

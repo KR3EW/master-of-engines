@@ -1,0 +1,249 @@
+//! Kernels of the write path that a kernel tuning chooses by name (its
+//! `fast` section): each keeps the bits of the kernel it replaces.
+//!
+//! * `router: group` — the router with the rows side by side and the
+//!   grouping of the chosen experts done by all lanes
+//!   ([`crate::variant7::attn::router_group`]);
+//! * `attn_chunk: kloop` — the attention kernel with the key of a record
+//!   read once per lane instead of once per head ([`attn::chunk_kloop`]);
+//! * `attn_gather: wide<n>` — the copy of the selected records with the
+//!   lanes of a workgroup across one record, `n` records per workgroup
+//!   ([`attn::gather_wide`]).
+//!
+//! What a choice needs from the device is data ([`FastChoice::requires`]);
+//! a kernel the device cannot take keeps its standard form.
+
+use crate::error::{Error, Result};
+use crate::requires::{Requires, ops};
+use std::collections::BTreeMap;
+
+#[path = "variant8_attn.rs"]
+pub mod attn;
+#[path = "variant8_trunk.rs"]
+pub mod trunk;
+
+/// Records per workgroup the wide gather can be asked for.
+pub const GATHER_GROUPS: [u32; 5] = [64, 32, 16, 8, 4];
+
+/// The kernels chosen by name; the default is the standard kernel of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct FastChoice {
+    /// Issue the independent shortcut and GDP products together.
+    pub gdp_joined: bool,
+    /// Register-resident state for the small row stages.
+    pub gdp_quad: bool,
+    /// Use one-row draft kernels inside a requested chain.
+    pub draft_one: bool,
+    /// Router with the grouping by all lanes.
+    pub router_group: bool,
+    /// Attention kernel with the key read once per lane.
+    pub attn_kloop: bool,
+    /// Records per workgroup of the wide gather (`0`: the standard gather).
+    pub attn_gather: u32,
+    /// Address map, with a four-row kernel for small stages where supported.
+    pub dattn_direct: bool,
+    /// Use four-page indexer blocks.
+    pub dattn_block: bool,
+    /// Use the four-output input-projection tile.
+    pub dattn_tile: bool,
+}
+
+/// The names a tuning may give per key.
+pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
+    let mut gather = vec!["std".to_string()];
+    gather.extend(GATHER_GROUPS.iter().map(|g| format!("wide{g}")));
+    vec![
+        ("gdp_input", vec!["std".into(), "joined".into()]),
+        ("gdp_state", vec!["std".into(), "quad".into()]),
+        ("draft_rows", vec!["std".into(), "one".into()]),
+        ("router", vec!["std".into(), "group".into()]),
+        ("attn_chunk", vec!["std".into(), "kloop".into()]),
+        ("attn_gather", gather),
+        ("dattn_direct", vec!["std".into(), "auto".into()]),
+        ("dattn_block", vec!["std".into(), "block".into()]),
+        ("dattn_tile", vec!["std".into(), "tile".into()]),
+    ]
+}
+
+impl FastChoice {
+    /// Reads the choice from the names of a tuning (`key -> name`); unknown
+    /// keys and names are errors.
+    pub fn from_names(names: &BTreeMap<String, String>) -> Result<FastChoice> {
+        let mut c = FastChoice::default();
+        let cat = catalogue();
+        for (k, v) in names {
+            let Some((_, allowed)) = cat.iter().find(|(key, _)| key == k) else {
+                return Err(Error::Plan(format!(
+                    "kernel tuning: unknown fast kernel `{k}`"
+                )));
+            };
+            if !allowed.contains(v) {
+                return Err(Error::Plan(format!(
+                    "kernel tuning: fast kernel `{k}` has no variant `{v}` (one of {})",
+                    allowed.join(", ")
+                )));
+            }
+            match (k.as_str(), v.as_str()) {
+                ("dattn_direct", n) => c.dattn_direct = n == "auto",
+                ("dattn_block", n) => c.dattn_block = n == "block",
+                ("dattn_tile", n) => c.dattn_tile = n == "tile",
+                ("gdp_input", n) => c.gdp_joined = n == "joined",
+                ("gdp_state", n) => c.gdp_quad = n == "quad",
+                ("draft_rows", n) => c.draft_one = n == "one",
+                ("router", n) => c.router_group = n == "group",
+                ("attn_chunk", n) => c.attn_kloop = n == "kloop",
+                ("attn_gather", "std") => c.attn_gather = 0,
+                ("attn_gather", n) => {
+                    c.attn_gather = n.trim_start_matches("wide").parse().unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+        Ok(c)
+    }
+
+    /// The names of this choice (only what differs from the standard).
+    pub fn names(&self) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        for (on, k, v) in [
+            (self.dattn_direct, "dattn_direct", "auto"),
+            (self.dattn_block, "dattn_block", "block"),
+            (self.dattn_tile, "dattn_tile", "tile"),
+        ] {
+            if on {
+                m.insert(k.into(), v.into());
+            }
+        }
+        if self.gdp_joined {
+            m.insert("gdp_input".into(), "joined".into());
+        }
+        if self.gdp_quad {
+            m.insert("gdp_state".into(), "quad".into());
+        }
+        if self.draft_one {
+            m.insert("draft_rows".into(), "one".into());
+        }
+        if self.router_group {
+            m.insert("router".to_string(), "group".to_string());
+        }
+        if self.attn_kloop {
+            m.insert("attn_chunk".to_string(), "kloop".to_string());
+        }
+        if self.attn_gather != 0 {
+            m.insert(
+                "attn_gather".to_string(),
+                format!("wide{}", self.attn_gather),
+            );
+        }
+        m
+    }
+
+    /// What the chosen kernels need from the device, one entry per kernel.
+    /// The attention kernels use no subgroup operation and no workgroup
+    /// memory beyond the standard kernel's.
+    pub fn requires(&self) -> Vec<(String, Requires)> {
+        let mut out = Vec::new();
+        if self.gdp_joined {
+            out.push((
+                "fast GDP input `joined`".into(),
+                crate::variant3::joined_input::NEEDS,
+            ));
+        }
+        if self.gdp_quad {
+            out.push((
+                "fast GDP state `quad`".into(),
+                crate::variant3::quad_state::NEEDS,
+            ));
+        }
+        if self.router_group {
+            out.push(("fast router `group`".to_string(), ROUTER_GROUP_REQUIRES));
+        }
+        out
+    }
+}
+
+/// What the grouping router needs: shuffles that test `gl_SubgroupSize`, the
+/// scores of all rows in workgroup memory.
+pub const ROUTER_GROUP_REQUIRES: Requires = Requires {
+    min_subgroup: 0,
+    subgroup_ops: ops::BASIC | ops::SHUFFLE,
+    shared_bytes: 20 << 10,
+};
+
+/// Lanes of the grouping router's workgroup; a device with a smaller limit
+/// keeps the standard router.
+pub const ROUTER_GROUP_LANES: u32 = 64 * crate::trunk::MAX_STAGE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joined_input_is_opt_in() {
+        let m = BTreeMap::from([("gdp_input".to_string(), "joined".to_string())]);
+        let c = FastChoice::from_names(&m).unwrap();
+        assert_eq!(c.names(), m);
+        assert_eq!(c.requires().len(), 1);
+    }
+
+    #[test]
+    fn register_state_is_opt_in() {
+        let m = BTreeMap::from([("gdp_state".to_string(), "quad".to_string())]);
+        let c = FastChoice::from_names(&m).unwrap();
+        assert_eq!(c.names(), m);
+        assert_eq!(c.requires().len(), 1);
+        assert!(FastChoice::default().names().is_empty());
+    }
+
+    #[test]
+    fn names_round_trip_and_unknown_names_are_refused() {
+        let mut m = BTreeMap::new();
+        m.insert("router".to_string(), "group".to_string());
+        m.insert("attn_chunk".to_string(), "kloop".to_string());
+        m.insert("attn_gather".to_string(), "wide8".to_string());
+        let c = FastChoice::from_names(&m).unwrap();
+        assert_eq!(
+            c,
+            FastChoice {
+                gdp_joined: false,
+                gdp_quad: false,
+                router_group: true,
+                attn_kloop: true,
+                attn_gather: 8,
+                ..Default::default()
+            }
+        );
+        assert_eq!(c.names(), m);
+        for (k, v) in [
+            ("dattn_direct", "auto"),
+            ("dattn_block", "block"),
+            ("dattn_tile", "tile"),
+        ] {
+            m.insert(k.into(), v.into());
+        }
+        assert_eq!(FastChoice::from_names(&m).unwrap().names(), m);
+        assert_eq!(
+            FastChoice::from_names(&BTreeMap::new()).unwrap(),
+            FastChoice::default()
+        );
+        assert!(FastChoice::default().names().is_empty());
+        m.insert("attn_gather".to_string(), "wide7".to_string());
+        assert!(FastChoice::from_names(&m).is_err());
+        let mut u = BTreeMap::new();
+        u.insert("head".to_string(), "std".to_string());
+        assert!(FastChoice::from_names(&u).is_err());
+    }
+
+    #[test]
+    fn the_grouping_router_declares_what_its_source_needs() {
+        let k =
+            crate::variant7::attn::router_group(&crate::variant4::small::SmallShape::NANO).unwrap();
+        let scanned = crate::requires::scan_glsl(&k.glsl);
+        assert_eq!(
+            scanned.subgroup_ops & !ROUTER_GROUP_REQUIRES.subgroup_ops,
+            0,
+            "the source uses operations the declaration does not name"
+        );
+        assert_eq!(scanned.min_subgroup, ROUTER_GROUP_REQUIRES.min_subgroup);
+    }
+}

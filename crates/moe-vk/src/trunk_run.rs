@@ -86,6 +86,8 @@ pub struct Trunk {
     pub info: Vec<SublayerInfo>,
     stage: u32,
     weight_bytes: u64,
+    /// Labels of the dispatches of every planned submission.
+    pub submission_labels: Vec<Vec<String>>,
 }
 
 fn place(plan: &mut ArenaPlan, name: &str, m: &PackedMatrix, rp: RowPlan) -> Result<MatrixRef> {
@@ -106,6 +108,29 @@ impl Trunk {
         model: &TrunkModel,
         opts: &TrunkOptions,
         cost: &CostModel,
+    ) -> Result<Trunk> {
+        Self::build_tuned(
+            gpu,
+            kernels,
+            model,
+            opts,
+            cost,
+            crate::kernel_choice::StageKernels::STANDARD,
+            &[],
+        )
+    }
+
+    /// Like [`Trunk::build`], with the product variants of a kernel tuning
+    /// at this row stage ([`crate::kernel_choice::KernelTuning::stage_kernels`],
+    /// [`crate::kernel_choice::KernelTuning::forms_at`]).
+    pub fn build_tuned(
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        model: &TrunkModel,
+        opts: &TrunkOptions,
+        cost: &CostModel,
+        stage_kernels: crate::kernel_choice::StageKernels,
+        forms: &[(String, crate::variant::dense::DenseVariant)],
     ) -> Result<Trunk> {
         let gdp_layers = model.gdp_layers();
         let shape = match (&model.gdp, gdp_layers) {
@@ -194,6 +219,7 @@ impl Trunk {
         let mut arena = Arena::create(gpu, plan)?;
         let mut owned: Vec<BufferId> = Vec::new();
         let mut pool: Option<GdpStatePool> = None;
+        let mut submission_labels: Vec<Vec<String>> = Vec::new();
         let result =
             (|| -> Result<(Program, CountSources, Vec<SublayerInfo>, BufferId, Params)> {
                 for (placement, m) in &uploads {
@@ -219,8 +245,8 @@ impl Trunk {
                     state: pool.as_ref().map_or(params.buffer, |p| p.buffer),
                     stage: opts.stage,
                     strict: opts.strict,
-                    kernels: crate::kernel_choice::StageKernels::STANDARD,
-                    forms: &[],
+                    kernels: stage_kernels,
+                    forms,
                 };
                 let mut counts = CountSources::new();
                 let mut stages = Vec::new();
@@ -254,6 +280,26 @@ impl Trunk {
                     stages.extend(s);
                 }
                 let program = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
+                // The label of every dispatch per submission, as planned.
+                submission_labels = program
+                    .plan
+                    .submissions
+                    .iter()
+                    .map(|sub| {
+                        sub.iter()
+                            .filter_map(|p| match p {
+                                crate::seq::Planned::Dispatch { stage, .. } => Some(match &stages
+                                    [*stage]
+                                {
+                                    crate::seq::Stage::Work(w) => w.label.clone(),
+                                    crate::seq::Stage::Indirect { work, .. } => work.label.clone(),
+                                    _ => "other".to_string(),
+                                }),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .collect();
                 Ok((program, counts, info, work, params))
             })();
         match result {
@@ -270,6 +316,7 @@ impl Trunk {
                     info,
                     stage: opts.stage,
                     weight_bytes,
+                    submission_labels,
                 })
             }
             Err(e) => {

@@ -44,6 +44,11 @@ use crate::pack::{PackedMatrix, ScaleData};
 use crate::seq::{Program, Stage, Work};
 use std::collections::BTreeMap;
 
+#[path = "attn_direct.rs"]
+pub mod direct;
+#[path = "attn_tile.rs"]
+pub mod tile;
+
 /// Largest number of rows in a pass.
 pub const RMAX: u32 = 8;
 /// Largest number of conversations in a pass.
@@ -955,14 +960,33 @@ pub(crate) fn dense_stages(
     sources: &mut u32,
     stages: &mut Vec<Stage>,
 ) -> Result<Vec<(usize, u32)>> {
-    let key = KernelKey::Dense(DenseKey {
+    let d = DenseKey {
         format: m.format,
         cols: m.cols,
         rows: stage,
         plan,
         strict,
-    });
-    let pipeline = kernels.pipeline(gpu, &key)?;
+    };
+    let (pipeline, id, rows_per_unit, x_groups) = if let Some(tile) = tile::key(d, m.rows)
+        && m.rows == 4608
+        && kernels.fast.dattn_tile
+    {
+        let key = crate::trunkgen::TrunkKey::Prod(tile);
+        (
+            crate::trunk::pipeline(gpu, kernels, &key)?,
+            key.id(),
+            tile.rows_per_unit(),
+            key.x_groups(),
+        )
+    } else {
+        let key = KernelKey::Dense(d);
+        (
+            kernels.pipeline(gpu, &key)?,
+            key.id(),
+            plan.rows_per_unit(),
+            plan.grid_width,
+        )
+    };
     let p = arena.plan().placement(m.placement)?;
     let row_bytes = u64::from(m.format.row_words(m.cols)) * 4;
     if p.unit_bytes != row_bytes || p.units != u64::from(m.rows) {
@@ -976,7 +1000,6 @@ pub(crate) fn dense_stages(
             "dense input base must be a multiple of 4 words".into(),
         ));
     }
-    let rows_per_unit = plan.rows_per_unit();
     let mut out = Vec::new();
     for seg in &p.segments {
         let seg_rows = seg.units as u32;
@@ -993,11 +1016,11 @@ pub(crate) fn dense_stages(
         let source = *sources as usize;
         *sources += 1;
         stages.push(Stage::Work(Work {
-            label: format!("{} rows {}..", key.id(), seg.first_unit),
+            label: format!("{id} rows {}..", seg.first_unit),
             pipeline,
             buffers: [arena.buffer(seg.chunk), x.0, y.0, y.0, y.0],
             pc,
-            x_groups: plan.grid_width,
+            x_groups,
             max_units: n_units,
             seconds_per_unit: cost.seconds(unit_bytes),
             weight_bytes_per_unit: unit_bytes,
@@ -1066,6 +1089,7 @@ pub struct AttnSources {
     src_rows: usize,
     src_pending: usize,
     src_chunks: usize,
+    block_pages: u32,
     src_tiles: Vec<usize>,
     /// Number of sources.
     pub sources: usize,
@@ -1219,6 +1243,29 @@ impl AttnOp {
                 spec.stage
             )));
         }
+        // The gather and the attention kernel a tuning chose by name (the same
+        // bits, see `crate::variant8`).
+        let fast = kernels.fast;
+
+        let direct = stage <= 4
+            && (1..=2).contains(&nbuf)
+            && !l.fp8
+            && s == AttnShape::NANO
+            && l.page == 256
+            && fast.dattn_direct;
+        let quad = direct
+            && stage <= 2
+            && gpu.caps().max_shared_memory_size >= 29696
+            && gpu.caps().max_work_group_invocations >= 256
+            && gpu.caps().max_work_group_size[0] >= 256;
+
+        let (gather_groups, gather_src, chunk_src) = if direct {
+            let (map, chunk) = direct::sources(&l, strict)?;
+            (l.nb(), map, if quad { direct::quad(chunk)? } else { chunk })
+        } else {
+            let (n, g) = crate::variant8::attn::gather_source(&l, strict, fast);
+            (n, g, crate::variant8::attn::chunk_source(&l, strict, fast))
+        };
         {
             let mut pipe = |gpu: &mut Gpu, id: String, src: String| build(gpu, kernels, &id, &src);
             let p_prep = pipe(
@@ -1231,41 +1278,26 @@ impl AttnOp {
                 AttnKernel::Post.id(&l, strict),
                 AttnKernel::Post.glsl(&l, strict),
             )?;
-            let p_gather = pipe(
-                gpu,
-                AttnKernel::Gather.id(&l, strict),
-                AttnKernel::Gather.glsl(&l, strict),
-            )?;
-            let p_chunk = pipe(
-                gpu,
-                AttnKernel::Chunk.id(&l, strict),
-                AttnKernel::Chunk.glsl(&l, strict),
-            )?;
+            let p_gather = pipe(gpu, gather_src.id, gather_src.glsl)?;
+            let p_chunk = pipe(gpu, chunk_src.id, chunk_src.glsl)?;
             let p_sum = pipe(
                 gpu,
                 AttnKernel::Sum.id(&l, strict),
                 AttnKernel::Sum.glsl(&l, strict),
             )?;
-            let p_score = pipe(
-                gpu,
-                IdxKernel::Score.id(&l, strict),
-                IdxKernel::Score.glsl(&l, strict),
-            )?;
-            let p_hist = pipe(
-                gpu,
-                IdxKernel::Hist.id(&l, strict),
-                IdxKernel::Hist.glsl(&l, strict),
-            )?;
-            let p_count = pipe(
-                gpu,
-                IdxKernel::Count.id(&l, strict),
-                IdxKernel::Count.glsl(&l, strict),
-            )?;
-            let p_compact = pipe(
-                gpu,
-                IdxKernel::Compact.id(&l, strict),
-                IdxKernel::Compact.glsl(&l, strict),
-            )?;
+            let (sid, score) =
+                crate::indexer::stream::source(&AttnLayout { stage, ..l }, strict, false);
+            let p_score = pipe(gpu, sid, score)?;
+            let blocked = l.page == 256 && (2..=4).contains(&stage) && fast.dattn_block;
+            let block_pages = if blocked { 4 } else { 1 };
+            let grid_rows = if blocked { stage } else { 1 };
+            let mut select_pipe = |k| {
+                let (id, glsl) = crate::indexer::block::source(k, &l, strict, blocked)?;
+                pipe(gpu, id, glsl)
+            };
+            let p_hist = select_pipe(IdxKernel::Hist)?;
+            let p_count = select_pipe(IdxKernel::Count)?;
+            let p_compact = select_pipe(IdxKernel::Compact)?;
 
             let (act, nw, sc, hist, sel, kvc, part) = (
                 self.act, self.nw, self.sc, self.hist, self.sel, self.kvc, self.part,
@@ -1410,15 +1442,15 @@ impl AttnOp {
                 0.0,
                 src_pending,
             ));
-            let chunk_s = cost.seconds(u64::from(l.page) * 4 * u64::from(stage));
+            let chunk_s = cost.seconds(u64::from(l.page * block_pages) * 4 * u64::from(stage));
             for level in [2u32, 3] {
                 stages.push(work(
                     "idx-hist",
                     p_hist,
                     [sc, hist, tab, tab, tab],
                     pcs(&[(1, level)]),
-                    1,
-                    l.max_pages,
+                    grid_rows,
+                    l.max_pages.div_ceil(block_pages),
                     chunk_s,
                     src_chunks,
                 ));
@@ -1428,8 +1460,8 @@ impl AttnOp {
                 p_count,
                 [sc, hist, tab, tab, tab],
                 pcs(&[]),
-                1,
-                l.max_pages,
+                grid_rows,
+                l.max_pages.div_ceil(block_pages),
                 chunk_s,
                 src_chunks,
             ));
@@ -1438,31 +1470,35 @@ impl AttnOp {
                 p_compact,
                 [sc, hist, tab, sel, sel],
                 pcs(&[]),
-                1,
-                l.max_pages,
+                grid_rows,
+                l.max_pages.div_ceil(block_pages),
                 chunk_s,
                 src_chunks,
             ));
             // 5. Gather, attention.
             let row_bytes = u64::from(s.topk) * u64::from(l.krec()) * 4;
-            for b in 0..nbuf {
+            for b in 0..if direct { 0 } else { nbuf } {
                 stages.push(work(
                     "attn-gather",
                     p_gather,
                     [store.kv_buffer(b), sel, tab, kvc, kvc],
                     pcs(&[(1, b as u32)]),
-                    l.nb(),
+                    gather_groups,
                     stage,
                     cost.seconds(row_bytes),
                     src_rows,
                 ));
             }
             stages.push(work(
-                "attn-gather pending",
+                if direct {
+                    "attn-address"
+                } else {
+                    "attn-gather pending"
+                },
                 p_gather,
                 [store.pending_kv(), sel, tab, kvc, kvc],
                 pcs(&[(1, u32::MAX)]),
-                l.nb(),
+                gather_groups,
                 stage,
                 0.0,
                 src_rows,
@@ -1470,7 +1506,17 @@ impl AttnOp {
             stages.push(work(
                 "attn-chunk",
                 p_chunk,
-                [kvc, act, part, tab, tab],
+                if direct {
+                    [
+                        store.kv_buffer(0),
+                        act,
+                        part,
+                        kvc,
+                        store.kv_buffer(nbuf - 1),
+                    ]
+                } else {
+                    [kvc, act, part, tab, tab]
+                },
                 pcs(&[]),
                 l.nb(),
                 stage,
@@ -1496,6 +1542,7 @@ impl AttnOp {
                     src_rows,
                     src_pending,
                     src_chunks,
+                    block_pages,
                     src_tiles,
                     sources: sources as usize,
                 },
@@ -1715,7 +1762,7 @@ impl AttnOp {
         }
         let mut counts = vec![0u32; src.sources];
         counts[src.src_rows] = live;
-        counts[src.src_chunks] = chunks;
+        counts[src.src_chunks] = chunks.div_ceil(src.block_pages);
         counts[src.src_pending] = if selecting > 0 { live } else { 0 };
         for (source, units) in &src.dense {
             counts[*source] = *units;

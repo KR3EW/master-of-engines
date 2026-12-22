@@ -342,6 +342,15 @@ pub fn expert_sources(
             Down::Std => return Err(Error::Plan("expert down-projection: no kernel".into())),
         },
     };
+    let (up, down_src) = if k.live_rows && (matches!(stage, 2 | 4) || (stage == 3 && k.live_three))
+    {
+        (
+            live::specialize(up, stage)?,
+            live::specialize(down_src, stage)?,
+        )
+    } else {
+        (up, down_src)
+    };
     let stats = (!matches!(down, Down::Std)).then(|| StatsKey { shape, skip }.src());
     Ok(ExpertSources {
         up,
@@ -584,10 +593,50 @@ pub fn pipeline_of(
     variant_pipeline(gpu, kernels, k)
 }
 
+#[path = "expert_live.rs"]
+pub mod live;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn live_rows_preserve_profile_layout_and_order() -> Result<()> {
+        use crate::kernel_choice::{KernelTuning, expert_variant};
+        let shape = ExpertShape {
+            latent: 768,
+            hidden: 4096,
+            top_k: 10,
+        };
+        let tuned = expert_variant("t64+dg2-live")?;
+        let mix_variant = expert_variant("t64+dg2-live-mix")?;
+        assert_eq!(tuned.layout(), mix_variant.layout());
+        assert!(mix_variant.wide_mix && !tuned.wide_mix);
+        let mix = live::wide_mix(1e-5f32.to_bits())?;
+        assert_eq!(
+            crate::requires::scan_shared_bytes(&mix.glsl),
+            Some(live::MIX_SHARED)
+        );
+        for stage in [1, 2, 3, 4, 8] {
+            let profile = KernelTuning::radeon_8060s_g128().expert_at(stage)?;
+            assert_eq!(profile, expert_variant("t64+dg2")?);
+            assert_eq!(profile.layout(), tuned.layout());
+            assert_eq!(profile.order(shape), tuned.order(shape));
+            let src = |k| expert_sources(k, shape, stage, ExpertPlan::DEFAULT, true, true)?.glsl();
+            let a = src(profile)?;
+            let b = src(tuned)?;
+            assert_eq!(a == b, !matches!(stage, 2 | 4));
+            let c = src(expert_variant("t64+dg2-live-mix-r3")?)?;
+            assert_eq!(a == c, !matches!(stage, 2..=4));
+            for i in 0..2 {
+                assert_eq!(
+                    crate::requires::scan_glsl(&a[i]),
+                    crate::requires::scan_glsl(&b[i])
+                );
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn the_slice_mix_differs_from_the_standard_only_in_the_sum() {
         let k = mix_norm_slices_glsl(768, 10, 1e-5f32.to_bits(), 32).unwrap();
