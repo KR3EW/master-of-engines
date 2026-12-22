@@ -532,15 +532,17 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         // 1. Proposals of all sources, merged into one tree per conversation.
         s.cands.clear();
         let mut copying = false;
+        // Rows beyond the equal shares. The number of conversations can have changed since the
+        // chains were planned: no more of them than this pass has.
+        let mut left_over = copy_room(n_active) % n_active;
         for (slot, &ci) in s.active.iter().enumerate() {
             let conv = &mut conversations[ci];
             conv.copied = 0;
             if let Some(copy) = conv.copy.as_mut().filter(|c| !c.chain.is_empty()) {
                 let valid = copy.chain.iter().take_while(|t| **t < vocab).count();
-                // The number of conversations can have changed since the chain was planned.
-                let room = copy_room(n_active);
-                let extra = conv.copy_extra && room % n_active > 0;
-                let share = room / n_active + usize::from(extra);
+                let extra = conv.copy_extra && left_over > 0;
+                left_over -= usize::from(extra);
+                let share = copy_room(n_active) / n_active + usize::from(extra);
                 copy.chain
                     .truncate(if copies { valid.min(share) } else { 0 });
                 if !copy.chain.is_empty() {
