@@ -6,6 +6,32 @@ use moe_vk::{
 };
 use serde::Deserialize;
 pub const KEYS: &str = include_str!("radeon-8060s.keys");
+/// Where archives with the listed modules are published, if a version has one.
+const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
+
+/// Whether an error message is about the kernel cache of a profile.
+pub fn is_cache_error(message: &str) -> bool {
+    message.starts_with("kernel cache: ")
+}
+
+/// The message for an error of opening the backend. For a kernel cache that is
+/// absent or does not match it says what to do.
+pub fn open_error(e: moe_vk::Error) -> String {
+    if !matches!(e, moe_vk::Error::KernelCache(_)) {
+        return e.to_string();
+    }
+    format!(
+        "{e}\n\
+         The device profile runs only the exact modules this version of moe lists; nothing was \
+         sent to the device.\n\
+         Pass the directory with --kernel-cache. If a release has a matching cache, it is the \
+         attachment moe-kernel-cache-radeon-8060s-*.tar.xz at {RELEASES}\n\
+         A cache of another version does not fit, and compiling one yourself gives other bytes \
+         with another glslc. Without a cache run moe without --device-profile (needs glslc). \
+         See docs/device-profile.md."
+    )
+}
+
 /// Row capacities of a prompt chunk the sealed inventory was walked for.
 const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 #[derive(Clone, Debug, Deserialize)]
@@ -250,8 +276,10 @@ mod tests {
             let p = Profile::parse(&sized.to_string()).unwrap();
             p.configure(&mut VkOptions::default()).unwrap();
         }
-        sized["write"]["fast"]["draft_panel"] = "4096".into();
-        assert!(Profile::parse(&sized.to_string()).is_err());
+        for panel in ["4096", "40960"] {
+            sized["write"]["fast"]["draft_panel"] = panel.into();
+            assert!(Profile::parse(&sized.to_string()).is_err(), "{panel}");
+        }
         let mut unplanned = v.clone();
         unplanned["write"]["dense"]["1"] = "tile2".into();
         assert!(Profile::parse(&unplanned.to_string()).is_err());

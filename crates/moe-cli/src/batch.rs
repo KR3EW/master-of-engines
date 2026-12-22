@@ -374,9 +374,9 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut backend_args = args.backend.clone();
     backend_args.resolve_profile()?;
     if args.verify_cache_only {
-        let n = moe_vk::compile::Compiler::new(backend_args.kernel_cache.clone())
+        let n = moe_vk::compile::Compiler::new(backend_args.kernel_cache_dir())
             .pin_replay(crate::profile::KEYS)
-            .map_err(|e| e.to_string())?;
+            .map_err(crate::profile::open_error)?;
         return Ok(format!("profile cache: {n} verified"));
     }
     let mut runs = runs_of(&args.runs, backend_args.profile.as_ref())?;

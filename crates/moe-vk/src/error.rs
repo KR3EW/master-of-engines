@@ -22,6 +22,8 @@ pub enum Error {
     Plan(String),
     /// GLSL to SPIR-V translation failed or no compiler is available.
     Compile(String),
+    /// The kernel cache is not exactly the one a device profile lists.
+    KernelCache(String),
     /// File system error (kernel cache, tuning store).
     Io(String),
     /// Argument out of range.
@@ -50,6 +52,7 @@ impl fmt::Display for Error {
             Error::Missing(m) => write!(f, "device capability missing: {m}"),
             Error::Plan(m) => write!(f, "plan: {m}"),
             Error::Compile(m) => write!(f, "kernel compile: {m}"),
+            Error::KernelCache(m) => write!(f, "kernel cache: {m}"),
             Error::Io(m) => write!(f, "io: {m}"),
             Error::Range(m) => write!(f, "out of range: {m}"),
             Error::SafetyStop { seconds, limit } => write!(

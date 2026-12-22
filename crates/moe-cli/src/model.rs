@@ -192,6 +192,17 @@ pub struct Loaded {
 
 /// The weights of a tier: `None` for the vendor's reading, a recipe otherwise; `bf16` is the
 /// stored reading.
+impl BackendArgs {
+    /// The kernel cache of the command line, else the one of the environment.
+    pub fn kernel_cache_dir(&self) -> Option<PathBuf> {
+        self.kernel_cache.clone().or_else(|| {
+            std::env::var_os("MOE_VK_CACHE_DIR")
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from)
+        })
+    }
+}
+
 fn tier(name: &str) -> Result<(Option<moe_pack::Recipe>, bool), String> {
     match name {
         "exact" => Ok((None, false)),
@@ -253,11 +264,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             classes: Vec::new(),
         }
     };
-    let cache = args.kernel_cache.clone().or_else(|| {
-        std::env::var_os("MOE_VK_CACHE_DIR")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-    });
+    let cache = args.kernel_cache_dir();
     let defaults = moe_vk::prefill::ops::PfCost::default();
     let prefill_cost = moe_vk::prefill::ops::PfCost {
         flops_per_s: args
@@ -437,7 +444,7 @@ fn load_vulkan(
             None
         },
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(crate::profile::open_error)?;
     let rr = &backend.model().report;
     plan["startup"] = serde_json::json!({"open_s":start.elapsed().as_secs_f64(),"model_s":rr.seconds,"expert_reorder_s":rr.expert_reorder_seconds,"upload_s":rr.upload_seconds,"pack_s":rr.pack_cache_seconds});
     let mut seconds = 0.;
@@ -729,11 +736,7 @@ pub fn check_dir(dir: &Path) -> Result<(), String> {
 /// the path.
 pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Loaded, String> {
     check_dir(dir)?;
-    let cache = args.kernel_cache.clone().or_else(|| {
-        std::env::var_os("MOE_VK_CACHE_DIR")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-    });
+    let cache = args.kernel_cache_dir();
     let use_vulkan = match args.backend {
         BackendKind::Reference => false,
         BackendKind::Vulkan => true,
@@ -757,6 +760,9 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
     let (backend, backend_name, context_length, memory_plan) = if use_vulkan {
         let context = context_length.min(args.max_context);
         let (vk, plan) = load_vulkan(dir, args, context).map_err(|e| {
+            if crate::profile::is_cache_error(&e) {
+                return e;
+            }
             format!(
                 "cannot load the model in {} on the Vulkan backend: {e}",
                 dir.display()

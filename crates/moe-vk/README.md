@@ -23,6 +23,7 @@ that needs `VK_KHR_cooperative_matrix`.
 | `arena` | layout plan for buffers below 4 GiB (a tensor may span buffers, cut between whole units), upload modes |
 | `seq` | planning: stages are cut into chunks and packed into submissions below the time budget; dispatches take their counts from a control buffer |
 | `kernelgen` | GLSL kernels assembled from format decoders, product skeletons and plan parameters; one key per kernel |
+| `cache_list` | the list of modules a device profile may run, and the exact check of a kernel cache against it |
 | `compile`, `kernels` | GLSL to SPIR-V through `glslc` at run time, cached in memory and on disk; pipelines cached by key |
 | `dense`, `expert` | host side of the kernels |
 | `pack`, `expert_ref` | storage layouts and scalar references (re-exported from `moe-twin`) |
@@ -54,7 +55,8 @@ that needs `VK_KHR_cooperative_matrix`.
 
 * The server and batch commands enforce at most 0.3 seconds per submission,
   from the first upload through shutdown. No first-use exception is allowed.
-  The device profile pins the verified kernel cache before opening Vulkan.
+  Before opening Vulkan the device profile checks that the kernel cache holds
+  exactly its listed modules (size and SHA-256) and keeps their words.
   Two isolated warm-up rounds precede a half-budget round. Only pipelines
   seen in both isolated rounds may run after them.
 * A submission the driver reports complete although its last command did not

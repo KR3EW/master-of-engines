@@ -70,7 +70,7 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("moe: {error}");
-            if error.contains("kernel compile:") {
+            if error.contains("kernel compile:") || profile::is_cache_error(&error) {
                 ExitCode::from(2)
             } else {
                 ExitCode::FAILURE

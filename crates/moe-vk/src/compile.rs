@@ -64,7 +64,7 @@ fn fnv1a64(text: &str) -> u64 {
     h
 }
 
-fn words(bytes: &[u8]) -> Option<Vec<u32>> {
+pub(crate) fn words(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
         return None;
     }
@@ -123,44 +123,14 @@ impl Compiler {
         self.cache_dir.as_deref()
     }
 
-    /// Validate every module of a recorded replay and keep the verified words.
-    /// A sealed replay never reopens a file or launches a compiler.
-    pub fn pin_replay(&mut self, manifest: &str) -> Result<usize> {
+    /// Checks the cache directory against `list` ([`crate::cache_list`]) and
+    /// keeps the verified words. From then on no file is opened again and no
+    /// compiler is started.
+    pub fn pin_replay(&mut self, list: &str) -> Result<usize> {
         let dir = self
             .cache_dir()
-            .ok_or_else(|| Error::Compile("replay needs --cache-dir".into()))?;
-        let mut pinned = HashMap::new();
-        let mut bad = Vec::new();
-        for line in manifest.lines() {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            let [name, size, stamp] = fields.as_slice() else {
-                return Err(Error::Compile("invalid replay manifest".into()));
-            };
-            let module = std::fs::read(dir.join(name)).ok().and_then(|b| {
-                let hash = b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
-                    (h ^ u64::from(*x)).wrapping_mul(0x0000_0100_0000_01b3)
-                });
-                if size.parse::<usize>().ok() != Some(b.len())
-                    || u64::from_str_radix(stamp, 16).ok() != Some(hash)
-                {
-                    return None;
-                }
-                words(&b).filter(|w| crate::audit::supported_module(w, true))
-            });
-            match module {
-                Some(w) => {
-                    pinned.insert((*name).to_owned(), w);
-                }
-                None => bad.push(*name),
-            }
-        }
-        if !bad.is_empty() || pinned.is_empty() {
-            return Err(Error::Compile(format!(
-                "replay cache: {} missing or invalid: {}",
-                bad.len(),
-                bad.join(", ")
-            )));
-        }
+            .ok_or_else(|| Error::KernelCache("no directory given (--kernel-cache)".into()))?;
+        let pinned = crate::cache_list::verify(dir, list)?;
         let n = pinned.len();
         self.pinned = Some(pinned);
         Ok(n)
