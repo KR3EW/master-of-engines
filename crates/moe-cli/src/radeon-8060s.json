@@ -8,6 +8,7 @@
   "one": true,
   "patient_rehearsal": true,
   "prefill_first": true,
+  "awake": { "awake_us": 1000, "every_us": 4000 },
   "prefill": {
     "chunk": 10240,
     "pair": "h128v",

@@ -103,6 +103,8 @@ pub struct DeviceConfig {
     /// with the bound of the environment ([`MAX_ABORT_ENV`]) the smaller one
     /// holds. `None` (the default): only the environment's.
     pub max_abort_s: Option<f64>,
+    /// Keep the processor awake while the device computes ([`crate::stir`]). `None`: no.
+    pub stir: Option<crate::stir::Stir>,
 }
 
 impl Default for DeviceConfig {
@@ -125,6 +127,7 @@ impl Default for DeviceConfig {
             integer_dot: false,
             cache_walk: None,
             max_abort_s: None,
+            stir: None,
         }
     }
 }
@@ -1211,6 +1214,7 @@ pub struct Gpu {
     ts_pool: Option<(vk::QueryPool, u32)>,
     /// The walk over a kernel cache this device was opened for, if any.
     cache_walk: Option<CacheWalk>,
+    stirrer: Option<crate::stir::Stirrer>,
     /// Upper bound of the abort limit, for every change of it.
     abort_bound: AbortBound,
     /// Counters over everything this device ran.
@@ -1254,6 +1258,13 @@ impl Gpu {
                 "the driver in use computes nothing: it only opens devices for a walk".into(),
             ));
         }
+        let stirrer = match cfg.stir {
+            Some(stir) if cfg.cache_walk.is_none() => {
+                stir.check().map_err(Error::Plan)?;
+                Some(crate::stir::Stirrer::new(stir).map_err(|e| Error::Io(e.to_string()))?)
+            }
+            _ => None,
+        };
         let entry = load_entry()?;
         let instance = make_instance_api(&entry, cfg.cooperative)?;
         match Self::open(&instance, &cfg) {
@@ -1305,6 +1316,7 @@ impl Gpu {
                         .map_or(0x5EED_0001, |d| d.subsec_nanos() ^ d.as_secs() as u32),
                     sets: HashMap::new(),
                     ts_pool: None,
+                    stirrer,
                     cache_walk: cfg.cache_walk.clone().map(|device| CacheWalk {
                         device,
                         begun: false,
@@ -1768,6 +1780,23 @@ impl Gpu {
             ))),
             _ => Ok(()),
         }
+    }
+
+    /// Waits for all of `fences` at most `ns` nanoseconds; meanwhile a core stays awake if
+    /// asked to ([`DeviceConfig::stir`]).
+    ///
+    /// # Safety
+    /// The fences belong to this device and to submissions made before.
+    unsafe fn await_fences(&self, fences: &[vk::Fence], ns: u64) -> ash::prelude::VkResult<()> {
+        if let Some(s) = &self.stirrer {
+            s.work(true);
+        }
+        // SAFETY: passed on from the caller.
+        let r = unsafe { self.device.wait_for_fences(fences, true, ns) };
+        if let Some(s) = &self.stirrer {
+            s.work(false);
+        }
+        r
     }
 
     /// Waits until `need` more bytes fit into the memory of the machine, at most
@@ -2910,7 +2939,7 @@ impl Gpu {
                         .queue_submit(self.queue, &si, *fence)
                         .and_then(|()| {
                             let left = u128::from(limit).saturating_sub(t.elapsed().as_nanos());
-                            self.device.wait_for_fences(&[*fence], true, left as u64)
+                            self.await_fences(&[*fence], left as u64)
                         });
                     (t, t.elapsed().as_nanos(), result)
                 };
@@ -2962,7 +2991,7 @@ impl Gpu {
                         if let Err(e) = self.device.queue_submit(self.queue, &si, *fence) {
                             return Err(self.device_err("queue submit", e));
                         }
-                        if let Err(e) = self.device.wait_for_fences(&[*fence], true, wait_ns) {
+                        if let Err(e) = self.await_fences(&[*fence], wait_ns) {
                             return Err(self.unfinished("wait for fence", e));
                         }
                         let secs = t.elapsed().as_secs_f64();
@@ -2997,7 +3026,7 @@ impl Gpu {
                         }
                     }
                     if !rec.fences.is_empty() {
-                        if let Err(e) = self.device.wait_for_fences(&rec.fences, true, wait_ns) {
+                        if let Err(e) = self.await_fences(&rec.fences, wait_ns) {
                             return Err(self.unfinished("wait for fences", e));
                         }
                         self.device

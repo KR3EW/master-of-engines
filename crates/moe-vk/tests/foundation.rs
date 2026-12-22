@@ -239,6 +239,69 @@ fn the_bound_of_the_abort_limit_holds_against_later_raises() {
     }
 }
 
+/// A core kept awake changes neither results nor limits: the same words, no fault of the
+/// guard, the same stop of a submission that takes too long; and a closed device leaves no
+/// thread behind.
+#[test]
+fn an_awake_core_changes_no_result_and_no_limit() {
+    let config = |max_abort_s| DeviceConfig {
+        max_abort_s,
+        stir: Some(moe_vk::stir::Stir {
+            awake_us: 1000,
+            every_us: 4000,
+        }),
+        ..DeviceConfig::for_test(common::SMALL_SHAPES_MIN_BUFFER_BYTES)
+    };
+    let mut gpu = match Gpu::new(config(None)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP an_awake_core: no usable Vulkan device ({e})");
+            return;
+        }
+    };
+    let fill = |buffer, value| {
+        vec![vec![moe_vk::device::Cmd::Fill {
+            buffer,
+            offset: 0,
+            bytes: 4096,
+            value,
+        }]]
+    };
+    let buffer = gpu.create_buffer(4096).unwrap();
+    for value in 1..=40 {
+        let stats = gpu.run_once(&fill(buffer, value)).unwrap();
+        assert_eq!(stats.submissions, 1);
+        assert_eq!(gpu.read_u32(buffer, 0, 1024).unwrap(), vec![value; 1024]);
+        if value % 10 == 0 {
+            // Longer than the thread waits before it rests: it comes back with the next work.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+    assert_eq!(gpu.guard_faults(), 0);
+    let start = std::time::Instant::now();
+    drop(gpu);
+    assert!(
+        start.elapsed().as_secs_f64() < 5.0,
+        "the thread did not end"
+    );
+
+    let mut gpu = Gpu::new(config(Some(1e-9))).unwrap();
+    let buffer = gpu.create_buffer(4096).unwrap();
+    match gpu.run_once(&fill(buffer, 5)).unwrap_err() {
+        moe_vk::Error::SafetyStop { limit, .. } => assert!(limit <= 1e-9, "{limit}"),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let bad = DeviceConfig {
+        stir: Some(moe_vk::stir::Stir {
+            awake_us: 4000,
+            every_us: 4000,
+        }),
+        ..config(None)
+    };
+    assert!(matches!(Gpu::new(bad), Err(moe_vk::Error::Plan(_))));
+}
+
 #[test]
 fn kernels_are_cached_by_key() {
     let Some((mut gpu, mut kernels)) = common::gpu("kernel cache") else {

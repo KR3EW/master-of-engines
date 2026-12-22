@@ -211,6 +211,11 @@ each thread takes 16 MiB of memory while the model is loaded. Off by default. `s
 memory plan event has `read_wait_s`, the time the load waited for the readers, and `read_bytes`,
 what they had to read.
 
+With `awake`, as in the profile, one core of the processor wakes for `awake_us` microseconds
+every `every_us` while the GPU computes. With an idle processor the
+clocks of memory and fabric fall on this machine, and long prompts depend on them. The thread rests as soon as no request is computed, and no output bit depends on it.
+Leave the entry out to switch it off.
+
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
 workspace and resident panels. At 24576 it requires at least 70.5 GB plus 4 GB of

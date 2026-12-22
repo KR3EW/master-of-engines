@@ -65,6 +65,8 @@ pub mod requires;
 mod router_free;
 pub mod selftest;
 pub mod seq;
+/// Keeps the processor from falling asleep while the device computes.
+pub mod stir;
 pub mod synth;
 pub mod trunk;
 pub mod trunk_run;

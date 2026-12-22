@@ -272,6 +272,9 @@ pub struct Profile {
     /// Make the buffers of the prompt path before the memory of the conversations.
     #[serde(default)]
     prefill_first: bool,
+    /// Wake one core for a moment every few milliseconds while the GPU computes.
+    #[serde(default)]
+    awake: Option<Awake>,
     /// Threads that read the weight files in order ahead of their use; 0: none.
     #[serde(default)]
     load_readers: usize,
@@ -299,6 +302,14 @@ struct Prompt {
     #[serde(default)]
     gdp_fold: bool,
 }
+/// See [`moe_vk::stir::Stir`].
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Awake {
+    awake_us: u32,
+    every_us: u32,
+}
+
 impl Profile {
     /// The draft policy of the profile, by its name.
     pub fn policy(&self) -> String {
@@ -421,6 +432,10 @@ impl Profile {
         o.device.pipeline_cache_file = None;
         o.patient_rehearsal = self.patient_rehearsal;
         o.prefill_first = self.prefill_first;
+        o.device.stir = self.awake.map(|a| moe_vk::stir::Stir {
+            awake_us: a.awake_us,
+            every_us: a.every_us,
+        });
         o.load.readers = self.load_readers.min(MAX_LOAD_READERS);
         o.max_conversations = HELD as u32 + 1;
         // All their pages in one buffer, as large as the memory plan counts them: the write
