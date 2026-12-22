@@ -70,6 +70,8 @@ impl Drop for Point {
 
 #[derive(Default)]
 struct Counters {
+    /// Not 0: a chunk takes a millisecond.
+    slow: AtomicU64,
     prompt_rows: AtomicU64,
     loads: AtomicU64,
     live: Arc<AtomicUsize>,
@@ -85,6 +87,8 @@ struct Rounding {
     capacity: usize,
     /// Tokens of the running prompt that are read.
     read: Option<usize>,
+    /// The last length of it a checkpoint was handed out for.
+    last: Option<usize>,
 }
 
 impl Rounding {
@@ -97,6 +101,7 @@ impl Rounding {
             max_conversations,
             capacity,
             read: None,
+            last: None,
         }
     }
     fn conv(&self, c: u64) -> Result<&Conv, ToyError> {
@@ -212,12 +217,21 @@ impl Backend for Rounding {
         let from = self.read.unwrap_or(0);
         let to = (from + chunk).min(request.tokens.len());
         let reach = base + from..base + to;
-        let checkpoints = request
+        if self.counters.slow.load(Relaxed) > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if from == 0 {
+            self.last = None;
+        }
+        let checkpoints: Vec<_> = request
             .checkpoints_at
             .iter()
             .filter(|&&at| reach.contains(&(at as usize - 1)))
             .map(|&at| (at, self.point(at as usize)))
             .collect();
+        if let Some((at, _)) = checkpoints.last() {
+            self.last = Some(*at as usize);
+        }
         self.counters
             .prompt_rows
             .fetch_add((to - from) as u64, Relaxed);
@@ -234,8 +248,14 @@ impl Backend for Rounding {
         })
     }
     fn prefill_abort(&mut self, task: PrefillTask) -> Result<u64, ToyError> {
-        self.read = None;
-        Ok(self.committed_len(task.conversation()).unwrap_or(0))
+        // What was read up to the last checkpoint stays, as on the device.
+        let c = task.conversation();
+        let running = self.read.take().is_some();
+        if let Some(at) = self.last.take().filter(|_| running) {
+            let read = &task.request().tokens[..at - task.base() as usize];
+            self.convs.get_mut(&c).unwrap().read(read);
+        }
+        Ok(self.committed_len(c).unwrap_or(0))
     }
     fn fork(&mut self, from: u64, to: u64, at: Option<&Point>) -> Result<(), ToyError> {
         let copy = self.conv(from)?.clone();
@@ -925,6 +945,40 @@ fn chats_stay_until_their_place_is_needed() {
     for i in 2..places {
         let (cached, read) = next(&mut chats, i, 3);
         assert_eq!(cached, (read - 1) / 4 * 4, "chat {i}");
+    }
+}
+
+#[test]
+fn a_prompt_that_was_broken_off_goes_on_where_it_was() {
+    let prompt = chat(&text(300, 9_000), 301, 6_000);
+    let want = cold(&prompt);
+    for cut in [1usize, 5, 12, 23, 28] {
+        for parked in [0, 1 << 30] {
+            let s = setup_for(1, 2, Some(exact()), parked, 512);
+            s.counters.slow.store(1, Relaxed);
+            let run = s.engine.generate(Request::new(prompt.clone(), 24)).unwrap();
+            let mut seen = 0;
+            while seen < cut * 512 {
+                match run.recv() {
+                    Some(moe_engine::Event::Prompt { processed, .. }) => seen = processed as usize,
+                    other => panic!("{other:?}"),
+                }
+            }
+            drop(run);
+            // Another request does not wait for the rest of it.
+            let short = chat(&text(310, 40), 311, 5);
+            assert_eq!(s.ask(&short).0, cold(&short));
+            let (tokens, cached, rows) = s.ask(&prompt);
+            println!("cut after {seen}: {cached} used again, {rows} read");
+            assert_eq!(s.engine.stats().prefill_aborts, 1);
+            assert!(cached >= seen, "{cached} of {seen}");
+            assert_eq!(tokens, want, "cut after {seen}");
+            // The next turn is as good as after an unbroken read.
+            let next = turn(&prompt, &tokens, 302, 30);
+            let (tokens, cached, _) = s.ask(&next);
+            assert!(cached + 64 > prompt.len(), "{cached}");
+            assert_eq!(tokens, cold(&next));
+        }
     }
 }
 

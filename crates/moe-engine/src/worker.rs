@@ -819,6 +819,9 @@ struct Job {
     sent: u32,
     /// The prefill of the prompt, while it runs.
     prefill: Option<PrefillTask>,
+    /// Ends of chunks where a long prompt can be resumed if it is broken off. Only the latest
+    /// is kept, and none once the prompt is read.
+    resume: Vec<usize>,
     /// Prompt tokens whose state is computed (committed or inside a running prefill).
     read: usize,
     /// Time from submission to the first token.
@@ -1541,6 +1544,7 @@ impl<B: Backend> Worker<B> {
                         writing_since: None,
                         sent: 0,
                         prefill: None,
+                        resume: Vec::new(),
                         read: reuse,
                         first_token: None,
                     });
@@ -1934,7 +1938,18 @@ impl<B: Backend> Worker<B> {
                 let at = &task.request().checkpoints_at;
                 at.iter().filter(|&&p| p > job.read as u64).count()
             });
-            let room = core.make_checkpoint_room(job.conv, (wanted.len() + pending).max(2));
+            // A long prompt can be resumed at the latest end of a chunk; the one before it stays
+            // until that is there.
+            let long = exact.is_some()
+                && core
+                    .convs
+                    .get(&job.conv)
+                    .is_some_and(|rec| target.saturating_sub(rec.tokens.len()) > 2 * chunk);
+            let resume = if long { 2 } else { 0 };
+            let most = (wanted.len() + pending).max(2) + resume;
+            let room = core
+                .make_checkpoint_room(job.conv, most)
+                .saturating_sub(resume);
             if exact.is_some() {
                 // The most useful ones come first.
                 wanted.truncate(room);
@@ -1949,6 +1964,13 @@ impl<B: Backend> Worker<B> {
                 .ok_or_else(|| format!("conversation {} is not open", job.conv))?;
             let done = rec.tokens.len();
             if job.prefill.is_none() && done < target {
+                job.resume.clear();
+                if long {
+                    let ends = (done + chunk..target).step_by(chunk);
+                    job.resume.extend(ends.filter(|p| !wanted.contains(p)));
+                    wanted.extend(&job.resume);
+                    wanted.sort_unstable();
+                }
                 let checkpoints_at = wanted.into_iter().map(|p| p as u64).collect();
                 let request = PrefillRequest {
                     conversation: job.conv,
@@ -1993,6 +2015,14 @@ impl<B: Backend> Worker<B> {
                     }
                 }
                 settle_checkpoints(rec, step.done);
+                let latest = job
+                    .resume
+                    .iter()
+                    .rfind(|p| !step.done && **p <= read)
+                    .copied();
+                let passed = |p: usize| job.resume.contains(&p) && Some(p) != latest && p <= read;
+                rec.checkpoints.retain(|(p, _)| !passed(*p));
+                rec.ahead.retain(|(p, _)| !passed(*p));
                 if step.done {
                     thin(&mut rec.checkpoints, &rec.pinned, core.share);
                 }

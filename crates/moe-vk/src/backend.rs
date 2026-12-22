@@ -4406,7 +4406,7 @@ impl Backend for VkBackend {
             .as_ref()
             .is_some_and(|s| s.conversation() == task.conversation());
         if task.is_native() && running {
-            return self.abort_native(!crate::audit::enabled());
+            return self.abort_native(true);
         }
         Ok(self.committed_len(task.conversation()).unwrap_or(0))
     }
