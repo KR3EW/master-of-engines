@@ -91,6 +91,9 @@ const DRAFT_SHORTLIST_CAP: usize = 4096;
 /// Marks a row without a GDP slot of its own (inside a prefill chain).
 const NO_SLOT: u32 = u32::MAX;
 
+/// Largest row stage whose hidden states are copied for the host ([`VkBackend`]).
+const HIDDEN_IO_ROWS: u32 = 4;
+
 /// A commit that kept only part of a prefill chain.
 #[derive(Debug)]
 struct Recompute {
@@ -751,6 +754,9 @@ pub struct VkBackend {
     model: DeviceModel,
     regions: Regions,
     work: BufferId,
+    /// Hidden states of a short pass, copied where the host reads fast
+    /// (`host_read` = `lean`; made on first use).
+    hidden_io: Option<BufferId>,
     params: Params,
     tokens_base: u32,
     final_base: u32,
@@ -1211,6 +1217,7 @@ impl VkBackend {
             model,
             regions,
             work,
+            hidden_io: None,
             params,
             tokens_base,
             final_base,
@@ -1663,6 +1670,13 @@ impl VkBackend {
 
     fn build_program(&mut self, stage: u32, trace: bool) -> Result<PassProgram> {
         self.ensure_head(stage)?;
+        if self.kernels.fast.host_lean && self.hidden_io.is_none() {
+            let words = u64::from(HIDDEN_IO_ROWS) * self.model.desc.dim as u64;
+            self.hidden_io = Some(self.gpu.create_io_buffer(words * 4)?);
+        }
+        let hidden_io = self
+            .hidden_io
+            .filter(|_| self.kernels.fast.host_lean && stage <= HIDDEN_IO_ROWS && !trace);
         let VkBackend {
             gpu,
             kernels,
@@ -2318,6 +2332,16 @@ impl VkBackend {
                 done.0, done.1, done.2
             );
         }
+        // Behind everything else, inside the last fence; the copy brings its barrier.
+        if let Some(dst) = hidden_io {
+            stages.push(Stage::Copy {
+                src: *work,
+                src_offset: u64::from(regions.hidden) * 4,
+                dst,
+                dst_offset: 0,
+                bytes: u64::from(stage) * model.desc.dim as u64 * 4,
+            });
+        }
         let trace_buf = if trace && trace_words > 0 {
             Some(gpu.create_buffer(u64::from(trace_words) * 4)?)
         } else {
@@ -2591,18 +2615,19 @@ impl VkBackend {
         let _ = selecting;
         // Results the interface asks for: the hidden states.
         let mut hidden = Vec::with_capacity(rows.len());
+        let lean = self.kernels.fast.host_lean;
+        let (from, base) = match self.hidden_io {
+            Some(io) if lean && stage <= HIDDEN_IO_ROWS && !trace => (io, 0),
+            _ => (self.work, u64::from(self.regions.hidden)),
+        };
         for r in 0..rows.len() {
-            hidden.push(self.gpu.read_f32(
-                self.work,
-                u64::from(self.regions.hidden) + (r * d) as u64,
-                d,
-            )?);
+            hidden.push(self.gpu.read_f32(from, base + (r * d) as u64, d)?);
         }
         counters.host_read_bytes += (rows.len() * d * 4) as u64;
         // Counters (and traces) from what the kernels left on the device.
         let tracing = self.trace.is_some();
         if let Some(eb) = &self.eb
-            && (self.opts.device_counters || tracing)
+            && ((self.opts.device_counters && !lean) || tracing)
         {
             for m in &self.moe {
                 let rb = m.readback(&self.gpu, eb, live, tracing)?;
@@ -2623,7 +2648,11 @@ impl VkBackend {
                 }
             }
         }
-        for a in self.attn.iter().filter(|_| self.opts.device_counters) {
+        for a in self
+            .attn
+            .iter()
+            .filter(|_| self.opts.device_counters && !lean)
+        {
             let keys = a.op.keys_scored(&self.gpu)?;
             counters.host_read_bytes += 4;
             counters.indexer_bytes += keys * u64::from(a.store.shape().idx_row_words()) * 4;

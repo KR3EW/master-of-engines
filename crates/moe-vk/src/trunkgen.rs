@@ -752,6 +752,8 @@ fn tile_tag(v: DenseVariant, rows: u32) -> String {
 pub mod compact_up;
 #[path = "narrow_out.rs"]
 pub mod narrow_out;
+#[path = "wave_tile.rs"]
+pub mod wave_tile;
 
 /// Product with epilogue in a tile variant: 64 lanes per matrix row (the
 /// lane split and tree of [`RowPlan::WIDE`]), `G` matrix rows per workgroup,
@@ -849,6 +851,9 @@ fn tile_source(p: &ProdKey, id: &str, lanes: u32, body: &str) -> Result<String> 
         return Err(Error::Plan(
             "product: tile variants keep the lane split of the wide plan (64 lanes per row)".into(),
         ));
+    }
+    if wave_tile::is_wave(p.variant) {
+        return wave_tile::source(p, id, lanes);
     }
     let g = p.variant.rows_per_group(p.rows);
     if !(1..=8).contains(&g) {
