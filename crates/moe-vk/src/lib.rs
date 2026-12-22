@@ -28,6 +28,8 @@ pub mod acceptance;
 pub mod arena;
 pub mod attn;
 pub mod attn_selftest;
+/// Strict server submission audit.
+pub mod audit;
 pub mod backend;
 pub mod choice_expert;
 pub mod compile;

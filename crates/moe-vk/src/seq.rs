@@ -462,7 +462,7 @@ impl Program {
                 capacity[w.count_source] = capacity[w.count_source].max(w.max_units);
             }
         }
-        let rec = match gpu.record(&subs) {
+        let rec = match gpu.timed_record(&subs, &plan.est_seconds) {
             Ok(r) => r,
             Err(e) => {
                 gpu.destroy_buffer(ctl);

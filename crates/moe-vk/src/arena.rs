@@ -235,7 +235,7 @@ impl Arena {
             buffers,
             staging: None,
             scratch: None,
-            staging_bytes: 64 << 20,
+            staging_bytes: 4 << 20,
             touch_bytes_per_s: 20e9,
         })
     }

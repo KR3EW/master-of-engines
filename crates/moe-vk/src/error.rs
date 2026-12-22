@@ -86,8 +86,13 @@ impl From<moe_twin::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn vk_err(what: &'static str) -> impl Fn(ash::vk::Result) -> Error {
-    move |code| Error::Vk {
-        what,
-        code: format!("{code:?}"),
+    move |code| {
+        if crate::audit::active() {
+            crate::audit::stop(format_args!("{what}: {code:?}"))
+        }
+        Error::Vk {
+            what,
+            code: format!("{code:?}"),
+        }
     }
 }

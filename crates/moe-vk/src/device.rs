@@ -4,6 +4,7 @@
 //! Only core Vulkan 1.2 is used (SPIR-V is built for Vulkan 1.1), so the same
 //! code runs on RADV, on software Vulkan (lavapipe) and on MoltenVK.
 
+use crate::audit;
 use crate::counters::{Counters, PassStats};
 use crate::error::{Error, Result, vk_err};
 use ash::{Device, Entry, Instance, vk};
@@ -1038,6 +1039,8 @@ pub enum Cmd {
 /// A sequence of submissions recorded once and replayed any number of times.
 #[derive(Debug)]
 pub struct Recorded {
+    details: Vec<(&'static str, u64, i64)>,
+    used: Vec<u32>,
     cbs: Vec<vk::CommandBuffer>,
     fences: Vec<vk::Fence>,
     dispatches: Vec<u32>,
@@ -1095,6 +1098,7 @@ pub struct Gpu {
     pipes: Vec<vk::Pipeline>,
     pipe_keys: HashMap<String, PipelineId>,
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
+    admitted: std::collections::BTreeMap<u32, u8>,
     check_barriers: bool,
     /// Shared buffer of the guard words (created with the first guarded
     /// sequence), the number of guarded submissions so far, and the start
@@ -1189,6 +1193,7 @@ impl Gpu {
                     pipes: Vec::new(),
                     pipe_keys: HashMap::new(),
                     pipe_access: Vec::new(),
+                    admitted: Default::default(),
                     check_barriers: crate::hazard::enabled(),
                     guard: None,
                     guard_count: 0,
@@ -1362,11 +1367,18 @@ impl Gpu {
                 .iter()
                 .any(|e| cstr(&e.extension_name) == "VK_KHR_cooperative_matrix");
             let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut q2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12);
+            let mut coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            let mut q2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut q12)
+                .push_next(&mut coop);
             // SAFETY: plain query on a live instance and physical device.
             unsafe { instance.get_physical_device_features2(pd, &mut q2) };
             let f16 = q12.shader_float16 == vk::TRUE;
-            if !has_coop || !f16 {
+            if !has_coop
+                || !f16
+                || coop.cooperative_matrix != vk::TRUE
+                || q12.vulkan_memory_model != vk::TRUE
+            {
                 return Err(Error::Missing(format!(
                     "cooperative matrices with FP16 are not available on this device (extension {has_coop}, shaderFloat16 {f16})"
                 )));
@@ -1375,7 +1387,9 @@ impl Gpu {
         }
         let mut coop_feature =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
-        let mut f12_feature = vk::PhysicalDeviceVulkan12Features::default().shader_float16(true);
+        let mut f12_feature = vk::PhysicalDeviceVulkan12Features::default()
+            .vulkan_memory_model(true)
+            .shader_float16(true);
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qfi)
@@ -1455,6 +1469,7 @@ impl Gpu {
                     None,
                 ) {
                     Ok(c) => c,
+                    Err(e) if audit::active() => audit::stop(e),
                     // Stale or foreign cache data: start empty.
                     Err(_) => device
                         .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
@@ -1653,6 +1668,11 @@ impl Gpu {
                         .memory_type_index(t),
                     None,
                 );
+                if audit::active()
+                    && let Err(e) = mem
+                {
+                    audit::stop(e)
+                }
             }
             if mem.is_err() && req.memory_type_bits & (1 << self.mem_type) != 0 {
                 mem = self.device.allocate_memory(
@@ -1661,6 +1681,11 @@ impl Gpu {
                         .memory_type_index(self.mem_type),
                     None,
                 );
+                if audit::active()
+                    && let Err(e) = mem
+                {
+                    audit::stop(e)
+                }
             }
             if let (Err(_), Some(fb)) = (&mem, self.fallback_type)
                 && req.memory_type_bits & (1 << fb) != 0
@@ -1671,6 +1696,11 @@ impl Gpu {
                         .memory_type_index(fb),
                     None,
                 );
+                if audit::active()
+                    && let Err(e) = mem
+                {
+                    audit::stop(e)
+                }
                 if mem.is_ok() {
                     self.fallbacks += 1;
                 }
@@ -1683,6 +1713,11 @@ impl Gpu {
                 }
             };
             let bound = self.device.bind_buffer_memory(buf, mem, 0);
+            if audit::active()
+                && let Err(e) = bound
+            {
+                audit::stop(e)
+            }
             let mapped =
                 self.device
                     .map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty());
@@ -1725,8 +1760,11 @@ impl Gpu {
         // could still reference the sets or the buffer.
         unsafe {
             for k in stale {
-                if let Some(set) = self.sets.remove(&k) {
-                    let _ = self.device.free_descriptor_sets(self.dpool, &[set]);
+                if let Some(set) = self.sets.remove(&k)
+                    && let Err(e) = self.device.free_descriptor_sets(self.dpool, &[set])
+                    && audit::active()
+                {
+                    audit::stop(e)
                 }
             }
             if let Some(vb) = self.bufs.get_mut(b.0 as usize).and_then(Option::take) {
@@ -1855,6 +1893,9 @@ impl Gpu {
     }
 
     fn create_pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
+        if audit::active() && !audit::supported_module(spirv, self.cfg.cooperative) {
+            audit::stop(format_args!("unsupported module {key}"))
+        }
         // SAFETY: `spirv` is a complete SPIR-V module produced by the kernel
         // compiler; module and create-info live until the calls return.
         let pipe = unsafe {
@@ -1884,7 +1925,9 @@ impl Gpu {
     /// for compute), if the device offers it: `(min, max)`.
     pub fn subgroup_size_range(&self) -> Option<(u32, u32)> {
         // SAFETY: read-only query on the physical device of this value.
-        let exts = unsafe { self.instance.enumerate_device_extension_properties(self.pd) }.ok()?;
+        let exts = unsafe { self.instance.enumerate_device_extension_properties(self.pd) }
+            .map_err(vk_err("subgroup extensions"))
+            .ok()?;
         size_control_support(&self.instance, self.pd, &exts)
     }
 
@@ -1899,6 +1942,9 @@ impl Gpu {
     ) -> Result<PipelineId> {
         if let Some(id) = self.pipe_keys.get(key) {
             return Ok(*id);
+        }
+        if audit::active() && !audit::supported_module(spirv, self.cfg.cooperative) {
+            audit::stop(format_args!("unsupported module {key}"))
         }
         match self.subgroup_size_range() {
             Some((lo, hi)) if (lo..=hi).contains(&size) && size.is_power_of_two() => {}
@@ -1969,7 +2015,6 @@ impl Gpu {
         self.ts_pool = Some((pool, count));
         Ok(())
     }
-
     /// Nanoseconds per timestamp tick.
     pub fn timestamp_period_ns(&self) -> f64 {
         // SAFETY: query of a property of our physical device.
@@ -2055,17 +2100,58 @@ impl Gpu {
     }
 
     /// Records one command buffer per submission. Nothing is executed.
+    pub(crate) fn half_replay(&self) -> bool {
+        audit::half()
+    }
+
+    /// Record without a time estimate.
     pub fn record(&mut self, submissions: &[Vec<Cmd>]) -> Result<Recorded> {
-        self.record_checked(submissions, false)
+        self.record_checked(submissions, false, &[])
+    }
+    pub(crate) fn timed_record(
+        &mut self,
+        submissions: &[Vec<Cmd>],
+        estimates: &[f64],
+    ) -> Result<Recorded> {
+        self.record_checked(submissions, false, estimates)
     }
 
     /// [`Gpu::record`]; `waited`: the submissions are run one at a time
     /// with a wait after each.
-    fn record_checked(&mut self, submissions: &[Vec<Cmd>], waited: bool) -> Result<Recorded> {
+    fn record_checked(
+        &mut self,
+        submissions: &[Vec<Cmd>],
+        waited: bool,
+        estimates: &[f64],
+    ) -> Result<Recorded> {
         if self.check_barriers {
             self.check_barriers(submissions, waited)?;
         }
+        let isolated;
+        let unpriced = estimates.len() != submissions.len()
+            || estimates
+                .iter()
+                .any(|e| !e.is_finite() || *e < 0. || (audit::half() && *e > 0.075));
+        let submissions = if audit::single() || (audit::active() && unpriced) {
+            isolated = audit::split(submissions);
+            isolated.as_slice()
+        } else {
+            submissions
+        };
         let mut rec = Recorded {
+            details: submissions.iter().map(|v| audit::info(v)).collect(),
+            used: if audit::active() {
+                submissions
+                    .iter()
+                    .flatten()
+                    .filter_map(|c| match c {
+                        Cmd::Dispatch { pipeline, .. } => Some(pipeline.0),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             cbs: Vec::new(),
             fences: Vec::new(),
             dispatches: Vec::new(),
@@ -2593,6 +2679,71 @@ impl Gpu {
             None => Vec::new(),
         };
         let start = Instant::now();
+        if audit::active() {
+            let phase = audit::phase();
+            if phase >= 3
+                && let Some(id) = rec.used.iter().find(|id| self.admitted.get(id) != Some(&3))
+            {
+                audit::stop(format_args!("pipeline {id} missing isolated evidence"));
+            }
+            let limit = audit::budget(self.cfg.abort_s, self.cfg.fence_timeout_s);
+            if limit == 0 {
+                audit::stop("empty deadline")
+            }
+            if audit::single() && rec.details.iter().any(|(kind, _, _)| *kind == "bundle") {
+                audit::stop("unexpected bundle")
+            }
+            let g = guard.unwrap_or_else(|| audit::stop("missing guard"));
+            for (s, (cb, fence)) in rec.cbs.iter().zip(&rec.fences).enumerate() {
+                let cbs = [*cb];
+                let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                // SAFETY: recorded, non-pending commands. No cleanup or reuse on uncertain completion.
+                let (start_submit, ns, result) = unsafe {
+                    let t = Instant::now();
+                    let result = self
+                        .device
+                        .queue_submit(self.queue, &si, *fence)
+                        .and_then(|()| {
+                            let left = u128::from(limit).saturating_sub(t.elapsed().as_nanos());
+                            self.device.wait_for_fences(&[*fence], true, left as u64)
+                        });
+                    (t, t.elapsed().as_nanos(), result)
+                };
+                if let Err(e) = result {
+                    eprintln!("submit or fence: {e:?}");
+                    audit::note(start_submit, ns, limit, rec.details[s], false);
+                    audit::stop(e)
+                }
+                let checked = self.check_guard(g, s, &tokens);
+                let expired = ns >= u128::from(limit);
+                if let Err(e) = &checked {
+                    eprintln!("guard: {e}")
+                }
+                audit::note(
+                    start_submit,
+                    ns,
+                    limit,
+                    rec.details[s],
+                    !expired && checked.is_ok(),
+                );
+                if expired || checked.is_err() {
+                    audit::stop("deadline or guard")
+                }
+                // SAFETY: the successful wait above confirmed completion.
+                if let Err(e) = unsafe { self.device.reset_fences(&[*fence]) } {
+                    audit::stop(e)
+                }
+                if matches!(phase, 1 | 2)
+                    && let Ok(id) = u32::try_from(rec.details[s].2)
+                {
+                    *self.admitted.entry(id).or_default() |= phase;
+                }
+                stats.seconds.push(ns as f64 * 1e-9);
+            }
+            stats.finish(start.elapsed().as_secs_f64(), self.cfg.budget_s);
+            self.counters.add_pass(&stats);
+            return Ok(stats);
+        }
         let wait_ns = (self.cfg.fence_timeout_s.max(0.001) * 1e9) as u64;
         // SAFETY: command buffers are fully recorded and not pending (the
         // previous run waited for all fences and reset them).
@@ -2668,7 +2819,7 @@ impl Gpu {
 
     /// Records, runs once (measured) and frees a command list.
     pub fn run_once(&mut self, submissions: &[Vec<Cmd>]) -> Result<PassStats> {
-        let rec = self.record_checked(submissions, true)?;
+        let rec = self.record_checked(submissions, true, &[])?;
         let r = self.run(&rec, RunMode::Measured);
         self.free_recorded(rec);
         r
@@ -2685,7 +2836,11 @@ impl Drop for Gpu {
         // SAFETY: orderly teardown of objects this struct owns; the device is
         // idle after wait_idle.
         unsafe {
-            let _ = self.device.device_wait_idle();
+            if let Err(e) = self.device.device_wait_idle()
+                && audit::active()
+            {
+                audit::stop(e)
+            }
             for vb in self.bufs.drain(..).flatten() {
                 self.device.unmap_memory(vb.mem);
                 self.device.destroy_buffer(vb.buf, None);
@@ -2705,6 +2860,7 @@ impl Drop for Gpu {
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
+        audit::complete();
     }
 }
 
