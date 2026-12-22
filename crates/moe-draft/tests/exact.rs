@@ -191,9 +191,14 @@ fn random_case(rng: &mut TestRng) -> Case {
             row_s: 0.01,
         },
     };
+    // Taken from a draw above, so that the other settings stay what they were.
+    let seed_pick = (picker.seed % 3) as usize;
     let cfg = DriverConfig {
         policy,
         max_rows_per_pass: 1 + rng.below(14) as usize,
+        conversations_per_pass: [usize::MAX, 1, 2][seed_pick],
+        draft_conversations: [1, 2, usize::MAX][seed_pick],
+        drafts_per_pass: [usize::MAX, 2, 1][seed_pick],
         max_draft_len: 1 + rng.below(20) as usize,
         tree: rng.below(2) == 0,
         measure_pass_time: rng.below(8) == 0,
@@ -465,7 +470,7 @@ fn several_conversations_are_identical_to_single_generation() {
                 rows <= case.cfg.max_rows_per_pass.max(active),
                 "case {case_no}"
             );
-            assert!(rows >= active);
+            assert!(rows >= active.min(case.cfg.conversations_per_pass));
         }
         for (i, &id) in ids.iter().enumerate() {
             let (want, reason) = reference(&case.toy, &case.picker, id, &prompts[i], &stops[i]);
@@ -801,4 +806,161 @@ fn draft_head_rests_while_lookup_carries() {
         alone_toy.draft_steps,
         both_toy.draft_steps
     );
+}
+
+/// With a fixed depth every conversation gets the same depth, as far as all of them fit the
+/// pass; a conversation can be set apart from the limit, and the tokens never change.
+#[test]
+fn a_fixed_depth_is_shared_evenly() {
+    let toy = ToyConfig {
+        mtp_depth: 1,
+        ..ToyConfig::default()
+    };
+    let picker = NoisePicker {
+        seed: 5,
+        temperature: 0.0,
+    };
+    let write = |users: u64, limit: usize, drafts: &[Option<bool>]| {
+        let cfg = DriverConfig {
+            policy: Policy::FixedDepth(1),
+            max_rows_per_pass: 8,
+            draft_conversations: limit,
+            ..DriverConfig::default()
+        };
+        let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+        for c in 0..users {
+            let prompt = [1 + c as u32, 2, 3];
+            driver
+                .start(c, &prompt, StopRules::max_new_tokens(60))
+                .unwrap();
+            driver.set_draft(c, drafts.get(c as usize).copied().flatten());
+        }
+        let mut first = Vec::new();
+        for _ in 0..4 {
+            first.push(driver.step().unwrap().rows);
+        }
+        driver.run().unwrap();
+        let out: Vec<_> = (0..users)
+            .map(|c| driver.generated(c).unwrap().to_vec())
+            .collect();
+        (first, out)
+    };
+    let (_, plain) = write(8, 1, &[]);
+    for (users, limit, drafts, rows) in [
+        (1, 1, vec![], 2),
+        (2, 1, vec![], 2),
+        (2, 2, vec![], 4),
+        (4, 4, vec![], 8),
+        // Five would not all fit with a draft each, so nobody drafts.
+        (5, usize::MAX, vec![], 5),
+        (8, usize::MAX, vec![Some(true); 8], 8),
+        (2, 1, vec![Some(true); 2], 4),
+        (2, 2, vec![Some(false), None], 3),
+    ] {
+        let (first, out) = write(users, limit, &drafts);
+        // The first pass has no drafts yet.
+        assert_eq!(first[1..], vec![rows; 3], "{users} users, limit {limit}");
+        assert_eq!(out, plain[..users as usize]);
+    }
+}
+
+/// With more conversations than a pass may hold they take turns: nobody waits longer than one
+/// round, also when others end or join, and the tokens are those of a pass with everyone.
+#[test]
+fn conversations_take_turns_in_narrow_passes() {
+    let toy = ToyConfig::default();
+    let picker = NoisePicker {
+        seed: 9,
+        temperature: 0.7,
+    };
+    let write = |limit: usize| {
+        let cfg = DriverConfig {
+            policy: Policy::Off,
+            conversations_per_pass: limit,
+            ..DriverConfig::default()
+        };
+        let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+        let start = |driver: &mut Driver<ToyModel, NoisePicker>, c: u64| {
+            let rules = StopRules::max_new_tokens(20 + 7 * c);
+            driver.start(c, &[1 + c as u32, 4], rules).unwrap();
+        };
+        for c in 0..7 {
+            start(&mut driver, c);
+        }
+        let mut waited = [0usize; 8];
+        let mut pass = 0;
+        while driver.active() > 0 {
+            if pass == 10 {
+                start(&mut driver, 7);
+            }
+            let running = driver.active();
+            let report = driver.step().unwrap().clone();
+            assert_eq!(report.rows, running.min(limit));
+            for (c, w) in waited.iter_mut().enumerate() {
+                let c = c as u64;
+                let done = driver.generated(c).is_none() || driver.finish_reason(c).is_some();
+                if done || report.tokens.iter().any(|t| t.0 == c) {
+                    *w = 0;
+                } else {
+                    *w += 1;
+                    assert!(*w <= 8usize.div_ceil(limit), "{c} waited {w} passes");
+                }
+            }
+            pass += 1;
+        }
+        (0..8)
+            .map(|c| driver.generated(c).unwrap().to_vec())
+            .collect::<Vec<_>>()
+    };
+    let wide = write(8);
+    for limit in [1, 3, 4] {
+        assert_eq!(write(limit), wide);
+    }
+}
+
+/// One draft per pass for three conversations: they draft in turn, each every third pass.
+#[test]
+fn drafts_go_round() {
+    let toy = ToyConfig {
+        mtp_depth: 1,
+        ..ToyConfig::default()
+    };
+    let picker = NoisePicker {
+        seed: 3,
+        temperature: 0.0,
+    };
+    let write = |drafts: usize| {
+        let cfg = DriverConfig {
+            policy: Policy::FixedDepth(1),
+            max_rows_per_pass: 8,
+            ..DriverConfig::default()
+        };
+        let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+        for c in 0..3 {
+            let rules = StopRules::max_new_tokens(400);
+            driver.start(c, &[1 + c as u32, 2, 3], rules).unwrap();
+        }
+        driver.set_shares(3, 3, drafts);
+        let mut more = [0usize; 3];
+        for pass in 0..61 {
+            let report = driver.step().unwrap().clone();
+            if pass > 0 {
+                assert_eq!(report.rows, 3 + drafts.min(3));
+            }
+            for (c, more) in more.iter_mut().enumerate() {
+                let n = report.tokens.iter().filter(|t| t.0 == c as u64).count();
+                *more += n - 1;
+            }
+        }
+        driver.run().unwrap();
+        let out: Vec<_> = (0..3)
+            .map(|c| driver.generated(c).unwrap().to_vec())
+            .collect();
+        (more, out)
+    };
+    let (_, plain) = write(0);
+    let (one, out) = write(1);
+    assert_eq!(out, plain);
+    assert!(one.iter().all(|&n| (1..=20).contains(&n)), "{one:?}");
+    assert_eq!(write(3).1, plain);
 }
