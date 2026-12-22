@@ -13,7 +13,9 @@ moe batch --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
 A minimal `runs.json` is `{"runs":[{"name":"example","prompt":"Count to five."}]}`.
 Use `--draft off` on the server or `"draft":"off"` in a run to disable proposals.
 The preset uses a one-row draft chain at depth one, a shortlist, joined GDP input
-and quad GDP state. All proposed tokens are verified. No environment settings are required. Instead
+and quad GDP state. The draft head scores a compact panel of 32768 frequent rows
+plus the tokens of the conversation, then draws from the 64 best original rows.
+All proposed tokens are verified, so these approximations never reach the output. No environment settings are required. Instead
 of the preset name, `--device-profile` accepts a copy of the
 [profile JSON](../crates/moe-cli/src/radeon-8060s.json). Only use settings with a
 matching cache. The preset does not silently fall back to another device.
@@ -27,8 +29,27 @@ Paired experts also have a different reduction order from the list path. They
 read the generation layout directly, changing the word addresses rather than
 repacking expert weights. Dense panels stay resident. The indexer uses the p64
 union. For fewer than 4096 new prompt tokens the chunk limit is 4096; otherwise
-it is 8192. `--prefill-chunk 4096` caps both cases. Prefix hits count only the
-remaining input. These limits do not pad the last chunk.
+it is 8192. `--prefill-chunk` accepts 4096, 8192, 10240 and 12288. Every chunk reads
+nearly all experts once, so a larger limit can save a pass, but it needs more
+workspace: the memory plan refuses 12288 at the longest context. Prefix hits count
+only the remaining input. These limits do not pad the last chunk.
+
+The attention joins four rows at a time, counted from the start of the unread input.
+All chunk limits are multiples of four for this reason. 4096 and 8192 give the same
+bits on the full model; 10240 and 12288 have not been compared there yet. Reading the
+same tokens after a prefix whose length is not a multiple of four can round differently.
+
+With `prefill.pdense_x` prompt operands are written as packed FP16 in the pass that
+produces them. `prefill.pair` selects the expert products: `h128v` by default, or
+`h128x` and `h128r`. `h128r` and `h128v` need `pdense_x`.
+
+Two-row generation passes join the shared products with the experts. With
+`"one": true` startup folds each write pass of one to four rows into fewer
+submissions. A folded plan is admitted only if every rehearsal gives identical bits
+and three times its longest submission stays below 99 ms. Otherwise the previous plan
+stays. The commands and their order do not change. `startup.write_plans` in the memory
+plan event lists the submissions for each count of rows and whether they are folded.
+A later pass above half that limit returns to the unfolded plan.
 
 ## Admission and memory
 
@@ -42,5 +63,6 @@ Startup checks and pins every listed module before submitting any work. No
 runtime compiler is used. Two isolated passes and a half-budget pass exercise
 short and long prefixes before the server listens. The 300 ms submission limit
 also applies during loading. Use `--submission-trace FILE` to record each submission in a new file.
+Its `path` field separates `prompt` from `write` submissions.
 Without it the guard, fences, limits and admission counters still run. `SIGTERM` drains and
 stops the server. Keep the memory plan and trace if admission fails.
