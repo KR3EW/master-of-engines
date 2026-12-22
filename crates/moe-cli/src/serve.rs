@@ -11,6 +11,7 @@ use crate::model;
 /// `MOE_*` variables read here or by the test tooling, not by the server itself.
 const OWN_VARIABLES: &[&str] = &[
     "MOE_DRAFT",
+    "MOE_VK_MAX_ABORT_S",
     "MOE_TINY_MODEL_DIR",
     "MOE_TINY_X32_MODEL_DIR",
     "MOE_REQUIRE_MODELS",
@@ -37,6 +38,15 @@ pub struct Args {
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
     #[arg(long)]
     plan_only: bool,
+    /// Optional new file for submission details. Safety checks always run.
+    #[arg(long)]
+    submission_trace: Option<PathBuf>,
+    /// Draft policy: off, gate, all, or a depth.
+    #[arg(long)]
+    draft: Option<String>,
+    /// TCP port to bind on the configured host.
+    #[arg(long)]
+    port: Option<u16>,
 }
 
 /// Which signal asked the server to stop.
@@ -83,18 +93,42 @@ fn log(line: &serde_json::Value) {
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
+    let mut backend = args.backend.clone();
+    backend.resolve_profile()?;
     if args.plan_only {
-        let plan = model::plan_only(&args.model, &args.backend)?;
+        let plan = model::plan_only(&args.model, &backend)?;
         return Ok(plan.to_string());
     }
+    model::first_use_limit(args.backend.abort_after, args.backend.first_use_abort_after)?;
+    if !(args.backend.fence_timeout > 0. && args.backend.fence_timeout <= 0.3) {
+        return Err("invalid fence timeout".into());
+    }
     let mut config = Config::from_env(OWN_VARIABLES).map_err(|e| e.to_string())?;
-    let draft_text = std::env::var("MOE_DRAFT").unwrap_or_else(|_| "gate".to_owned());
-    let draft = model::parse_draft(&draft_text).map_err(|e| format!("MOE_DRAFT: {e}"))?;
-    let loaded = model::load(&args.model, args.model_id.as_deref(), &args.backend)?;
+    if let Some(port) = args.port {
+        config.port = port;
+    }
+    let draft_text = args
+        .draft
+        .clone()
+        .or_else(|| backend.profile.as_ref().map(|p| p.draft.to_string()))
+        .or_else(|| std::env::var("MOE_DRAFT").ok())
+        .unwrap_or_else(|| "gate".into());
+    let draft = model::parse_draft(&draft_text)?;
+    moe_vk::audit::start_guarded(
+        args.submission_trace.as_deref(),
+        backend.profile.as_ref().is_some_and(|p| p.direct),
+    )?;
+    moe_engine::enable_audit();
+    let loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));
     }
     let mut engine_config = model::engine_config(&loaded, draft);
+    if backend.profile.is_some() {
+        engine_config.max_active = 1;
+        engine_config.max_held = 1;
+        config.max_concurrent = 1;
+    }
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),
         None => match model::free_state_memory(&loaded) {

@@ -119,6 +119,7 @@ pub(crate) struct Counters {
     picked_rows: u64,
     head_shortcuts: u64,
     shortlists_sent: u64,
+    shortlists_off: u64,
     /// Writing passes by row count (index `rows - 1`): passes and seconds.
     passes_by_rows: Vec<(u64, f64)>,
     /// Checkpoints dropped to stay within what the backend can hold.
@@ -239,17 +240,22 @@ pub(crate) struct Shared {
 impl Shared {
     /// Empty shared state with a draft short list of the given frequent tokens.
     pub(crate) fn new(frequent: &[u32]) -> Self {
+        Self::with_shortlist(crate::shortlist::DraftShortlist::new(
+            frequent,
+            crate::shortlist::DEFAULT_FREQUENT,
+            crate::shortlist::DEFAULT_CONTEXT,
+        ))
+    }
+
+    /// Empty shared state with the given draft short list.
+    pub(crate) fn with_shortlist(shortlist: crate::shortlist::DraftShortlist) -> Self {
         Shared {
             picks: RefCell::default(),
             row_logprobs: RefCell::default(),
             logprobs: RefCell::default(),
             error: RefCell::default(),
             predictions: RefCell::default(),
-            shortlist: RefCell::new(crate::shortlist::DraftShortlist::new(
-                frequent,
-                crate::shortlist::DEFAULT_FREQUENT,
-                crate::shortlist::DEFAULT_CONTEXT,
-            )),
+            shortlist: RefCell::new(shortlist),
         }
     }
 }
@@ -464,8 +470,27 @@ impl std::fmt::Display for ModelError {
     }
 }
 
+static AUDIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Fail closed on the first worker error for a single audited server.
+pub fn enable_audit() {
+    AUDIT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+fn auditing() -> bool {
+    AUDIT.load(std::sync::atomic::Ordering::SeqCst)
+}
+fn audit_failure(e: impl std::fmt::Display) {
+    if auditing() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "safety stop: backend: {e}");
+        std::process::exit(3);
+    }
+}
+fn checked<E: std::fmt::Display>(e: E) -> String {
+    audit_failure(&e);
+    e.to_string()
+}
 pub(crate) fn backend_error(error: impl std::fmt::Display) -> ModelError {
-    ModelError::Backend(error.to_string())
+    ModelError::Backend(checked(error))
 }
 
 /// [`RowModel`] of `moe-draft` on a [`Backend`] of `moe-core`. The row of `moe-draft` carries
@@ -725,7 +750,10 @@ impl<B: Backend> RowModel for Adapter<B> {
                     });
                 }
                 // A failed draft costs speed, not correctness: write on without it.
-                Err(_) => core.counters.mtp_errors += 1,
+                Err(e) => {
+                    audit_failure(&e);
+                    core.counters.mtp_errors += 1;
+                }
             }
         }
         Ok(())
@@ -800,6 +828,9 @@ struct Worker<B: Backend> {
     queued: Arc<AtomicUsize>,
     /// Name of the device profile the gate started from (empty without one).
     cost_profile_name: String,
+    /// Share of generated tokens missing from a short list above which the list is switched
+    /// off for its conversation.
+    shortlist_max_miss: f64,
 }
 
 /// A seed for a request that brought none. 53 bits, so that it survives JSON clients that
@@ -826,9 +857,7 @@ pub(crate) fn save_checkpoint<B: Backend>(
     if position == 0 || rec.checkpoints.last().is_some_and(|(p, _)| *p == position) {
         return Ok(());
     }
-    let checkpoint = backend
-        .checkpoint(conversation)
-        .map_err(|e| e.to_string())?;
+    let checkpoint = backend.checkpoint(conversation).map_err(checked)?;
     keep_checkpoint(rec, position, checkpoint);
     Ok(())
 }
@@ -934,7 +963,7 @@ fn evict<B: Backend>(core: &mut Core<B>, keep: usize, max_bytes: u64, clock: u64
             return;
         };
         core.convs.remove(&victim);
-        let _ = core.backend.close(victim);
+        let _ = core.backend.close(victim).inspect_err(|e| audit_failure(e));
         core.counters.evictions += 1;
     }
 }
@@ -978,10 +1007,27 @@ impl<B: Backend> Worker<B> {
         let prefill_chunk = effective_prefill_chunk(&config, &backend);
         let desc = backend.desc();
         let vocab = u32::try_from(desc.vocab).unwrap_or(u32::MAX);
-        let frequent = if config.shortlist_frequent.is_empty() {
-            crate::frequent::builtin_frequent(desc.family(), desc.vocab, config.shortlist_builtin)
+        // A given frequency list is on every short list as a whole. Of the built-in one the
+        // first `shortlist_builtin` tokens are; the following ones fill the places a
+        // conversation leaves free, up to `shortlist_fill`.
+        let shortlist = if config.shortlist_frequent.is_empty() {
+            let ranked = crate::frequent::builtin_frequent(
+                desc.family(),
+                desc.vocab,
+                config.shortlist_builtin.max(config.shortlist_fill),
+            );
+            crate::shortlist::DraftShortlist::with_fill(
+                &ranked,
+                config.shortlist_builtin,
+                crate::shortlist::DEFAULT_CONTEXT,
+                config.shortlist_fill,
+            )
         } else {
-            config.shortlist_frequent.clone()
+            crate::shortlist::DraftShortlist::new(
+                &config.shortlist_frequent,
+                crate::shortlist::DEFAULT_FREQUENT,
+                crate::shortlist::DEFAULT_CONTEXT,
+            )
         };
         let drafting = config.draft != Policy::Off;
         let mtp_depth = match (&desc.mtp, drafting && config.mtp) {
@@ -994,7 +1040,7 @@ impl<B: Backend> Worker<B> {
                 mtp_context: mtp_depth > 0,
             },
         )));
-        let shared = Rc::new(Shared::new(&frequent));
+        let shared = Rc::new(Shared::with_shortlist(shortlist));
         let adapter = Adapter {
             core: Rc::clone(&core),
             shared: Rc::clone(&shared),
@@ -1033,6 +1079,9 @@ impl<B: Backend> Worker<B> {
                 .set_cost_profile(Some(cost.profile.clone()));
             if mtp_depth > 0 {
                 driver.gate_mut().set_step_cost(0, cost.draft_step_s);
+                if let Some(times) = config.mtp_chain_s {
+                    driver.gate_mut().set_chain_times(times);
+                }
             }
         }
         if drafting {
@@ -1042,7 +1091,14 @@ impl<B: Backend> Worker<B> {
             }
             let _ = driver.add_source(Box::new(PredictionSource(Rc::clone(&shared))));
         }
+        // Above this share of generated tokens missing from a short list, drafting from the
+        // whole vocabulary is faster: from the device's profile if it names both draft steps.
+        let shortlist_max_miss = device_cost
+            .as_ref()
+            .and_then(crate::cost::DeviceCost::shortlist_max_miss)
+            .unwrap_or(config.shortlist_max_miss);
         Worker {
+            shortlist_max_miss,
             cost_profile_name: device_cost.map(|c| c.name).unwrap_or_default(),
             config,
             prefill_chunk,
@@ -1166,7 +1222,10 @@ impl<B: Backend> Worker<B> {
             let forked = match core.convs.get(&source) {
                 Some(rec) => {
                     let at = checkpoint.map(|i| &rec.checkpoints[i].1);
-                    core.backend.fork(source, id, at).is_ok()
+                    core.backend
+                        .fork(source, id, at)
+                        .inspect_err(|e| audit_failure(e))
+                        .is_ok()
                 }
                 None => false,
             };
@@ -1190,7 +1249,7 @@ impl<B: Backend> Worker<B> {
             }
             core.counters.fork_errors += 1;
             if core.backend.committed_len(id).is_some() {
-                let _ = core.backend.close(id);
+                let _ = core.backend.close(id).inspect_err(|e| audit_failure(e));
             }
             // The backend cannot copy. Under the same key, going back in place is better than
             // reading everything again; a conversation of another key is never taken.
@@ -1198,7 +1257,12 @@ impl<B: Backend> Worker<B> {
                 && let Some(i) = checkpoint
                 && let Some(rec) = core.convs.get_mut(&source)
             {
-                if core.backend.rollback(source, &rec.checkpoints[i].1).is_ok() {
+                if core
+                    .backend
+                    .rollback(source, &rec.checkpoints[i].1)
+                    .inspect_err(|e| audit_failure(e))
+                    .is_ok()
+                {
                     rec.tokens.truncate(reuse);
                     rec.checkpoints.truncate(i + 1);
                     rec.busy = true;
@@ -1210,10 +1274,10 @@ impl<B: Backend> Worker<B> {
                 }
                 // Its state is unknown now: drop it.
                 core.convs.remove(&source);
-                let _ = core.backend.close(source);
+                let _ = core.backend.close(source).inspect_err(|e| audit_failure(e));
             }
         }
-        core.backend.open(id).map_err(|e| e.to_string())?;
+        core.backend.open(id).map_err(checked)?;
         core.convs.insert(
             id,
             ConvRec {
@@ -1291,6 +1355,7 @@ impl<B: Backend> Worker<B> {
                     });
                 }
                 Err(message) => {
+                    audit_failure(&message);
                     self.totals.failed += 1;
                     self.publish();
                     sink.send(Event::End(Summary {
@@ -1317,7 +1382,10 @@ impl<B: Backend> Worker<B> {
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         self.clock += 1;
-        let mut keep_state = keep_state;
+        if let Finish::Error(ref e) = finish {
+            audit_failure(e);
+        }
+        let mut keep_state = keep_state && !(auditing() && matches!(finish, Finish::Cancelled));
         {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
@@ -1340,7 +1408,10 @@ impl<B: Backend> Worker<B> {
                             }
                         }
                     }
-                    Err(_) => keep_state = false,
+                    Err(e) => {
+                        audit_failure(e);
+                        keep_state = false;
+                    }
                 }
             }
             if keep_state {
@@ -1356,7 +1427,10 @@ impl<B: Backend> Worker<B> {
                 );
             } else {
                 core.convs.remove(&job.conv);
-                let _ = core.backend.close(job.conv);
+                let _ = core
+                    .backend
+                    .close(job.conv)
+                    .inspect_err(|e| audit_failure(e));
             }
         }
         match finish {
@@ -1465,15 +1539,12 @@ impl<B: Backend> Worker<B> {
                     options: core.options,
                     chunk,
                 };
-                let task = core
-                    .backend
-                    .prefill_begin(request)
-                    .map_err(|e| e.to_string())?;
+                let task = core.backend.prefill_begin(request).map_err(checked)?;
                 job.prefill = Some(task);
             }
             if let Some(task) = job.prefill.as_mut() {
                 let started = Instant::now();
-                let step = core.backend.prefill_step(task).map_err(|e| e.to_string())?;
+                let step = core.backend.prefill_step(task).map_err(checked)?;
                 let seconds = started.elapsed().as_secs_f64();
                 let counters = &mut core.counters;
                 counters.prefill_seconds += seconds;
@@ -1544,9 +1615,7 @@ impl<B: Backend> Worker<B> {
             stop_sequences: job.request.stop_sequences.clone(),
             hook: None,
         };
-        driver
-            .start(job.conv, prompt, rules)
-            .map_err(|e| e.to_string())?;
+        driver.start(job.conv, prompt, rules).map_err(checked)?;
         job.prompt_time = job.admitted.elapsed();
         job.writing_since = Some(Instant::now());
         // Only with `max_tokens` 0: the driver ends the conversation before the first pass.
@@ -1563,7 +1632,7 @@ impl<B: Backend> Worker<B> {
             .driver
             .step()
             .map(|report| (report.tokens.clone(), report.finished.clone()))
-            .map_err(|e| e.to_string());
+            .map_err(checked);
         let (tokens, finished) = match result {
             Ok(parts) => parts,
             Err(message) => {
@@ -1622,7 +1691,16 @@ impl<B: Backend> Worker<B> {
         let mut shortlist = self.shared.shortlist.borrow_mut();
         let mut core = self.core.borrow_mut();
         for job in &self.jobs {
-            if job.writing_since.is_some() && shortlist.take_changed(job.conv) {
+            if job.writing_since.is_none() {
+                continue;
+            }
+            let (pays, flipped) = shortlist.pays(job.conv, self.shortlist_max_miss);
+            let changed = shortlist.take_changed(job.conv);
+            if flipped && !pays {
+                // An empty list: the backend drafts from the whole vocabulary again.
+                core.backend.set_draft_shortlist(job.conv, &[]);
+                core.counters.shortlists_off += 1;
+            } else if pays && (changed || flipped) {
                 let tokens = shortlist.tokens(job.conv);
                 core.backend.set_draft_shortlist(job.conv, &tokens);
                 core.counters.shortlists_sent += 1;
@@ -1683,6 +1761,8 @@ impl<B: Backend> Worker<B> {
             checkpoints_dropped: core.counters.checkpoints_dropped,
             shortlist_coverage: self.shared.shortlist.borrow().coverage(),
             shortlists_sent: core.counters.shortlists_sent,
+            shortlists_off: core.counters.shortlists_off,
+            fruitless_passes: driver.fruitless_passes,
             prompt_tokens: self.totals.prompt_tokens,
             cached_tokens: self.totals.cached_tokens,
             completion_tokens: self.totals.completion_tokens,
@@ -1740,10 +1820,15 @@ impl<B: Backend> Worker<B> {
                     name: s.name.clone(),
                     proposals: s.proposals,
                     proposed_tokens: s.proposed_tokens,
+                    proposed_by_depth: s.proposed_by_depth.clone(),
                     rows: s.rows(),
                     accepted: s.accepted(),
                     rows_by_depth: s.rows_by_depth.clone(),
                     accepted_by_depth: s.accepted_by_depth.clone(),
+                    scored_by_depth: s.scored_by_depth.clone(),
+                    scored_hits_by_depth: s.scored_hits_by_depth.clone(),
+                    scored_by_claim: s.scored_by_claim.clone(),
+                    scored_hits_by_claim: s.scored_hits_by_claim.clone(),
                 })
                 .collect(),
         };

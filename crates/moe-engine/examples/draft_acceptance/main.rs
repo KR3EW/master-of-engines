@@ -18,6 +18,10 @@
 //!   lists (frequent tokens plus the tokens of the conversation);
 //! - sampled text: drawn with the same keyed noise as the target (coupled) and with other noise
 //!   (uncoupled), each from the full logits and from the short lists;
+//! - the same from lists composed as the engine composes them (`engine_lists` of the plan:
+//!   tokens on every list, tokens of the conversation, size the list is filled up to), with the
+//!   probability of each list's token under the softmax of the listed logits (the confidence
+//!   a draft head that reads only the list reports);
 //! - the runner-up of each step (for a draft tree with two candidates);
 //! - for greedy text, also the first step paired with the previous token instead of the next
 //!   one (a check of the pairing of token and hidden state).
@@ -101,6 +105,9 @@ struct Plan {
     seed: u64,
     depth: usize,
     lists: Vec<usize>,
+    /// Lists composed like the engine's: (tokens of the built-in list on every list, distinct
+    /// tokens of the conversation, size the list is filled up to with further built-in tokens).
+    engine_lists: Vec<(usize, usize, usize)>,
     context: usize,
     cases: Vec<Case>,
 }
@@ -165,7 +172,14 @@ fn read_plan(path: &Path) -> Result<Plan, AnyError> {
             format,
             source: dir.join(source),
             prompt_tokens: num(c, "prompt_tokens", num(defaults, "prompt_tokens", 160)?)? as usize,
-            system: text_of(c, "system", defaults["system"].as_str().unwrap_or("")),
+            system: match c["system_file"].as_str() {
+                // A long system text lives in a file next to the plan.
+                Some(file) => std::fs::read_to_string(dir.join(file))
+                    .map_err(|e| format!("plan: case {name}: {file}: {e}"))?
+                    .trim_end()
+                    .to_string(),
+                None => text_of(c, "system", defaults["system"].as_str().unwrap_or("")),
+            },
             instruction: text_of(c, "instruction", "{text}"),
             reasoning: match c["reasoning"].as_str() {
                 None => None,
@@ -194,6 +208,15 @@ fn read_plan(path: &Path) -> Result<Plan, AnyError> {
             })
             .collect::<Result<_, _>>()?,
     };
+    let mut engine_lists = Vec::new();
+    for l in v["engine_lists"].as_array().into_iter().flatten() {
+        let part = |i: usize| -> Result<usize, String> {
+            l[i].as_u64()
+                .map(|n| n as usize)
+                .ok_or("plan: engine_lists holds [builtin, context, fill] triples".to_string())
+        };
+        engine_lists.push((part(0)?, part(1)?, part(2)?));
+    }
     let recipe = v["recipe"].as_str().map(|r| {
         if moe_pack::Recipe::builtin(r).is_some() {
             r.to_string()
@@ -206,6 +229,7 @@ fn read_plan(path: &Path) -> Result<Plan, AnyError> {
         seed: num(&v, "seed", 20_261_221)?,
         depth: num(&v, "depth", 4)?.clamp(1, 8) as usize,
         lists,
+        engine_lists,
         context: num(&v, "context", 2048)? as usize,
         cases,
     })
@@ -297,6 +321,13 @@ struct StepRecord {
     unc: Option<u32>,
     unc_lists: Vec<u32>,
     in_list: Vec<bool>,
+    /// Per list: probability of the list's token under the softmax of the listed logits.
+    list_q: Vec<f32>,
+    /// Per engine list: the token drawn from it, its probability within the list, and whether
+    /// the target token was on the list.
+    elists: Vec<u32>,
+    elist_q: Vec<f32>,
+    e_in_list: Vec<bool>,
     q: f32,
     pmax: f32,
     margin: f32,
@@ -310,6 +341,8 @@ struct Teacher<'a> {
     truth: &'a [u32],
     /// Per list size: the sorted tokens of the short list.
     lists: &'a [Vec<u32>],
+    /// The sorted tokens of every engine list.
+    elists: &'a [Vec<u32>],
     list_sizes: &'a [usize],
     frequent: &'a Frequent,
     context: &'a HashSet<u32>,
@@ -425,6 +458,36 @@ impl Teacher<'_> {
                     );
                 }
             }
+        }
+        let within = |list: &[u32], token: u32| -> f32 {
+            if list.is_empty() || token as usize >= logits.len() {
+                return 0.0;
+            }
+            (f64::from(logits[token as usize]) - log_sum_exp(&sub(list))).exp() as f32
+        };
+        for (list, token) in self.lists.iter().zip(&r.lists) {
+            r.list_q.push(within(list, *token));
+        }
+        for list in self.elists {
+            let token = match self.mode {
+                Mode::Greedy => list
+                    .iter()
+                    .copied()
+                    .max_by(|x, y| {
+                        logits[*x as usize]
+                            .total_cmp(&logits[*y as usize])
+                            .then(y.cmp(x))
+                    })
+                    .unwrap_or(a),
+                Mode::Sampled => {
+                    moe_sample::sample_sparse(list, &sub(list), self.params, self.seed, position)
+                        .map(|c| c.token)
+                        .unwrap_or(u32::MAX)
+                }
+            };
+            r.elists.push(token);
+            r.elist_q.push(within(list, token));
+            r.e_in_list.push(list.binary_search(&truth).is_ok());
         }
         r
     }
@@ -650,6 +713,12 @@ impl Runner<'_> {
             "recipe": self.plan.recipe,
             "depth": depth,
             "lists": self.plan.lists,
+            "engine_lists": self
+                .plan
+                .engine_lists
+                .iter()
+                .map(|&(b, c, f)| json!([b, c, f]))
+                .collect::<Vec<Value>>(),
             "context": self.plan.context,
             "prompt": prompt,
             "generated": generated,
@@ -715,6 +784,22 @@ impl Runner<'_> {
                     })
                     .collect();
                 let list_lens: Vec<usize> = lists.iter().map(Vec::len).collect();
+                // Lists as the engine composes them, from the conversation up to this token.
+                let desc = self.backend.desc();
+                let (family, vocab) = (desc.family(), desc.vocab);
+                let elists: Vec<Vec<u32>> = self
+                    .plan
+                    .engine_lists
+                    .iter()
+                    .map(|&(builtin, context, fill)| {
+                        let ranked = moe_engine::builtin_frequent(family, vocab, builtin.max(fill));
+                        let mut list =
+                            moe_engine::DraftShortlist::with_fill(&ranked, builtin, context, fill);
+                        list.observe(0, &history[..=start]);
+                        list.tokens(0)
+                    })
+                    .collect();
+                let elist_lens: Vec<usize> = elists.iter().map(Vec::len).collect();
                 let mut teacher = Teacher {
                     mode,
                     params,
@@ -722,6 +807,7 @@ impl Runner<'_> {
                     unc_seed,
                     truth,
                     lists: &lists,
+                    elists: &elists,
                     list_sizes: &self.plan.lists,
                     frequent: self.frequent,
                     context: &context,
@@ -779,6 +865,21 @@ impl Runner<'_> {
                     "pmax": col(&|r| json!(r.pmax)),
                     "margin": col(&|r| if r.margin.is_finite() { json!(r.margin) } else { json!(1e9) }),
                 });
+                d["list_q"] = per_list(&|r, j| json!(r.list_q.get(j)));
+                if !elists.is_empty() {
+                    let per_elist = |f: &dyn Fn(&StepRecord, usize) -> Value| -> Value {
+                        Value::Array(
+                            (0..elists.len())
+                                .map(|j| Value::Array(s.iter().map(|r| f(r, j)).collect()))
+                                .collect(),
+                        )
+                    };
+                    d["elists"] = per_elist(&|r, j| json!(r.elists.get(j)));
+                    d["elist_q"] = per_elist(&|r, j| json!(r.elist_q.get(j)));
+                    d["e_in_list"] =
+                        per_elist(&|r, j| json!(r.e_in_list.get(j).map(|b| u8::from(*b))));
+                    d["elist_len"] = json!(elist_lens);
+                }
                 if mode == Mode::Sampled {
                     d["unc"] = col(&|r| json!(r.unc));
                     d["unc_lists"] = per_list(&|r, j| json!(r.unc_lists.get(j)));

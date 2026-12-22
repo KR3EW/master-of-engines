@@ -30,6 +30,11 @@ pub enum BackendKind {
 /// Backend settings shared by `generate` and `serve`.
 #[derive(clap::Args, Clone, Debug)]
 pub struct BackendArgs {
+    /// A measured preset (radeon-8060s) or a profile JSON file.
+    #[arg(long)]
+    pub device_profile: Option<String>,
+    #[arg(skip)]
+    pub profile: Option<crate::profile::Profile>,
     /// Backend: auto (Vulkan if a suitable device is present, else the reference), reference
     /// or vulkan.
     #[arg(long, value_enum, default_value = "auto")]
@@ -37,10 +42,14 @@ pub struct BackendArgs {
     /// Storage of the dense weights: exact (the vendor's reading), bf16 (as stored), fast-v0,
     /// dense8-v0, or a precision recipe file (.json). Both backends compute with the same
     /// weights for the same tier.
-    #[arg(long, default_value = "exact")]
+    #[arg(
+        long,
+        default_value = "exact",
+        default_value_if("device_profile", clap::builder::ArgPredicate::IsPresent, "fast-v0")
+    )]
     pub tier: String,
     /// Largest context of a conversation on the Vulkan backend (tokens).
-    #[arg(long, default_value_t = VULKAN_CONTEXT)]
+    #[arg(long, default_value_t = VULKAN_CONTEXT, default_value_if("device_profile", clap::builder::ArgPredicate::IsPresent, "24576"))]
     pub max_context: u32,
     /// Kernel cache directory of the Vulkan backend (default: MOE_VK_CACHE_DIR); with a filled
     /// cache no shader compiler is needed.
@@ -58,19 +67,13 @@ pub struct BackendArgs {
     pub max_pass_rows: u32,
     /// Vulkan backend: a device submission that runs longer than this many seconds stops the
     /// backend with a safety stop.
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 0.3)]
     pub abort_after: f64,
-    /// Vulkan backend: an abort limit of its own, in seconds, for the submissions that use
-    /// something for the first time: the upload of the model and the first use of the kernels
-    /// at load, and the first pass of every run of `moe batch`. Some drivers translate kernels
-    /// and provide fresh pages on first use, so such a submission can take long without long
-    /// device work. Not below `--abort-after`. Default: none, `--abort-after` holds from the
-    /// first submission on.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub first_use_abort_after: Option<f64>,
     /// Vulkan backend: longest wait for a submission in seconds; a device that does not answer
     /// in this time is treated as lost.
-    #[arg(long, default_value_t = 20.0)]
+    #[arg(long, default_value_t = 0.3)]
     pub fence_timeout: f64,
     /// Vulkan backend: the planning target per device submission in seconds; the planners cut
     /// passes and prefill chunks so that a submission is estimated to take at most about half
@@ -130,7 +133,11 @@ pub struct BackendArgs {
     /// Vulkan backend: rounding class of the prefill products: exact (the write path's
     /// values bit for bit) or device-f16 (FP16 inputs on the device's matrix instructions,
     /// checked against a bound; needs cooperative matrices).
-    #[arg(long, default_value = "exact")]
+    #[arg(
+        long,
+        default_value = "exact",
+        default_value_if("device_profile", clap::builder::ArgPredicate::IsPresent, "device-f16")
+    )]
     pub prefill_rounding: String,
     /// Vulkan backend: GDP state kernel of the prefill path: auto (device profile), head,
     /// default, l4-g8-ahead, l4-g16-ahead. Same bits.
@@ -223,8 +230,8 @@ fn vulkan_unusable(cache: &Option<PathBuf>) -> Option<String> {
 
 /// The options of the Vulkan backend for these arguments and context length.
 fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String> {
-    if !(args.abort_after > 0.0 && args.abort_after <= 60.0) {
-        return Err("--abort-after must be in (0, 60] seconds".into());
+    if !(args.fence_timeout > 0. && args.fence_timeout <= 0.3) {
+        return Err("invalid fence timeout".into());
     }
     if !(args.budget > 0.0 && args.budget <= args.abort_after) {
         return Err("--budget must be positive and at most --abort-after".into());
@@ -260,7 +267,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
         gdp_row_s: args.prefill_gdp_us.map_or(defaults.gdp_row_s, |u| u * 1e-6),
         ..defaults
     };
-    Ok(VkOptions {
+    let mut options = VkOptions {
         load: LoadOptions {
             precision,
             recipe,
@@ -272,6 +279,8 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
         device: moe_vk::DeviceConfig {
             pipeline_cache_file: cache.as_ref().map(|d| d.join("pipelines.bin")),
             abort_s: args.abort_after,
+            max_abort_s: Some(args.abort_after),
+            submission_guard: true,
             fence_timeout_s: args.fence_timeout,
             budget_s: args.budget,
             cooperative: args.prefill_rounding == "device-f16",
@@ -333,7 +342,11 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             p
         },
         ..VkOptions::default()
-    })
+    };
+    if let Some(profile) = &args.profile {
+        profile.configure(&mut options)?;
+    }
+    Ok(options)
 }
 
 /// The memory plan of the Vulkan backend from the headers alone (nothing is allocated): the
@@ -345,6 +358,17 @@ fn vulkan_plan(dir: &Path, opts: &mut VkOptions) -> Result<serde_json::Value, St
         moe_format::MistralCheckpoint::open(dir).map_err(|e| format!("model directory: {e}"))?;
     let desc = moe_core::ModelDesc::from_params(checkpoint.params())
         .map_err(|e| format!("model directory: {e}"))?;
+    if opts.prefill.pair.is_some()
+        && (desc.dim != 3072
+            || desc.moe.hidden != 4096
+            || desc.moe.latent != 768
+            || desc.moe.top_k != 10
+            || desc.mtp.is_none()
+            || desc.attn.topk != 2048
+            || desc.streams != 3)
+    {
+        return Err("device profile: unsupported model shape".into());
+    }
     let runtime = moe_vk::backend::runtime_estimate(&desc, opts);
     let reserve: u64 = runtime.iter().map(|(_, b)| b).sum();
     opts.load.reserve_bytes = reserve;
@@ -368,6 +392,12 @@ fn vulkan_plan(dir: &Path, opts: &mut VkOptions) -> Result<serde_json::Value, St
     json["max_context"] = serde_json::json!(opts.max_context);
     json["max_conversations"] = serde_json::json!(opts.max_conversations);
     json["prefill_chunk"] = serde_json::json!(opts.prefill_chunk);
+    json["resident_bytes_in_prefill"] = serde_json::json!(if opts.prefill.pdense_resident {
+        moe_vk::prefill::f16::resident::BYTES
+    } else {
+        0
+    });
+    json["heap_room_required"] = serde_json::json!(needed + 4_000_000_000);
     Ok(json)
 }
 
@@ -385,35 +415,81 @@ fn load_vulkan(
     args: &BackendArgs,
     context: u32,
 ) -> Result<(VkBackend, serde_json::Value), String> {
+    if args.profile.is_some()
+        && (context != args.max_context || !moe_vk::audit::enabled() && args.cache_walk.is_none())
+    {
+        return Err("device profile requires the configured context and active audit".into());
+    }
     let mut opts = vulkan_options(args, context)?;
     let mut plan = vulkan_plan(dir, &mut opts)?;
-    // The abort limit is the caller's from the first submission on. Only when
-    // the caller gave the first uses a limit of their own, the device is opened
-    // with that one (for the upload and the first use of the kernels) and gets
-    // `--abort-after` as soon as they are done.
     let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
-    opts.device.abort_s = first_use;
-    let mut backend = VkBackend::open(dir, opts).map_err(|e| e.to_string())?;
-    let warmed = warm_up(&mut backend, args.max_pass_rows as usize);
+    if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
+        return Err("device profile exceeds the memory limit".into());
+    }
+    let shortlist = opts.draft_shortlist;
+    let start = std::time::Instant::now();
+    let mut backend = VkBackend::open_replay(
+        dir,
+        opts,
+        if args.profile.is_some() && args.cache_walk.is_none() {
+            Some(crate::profile::KEYS)
+        } else {
+            None
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let rr = &backend.model().report;
+    plan["startup"] = serde_json::json!({"open_s":start.elapsed().as_secs_f64(),"model_s":rr.seconds,"expert_reorder_s":rr.expert_reorder_seconds,"upload_s":rr.upload_seconds,"pack_s":rr.pack_cache_seconds});
+    let mut seconds = 0.;
+    let mut rounds = Vec::new();
+    if moe_vk::audit::enabled()
+        && (moe_core::Backend::desc(&backend).mtp.is_none() || args.max_pass_rows < 8)
+    {
+        return Err("incomplete warmup configuration".into());
+    }
+    backend.set_draft_shortlist_enabled(true);
+    if let Some(p) = &args.profile {
+        backend.set_draft_chain(p.chain);
+        backend.set_draft_shortlist_in_step(true);
+    }
+    for isolated in [true, true, false] {
+        moe_vk::audit::advance();
+        backend.warm_mode(isolated);
+        if !isolated {
+            backend.set_submission_limits(args.budget * 0.5, args.abort_after);
+        }
+        let elapsed = warm_up(
+            &mut backend,
+            args.max_pass_rows as usize,
+            args.profile.as_ref().is_some_and(|p| p.chain),
+        )
+        .map_err(|e| format!("first use: {e}"))?;
+        rounds.push(elapsed);
+        seconds += elapsed;
+        backend.reset_prefill_learning();
+    }
     backend.set_submission_limits(args.budget, args.abort_after);
-    let seconds = warmed.map_err(|e| format!("first use of the kernels: {e}"))?;
+    backend.set_draft_shortlist_enabled(shortlist);
+    moe_vk::audit::advance();
+    plan["startup"]["round_seconds"] = serde_json::json!(rounds);
+    plan["kernels"] = backend.kernel_report();
+    if let Some(p) = &args.profile {
+        plan["profile_startup"] = serde_json::json!({"draft_chain":p.chain,"shortlist":shortlist,"chained_steps":backend.chain_steps(),"direct":p.direct});
+        if p.chain && backend.chain_steps() == 0 {
+            return Err("draft chain not exercised in admission".into());
+        }
+    }
     plan["first_use_seconds"] = serde_json::json!(seconds);
     plan["first_use_abort_after_s"] = serde_json::json!(first_use);
     Ok((backend, plan))
 }
 
-/// The abort limit of the first uses (the upload of the model, the first use of the kernels,
-/// the first pass of a batch run): `--abort-after`, unless the caller gave them a limit of
-/// their own with `--first-use-abort-after`, which must not lie below it. No first use gets
-/// more than the caller said.
+/// One limit from upload to shutdown.
 pub fn first_use_limit(abort_after: f64, first_use: Option<f64>) -> Result<f64, String> {
-    match first_use {
-        None => Ok(abort_after),
-        Some(f) if f.is_finite() && f >= abort_after && f <= 60.0 => Ok(f),
-        Some(f) => Err(format!(
-            "--first-use-abort-after must be at least --abort-after ({abort_after}) and at most 60 seconds, not {f}"
-        )),
+    if first_use.is_some() || !(abort_after > 0. && abort_after <= 0.3) {
+        return Err("--first-use-abort-after disabled; --abort-after must be in (0,0.3]".into());
     }
+    Ok(abort_after)
 }
 
 /// Runs every program the engine uses once: the write passes of one to eight rows (with the
@@ -422,7 +498,7 @@ pub fn first_use_limit(abort_after: f64, first_use: Option<f64>) -> Result<f64, 
 /// drivers without long device work; done here, it does not fall into the first request. It
 /// runs under the abort limit the backend has: this function changes no limit. Returns the
 /// seconds it took. Changes no state the engine sees (its conversations are closed again).
-fn warm_up(vk: &mut VkBackend, max_rows: usize) -> Result<f64, moe_vk::Error> {
+fn warm_up(vk: &mut VkBackend, max_rows: usize, chain: bool) -> Result<f64, moe_vk::Error> {
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
 
@@ -432,59 +508,105 @@ fn warm_up(vk: &mut VkBackend, max_rows: usize) -> Result<f64, moe_vk::Error> {
     let options = PassOptions {
         mtp_context: desc.mtp.is_some(),
     };
-    let draws = |at: usize, n: usize| -> Vec<Option<SampleSpec>> {
+    let draws = |at: usize, n: usize, vendor: bool| -> Vec<Option<SampleSpec>> {
         (0..n)
             .map(|i| {
                 Some(SampleSpec {
                     position: (at + i + 1) as u64,
+                    temperature: if vendor { 1.0 } else { 0.0 },
+                    top_p: 1.0,
+                    min_p: if vendor { 0.005 } else { 0.0 },
+                    seed: 20261220,
                     ..SampleSpec::greedy()
                 })
             })
             .collect()
     };
     // Write passes of every row stage up to `--max-pass-rows`, then one row alone.
-    let write_passes = |vk: &mut VkBackend, conversation: u64, mut at: usize, seed: u64| {
-        let toks = warm_tokens(seed, 8 + 4 + 2 + 1 + 4, vocab);
-        let mut next = 0;
-        for size in [8usize, 4, 2, 1].into_iter().filter(|&n| n <= max_rows) {
-            let rows = warm_chain(conversation, at, &toks[next..next + size], true);
-            vk.forward_draw(&rows, &options, &draws(at, size))?;
-            vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
-            at += size;
-            next += size;
-        }
-        let rows = warm_chain(conversation, at, &toks[next..=next], false);
-        vk.forward(&rows, &options)?;
-        vk.commit(&[0])?;
-        if desc.mtp.is_some() {
-            vk.mtp_draft(conversation, toks[0], 3)?;
-        }
-        Ok::<(), moe_vk::Error>(())
-    };
+    let write_passes =
+        |vk: &mut VkBackend, conversation: u64, mut at: usize, seed: u64, vendor: bool| {
+            let toks = warm_tokens(seed, 8 + 4 + 3 + 2 + 1 + 1, vocab);
+            let mut next = 0;
+            for size in [8usize, 4, 3, 2, 1].into_iter().filter(|&n| n <= max_rows) {
+                let rows = warm_chain(conversation, at, &toks[next..next + size], true);
+                vk.forward_draw(&rows, &options, &draws(at, size, vendor))?;
+                vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
+                at += size;
+                next += size;
+            }
+            let rows = warm_chain(conversation, at, &toks[next..=next], false);
+            vk.forward(&rows, &options)?;
+            vk.commit(&[0])?;
+            if desc.mtp.is_some() {
+                vk.mtp_draft(conversation, toks[0], 3)?;
+                // The same from a short list (nothing new where the backend drafts without lists).
+                vk.set_draft_shortlist(
+                    conversation,
+                    &(0..vocab.min(4096) as u32).collect::<Vec<_>>(),
+                );
+                if chain {
+                    vk.mtp_draft(conversation, toks[0], 1)?;
+                    vk.mtp_draft(conversation, toks[0], 3)?;
+                }
+                vk.mtp_draft(conversation, toks[0], 2)?;
+                if vk.last.draft_shortlist_steps != 2 {
+                    return Err(moe_vk::Error::Plan("short list was not exercised".into()));
+                }
+                vk.set_draft_shortlist(conversation, &[]);
+            }
+            Ok::<(), moe_vk::Error>(())
+        };
     let result = (|| {
-        vk.open(1)?;
-        write_passes(vk, 1, 0, 7)?;
-        vk.close(1)?;
-        // A chunk of the prefill path past the selection size of the indexer, then the write
-        // passes with the indexer selecting.
-        let threshold = vk.prefill_threshold() as usize;
-        let want = desc.attn.topk + 64;
-        if threshold > 0 && vk.max_context() as usize >= want + 32 {
-            vk.open(2)?;
-            let toks = warm_tokens(8, want, vocab);
-            let rows = warm_chain(2, 0, &toks, false);
-            vk.forward(&rows, &options)?;
-            vk.commit(&(0..want as u32).collect::<Vec<_>>())?;
-            write_passes(vk, 2, want, 9)?;
-            vk.close(2)?;
-            // The first use taught the planner nothing about later runs: start
-            // again from its start rates and learn from one more chunk.
-            vk.reset_prefill_learning();
-            vk.open(3)?;
-            let rows = warm_chain(3, 0, &toks, false);
-            vk.forward(&rows, &options)?;
-            vk.commit(&(0..want as u32).collect::<Vec<_>>())?;
-            vk.close(3)?;
+        // The worker reads prompt.len()-1 with no outputs. The last prompt
+        // token is the first row drawn by the writing driver.
+        // A non-selecting short prefix and one near the configured context
+        // limit cover both indexer paths. Fork to exercise both samplers and
+        // the non-MTP path without rereading the prefix or changing weights.
+        let long = (vk.max_context() as usize)
+            .checked_sub(32)
+            .ok_or_else(|| moe_vk::Error::Plan("warmup needs 32 spare positions".into()))?;
+        let short = desc.attn.topk.saturating_sub(24).clamp(32, 516);
+        if long <= desc.attn.topk || long < short {
+            return Err(moe_vk::Error::Plan(
+                "warmup context too small for indexer".into(),
+            ));
+        }
+        for (i, want) in [short, long].into_iter().enumerate() {
+            let conversation = i as u64 + 1;
+            vk.open(conversation)?;
+            let chunk = vk.prefill_chunk().unwrap_or(2048).max(1);
+            let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
+                conversation,
+                tokens: warm_tokens(8, want, vocab),
+                options,
+                checkpoints_at: (chunk..want)
+                    .step_by(chunk)
+                    .chain(std::iter::once(want))
+                    .map(|p| p as u64)
+                    .collect(),
+                outputs: Vec::new(),
+                chunk,
+            })?;
+            if !task.is_native() && want >= vk.prefill_threshold() as usize {
+                return Err(moe_vk::Error::Plan("native prefill required".into()));
+            }
+            while !vk.prefill_step(&mut task)?.done {}
+            let copy = conversation + 100;
+            for vendor in [false, true] {
+                vk.fork(conversation, copy, None)?;
+                write_passes(vk, copy, want, 9, vendor)?;
+                vk.close(copy)?;
+                vk.fork(conversation, copy, None)?;
+                let rows = warm_chain(copy, want, &[1], true);
+                vk.forward_draw(
+                    &rows,
+                    &PassOptions { mtp_context: false },
+                    &draws(want, 1, vendor),
+                )?;
+                vk.commit(&[0])?;
+                vk.close(copy)?;
+            }
+            vk.close(conversation)?;
         }
         Ok(())
     })();
@@ -783,19 +905,10 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
 mod tests {
     use super::*;
 
-    /// Without `--first-use-abort-after` no first use gets more than `--abort-after`; with
-    /// it, exactly what the caller said, and never less than `--abort-after`.
     #[test]
-    fn first_uses_get_no_more_than_the_caller_said() {
-        for abort in [0.3, 1.0, 60.0] {
-            assert_eq!(first_use_limit(abort, None), Ok(abort));
-            assert_eq!(first_use_limit(abort, Some(abort)), Ok(abort));
-        }
-        assert_eq!(first_use_limit(0.3, Some(30.0)), Ok(30.0));
-        assert_eq!(first_use_limit(0.3, Some(60.0)), Ok(60.0));
-        for bad in [0.299, 0.0, -1.0, 60.001, f64::INFINITY, f64::NAN] {
-            let e = first_use_limit(0.3, Some(bad)).unwrap_err();
-            assert!(e.contains("--first-use-abort-after"), "{bad}: {e}");
-        }
+    fn strict_first_use() {
+        assert_eq!(first_use_limit(0.07, None), Ok(0.07));
+        assert!(first_use_limit(0.301, None).is_err());
+        assert!(first_use_limit(0.07, Some(0.07)).is_err());
     }
 }

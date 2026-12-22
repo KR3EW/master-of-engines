@@ -39,12 +39,23 @@ pub struct EngineConfig {
     /// only the conversation's tokens. Whether a backend reads its drafts from the list at all
     /// is the backend's setting; the output is the same either way.
     pub shortlist_builtin: usize,
+    /// Size every short list is filled up to with further tokens of the built-in list, in their
+    /// order of frequency, where a conversation has few tokens of its own; `0`: no filling.
+    /// The default is the size the draft heads of the backends take.
+    pub shortlist_fill: usize,
+    /// Share of the generated tokens of a conversation missing from its short list above which
+    /// the engine lets the backend draft from the whole vocabulary again
+    /// ([`crate::DraftShortlist::pays`]). Only used where the cost profile of the device does
+    /// not name the times of both draft steps ([`crate::cost::DeviceCost::shortlist_max_miss`]).
+    pub shortlist_max_miss: f64,
     /// How the gate reads the confidence the backend reports for MTP draft tokens
     /// ([`moe_draft::ClaimReading`]). `Binned` (the default) plans with the acceptance measured
     /// per depth in the conversation and uses the confidence only to order the tokens: a token
     /// drawn with the same noise as the target is accepted far more often than its drawn
     /// probability says.
     pub mtp_claims: moe_draft::ClaimReading,
+    /// Per-step costs at draft depths one, two and three for chained draws.
+    pub mtp_chain_s: Option<[f64; 3]>,
     /// Pass times by row count the draft gate starts from ([`crate::cost`]): by default the
     /// built-in profile of the device named in `backend_name`, if there is one.
     pub cost: crate::cost::CostChoice,
@@ -89,7 +100,11 @@ impl Default for EngineConfig {
             backend_picks: true,
             shortlist_frequent: Vec::new(),
             shortlist_builtin: crate::frequent::DEFAULT_BUILTIN_TOKENS,
+            shortlist_fill: crate::frequent::DEFAULT_BUILTIN_TOKENS
+                + crate::shortlist::DEFAULT_CONTEXT,
+            shortlist_max_miss: crate::shortlist::DEFAULT_MAX_MISS_SHARE,
             mtp_claims: moe_draft::ClaimReading::Binned,
+            mtp_chain_s: None,
             cost: crate::cost::CostChoice::Builtin,
             max_rows_per_pass: 16,
             prefill_chunk: 0,

@@ -11,6 +11,8 @@ pub struct SourceCounters {
     pub proposals: u64,
     /// Tokens in those proposals.
     pub proposed_tokens: u64,
+    /// Valid proposed nodes before row selection, by depth.
+    pub proposed_by_depth: Vec<u64>,
     /// Rows computed for tokens of this source.
     pub rows: u64,
     /// Of those, rows whose token was accepted.
@@ -19,6 +21,17 @@ pub struct SourceCounters {
     pub rows_by_depth: Vec<u64>,
     /// Accepted rows by draft depth.
     pub accepted_by_depth: Vec<u64>,
+    /// Proposed tokens whose predecessor turned out right, whether or not a row was spent on
+    /// them, by draft depth; and those of them that were right.
+    pub scored_by_depth: Vec<u64>,
+    /// See `scored_by_depth`.
+    pub scored_hits_by_depth: Vec<u64>,
+    /// The same tokens by the confidence the source claimed
+    /// ([`moe_draft::SourceStats::scored_by_claim`]): the calibration of the source as it was
+    /// measured while writing.
+    pub scored_by_claim: Vec<u64>,
+    /// See `scored_by_claim`.
+    pub scored_hits_by_claim: Vec<u64>,
 }
 
 /// Writing passes with one row count ([`EngineStats::passes_by_rows`]).
@@ -84,6 +97,11 @@ pub struct EngineStats {
     pub shortlist_coverage: (u64, u64),
     /// Draft short lists handed to the backend.
     pub shortlists_sent: u64,
+    /// Times a conversation's short list was switched off because too many of its tokens were
+    /// missing from it ([`crate::DraftShortlist::pays`]).
+    pub shortlists_off: u64,
+    /// Passes with draft rows of which none was accepted.
+    pub fruitless_passes: u64,
     /// Prompt tokens over all requests.
     pub prompt_tokens: u64,
     /// Prompt tokens taken from held conversations.
@@ -172,11 +190,16 @@ impl EngineStats {
                     "name": s.name,
                     "proposals": s.proposals,
                     "proposed_tokens": s.proposed_tokens,
+                    "proposed_by_depth": s.proposed_by_depth,
                     "rows": s.rows,
                     "accepted_tokens": s.accepted,
                     "acceptance": ratio(s.accepted, s.rows),
                     "rows_by_depth": s.rows_by_depth,
                     "accepted_by_depth": s.accepted_by_depth,
+                    "scored_by_depth": s.scored_by_depth,
+                    "scored_hits_by_depth": s.scored_hits_by_depth,
+                    "scored_by_claim": s.scored_by_claim,
+                    "scored_hits_by_claim": s.scored_hits_by_claim,
                 })
             })
             .collect();
@@ -276,6 +299,8 @@ impl EngineStats {
             "draft_sources": sources,
         });
         value["passes_by_rows"] = Value::Array(passes_by_rows);
+        value["draft_shortlist"]["switched_off"] = json!(self.shortlists_off);
+        value["fruitless_passes"] = json!(self.fruitless_passes);
         value["cost_profile"] = json!(self.cost_profile);
         value
     }

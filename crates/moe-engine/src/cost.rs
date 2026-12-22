@@ -30,6 +30,9 @@ pub struct DeviceCost {
     pub profile: CostProfile,
     /// Seconds of one step of the model's draft head.
     pub draft_step_s: f64,
+    /// Seconds of one step of the draft head when it draws from a short list
+    /// (`draft_step_list_rel` in the profile file), if the profile names it.
+    pub draft_step_list_s: Option<f64>,
     /// Most rows a pass with drafts may have on this device (`max_rows` in
     /// the profile file): where passes of more rows cost far more per row,
     /// the gate does not plan them. `None`: no limit beyond the engine's.
@@ -65,11 +68,35 @@ fn parse(profile: &Value) -> Option<DeviceCost> {
         name: profile["name"].as_str()?.to_owned(),
         profile: CostProfile::new(pass_s)?,
         draft_step_s,
+        draft_step_list_s: profile["draft_step_list_rel"]
+            .as_f64()
+            .map(|r| r * unit)
+            .filter(|s| s.is_finite() && *s > 0.0),
         max_rows: profile["max_rows"]
             .as_u64()
             .and_then(|m| usize::try_from(m).ok())
             .filter(|m| *m >= 1),
     })
+}
+
+impl DeviceCost {
+    /// The share of generated tokens missing from a draft short list above which drafting from
+    /// the whole vocabulary is faster on this device
+    /// ([`crate::shortlist::break_even_miss_share`]), if the profile names the draft step with
+    /// a list.
+    pub fn shortlist_max_miss(&self) -> Option<f64> {
+        let unit = self.profile.pass_seconds(1);
+        let list = self.draft_step_list_s?;
+        (unit > 0.0).then(|| {
+            crate::shortlist::break_even_miss_share(
+                self.profile.pass_seconds(2) / unit,
+                list / unit,
+                self.draft_step_s / unit,
+                moe_draft::GateConfig::default().prior_accept,
+                crate::shortlist::DEFAULT_LOST_SHARE,
+            )
+        })
+    }
 }
 
 /// The built-in profile for a backend described as `backend` (the backend name the engine is
@@ -125,6 +152,27 @@ mod tests {
         assert!(exact.name.contains("exact"));
         // Ratios only: a pass of one row is the unit of every profile.
         assert_eq!(cost.profile.pass_seconds(1), exact.profile.pass_seconds(1));
+        // The shipped timing table has no separate shortlist measurement. The
+        // engine uses its configured threshold rather than inventing a time.
+        assert_eq!(cost.shortlist_max_miss(), None);
+        let mut with_list = data["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == cost.name)
+            .unwrap()
+            .clone();
+        with_list["draft_step_list_rel"] = serde_json::json!(0.104);
+        let cost = parse(&with_list).unwrap();
+        // When the profile names a draft step with a list, it pays unless a large share
+        // of the generated tokens is missing from it, and never if it saves nothing.
+        let max_miss = cost.shortlist_max_miss().unwrap();
+        assert!((0.2..0.8).contains(&max_miss), "{max_miss}");
+        let same = DeviceCost {
+            draft_step_list_s: Some(cost.draft_step_s),
+            ..cost.clone()
+        };
+        assert_eq!(same.shortlist_max_miss(), Some(0.0));
         assert!(builtin_cost("moe-ref (CPU)").is_none());
         assert!(resolve(&CostChoice::Off, name).is_none());
     }

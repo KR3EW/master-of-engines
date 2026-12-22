@@ -37,6 +37,7 @@ mod stats;
 pub mod toy;
 mod types;
 mod worker;
+pub use worker::enable_audit;
 pub mod write;
 
 pub use cost::{CostChoice, DeviceCost, builtin_cost};

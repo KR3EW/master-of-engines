@@ -60,6 +60,9 @@ pub struct Args {
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
+    if args.backend.device_profile.is_some() {
+        return Err("device profiles are available with serve and batch".into());
+    }
     let draft = if args.no_draft {
         Policy::Off
     } else {

@@ -4,6 +4,7 @@ mod batch;
 mod generate;
 mod inspect;
 mod model;
+mod profile;
 mod serve;
 
 use std::io::Write as _;
@@ -39,8 +40,8 @@ enum Command {
     Generate(generate::Args),
     /// Serve the OpenAI-compatible HTTP interface.
     ///
-    /// Configured with the MOE_* environment variables of the server (see docs/server.md);
-    /// binds to the loopback interface unless MOE_HOST says otherwise. On SIGINT or SIGTERM it
+    /// Use --device-profile for both inference paths. Optional server settings (docs/server.md)
+    /// can override the default loopback binding. On SIGINT or SIGTERM it
     /// takes no new requests and lets running answers finish for MOE_SHUTDOWN_GRACE_S seconds
     /// (default 30); a second signal stops at once. Refuses to start, naming the missing files,
     /// if the model directory is incomplete.
@@ -69,7 +70,11 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("moe: {error}");
-            ExitCode::FAILURE
+            if error.contains("kernel compile:") {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

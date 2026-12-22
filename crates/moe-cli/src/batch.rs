@@ -18,42 +18,33 @@ use moe_core::{
 };
 use moe_engine::{EngineConfig, Event, Finish, Policy, Request, SamplerParams};
 use moe_tokenizer::{ChatRequest, Message, PromptFormat};
-use moe_vk::backend::{VkBackend, VkCheckpoint};
+use moe_vk::backend::VkBackend;
 use serde_json::{Value, json};
 
 use crate::model;
-
-/// The limits of the first pass of a run, when the caller gave first uses an abort limit of
-/// their own (`--first-use-abort-after`): which limits to set for it and which to go back to.
-/// The limits to go back to are remembered once and stay remembered until they are set again,
-/// so a run that ends before its first pass (an error while opening or reading the prompt)
-/// cannot leave the raised limit to the runs after it.
-#[derive(Debug, Default, PartialEq)]
-struct FirstPass {
-    /// Budget and abort limit to go back to, while the first-pass limit is set.
-    back: Option<(f64, f64)>,
+fn encode(format: &PromptFormat, r: &Run) -> Result<Vec<u32>, String> {
+    let mut messages = Vec::new();
+    if let Some(system) = &r.system {
+        messages.push(Message::system(system.as_str()));
+    }
+    messages.push(Message::user(r.prompt.as_str()));
+    let tokens = format
+        .encode_chat(&ChatRequest {
+            messages,
+            reasoning_effort: r.effort,
+            ..ChatRequest::default()
+        })
+        .map_err(|e| format!("cannot encode the prompt: {e}"))?
+        .tokens;
+    if r.expected.is_some_and(|n| n != tokens.len() as u64) {
+        return Err(format!("{}: prompt length {}", r.name, tokens.len()));
+    }
+    Ok(tokens)
 }
 
-impl FirstPass {
-    /// Before a run. `now` are budget and abort limit of the backend, `first_use` the abort
-    /// limit of first uses. Returns the limits to set, if any.
-    fn begin(&mut self, now: (f64, f64), first_use: f64) -> Option<(f64, f64)> {
-        // A run before this one may have ended without a pass: its limit is still set, and
-        // the limits to go back to are the remembered ones, not `now`.
-        let (budget, abort) = *self.back.get_or_insert(now);
-        if first_use > abort {
-            Some((budget, first_use))
-        } else {
-            self.back = None;
-            None
-        }
-    }
-
-    /// After a pass, and when a run ended whatever way: the limits to go back to, if the
-    /// first-pass limit is set.
-    fn end(&mut self) -> Option<(f64, f64)> {
-        self.back.take()
-    }
+fn digest(tokens: &[u32]) -> String {
+    let bytes: Vec<_> = tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
+    moe_pack::Digest::of(&bytes).to_string()
 }
 
 /// Arguments of `moe batch`.
@@ -63,8 +54,9 @@ pub struct Args {
     #[arg(long)]
     model: PathBuf,
     /// The runs: a JSON file `{"runs": [{"name", "prompt" | "prompt_file", "max_tokens",
-    /// "seed", "temperature", "draft", "draft_sources", "draft_shortlist", "kernel_tuning",
-    /// "time_limit_s"}, ...]}` (all but `name` and the prompt optional).
+    /// "seed", "temperature", "draft", "draft_sources", "draft_shortlist",
+    /// "draft_shortlist_in_step", "kernel_tuning", "time_limit_s"}, ...]}` (all but `name` and
+    /// the prompt optional).
     #[arg(long)]
     runs: PathBuf,
     /// File that gets one JSON line per finished run (appended).
@@ -83,25 +75,35 @@ pub struct Args {
     /// the walk is a check: it lists the kernels the cache lacks and fails if there are any.
     #[arg(long, value_name = "DEVICE")]
     kernel_cache_for: Option<String>,
+    /// Trace each guarded submission to a new file. Safety checks always run.
+    #[arg(long)]
+    submission_trace: Option<PathBuf>,
+    /// Check the profile cache without opening Vulkan or loading weights.
+    #[arg(long)]
+    verify_cache_only: bool,
     #[command(flatten)]
     backend: model::BackendArgs,
 }
 
 /// The backend shared by the engines of the runs, one at a time.
-#[derive(Clone)]
-struct Shared {
-    inner: Arc<Mutex<VkBackend>>,
+struct Shared<B = VkBackend> {
+    inner: Arc<Mutex<B>>,
     desc: ModelDesc,
     /// Conversations opened and not closed (closed at the end of a run).
     open: Arc<Mutex<BTreeSet<ConversationId>>>,
-    /// The limits of the first pass of a run ([`FirstPass`]).
-    cold: Arc<Mutex<FirstPass>>,
-    /// The abort limit of first uses (`--abort-after`, or `--first-use-abort-after`).
-    first_use_abort_s: f64,
 }
 
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, VkBackend> {
+impl<B> Clone for Shared<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            desc: self.desc.clone(),
+            open: self.open.clone(),
+        }
+    }
+}
+impl<B: Backend> Shared<B> {
+    fn lock(&self) -> MutexGuard<'_, B> {
         match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -120,33 +122,8 @@ impl Shared {
         }
     }
 
-    /// Before a run: its first pass (a fresh conversation, programs used for the first time
-    /// in this engine) runs under the abort limit the caller gave first uses, if it gave
-    /// one. Without `--first-use-abort-after` no limit changes.
-    fn cold_start(&self) {
-        let mut b = self.lock();
-        let mut cold = match self.cold.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some((budget, abort)) = cold.begin(b.submission_limits(), self.first_use_abort_s) {
-            b.set_submission_limits(budget, abort);
-        }
-    }
-
-    /// After a pass, and at the end of a run: the limits of before the cold start.
-    fn warm(&self, b: &mut VkBackend) {
-        let mut cold = match self.cold.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some((budget, abort)) = cold.end() {
-            b.set_submission_limits(budget, abort);
-        }
-    }
-
     /// Closes what the last run left open.
-    fn close_all(&self) -> Vec<ConversationId> {
+    fn close_all(&self) -> Result<Vec<ConversationId>, String> {
         let left: Vec<ConversationId> = match self.open.lock() {
             Ok(mut g) => std::mem::take(&mut *g).into_iter().collect(),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner())
@@ -155,17 +132,15 @@ impl Shared {
         };
         let mut b = self.lock();
         for c in &left {
-            let _ = b.close(*c);
+            b.close(*c).map_err(|e| e.to_string())?;
         }
-        // A run that ended before its first pass still has the first-pass limit.
-        self.warm(&mut b);
-        left
+        Ok(left)
     }
 }
 
-impl Backend for Shared {
-    type Error = moe_vk::Error;
-    type Checkpoint = VkCheckpoint;
+impl<B: Backend> Backend for Shared<B> {
+    type Error = B::Error;
+    type Checkpoint = B::Checkpoint;
 
     fn desc(&self) -> &ModelDesc {
         &self.desc
@@ -188,10 +163,7 @@ impl Backend for Shared {
         rows: &[RowRequest],
         options: &PassOptions,
     ) -> Result<PassOutput, Self::Error> {
-        let mut b = self.lock();
-        let r = b.forward(rows, options);
-        self.warm(&mut b);
-        r
+        self.lock().forward(rows, options)
     }
     fn commit(&mut self, rows: &[u32]) -> Result<(), Self::Error> {
         self.lock().commit(rows)
@@ -235,10 +207,7 @@ impl Backend for Shared {
         specs: &[Option<PickSpec<'_>>],
         options: &PassOptions,
     ) -> Result<PickedPass, Self::Error> {
-        let mut b = self.lock();
-        let r = b.forward_picked(rows, specs, options);
-        self.warm(&mut b);
-        r
+        self.lock().forward_picked(rows, specs, options)
     }
     fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
         self.lock().set_draft_shortlist(conversation, tokens);
@@ -266,16 +235,16 @@ impl Backend for Shared {
         &mut self,
         task: &mut PrefillTask,
     ) -> Result<PrefillStep<Self::Checkpoint>, Self::Error> {
-        let mut b = self.lock();
-        let r = b.prefill_step(task);
-        self.warm(&mut b);
-        r
+        self.lock().prefill_step(task)
     }
     fn prefill_abort(&mut self, task: PrefillTask) -> Result<Position, Self::Error> {
         self.lock().prefill_abort(task)
     }
     fn state_size(&self, conversation: ConversationId) -> Option<StateSize> {
         self.lock().state_size(conversation)
+    }
+    fn checkpoint_capacity(&self) -> Option<usize> {
+        self.lock().checkpoint_capacity()
     }
     fn checkpoint_bytes(&self, checkpoint: &Self::Checkpoint) -> Option<u64> {
         self.lock().checkpoint_bytes(checkpoint)
@@ -294,6 +263,9 @@ impl Backend for Shared {
 
 /// One run of the list.
 struct Run {
+    system: Option<String>,
+    effort: Option<moe_tokenizer::ReasoningEffort>,
+    expected: Option<u64>,
     name: String,
     prompt: String,
     max_tokens: u32,
@@ -301,15 +273,40 @@ struct Run {
     temperature: Option<f32>,
     draft: Policy,
     sources: String,
+    chain: bool,
     shortlist: bool,
+    /// Draw from the short list inside the submission of the draft step (the default).
+    shortlist_in_step: bool,
     tuning: Option<String>,
     time_limit_s: Option<f64>,
 }
 
-fn runs_of(path: &PathBuf) -> Result<Vec<Run>, String> {
+fn runs_of(path: &PathBuf, profile: Option<&crate::profile::Profile>) -> Result<Vec<Run>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if let Some(p) = profile {
+        for run in v["runs"].as_array_mut().ok_or("expected runs array")? {
+            if !run.is_object()
+                || run.get("kernel_tuning").is_some()
+                || run.get("draft_shortlist").is_some_and(|x| x != true)
+                || run
+                    .get("draft_shortlist_in_step")
+                    .is_some_and(|x| x != true)
+            {
+                return Err("incompatible profile run".into());
+            }
+            if run.get("draft").is_none() {
+                run["draft"] = json!(p.draft.to_string());
+            }
+            if run.get("draft_shortlist").is_none() {
+                run["draft_shortlist"] = json!(true);
+            }
+        }
+    }
     let base = path.parent().map(PathBuf::from).unwrap_or_default();
+    parse_runs(&v, &base)
+}
+fn parse_runs(v: &Value, base: &std::path::Path) -> Result<Vec<Run>, String> {
     let list = v["runs"]
         .as_array()
         .ok_or_else(|| "the run file needs a list `runs`".to_owned())?;
@@ -335,7 +332,18 @@ fn runs_of(path: &PathBuf) -> Result<Vec<Run>, String> {
         if !["all", "mtp", "lookup"].contains(&sources.as_str()) {
             return Err(format!("run {name}: draft_sources {sources:?}"));
         }
+        if r.get("draft_chain").is_some() || r.get("series").is_some() {
+            return Err("select chained drafts through the profile".into());
+        }
         out.push(Run {
+            system: r["system"].as_str().map(String::from),
+            effort: match r["effort"].as_str() {
+                None => None,
+                Some("low") => Some(moe_tokenizer::ReasoningEffort::Low),
+                Some("max") => Some(moe_tokenizer::ReasoningEffort::Max),
+                _ => return Err("invalid effort".into()),
+            },
+            expected: r["expected_prompt_tokens"].as_u64(),
             name,
             prompt,
             max_tokens: u32::try_from(r["max_tokens"].as_u64().unwrap_or(256))
@@ -344,8 +352,18 @@ fn runs_of(path: &PathBuf) -> Result<Vec<Run>, String> {
             temperature: r["temperature"].as_f64().map(|t| t as f32),
             draft,
             sources,
+            chain: false,
             shortlist: r["draft_shortlist"].as_bool().unwrap_or(false),
-            tuning: r["kernel_tuning"].as_str().map(str::to_owned),
+            shortlist_in_step: r["draft_shortlist_in_step"].as_bool().unwrap_or(true),
+            // A tuning file relative to the run file, like the prompt files
+            // (the names `device`, `standard`, ... and absolute paths as they are).
+            tuning: r["kernel_tuning"].as_str().map(|t| {
+                if t.ends_with(".json") && !std::path::Path::new(t).is_absolute() {
+                    base.join(t).display().to_string()
+                } else {
+                    t.to_owned()
+                }
+            }),
             time_limit_s: r["time_limit_s"].as_f64(),
         });
     }
@@ -353,9 +371,16 @@ fn runs_of(path: &PathBuf) -> Result<Vec<Run>, String> {
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
-    let runs = runs_of(&args.runs)?;
-    let t_load = Instant::now();
     let mut backend_args = args.backend.clone();
+    backend_args.resolve_profile()?;
+    if args.verify_cache_only {
+        let n = moe_vk::compile::Compiler::new(backend_args.kernel_cache.clone())
+            .pin_replay(crate::profile::KEYS)
+            .map_err(|e| e.to_string())?;
+        return Ok(format!("profile cache: {n} verified"));
+    }
+    let mut runs = runs_of(&args.runs, backend_args.profile.as_ref())?;
+    let t_load = Instant::now();
     if let Some(device) = &args.kernel_cache_for {
         backend_args.cache_walk =
             Some(moe_vk::device::WalkDevice::from_name(device).map_err(|e| e.to_string())?);
@@ -363,9 +388,25 @@ pub fn run(args: &Args) -> Result<String, String> {
         backend_args.backend = model::BackendKind::Vulkan;
     }
     let walking = backend_args.cache_walk.is_some();
+    if let Some(p) = &backend_args.profile {
+        for r in &mut runs {
+            r.chain = p.chain;
+        }
+    }
+    if !walking {
+        moe_vk::audit::start_guarded(
+            args.submission_trace.as_deref(),
+            backend_args.profile.as_ref().is_some_and(|p| p.direct),
+        )?;
+        moe_engine::enable_audit();
+    }
     let loaded = model::load(&args.model, None, &backend_args)?;
     let load_s = t_load.elapsed().as_secs_f64();
-    let base = model::engine_config(&loaded, Policy::Gate);
+    let mut base = model::engine_config(&loaded, Policy::Gate);
+    if backend_args.profile.is_some() {
+        base.max_active = 1;
+        base.max_held = 1;
+    }
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;
@@ -377,11 +418,6 @@ pub fn run(args: &Args) -> Result<String, String> {
         inner: Arc::new(Mutex::new(*vk)),
         desc,
         open: Arc::new(Mutex::new(BTreeSet::new())),
-        cold: Arc::new(Mutex::new(FirstPass::default())),
-        first_use_abort_s: model::first_use_limit(
-            backend_args.abort_after,
-            backend_args.first_use_abort_after,
-        )?,
     };
     let format = PromptFormat::new(&tokenizer).map_err(|e| format!("prompt format: {e}"))?;
     let mut out = std::fs::OpenOptions::new()
@@ -394,7 +430,9 @@ pub fn run(args: &Args) -> Result<String, String> {
             .and_then(|()| out.flush())
             .map_err(|e| format!("{}: {e}", args.out.display()))
     };
+    let setup = &loaded.memory_plan;
     line(&json!({
+        "setup":setup,
         "batch": args.runs.display().to_string(),
         "backend": base.backend_name,
         "load_seconds": load_s,
@@ -407,8 +445,9 @@ pub fn run(args: &Args) -> Result<String, String> {
         if args.only.as_deref().is_some_and(|o| !r.name.contains(o)) {
             continue;
         }
-        let result = one(&shared, &base, &format, r, &first_tuning);
-        let left = shared.close_all();
+        let tokens = encode(&format, r)?;
+        let result = one(&shared, &base, tokens, r, &first_tuning);
+        let left = shared.close_all()?;
         let lost = shared.lock().gpu().is_lost();
         let mut v = match result {
             // A walk computes nothing: what the run returned is void and not written.
@@ -468,13 +507,15 @@ pub fn run(args: &Args) -> Result<String, String> {
 fn one(
     shared: &Shared,
     base: &EngineConfig,
-    format: &PromptFormat,
+    prompt: Vec<u32>,
     r: &Run,
     first_tuning: &moe_vk::kernel_choice::KernelTuning,
 ) -> Result<Value, String> {
     {
         let mut b = shared.lock();
+        b.set_draft_chain(r.chain);
         b.set_draft_shortlist_enabled(r.shortlist);
+        b.set_draft_shortlist_in_step(r.shortlist_in_step);
         let tuning = match &r.tuning {
             Some(t) => moe_vk::kernel_choice::KernelTuning::from_arg(t)
                 .map_err(|e| e.to_string())?
@@ -487,13 +528,15 @@ fn one(
     }
     let mut config = base.clone();
     config.draft = r.draft;
+
     match r.sources.as_str() {
         "mtp" => config.lookup = false,
         "lookup" => config.mtp = false,
         _ => {}
     }
+
+    let before = shared.lock().chain_steps();
     let gpu_before = shared.lock().gpu_totals().clone();
-    shared.cold_start();
     let engine = moe_engine::Engine::start(shared.clone(), config)
         .map_err(|e| format!("cannot start the engine: {e}"))?;
     let mut sampler = engine
@@ -503,16 +546,11 @@ fn one(
     if let Some(t) = r.temperature {
         sampler.temperature = t;
     }
-    let prompt = format
-        .encode_chat(&ChatRequest {
-            messages: vec![Message::user(r.prompt.as_str())],
-            ..ChatRequest::default()
-        })
-        .map_err(|e| format!("cannot encode the prompt: {e}"))?;
+
     let started = Instant::now();
     let generation = engine
         .generate(Request {
-            prompt: prompt.tokens,
+            prompt,
             sampler: sampler.clone(),
             seed: r.seed,
             max_tokens: r.max_tokens,
@@ -555,6 +593,8 @@ fn one(
     let backend_name = engine.backend_name().to_owned();
     engine.shutdown();
     drop(engine);
+
+    let after = shared.lock().chain_steps();
     let gpu_after = shared.lock().gpu_totals().clone();
     let gpu: BTreeMap<String, f64> = gpu_after
         .iter()
@@ -568,9 +608,12 @@ fn one(
         "backend": backend_name,
         "draft": format!("{:?}", r.draft),
         "draft_sources": r.sources,
+        "draft_chain":r.chain,"chain_steps":after-before,
         "draft_shortlist": r.shortlist,
+        "draft_shortlist_in_step": r.shortlist_in_step,
         "kernels": shared.lock().kernel_tuning().name,
         "tokens": tokens,
+        "tokens_sha256_le":digest(&tokens),
         "finish_reason": finish,
         "time_limit_reached": timed_out,
         "seed": summary.seed,
@@ -588,46 +631,4 @@ fn one(
         "engine": stats.to_json(),
         "gpu_seconds": gpu,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The limits a batch was started with.
-    const SET: (f64, f64) = (0.2, 0.3);
-
-    #[test]
-    fn without_a_limit_for_first_uses_no_limit_changes() {
-        let mut first = FirstPass::default();
-        // `--abort-after` is the limit of first uses too.
-        assert_eq!(first.begin(SET, SET.1), None);
-        assert_eq!(first.end(), None);
-        assert_eq!(first, FirstPass::default());
-    }
-
-    #[test]
-    fn the_first_pass_gets_its_limit_and_the_run_goes_back() {
-        let mut first = FirstPass::default();
-        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
-        assert_eq!(first.end(), Some(SET), "after the first pass");
-        assert_eq!(first.end(), None, "only once");
-    }
-
-    /// A run that ends before any pass (it failed while opening its conversation or reading
-    /// its prompt) leaves the first-pass limit on the backend. The next run must not take
-    /// that for the limit to go back to.
-    #[test]
-    fn a_run_without_a_pass_does_not_leave_its_limit_to_the_next() {
-        let mut first = FirstPass::default();
-        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
-        // No pass, no end: the backend still has (0.2, 30.0) when the next run begins.
-        assert_eq!(first.begin((0.2, 30.0), 30.0), Some((0.2, 30.0)));
-        assert_eq!(first.end(), Some(SET));
-        // And when the end of the run is noted, the next run starts from the set limits.
-        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
-        assert_eq!(first.end(), Some(SET));
-        assert_eq!(first.begin(SET, 30.0), Some((0.2, 30.0)));
-        assert_eq!(first.end(), Some(SET));
-    }
 }
