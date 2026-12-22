@@ -92,6 +92,26 @@ pub struct EngineStats {
     /// Checkpoints dropped to stay within what the backend can hold (points to return to;
     /// reusing a prompt from there recomputes more, nothing else changes).
     pub checkpoints_dropped: u64,
+    /// Conversations in host memory ([`crate::EngineConfig::max_parked_bytes`]).
+    pub parked: u64,
+    /// Host bytes they hold; what they share counts once.
+    pub parked_bytes: u64,
+    /// Conversations dropped from host memory for want of room.
+    pub parked_dropped: u64,
+    /// Conversations moved to host memory, the seconds of all and of the longest move.
+    pub parks: u64,
+    /// See [`EngineStats::parks`].
+    pub park_seconds: f64,
+    /// See [`EngineStats::parks`].
+    pub park_longest_s: f64,
+    /// Prompts continued from a conversation in host memory.
+    pub loads: u64,
+    /// Seconds spent finding, copying and loading what prompts reuse.
+    pub reuse_seconds: f64,
+    /// Written tokens read again as a prompt while no request was there, for the next turn.
+    pub settled_tokens: u64,
+    /// Seconds of that.
+    pub settle_seconds: f64,
     /// Generated tokens that were on the draft short list of their conversation before they
     /// appeared, and those that were not.
     pub shortlist_coverage: (u64, u64),
@@ -300,6 +320,30 @@ impl EngineStats {
         });
         value["passes_by_rows"] = Value::Array(passes_by_rows);
         value["draft_shortlist"]["switched_off"] = json!(self.shortlists_off);
+        value["parked"] = json!({
+            "conversations": self.parked,
+            "bytes": self.parked_bytes,
+            "moves": self.parks,
+            "seconds": self.park_seconds,
+            "longest_s": self.park_longest_s,
+            "loads": self.loads,
+            "dropped": self.parked_dropped,
+        });
+        // Never one number for both: what was computed, what was not, and what a caller sees.
+        let rate = |tokens: u64, seconds: f64| (seconds > 0.0).then(|| tokens as f64 / seconds);
+        value["prompt_rates"] = json!({
+            "computed_tokens": self.prefill_rows,
+            "computed_seconds": self.prefill_seconds,
+            "computed_tokens_per_s": rate(self.prefill_rows, self.prefill_seconds),
+            "reused_tokens": self.cached_tokens,
+            "reuse_seconds": self.reuse_seconds,
+            "between_requests_tokens": self.settled_tokens,
+            "between_requests_seconds": self.settle_seconds,
+            "effective_tokens_per_s": rate(
+                self.prefill_rows + self.cached_tokens,
+                self.prefill_seconds + self.reuse_seconds,
+            ),
+        });
         value["fruitless_passes"] = json!(self.fruitless_passes);
         value["cost_profile"] = json!(self.cost_profile);
         value

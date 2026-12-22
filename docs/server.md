@@ -157,6 +157,25 @@ the number of tokens it holds divided by how many requests ago it was last used.
 is held, the conversation that ended last is not chosen while another can go. Nothing is dropped
 for being idle, and a conversation that is being read or written is never dropped.
 
+`moe serve --hold N` holds N finished conversations (1 to 4) and changes what is reused: an
+answer then has the tokens it would have after a cold read. A backend may round the rows of a
+prompt in groups and written tokens in another way, so a prompt continues only from checkpoints
+at whole groups inside what was read as a prompt: every 4096 tokens or more, after the first
+and the last message start, where two prompts parted, and at the end. The answer is read again
+as a prompt after it is out, while no request waits, so the next turn reads only what is new; a
+request that arrives meanwhile and does not continue it stops that. The next turn of a chat goes
+on in place. With `--users` prompts are read one after the other, and a prompt may continue
+from what the chat of another user has read, also while that one is written.
+
+With `--park-bytes SIZE` conversations beyond N move to host memory instead of being dropped,
+and a later prompt takes them back without reading. Common beginnings are kept once. The copies
+run after the answer is out, in submissions of at most 32 MiB. Host memory holds what users
+wrote; nothing of it is logged or written to disk, and it is gone when the server stops.
+
+`timings` and `/metrics` never mix the two rates: `prompt_per_second` counts computed tokens
+only, `cache_n` the reused ones, `prompt_effective_per_second` both. The engine's `prompt_rates`
+has the same three as sums, and apart from them what was read between requests.
+
 Prompts are read in steps: in chunks of the size the backend prefers (`moe serve --prefill-chunk`
 sets it; 2048 by default on Vulkan, 4096 or 10240 with the Radeon profile, 64 on the reference), each chunk in short steps (one device
 submission each on the Vulkan backend). Between two steps the engine runs a writing pass of the

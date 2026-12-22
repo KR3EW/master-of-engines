@@ -40,6 +40,9 @@ pub struct BackendArgs {
     /// what the engine takes. More than one is for `moe serve` on the Vulkan backend.
     #[arg(long, value_parser = parse_users)]
     pub users: Option<u32>,
+    /// Finished conversations to hold for exact reuse (`moe serve --hold`).
+    #[arg(skip)]
+    pub hold: Option<u32>,
     /// Backend: auto (Vulkan if a suitable device is present, else the reference), reference
     /// or vulkan.
     #[arg(long, value_enum, default_value = "auto")]
@@ -358,7 +361,11 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     if let Some(profile) = &args.profile {
         profile.configure(&mut options)?;
     }
-    options.for_users(args.users.unwrap_or(1));
+    let users = args.users.unwrap_or(1);
+    match args.hold {
+        Some(held) => options.hold(held, users),
+        None => options.for_users(users),
+    }
     Ok(options)
 }
 
@@ -1192,6 +1199,22 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         // 0: the backend's preference.
         prefill_chunk: loaded.prefill_chunk.unwrap_or(0),
         ..EngineConfig::default()
+    }
+}
+
+/// Exact reuse on the loaded backend: the attention of the prompt path rounds four rows
+/// together, and it reads prompts from its threshold on.
+pub fn exact_reuse(loaded: &Loaded) -> moe_engine::ExactReuse {
+    let special = |name: &&str| loaded.tokenizer.special_id(name);
+    moe_engine::ExactReuse {
+        step: 4,
+        min: VkOptions::default().prefill_threshold as usize,
+        native: loaded.vulkan,
+        parts: ["[INST]", "[AVAILABLE_TOOLS]", "[TOOL_RESULTS]"]
+            .iter()
+            .filter_map(special)
+            .collect(),
+        grid: 4096,
     }
 }
 

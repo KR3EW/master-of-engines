@@ -136,6 +136,12 @@ pub struct EngineConfig {
     pub max_queue: usize,
     /// A held conversation is only reused if at least this many prompt tokens can be kept.
     pub min_reuse: usize,
+    /// Reuse prompts only where the answer keeps the tokens of a cold read
+    /// ([`crate::ExactReuse`]). `None`: wherever a held conversation agrees.
+    pub exact_reuse: Option<crate::ExactReuse>,
+    /// With [`EngineConfig::exact_reuse`]: host bytes for conversations that leave the backend;
+    /// a later prompt takes them back ([`moe_core::Backend::load_image`]). `0`: they are gone.
+    pub max_parked_bytes: u64,
     /// Sampler settings to recommend for the model; the HTTP server uses them for fields a
     /// request leaves out. `None`: take the vendor's recommendation from the model description
     /// of the backend ([`moe_core::ModelFamily::recommended_sampling`]).
@@ -176,6 +182,8 @@ impl Default for EngineConfig {
             max_held_bytes: 0,
             max_queue: 64,
             min_reuse: 4,
+            exact_reuse: None,
+            max_parked_bytes: 0,
             recommended_sampling: None,
         }
     }

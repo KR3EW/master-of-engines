@@ -30,6 +30,7 @@
 pub mod cost;
 mod engine;
 pub mod frequent;
+mod reuse;
 #[cfg(feature = "server")]
 mod serve;
 pub mod shortlist;
@@ -43,6 +44,7 @@ pub mod write;
 pub use cost::{CostChoice, DeviceCost, builtin_cost};
 pub use engine::{Engine, Generation, SubmitError};
 pub use frequent::{DEFAULT_BUILTIN_TOKENS, builtin_frequent};
+pub use reuse::ExactReuse;
 pub use shortlist::DraftShortlist;
 pub use stats::{EngineStats, PassBucket, SourceCounters};
 pub use types::{

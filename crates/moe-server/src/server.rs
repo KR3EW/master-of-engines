@@ -1437,7 +1437,9 @@ fn usage_json(job: &Job, finish: Option<&Finish>, log: &mut RequestLog) -> (Valu
         "predicted_n": log.completion_tokens,
         "prompt_ms": log.engine_prompt.map(millis),
         "predicted_ms": log.engine_generation.map(millis),
+        // Computed tokens only; the effective rate counts the reused ones as well.
         "prompt_per_second": per_second(log.prompt_tokens - log.cached_tokens, log.engine_prompt),
+        "prompt_effective_per_second": per_second(log.prompt_tokens, log.engine_prompt),
         "predicted_per_second": per_second(log.completion_tokens, log.engine_generation),
         "queue_ms": millis(log.queue),
         "ttft_ms": log.first_token.map(millis),

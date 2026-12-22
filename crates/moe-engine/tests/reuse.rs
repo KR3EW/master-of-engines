@@ -1,0 +1,705 @@
+//! Reusing prompts with the tokens of a cold read, on a backend that rounds like a device: the
+//! hidden "bits" of a prompt row depend on the group of four rows it was read in, those of a
+//! written row on the write path. A reuse from the wrong place changes the answer here.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+use moe_core::prefill::{PrefillRequest, PrefillStep, PrefillTask};
+use moe_core::{
+    Backend, ConversationState, ImagePoint, ModelDesc, MtpDraft, PassOptions, PassOutput,
+    RowRequest, StateImage,
+};
+use moe_engine::toy::{ToyBackend, ToyError};
+use moe_engine::{Engine, EngineConfig, ExactReuse, Finish, Policy, Request, SamplerParams};
+
+const VOCAB: usize = 64;
+/// Starts a message.
+const INST: u32 = 3;
+/// Shortest prompt on the prompt path.
+const MIN: usize = 32;
+const CAPACITY: usize = 16;
+/// Shares of several users: four checkpoints for each conversation.
+const EACH: usize = 4;
+
+fn mix(a: u64, b: u64) -> u64 {
+    let mut x = a.rotate_left(23) ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 27)
+}
+
+#[derive(Clone, Default)]
+struct Conv {
+    tokens: Vec<u32>,
+    /// The state after every token.
+    state: Vec<u64>,
+}
+
+impl Conv {
+    fn last(&self) -> u64 {
+        self.state.last().copied().unwrap_or(1)
+    }
+    /// Reads a prompt from the end on: groups of four rows counted from there.
+    fn read(&mut self, tokens: &[u32]) {
+        for group in tokens.chunks(4) {
+            let before = self.last();
+            let all = group.iter().fold(before, |h, &t| mix(h, u64::from(t)));
+            for &t in group {
+                let next = mix(self.last() ^ all, u64::from(t));
+                self.tokens.push(t);
+                self.state.push(next);
+            }
+        }
+    }
+    fn write(&mut self, token: u32) {
+        let next = mix(self.last() ^ 0x77, u64::from(token));
+        self.tokens.push(token);
+        self.state.push(next);
+    }
+}
+
+/// A checkpoint, counted while it lives.
+struct Point(usize, Arc<AtomicUsize>);
+
+impl Drop for Point {
+    fn drop(&mut self) {
+        self.1.fetch_sub(1, Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    prompt_rows: AtomicU64,
+    loads: AtomicU64,
+    live: Arc<AtomicUsize>,
+}
+
+struct Rounding {
+    toy: ToyBackend,
+    convs: HashMap<u64, Conv>,
+    /// Rows of the last pass: conversation, token, state after it.
+    pass: Vec<(u64, u32)>,
+    counters: Arc<Counters>,
+    max_conversations: usize,
+    capacity: usize,
+    /// Tokens of the running prompt that are read.
+    read: Option<usize>,
+}
+
+impl Rounding {
+    fn new(counters: Arc<Counters>, max_conversations: usize, capacity: usize) -> Self {
+        Rounding {
+            toy: ToyBackend::new(VOCAB, 0),
+            convs: HashMap::new(),
+            pass: Vec::new(),
+            counters,
+            max_conversations,
+            capacity,
+            read: None,
+        }
+    }
+    fn conv(&self, c: u64) -> Result<&Conv, ToyError> {
+        self.convs.get(&c).ok_or(ToyError::UnknownConversation(c))
+    }
+    fn point(&self, len: usize) -> Point {
+        let live = self.counters.live.fetch_add(1, Relaxed) + 1;
+        assert!(live <= self.capacity + 1, "{live} checkpoints");
+        Point(len, self.counters.live.clone())
+    }
+    fn insert(&mut self, c: u64, conv: Conv) {
+        assert!(self.convs.insert(c, conv).is_none());
+        assert!(self.convs.len() <= self.max_conversations, "conversations");
+    }
+}
+
+impl Backend for Rounding {
+    type Error = ToyError;
+    type Checkpoint = Point;
+
+    fn desc(&self) -> &ModelDesc {
+        self.toy.desc()
+    }
+    fn open(&mut self, c: u64) -> Result<(), ToyError> {
+        self.insert(c, Conv::default());
+        Ok(())
+    }
+    fn close(&mut self, c: u64) -> Result<(), ToyError> {
+        self.convs
+            .remove(&c)
+            .map(|_| ())
+            .ok_or(ToyError::UnknownConversation(c))
+    }
+    fn committed_len(&self, c: u64) -> Option<u64> {
+        self.convs.get(&c).map(|v| v.tokens.len() as u64)
+    }
+    fn forward(&mut self, rows: &[RowRequest], _: &PassOptions) -> Result<PassOutput, ToyError> {
+        let mut out = PassOutput::new(self.desc().dim, VOCAB);
+        let hidden = vec![0.0; self.desc().dim];
+        self.pass.clear();
+        let mut convs: HashMap<u64, Conv> = HashMap::new();
+        for r in rows {
+            let c = r.row.conversation;
+            if let std::collections::hash_map::Entry::Vacant(e) = convs.entry(c) {
+                e.insert(self.conv(c)?.clone());
+            }
+            let conv = convs.get_mut(&c).unwrap();
+            assert_eq!(r.row.position, conv.tokens.len() as u64, "chains only");
+            conv.write(r.token);
+            let state = conv.last();
+            let logits: Vec<f32> = (0..VOCAB as u64)
+                .map(|t| (mix(state, t) >> 44) as f32 / 1e5)
+                .collect();
+            out.push_row(&hidden, r.logits.then_some(&logits[..]), None);
+            self.pass.push((c, r.token));
+        }
+        Ok(out)
+    }
+    fn commit(&mut self, rows: &[u32]) -> Result<(), ToyError> {
+        for &r in rows {
+            let (c, token) = self.pass[r as usize];
+            self.convs.get_mut(&c).unwrap().write(token);
+        }
+        self.pass.clear();
+        Ok(())
+    }
+    fn checkpoint(&mut self, c: u64) -> Result<Point, ToyError> {
+        let len = self.conv(c)?.tokens.len();
+        Ok(self.point(len))
+    }
+    fn rollback(&mut self, c: u64, p: &Point) -> Result<(), ToyError> {
+        let conv = self.convs.get_mut(&c).unwrap();
+        assert!(p.0 <= conv.tokens.len());
+        conv.tokens.truncate(p.0);
+        conv.state.truncate(p.0);
+        Ok(())
+    }
+    fn export_state(&self, _: u64) -> Result<ConversationState, ToyError> {
+        Err(ToyError::Unsupported("state export"))
+    }
+    fn import_state(&mut self, _: u64, _: ConversationState) -> Result<(), ToyError> {
+        Err(ToyError::Unsupported("state import"))
+    }
+    fn mtp_draft(&mut self, _: u64, _: u32, _: usize) -> Result<MtpDraft, ToyError> {
+        Err(ToyError::Unsupported("drafts"))
+    }
+    fn checkpoint_capacity(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+    fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask, ToyError> {
+        let base = self.conv(request.conversation)?.tokens.len();
+        request.check(base as u64).map_err(ToyError::Rows)?;
+        let native = base + request.tokens.len() >= MIN;
+        let chunk = request.chunk;
+        Ok(if native {
+            PrefillTask::native(request, base as u64, chunk)
+        } else {
+            PrefillTask::new(request, base as u64, chunk)
+        })
+    }
+    fn prefill_step(&mut self, task: &mut PrefillTask) -> Result<PrefillStep<Point>, ToyError> {
+        if !task.is_native() {
+            return moe_core::prefill::prefill_step_default(self, task);
+        }
+        // The state is there chunk by chunk, the prompt is committed at its end.
+        let c = task.conversation();
+        let (base, chunk) = (task.base() as usize, task.chunk());
+        let request = task.request().clone();
+        let from = self.read.unwrap_or(0);
+        let to = (from + chunk).min(request.tokens.len());
+        let reach = base + from..base + to;
+        let checkpoints = request
+            .checkpoints_at
+            .iter()
+            .filter(|&&at| reach.contains(&(at as usize - 1)))
+            .map(|&at| (at, self.point(at as usize)))
+            .collect();
+        self.counters
+            .prompt_rows
+            .fetch_add((to - from) as u64, Relaxed);
+        let read = (base + to) as u64;
+        let done = to == request.tokens.len();
+        self.read = (!done).then_some(to);
+        if done {
+            self.convs.get_mut(&c).unwrap().read(&request.tokens);
+            task.set_finished();
+        }
+        Ok(PrefillStep {
+            checkpoints,
+            ..PrefillStep::empty(if done { read } else { base as u64 }, read, done)
+        })
+    }
+    fn prefill_abort(&mut self, task: PrefillTask) -> Result<u64, ToyError> {
+        self.read = None;
+        Ok(self.committed_len(task.conversation()).unwrap_or(0))
+    }
+    fn fork(&mut self, from: u64, to: u64, at: Option<&Point>) -> Result<(), ToyError> {
+        let copy = self.conv(from)?.clone();
+        self.insert(to, copy);
+        at.map_or(Ok(()), |p| self.rollback(to, p))
+    }
+    fn save_image(
+        &mut self,
+        c: u64,
+        points: &[&Point],
+        _known: &[&StateImage],
+    ) -> Result<Option<StateImage>, ToyError> {
+        let conv = self.conv(c)?;
+        let Some(last) = points.last() else {
+            return Ok(None);
+        };
+        Ok(Some(StateImage {
+            tokens: conv.tokens[..last.0].to_vec(),
+            points: points
+                .iter()
+                .map(|p| ImagePoint {
+                    len: p.0,
+                    mtp_len: 0,
+                    hidden: Vec::new().into(),
+                    state: conv.state[..p.0]
+                        .iter()
+                        .flat_map(|s| [*s as u32, (*s >> 32) as u32])
+                        .collect(),
+                })
+                .collect(),
+            blocks: Vec::new(),
+        }))
+    }
+    fn load_image(&mut self, c: u64, image: &StateImage, at: usize) -> Result<bool, ToyError> {
+        let p = &image.points[at];
+        let state = p
+            .state
+            .chunks(2)
+            .map(|w| u64::from(w[0]) | u64::from(w[1]) << 32)
+            .collect();
+        let tokens = image.tokens[..p.len].to_vec();
+        self.insert(c, Conv { tokens, state });
+        self.counters.loads.fetch_add(1, Relaxed);
+        Ok(true)
+    }
+}
+
+fn exact() -> ExactReuse {
+    ExactReuse {
+        step: 4,
+        min: MIN,
+        native: true,
+        parts: vec![INST],
+        grid: 4096,
+    }
+}
+
+struct Setup {
+    engine: Engine,
+    counters: Arc<Counters>,
+}
+
+fn setup(held: usize, exact_reuse: Option<ExactReuse>, max_parked_bytes: u64) -> Setup {
+    setup_for(1, held, exact_reuse, max_parked_bytes, 10_240)
+}
+
+fn setup_for(
+    users: usize,
+    held: usize,
+    exact_reuse: Option<ExactReuse>,
+    max_parked_bytes: u64,
+    prefill_chunk: usize,
+) -> Setup {
+    let counters = Arc::new(Counters::default());
+    let conversations = (held + users).max(3);
+    let capacity = if users > 1 {
+        EACH * (held + users)
+    } else {
+        CAPACITY
+    };
+    let engine = Engine::start(
+        Rounding::new(counters.clone(), conversations, capacity),
+        EngineConfig {
+            draft: Policy::Off,
+            prefill_chunk,
+            context_length: 49_152,
+            max_active: users,
+            max_held: held,
+            max_rows_per_pass: 8,
+            // As `moe serve --users` sets it.
+            serial_prompts: true,
+            conversations_per_pass: 4,
+            read_pause: std::time::Duration::from_micros(300),
+            read_pause_long: std::time::Duration::from_micros(150),
+            exact_reuse,
+            max_parked_bytes,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    Setup { engine, counters }
+}
+
+impl Setup {
+    /// The answer, the reused and the computed prompt tokens.
+    fn ask(&self, prompt: &[u32]) -> (Vec<u32>, usize, u64) {
+        self.ask_for(prompt, 24)
+    }
+
+    fn ask_for(&self, prompt: &[u32], max_tokens: u32) -> (Vec<u32>, usize, u64) {
+        let before = self.counters.prompt_rows.load(Relaxed);
+        let (tokens, summary) = self
+            .engine
+            .generate(Request {
+                seed: Some(5),
+                sampler: SamplerParams::greedy(),
+                ..Request::new(prompt.to_vec(), max_tokens)
+            })
+            .unwrap()
+            .collect()
+            .unwrap();
+        assert_eq!(summary.finish, Finish::Length);
+        let rows = self.counters.prompt_rows.load(Relaxed) - before;
+        (tokens, summary.cached_tokens as usize, rows)
+    }
+}
+
+fn text(seed: u64, n: usize) -> Vec<u32> {
+    (0..n as u64)
+        .map(|i| 4 + (mix(seed, i) % (VOCAB as u64 - 4)) as u32)
+        .collect()
+}
+
+fn cold(prompt: &[u32]) -> Vec<u32> {
+    let (tokens, cached, _) = setup(0, Some(exact()), 0).ask(prompt);
+    assert_eq!(cached, 0);
+    tokens
+}
+
+/// A system text and a first message.
+fn chat(system: &[u32], message: u64, n: usize) -> Vec<u32> {
+    let mut p = system.to_vec();
+    p.push(INST);
+    p.extend(text(message, n));
+    p
+}
+
+fn turn(prompt: &[u32], answer: &[u32], message: u64, n: usize) -> Vec<u32> {
+    let mut p = prompt.to_vec();
+    p.extend_from_slice(answer);
+    p.push(INST);
+    p.extend(text(message, n));
+    p
+}
+
+/// The prompts of the five cases, in the order they are sent.
+fn cases() -> Vec<(&'static str, Vec<u32>)> {
+    let system = text(1, 6001);
+    let a1 = chat(&system, 10, 2002);
+    let b1 = chat(&system, 11, 1503);
+    let c1 = chat(&system, 12, 903);
+    let a2 = turn(&a1, &cold(&a1), 13, 301);
+    let b2 = turn(&b1, &cold(&b1), 14, 202);
+    let a3 = turn(&a2, &cold(&a2), 15, 103);
+    let b3 = turn(&b2, &cold(&b2), 16, 57);
+    let mut edited = a3.clone();
+    edited[7000] = if edited[7000] == 9 { 10 } else { 9 };
+    vec![
+        ("a, cold", a1),
+        ("b, same system text", b1),
+        ("c, same system text", c1),
+        ("a, next turn", a2),
+        ("b, next turn", b2),
+        ("a, alternating", a3),
+        ("b, alternating", b3),
+        ("a, edited in the middle", edited),
+    ]
+}
+
+#[test]
+fn every_kind_of_reuse_gives_the_tokens_of_a_cold_read() {
+    let cases = cases();
+    for (held, parked) in [
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (1, 1 << 30),
+        (2, 1 << 30),
+        (2, 900_000),
+    ] {
+        let s = setup(held, Some(exact()), parked);
+        for (name, prompt) in &cases {
+            let (tokens, cached, rows) = s.ask(prompt);
+            println!(
+                "hold {held} parked {parked:>10} {name:<26} {:>6} tokens, reused {cached:>6}, computed {rows:>6}",
+                prompt.len()
+            );
+            assert_eq!(tokens, cold(prompt), "{name}, {held} held, {parked} bytes");
+            assert_eq!(cached % 4, 0);
+            assert_eq!(cached as u64 + rows, prompt.len() as u64 - 1);
+            if parked > 1 << 20 || held == 3 {
+                // Everything but the odd rows of a group, the new text and the old answer.
+                let new = match *name {
+                    "a, cold" => prompt.len(),
+                    "b, same system text" => 1503 + 4,
+                    "c, same system text" => 903 + 4,
+                    "a, edited in the middle" => prompt.len() - 6000,
+                    _ => 24 + 302 + 4,
+                };
+                assert!(rows as usize <= new, "{name}: {rows} rows for {new}");
+            }
+        }
+        let stats = s.engine.stats();
+        assert!(stats.parked_bytes <= parked);
+        assert_eq!(stats.loads, s.counters.loads.load(Relaxed));
+        if parked > 1 << 20 {
+            assert!(stats.loads > 0 && stats.parks > 0);
+        }
+        assert_eq!(stats.fork_errors, 0);
+    }
+}
+
+/// The same prompts as today: some answers differ from a cold read. Prints what is reused.
+#[test]
+fn reuse_wherever_tokens_agree_does_not_keep_the_tokens() {
+    let s = setup(1, None, 0);
+    let mut differ = 0;
+    for (name, prompt) in &cases() {
+        let (tokens, cached, rows) = s.ask(prompt);
+        let same = tokens == cold(prompt);
+        differ += usize::from(!same);
+        println!(
+            "today {name:<26} {:>6} tokens, reused {cached:>6}, computed {rows:>6}, same {same}",
+            prompt.len()
+        );
+    }
+    assert!(differ > 0);
+}
+
+#[test]
+fn rests_of_every_length_and_short_prompts_stay_exact() {
+    let s = setup(2, Some(exact()), 1 << 30);
+    let long = text(40, 700);
+    for n in (20..60).chain(396..410).chain([699, 700]) {
+        let (tokens, cached, _) = s.ask(&long[..n]);
+        assert_eq!(tokens, cold(&long[..n]), "{n} tokens, {cached} reused");
+    }
+    // The same prompt again reads at most the odd rows of the last group.
+    let (_, cached, rows) = s.ask(&long);
+    assert_eq!((cached, rows), (696, 3));
+}
+
+#[test]
+fn many_chats_stay_within_the_checkpoints_and_the_host_bytes() {
+    let s = setup(2, Some(exact()), 400_000);
+    let system = text(50, 20_001);
+    let mut chats: Vec<Vec<u32>> = (0..6).map(|i| chat(&system, 60 + i, 100)).collect();
+    for round in 0..3 {
+        for (i, prompt) in chats.iter_mut().enumerate() {
+            let (tokens, _, _) = s.ask(prompt);
+            assert_eq!(tokens, cold(prompt), "round {round}, chat {i}");
+            *prompt = turn(prompt, &tokens, round * 10 + i as u64, 30);
+        }
+    }
+    assert!(s.engine.stats().parked_bytes <= 400_000);
+}
+
+/// Waits until the engine has read `tokens` written ones again.
+fn settled(s: &Setup, tokens: u64) {
+    let start = std::time::Instant::now();
+    while s.engine.stats().settled_tokens < tokens {
+        assert!(start.elapsed().as_secs() < 20, "the answer was not read");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Three chats on one system text of 18,000 tokens: from the second on only the question is
+/// read, also when the texts part inside a message and nothing marks the place beforehand.
+#[test]
+fn chats_on_a_long_system_text_read_only_their_question() {
+    let system = text(70, 18_003);
+    for marked in [true, false] {
+        let s = setup(1, Some(exact()), 0);
+        for i in 0..4u32 {
+            let mut prompt = system.clone();
+            prompt.push(if marked { INST } else { 5 });
+            prompt.push(10 + i);
+            prompt.extend(text(80 + u64::from(i), 50));
+            let (tokens, cached, rows) = s.ask(&prompt);
+            println!("18k, marked {marked}, chat {i}: reused {cached}, computed {rows}");
+            assert_eq!(tokens, cold(&prompt));
+            if i >= if marked { 1 } else { 2 } {
+                assert_eq!(cached, 18_004);
+                assert_eq!(rows as usize, prompt.len() - 1 - 18_004);
+            }
+        }
+    }
+}
+
+/// 35,000 prompt tokens, 1,000 written ones, 20 new ones: the next turn reads the new ones.
+#[test]
+fn the_next_turn_starts_behind_the_answer() {
+    let prompt = text(90, 35_000);
+    let s = setup(1, Some(exact()), 0);
+    let (answer, _, _) = s.ask_for(&prompt, 1000);
+    settled(&s, 900);
+    let mut next = [&prompt[..], &answer].concat();
+    next.extend(text(91, 20));
+    let (tokens, cached, rows) = s.ask(&next);
+    println!("35k + 1k + 20: reused {cached}, computed {rows}");
+    assert_eq!(tokens, cold(&next));
+    assert_eq!((cached, rows), (35_996, 23));
+    // The answer changed on its way back: the turn starts behind the prompt.
+    next[35_500] ^= 1;
+    let (tokens, cached, _) = s.ask(&next);
+    assert_eq!((tokens, cached), (cold(&next), 35_000 - 4));
+}
+
+/// A request right after an answer, whether it goes on with it or not, finds a good state.
+#[test]
+fn a_request_may_come_while_an_answer_is_read() {
+    let s = setup(2, Some(exact()), 1 << 30);
+    let mut chats = [chat(&text(95, 600), 96, 90), chat(&text(97, 700), 98, 80)];
+    for round in 0..12u64 {
+        for (i, prompt) in chats.iter_mut().enumerate() {
+            let (tokens, _, _) = s.ask_for(prompt, 90);
+            assert_eq!(tokens[..24], cold(prompt), "round {round}, chat {i}");
+            // Often at once, sometimes in the middle.
+            std::thread::sleep(std::time::Duration::from_micros(round * 40));
+            *prompt = turn(prompt, &tokens, 200 + round, 9);
+        }
+    }
+    assert_eq!(s.engine.stats().failed, 0);
+}
+
+/// The next turn finds the end of its last prompt wherever that lies in a group of rows, with
+/// a short answer, one that is just worth reading again, and a long one; when the answer comes
+/// back it finds its end.
+#[test]
+fn the_next_turn_finds_the_end_of_the_last_one() {
+    for (held, parked) in [(2, 0u64), (1, 1 << 30), (2, 1 << 30)] {
+        for n in 8997..9005 {
+            for answer in [2u32, 63, 64, 65, 66, 200] {
+                for with_answer in [false, true] {
+                    let s = setup(held, Some(exact()), parked);
+                    let prompt = text(300, n);
+                    let (tokens, _, _) = s.ask_for(&prompt, answer);
+                    // More than one place: the first one leaves the backend if it holds one.
+                    s.ask(&text(301, 9100));
+                    let mut next = prompt.clone();
+                    if with_answer {
+                        next.extend(tokens);
+                    }
+                    next.extend([1, 2, 1, 2, 1]);
+                    let (tokens, cached, _) = s.ask(&next);
+                    assert_eq!(tokens, cold(&next));
+                    assert!(
+                        cached >= (n - 1) / 4 * 4,
+                        "hold {held}, {parked} bytes, {n} tokens, answer {answer} {with_answer}: {cached}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Checkpoints on both sides of a chunk end, on it, and at message starts right there, for the
+/// chunk sizes of the device profile; also a prompt that ends exactly with its chunk.
+#[test]
+fn points_around_chunk_ends_stay_exact() {
+    for chunk in [4096, 8192, 10_240, 12_288] {
+        for at in [chunk - 5, chunk - 4, chunk - 1, chunk, chunk + 1, chunk + 4] {
+            let s = setup_for(1, 2, Some(exact()), 1 << 30, chunk);
+            let system = text(400, at - 1);
+            for i in 0..3 {
+                let prompt = chat(&system, 410 + i, 30 + chunk * (i as usize % 2));
+                let (tokens, cached, _) = s.ask(&prompt);
+                assert_eq!(
+                    tokens,
+                    cold(&prompt),
+                    "chunk {chunk}, message at {at}, chat {i}"
+                );
+                assert!(
+                    i == 0 || cached == at / 4 * 4,
+                    "chunk {chunk}, {at}: {cached}"
+                );
+            }
+            let whole = text(420, chunk + 1);
+            s.ask(&whole);
+            let next = [&whole[..], &text(421, 9)].concat();
+            let (tokens, cached, _) = s.ask(&next);
+            assert_eq!((tokens, cached), (cold(&next), chunk));
+        }
+    }
+}
+
+/// Several users at once, each with chats of its own on one system text: every answer is that
+/// of a cold read, one prompt is read at a time, and only the first user reads the text.
+#[test]
+fn users_at_the_same_time_share_what_was_read() {
+    let system = text(500, 6000);
+    for users in [2usize, 4, 8] {
+        for (held, parked) in [(1, 0u64), (2, 1 << 30)] {
+            let s = setup_for(users, held, Some(exact()), parked, 10_240);
+            let begin = std::sync::Barrier::new(users);
+            let first: Vec<usize> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..users as u64)
+                    .map(|u| {
+                        let (s, begin, system) = (&s, &begin, &system);
+                        scope.spawn(move || {
+                            begin.wait();
+                            let mut prompt = chat(system, 510 + u, 200 + 10 * u as usize);
+                            let mut first = 0;
+                            for turn_no in 0..4u64 {
+                                let (tokens, cached, _) = s.ask_for(&prompt, 90);
+                                assert_eq!(tokens[..24], cold(&prompt), "user {u}, turn {turn_no}");
+                                assert!(turn_no == 0 || cached >= 6000, "user {u}: {cached}");
+                                if turn_no == 0 {
+                                    first = cached;
+                                }
+                                prompt = turn(&prompt, &tokens, 520 + 10 * u + turn_no, 40);
+                            }
+                            first
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            println!("{users} users, hold {held}, {parked} bytes: first prompts reused {first:?}");
+            assert_eq!(first.iter().filter(|&&c| c == 0).count(), 1);
+            assert!(first.iter().all(|&c| c == 0 || c == 6000));
+            let stats = s.engine.stats();
+            assert_eq!((stats.fork_errors, stats.failed), (0, 0));
+        }
+    }
+}
+
+/// The same with requests that are given up, long prompts and texts that differ.
+#[test]
+fn users_that_come_and_go_stay_exact() {
+    for users in [2usize, 4, 8] {
+        let s = setup_for(users, 2, Some(exact()), 3_000_000, 10_240);
+        std::thread::scope(|scope| {
+            for u in 0..users as u64 {
+                let s = &s;
+                scope.spawn(move || {
+                    let mut prompt = chat(&text(600 + u % 3, 3001), 610 + u, 50);
+                    for k in 0..12u64 {
+                        let h = mix(u, k);
+                        if h.is_multiple_of(4) {
+                            let given_up = Request::new(prompt.clone(), 40);
+                            drop(s.engine.generate(given_up).unwrap());
+                        }
+                        if h.is_multiple_of(5) {
+                            prompt.extend(text(h, 11_000));
+                        }
+                        if prompt.len() > 30_000 {
+                            prompt.truncate(2000 + h as usize % 900);
+                        }
+                        let (tokens, _, _) = s.ask(&prompt);
+                        assert_eq!(tokens, cold(&prompt), "user {u}, request {k}");
+                        prompt = turn(&prompt, &tokens, h, 1 + h as usize % 70);
+                    }
+                });
+            }
+        });
+        let stats = s.engine.stats();
+        assert_eq!((stats.fork_errors, stats.failed), (0, 0));
+        assert!(stats.parked_bytes <= 3_000_000);
+    }
+}

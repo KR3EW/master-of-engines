@@ -249,6 +249,24 @@ impl<B: Backend> Backend for Shared<B> {
     fn checkpoint_bytes(&self, checkpoint: &Self::Checkpoint) -> Option<u64> {
         self.lock().checkpoint_bytes(checkpoint)
     }
+    fn save_image(
+        &mut self,
+        conversation: ConversationId,
+        points: &[&Self::Checkpoint],
+        known: &[&moe_core::StateImage],
+    ) -> Result<Option<moe_core::StateImage>, Self::Error> {
+        self.lock().save_image(conversation, points, known)
+    }
+    fn load_image(
+        &mut self,
+        conversation: ConversationId,
+        image: &moe_core::StateImage,
+        point: usize,
+    ) -> Result<bool, Self::Error> {
+        let loaded = self.lock().load_image(conversation, image, point)?;
+        self.mark(conversation, loaded);
+        Ok(loaded)
+    }
     fn fork(
         &mut self,
         from: ConversationId,

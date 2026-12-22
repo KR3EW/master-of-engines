@@ -79,6 +79,8 @@ use crate::trunkgen::{Epilogue, RT_NONE, RT_WORDS, TrunkKey};
 
 #[path = "draft_chain.rs"]
 mod draft_chain;
+#[path = "backend_image.rs"]
+mod image;
 #[path = "backend_prefill.rs"]
 mod prefill_glue;
 pub use prefill_glue::{BackendHook, PrefillDone};
@@ -130,6 +132,11 @@ pub struct VkOptions {
     /// ([`VkOptions::for_users`]): the recorded passes then stay valid while
     /// several conversations grow.
     pub reserve_pages: bool,
+    /// Reuse prompts with the bits of a cold read ([`VkOptions::hold`]): a prompt that
+    /// continues a conversation takes the prefill path however few tokens are left of it, the
+    /// pages of all conversations exist from the start, and conversations can go to host
+    /// memory and back.
+    pub reuse: bool,
     /// Precision of the stores (keys, values, indexer keys).
     pub store_precision: StorePrecision,
     /// `precise` arithmetic in the products.
@@ -225,6 +232,7 @@ impl Default for VkOptions {
             page_tokens: 256,
             pages_per_buffer: 64,
             reserve_pages: false,
+            reuse: false,
             store_precision: StorePrecision::F32,
             strict: true,
             skip_zero: true,
@@ -260,6 +268,24 @@ impl VkOptions {
         // The prompt path takes a slot only while a write pass keeps its room.
         let each = self.max_context.div_ceil(self.prefill_chunk.max(1)) + 2;
         self.max_checkpoints = self.max_checkpoints.max(each * (users + 1) + 1);
+        self.pages_per_buffer =
+            self.max_context.div_ceil(self.page_tokens.max(1)) * self.max_conversations;
+        self.reserve_pages = true;
+    }
+
+    /// Room for `held` finished conversations next to `users` in use, and
+    /// [`VkOptions::reuse`]. One user finds eight checkpoints for every finished conversation,
+    /// several users four for each one, finished or not. One more, because a prompt being read
+    /// takes a slot of its own.
+    pub fn hold(&mut self, held: u32, users: u32) {
+        self.reuse = true;
+        self.max_conversations = (held + users).max(3);
+        let checkpoints = if users > 1 {
+            4 * (held + users)
+        } else {
+            8 * held
+        };
+        self.max_checkpoints = self.max_checkpoints.max(checkpoints + 1);
         self.pages_per_buffer =
             self.max_context.div_ceil(self.page_tokens.max(1)) * self.max_conversations;
         self.reserve_pages = true;
@@ -771,6 +797,8 @@ pub struct VkBackend {
     /// GPU seconds per part since the start, and passes per row stage
     /// ([`VkOptions::gpu_timestamps`]).
     gpu_totals: BTreeMap<String, f64>,
+    /// Staging buffer of the conversations in host memory, from their first use on.
+    image_stage: Option<BufferId>,
 }
 
 /// Result of a walk over a kernel cache ([`VkBackend::kernel_cache_walk`]).
@@ -1215,6 +1243,7 @@ impl VkBackend {
             generations,
             prefill_blocked,
             gpu_totals: BTreeMap::new(),
+            image_stage: None,
         })
     }
 
@@ -4218,6 +4247,24 @@ impl Backend for VkBackend {
         result
     }
 
+    fn save_image(
+        &mut self,
+        conversation: ConversationId,
+        points: &[&VkCheckpoint],
+        known: &[&moe_core::StateImage],
+    ) -> Result<Option<moe_core::StateImage>> {
+        self.save_image_impl(conversation, points, known)
+    }
+
+    fn load_image(
+        &mut self,
+        conversation: ConversationId,
+        image: &moe_core::StateImage,
+        point: usize,
+    ) -> Result<bool> {
+        self.load_image_impl(conversation, image, point)
+    }
+
     fn mtp_draft(
         &mut self,
         conversation: ConversationId,
@@ -4286,10 +4333,12 @@ impl Backend for VkBackend {
         let _prompt = crate::audit::Prompt::enter();
         self.check_idle(request.conversation)?;
         let base = self.conv(request.conversation)?.tokens.len() as u64;
+        // The rows of a short rest get the bits of a cold read only on the path of the rest.
+        let before = if self.opts.reuse { base as usize } else { 0 };
         let native = self.prefill_usable(&request.options)
             && self.prefill_blocked.is_none()
             && self.stepping.is_none()
-            && request.tokens.len() >= self.opts.prefill_threshold as usize
+            && before + request.tokens.len() >= self.opts.prefill_threshold as usize
             && base + request.tokens.len() as u64 <= u64::from(self.opts.max_context);
         if native {
             return self.begin_native(request, false);
@@ -4355,7 +4404,8 @@ impl Backend for VkBackend {
     /// The state pool has room for the open conversations, the rows of one
     /// pass and [`VkOptions::max_checkpoints`] checkpoints.
     fn checkpoint_capacity(&self) -> Option<usize> {
-        Some(self.opts.max_checkpoints as usize)
+        // See `VkOptions::hold`.
+        Some((self.opts.max_checkpoints - u32::from(self.opts.reuse)) as usize)
     }
 }
 
@@ -4529,7 +4579,8 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     let per_page = u64::from(shape.kv_page_words() + shape.idx_page_words()) * 4;
     let kv = stores * (pages * per_page + 2 * per_page);
     let d = desc.dim as u64;
-    let other = 512u64 << 20;
+    let stage = if opts.reuse { image::STAGE_BYTES } else { 0 };
+    let other = (512u64 << 20) + stage;
     let head = u64::from(MAX_STAGE) * desc.vocab as u64 * 4 * 4 + d * 4 * 64;
     vec![
         ("gdp_state_pool", pool),

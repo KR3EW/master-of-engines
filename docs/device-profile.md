@@ -39,6 +39,8 @@ The attention joins four rows at a time, counted from the start of the unread in
 All chunk limits are multiples of four for this reason. They gave the same
 bits on the full model for every prompt compared. Reading the same tokens after a prefix
 whose length is not a multiple of four can round differently.
+`moe serve --hold N` continues prompts only at multiples of four and reads short rests on the
+same path, so reuse keeps the bits of a cold read.
 
 With `prefill.pdense_x` prompt operands are written as packed FP16 in the pass that
 produces them. `prefill.pair` selects the expert products: `h128v` by default, or

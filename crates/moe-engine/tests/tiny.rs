@@ -541,3 +541,62 @@ fn backend_drawn_tokens_equal_host_drawn_tokens() {
         }
     }
 }
+
+/// Exact reuse on the reference: turns, a second chat on the same system text, an edited turn
+/// and a repeated prompt answer like a fresh engine, and only whole groups of tokens are kept.
+#[test]
+fn exact_reuse_gives_the_tokens_of_a_fresh_read() {
+    let Some(tiny) = Tiny::open() else { return };
+    let config = || EngineConfig {
+        draft: Policy::Gate,
+        max_active: 1,
+        max_held: 2,
+        exact_reuse: Some(moe_engine::ExactReuse {
+            step: 4,
+            min: 32,
+            native: false,
+            parts: tiny.tokenizer.special_id("[INST]").into_iter().collect(),
+            grid: 4096,
+        }),
+        ..EngineConfig::default()
+    };
+    let system =
+        "You keep the logbook of a lighthouse. Answer briefly and name the hour. ".repeat(6);
+    let chat = |rest: &[(&str, &str)], last: &str| {
+        let mut messages = vec![Message::system(system.as_str())];
+        for (question, answer) in rest {
+            messages.push(Message::user(*question));
+            messages.push(Message::assistant(*answer));
+        }
+        messages.push(Message::user(last));
+        tiny.prompt(messages)
+    };
+    let prompts = [
+        chat(&[], "Who came by today, and when?"),
+        chat(&[], "Is the lamp lit?"),
+        chat(
+            &[("Who came by today, and when?", "The baker, at nine.")],
+            "And then?",
+        ),
+        chat(
+            &[("Who came by today, and when?", "The baker, at ten.")],
+            "And then?",
+        ),
+        chat(&[("Is the lamp lit?", "Since six.")], "Until when?"),
+        chat(&[], "Is the lamp lit?"),
+    ];
+    let warm = tiny.engine(config());
+    for (i, prompt) in prompts.iter().enumerate() {
+        let r = || request(prompt, 16, SamplerParams::default(), 40 + i as u64);
+        let (tokens, summary) = run(&warm, r());
+        let (fresh, cold) = run(&tiny.engine(config()), r());
+        assert_eq!(cold.cached_tokens, 0);
+        assert_eq!(
+            tokens, fresh,
+            "prompt {i}, {} reused",
+            summary.cached_tokens
+        );
+        assert_eq!(summary.cached_tokens % 4, 0);
+        assert_eq!(summary.cached_tokens > 0, i > 0, "prompt {i}");
+    }
+}
