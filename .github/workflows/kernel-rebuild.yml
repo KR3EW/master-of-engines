@@ -1,0 +1,73 @@
+# Rebuild every kernel module of the device profile from source code and compare the bytes.
+#
+# The job runs the command from docs/device-profile.md that anyone can run: it builds the
+# recorded releases of glslc from their public repositories at fixed revisions, generates
+# the sources of all kernels, translates them and compares every module with the list in
+# this repository. ci.yml checks the sources on every push; this job checks the bytes.
+#
+# It runs by hand and once a month, never for a push or a pull request, and no other
+# workflow waits for it: it depends on repositories of others, and building two compilers
+# takes long. A red run means that a module can no longer be rebuilt, or that a repository
+# was not reachable; the log says which.
+name: kernel-rebuild
+
+on:
+  schedule:
+    # The 3rd of every month, 05:17 UTC.
+    - cron: "17 5 3 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: kernel-rebuild-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$version" --profile minimal --no-self-update
+
+      - name: Show the tools
+        run: |
+          cmake --version
+          c++ --version
+          python3 --version
+
+      # No glslc of the system takes part: the command builds its own two.
+      - name: Rebuild all modules and compare every byte
+        run: |
+          python3 -u crates/moe-cli/scripts/kernel_cache.py verify --work "$RUNNER_TEMP/kernel-rebuild" \
+            | tee "$RUNNER_TEMP/verify.log"
+          grep "modules have the listed bytes" "$RUNNER_TEMP/verify.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show the end of the compiler builds after a failure
+        if: ${{ failure() }}
+        run: |
+          for log in "$RUNNER_TEMP"/kernel-rebuild/build-*.log; do
+            [ -f "$log" ] || continue
+            echo "== $(basename "$log")"
+            tail -n 40 "$log"
+          done
