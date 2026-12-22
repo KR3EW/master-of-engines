@@ -140,6 +140,21 @@ pub struct BackendArgs {
     /// since the start, go to this JSON file after every pass.
     #[arg(long)]
     pub gpu_timestamps: Option<PathBuf>,
+    /// Vulkan backend: give conversations memory as they grow, up to `--max-context` tokens,
+    /// instead of planning for the longest context at the start. Needs sparse buffers.
+    #[arg(long)]
+    pub grow_context: bool,
+    /// With `--grow-context`: most tokens of all conversations together (default 1572864).
+    #[arg(long, value_name = "TOKENS", requires = "grow_context")]
+    pub total_context: Option<u32>,
+    /// With `--grow-context`: bytes of the machine that stay available to everything else.
+    /// Idle conversations are closed when less is left.
+    #[arg(long, value_parser = parse_bytes, default_value = "16G", requires = "grow_context")]
+    pub keep_free: u64,
+    /// With `--grow-context`: after this many seconds without a request the buffers for reading
+    /// prompts go back; the next prompt builds them again. Conversations stay. 0: never.
+    #[arg(long, value_name = "SECONDS", default_value_t = 45)]
+    pub idle_release: u64,
     /// Vulkan backend: the most device memory the process may hold, weights plus the estimated
     /// state, stores and work buffers (bytes, or with a suffix K, M, G, T). The load stops
     /// before allocating anything when the memory plan is larger.
@@ -291,6 +306,39 @@ fn vulkan_unusable(cache: &Option<PathBuf>) -> Option<String> {
     None
 }
 
+/// Conversations open at once with `--grow-context`; what they take decides, not their number.
+const GROW_OPEN: u32 = 1024;
+
+/// What `--keep-free` may shrink to for a while instead of closing a long conversation: a
+/// client that condenses one sends the summary as a request of its own.
+const KEEP_FREE_FLOOR: u64 = 8 << 30;
+
+/// Most tokens of all conversations together unless `--total-context` says otherwise: more
+/// than fit beside the model in 128 GB.
+const GROW_TOTAL: u32 = 1_572_864;
+
+/// Growing conversation memory up to `context` tokens, shared by all conversations.
+fn grow_options(
+    context: u32,
+    total: Option<u32>,
+    keep_free: u64,
+    idle_release: u64,
+) -> moe_vk::backend::memory::GrowOptions {
+    // Each class has prefill kernels of its own, which every start uses once.
+    const CLASSES: [u32; 2] = [24_576, 131_072];
+    let mut classes: Vec<u32> = CLASSES.into_iter().filter(|c| *c < context).collect();
+    classes.push(context);
+    moe_vk::backend::memory::GrowOptions {
+        tokens: total.unwrap_or(GROW_TOTAL).max(context),
+        host_reserve: keep_free,
+        host_floor: keep_free.min(KEEP_FREE_FLOOR),
+        classes,
+        segment_pages: 64,
+        idle_release: (idle_release > 0).then(|| std::time::Duration::from_secs(idle_release)),
+        machine: None,
+    }
+}
+
 /// The options of the Vulkan backend for these arguments and context length.
 fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String> {
     if !(args.fence_timeout > 0. && args.fence_timeout <= 0.3) {
@@ -411,6 +459,18 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     match args.hold {
         Some(held) => options.hold(held, users),
         None => options.for_users(users),
+    }
+    if args.grow_context {
+        options.device.sparse_buffers = true;
+        options.grow = Some(grow_options(
+            context,
+            args.total_context,
+            args.keep_free,
+            args.idle_release,
+        ));
+        options.max_conversations = GROW_OPEN;
+        // Follow-ups continue at a checkpoint, with the tokens of a cold read.
+        options.reuse = true;
     }
     Ok(options)
 }
@@ -889,7 +949,7 @@ fn warm_up(
         // A non-selecting short prefix and one near the configured context
         // limit cover both indexer paths. Fork to exercise both samplers and
         // the non-MTP path without rereading the prefix or changing weights.
-        let long = (vk.max_context() as usize)
+        let long = (vk.warm_context() as usize)
             .checked_sub(32)
             .ok_or_else(|| moe_vk::Error::Plan("warmup needs 32 spare positions".into()))?;
         let short = desc.attn.topk.saturating_sub(24).clamp(32, 516);
@@ -897,6 +957,12 @@ fn warm_up(
             return Err(moe_vk::Error::Plan(
                 "warmup context too small for indexer".into(),
             ));
+        }
+        // A server that gives the buffers for reading back when idle builds them again between
+        // requests: every round of the warm-up does so once, for the evidence of the kernels
+        // that otherwise run during the load only.
+        if vk.releases_prefill() {
+            vk.release_prefill()?;
         }
         for (i, want) in [short, long].into_iter().enumerate() {
             let conversation = i as u64 + 1;
@@ -983,7 +1049,24 @@ fn warm_up(
             }
             vk.close(conversation)?;
         }
-        Ok(())
+        // The prompt kernels of longer contexts, on a prompt of two chunks.
+        for class in vk.further_classes() {
+            vk.warm_prefill_class(class)?;
+            for n in [short, vk.prefill_chunk().unwrap_or(2048).max(1) + short] {
+                vk.open(1)?;
+                let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
+                    conversation: 1,
+                    tokens: warm_tokens(10, n, vocab),
+                    options,
+                    checkpoints_at: vec![n as u64],
+                    outputs: Vec::new(),
+                    chunk: vk.prefill_chunk().unwrap_or(2048).max(1),
+                })?;
+                while !vk.prefill_step(&mut task)?.done {}
+                vk.close(1)?;
+            }
+        }
+        vk.end_warm_classes()
     })();
     result.map(|()| (started.elapsed().as_secs_f64(), two_rows))
 }

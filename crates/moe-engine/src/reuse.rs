@@ -129,6 +129,16 @@ impl Lot {
         false
     }
 
+    /// Drops the conversation used longest ago; `false` if there is none.
+    pub(crate) fn drop_oldest(&mut self) -> bool {
+        let oldest = (0..self.parked.len()).min_by_key(|&i| self.parked[i].last_used);
+        if let Some(i) = oldest {
+            self.parked.remove(i);
+            self.dropped += 1;
+        }
+        oldest.is_some()
+    }
+
     /// Takes a conversation in. An earlier state of the same conversation gives its points to
     /// it and goes; then the least valuable ones go until the rest fits.
     pub(crate) fn add(&mut self, mut new: Parked, clock: u64) {

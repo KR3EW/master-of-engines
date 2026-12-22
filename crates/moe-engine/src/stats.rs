@@ -70,6 +70,22 @@ pub struct EngineStats {
     pub max_held_bytes: u64,
     /// Idle conversations closed to stay within the byte limit (also counted in `evictions`).
     pub byte_evictions: u64,
+    /// Idle conversations closed because the machine had no memory for more tokens.
+    pub room_evictions: u64,
+    /// Times the buffers for reading prompts went back to make room.
+    pub buffers_spared: u64,
+    /// Times memory kept for the rest of the machine was opened to spare a long conversation.
+    pub reserve_opened: u64,
+    /// Conversations written to disk.
+    pub disk_saved: u64,
+    /// Pages written for them; those that were there do not count.
+    pub disk_pages_written: u64,
+    /// Conversations taken back from disk.
+    pub disk_fetched: u64,
+    /// Their tokens, which need not be read again.
+    pub disk_fetched_tokens: u64,
+    /// Writes that were given up and reads that failed.
+    pub disk_errors: u64,
     /// Requests that reused a held conversation (`cached_tokens` > 0).
     pub cache_hits: u64,
     /// Of those, requests placed by their cache key.
@@ -283,6 +299,14 @@ impl EngineStats {
                 "rollbacks": self.rollbacks,
                 "evictions": self.evictions,
                 "byte_evictions": self.byte_evictions,
+                "room_evictions": self.room_evictions,
+                "buffers_spared": self.buffers_spared,
+                "reserve_opened": self.reserve_opened,
+                "disk_saved": self.disk_saved,
+                "disk_pages_written": self.disk_pages_written,
+                "disk_fetched": self.disk_fetched,
+                "disk_fetched_tokens": self.disk_fetched_tokens,
+                "disk_errors": self.disk_errors,
             },
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,

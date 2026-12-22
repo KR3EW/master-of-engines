@@ -28,17 +28,20 @@
 //! The feature `server` (on by default) adds the implementation of `moe_server::Engine`.
 
 pub mod cost;
+mod disk;
 mod engine;
 pub mod frequent;
 mod reuse;
 #[cfg(feature = "server")]
 mod serve;
+pub mod shelf;
 pub mod shortlist;
 mod stats;
 pub mod toy;
 mod types;
 mod worker;
-pub use worker::enable_audit;
+pub use disk::DiskOptions;
+pub use worker::{HOLD_ALL, enable_audit};
 pub mod write;
 
 pub use cost::{CostChoice, DeviceCost, builtin_cost};

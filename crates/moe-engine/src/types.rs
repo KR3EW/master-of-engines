@@ -149,6 +149,14 @@ pub struct EngineConfig {
     /// (the same order as for [`EngineConfig::max_held`]); a conversation that is being read or
     /// written is never closed.
     pub max_held_bytes: u64,
+    /// A finished conversation of so many tokens that was used lately is closed last, and
+    /// before that the backend may use memory it keeps for the rest of the machine
+    /// ([`moe_core::Backend::dip_into_reserve`]): reading it again takes minutes.
+    pub costly_tokens: usize,
+    /// Write finished conversations to disk and take them back from there
+    /// ([`crate::DiskOptions`]). Needs [`EngineConfig::exact_reuse`]. `None`: they are gone when
+    /// their memory is needed, and nothing is ever written.
+    pub disk: Option<crate::DiskOptions>,
     /// Requests that may wait for a free place.
     pub max_queue: usize,
     /// A held conversation is only reused if at least this many prompt tokens can be kept.
@@ -201,6 +209,8 @@ impl Default for EngineConfig {
             max_active: 4,
             max_held: 4,
             max_held_bytes: 0,
+            costly_tokens: 100_000,
+            disk: None,
             max_queue: 64,
             min_reuse: 4,
             exact_reuse: None,

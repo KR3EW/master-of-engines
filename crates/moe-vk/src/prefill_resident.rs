@@ -70,6 +70,11 @@ impl Cache {
     pub(crate) fn get(&self, placement: usize) -> Option<BufferId> {
         self.0.get(&placement).copied()
     }
+    pub(crate) fn free(self, gpu: &mut Gpu) {
+        for b in self.0.into_values() {
+            gpu.destroy_buffer(b);
+        }
+    }
     pub(crate) fn build(gpu: &mut Gpu, model: &DeviceModel, kernels: &mut Kernels) -> Result<Self> {
         let mut matrices = Vec::new();
         let mat = |m: crate::attn::MatRef| MatrixRef {

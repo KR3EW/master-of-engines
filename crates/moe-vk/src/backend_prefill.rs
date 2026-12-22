@@ -151,19 +151,28 @@ impl VkBackend {
         out
     }
 
-    fn ensure_prefill(&mut self) -> Result<()> {
+    pub(super) fn ensure_prefill(&mut self) -> Result<()> {
         if self.stepping.is_some() {
             return Err(Error::Range(
                 "the prefill path is reading a prompt step by step".into(),
             ));
         }
         if self.prefill.is_none() {
-            let pf = new_prefill(
+            self.restore_prefill()?;
+            let context = match &self.memory {
+                Some(m) => m.prefill,
+                None => self.opts.max_context,
+            };
+            let mut pf = new_prefill(
                 &mut self.gpu,
                 &self.model,
                 &self.opts,
+                context,
                 self.resident.as_ref(),
             )?;
+            if let Some(l) = self.take_learned() {
+                pf.set_learned(l);
+            }
             self.prefill = Some(pf);
         }
         Ok(())
@@ -187,6 +196,10 @@ impl VkBackend {
     ) -> Result<(PromptRun, u32, f64)> {
         self.ensure_prefill()?;
         self.flush_commits()?;
+        self.prefill_reach(base + tokens.len() as u64)?;
+        if !self.have_pages(self.pages_for(tokens.len() as u64))? {
+            return Err(Error::NoRoom("a prompt needs new pages".into()));
+        }
         let mut pf = self
             .prefill
             .take()
@@ -456,7 +469,7 @@ impl VkBackend {
             m.store.truncate(r.conversation, r.mtp_len)?;
         }
         let src = self.conv(r.conversation)?.slot;
-        let dst = self.pool.alloc()?;
+        let dst = self.take_state()?;
         let mtp_before = r.mtp.then_some(r.hidden_before.as_slice());
         let run = self.prefill_run(
             r.conversation,
@@ -605,7 +618,8 @@ impl VkBackend {
             ));
         }
         self.ensure_prefill()?;
-        let dst = self.pool.alloc()?;
+        self.prefill_reach(end)?;
+        let dst = self.take_state()?;
         let Some(pf) = self.prefill.take() else {
             self.pool.release(dst);
             return Err(Error::Plan("prefill path".into()));
@@ -680,6 +694,16 @@ impl VkBackend {
         let base = st.run.base;
         // Slots for the checkpoints inside the chunk that begins now.
         if let Some((first, n)) = st.run.next_chunk() {
+            match self.have_pages(self.pages_for(n as u64)) {
+                Ok(true) => {}
+                other => {
+                    self.stepping = Some(st);
+                    let _ = self.abort_native(false);
+                    return Err(other.err().unwrap_or_else(|| {
+                        Error::NoRoom(format!("a prompt needs new pages after {first} tokens"))
+                    }));
+                }
+            }
             // Checkpoints dropped since the last chunk gave theirs back.
             self.reclaim();
             let wanted: Vec<u64> = st
@@ -690,10 +714,9 @@ impl VkBackend {
                 .filter(|at| *at > first && *at <= first + n as u64)
                 .collect();
             for at in wanted {
-                let room =
-                    st.strict || self.pool.free_slots() > self.opts.max_pass_rows.max(MAX_STAGE);
+                let room = st.strict || self.states_left() > self.opts.max_pass_rows.max(MAX_STAGE);
                 let slot = if room {
-                    self.pool.alloc()
+                    self.take_state()
                 } else {
                     Err(Error::Range("no slot for a checkpoint".into()))
                 };
@@ -1128,6 +1151,17 @@ impl VkBackend {
         self.opts.max_context
     }
 
+    /// The context the warm-up goes to: the first class with growing
+    /// memory (longer classes run the same kernels with more groups, cut by
+    /// the same planner), else the longest context.
+    pub fn warm_context(&self) -> u32 {
+        self.opts
+            .grow
+            .as_ref()
+            .and_then(|g| g.classes.first().copied())
+            .unwrap_or(self.opts.max_context)
+    }
+
     /// The prefill path's options as the backend uses them (after its
     /// first use: with the rates it calibrated).
     pub fn prefill_options(&self) -> Option<&PrefillOptions> {
@@ -1143,7 +1177,14 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
         return 0;
     }
     let r = u64::from(prefill_rows(opts));
-    let ctx = u64::from(opts.max_context.max(1));
+    // With growing memory the buffers start at the first class.
+    let context = opts
+        .grow
+        .as_ref()
+        .and_then(|g| g.classes.first().copied())
+        .unwrap_or(opts.max_context)
+        .max(1);
+    let ctx = u64::from(context);
     let d = desc.dim as u64;
     let s = desc.streams as u64;
     let g = &desc.gdp;
@@ -1179,11 +1220,8 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
         + qb * (topk / 64) * (ah * da + 2 * ah + 4);
     let mirror = ctx * (di + 2 * da);
     let scores = if opts.prefill.index_coop {
-        crate::prefill::index_coop::scores_bytes(
-            qb as u32,
-            opts.max_context,
-            opts.prefill.index_long_from,
-        ) / 4
+        crate::prefill::index_coop::scores_bytes(qb as u32, context, opts.prefill.index_long_from)
+            / 4
     } else {
         qb * ctx
     };
@@ -1222,7 +1260,7 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
             },
             tile: u.tile.max(1),
             batch: u.batch.clamp(1, qb as u32),
-            context: opts.max_context.max(1),
+            context,
         }
         .bytes_for(&u.products)
     });
@@ -1243,15 +1281,15 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
         + f16
         + union
         + if opts.prefill.index_coop {
-            let long = if opts.max_context > opts.prefill.index_long_from {
+            let long = if context > opts.prefill.index_long_from {
                 let layers = desc.count(moe_core::desc::SublayerKind::Attention) as u32;
-                crate::prefill::index_coop::long_bytes(opts.max_context, layers, a.topk as u32)
+                crate::prefill::index_coop::long_bytes(context, layers, a.topk as u32)
                     .iter()
                     .sum()
             } else {
                 0
             };
-            crate::prefill::index_coop::bytes(opts.max_context) + long
+            crate::prefill::index_coop::bytes(context) + long
         } else {
             0
         }

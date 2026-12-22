@@ -223,6 +223,56 @@ fn a_conversation_comes_back_from_host_memory_with_its_bits() {
     assert!(vk.committed_len(5).is_none());
 }
 
+#[test]
+fn a_conversation_comes_back_page_by_page_with_its_bits() {
+    let _one = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut vk) = open("a_conversation_comes_back_page_by_page", true) else {
+        return;
+    };
+    let page = vk.page_size().unwrap();
+    for n in [2 * page + 4, 3 * page, 3 * page + 8, 1000] {
+        // Something else first, so that the pages lie elsewhere the second time.
+        let prompt = tokens(40 + n as u64, n);
+        vk.open(1).unwrap();
+        let points = read(&mut vk, 1, &prompt, &[n]).0;
+        let expected = vk.export_state(1).unwrap();
+        let whole = n / page;
+        let pages: Vec<_> = (0..whole)
+            .map(|p| vk.read_page(1, p).unwrap().unwrap())
+            .collect();
+        let state = vk.read_state(1, &points[0]).unwrap().unwrap();
+        drop(points);
+        vk.close(1).unwrap();
+        vk.open(2).unwrap();
+        read(&mut vk, 2, &tokens(41, 700), &[]);
+        assert!(vk.fill_begin(3, &prompt).unwrap());
+        for (p, words) in pages.iter().enumerate() {
+            vk.fill_page(3, p, words).unwrap();
+        }
+        vk.fill_end(3, &state).unwrap();
+        assert_eq!(
+            differ(&vk.export_state(3).unwrap(), &expected),
+            0,
+            "{n} tokens"
+        );
+        // A longer conversation with the same beginning has the same pages.
+        let mut longer = prompt[..whole * page].to_vec();
+        longer.extend(tokens(99, 300));
+        vk.open(4).unwrap();
+        read(&mut vk, 4, &longer, &[]);
+        for (p, words) in pages.iter().enumerate() {
+            assert!(
+                vk.read_page(4, p).unwrap().unwrap() == *words,
+                "{n}, page {p}"
+            );
+        }
+        assert!(vk.fill_page(3, 0, &pages[0][1..]).is_err());
+        for c in 2..=4 {
+            vk.close(c).unwrap();
+        }
+    }
+}
+
 fn ask(engine: &Engine, prompt: &[u32]) -> (Vec<u32>, usize) {
     let (tokens, summary) = engine
         .generate(Request {

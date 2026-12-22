@@ -181,7 +181,35 @@ from what the chat of another user has read, also while that one is written.
 With `--park-bytes SIZE` conversations without a place move to host memory instead of being dropped,
 and a later prompt takes them back without reading. Common beginnings are kept once. The copies
 run after the answer is out, in submissions of at most 32 MiB. Host memory holds what users
-wrote; nothing of it is logged or written to disk, and it is gone when the server stops.
+wrote; it is never logged, it is gone when the server stops, and it is written to disk only if
+you name a directory for that (`--disk-dir`, below).
+
+### Conversations on disk
+
+A conversation of 500,000 tokens takes about 11.5 GB of memory with Mistral 5 Nano and many
+minutes to read again. With `--grow-context --disk-dir DIR` finished conversations are written
+to `DIR` while the server has nothing else to do. When their memory is needed they go, and the
+next request that continues one gets it back from disk, with the same bits. Only that request
+waits; the others go on. Whatever goes wrong with the disk costs reading the prompt again, never
+a wrong token.
+
+**Off by default: without `--disk-dir` no text and no state of a conversation is written.**
+
+| Option | Default | |
+|---|---|---|
+| `--disk-dir DIR` | none | A directory of its own, for one server at a time. It is created with access for you only; one that others can read is refused. |
+| `--disk-keep run` | yes | The files are of use until the server stops. The key is only in memory; what is left over cannot be read, and the next start removes it. |
+| `--disk-keep restarts` | | Conversations outlive a restart. The key is in `DIR/shelf.key`, readable by you only: whoever can read your files, or a backup of them, can read the conversations. |
+| `--disk-bytes SIZE` | `100G` | Most space used. What was used longest ago goes first. |
+| `--disk-bytes-per-day SIZE` | `200G` | Most bytes written per day (UTC), to spare an SSD. Above it nothing is written until the next day. |
+| `--disk-min-tokens N` | `8192` | Shorter conversations are read again instead. |
+
+- **What is written:** the keys, values and recurrent states of the conversation, encrypted with
+  AES-256-GCM. File names show nothing of the content; sizes and times can be seen. A file that
+  was changed or damaged is noticed and not used.
+- **How much:** about 23 KB per token once, and about 32 MB per finished turn. Pages that are
+  there already are not written again, and conversations with a common beginning share them.
+- **After an update** of the server, its settings or the weights the old files are not used.
 
 `timings` and `/metrics` never mix the two rates: `prompt_per_second` counts computed tokens
 only, `cache_n` the reused ones, `prompt_effective_per_second` both. The engine's `prompt_rates`

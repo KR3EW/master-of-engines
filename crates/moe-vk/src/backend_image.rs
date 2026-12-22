@@ -295,6 +295,10 @@ impl VkBackend {
             return Err(Error::Range("image: of another model".into()));
         }
         self.flush_commits()?;
+        if !self.have_pages(self.pages_for(at.len as u64))? {
+            // The machine is short: the prompt is read instead.
+            return Ok(false);
+        }
         self.open(conversation)?;
         let result = self.fill_from_image(conversation, image, at);
         if result.is_err() {
@@ -347,6 +351,191 @@ impl VkBackend {
         c.tokens = image.tokens[..at.len].to_vec();
         c.mtp_len = at.mtp_len;
         c.last_hidden = at.hidden.to_vec();
+        Ok(())
+    }
+}
+
+/// Rows of the block's store that page `page` of a conversation holds. Its row `i` belongs to
+/// token `i + 1`, so the page takes the rows of its own tokens: one row less at the start.
+fn block_rows(page: usize, size: usize) -> std::ops::Range<usize> {
+    (page * size).saturating_sub(1)..(page + 1) * size - 1
+}
+
+/// Whole pages and states one by one ([`moe_core::Backend::read_page`]).
+impl VkBackend {
+    /// The key/value and indexer spans of rows of one store.
+    fn row_spans(
+        &self,
+        c: ConversationId,
+        store: usize,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<Span>> {
+        let store = self
+            .image_stores()
+            .nth(store)
+            .ok_or_else(|| Error::Range("no such store".into()))?;
+        let shape = store.shape();
+        let mut out = Vec::new();
+        if rows.is_empty() {
+            return Ok(out);
+        }
+        // Page by page: neighbours may be joined to one run, and the order of the words must not
+        // depend on where the pages lie.
+        let page = self.opts.page_tokens as usize;
+        let mut runs = Vec::new();
+        let mut from = rows.start;
+        while from < rows.end {
+            let to = ((from / page + 1) * page).min(rows.end);
+            runs.extend(store.page_runs(c, from as u64, to as u64)?);
+            from = to;
+        }
+        for r in runs {
+            for ((buffer, word), words) in
+                [(r.kv, shape.kv_row_words()), (r.idx, shape.idx_row_words())]
+            {
+                out.push(Span {
+                    buffer,
+                    offset: word * 4,
+                    bytes: r.count * u64::from(words) * 4,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Spans of the trunk's rows and the block's rows, store by store.
+    fn part_spans(
+        &self,
+        c: ConversationId,
+        trunk_rows: std::ops::Range<usize>,
+        block_rows: std::ops::Range<usize>,
+    ) -> Result<Vec<Span>> {
+        let trunk = self.attn.len();
+        let mut out = Vec::new();
+        for s in 0..self.image_stores().count() {
+            let rows = if s < trunk { &trunk_rows } else { &block_rows };
+            out.extend(self.row_spans(c, s, rows.clone())?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn read_page_impl(&mut self, c: ConversationId, page: usize) -> Result<Vec<u32>> {
+        let _prompt = crate::audit::Prompt::enter();
+        self.check_idle(c)?;
+        self.flush_commits()?;
+        let size = self.opts.page_tokens as usize;
+        let spans = self.part_spans(c, page * size..(page + 1) * size, block_rows(page, size))?;
+        Ok(self.fetch(&spans)?.concat())
+    }
+
+    pub(super) fn read_state_impl(
+        &mut self,
+        c: ConversationId,
+        point: &VkCheckpoint,
+    ) -> Result<Vec<u32>> {
+        let _prompt = crate::audit::Prompt::enter();
+        self.check_idle(c)?;
+        self.flush_commits()?;
+        let whole = point.len / self.opts.page_tokens as usize * self.opts.page_tokens as usize;
+        let mut spans = vec![self.slot_span(point.slot.slot)];
+        spans.extend(self.part_spans(
+            c,
+            whole..point.len,
+            whole.saturating_sub(1).min(point.mtp_len)..point.mtp_len,
+        )?);
+        let mut out = vec![point.mtp_len as u32, point.last_hidden.len() as u32];
+        out.extend(point.last_hidden.iter().map(|v| v.to_bits()));
+        for part in self.fetch(&spans)? {
+            out.extend_from_slice(&part);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn fill_begin_impl(
+        &mut self,
+        c: ConversationId,
+        tokens: &[moe_core::TokenId],
+    ) -> Result<bool> {
+        self.flush_commits()?;
+        if !self.have_room(tokens.len() as u64)? {
+            return Ok(false);
+        }
+        self.open(c)?;
+        let result = (|| -> Result<()> {
+            for a in &mut self.attn {
+                a.store.append_rows(&mut self.gpu, c, tokens.len() as u64)?;
+            }
+            if let Some(m) = &mut self.mtp {
+                let rows = tokens.len().saturating_sub(1) as u64;
+                m.store.append_rows(&mut self.gpu, c, rows)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = self.close(c);
+            return Err(e);
+        }
+        let cv = self
+            .convs
+            .get_mut(&c)
+            .ok_or_else(|| Error::Range("conversation".into()))?;
+        cv.tokens = tokens.to_vec();
+        Ok(true)
+    }
+
+    fn put_all(&mut self, spans: &[Span], words: &[u32]) -> Result<()> {
+        let total: u64 = spans.iter().map(|s| s.bytes / 4).sum();
+        if total != words.len() as u64 {
+            return Err(Error::Range("page of another size".into()));
+        }
+        let mut parts = Vec::with_capacity(spans.len());
+        let mut at = 0;
+        for s in spans {
+            let n = s.bytes as usize / 4;
+            parts.push((*s, &words[at..at + n]));
+            at += n;
+        }
+        self.put(&parts)
+    }
+
+    pub(super) fn fill_page_impl(
+        &mut self,
+        c: ConversationId,
+        page: usize,
+        words: &[u32],
+    ) -> Result<()> {
+        let _prompt = crate::audit::Prompt::enter();
+        let size = self.opts.page_tokens as usize;
+        let spans = self.part_spans(c, page * size..(page + 1) * size, block_rows(page, size))?;
+        self.put_all(&spans, words)
+    }
+
+    pub(super) fn fill_end_impl(&mut self, c: ConversationId, words: &[u32]) -> Result<()> {
+        let _prompt = crate::audit::Prompt::enter();
+        let short = || Error::Range("state of another size".into());
+        let (&[mtp_len, hidden], rest) = words.split_first_chunk::<2>().ok_or_else(short)?;
+        let (mtp_len, hidden) = (mtp_len as usize, hidden as usize);
+        let state = rest.get(hidden..).ok_or_else(short)?;
+        let last_hidden = rest[..hidden].iter().map(|w| f32::from_bits(*w)).collect();
+        let cv = self.conv(c)?;
+        let (len, slot) = (cv.tokens.len(), cv.slot);
+        if mtp_len + 1 != len && self.mtp.is_some() {
+            return Err(short());
+        }
+        let whole = len / self.opts.page_tokens as usize * self.opts.page_tokens as usize;
+        let mut spans = vec![self.slot_span(slot)];
+        spans.extend(self.part_spans(
+            c,
+            whole..len,
+            whole.saturating_sub(1).min(mtp_len)..mtp_len,
+        )?);
+        self.put_all(&spans, state)?;
+        let cv = self
+            .convs
+            .get_mut(&c)
+            .ok_or_else(|| Error::Range("conversation".into()))?;
+        cv.mtp_len = mtp_len;
+        cv.last_hidden = last_hidden;
         Ok(())
     }
 }

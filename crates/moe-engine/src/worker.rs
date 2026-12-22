@@ -18,6 +18,7 @@ use moe_draft::{
 };
 use moe_sample::{LogprobSpace, SamplerParams};
 
+use crate::disk::{Answer, Disk, DiskCounters, Fetching, OnDisk, Order, Saving};
 use crate::reuse::{Lot, Parked, worth_parking};
 use crate::stats::{EngineStats, SourceCounters};
 use crate::types::{
@@ -41,6 +42,9 @@ pub(crate) enum Command {
 
 /// Checkpoints kept per conversation.
 pub(crate) const MAX_CHECKPOINTS: usize = 8;
+/// [`EngineConfig::max_held`] from here on: every finished conversation stays until its memory
+/// is needed.
+pub const HOLD_ALL: usize = 1 << 32;
 
 /// Written tokens from which on reading them again after the answer is worth a pass.
 const SETTLE_MIN: usize = 64;
@@ -124,6 +128,13 @@ pub(crate) struct Counters {
     pub(crate) rollbacks: u64,
     evictions: u64,
     byte_evictions: u64,
+    /// Conversations closed because the machine had no memory for more tokens.
+    room_evictions: u64,
+    /// Times the buffers for reading prompts went back to make room.
+    buffers_spared: u64,
+    reserve_opened: u64,
+    /// Answers ended early for the same reason.
+    room_stops: u64,
     logit_rows_read: u64,
     picked_rows: u64,
     head_shortcuts: u64,
@@ -168,9 +179,35 @@ pub(crate) struct Core<B: Backend> {
     /// Checkpoints a conversation may keep. Those of conversations in use cannot be dropped
     /// for others, so with several users each has its share.
     pub(crate) share: usize,
+    /// Idle conversations stay until their memory is needed ([`HOLD_ALL`]).
+    pub(crate) hold_all: bool,
+    /// [`EngineConfig::costly_tokens`].
+    pub(crate) costly: usize,
+    /// What of the conversations is on disk ([`EngineConfig::disk`]).
+    pub(crate) on_disk: Option<OnDisk>,
 }
 
 impl<B: Backend> Core<B> {
+    /// Drops one inner checkpoint of the idle conversation that has most; the last one, where
+    /// the conversation is continued, stays. `false`: none has two.
+    fn thin_idle(&mut self) -> bool {
+        let most = self
+            .convs
+            .values_mut()
+            .filter(|r| !r.busy && r.checkpoints.len() > 1)
+            .max_by_key(|r| r.checkpoints.len());
+        let Some(rec) = most else {
+            return false;
+        };
+        let inner = rec.checkpoints.len() - 1;
+        let at = (0..inner)
+            .find(|&i| !rec.pinned.contains(&rec.checkpoints[i].0))
+            .unwrap_or(inner - 1);
+        rec.checkpoints.remove(at);
+        self.counters.checkpoints_dropped += 1;
+        true
+    }
+
     /// Keeps the checkpoints of all conversations within what the backend can hold
     /// ([`Backend::checkpoint_capacity`]) with `reserve` more to come for `keep`: drops
     /// checkpoints of other idle conversations first (inner ones before the last, the
@@ -187,6 +224,20 @@ impl<B: Backend> Core<B> {
                 .sum()
         };
         while held(&self.convs) + reserve > capacity {
+            if self.hold_all {
+                // The last checkpoint of a held conversation is what it is held for.
+                if self.thin_idle() {
+                    continue;
+                }
+                if let Some(rec) = self.convs.get_mut(&keep)
+                    && rec.checkpoints.len() > 1
+                {
+                    rec.checkpoints.remove(0);
+                    self.counters.checkpoints_dropped += 1;
+                    continue;
+                }
+                break;
+            }
             // The victim: an idle other conversation with the most checkpoints, else `keep`.
             let victim = self
                 .convs
@@ -237,6 +288,9 @@ impl<B: Backend> Core<B> {
             accepted: Vec::new(),
             exact: false,
             share: MAX_CHECKPOINTS,
+            hold_all: false,
+            costly: usize::MAX,
+            on_disk: None,
         }
     }
 }
@@ -511,9 +565,16 @@ fn audit_failure(e: impl std::fmt::Display) {
         std::process::exit(3);
     }
 }
+/// How every message about missing conversation memory begins: the machine has no room for
+/// more tokens. An answer to the caller, not a fault of the backend.
+pub const NO_ROOM: &str = "out of conversation memory";
+
 fn checked<E: std::fmt::Display>(e: E) -> String {
-    audit_failure(&e);
-    e.to_string()
+    let message = e.to_string();
+    if !message.starts_with(NO_ROOM) {
+        audit_failure(&message);
+    }
+    message
 }
 pub(crate) fn backend_error(error: impl std::fmt::Display) -> ModelError {
     ModelError::Backend(checked(error))
@@ -817,6 +878,9 @@ struct Job {
     /// Set once the prompt is read and the driver has the conversation.
     writing_since: Option<Instant>,
     sent: u32,
+    /// Answer tokens the machine has promised room for; extended in pieces of
+    /// [`ANSWER_ROOM`] while there is room.
+    promised: u32,
     /// The prefill of the prompt, while it runs.
     prefill: Option<PrefillTask>,
     /// Ends of chunks where a long prompt can be resumed if it is broken off. Only the latest
@@ -851,6 +915,51 @@ struct Settling {
     from: usize,
 }
 
+/// A conversation was written, or cannot be. Whoever waited for its memory can have it.
+fn note_saved<B: Backend>(
+    core: &mut Core<B>,
+    blocked: &mut Option<usize>,
+    conv: u64,
+    len: usize,
+    good: bool,
+    counters: &mut DiskCounters,
+) {
+    let Some(on_disk) = &mut core.on_disk else {
+        return;
+    };
+    if good {
+        counters.saved += 1;
+        on_disk.saved.insert(conv, len);
+    } else {
+        counters.save_errors += 1;
+        on_disk.refused.insert(conv, len);
+    }
+    if on_disk.urgent == Some(conv) {
+        on_disk.urgent = None;
+        *blocked = None;
+    }
+    let convs = &core.convs;
+    on_disk.saved.retain(|id, _| convs.contains_key(id));
+    on_disk.refused.retain(|id, _| convs.contains_key(id));
+}
+
+/// The request whose conversation was looked for on disk is placed next.
+fn release_fetched(
+    disk: &mut Disk<Waiting>,
+    waiting: &mut VecDeque<Waiting>,
+    looked_up: &mut bool,
+    blocked: &mut Option<usize>,
+) {
+    if let Some(f) = disk.fetching.take() {
+        waiting.push_front(f.request);
+        *looked_up = true;
+        *blocked = None;
+    }
+}
+
+/// A request that waits, who gets its answer, and since when.
+type Waiting = (Request, Box<dyn Sink>, Instant);
+
 struct Worker<B: Backend> {
     config: EngineConfig,
     /// Rows per prefill chunk: the configuration's, else the backend's preference.
@@ -858,7 +967,16 @@ struct Worker<B: Backend> {
     core: Rc<RefCell<Core<B>>>,
     shared: Rc<Shared>,
     driver: Driver<Adapter<B>, Picker>,
-    waiting: VecDeque<(Request, Box<dyn Sink>, Instant)>,
+    waiting: VecDeque<Waiting>,
+    /// Conversations on disk ([`EngineConfig::disk`]).
+    disk: Option<Disk<Waiting>>,
+    /// The first waiting request has been looked for there.
+    looked_up: bool,
+    /// The first waiting request found no room beside this many running ones; it is looked at
+    /// again when one of them has ended.
+    blocked: Option<usize>,
+    /// The machine as a whole is short of memory: nothing is parked in it.
+    short: bool,
     jobs: Vec<Job>,
     next_conv: u64,
     clock: u64,
@@ -1046,12 +1164,200 @@ fn evict_to<B: Backend>(
         else {
             return;
         };
-        before(core, victim);
-        core.convs.remove(&victim);
-        let _ = core.backend.close(victim).inspect_err(|e| audit_failure(e));
-        core.counters.evictions += 1;
+        close_idle(core, victim, &mut before);
     }
 }
+
+/// Closes an idle conversation after a last look at it.
+fn close_idle<B: Backend>(
+    core: &mut Core<B>,
+    victim: u64,
+    before: &mut impl FnMut(&mut Core<B>, u64),
+) {
+    before(core, victim);
+    core.convs.remove(&victim);
+    let _ = core.backend.close(victim).inspect_err(|e| audit_failure(e));
+    core.counters.evictions += 1;
+}
+
+/// Requests a long conversation ([`EngineConfig::costly_tokens`]) is held for without a turn of its own. A client that
+/// condenses its conversation sends other requests in between, and goes on with the long one
+/// if they fail.
+const COSTLY_REQUESTS: u64 = 8;
+
+/// Whether an idle conversation is to outlast all others: it has `from` tokens or
+/// more and was used lately.
+fn costly<C>(rec: &ConvRec<C>, clock: u64, from: usize) -> bool {
+    // The clock ticks at the start and at the end of a request.
+    rec.tokens.len() >= from && clock.saturating_sub(rec.last_used) <= 2 * COSTLY_REQUESTS
+}
+
+/// The least valuable idle conversation ([`keep_value`]), a [`costly`] one last. With `spare_last` the one that ended
+/// last stays while another can go: its next turn is the likeliest request.
+fn least_idle<B: Backend>(core: &Core<B>, clock: u64, spare_last: bool) -> Option<u64> {
+    let idle = || core.convs.iter().filter(|(_, rec)| !rec.busy);
+    let last = idle()
+        .max_by_key(|(id, rec)| (rec.last_used, **id))
+        .map(|(&id, _)| id)
+        .filter(|id| {
+            spare_last && idle().any(|(other, rec)| other != id && !costly(rec, clock, core.costly))
+        });
+    idle()
+        .filter(|(id, _)| Some(**id) != last)
+        .min_by(|(a_id, a), (b_id, b)| {
+            costly(a, clock, core.costly)
+                .cmp(&costly(b, clock, core.costly))
+                .then(keep_value(a, clock).total_cmp(&keep_value(b, clock)))
+                .then(a.last_used.cmp(&b.last_used))
+                .then(a_id.cmp(b_id))
+        })
+        .map(|(&id, _)| id)
+}
+
+/// Gives memory back because it is needed, one step: what is parked goes first (it lies in the
+/// same memory), then the buffers for reading prompts unless a prompt is read or about to be
+/// (`reading`), then the least valuable idle conversation, which is not parked. `false`: only
+/// conversations in use are left; or, if the caller `can_wait`, that conversation has to be
+/// written to disk first ([`OnDisk::urgent`]).
+fn free_one<B: Backend>(
+    core: &mut Core<B>,
+    lot: &mut Lot,
+    clock: u64,
+    reading: bool,
+    can_wait: bool,
+) -> bool {
+    if lot.drop_oldest() {
+        return true;
+    }
+    if !reading {
+        match core.backend.spare_buffers() {
+            Ok(true) => {
+                core.counters.buffers_spared += 1;
+                return true;
+            }
+            Ok(false) => {}
+            Err(e) => audit_failure(e),
+        }
+    }
+    let Some(victim) = least_idle(core, clock, true) else {
+        return false;
+    };
+    if costly(&core.convs[&victim], clock, core.costly) && core.backend.dip_into_reserve(true) {
+        core.counters.reserve_opened += 1;
+        return true;
+    }
+    let end = core.convs[&victim].checkpoints.last().map_or(0, |c| c.0);
+    if can_wait
+        && let Some(disk) = &mut core.on_disk
+        && disk.wants(victim, end)
+    {
+        disk.urgent = Some(victim);
+        return false;
+    }
+    close_idle(core, victim, &mut |_, _| {});
+    core.counters.room_evictions += 1;
+    true
+}
+
+/// One step back above the reserve ([`Backend::below_reserve`]): what is parked, buffers for
+/// reading, then an idle conversation that is neither [`costly`] nor the one that ended last.
+fn refill_reserve<B: Backend>(core: &mut Core<B>, lot: &mut Lot, clock: u64, reading: bool) {
+    if lot.drop_oldest() {
+        return;
+    }
+    if !reading {
+        match core.backend.spare_buffers() {
+            Ok(true) => {
+                core.counters.buffers_spared += 1;
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => audit_failure(e),
+        }
+    }
+    let idle = || core.convs.iter().filter(|(_, rec)| !rec.busy);
+    let last = idle()
+        .max_by_key(|(id, rec)| (rec.last_used, **id))
+        .map(|(&id, _)| id);
+    let victim = idle()
+        .filter(|(id, rec)| Some(**id) != last && !costly(rec, clock, core.costly))
+        .min_by(|(_, a), (_, b)| keep_value(a, clock).total_cmp(&keep_value(b, clock)))
+        .map(|(&id, _)| id);
+    if let Some(victim) = victim {
+        close_idle(core, victim, &mut |_, _| {});
+        core.counters.room_evictions += 1;
+    }
+}
+
+/// Room for `tokens` more tokens, giving back what is idle where the machine has no more
+/// memory. `false`: only conversations in use are left.
+fn make_room<B: Backend>(
+    core: &mut Core<B>,
+    lot: &mut Lot,
+    tokens: u64,
+    clock: u64,
+    reading: bool,
+    can_wait: bool,
+) -> Result<bool, String> {
+    loop {
+        if core.backend.make_room(tokens).map_err(checked)? {
+            return Ok(true);
+        }
+        if !free_one(core, lot, clock, reading, can_wait) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Places for one more conversation with checkpoints of its own: with everything held
+/// ([`HOLD_ALL`]) the number of recurrent states is the limit. Checkpoints inside idle
+/// conversations go first, one each stays; then whole conversations.
+fn make_place<B: Backend>(core: &mut Core<B>, clock: u64) {
+    const NEW: usize = 3;
+    while let Some(capacity) = core.backend.checkpoint_capacity() {
+        let held: usize = core
+            .convs
+            .values()
+            .map(|r| r.checkpoints.len() + r.ahead.len())
+            .sum();
+        if held + NEW <= capacity {
+            return;
+        }
+        if core.thin_idle() {
+            continue;
+        }
+        let Some(victim) = least_idle(core, clock, true) else {
+            return;
+        };
+        close_idle(core, victim, &mut |_, _| {});
+    }
+}
+
+/// Tokens the running requests hold, and those they were promised and have not taken yet.
+fn promises<B: Backend>(jobs: &[Job], core: &Core<B>) -> (u64, u64) {
+    let (mut held, mut open) = (0u64, 0u64);
+    for j in jobs {
+        let has = core.backend.committed_len(j.conv).unwrap_or(0);
+        let has = has.max(j.read as u64);
+        let all = j.request.prompt.len() as u64 + u64::from(j.promised);
+        held += has;
+        open += all.saturating_sub(has);
+    }
+    (held, open)
+}
+
+/// What the machine has for a request.
+enum Room {
+    Now,
+    Later,
+    Never(String),
+}
+
+/// Tokens of an answer a request must have room for when it begins, and by which its room is
+/// extended.
+const ANSWER_ROOM: u32 = 1024;
+/// Tokens a pass may add to a conversation, drafts included.
+const PASS_ROOM: u32 = 16;
 
 /// A held conversation and what a new prompt could reuse of it.
 struct Candidate {
@@ -1125,16 +1431,41 @@ impl<B: Backend> Worker<B> {
                 mtp_context: mtp_depth > 0,
             },
         )));
+        core.borrow_mut().hold_all = config.max_held >= HOLD_ALL;
+        core.borrow_mut().costly = config.costly_tokens.max(1);
         if config.exact_reuse.is_some() {
             let mut core = core.borrow_mut();
             core.exact = true;
             if let Some(capacity) = core.backend.checkpoint_capacity()
                 && config.max_active > 1
             {
-                let share = capacity / (config.max_active + config.max_held);
+                let share = if config.max_held >= HOLD_ALL {
+                    4
+                } else {
+                    capacity / (config.max_active + config.max_held)
+                };
                 core.share = share.clamp(2, MAX_CHECKPOINTS);
             }
         }
+        let mut disk = None;
+        if let Some(options) = &config.disk
+            && config.exact_reuse.is_some()
+            && let Some(page) = core.borrow().backend.page_size()
+        {
+            match Disk::start(options.shelf.clone(), page) {
+                Ok(started) => disk = Some(started),
+                Err(e) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "conversations stay in memory only: {e}");
+                }
+            }
+        }
+        core.borrow_mut().on_disk = disk.as_ref().map(|_| OnDisk {
+            min_tokens: config.disk.as_ref().map_or(0, |o| o.min_tokens.max(1)),
+            saved: HashMap::new(),
+            refused: HashMap::new(),
+            urgent: None,
+        });
         let lot = Lot {
             max_bytes: config.max_parked_bytes,
             ..Lot::default()
@@ -1222,6 +1553,10 @@ impl<B: Backend> Worker<B> {
             shared,
             driver,
             waiting: VecDeque::new(),
+            blocked: None,
+            disk,
+            looked_up: false,
+            short: false,
             jobs: Vec::new(),
             next_conv: 1,
             clock: 0,
@@ -1471,9 +1806,392 @@ impl<B: Backend> Worker<B> {
         Ok((id, 0))
     }
 
+    /// Whether the machine can take this prompt and the beginning of its answer. Closes idle
+    /// conversations first. While other requests hold room that would be enough, this one
+    /// waits; only what does not fit alone is refused.
+    fn room_for(&mut self, request: &Request, reuse: usize) -> Room {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let need =
+            (request.prompt.len() - reuse) as u64 + u64::from(request.max_tokens.min(ANSWER_ROOM));
+        // The full reserve again, unless it is still needed.
+        core.backend.dip_into_reserve(false);
+        let (held, promised) = promises(&self.jobs, core);
+        while core.backend.tokens_left_reading() < need.saturating_add(promised) {
+            if free_one(core, &mut self.lot, self.clock, true, true) {
+                continue;
+            }
+            if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+                return Room::Later;
+            }
+            let left = core.backend.tokens_left_reading();
+            if left.saturating_add(held) >= need {
+                return Room::Later;
+            }
+            return Room::Never(format!(
+                "{NO_ROOM}: the prompt and the beginning of its answer need {need} more tokens, this machine has room for {left} now; send a shorter prompt or free memory"
+            ));
+        }
+        Room::Now
+    }
+
+    /// Puts a request back to the front of the queue and leaves its conversation as it was.
+    fn wait_for_room(&mut self, conv: u64, waiting: (Request, Box<dyn Sink>, Instant)) {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let empty = core.convs.get_mut(&conv).is_some_and(|rec| {
+            rec.busy = false;
+            rec.tokens.is_empty()
+        });
+        if empty {
+            core.convs.remove(&conv);
+            let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));
+        }
+        drop(guard);
+        self.waiting.push_front(waiting);
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        self.blocked = Some(self.jobs.len());
+    }
+
+    /// Tokens of `prompt` a conversation here can be continued from.
+    fn held_reuse(&self, prompt: &[u32]) -> usize {
+        let core = self.core.borrow();
+        core.convs
+            .values()
+            .map(|rec| {
+                let common = rec
+                    .tokens
+                    .iter()
+                    .zip(prompt)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let points = rec.checkpoints.iter().rev();
+                points
+                    .map(|c| c.0)
+                    .find(|&at| at <= common && at < prompt.len())
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether looking on the disk for the beginning of `prompt` could save a longer read.
+    fn may_be_on_disk(&self, prompt: &[u32]) -> bool {
+        let core = self.core.borrow();
+        let Some(min) = core.on_disk.as_ref().map(|d| d.min_tokens) else {
+            return false;
+        };
+        prompt.len() > min && prompt.len() > self.held_reuse(prompt) + min
+    }
+
+    /// Whether the disk needs the worker again soon.
+    fn disk_active(&self) -> bool {
+        self.disk.as_ref().is_some_and(Disk::busy) || self.next_to_save().is_some()
+    }
+
+    /// The finished conversation to write next: the one whose memory is needed, else, while
+    /// nothing is asked of the engine, the one used longest ago.
+    fn next_to_save(&self) -> Option<(u64, usize)> {
+        let core = self.core.borrow();
+        let on_disk = core.on_disk.as_ref()?;
+        let end = |rec: &ConvRec<B::Checkpoint>| rec.checkpoints.last().map_or(0, |c| c.0);
+        if let Some(id) = on_disk.urgent {
+            let rec = core.convs.get(&id).filter(|rec| !rec.busy)?;
+            return Some((id, end(rec)));
+        }
+        let quiet = self.jobs.is_empty()
+            && self.waiting.is_empty()
+            && self.to_settle.is_none()
+            && self.settling.is_none();
+        core.convs
+            .iter()
+            .filter(|(id, rec)| quiet && !rec.busy && on_disk.wants(**id, end(rec)))
+            .min_by_key(|(id, rec)| (rec.last_used, **id))
+            .map(|(&id, rec)| (id, end(rec)))
+    }
+
+    /// Moves what is on its way to or from the disk a little further: at most a few pages, so
+    /// that the conversations that write do not notice.
+    fn tend_disk(&mut self) {
+        /// Longest time taken between two passes. One page more may be begun.
+        const SLICE: Duration = Duration::from_millis(4);
+        let Some(mut disk) = self.disk.take() else {
+            return;
+        };
+        let begun = Instant::now();
+        let others = self.driver.active() > 0;
+        while let Ok(answer) = disk.answers.try_recv() {
+            self.disk_answer(&mut disk, answer);
+            if others && begun.elapsed() > SLICE {
+                break;
+            }
+        }
+        if disk.fetching.is_none()
+            && let Some(request) = disk.queue.pop_front()
+        {
+            let prompt = &request.0.prompt;
+            let min = self
+                .core
+                .borrow()
+                .on_disk
+                .as_ref()
+                .map_or(0, |d| d.min_tokens);
+            disk.send(Order::Find {
+                prompt: prompt.clone(),
+                // The last prompt token is the input of the first writing row.
+                limit: prompt.len() - 1,
+                above: self.held_reuse(prompt) + min,
+            });
+            disk.fetching = Some(Fetching {
+                request,
+                len: 0,
+                begun: false,
+                conv: None,
+            });
+        }
+        self.begin_fetch(&mut disk);
+        while !(others && begun.elapsed() > SLICE) && self.save_step(&mut disk) {}
+        self.disk = Some(disk);
+    }
+
+    /// Makes room for what was found on disk and asks for it. A conversation that has to go for
+    /// it is written first; until then this is called again.
+    fn begin_fetch(&mut self, disk: &mut Disk<Waiting>) {
+        let Some(f) = disk.fetching.as_mut().filter(|f| f.len > 0 && !f.begun) else {
+            return;
+        };
+        let Worker {
+            core,
+            lot,
+            clock,
+            next_conv,
+            waiting,
+            looked_up,
+            blocked,
+            ..
+        } = self;
+        let mut guard = core.borrow_mut();
+        let core = &mut *guard;
+        let room = make_room(core, lot, f.len as u64, *clock, true, true);
+        if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+            return;
+        }
+        if matches!(room, Ok(true)) {
+            let conv = *next_conv;
+            *next_conv += 1;
+            match core.backend.fill_begin(conv, &f.request.0.prompt[..f.len]) {
+                Ok(true) => {
+                    f.conv = Some(conv);
+                    f.begun = true;
+                    disk.send(Order::Fetch);
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => audit_failure(&e),
+            }
+        }
+        disk.send(Order::Forget);
+        release_fetched(disk, waiting, looked_up, blocked);
+    }
+
+    /// Hands one page to the disk, or begins with a conversation. `false`: nothing to do now.
+    fn save_step(&mut self, disk: &mut Disk<Waiting>) -> bool {
+        let next = self.next_to_save();
+        let Worker { core, blocked, .. } = self;
+        let mut guard = core.borrow_mut();
+        let core = &mut *guard;
+        let Some(saving) = &mut disk.saving else {
+            let Some((conv, len)) = next else {
+                return false;
+            };
+            let Some(rec) = core.convs.get(&conv) else {
+                return false;
+            };
+            disk.send(Order::Plan {
+                tokens: rec.tokens[..len].to_vec(),
+            });
+            disk.saving = Some(Saving {
+                conv,
+                len,
+                missing: None,
+                under_way: 0,
+                state_sent: false,
+            });
+            return false;
+        };
+        let conv = saving.conv;
+        let urgent = core.on_disk.as_ref().and_then(|d| d.urgent);
+        let same = core.convs.get(&conv).is_some_and(|rec| {
+            !rec.busy && rec.checkpoints.last().is_some_and(|c| c.0 == saving.len)
+        });
+        if !saving.state_sent && (!same || urgent.is_some_and(|u| u != conv)) {
+            // It is in use again, or another one is waited for.
+            disk.leave();
+            if !same && urgent == Some(conv) {
+                if let Some(on_disk) = &mut core.on_disk {
+                    on_disk.urgent = None;
+                }
+                *blocked = None;
+            }
+            return true;
+        }
+        let Some(missing) = &mut saving.missing else {
+            return false;
+        };
+        if saving.state_sent
+            || saving.under_way >= crate::disk::AHEAD
+            || (urgent.is_none() && next.is_none())
+        {
+            return false;
+        }
+        let read = match missing.front() {
+            Some(&page) => core.backend.read_page(conv, page),
+            None => match core.convs.get(&conv).and_then(|rec| rec.checkpoints.last()) {
+                Some((_, checkpoint)) => core.backend.read_state(conv, checkpoint),
+                None => Ok(None),
+            },
+        };
+        match read.inspect_err(|e| audit_failure(e)) {
+            Ok(Some(words)) => {
+                match missing.pop_front() {
+                    Some(index) => {
+                        saving.under_way += 1;
+                        disk.send(Order::Page { index, words });
+                    }
+                    None => {
+                        saving.state_sent = true;
+                        disk.send(Order::State { words });
+                    }
+                }
+                true
+            }
+            _ => {
+                let len = saving.len;
+                disk.leave();
+                note_saved(core, blocked, conv, len, false, &mut disk.counters);
+                false
+            }
+        }
+    }
+
+    fn disk_answer(&mut self, disk: &mut Disk<Waiting>, answer: Answer) {
+        if disk.stale > 0
+            && matches!(
+                answer,
+                Answer::Plan { .. } | Answer::Wrote(_) | Answer::Kept(_)
+            )
+        {
+            disk.stale -= 1;
+            return;
+        }
+        let Worker {
+            core,
+            clock,
+            waiting,
+            looked_up,
+            blocked,
+            ..
+        } = self;
+        let mut guard = core.borrow_mut();
+        let core = &mut *guard;
+        match answer {
+            Answer::Plan { missing, there } => {
+                if let Some(s) = &mut disk.saving {
+                    s.missing = Some(missing.into());
+                    if there {
+                        let (conv, len) = (s.conv, s.len);
+                        disk.leave();
+                        note_saved(core, blocked, conv, len, true, &mut disk.counters);
+                    }
+                }
+            }
+            Answer::Wrote(good) => {
+                if let Some(s) = &mut disk.saving {
+                    s.under_way -= 1;
+                    if good {
+                        disk.counters.pages_written += 1;
+                    } else {
+                        let (conv, len) = (s.conv, s.len);
+                        disk.leave();
+                        note_saved(core, blocked, conv, len, false, &mut disk.counters);
+                    }
+                }
+            }
+            Answer::Kept(good) => {
+                if let Some(s) = disk.saving.take() {
+                    note_saved(core, blocked, s.conv, s.len, good, &mut disk.counters);
+                }
+            }
+            Answer::Found(len) => {
+                if len == 0 {
+                    release_fetched(disk, waiting, looked_up, blocked);
+                } else if let Some(f) = &mut disk.fetching {
+                    // Next: [`Worker::begin_fetch`].
+                    f.len = len;
+                }
+            }
+            Answer::Page(index, words) => {
+                if let Some(f) = &mut disk.fetching
+                    && let Some(conv) = f.conv
+                    && let Err(e) = core.backend.fill_page(conv, index, &words)
+                {
+                    audit_failure(&e);
+                    let _ = core.backend.close(conv);
+                    f.conv = None;
+                }
+            }
+            Answer::State(words) => {
+                if let Some(Fetching {
+                    request,
+                    conv: Some(conv),
+                    len,
+                    ..
+                }) = &disk.fetching
+                {
+                    let (conv, len) = (*conv, *len);
+                    let filled = core
+                        .backend
+                        .fill_end(conv, &words)
+                        .and_then(|()| core.backend.checkpoint(conv));
+                    match filled {
+                        Ok(checkpoint) => {
+                            let mut rec = ConvRec::new(request.0.cache_key, *clock);
+                            rec.busy = false;
+                            rec.tokens = request.0.prompt[..len].to_vec();
+                            rec.checkpoints.push((len, checkpoint));
+                            core.convs.insert(conv, rec);
+                            if let Some(on_disk) = &mut core.on_disk {
+                                on_disk.saved.insert(conv, len);
+                            }
+                            disk.counters.fetched += 1;
+                            disk.counters.fetched_tokens += len as u64;
+                        }
+                        Err(e) => {
+                            audit_failure(&e);
+                            disk.counters.fetch_errors += 1;
+                            let _ = core.backend.close(conv);
+                        }
+                    }
+                }
+                release_fetched(disk, waiting, looked_up, blocked);
+            }
+            Answer::Failed => {
+                disk.counters.fetch_errors += 1;
+                if let Some(conv) = disk.fetching.as_ref().and_then(|f| f.conv) {
+                    let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));
+                }
+                release_fetched(disk, waiting, looked_up, blocked);
+            }
+        }
+    }
+
     /// Moves waiting requests into free places.
     fn admit(&mut self) {
         while self.jobs.len() < self.config.max_active.max(1) {
+            if self.blocked.is_some_and(|n| self.jobs.len() >= n) {
+                break;
+            }
+            self.blocked = None;
             // With exact reuse one prompt after the other: the backend's prompt path holds
             // one, and the next request may begin with what this one is reading.
             if self.config.exact_reuse.is_some()
@@ -1481,12 +2199,19 @@ impl<B: Backend> Worker<B> {
             {
                 break;
             }
-            let Some((request, mut sink, submitted)) = self.waiting.pop_front() else {
+            let Some(waiting) = self.waiting.pop_front() else {
                 break;
             };
             // What ended since the last pass and is still to be moved out holds places the new
             // conversation may need.
             self.park_rest();
+            if !std::mem::take(&mut self.looked_up) && self.may_be_on_disk(&waiting.0.prompt) {
+                if let Some(disk) = &mut self.disk {
+                    disk.queue.push_back(waiting);
+                }
+                continue;
+            }
+            let (request, mut sink, submitted) = waiting;
             self.queued.fetch_sub(1, Ordering::Relaxed);
             self.totals.requests += 1;
             if sink.cancelled() {
@@ -1503,6 +2228,9 @@ impl<B: Backend> Worker<B> {
             self.totals.last_seed = Some(seed);
             let total = u32::try_from(request.prompt.len()).unwrap_or(u32::MAX);
             self.totals.prompt_tokens += u64::from(total);
+            if self.config.max_held >= HOLD_ALL {
+                make_place(&mut self.core.borrow_mut(), self.clock);
+            }
             let common = self.longest_common(&request.prompt);
             match self.place(&request.prompt, request.cache_key) {
                 Ok((conv, reuse)) => {
@@ -1528,13 +2256,32 @@ impl<B: Backend> Worker<B> {
                     }
                     let cached = u32::try_from(reuse).unwrap_or(u32::MAX);
                     self.totals.cached_tokens += u64::from(cached);
-                    sink.send(Event::Prompt {
-                        processed: cached,
-                        total,
-                        cached,
-                    });
+                    let refused = match self.room_for(&request, reuse) {
+                        Room::Now => None,
+                        Room::Never(message) => Some(message),
+                        Room::Later => {
+                            // As if it had not been looked at yet.
+                            self.totals.requests -= 1;
+                            self.totals.prompt_tokens -= u64::from(total);
+                            self.totals.cached_tokens -= u64::from(cached);
+                            if request.seed.is_none() {
+                                self.totals.seeds_chosen -= 1;
+                            }
+                            self.wait_for_room(conv, (request, sink, submitted));
+                            break;
+                        }
+                    };
+                    if refused.is_none() {
+                        sink.send(Event::Prompt {
+                            processed: cached,
+                            total,
+                            cached,
+                        });
+                    }
+                    let promised = request.max_tokens.min(ANSWER_ROOM);
                     self.jobs.push(Job {
                         conv,
+                        promised,
                         request,
                         sink,
                         seed,
@@ -1549,6 +2296,11 @@ impl<B: Backend> Worker<B> {
                         read: reuse,
                         first_token: None,
                     });
+                    if let Some(message) = refused {
+                        // Nothing was read: what the conversation held stays valid.
+                        self.finish_job(self.jobs.len() - 1, Finish::Error(message), true);
+                        self.publish();
+                    }
                 }
                 Err(message) => {
                     audit_failure(&message);
@@ -1572,7 +2324,9 @@ impl<B: Backend> Worker<B> {
     /// Ends the job at `index`. With `keep_state` the conversation stays in the backend for
     /// prefix reuse; without, it is closed (after a failure its state is unknown).
     fn finish(&mut self, index: usize, finish: Finish, keep_state: bool) {
-        if let Finish::Error(ref e) = finish {
+        if let Finish::Error(ref e) = finish
+            && !e.starts_with(NO_ROOM)
+        {
             audit_failure(e);
         }
         self.finish_job(index, finish, keep_state);
@@ -1803,13 +2557,18 @@ impl<B: Backend> Worker<B> {
             lot,
             config,
             clock,
+            short,
             ..
         } = self;
         if lot.max_bytes == 0 {
             return;
         }
         let (held, bytes, clock) = (config.max_held, config.max_held_bytes, *clock);
+        let short = *short;
         evict_to(&mut core.borrow_mut(), held, bytes, clock, |core, id| {
+            if short {
+                return;
+            }
             let Some(rec) = core.convs.get(&id) else {
                 return;
             };
@@ -1890,6 +2649,8 @@ impl<B: Backend> Worker<B> {
             driver,
             config,
             prefill_chunk,
+            clock,
+            lot,
             ..
         } = self;
         let job = &mut jobs[index];
@@ -1984,6 +2745,19 @@ impl<B: Backend> Worker<B> {
                 let task = core.backend.prefill_begin(request).map_err(checked)?;
                 job.prefill = Some(task);
             }
+            if job.prefill.is_some() {
+                let next = (target - job.read.min(target)).min(chunk) as u64;
+                if !make_room(core, lot, next, *clock, true, false)? {
+                    return Err(format!(
+                        "{NO_ROOM}: after {} of {target} tokens of the prompt",
+                        job.read
+                    ));
+                }
+            }
+            let rec = core
+                .convs
+                .get_mut(&job.conv)
+                .ok_or_else(|| format!("conversation {} is not open", job.conv))?;
             if let Some(task) = job.prefill.as_mut() {
                 let started = Instant::now();
                 let step = core.backend.prefill_step(task).map_err(checked)?;
@@ -2139,10 +2913,112 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// Whether a prompt is being read or waits to be.
+    fn reading(&self) -> bool {
+        !self.waiting.is_empty() || self.jobs.iter().any(|j| j.writing_since.is_none())
+    }
+
+    /// Extends the room of answers that reach the end of theirs, and ends answers beyond it
+    /// before they take what others were promised. Nothing without a backend that counts.
+    fn keep_promises(&mut self) {
+        let reading = self.reading();
+        loop {
+            let beyond = {
+                let mut guard = self.core.borrow_mut();
+                let core = &mut *guard;
+                if !core.backend.tends_memory() {
+                    return;
+                }
+                for i in 0..self.jobs.len() {
+                    let j = &self.jobs[i];
+                    // A pass can add a few tokens; the next piece is asked for before.
+                    if j.writing_since.is_none()
+                        || j.promised >= j.request.max_tokens
+                        || j.sent + PASS_ROOM < j.promised
+                    {
+                        continue;
+                    }
+                    let piece = ANSWER_ROOM.min(j.request.max_tokens - j.promised);
+                    let (_, open) = promises(&self.jobs, core);
+                    let need = open + u64::from(piece);
+                    while core.backend.tokens_left() < need
+                        && free_one(core, &mut self.lot, self.clock, reading, false)
+                    {
+                    }
+                    if core.backend.tokens_left() >= need {
+                        self.jobs[i].promised += piece;
+                    }
+                }
+                let (_, open) = promises(&self.jobs, core);
+                if core.backend.tokens_left() >= open + u64::from(PASS_ROOM) {
+                    return;
+                }
+                let beyond = |j: &Job| (j.sent + PASS_ROOM).saturating_sub(j.promised);
+                self.jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, j)| {
+                        j.writing_since.is_some()
+                            && j.promised < j.request.max_tokens
+                            && beyond(j) > 0
+                    })
+                    .max_by_key(|(i, j)| (beyond(j), *i))
+                    .map(|(i, _)| i)
+            };
+            let Some(index) = beyond else {
+                return;
+            };
+            self.core.borrow_mut().counters.room_stops += 1;
+            self.finish(index, Finish::Length, true);
+        }
+    }
+
     /// One writing pass over the conversations the driver holds.
     fn write_one(&mut self) {
+        self.keep_promises();
         if self.driver.active() == 0 {
             return;
+        }
+        // Every writing conversation may take a few rows. Without memory for them the answer
+        // farthest beyond the room it was admitted with ends here, as if its length had been
+        // reached; if none is beyond it, the one that began last.
+        let reading_now = self.reading();
+        loop {
+            let rows = 16 * self.driver.active() as u64;
+            let fits = make_room(
+                &mut self.core.borrow_mut(),
+                &mut self.lot,
+                rows,
+                self.clock,
+                reading_now,
+                false,
+            );
+            match fits {
+                Ok(true) => break,
+                Ok(false) => {
+                    let beyond = |j: &Job| j.sent.saturating_sub(j.promised);
+                    let Some((index, _)) = self
+                        .jobs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, j)| j.writing_since.is_some())
+                        .max_by_key(|(i, j)| (beyond(j), *i))
+                    else {
+                        return;
+                    };
+                    self.core.borrow_mut().counters.room_stops += 1;
+                    self.finish(index, Finish::Length, true);
+                    if self.driver.active() == 0 {
+                        return;
+                    }
+                }
+                Err(message) => {
+                    for index in (0..self.jobs.len()).rev() {
+                        self.finish(index, Finish::Error(message.clone()), false);
+                    }
+                    return;
+                }
+            }
         }
         let reading = self.jobs.iter().any(|j| j.prefill.is_some());
         let (conversations, drafting, drafts) = self.shares();
@@ -2227,12 +3103,39 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// Upkeep of the conversation memory between passes: idle conversations stay until the
+    /// machine as a whole runs short.
+    fn tend_memory(&mut self) {
+        let reading = self.reading();
+        let idle = self.jobs.is_empty();
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        match core.backend.tend_memory(idle).map_err(checked) {
+            Ok(short) => {
+                self.short = short;
+                if short {
+                    free_one(core, &mut self.lot, self.clock, reading, true);
+                } else if core.backend.below_reserve() {
+                    refill_reserve(core, &mut self.lot, self.clock, reading);
+                }
+            }
+            Err(message) => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "conversation memory: {message}");
+            }
+        }
+    }
+
     /// Ends everything; used when the engine stops.
     fn abort_all(&mut self, message: &str) {
         // Shutdown interrupts the stream, but is not a backend fault. Cleanup
         // still checks every prefill abort and close operation.
         for index in (0..self.jobs.len()).rev() {
             self.finish_job(index, Finish::Error(message.to_owned()), false);
+        }
+        if let Some(disk) = &mut self.disk {
+            self.waiting.extend(disk.fetching.take().map(|f| f.request));
+            self.waiting.append(&mut disk.queue);
         }
         while let Some((request, mut sink, _)) = self.waiting.pop_front() {
             self.queued.fetch_sub(1, Ordering::Relaxed);
@@ -2253,6 +3156,10 @@ impl<B: Backend> Worker<B> {
     fn publish(&self) {
         let core = self.core.borrow();
         let driver = self.driver.stats();
+        let disk = self
+            .disk
+            .as_ref()
+            .map_or_else(DiskCounters::default, |d| d.counters);
         let snapshot = EngineStats {
             requests: self.totals.requests,
             completed: self.totals.completed,
@@ -2270,6 +3177,14 @@ impl<B: Backend> Worker<B> {
             held_bytes: held_bytes(&core),
             max_held_bytes: self.config.max_held_bytes,
             byte_evictions: core.counters.byte_evictions,
+            room_evictions: core.counters.room_evictions,
+            buffers_spared: core.counters.buffers_spared,
+            reserve_opened: core.counters.reserve_opened,
+            disk_saved: disk.saved,
+            disk_pages_written: disk.pages_written,
+            disk_fetched: disk.fetched,
+            disk_fetched_tokens: disk.fetched_tokens,
+            disk_errors: disk.save_errors + disk.fetch_errors,
             cache_hits: core.counters.cache_hits,
             keyed_hits: core.counters.keyed_hits,
             forks: core.counters.forks,
@@ -2414,12 +3329,36 @@ pub(crate) fn run<B: Backend>(
                 },
                 None => None,
             };
+            let tends = worker.core.borrow().backend.tends_memory() || worker.disk.is_some();
             let command = loop {
                 if let Some(command) = early {
                     break command;
                 }
                 if !worker.settle_step() {
-                    break rx.recv().ok();
+                    if !tends {
+                        break rx.recv().ok();
+                    }
+                    worker.publish();
+                    let pause = if worker.disk_active() {
+                        Duration::from_micros(500)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    match rx.recv_timeout(pause) {
+                        Ok(command) => break Some(command),
+                        Err(RecvTimeoutError::Timeout) => {
+                            worker.tend_disk();
+                            if !worker.idle() {
+                                // A request has its conversation back.
+                                continue 'serve;
+                            }
+                            if pause.as_secs() > 0 {
+                                worker.tend_memory();
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break None,
+                    }
                 }
                 match rx.try_recv() {
                     Ok(command) => break Some(command),
@@ -2447,12 +3386,14 @@ pub(crate) fn run<B: Backend>(
                 Err(TryRecvError::Empty) => break,
             }
         }
+        worker.tend_disk();
         // First those who left: who stops an answer and asks again at once finds the
         // conversation free.
         worker.drop_cancelled();
         worker.admit();
         worker.read();
         worker.write_one();
+        worker.tend_memory();
         worker.park_rest();
         worker.publish();
     }

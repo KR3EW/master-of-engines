@@ -54,6 +54,8 @@ use moe_core::{
 
 #[path = "decode_one.rs"]
 mod decode_one;
+#[path = "backend_memory.rs"]
+pub mod memory;
 use crate::arena::Arena;
 use crate::attn::{AttnOp, AttnSources, AttnSpec, MatRef};
 use crate::counters::PassStats;
@@ -227,6 +229,10 @@ pub struct VkOptions {
     /// JSON line: rows, base, the estimate and the measured time of every
     /// submission, the calibration factor and the rates before and after.
     pub prefill_trace: Option<PathBuf>,
+    /// Conversation memory that follows the conversations instead of being
+    /// planned for the longest context ([`memory`]); `None`: as planned.
+    /// Needs a device with sparse buffers and `F32` stores.
+    pub grow: Option<memory::GrowOptions>,
 }
 
 impl Default for VkOptions {
@@ -269,6 +275,7 @@ impl Default for VkOptions {
             gpu_times_file: None,
             mtp_context_output: false,
             prefill_trace: None,
+            grow: None,
         }
     }
 }
@@ -726,6 +733,8 @@ struct MtpState {
     /// Programs of one draft step (hidden from the input or from the
     /// previous step).
     drafts: HashMap<bool, PassProgram>,
+    /// A chain that does not fit one submission: its depth and buffers.
+    chain_refused: Option<(usize, Vec<usize>)>,
     chain_enabled: bool,
     chains: HashMap<usize, draft_chain::Chain>,
 }
@@ -812,6 +821,8 @@ pub struct VkBackend {
     pub last: PassCounters,
     /// The prefill path (buffers made on first use).
     prefill: Option<crate::prefill::run::Prefill>,
+    /// Growing conversation memory ([`VkOptions::grow`]).
+    memory: Option<memory::Memory>,
     resident: Option<crate::prefill::f16::resident::Cache>,
     /// The conversation a stepwise prefill is reading (see
     /// [`VkBackend::prefill_conversation`]); nothing else may touch it.
@@ -993,16 +1004,25 @@ impl VkBackend {
         let mut trunk_bytes = 0u64;
         let mut param_bytes = 0u64;
         // Buffers made last get what the machine has left over; these are read the most.
-        let (resident, prefill) = if opts.prefill_first {
+        // With growing memory these buffers follow the context in use and come with the first
+        // prompt.
+        let (resident, prefill) = if opts.prefill_first && opts.grow.is_none() {
             let resident = build_resident(&mut gpu, &model, &mut kernels, &opts)?;
-            let prefill = new_prefill(&mut gpu, &model, &opts, resident.as_ref())?;
+            let prefill =
+                new_prefill(&mut gpu, &model, &opts, opts.max_context, resident.as_ref())?;
             (Some(resident), Some(prefill))
         } else {
             (None, None)
         };
         let pool_slots = state_slots(&opts);
         let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u32;
-        let pool = GdpStatePool::new(&mut gpu, model.gdp, gdp_layers.max(1), pool_slots)?;
+        let pool = if opts.grow.is_some() && gpu.has_sparse_buffers() {
+            // As many as one buffer can address; memory follows the need.
+            let most = GdpStatePool::most_slots(&model.gdp, gdp_layers.max(1)).min(MOST_STATES);
+            GdpStatePool::new_virtual(&mut gpu, model.gdp, gdp_layers.max(1), most)?
+        } else {
+            GdpStatePool::new(&mut gpu, model.gdp, gdp_layers.max(1), pool_slots)?
+        };
         for block in &model.blocks {
             let p = block.mixer_position;
             if let Some((q, DeviceFfn::Moe { mats, params: mp })) = &block.ffn {
@@ -1105,18 +1125,45 @@ impl VkBackend {
         } else {
             0
         };
+        let grow = opts.grow.clone();
+        if let Some(g) = &grow {
+            g.check()?;
+            if opts.store_precision != StorePrecision::F32
+                || !(gpu.has_sparse_buffers() || gpu.cache_walk().is_some())
+            {
+                return Err(Error::Missing(
+                    "growing conversation memory needs sparse buffers and F32 stores".into(),
+                ));
+            }
+            opts.max_context = g.classes[g.classes.len() - 1];
+        }
+        // Offsets and kernels of the write path are those of the longest
+        // context, with a few pages for rows not committed yet; an odd page
+        // count keeps the score rows apart in the memory channels.
+        let capacity = match &grow {
+            Some(_) => opts.max_context + 3 * opts.page_tokens,
+            None => opts.max_context,
+        };
+        let new_store = |gpu: &mut Gpu, shape| match &grow {
+            Some(_) => KvStore::new_virtual(gpu, shape),
+            None => KvStore::new(gpu, shape),
+        };
         let store_shape = |a: &moe_core::desc::AttnDesc| StoreShape {
             key_dim: a.head_dim as u32,
             idx_dim: a.indexer_dim as u32,
             page_tokens: opts.page_tokens,
-            pages_per_buffer: opts.pages_per_buffer,
+            pages_per_buffer: grow
+                .as_ref()
+                .map_or(opts.pages_per_buffer, |g| g.pages(opts.page_tokens)),
             max_rows: MAX_STAGE,
             precision: opts.store_precision,
         };
         let mut attn = Vec::new();
         for (position, at, norms, read_base, write_base) in attn_specs {
-            let mut store = KvStore::new(&mut gpu, store_shape(&desc.attn))?;
-            store.reserve(&mut gpu, reserved)?;
+            let mut store = new_store(&mut gpu, store_shape(&desc.attn))?;
+            if grow.is_none() {
+                store.reserve(&mut gpu, reserved)?;
+            }
             let shape = attn_shape(&desc, &desc.attn);
             let op = AttnOp::new(
                 &mut gpu,
@@ -1128,7 +1175,7 @@ impl VkBackend {
                     weights: at,
                     norms,
                     stage: MAX_STAGE,
-                    max_context: opts.max_context,
+                    max_context: capacity,
                     plan: RowPlan::WIDE,
                     strict: opts.strict,
                     x: work,
@@ -1179,8 +1226,10 @@ impl VkBackend {
                 .iter()
                 .map(|r| u64::from(r.rows) * u64::from(r.format.row_words(r.cols)) * 4)
                 .sum();
-                let mut store = KvStore::new(&mut gpu, store_shape(&md.attn))?;
-                store.reserve(&mut gpu, reserved)?;
+                let mut store = new_store(&mut gpu, store_shape(&md.attn))?;
+                if grow.is_none() {
+                    store.reserve(&mut gpu, reserved)?;
+                }
                 let ms = &model.moe;
                 let mut op = MtpOp::new(
                     &mut gpu,
@@ -1206,7 +1255,7 @@ impl VkBackend {
                         attn_norms: m.attn_norms.clone(),
                         router_bias: m.router_bias.clone(),
                         stage: MAX_STAGE,
-                        max_context: opts.max_context,
+                        max_context: capacity,
                         strict: opts.strict,
                     },
                     &cost,
@@ -1218,6 +1267,7 @@ impl VkBackend {
                     head: None,
                     deferred: Vec::new(),
                     drafts: HashMap::new(),
+                    chain_refused: None,
                     chain_enabled: false,
                     chains: HashMap::new(),
                 })
@@ -1245,7 +1295,7 @@ impl VkBackend {
                 Some(s.upload(&mut gpu)?)
             }
         };
-        Ok(VkBackend {
+        let mut backend = VkBackend {
             resident,
             gpu,
             kernels,
@@ -1278,6 +1328,7 @@ impl VkBackend {
             mtp_bytes,
             last: PassCounters::default(),
             prefill,
+            memory: None,
             prefill_busy: None,
             prefill_trace,
             stepping: None,
@@ -1288,7 +1339,18 @@ impl VkBackend {
             prefill_blocked,
             gpu_totals: BTreeMap::new(),
             image_stage: None,
-        })
+        };
+        if let Some(g) = grow {
+            let first = g.classes[0];
+            backend.memory = Some(memory::Memory::new(g)?);
+            backend.apply_reach(first);
+            if !backend.have_room(1)? {
+                return Err(Error::NoRoom(
+                    "no room for the first segment beside the reserve of the machine".into(),
+                ));
+            }
+        }
+        Ok(backend)
     }
 
     /// GPU seconds per part summed since the start (keys as in
@@ -1449,6 +1511,11 @@ impl VkBackend {
         self.check_idle(conversation)?;
         self.discard()?;
         self.flush_commits()?;
+        // Every page may be shared.
+        let len = self.committed_len(conversation).unwrap_or(0);
+        if !self.have_pages(self.pages_for(len))? {
+            return Err(Error::NoRoom("copies of shared pages".into()));
+        }
         for a in &mut self.attn {
             a.store.separate(&mut self.gpu, conversation)?;
         }
@@ -1687,6 +1754,7 @@ impl VkBackend {
         if let Some(m) = &self.mtp {
             v.push(m.store.buffers());
         }
+        v.extend(self.memory.as_ref().map(|m| m.reach as usize));
         v
     }
 
@@ -1707,6 +1775,7 @@ impl VkBackend {
 
     fn build_program(&mut self, stage: u32, trace: bool) -> Result<PassProgram> {
         self.ensure_head(stage)?;
+        let store_buffers = self.stores_buffers();
         if self.kernels.fast.host_lean && self.hidden_io.is_none() {
             let words = u64::from(HIDDEN_IO_ROWS) * self.model.desc.dim as u64;
             self.hidden_io = Some(self.gpu.create_io_buffer(words * 4)?);
@@ -2452,11 +2521,7 @@ impl VkBackend {
             commits,
             mtp: mtp_section,
             steps: step_table,
-            store_buffers: attn
-                .iter()
-                .map(|a| a.store.buffers())
-                .chain(mtp_state.as_ref().map(|m| m.store.buffers()))
-                .collect(),
+            store_buffers,
             captures,
             trace: trace_buf,
             timestamps,
@@ -2925,6 +2990,13 @@ impl VkBackend {
                 self.opts.max_pass_rows
             )));
         }
+        if self.memory.is_some() && !write_idx.is_empty() {
+            let ids: Vec<u64> = write_idx.iter().map(|&i| rows[i].conversation).collect();
+            self.set_write_reach(&ids, write_idx.len());
+            if !self.have_pages(self.pages_for(write_idx.len() as u64))? {
+                return Err(Error::NoRoom("a pass needs a new page".into()));
+            }
+        }
         let stage_max = MAX_STAGE as usize;
         if write_idx.len() > stage_max {
             // Every conversation must be one chain.
@@ -2959,7 +3031,7 @@ impl VkBackend {
         let mut want_slot: Vec<usize> = write_idx.clone();
         want_slot.extend(chains.iter().filter_map(|(_, idx)| idx.last().copied()));
         for &i in &want_slot {
-            match self.pool.alloc() {
+            match self.take_state() {
                 Ok(s) => slots[i] = s,
                 Err(e) => {
                     for s in slots.into_iter().filter(|s| *s != NO_SLOT) {
@@ -3369,6 +3441,7 @@ impl VkBackend {
 
     fn build_draft(&mut self, previous: bool) -> Result<PassProgram> {
         self.ensure_mtp_head()?;
+        let store_buffers = self.stores_buffers();
         let VkBackend {
             gpu,
             kernels,
@@ -3509,11 +3582,7 @@ impl VkBackend {
             commits,
             mtp: Some(section),
             steps: Vec::new(),
-            store_buffers: attn
-                .iter()
-                .map(|a| a.store.buffers())
-                .chain(std::iter::once(m.store.buffers()))
-                .collect(),
+            store_buffers,
             captures: Vec::new(),
             trace: None,
             timestamps,
@@ -3565,6 +3634,7 @@ impl VkBackend {
         spec: Option<SampleSpec>,
     ) -> Result<DraftStep> {
         let previous = hidden.is_none();
+        self.room_for_draft(conversation, 1)?;
         let now = self.stores_buffers();
         let stale = self
             .mtp
@@ -3768,6 +3838,7 @@ impl VkBackend {
             .filter(|(params, _)| device_drawable(params));
         if (picker.is_none() || device_draw.is_some())
             && self.can_chain(conversation, steps, before)
+            && self.chain_fits(conversation, steps)?
         {
             let draws: Vec<_> = (0..steps)
                 .map(|k| {
@@ -4045,7 +4116,7 @@ impl Backend for VkBackend {
                 self.opts.max_conversations
             )));
         }
-        let slot = self.pool.alloc()?;
+        let slot = self.take_state()?;
         if let Err(e) = self.pool.zero(&mut self.gpu, slot) {
             self.pool.release(slot);
             return Err(e);
@@ -4105,7 +4176,7 @@ impl Backend for VkBackend {
         self.check_idle(conversation)?;
         self.reclaim();
         let c = self.conv(conversation)?.clone();
-        let slot = self.pool.alloc()?;
+        let slot = self.take_state()?;
         if let Err(e) = self.pool.copy(&mut self.gpu, c.slot, slot) {
             self.pool.release(slot);
             return Err(e);
@@ -4359,7 +4430,7 @@ impl Backend for VkBackend {
         let source = self.conv(from)?.clone();
         // The GDP slot is copied on the device; the pages of the stores are
         // shared (the first to append to a shared page copies it).
-        let slot = self.pool.alloc()?;
+        let slot = self.take_state()?;
         if let Err(e) = self.pool.copy(&mut self.gpu, source.slot, slot) {
             self.pool.release(slot);
             return Err(e);
@@ -4400,6 +4471,39 @@ impl Backend for VkBackend {
         point: usize,
     ) -> Result<bool> {
         self.load_image_impl(conversation, image, point)
+    }
+
+    fn page_size(&self) -> Option<usize> {
+        Some(self.opts.page_tokens as usize)
+    }
+
+    fn read_page(&mut self, conversation: ConversationId, page: usize) -> Result<Option<Vec<u32>>> {
+        self.read_page_impl(conversation, page).map(Some)
+    }
+
+    fn read_state(
+        &mut self,
+        conversation: ConversationId,
+        checkpoint: &VkCheckpoint,
+    ) -> Result<Option<Vec<u32>>> {
+        self.read_state_impl(conversation, checkpoint).map(Some)
+    }
+
+    fn fill_begin(&mut self, conversation: ConversationId, tokens: &[TokenId]) -> Result<bool> {
+        self.fill_begin_impl(conversation, tokens)
+    }
+
+    fn fill_page(
+        &mut self,
+        conversation: ConversationId,
+        page: usize,
+        words: &[u32],
+    ) -> Result<()> {
+        self.fill_page_impl(conversation, page, words)
+    }
+
+    fn fill_end(&mut self, conversation: ConversationId, words: &[u32]) -> Result<()> {
+        self.fill_end_impl(conversation, words)
     }
 
     fn mtp_draft(
@@ -4541,8 +4645,43 @@ impl Backend for VkBackend {
     /// The state pool has room for the open conversations, the rows of one
     /// pass and [`VkOptions::max_checkpoints`] checkpoints.
     fn checkpoint_capacity(&self) -> Option<usize> {
+        if self.memory.is_some() {
+            return Some(self.checkpoints_by_address());
+        }
         // See `VkOptions::hold`.
         Some((self.opts.max_checkpoints - u32::from(self.opts.reuse)) as usize)
+    }
+
+    fn tokens_left(&self) -> u64 {
+        VkBackend::tokens_left(self, false)
+    }
+
+    fn tokens_left_reading(&self) -> u64 {
+        VkBackend::tokens_left(self, true)
+    }
+
+    fn make_room(&mut self, tokens: u64) -> Result<bool> {
+        self.have_room(tokens)
+    }
+
+    fn tend_memory(&mut self, idle: bool) -> Result<bool> {
+        self.tend(idle)
+    }
+
+    fn tends_memory(&self) -> bool {
+        self.memory.is_some()
+    }
+
+    fn dip_into_reserve(&mut self, on: bool) -> bool {
+        self.dip(on)
+    }
+
+    fn below_reserve(&self) -> bool {
+        VkBackend::below_reserve(self)
+    }
+
+    fn spare_buffers(&mut self) -> Result<bool> {
+        self.spare_prefill()
     }
 }
 
@@ -4699,17 +4838,19 @@ fn prefill_rows(opts: &VkOptions) -> u32 {
     (opts.prefill_chunk.saturating_add(opts.prefill.tail_rows)).clamp(1, opts.max_context.max(1))
 }
 
-/// The buffers of the prompt path for chunks of [`VkOptions::prefill_chunk`] rows.
+/// The buffers of the prompt path for chunks of [`VkOptions::prefill_chunk`] rows and prompts
+/// of up to `context` tokens.
 fn new_prefill(
     gpu: &mut Gpu,
     model: &DeviceModel,
     opts: &VkOptions,
+    context: u32,
     resident: Option<&crate::prefill::f16::resident::Cache>,
 ) -> Result<Prefill> {
     let rows = prefill_rows(opts);
     let po = PrefillOptions {
         max_rows: rows,
-        max_context: opts.max_context.max(rows),
+        max_context: context.max(rows),
         strict: opts.strict,
         ..opts.prefill.clone()
     };
@@ -4725,6 +4866,8 @@ fn new_prefill(
 fn state_slots(opts: &VkOptions) -> u32 {
     opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints + 1
 }
+/// Most recurrent states of a growing pool.
+const MOST_STATES: u32 = 1024;
 
 /// Device bytes a [`VkBackend`] needs besides the weights, estimated from
 /// the model description and the options before anything is allocated:
@@ -4740,7 +4883,12 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
         taps: desc.gdp.kernel as u32,
     };
     let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u64;
-    let slots = u64::from(state_slots(opts));
+    let slots = if opts.grow.is_some() {
+        // Two groups of eight to begin with; the rest follows the need.
+        16
+    } else {
+        u64::from(state_slots(opts))
+    };
     let pool = slots * gdp_layers.max(1) * u64::from(gdp.layer_words()) * 4;
     let stores =
         desc.count(moe_core::desc::SublayerKind::Attention) as u64 + u64::from(desc.mtp.is_some());
@@ -4756,7 +4904,8 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
         * u64::from(opts.max_conversations);
     let pages = pages.next_multiple_of(u64::from(opts.pages_per_buffer.max(1)));
     let per_page = u64::from(shape.kv_page_words() + shape.idx_page_words()) * 4;
-    let kv = stores * (pages * per_page + 2 * per_page);
+    let kv = memory::first_bytes(opts, per_page, stores)
+        .unwrap_or(stores * (pages * per_page + 2 * per_page));
     let d = desc.dim as u64;
     let stage = if opts.reuse { image::STAGE_BYTES } else { 0 };
     let other = (512u64 << 20) + stage;

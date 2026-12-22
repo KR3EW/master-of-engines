@@ -17,6 +17,87 @@ const OWN_VARIABLES: &[&str] = &[
     "MOE_REQUIRE_MODELS",
 ];
 
+/// Conversations on disk. Without a directory nothing of a conversation is ever written.
+#[derive(clap::Args)]
+struct DiskArgs {
+    /// Write finished conversations to this directory when nothing else is to do, and take
+    /// them back from there when their memory was needed: seconds instead of minutes of
+    /// reading. The files are encrypted and readable by you only. Needs --grow-context.
+    #[arg(long, value_name = "DIR", requires = "grow_context")]
+    disk_dir: Option<PathBuf>,
+    /// How long the files are of use. `run`: until the server stops; the key is never
+    /// written, and the next start removes the files. `restarts`: over restarts; the key lies
+    /// in the directory, so whoever can read your files can read the conversations.
+    #[arg(long, value_name = "KEEP", default_value = "run", value_parser = ["run", "restarts"], requires = "disk_dir")]
+    disk_keep: String,
+    /// Most bytes on disk (suffix K, M, G, T); what was used longest ago goes first.
+    #[arg(long, value_name = "BYTES", value_parser = model::parse_bytes, default_value = "100G", requires = "disk_dir")]
+    disk_bytes: u64,
+    /// Most bytes written per day (UTC), to spare the disk; above it nothing more is written
+    /// until the next day.
+    #[arg(long, value_name = "BYTES", value_parser = model::parse_bytes, default_value = "200G", requires = "disk_dir")]
+    disk_bytes_per_day: u64,
+    /// Conversations with fewer tokens are read again instead.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1024..), default_value_t = 8192, requires = "disk_dir")]
+    disk_min_tokens: u32,
+}
+
+impl DiskArgs {
+    /// The options for the engine. The directory is opened once here, so that one that cannot
+    /// be used is an error before anything is served.
+    fn options(&self, origin: String) -> Result<Option<moe_engine::DiskOptions>, String> {
+        use moe_engine::shelf::{Keep, Shelf, ShelfConfig};
+        let Some(dir) = &self.disk_dir else {
+            return Ok(None);
+        };
+        let shelf = ShelfConfig {
+            dir: dir.clone(),
+            keep: if self.disk_keep == "restarts" {
+                Keep::Restarts
+            } else {
+                Keep::Run
+            },
+            max_bytes: self.disk_bytes,
+            max_bytes_per_day: self.disk_bytes_per_day,
+            page: 1,
+            origin,
+        };
+        Shelf::check_dir(&shelf).map_err(|e| format!("--disk-dir: {e}"))?;
+        Ok(Some(moe_engine::DiskOptions {
+            shelf,
+            min_tokens: self.disk_min_tokens as usize,
+        }))
+    }
+}
+
+/// What the rows of a conversation depend on besides its tokens: this version, the weight
+/// files, the kernels and how they are used.
+fn disk_origin(
+    model: &std::path::Path,
+    plan: Option<&serde_json::Value>,
+) -> Result<String, String> {
+    let mut files: Vec<String> = std::fs::read_dir(model)
+        .and_then(|list| {
+            list.map(|f| {
+                let f = f?;
+                let bytes = std::fs::metadata(f.path())?.len();
+                Ok(format!("{} {bytes}", f.file_name().to_string_lossy()))
+            })
+            .collect()
+        })
+        .map_err(|e| format!("{}: {e}", model.display()))?;
+    files.sort();
+    let part = |name: &str| plan.map(|p| p[name].to_string()).unwrap_or_default();
+    Ok(format!(
+        "{}\n{}\n{}\n{}\n{}",
+        env!("CARGO_PKG_VERSION"),
+        files.join("\n"),
+        part("kernels"),
+        part("profile_startup"),
+        crate::profile::KEYS
+    ))
+}
+
 /// Arguments of `moe serve`.
 #[derive(clap::Args)]
 pub struct Args {
@@ -28,6 +109,8 @@ pub struct Args {
     model_id: Option<String>,
     #[command(flatten)]
     backend: model::BackendArgs,
+    #[command(flatten)]
+    disk: DiskArgs,
     /// Upper limit of the memory held for finished conversations kept for prefix reuse
     /// (bytes, or with a suffix K, M, G, T; 0: no limit). Default: half of the free memory
     /// where the backend keeps them (device memory after loading on Vulkan, available host
@@ -149,6 +232,18 @@ impl Args {
     }
 }
 
+/// Growing conversation memory is for one user so far: with several the memory is not proven to
+/// be enough at every moment. An error if more are asked for.
+fn grows_for_one(backend: &model::BackendArgs) -> Result<(), String> {
+    match backend.users {
+        Some(users) if backend.grow_context && users > 1 => Err(format!(
+            "--grow-context serves one user at a time so far; leave it out for --users {users}, \
+             or start without --users"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// How `users` conversations share the passes and the reading of prompts.
 fn share_passes(
     config: &mut moe_engine::EngineConfig,
@@ -191,6 +286,7 @@ fn share_passes(
 
 pub fn run(args: &Args) -> Result<String, String> {
     let mut backend = args.backend.clone();
+    grows_for_one(&backend)?;
     backend.resolve_profile()?;
     if backend.profile.is_some() || args.hold.is_some() {
         // A plan is made for the memory of the profile, a start for what is free now as well.
@@ -289,9 +385,22 @@ pub fn run(args: &Args) -> Result<String, String> {
         engine_config.exact_reuse = Some(model::exact_reuse(&loaded));
         config.max_concurrent = engine_config.max_active;
     }
+    if backend.grow_context {
+        // One at a time, whatever the engine would take: see `grows_for_one`.
+        engine_config.max_active = 1;
+        config.max_concurrent = 1;
+        // Every conversation stays until its memory is needed.
+        engine_config.max_held = moe_engine::HOLD_ALL;
+        engine_config.exact_reuse = Some(model::exact_reuse(&loaded));
+    }
+    if args.disk.disk_dir.is_some() {
+        let origin = disk_origin(&args.model, loaded.memory_plan.as_ref())?;
+        engine_config.disk = args.disk.options(origin)?;
+    }
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),
         None if backend.hold.is_some() => (0, "no limit: every place has its memory".to_owned()),
+        None if backend.grow_context => (0, "the reserve of the machine".to_owned()),
         None => match model::free_state_memory(&loaded) {
             Some((free, from)) => (free / 2, format!("half of the {from} ({free} bytes)")),
             None => (0, "no limit: the free memory could not be read".to_owned()),
@@ -386,6 +495,22 @@ mod tests {
             (false, true)
         );
         assert!(sources(&["--draft-sources", "none"]).is_err());
+    }
+
+    #[test]
+    fn growing_memory_is_refused_for_several_users() {
+        let check = |more: &[&str]| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).unwrap().args;
+            grows_for_one(&args.backend)
+        };
+        assert!(check(&["--grow-context"]).is_ok());
+        assert!(check(&["--grow-context", "--users", "1"]).is_ok());
+        assert!(check(&["--users", "8"]).is_ok());
+        for users in ["2", "8"] {
+            let e = check(&["--grow-context", "--users", users]).unwrap_err();
+            assert!(e.contains("one user") && e.contains(users), "{e}");
+        }
     }
 
     #[test]

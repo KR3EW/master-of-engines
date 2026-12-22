@@ -15,6 +15,8 @@ use moe_engine::toy::{ToyBackend, ToyError};
 use moe_engine::{Engine, EngineConfig, Event, ExactReuse, Finish, Policy, Request, SamplerParams};
 
 const VOCAB: usize = 64;
+/// Tokens of a page on disk.
+const PAGE: usize = 256;
 /// Starts a message.
 const INST: u32 = 3;
 /// Shortest prompt on the prompt path.
@@ -89,6 +91,10 @@ struct Rounding {
     read: Option<usize>,
     /// The last length of it a checkpoint was handed out for.
     last: Option<usize>,
+    /// Tokens all conversations have room for.
+    room: u64,
+    /// Conversations that are being filled, and the tokens they will have.
+    filling: HashMap<u64, usize>,
 }
 
 impl Rounding {
@@ -102,6 +108,8 @@ impl Rounding {
             capacity,
             read: None,
             last: None,
+            room: u64::MAX,
+            filling: HashMap::new(),
         }
     }
     fn conv(&self, c: u64) -> Result<&Conv, ToyError> {
@@ -130,6 +138,7 @@ impl Backend for Rounding {
         Ok(())
     }
     fn close(&mut self, c: u64) -> Result<(), ToyError> {
+        self.filling.remove(&c);
         self.convs
             .remove(&c)
             .map(|_| ())
@@ -261,6 +270,67 @@ impl Backend for Rounding {
         let copy = self.conv(from)?.clone();
         self.insert(to, copy);
         at.map_or(Ok(()), |p| self.rollback(to, p))
+    }
+    fn tokens_left(&self) -> u64 {
+        let used: usize = self.convs.values().map(|c| c.tokens.len()).sum();
+        self.room.saturating_sub(used as u64)
+    }
+    fn make_room(&mut self, tokens: u64) -> Result<bool, ToyError> {
+        Ok(self.tokens_left() >= tokens)
+    }
+    fn page_size(&self) -> Option<usize> {
+        Some(PAGE)
+    }
+    fn read_page(&mut self, c: u64, page: usize) -> Result<Option<Vec<u32>>, ToyError> {
+        assert!(!self.filling.contains_key(&c));
+        let rows = &self.conv(c)?.state[page * PAGE..(page + 1) * PAGE];
+        Ok(Some(
+            rows.iter()
+                .flat_map(|s| [*s as u32, (*s >> 32) as u32])
+                .collect(),
+        ))
+    }
+    fn read_state(&mut self, c: u64, p: &Point) -> Result<Option<Vec<u32>>, ToyError> {
+        let rows = &self.conv(c)?.state[p.0 / PAGE * PAGE..p.0];
+        Ok(Some(
+            rows.iter()
+                .flat_map(|s| [*s as u32, (*s >> 32) as u32])
+                .collect(),
+        ))
+    }
+    fn fill_begin(&mut self, c: u64, tokens: &[u32]) -> Result<bool, ToyError> {
+        self.insert(
+            c,
+            Conv {
+                tokens: tokens.to_vec(),
+                state: Vec::new(),
+            },
+        );
+        self.filling.insert(c, tokens.len());
+        Ok(true)
+    }
+    fn fill_page(&mut self, c: u64, page: usize, words: &[u32]) -> Result<(), ToyError> {
+        assert!(self.filling.contains_key(&c));
+        let state = &mut self.convs.get_mut(&c).unwrap().state;
+        assert_eq!(state.len(), page * PAGE, "in order");
+        state.extend(
+            words
+                .chunks(2)
+                .map(|w| u64::from(w[0]) | u64::from(w[1]) << 32),
+        );
+        Ok(())
+    }
+    fn fill_end(&mut self, c: u64, words: &[u32]) -> Result<(), ToyError> {
+        let len = self.filling.remove(&c).unwrap();
+        let state = &mut self.convs.get_mut(&c).unwrap().state;
+        state.extend(
+            words
+                .chunks(2)
+                .map(|w| u64::from(w[0]) | u64::from(w[1]) << 32),
+        );
+        assert_eq!(state.len(), len, "everything came");
+        self.counters.loads.fetch_add(1, Relaxed);
+        Ok(())
     }
     fn save_image(
         &mut self,

@@ -36,6 +36,8 @@ fn fits_chain(page: u64, used: u64, steps: usize, private: bool) -> bool {
     private && used > 0 && used + (steps as u64) < page
 }
 
+const TOO_LONG: &str = "chain exceeds one guarded submission";
+
 impl VkBackend {
     /// Allow a chain of device draws over one frozen list.
     pub fn set_draft_chain(&mut self, enabled: bool) {
@@ -80,6 +82,44 @@ impl VkBackend {
             h.dlist_init(&mut self.gpu, n as usize)?;
         }
         Ok(())
+    }
+
+    /// Records the chain for the reach of the conversation, if one guarded
+    /// submission holds it. The scores over a very long context do not
+    /// leave room for that; the steps then run one by one.
+    pub(super) fn chain_fits(&mut self, id: u64, depth: usize) -> Result<bool> {
+        if self.memory.is_none() {
+            return Ok(true);
+        }
+        self.room_for_draft(id, depth)?;
+        let now = self.stores_buffers();
+        let Some(m) = self.mtp.as_mut() else {
+            return Ok(false);
+        };
+        if m.chains.get(&depth).is_some_and(|p| p.buffers == now) {
+            return Ok(true);
+        }
+        if m.chain_refused.as_ref() == Some(&(depth, now.clone())) {
+            return Ok(false);
+        }
+        if let Some(old) = m.chains.remove(&depth) {
+            old.free(&mut self.gpu);
+        }
+        match self.record_chain(depth) {
+            Ok(chain) => {
+                if let Some(m) = self.mtp.as_mut() {
+                    m.chains.insert(depth, chain);
+                }
+                Ok(true)
+            }
+            Err(Error::Plan(why)) if why == TOO_LONG => {
+                if let Some(m) = self.mtp.as_mut() {
+                    m.chain_refused = Some((depth, now));
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn record_chain(&mut self, depth: usize) -> Result<Chain> {
@@ -227,7 +267,7 @@ impl VkBackend {
             let program = Program::build_write(gpu, &stages, cost.seconds_per_dispatch)?;
             if program.plan.submissions.len() != 1 || program.plan.longest_estimate() >= 0.099 {
                 program.free(gpu);
-                return Err(Error::Plan("chain exceeds one guarded submission".into()));
+                return Err(Error::Plan(TOO_LONG.into()));
             }
             Ok(Chain {
                 program,
@@ -257,6 +297,7 @@ impl VkBackend {
         if token as usize >= self.model.desc.vocab || hidden.len() != self.model.desc.dim {
             return Err(Error::Range("draft input".into()));
         }
+        self.room_for_draft(id, depth)?;
         let now = self.stores_buffers();
         let m = self
             .mtp

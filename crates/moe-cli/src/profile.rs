@@ -514,7 +514,9 @@ impl BackendArgs {
             || self.prefill_gdp_us.is_some()
             || self.prefill_profile
             || self.max_pass_rows < 8
-            || !CONTEXTS.contains(&self.max_context)
+            || !(CONTEXTS.contains(&self.max_context)
+                || self.grow_context
+                    && matches!(self.max_context, 131_072 | 262_144 | 524_288 | 1_048_576))
             || !self.budget.is_finite()
             || self.max_checkpoints < 8
             || self.gpu_timestamps.is_some()
