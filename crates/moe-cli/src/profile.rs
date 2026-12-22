@@ -217,6 +217,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
                         None => fast.remove("draft_panel"),
                     };
                 }
+                if panel.is_none() {
+                    // Nothing backs the short list up without the panel.
+                    v["keep_shortlist"] = false.into();
+                }
                 v["chain"] = rows.into();
                 let on = |b: bool| if b { '1' } else { '0' };
                 let flags: String = [state, input, rows].map(on).iter().collect();
@@ -556,7 +560,7 @@ mod tests {
         let mut o = VkOptions::default();
         a.configure(&mut o).unwrap();
         assert_eq!((a.policy().as_str(), a.copy_rows), ("1-2", 4));
-        assert!(!a.keep_shortlist);
+        assert!(a.keep_shortlist);
         assert!(a.chain && a.direct);
         assert_eq!(a.write["fast"]["gdp_state"], "quad-wide");
         assert_eq!(a.write["fast"]["gdp_input"], "tile-any");

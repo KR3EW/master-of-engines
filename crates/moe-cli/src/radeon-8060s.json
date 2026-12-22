@@ -2,6 +2,7 @@
   "draft": 2,
   "one_or_two": true,
   "copy_rows": 4,
+  "keep_shortlist": true,
   "chain": true,
   "direct": true,
   "one": true,

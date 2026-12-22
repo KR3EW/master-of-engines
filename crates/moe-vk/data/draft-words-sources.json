@@ -1,0 +1,590 @@
+[
+ {
+  "group": "chat",
+  "url": "https://huggingface.co/datasets/OpenAssistant/oasst2/resolve/179dd21fc55192153d94adb0e0ce8f69e222bf75/2023-11-05_oasst2_ready.messages.jsonl.gz",
+  "licence": "Apache-2.0",
+  "sha256": "a9f240c4c77aa1378364f70d37e753c07ba284e247b019d700e1947a0e5da751"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32016R0679",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "e964dc3c49c192717895ad76328f3cdce852da7926fe77c93c1b8f1f952b1c8f"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32016R0679",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "ed7f09347d0f12a71bb680739f148a860932e7e84ae6e71f2fc93aa80b1c8da1"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32022R2065",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "7ec1accc18f488fc533229bc188c2104cf0b445c8a2d64b0ae920b49d146d7eb"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32022R2065",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "e0360e79a7589da60b387215ee123d825021b2a54d913530bec1c502d86cd8ca"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32024R1689",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "b8a80380d9144224ae8bbfeeaf2bf2253cf584ac2308b05e93b8154a956247e6"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32024R1689",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "fee145f00a5807769f9f91ec2e69dab9c33951b8844dc77a824baa284c61a047"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32011L0083",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "a11462b3a3e0dd53973a20ba157d8c070f80a3ab6f7e0d29fdbb36e8e721b239"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32011L0083",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "c7a416e36c414e5087cd91a5c62851f2ef3a541b05f77f82cb77ed776fc70bcb"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32011R1169",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "5b9666fc9deb8e3c5eea7506ec8a96996b60e69a31916591bb0da36752f9cc91"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32011R1169",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "fee8805ab748465cf01edf60def052a208b393b4ed072c8bfedd82ed417d5ccd"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32009L0048",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "407de41599b52b09b303ae42407f2dd0b4ed1eaf0bf14b9e9f312cc9eb5d79a0"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32009L0048",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "fb200b209d99c6f70f280af59edf0996b1a7bdb68c22e848f35c5cd739a3446a"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32023R0988",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "6c7bc3963a783bf854d31590bb75e0fd13ab502f5e8e9bc57588b62331bdfa3c"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32023R0988",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "3ad74017567108fa869509a5535595731d3d773bf449999a1d074f537917e64f"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32015L2302",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "6c0999a2af961f37c698b5974b906c53b78d1021fc0f4f1401d9487329a1ac0a"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32015L2302",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "18515f7191431b53e1b3262cb47cd6d6ff4f3b1e4472667fb5f6997feda16d48"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32023R1230",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "a9c815c7e6d961de4a10e664a2e7439a4eed55f101d819290dad1c10678380f3"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32023R1230",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "1303da4bc962a8aeb899a54387d0252cc82e71cfb1e5a90e3aaa1df8808ad5c1"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32019L0770",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "f2e81aaf5b7c4ad130a52e945845d53576ec74e2b13c992d5ec5edd40b008ff1"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32019L0770",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "fb3637e58cf855113af18b8b98ff37c6dd2fdeb66073e688bc569f75c7878475"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32023R1542",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "df2de3018656eed8153fd81ef7178c057b16536f1469a0c8a15bf3253c936ef6"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32023R1542",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "f14e43b732f5c42729897522a8f0ad86fe78cf4f91be8cfd7173fffc4e69966f"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32018L2001",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "f0384bdd243720af24fc7aa7b60792617865cb7a1ee714c9eb565b10a3f0dc03"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/32018L2001",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "4a9486adf4e5514176eda2d3e13e50afe79b0e2e5e989ea81c87c88b43867b12"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52019DC0640",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "05214db9cbf6c94c6009504cb02a8a3370700911f18abe1bd22fd785d521ca46"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52019DC0640",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "e162aa9bc3cf19c4d4fdde8eee0f7af404a9ee3b57fa8efe2e4e352c80d0da31"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0380",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "f0501d89be9954da761937bc7b62a06ae1d9b43c296741dd0ddd5c3d4299cb5b"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0380",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "79441d9ec2cf4ab555e0322d7d48e676407ff8975a65a56423da02bf098db41d"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0381",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "57253dc72a3eb04963a8d61fae7309f7cb67b1a01c3d62fdfb0943fa7a764dd1"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0381",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "26d0440cc1155acaf2250372a8433b032b18f1e3c64ba627fc56554fce694031"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52021DC0102",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "bb98cb269c35b9a93c759c26ff54769b75e06588d3cdd127ce02d267d270d865"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52021DC0102",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "4abd9f45241f5f21954d2cdf920237dd424a53dff50ecf6da61a375ab076dc70"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0067",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "3e89d4794bfa46598fb8376b67c42495f8ecd2d1c43ba2b4e245594ddd9a4aea"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0067",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "481805bfa541037ab51758186e55e0abdaf019c8f44461a2a60e4df7dbc9aa08"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52018DC0237",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "f244e2736f41bccba699b85439d1985a5bf8f55c5c8550c8f5265277a135a14a"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52018DC0237",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "1ca711a6cc3b5be6cb7049e1a49363fae724a137ec56becb3f4f2673176caf7b"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52021DC0118",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "d8c3fa12996fcaa4306f567854d55d260f137ca8d92f3af5e46fc2e1157a1f5a"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52021DC0118",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "d97a6e30c21a5a3efdddea750df691920b982d166a21e1138e170d7c80fd8fd5"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0098",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "c68c03d2be62e7080eff3fa976faa3e8813fab5dda2220ec67399e3f0ffd00b9"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0098",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "b0a89f5e85e9caf58860a66567dbad35fb067b85b9199bb5bedaf0709c10f5c3"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0662",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "c435609f8af3e964c2021861970364e4a705bfaf40d176845cbf1be720b7bd10"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0662",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "3657435554aef05704eefc45b36366e4e15cb9f96d04c34734dc08ada97dd43e"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0152",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "b03b1e57b0073ae6a5f1baa169f9c61e5cd8bea43d4c4c15a0aa283a2956ac2f"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0152",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "cb6cc46fb9dd117e0b665adbaadc3ed0a8cfb6d0d5a95dbb8ca569146440325e"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52021DC0101",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "a1c4d2fa3434a2338e7f4132017c51ecbbf322b46d07595814e40a1384f06cbc"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52021DC0101",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "c70d22a1de0202283f829c5d7209d0cd3d3f8ef8a46f8b54045bbb437a73c989"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0274",
+  "language": "de",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "45c74a6ea646ed3df78761e161a8f8d5d7817ebae1e014c7cde0d7db9d02d302"
+ },
+ {
+  "group": "eu",
+  "url": "http://publications.europa.eu/resource/celex/52020DC0274",
+  "language": "en",
+  "licence": "CC-BY-4.0",
+  "attribution": "(c) European Union",
+  "sha256_text": "eb9a172bcc6115a27075f09543fe88ab7df30b73c24d1ecc95a67d987af03fbb"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/chat/01-reiseplanung.chat.json",
+  "licence": "CC0-1.0",
+  "sha256": "c95daf92982500f464251751e3cc63848e647616214dcab5eba5fcd7dc292217"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/chat/02-debugging.chat.json",
+  "licence": "CC0-1.0",
+  "sha256": "a3ab46143753b6edcb64938285cb946022b5e213cc3c8dab9b5dac3d664d958c"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/chat/03-rezept-umrechnen.chat.json",
+  "licence": "CC0-1.0",
+  "sha256": "3bc95d8f9285e64ee26d3280c70dec8b5afcb5a15171385d11662ef997b73034"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/chat/04-support-return.chat.json",
+  "licence": "CC0-1.0",
+  "sha256": "da884a7a3f251d346439eae77402cbf7a0a0b7e712cad4dd348f6427056985b0"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/chat/05-nachhilfe.chat.json",
+  "licence": "CC0-1.0",
+  "sha256": "5d90836d28dd27ed5173ef168c268bfdb60f93c40fb4422943fd2091a00b6c70"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/long/01-muehle.txt",
+  "licence": "CC0-1.0",
+  "sha256": "0fc0ebc077bfff366a8a7d509b676c130c82baeb8d69f69f15d44f1486fdab2a"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/long/02-logbook.txt",
+  "licence": "CC0-1.0",
+  "sha256": "04f8bcb28cf7e5bb6f22a0cb66b9b7308561ead239979694933bf4b1e155b91c"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/long/03-inventar.md",
+  "licence": "CC0-1.0",
+  "sha256": "cd8ebc4ada8503a6353e65286a784b9a718bfe26cdbad2e068788ed4b64e0b3f"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/mixed/01-kickoff-mail.txt",
+  "licence": "CC0-1.0",
+  "sha256": "2fa7bc0fc863413122f74365d9567f108a454d36a4037e89b0c310df5a3b9efa"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/mixed/02-glossar.txt",
+  "licence": "CC0-1.0",
+  "sha256": "ce2033137acadaa862e57a9b815511a399801bae729034ec3397ea7a9d5649a7"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/mixed/03-phrasebook.txt",
+  "licence": "CC0-1.0",
+  "sha256": "bc8a1b4b331337e103817baba62902a55ed269ea3eca34e3c6e9c6751f6f8c36"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/mixed/04-readme-brotkasten.txt",
+  "licence": "CC0-1.0",
+  "sha256": "1aab5601e98dbedd850d320bc719620b63ee12a1f965e51d5a03d816dceac0c5"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/numbers/01-alltagsrechnen.txt",
+  "licence": "CC0-1.0",
+  "sha256": "18231610cc8e123e9150ae2cfdde44e295e196ac39467f1e4b6297566396bd2b"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/numbers/02-conversions.txt",
+  "licence": "CC0-1.0",
+  "sha256": "4415f4c7dc8c28d9fdd0676354d9e278ad9e5235bb34c052751981d25b313cea"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/numbers/03-kassenbericht.txt",
+  "licence": "CC0-1.0",
+  "sha256": "3cc9dc8bc85c41742b76d6eba8ed72c8a8c220331c54edef9822346840086637"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/numbers/04-sequences.txt",
+  "licence": "CC0-1.0",
+  "sha256": "a937a03cf3329c3e47e925bd963b548dd601bf483344d8a09cf234ebb5a04450"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-de/02-werkstatt.txt",
+  "licence": "CC0-1.0",
+  "sha256": "1e3d606f9f43072aff59ab92bad273f75fd9b43ef49a65681c828a744a8f95c3"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-de/03-brief.txt",
+  "licence": "CC0-1.0",
+  "sha256": "8e9955c8e70381c369b03bf8154df1d346d837ecc3d98a3d4eef666b7780756e"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-de/04-stadtrat.txt",
+  "licence": "CC0-1.0",
+  "sha256": "7c7e8938dfb0a225686c3d8997d1f438812f09571ff41bfcc99a1564f8cdf86b"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-de/05-gedanken.txt",
+  "licence": "CC0-1.0",
+  "sha256": "fd8a42da156b5aaff9adc232abe3d3316f4546a0230ab39a1c3d1a69ce4a3f77"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-en/02-market.txt",
+  "licence": "CC0-1.0",
+  "sha256": "d629b6b2d697dd118a511d4302a874aa495132490d80de7867a71ed124db0f47"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-en/03-essay-maps.txt",
+  "licence": "CC0-1.0",
+  "sha256": "cc42a5ceb8c01f6dd34ffb5c2bd8cd79cfb31389c2b91994ce044d35f2189d3a"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-en/04-report-flood.txt",
+  "licence": "CC0-1.0",
+  "sha256": "5aa4638ea441e8970bd9455bcb9b2b27a76072cb3b0f8145fd060ea2431e36ca"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/prose-en/05-kitchen.txt",
+  "licence": "CC0-1.0",
+  "sha256": "5cf8c02fdbd9d07f9b05c23057aa0a38bb9e996a5bc88bc2f00aa10ba38940bc"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/tables/01-lastenraeder.md",
+  "licence": "CC0-1.0",
+  "sha256": "8e9f66a51a0d8e3197710adc37e068a2718fdc8f975b933aa9cf529e67c9c656"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/tables/02-release-notes.md",
+  "licence": "CC0-1.0",
+  "sha256": "d44f85ebd93cfb696d33dd099e69ad33d66db90ce734acce2c7b48cc51250324"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/tables/03-haushaltsplan.md",
+  "licence": "CC0-1.0",
+  "sha256": "26bfa621e06c5009cdc08f924159c0b129ef05ea23bac408cb2ee08b7ec1a97e"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/tables/04-on-call-rota.md",
+  "licence": "CC0-1.0",
+  "sha256": "eee6e828382f3cd525364dc654df21c4b608fddcad40e9afe8205d6bdec2c420"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/technical/02-datensicherung.txt",
+  "licence": "CC0-1.0",
+  "sha256": "94b68f99b230090c66172261f0b01f2f0c4155b168cc66128e27e030f9872f64"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/technical/03-messunsicherheit.txt",
+  "licence": "CC0-1.0",
+  "sha256": "95348af8629f4bfdf571b79f2f021c540f5400c7dbfe91aae1969421984ef223"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/technical/04-caching.txt",
+  "licence": "CC0-1.0",
+  "sha256": "32678fca694c38f57f5823157e7e7878e3d0216d9cf1261b2ff7003b8af0d4f9"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/technical/05-sourdough.txt",
+  "licence": "CC0-1.0",
+  "sha256": "78521c598bef15480932c6aa36a2487b10ef175a4f8c163c7c9cd8871f887788"
+ },
+ {
+  "group": "own",
+  "path": "eval/corpus/technical/06-bicycle-gears.txt",
+  "licence": "CC0-1.0",
+  "sha256": "f2e5afd5ba30e6b1cf5dc995a87d002532da64675dee81e32df245007ae8e1f1"
+ }
+]

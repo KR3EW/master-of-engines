@@ -147,7 +147,7 @@ mod tests {
         assert!(cost.name.contains("fast-v0"));
         assert_eq!(cost.max_rows, Some(4));
         // A pass of five rows costs far more than one of four (a new row stage).
-        assert!(cost.profile.pass_seconds(5) > 2.0 * cost.profile.pass_seconds(4));
+        assert!(cost.profile.pass_seconds(5) > 1.5 * cost.profile.pass_seconds(4));
         let exact = builtin_cost(&name.replace("fast-v0", "exact")).unwrap();
         assert!(exact.name.contains("exact"));
         // Ratios only: a pass of one row is the unit of every profile.

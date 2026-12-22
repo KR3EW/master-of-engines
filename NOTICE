@@ -13,6 +13,12 @@ their own licenses.
 The Code of Conduct is adapted from the Contributor Covenant, version 2.1
 (https://www.contributor-covenant.org), licensed under CC BY 4.0.
 
+Token counts: the order of token numbers in crates/moe-vk/src/draft_frequency.txt was counted
+from texts that are not included. Among them are messages of OpenAssistant OASST2
+(Apache-2.0) and documents of the European Union, (c) European Union, CC BY 4.0, reused
+under Commission Decision 2011/833/EU, with the markup removed. The list of all sources is in
+crates/moe-vk/data/draft-words-sources.json.
+
 Third-party data included for testing:
 
 - crates/moe-format/tests/data/*.json are unmodified configuration files of the models
