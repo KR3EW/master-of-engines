@@ -163,14 +163,14 @@ the profile and into the free memory of the machine less 16 GB; `moe serve --pla
 the number for an empty machine (`held_conversations`), the start log the one that counts. With
 24576 tokens each that is 19 next to one user and 12 next to eight. The one used longest ago
 goes first, only when a new conversation needs a place, and no time ends one. Their memory is
-taken at the start, and a short conversation takes a whole place. `--hold N` sets a lower limit
-and, without a profile, turns this on.
+taken at the start, and a short conversation takes a whole place. `--hold N` holds at most N; if
+they do not fit, fewer are held and the start log says how many. Without a profile the option turns
+all of this on.
 
-It also changes what is reused: an
-answer then has the tokens it would have after a cold read. A backend may round the rows of a
-prompt in groups and written tokens in another way, so a prompt continues only from checkpoints
-at whole groups inside what was read as a prompt: every 4096 tokens or more, after the first
-and the last message start, where two prompts parted, and at the end. The answer is read again
+It also changes what is reused. A backend may round the rows of a prompt in groups and written
+tokens in another way than read ones, so a prompt continues only from checkpoints at whole groups
+inside what was read as a prompt: every 4096 tokens or more, after the first and the last message
+start, where two prompts parted, and at the end. The answer is read again
 as a prompt after it is out, while no request waits, so the next turn reads only what is new; a
 request that arrives meanwhile and does not continue it stops that. It begins
 after 300 ms without a request (`--reread-after-ms`), so that a turn that follows at once reads
@@ -202,10 +202,9 @@ on; its next turn then reads the earlier answer, as it was sent, and the new mes
 came before. This holds while the conversation is held and the earlier messages, the tools and the
 reasoning effort stay the same.
 
-Reuse saves reading, it does not promise the tokens of a cold read. With the Radeon profile the rest
-of a prompt is rounded in groups of rows that depend on where the reading starts, and tokens the model
-wrote were computed by other kernels than tokens it reads. An answer after reuse can therefore differ
-from the answer to the same prompt read from the start, also with greedy sampling.
+Reuse saves reading, it does not promise the tokens of a cold read. The reuse is built to round
+as a cold read does, but an answer after reuse can differ from the answer to the same prompt
+read from the start, also with greedy sampling.
 
 `max_tokens` above the room left in the context is lowered and reported, not refused.
 

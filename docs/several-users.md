@@ -11,16 +11,16 @@ what is reused between requests. The rules by which users share a pass are in
 
 ```sh
 # One user: the shortest gaps between tokens, long context.
-moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --hold 4 --max-context 65536
+moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --max-context 65536
 
 # Two users
-moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --users 2 --hold 4 --max-context 65536
+moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --users 2 --max-context 65536
 
 # Four users
-moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --users 4 --hold 4 --max-context 49152
+moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --users 4 --max-context 49152
 
 # Eight users
-moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --users 8 --hold 4 --max-context 24576
+moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --users 8 --max-context 24576
 ```
 
 `--users` takes 1, 2, 4 or 8 and is the largest number, not a fixed one: a server started for
@@ -31,34 +31,50 @@ else is served.
 ## Context and memory
 
 `--max-context` is the length of **each** conversation, prompt and answer together; users do
-not share it. All of it is set aside at startup, so nothing runs out later. The table is the
-memory plan in GB (10^9 bytes), weights included. The profile takes at most 85 GB on a machine
-with 128 GB.
+not share it. The memory is taken at startup, so nothing runs out later. The profile takes at
+most 85 GB (10^9 bytes, weights included) on a machine with 128 GB, and what the users do not
+need goes to finished conversations. The first table says how many of full length fit on an
+empty machine, the second how much memory the plan has with `--hold 1`, the smallest choice.
 
-| Users | `--hold` | 16384 | 24576 | 32768 | 49152 | 65536 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | off | 69.8 | 70.4 | 71.1 | 72.3 | 73.5 |
-| 1 | 4 | 71.5 | 72.5 | 73.5 | 75.4 | 77.4 |
-| 2 | 4 | 71.6 | 72.8 | 74.0 | 76.3 | 78.7 |
-| 4 | 4 | 72.7 | 74.3 | 75.8 | 78.9 | 82.0 |
-| 8 | 1 | 73.3 | 75.0 | 76.7 | 80.2 | 83.7 (planned, never run) |
-| 8 | 4 | 74.9 | 77.2 | 79.5 | 84.1 | refused |
+| Users | 16384 | 24576 | 32768 | 49152 | 65536 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 24 | 19 | 17 | 11 | 8 |
+| 2 | 23 | 18 | 16 | 10 | 7 |
+| 4 | 21 | 16 | 14 | 8 | 5 |
+| 8 | 17 | 12 | 10 | 4 | 1 |
+
+| GB with `--hold 1`, users | 16384 | 24576 | 32768 | 49152 | 65536 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 69.9 | 70.5 | 71.1 | 72.3 | 73.5 |
+| 2 | 69.9 | 70.6 | 71.2 | 72.5 | 73.7 |
+| 4 | 70.9 | 72.1 | 73.1 | 75.0 | 77.0 |
+| 8 | 73.0 | 75.0 | 76.7 | 80.2 | 83.7 |
+
+Both come from the plan, not from runs with every combination. Without `--hold` the plan takes
+81 to 85 GB.
 
 Next to the plan the GPU needs 4 GB of room and the machine 16 GB of available memory. A start
 that does not find them ends with `not started:` and the reason, before the weights are
 loaded. `--plan-only` prints the plan for any combination without opening the GPU:
 
 ```sh
-moe serve --model "$MODEL" --device-profile radeon-8060s --users 4 --hold 4 --max-context 32768 --plan-only
+moe serve --model "$MODEL" --device-profile radeon-8060s --users 4 --max-context 32768 --plan-only
 ```
 
-## What `--hold` keeps
+## Finished conversations
 
-`--hold N` (1 to 4) keeps the last N finished or stopped conversations. Without the option the
-profile keeps two and may round reused text in another way than a cold read. With it, every answer has
-exactly the tokens it would have after reading the whole prompt again. The number counts
-finished conversations of all users together, so with more chats than `--users` plus `N` the
-least valuable one is read again at its next turn.
+Finished and stopped conversations stay until their place is needed. The one used longest ago
+goes first, and no time ends one. A short conversation takes a whole place, and the number counts
+the conversations of all users together. One without a place is read again at its next turn.
+
+A start also looks at the memory that is free at that moment, so it can hold fewer than the table
+says. `--hold N` (1 to 64) holds at most N and leaves more memory to the rest of the machine; it
+never raises the number above what fits. If N do not fit, `moe` starts with fewer. The log of the
+start names the number that counts (`"event":"held_conversations"`, `most`).
+
+Reuse saves reading, it does not promise the tokens of a cold read. The reuse is built to round
+as a cold read does, but an answer after reuse can differ from the answer to the same prompt
+read from the start, also with greedy sampling.
 
 ### Follow-up questions
 
@@ -69,8 +85,8 @@ A next turn reads only what is new. It works without any setting in the client:
   read.
 - **The client stopped the answer,** in the reasoning or in the visible text. The conversation
   stays held like a finished one.
-- **Another user asked in between.** The conversation that ended last is not dropped while
-  another can go.
+- **Others asked in between.** The conversation stays as long as fewer others than there are places
+  came after it.
 
 After 300 ms without a request (`--reread-after-ms`) a finished answer is read as a prompt, so
 that the next turn finds it done.
@@ -82,9 +98,8 @@ the time of day into its system text starts from there every time.
 ### A common system text
 
 Chats that begin with the same text share it: the first one reads it, the others copy its
-state, also while the first is still being written. This needs `--hold`; a cache key is not
-needed. Put
-what is common first and what differs, such as the name of the user, at the end. Reuse begins
+state, also while the first is still being written. A cache key is not needed. Put what is common
+first and what differs, such as the name of the user, at the end. Reuse begins
 at a whole group of rows, so a few tokens before the difference are read again.
 
 ## Who waits for whom

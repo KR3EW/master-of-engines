@@ -24,10 +24,9 @@
   wait while a prompt is read. Requests can choose with `draft` and `pass_rule`. The tokens
   of an answer do not depend on who else is served.
 - With a device profile finished conversations stay in memory until their place is needed: as
-  many as fit next to the users, 19 with one user and 12 with eight at 24576 tokens. What is
-  reused still gives the tokens of a cold read: the next turn of a chat, common beginnings of
-  different chats, also of users who are being served. `--hold N` sets a lower limit,
-  `--park-bytes` keeps more of them in host memory.
+  many as fit next to the users, 19 with one user and 12 with eight at 24576 tokens. Reused are
+  the next turn of a chat and common beginnings of different chats, also of users who are being
+  served. `--hold N` holds at most N, `--park-bytes` keeps more of them in host memory.
 - The profile chooses between one and two draft rows (`1-2`) and writes copied text in chains
   of up to four rows (`copy_rows`), with new kernels for two to eight rows. `--copy-rows 0`
   switches the chains off. The tokens stay the same.
@@ -50,6 +49,18 @@
 - A finished answer is read again only after 300 ms without a request
   (`--reread-after-ms`). A turn that follows at once reads the answer and what is new together.
 - The log of a request named rates below zero, and the time per pass of another number of rows.
+
+### Known limitations
+
+- An answer after reuse can differ from the answer to the same prompt read from the start.
+  Equal tokens are not promised.
+- With `--users` above 1, without a device profile and without `--hold`: a client that stops an
+  answer and asks again at once has its whole prompt read again. The profile is not affected.
+- `--copy-rows` 5 to 8 with several users can put nine rows into a pass instead of eight. Equal
+  bits are not promised then. The default of 4 is not affected.
+- Finished conversations take their memory at the start, and a short one takes as much as a long
+  one.
+- The deviation of the generating kernels from the reference model is not measured yet.
 
 ## 0.1.1
 

@@ -17,8 +17,9 @@ Use `--draft off` on the server or `"draft":"off"` in a run to disable proposals
 While the output repeats the conversation (edited files, corrected or quoted text), up to
 four rows per pass verify the copied tokens. A chain starts after eight repeated tokens and
 ends with the first wrong one; close behind a changed word it starts again after three. The
-rows take the write path, so the output does not change. It works for one writing request at a
-time; `"draft": false` in a request keeps it out. `--copy-rows` (or `"copy_rows"` in a run, or
+rows take the write path, so the output does not change. One writing user can fill all four rows.
+Two or three copy within their share of the pass, from four on there is no room for it
+([Several users](#several-users)). `"draft": false` in a request keeps it out. `--copy-rows` (or `"copy_rows"` in a run, or
 `copy_rows` in a profile) sets the rows, 0 turns it off. The counters are under
 `copied_chains`.
 
@@ -58,8 +59,9 @@ The attention joins four rows at a time, counted from the start of the unread in
 All chunk limits are multiples of four for this reason. They gave the same
 bits on the full model for every prompt compared. Reading the same tokens after a prefix
 whose length is not a multiple of four can round differently.
-`moe serve --hold N` continues prompts only at multiples of four and reads short rests on the
-same path, so reuse keeps the bits of a cold read.
+`moe serve` with the profile therefore continues prompts only at multiples of four and reads short
+rests on the same path. This is meant to round as a cold read does; equal tokens
+are not promised.
 
 **Reading speed varies on this machine.** The rate follows the memory and fabric clocks, which the
 system chooses itself under the power limit. The same prompt of 18,071 tokens, read nine times in three
@@ -201,9 +203,8 @@ Start lines, memory for each number of users and what is reused between requests
 
 `moe serve --users N` (1, 2, 4 or 8) writes up to N conversations at the same time, each up
 to `--max-context` tokens long. State, pages and resume points of all of them are created
-at startup and counted by the memory plan, which refuses what does not fit. The longest
-supported contexts that fit with the preset: 65536 for up to four users, 49152 for
-eight.
+at startup and counted by the memory plan, which refuses what does not fit. The plan has room for
+65536 tokens each with every number of users; with eight it then holds one finished conversation.
 
 Every write pass holds at most one row per user, plus one draft row each if drafts are on.
 `--pass-rule` says how the users share it:
