@@ -60,6 +60,15 @@ pub enum PfAttnKernel {
     Chunk,
     /// Combination of the chunks.
     Sum,
+    /// [`PfAttnKernel::Select`] with the compaction by subgroup scans (the
+    /// same positions in the same order).
+    SelectScan,
+    /// [`PfAttnKernel::Chunk`] with each key read once per lane (the same
+    /// bits).
+    ChunkKloop,
+    /// [`PfAttnKernel::ChunkKloop`] with its work groups started per tile
+    /// of this many consecutive rows, block by block (the same bits).
+    ChunkKloopTiled(u32),
 }
 
 /// A kernel with its shape.
@@ -112,9 +121,12 @@ impl PfAttnKey {
             PfAttnKernel::Select => "select",
             PfAttnKernel::Chunk => "chunk",
             PfAttnKernel::Sum => "sum",
+            PfAttnKernel::SelectScan => "select-scan",
+            PfAttnKernel::ChunkKloop => "chunk-kloop",
+            PfAttnKernel::ChunkKloopTiled(_) => "chunk-kloop-t",
         };
         let name = match self.kernel {
-            PfAttnKernel::ScoreTiled(q) => format!("{name}{q}"),
+            PfAttnKernel::ScoreTiled(q) | PfAttnKernel::ChunkKloopTiled(q) => format!("{name}{q}"),
             _ => name.to_string(),
         };
         format!(
@@ -134,7 +146,7 @@ impl PfAttnKey {
     /// Lanes per workgroup.
     pub fn local_size(&self) -> u32 {
         match self.kernel {
-            PfAttnKernel::Select => LS_SELECT,
+            PfAttnKernel::Select | PfAttnKernel::SelectScan => LS_SELECT,
             PfAttnKernel::ScoreTiled(_) => LS_SCORE_TILED,
             _ => LS_ATTN,
         }
@@ -142,6 +154,32 @@ impl PfAttnKey {
 
     /// GLSL source.
     pub fn glsl(&self) -> Result<String> {
+        // The variants of round 4: the text of their base kernel, changed.
+        let variant: Option<(PfAttnKernel, TextChange)> = match self.kernel {
+            PfAttnKernel::SelectScan => Some((PfAttnKernel::Select, k4::select_scan)),
+            PfAttnKernel::ChunkKloop => Some((PfAttnKernel::Chunk, k4::chunk_kloop)),
+            PfAttnKernel::ChunkKloopTiled(t) => {
+                let base_key = PfAttnKey {
+                    kernel: PfAttnKernel::ChunkKloop,
+                    ..*self
+                };
+                let base = base_key.glsl()?;
+                return Ok(k4::chunk_tiled(&base, t.max(1))?.replacen(
+                    &base_key.id(),
+                    &self.id(),
+                    1,
+                ));
+            }
+            _ => None,
+        };
+        if let Some((base_kernel, change)) = variant {
+            let base_key = PfAttnKey {
+                kernel: base_kernel,
+                ..*self
+            };
+            let base = base_key.glsl()?;
+            return Ok(change(&base)?.replacen(&base_key.id(), &self.id(), 1));
+        }
         let s = &self.shape;
         let ok = s.dim.is_multiple_of(32)
             && (1..=16).contains(&s.heads)
@@ -210,6 +248,11 @@ impl PfAttnKey {
             PfAttnKernel::Sum => {
                 o.push_str(&mathfn::glsl());
                 o.push_str(SUM);
+            }
+            PfAttnKernel::SelectScan
+            | PfAttnKernel::ChunkKloop
+            | PfAttnKernel::ChunkKloopTiled(_) => {
+                return Err(Error::Plan("attention variant without its base".into()));
             }
         }
         let _ = writeln!(o);
@@ -650,3 +693,9 @@ mod tests {
         }
     }
 }
+
+/// A change of a kernel's text.
+type TextChange = fn(&str) -> Result<String>;
+
+#[path = "prefill_attn_k4.rs"]
+mod k4;
