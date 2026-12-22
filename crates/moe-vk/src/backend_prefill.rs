@@ -1142,7 +1142,7 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     if opts.prefill_threshold == 0 {
         return 0;
     }
-    let r = u64::from(opts.prefill_chunk.clamp(1, opts.max_context.max(1)));
+    let r = u64::from(prefill_rows(opts));
     let ctx = u64::from(opts.max_context.max(1));
     let d = desc.dim as u64;
     let s = desc.streams as u64;
@@ -1178,7 +1178,15 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
         + qb * topk
         + qb * (topk / 64) * (ah * da + 2 * ah + 4);
     let mirror = ctx * (di + 2 * da);
-    let scores = qb * ctx;
+    let scores = if opts.prefill.index_coop {
+        crate::prefill::index_coop::scores_bytes(
+            qb as u32,
+            opts.max_context,
+            opts.prefill.index_long_from,
+        ) / 4
+    } else {
+        qb * ctx
+    };
     let experts_buf = r * top_k * (hidden + latent);
     // The rounding class device-f16: the FP16 weight scratch and the copies
     // of the check of its bound.
@@ -1234,6 +1242,19 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
         + (8 << 20)
         + f16
         + union
+        + if opts.prefill.index_coop {
+            let long = if opts.max_context > opts.prefill.index_long_from {
+                let layers = desc.count(moe_core::desc::SublayerKind::Attention) as u32;
+                crate::prefill::index_coop::long_bytes(opts.max_context, layers, a.topk as u32)
+                    .iter()
+                    .sum()
+            } else {
+                0
+            };
+            crate::prefill::index_coop::bytes(opts.max_context) + long
+        } else {
+            0
+        }
         + lists
         + recording_cache
         + 8 * u64::from(opts.prefill.pair.is_some())

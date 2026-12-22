@@ -52,6 +52,8 @@ pub const NAME: &str = "radeon-8060s";
 const PRESET: &str = include_str!("radeon-8060s.json");
 
 /// Row capacities of a prompt chunk the sealed inventory was walked for.
+/// Rows of a rest that joins the last chunk with `prefill.sieve`.
+const TAIL: u32 = 512;
 const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 /// Contexts the profile accepts.
 const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
@@ -86,6 +88,9 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             Ok(())
         };
     add("preset".into(), &preset, &CONTEXTS, &CHUNKS)?;
+    let mut sieve = preset.clone();
+    sieve["prefill"]["sieve"] = true.into();
+    add("sieve".into(), &sieve, &CONTEXTS, &CHUNKS)?;
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -304,6 +309,10 @@ struct Prompt {
     /// GDP preparation in one pass over the rows.
     #[serde(default)]
     gdp_fold: bool,
+    /// Long prompts: indexer scores through the matrix instructions as a sieve with the exact
+    /// lists, and a short rest read with the chunk before it. No output bit depends on it.
+    #[serde(default)]
+    sieve: bool,
 }
 /// See [`moe_vk::stir::Stir`].
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -453,6 +462,8 @@ impl Profile {
         })?);
         p.pdense_wide = self.prefill.pdense_wide;
         p.pgdp_fold = self.prefill.gdp_fold;
+        p.index_coop = self.prefill.sieve;
+        p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };
         p.pdense_x = self.prefill.pdense_x;
         p.pair = Some(match self.prefill.pair.as_str() {
             "s96" => Choice::S96,

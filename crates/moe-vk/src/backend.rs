@@ -4694,6 +4694,11 @@ fn build_resident(
     crate::prefill::f16::resident::Cache::build(gpu, model, kernels).map(Some)
 }
 
+/// Rows the buffers of the prompt path are made for: a chunk and the rest it may take along.
+fn prefill_rows(opts: &VkOptions) -> u32 {
+    (opts.prefill_chunk.saturating_add(opts.prefill.tail_rows)).clamp(1, opts.max_context.max(1))
+}
+
 /// The buffers of the prompt path for chunks of [`VkOptions::prefill_chunk`] rows.
 fn new_prefill(
     gpu: &mut Gpu,
@@ -4701,7 +4706,7 @@ fn new_prefill(
     opts: &VkOptions,
     resident: Option<&crate::prefill::f16::resident::Cache>,
 ) -> Result<Prefill> {
-    let rows = opts.prefill_chunk.clamp(1, opts.max_context.max(1));
+    let rows = prefill_rows(opts);
     let po = PrefillOptions {
         max_rows: rows,
         max_context: opts.max_context.max(rows),

@@ -146,6 +146,15 @@ pub struct PrefillOptions {
     /// ([`super::f16::sparse`]; the same exact values, checked against the
     /// bound over those columns).
     pub expert_listed: bool,
+    /// Indexer scores through the matrix instructions as a sieve, with the exact lists
+    /// ([`super::index_coop`]).
+    pub index_coop: bool,
+    /// Rows the last chunk of a prompt may have beyond the chunk size, so that a short rest
+    /// is read with the chunk before it. Part of `max_rows`.
+    pub tail_rows: u32,
+    /// Positions from which `index_coop` keeps bits instead of scores. The lists are the same
+    /// on both sides; tests move it.
+    pub index_long_from: u32,
     /// With the class `DeviceF16`: route tiles of this many rows for the
     /// grouped expert kernels (32, 64, 96, 128; 0: chosen by chunk size).
     pub expert_tile_rows: u32,
@@ -213,6 +222,9 @@ impl Default for PrefillOptions {
             attn_tile_rows: 0,
             attn_union: None,
             expert_listed: false,
+            index_coop: false,
+            tail_rows: 0,
+            index_long_from: super::index_coop::LONG,
             expert_tile_rows: 0,
             expert_units: false,
             reuse_full: false,
@@ -302,6 +314,7 @@ pub struct PromptRun {
     tokens: Vec<u32>,
     done: usize,
     chunk_rows: usize,
+    tail_rows: usize,
     src: u32,
     dst: u32,
     snapshots: Vec<(u64, u32)>,
@@ -358,7 +371,11 @@ impl PromptRun {
         if self.current.is_some() || self.done >= self.tokens.len() {
             return None;
         }
-        let n = self.chunk_rows.min(self.tokens.len() - self.done);
+        let n = chunk_len(
+            self.tokens.len() - self.done,
+            self.chunk_rows,
+            self.tail_rows,
+        );
         Some((self.base + self.done as u64, n))
     }
     /// Adds a snapshot of the state after absolute position `position`
@@ -367,6 +384,29 @@ impl PromptRun {
     pub fn add_snapshot(&mut self, position: u64, slot: u32) {
         self.snapshots.push((position, slot));
     }
+}
+
+/// Rows of the next chunk with `left` to read: all of them if they fit with the tail.
+fn chunk_len(left: usize, chunk: usize, tail: usize) -> usize {
+    if left <= chunk + tail { left } else { chunk }
+}
+
+#[test]
+fn a_short_rest_joins_the_chunk_before_it() {
+    let cut = |mut left: usize, tail| {
+        let mut out = Vec::new();
+        while left > 0 {
+            out.push(chunk_len(left, 10240, tail));
+            left -= out[out.len() - 1];
+        }
+        out
+    };
+    assert_eq!(cut(10500, 0), [10240, 260]);
+    assert_eq!(cut(10500, 512), [10500]);
+    assert_eq!(cut(10752, 512), [10752]);
+    assert_eq!(cut(10753, 512), [10240, 513]);
+    assert_eq!(cut(20600, 512), [10240, 10360]);
+    assert_eq!(cut(8000, 512), [8000]);
 }
 
 /// Regions of the work buffer (word offsets and strides), sized for
@@ -609,6 +649,11 @@ pub struct Prefill {
     awb: BufferId,
     mirror: BufferId,
     scores: BufferId,
+    /// Packed indexer keys and their norms.
+    index_keys: Option<BufferId>,
+    /// Buffers for rows beyond [`PrefillOptions::index_long_from`], as in
+    /// [`super::index_coop::long_bytes`].
+    index_long: Option<[BufferId; 5]>,
     eh: BufferId,
     ez: BufferId,
     routeb: BufferId,
@@ -816,7 +861,11 @@ impl Prefill {
             regions.words * 4,
             aw.words.max(4) * 4,
             mirror_words.max(4) * 4,
-            (u64::from(qb) * ctx).max(4) * 4,
+            if opts.index_coop {
+                super::index_coop::scores_bytes(qb, opts.max_context, opts.index_long_from)
+            } else {
+                (u64::from(qb) * ctx).max(4) * 4
+            },
             (pairs * u64::from(es.hidden)).max(4) * 4 + flag,
             (pairs * u64::from(es.latent)).max(4) * 4 + flag,
             u64::from(route.words()) * 4,
@@ -1005,6 +1054,34 @@ impl Prefill {
                 }
                 None => None,
             };
+            let index_keys = if opts.index_coop {
+                if opts.rounding != super::f16::PrefillRounding::DeviceF16 {
+                    return Err(region_err("the coarse indexer belongs to device-f16"));
+                }
+                Some(make(
+                    gpu,
+                    &mut made,
+                    super::index_coop::bytes(opts.max_context),
+                )?)
+            } else {
+                None
+            };
+            let index_long = if opts.index_coop && opts.max_context > opts.index_long_from {
+                if qb > super::index_pick::GROUP {
+                    return Err(region_err("the coarse indexer takes 256 rows at a time"));
+                }
+                let layers = steps
+                    .iter()
+                    .filter(|s| matches!(s, Step::Attn { .. }))
+                    .count() as u32;
+                let mut long = Vec::new();
+                for bytes in super::index_coop::long_bytes(opts.max_context, layers, a.topk) {
+                    long.push(make(gpu, &mut made, bytes)?);
+                }
+                long.try_into().ok()
+            } else {
+                None
+            };
             let capture = if opts.capture_streams {
                 let words = u64::from(regions.streams.1) * r * captures.len() as u64;
                 Some(make(gpu, &mut made, words.max(4) * 4)?)
@@ -1021,6 +1098,8 @@ impl Prefill {
                 awb,
                 mirror,
                 scores,
+                index_keys,
+                index_long,
                 eh,
                 ez,
                 routeb,
@@ -1107,6 +1186,8 @@ impl Prefill {
         .chain(self.f16_scratch)
         .chain(self.f16_xscratch.map(|x| x.0))
         .chain(self.f16_lists)
+        .chain(self.index_keys)
+        .chain(self.index_long.into_iter().flatten())
         {
             gpu.destroy_buffer(b);
         }
@@ -1585,6 +1666,185 @@ impl Prefill {
         )
     }
 
+    /// Copies the lists of a group of rows between the attention work buffer and the place
+    /// layer `index` keeps them in from one chunk to the next.
+    fn kept_lists(&self, kept: BufferId, index: usize, sel: u32, topk: u32, store: bool) -> Stage {
+        let bytes = u64::from(self.opts.query_batch.min(self.opts.max_rows)) * u64::from(topk) * 4;
+        let place = u64::from(super::index_pick::GROUP) * u64::from(topk) * 4 * index as u64;
+        let (work, there) = ((self.awb, u64::from(sel) * 4), (kept, place));
+        let ((src, src_offset), (dst, dst_offset)) =
+            if store { (work, there) } else { (there, work) };
+        Stage::Copy {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            bytes,
+        }
+    }
+
+    /// The lists of `nq` rows from `q0` that see up to `end` positions, more than
+    /// [`PrefillOptions::index_long_from`]: a floor per row from the lists of earlier rows, one bit
+    /// per position that may reach it, the exact selection among these
+    /// ([`super::index_pick`]).
+    ///
+    /// Rows with too many bits get a better floor, twice at most: each time about one bit in
+    /// eight stays, so a million become fewer than the room of one window. These steps are
+    /// estimated in full although they mostly end at once: the plan must hold for the rows
+    /// that need them.
+    #[allow(clippy::too_many_arguments)]
+    fn long_selection(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        key: &PfAttnKey,
+        label: &str,
+        index: usize,
+        (sel, bufs, pc): (u32, [BufferId; 5], [u32; PC_WORDS]),
+        (end, q0, nq): (u32, u32, u32),
+    ) -> Result<Vec<Piece>> {
+        use super::index_coop as coarse;
+        use super::index_pick::{self as pick, Kind};
+        let (Some(keys), Some([scratch, union, map, floors, kept])) =
+            (self.index_keys, self.index_long)
+        else {
+            return Err(region_err("no buffers for long rows"));
+        };
+        let cost = &self.opts.cost;
+        let (shape, context) = (key.shape, key.context);
+        let mut out = Vec::new();
+        if q0 == 0 {
+            out.push(copy_piece(
+                self.kept_lists(kept, index, sel, shape.topk, false),
+                cost,
+            ));
+        }
+        let [_, awb, mirror, params, scores] = bufs;
+        let mut from = pc;
+        from[11] = 0;
+        let row = f64::from(shape.idx_heads * shape.idx_dim);
+        let exact = |n: u32| {
+            let n = f64::from(n);
+            cost.flops(2.0 * n * row) + cost.bytes(n * f64::from(shape.idx_dim) * 4.0)
+        };
+        let tiles = nq.div_ceil(coarse::TILE);
+        let bits = cost.bytes(f64::from(end) / 8.0);
+        let tile = cost.flops(2.0 * f64::from(end) * f64::from(coarse::TILE) * row)
+            + cost.bytes(f64::from(end) * f64::from(shape.idx_dim) * 2.0);
+        let add = |gpu: &mut Gpu,
+                   kernels: &mut Kernels,
+                   out: &mut Vec<Piece>,
+                   name: &str,
+                   source: (String, String),
+                   bufs: [BufferId; 5],
+                   units: u32,
+                   seconds: f64|
+         -> Result<()> {
+            let words = kernels.compiler.spirv(&source.1)?;
+            let pipe = gpu.pipeline(&source.0, &words)?;
+            out.push(units_piece(
+                work(
+                    format!("{label} {name} {q0}"),
+                    pipe,
+                    bufs,
+                    from,
+                    1,
+                    units,
+                    seconds,
+                    true,
+                ),
+                Live::Fixed(units),
+            ));
+            Ok(())
+        };
+        let of = |kind| pick::source(kind, shape, context);
+        let lists = Kind::Union {
+            lists: coarse::LISTS,
+            stride: coarse::STRIDE,
+        };
+        let most = coarse::LISTS * shape.topk;
+        add(
+            gpu,
+            kernels,
+            &mut out,
+            "index union",
+            of(lists)?,
+            [map, awb, mirror, params, union],
+            1,
+            cost.bytes(f64::from(context) / 2.0 + f64::from(most) * 8.0),
+        )?;
+        add(
+            gpu,
+            kernels,
+            &mut out,
+            "index floor",
+            of(Kind::Floor { most })?,
+            [union, awb, mirror, scratch, floors],
+            nq,
+            exact(most) / 8.0,
+        )?;
+        for again in [false, true, true] {
+            if again {
+                add(
+                    gpu,
+                    kernels,
+                    &mut out,
+                    "index thin",
+                    of(Kind::Thin { most: coarse::MOST })?,
+                    [scratch, awb, mirror, floors, scores],
+                    nq,
+                    bits + exact(pick::CAP) / 8.0,
+                )?;
+            }
+            add(
+                gpu,
+                kernels,
+                &mut out,
+                if again {
+                    "index lower again"
+                } else {
+                    "index lower"
+                },
+                coarse::lower_source(key, again)?,
+                [keys, awb, mirror, params, floors],
+                nq,
+                cost.bytes(row * 4.0),
+            )?;
+            let (id, g) = coarse::mask_source(key, again)?;
+            let pipe = super::f16::pipeline(gpu, kernels, &id, &g, 32)?;
+            let name = if again {
+                "index bits again"
+            } else {
+                "index bits"
+            };
+            let mask = units_piece(
+                work(
+                    format!("{label} {name} {q0}"),
+                    pipe,
+                    [floors, awb, keys, params, scores],
+                    pc,
+                    end.div_ceil(coarse::KEYS),
+                    tiles,
+                    tile,
+                    true,
+                ),
+                Live::Fixed(tiles),
+            );
+            out.push(mask);
+        }
+        add(
+            gpu,
+            kernels,
+            &mut out,
+            "index pick",
+            of(Kind::Pick)?,
+            [scratch, awb, mirror, params, scores],
+            nq,
+            bits + exact(coarse::MOST) / 8.0,
+        )?;
+        Ok(out)
+    }
+
     fn capture_piece(&self, index: usize, rows: u32) -> Option<Piece> {
         let cap = self.capture?;
         let stride = u64::from(self.regions.streams.1);
@@ -2001,6 +2261,10 @@ impl Prefill {
             tokens: tokens.to_vec(),
             done: 0,
             chunk_rows: chunk_rows.clamp(1, self.opts.max_rows) as usize,
+            tail_rows: self
+                .opts
+                .tail_rows
+                .min(self.opts.max_rows.saturating_sub(chunk_rows)) as usize,
             src: src_slot,
             dst: dst_slot,
             snapshots: snapshots.to_vec(),
@@ -2036,7 +2300,7 @@ impl Prefill {
             return Err(region_err("the MTP rows need the block's store"));
         }
         let first = run.base + run.done as u64;
-        let n = run.chunk_rows.min(run.tokens.len() - run.done);
+        let n = chunk_len(run.tokens.len() - run.done, run.chunk_rows, run.tail_rows);
         let snaps: Vec<(u32, u32)> = run
             .snapshots
             .iter()
@@ -3179,18 +3443,83 @@ impl Prefill {
                         score_bufs[2] = buffers.wh;
                         score_pipe = score;
                     }
+                    let mut tile = tile;
+                    let mut select_pipe = select_pipe;
+                    let mut select_bufs = bufs;
+                    let mut score_keys = super::attn::LS_SCORE_TILED;
+                    if selecting && let Some(keys) = self.index_keys {
+                        use super::index_coop as coarse;
+                        let k = akey(PfAttnKernel::Select);
+                        let (id, g) = coarse::pack_source(&k)?;
+                        let words = kernels.compiler.spirv(&g)?;
+                        let pack = gpu.pipeline(&id, &words)?;
+                        let units = (cx.base as u32 + rows).div_ceil(coarse::BLOCK);
+                        let mut from = bufs;
+                        from[0] = keys;
+                        pieces.push(units_piece(
+                            work(
+                                format!("{label} index pack"),
+                                pack,
+                                from,
+                                pc,
+                                1,
+                                units,
+                                o.cost.bytes(f64::from(di) * 96.0),
+                                true,
+                            ),
+                            Live::Fixed(units),
+                        ));
+                        let (id, g) = coarse::largest_source(&k)?;
+                        let words = kernels.compiler.spirv(&g)?;
+                        let largest = gpu.pipeline(&id, &words)?;
+                        pieces.push(units_piece(
+                            work(
+                                format!("{label} index largest"),
+                                largest,
+                                from,
+                                pc,
+                                1,
+                                1,
+                                o.cost.bytes(f64::from(units) * 8.0),
+                                true,
+                            ),
+                            Live::Fixed(1),
+                        ));
+                        let (id, g) = coarse::score_source(&k, o.index_long_from)?;
+                        score_pipe = super::f16::pipeline(gpu, kernels, &id, &g, 32)?;
+                        score_bufs = bufs;
+                        score_bufs[2] = keys;
+                        let (id, g) = coarse::select_source(&k, None, o.index_long_from)?;
+                        let words = kernels.compiler.spirv(&g)?;
+                        select_pipe = gpu.pipeline(&id, &words)?;
+                        select_bufs = from;
+                        tile = coarse::TILE;
+                        score_keys = coarse::KEYS;
+                    }
                     let mut q0 = 0u32;
                     while q0 < rows {
                         let nq = qb.min(rows - q0);
                         let end_ctx = cx.base + u64::from(q0 + nq);
                         let mut bpc = pc;
                         bpc[9] = q0;
-                        if end_ctx > topk {
+                        let long = end_ctx > u64::from(o.index_long_from).max(topk)
+                            && self.index_long.is_some();
+                        if long {
+                            pieces.extend(self.long_selection(
+                                gpu,
+                                kernels,
+                                &akey(PfAttnKernel::Select),
+                                &label,
+                                *index,
+                                (aw.sel, bufs, bpc),
+                                (end_ctx as u32, q0, nq),
+                            )?);
+                        } else if end_ctx > topk {
                             // Per unit (a row, or a tile of rows): the keys
                             // it reads once and the scores it computes.
                             let (x, units, per_unit) = if tile > 0 {
                                 (
-                                    end_ctx.div_ceil(u64::from(super::attn::LS_SCORE_TILED)) as u32,
+                                    end_ctx.div_ceil(u64::from(score_keys)) as u32,
                                     nq.div_ceil(tile),
                                     f64::from(tile),
                                 )
@@ -3217,7 +3546,7 @@ impl Prefill {
                                 work(
                                     format!("{label} select {q0}"),
                                     select_pipe,
-                                    bufs,
+                                    select_bufs,
                                     bpc,
                                     1,
                                     nq,
@@ -3315,6 +3644,13 @@ impl Prefill {
                             Live::Fixed(nq),
                         ));
                         q0 += nq;
+                    }
+                    if selecting && let Some([.., kept]) = self.index_long {
+                        // The next chunk of this layer starts from these lists.
+                        pieces.push(copy_piece(
+                            self.kept_lists(kept, *index, aw.sel, ash.topk, true),
+                            &self.opts.cost,
+                        ));
                     }
                     pieces.extend(self.prod_at(
                         gpu,
