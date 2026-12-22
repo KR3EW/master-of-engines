@@ -72,8 +72,19 @@ impl VkBackend {
         )
     }
 
+    /// Gives the draft head the panel of the current tuning, or none.
+    pub(super) fn select_draft_panel(&mut self) -> Result<()> {
+        let fast = &self.kernels.fast;
+        let n = if fast.draft_one { fast.draft_panel } else { 0 };
+        if let Some(h) = self.mtp.as_mut().and_then(|m| m.head.as_mut()) {
+            h.dlist_init(&mut self.gpu, n as usize)?;
+        }
+        Ok(())
+    }
+
     fn record_chain(&mut self, depth: usize) -> Result<Chain> {
         self.ensure_mtp_head()?;
+        self.select_draft_panel()?;
         let buffers = self.stores_buffers();
         let Self {
             gpu,
@@ -166,6 +177,7 @@ impl VkBackend {
                 if kernels.fast.draft_one {
                     head.chain_resolver(gpu, kernels, &mut draw)?;
                 }
+                head.dlist_stages(gpu, kernels, &mut draw)?;
                 for st in &mut draw {
                     let Stage::Work(w) = st else {
                         return Err(Error::Plan("unexpected list stage".into()));
@@ -272,17 +284,20 @@ impl VkBackend {
             .as_mut()
             .ok_or_else(|| Error::Plan("missing list head".into()))?;
         let list = &self.draft_lists[&id];
+        let actual = head.dlist_refresh(gpu, list)?;
         let mut counts = p.counts.resolve(1);
         for (a, &(base, tab)) in self.attn.iter().zip(&p.initial) {
             commit_counts(gpu, &a.store, &a.deferred, base, tab, &mut counts)?;
         }
         let mut words = Vec::with_capacity(depth * PARAM as usize);
         for spec in draws {
-            words.extend(head.chain_params(spec, list.len() as u32)?);
+            words.extend(head.chain_params(spec, actual)?);
         }
         gpu.write_u32(p.io, 0, &words)?;
-        head.short_pass_counts(gpu, &draws[..1], list)?
-            .ok_or_else(|| Error::Plan("unsupported list draw".into()))?;
+        if head.panel.is_none() {
+            head.short_pass_counts(gpu, &draws[..1], list)?
+                .ok_or_else(|| Error::Plan("unsupported list draw".into()))?;
+        }
         gpu.write_u32(m.op.token_buffer(), 0, &[token])?;
         let (wk, hin) = m.op.hidden_input();
         gpu.write_f32(wk, u64::from(hin), hidden)?;
@@ -327,7 +342,7 @@ impl VkBackend {
                 .or_default() += depth as f64;
             write_gpu_totals(&self.opts, &self.gpu_totals);
         }
-        self.last.draft_head_bytes = depth as u64 * head.list_bytes(list.len());
+        self.last.draft_head_bytes = depth as u64 * head.dlist_bytes(list.len());
         self.last.head_bytes = self.last.draft_head_bytes;
         self.last.draft_shortlist_steps = depth as u32;
         self.last.draft_steps = depth as u32;
@@ -340,7 +355,7 @@ impl VkBackend {
         let mut out = PickedDraft::default();
         for w in choices.as_chunks::<{ RESULT as usize }>().0 {
             let q = f32::from_bits(w[4]);
-            if w[1] != 0 || !q.is_finite() || list.binary_search(&w[0]).is_err() {
+            if w[1] != 0 || !q.is_finite() || !head.dlist_valid(w[0], list) {
                 return Err(Error::Check("invalid draft chain draw".into()));
             }
             out.tokens.push(w[0]);

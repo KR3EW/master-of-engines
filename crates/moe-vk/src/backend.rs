@@ -4389,6 +4389,13 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
         ("head_buffers", head),
         ("work_and_other", other),
         ("prefill_buffers", prefill_glue::prefill_bytes(desc, opts)),
+        (
+            "draft_panel",
+            opts.kernels
+                .as_ref()
+                .and_then(|k| k.fast.get("draft_panel")?.parse().ok())
+                .map_or(0, crate::head::panel_bytes),
+        ),
     ]
 }
 

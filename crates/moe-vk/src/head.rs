@@ -45,6 +45,9 @@ use crate::pack::{PackedMatrix, ScaleData};
 use crate::seq::{Program, Stage, Work};
 use std::collections::BTreeSet;
 
+#[path = "dlist.rs"]
+mod dlist;
+pub(crate) use dlist::panel_bytes;
 #[path = "draft_draw.rs"]
 mod draft_draw;
 
@@ -1078,6 +1081,7 @@ pub struct HeadSpec {
 /// A recorded head stage.
 #[derive(Debug)]
 pub struct Head {
+    pub(crate) panel: Option<dlist::Panel>,
     spec: HeadSpec,
     layout: HeadLayout,
     log: BufferId,
@@ -1365,6 +1369,7 @@ impl Head {
                 }
             };
             Ok(Head {
+                panel: None,
                 spec: spec.clone(),
                 layout,
                 log,
@@ -1813,6 +1818,9 @@ impl Head {
 
     /// Releases the recordings and buffers.
     pub fn free(self, gpu: &mut Gpu) {
+        if let Some(panel) = self.panel {
+            panel.free(gpu);
+        }
         self.p_logits.free(gpu);
         self.p_full.free(gpu);
         self.p_short.free(gpu);

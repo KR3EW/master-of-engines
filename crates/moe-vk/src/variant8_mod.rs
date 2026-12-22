@@ -34,6 +34,8 @@ pub struct FastChoice {
     pub gdp_quad: bool,
     /// Use one-row draft kernels inside a requested chain.
     pub draft_one: bool,
+    /// Packed proposal panel size for a one-row draft chain. Zero keeps the exact list.
+    pub draft_panel: u32,
     /// Router with the grouping by all lanes.
     pub router_group: bool,
     /// Attention kernel with the key read once per lane.
@@ -55,6 +57,12 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
     vec![
         ("gdp_input", vec!["std".into(), "joined".into()]),
         ("gdp_state", vec!["std".into(), "quad".into()]),
+        (
+            "draft_panel",
+            ["std", "4096", "16384", "32768", "40960"]
+                .map(str::to_string)
+                .to_vec(),
+        ),
         ("draft_rows", vec!["std".into(), "one".into()]),
         ("router", vec!["std".into(), "group".into()]),
         ("attn_chunk", vec!["std".into(), "kloop".into()]),
@@ -89,6 +97,11 @@ impl FastChoice {
                 ("dattn_tile", n) => c.dattn_tile = n == "tile",
                 ("gdp_input", n) => c.gdp_joined = n == "joined",
                 ("gdp_state", n) => c.gdp_quad = n == "quad",
+                ("draft_panel", n) if n != "std" => {
+                    c.draft_panel = n
+                        .parse()
+                        .map_err(|_| Error::Plan("draft panel size".into()))?
+                }
                 ("draft_rows", n) => c.draft_one = n == "one",
                 ("router", n) => c.router_group = n == "group",
                 ("attn_chunk", n) => c.attn_kloop = n == "kloop",
@@ -98,6 +111,9 @@ impl FastChoice {
                 }
                 _ => {}
             }
+        }
+        if c.draft_panel != 0 && !c.draft_one {
+            return Err(Error::Plan("draft_panel requires draft_rows=one".into()));
         }
         Ok(c)
     }
@@ -119,6 +135,9 @@ impl FastChoice {
         }
         if self.gdp_quad {
             m.insert("gdp_state".into(), "quad".into());
+        }
+        if self.draft_panel != 0 {
+            m.insert("draft_panel".into(), self.draft_panel.to_string());
         }
         if self.draft_one {
             m.insert("draft_rows".into(), "one".into());
@@ -218,6 +237,8 @@ mod tests {
             ("dattn_direct", "auto"),
             ("dattn_block", "block"),
             ("dattn_tile", "tile"),
+            ("draft_rows", "one"),
+            ("draft_panel", "32768"),
         ] {
             m.insert(k.into(), v.into());
         }
