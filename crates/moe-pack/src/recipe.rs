@@ -354,8 +354,8 @@ impl Recipe {
         ];
         Recipe {
             name: "fast-v0".to_string(),
-            description: "First proposal for the fast tier: 4 to 8 bits per tensor class, \
-                          routed experts unchanged. Deviation from `exact` not yet measured."
+            description: "The fast tier: 4 to 8 bits per tensor class, \
+                          routed experts unchanged. Deviation from `exact`: see docs/accuracy.md."
                 .to_string(),
             scale_search: ScaleSearch::MinSquaredError,
             rules,

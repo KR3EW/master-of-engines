@@ -1,6 +1,6 @@
 {
   "name": "fast-v0",
-  "description": "First proposal for the fast tier: 4 to 8 bits per tensor class, routed experts unchanged. Deviation from `exact` not yet measured.",
+  "description": "The fast tier: 4 to 8 bits per tensor class, routed experts unchanged. Deviation from `exact`: see docs/accuracy.md.",
   "scale_search": "mse",
   "rules": [
     {
