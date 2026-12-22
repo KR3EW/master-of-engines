@@ -106,6 +106,21 @@ impl DenseVariant {
         ]
     }
 
+    /// Variants of the model's products only: a wave of 32 lanes takes two or
+    /// four matrix rows, a workgroup two waves ([`crate::trunkgen::wave_tile`]).
+    pub fn waves() -> Vec<(&'static str, DenseVariant)> {
+        let wave = |g: u32| DenseVariant::Tile {
+            g: 2 * g,
+            shuffle: true,
+            rowvec: false,
+            fma: false,
+            word: false,
+            bfe: true,
+            w32: false,
+        };
+        vec![("wave2", wave(2)), ("wave4", wave(4))]
+    }
+
     /// Matrix rows per workgroup for row stage `rows`: as many as keep the
     /// accumulators of a block at 64 registers per lane (`G * R <= 16`).
     pub fn rows_per_group(self, rows: u32) -> u32 {
@@ -141,7 +156,11 @@ impl DenseVariant {
         if self.needs_subgroup_32() {
             crate::requires::Requires {
                 min_subgroup: 32,
-                subgroup_ops: crate::requires::ops::SHUFFLE_RELATIVE,
+                subgroup_ops: if crate::trunkgen::wave_tile::is_wave(self) {
+                    crate::requires::ops::BASIC | crate::requires::ops::SHUFFLE
+                } else {
+                    crate::requires::ops::SHUFFLE_RELATIVE
+                },
                 shared_bytes: 0,
             }
         } else {

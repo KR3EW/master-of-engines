@@ -44,7 +44,6 @@ pub fn select(
         variant,
         DenseVariant::Tile {
             bfe: true,
-            shuffle: false,
             fma: false,
             word: false,
             w32: false,
@@ -60,6 +59,10 @@ pub fn select(
         ..p
     };
     let id = format!("{}/narrow32", TrunkKey::Prod(key).id());
+    if super::wave_tile::is_wave(*variant) {
+        let src = super::wave_tile::source(&key, &id, 32)?;
+        return Ok(Some((key, id, src)));
+    }
     let tail = "    if (q != 0u) return;\n#endif\n    for (uint g = 0u; g < G; g++) {\n        uint row = r0 + g;\n        if (row >= nrows) break;\n        for (uint n = 0u; n < R; n++) acc[n] = sh[g * R + n];\n";
     let (body, rest) = super::PROD_TILE_BODY
         .split_once(tail)

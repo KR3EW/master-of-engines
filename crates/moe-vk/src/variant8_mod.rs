@@ -36,6 +36,8 @@ pub struct FastChoice {
     pub gdp_joined_wide: bool,
     /// ... in tiles that keep the activations ([`crate::variant3::mixer_input`]).
     pub gdp_tile: bool,
+    /// ... at two and three rows too.
+    pub gdp_tile_any: bool,
     /// Register-resident state for the small row stages.
     pub gdp_quad: bool,
     /// ... at eight rows too.
@@ -50,6 +52,9 @@ pub struct FastChoice {
     pub no_update: bool,
     /// No barrier between a router and the mixer behind it ([`crate::router_free`]).
     pub router_free: bool,
+    /// After a pass of one to four rows the host reads its results from a cached
+    /// buffer and leaves the kernels' own counters alone.
+    pub host_lean: bool,
     /// Attention kernel with the key read once per lane.
     pub attn_kloop: bool,
     /// Records per workgroup of the wide gather (`0`: the standard gather).
@@ -86,6 +91,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
                 "joined".into(),
                 "joined-wide".into(),
                 "tile".into(),
+                "tile-any".into(),
             ],
         ),
         (
@@ -101,6 +107,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("draft_rows", vec!["std".into(), "one".into()]),
         ("router", vec!["std".into(), "group".into()]),
         ("router_next", vec!["std".into(), "free".into()]),
+        ("host_read", vec!["std".into(), "lean".into()]),
         ("update_copy", vec!["std".into(), "none".into()]),
         ("attn_chunk", vec!["std".into(), "kloop".into()]),
         ("attn_gather", gather),
@@ -147,8 +154,9 @@ impl FastChoice {
                 }
                 ("gdp_input", n) => {
                     c.gdp_joined = n != "std";
-                    c.gdp_joined_wide = n == "joined-wide" || n == "tile";
-                    c.gdp_tile = n == "tile";
+                    c.gdp_joined_wide = n != "std" && n != "joined";
+                    c.gdp_tile_any = n == "tile-any";
+                    c.gdp_tile = n == "tile" || c.gdp_tile_any;
                 }
                 ("gdp_state", n) => {
                     c.gdp_quad = n != "std";
@@ -162,6 +170,7 @@ impl FastChoice {
                 ("draft_rows", n) => c.draft_one = n == "one",
                 ("router", n) => c.router_group = n == "group",
                 ("router_next", n) => c.router_free = n == "free",
+                ("host_read", n) => c.host_lean = n == "lean",
                 ("update_copy", n) => c.no_update = n == "none",
                 ("attn_chunk", n) => c.attn_kloop = n == "kloop",
                 ("attn_gather", "std") => c.attn_gather = 0,
@@ -186,6 +195,7 @@ impl FastChoice {
             (self.dattn_tile, "dattn_tile", "tile"),
             (self.head_keep, "head_rows", "keep"),
             (self.router_free, "router_next", "free"),
+            (self.host_lean, "host_read", "lean"),
             (self.no_update, "update_copy", "none"),
         ] {
             if on {
@@ -205,7 +215,9 @@ impl FastChoice {
             m.insert("decode_order".into(), n.into());
         }
         if self.gdp_joined {
-            let n = if self.gdp_tile {
+            let n = if self.gdp_tile_any {
+                "tile-any"
+            } else if self.gdp_tile {
                 "tile"
             } else if self.gdp_joined_wide {
                 "joined-wide"
@@ -316,6 +328,7 @@ mod tests {
                 gdp_joined: false,
                 gdp_joined_wide: false,
                 gdp_tile: false,
+                gdp_tile_any: false,
                 gdp_quad_wide: false,
                 gdp_quad: false,
                 router_group: true,
@@ -330,6 +343,7 @@ mod tests {
             ("dattn_block", "block"),
             ("dattn_tile", "tile"),
             ("router_next", "free"),
+            ("host_read", "lean"),
             ("update_copy", "none"),
             ("draft_rows", "one"),
             ("draft_panel", "32768"),

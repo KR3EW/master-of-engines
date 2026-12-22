@@ -41,9 +41,12 @@ impl Tile {
     }
 }
 
-/// The measured tile of a row stage, if the choice asks for it.
+/// The measured tile of a row stage, if the choice asks for it: four and more
+/// rows of the pass, or two and three as well.
 pub(crate) fn pick(fast: crate::variant8::FastChoice, rows: u32, shortcut: bool) -> Option<Tile> {
     let (tile, part) = match rows {
+        // One row reads too little per code to gain; it keeps its kernel.
+        2 | 3 if fast.gdp_tile_any => (8, rows),
         4 | 8 => (8, 4),
         _ => return None,
     };
@@ -216,7 +219,14 @@ mod tests {
             let tiles = MATRIX / (2 * tile);
             assert!(t.mixer() * joined_input::STRIPS >= tiles);
             assert!((t.mixer() - 1) * joined_input::STRIPS < tiles);
-            for rows in [4, 8] {
+            for rows in [1, 2, 3, 4, 8] {
+                let t = Tile {
+                    part: t.part.min(rows),
+                    ..t
+                };
+                if rows % t.part != 0 {
+                    continue;
+                }
                 let k = kernel(rows, true, t)?;
                 assert!(crate::requires::scan_glsl(&k.glsl).within(joined_input::NEEDS));
                 if let Some(kernels) = &mut kernels {

@@ -20,6 +20,9 @@ pub const BINDINGS: usize = 6;
 pub const PC_WORDS: usize = 16;
 
 /// Handle of a device buffer. Handles are never reused.
+/// Words go to the device as they lie in memory.
+const _: () = assert!(cfg!(target_endian = "little"));
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferId(pub u32);
 
@@ -1931,26 +1934,31 @@ impl Gpu {
 
     /// Writes 32-bit words at a word offset.
     pub fn write_u32(&mut self, b: BufferId, word: u64, data: &[u32]) -> Result<()> {
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.write_bytes(b, word * 4, &bytes)
+        // SAFETY: four plain bytes per word, in the order of this little-endian host
+        // (asserted above); the slice lives as long as `data`.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
+        self.write_bytes(b, word * 4, bytes)
     }
 
     /// Reads 32-bit words at a word offset.
     pub fn read_u32(&self, b: BufferId, word: u64, count: usize) -> Result<Vec<u32>> {
-        let mut bytes = vec![0u8; count * 4];
-        self.read_bytes(b, word * 4, &mut bytes)?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect())
+        let mut words = vec![0u32; count];
+        // SAFETY: the bytes of the words above, borrowed until the call returns; every bit
+        // pattern is a word.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), count * 4) };
+        self.read_bytes(b, word * 4, bytes)?;
+        Ok(words)
     }
 
     /// Writes floats at a word offset.
     pub fn write_f32(&mut self, b: BufferId, word: u64, data: &[f32]) -> Result<()> {
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.write_bytes(b, word * 4, &bytes)
+        // SAFETY: four plain bytes per word, in the order of this little-endian host
+        // (asserted above); the slice lives as long as `data`.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
+        self.write_bytes(b, word * 4, bytes)
     }
 
     /// Reads floats at a word offset.
