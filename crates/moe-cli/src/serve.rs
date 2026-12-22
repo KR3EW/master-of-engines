@@ -41,9 +41,9 @@ pub struct Args {
     /// Optional new file for submission details. Safety checks always run.
     #[arg(long)]
     submission_trace: Option<PathBuf>,
-    /// Where drafts come from: `all`, `mtp` (only the draft head of the model, no lookup in the
-    /// context) or `lookup` (only the lookup). The answers are the same; a benchmark of plain
-    /// writing needs `mtp`.
+    /// Where drafts come from: `all`, `mtp` (the draft head of the model, no lookup in the
+    /// context) or `lookup` (the lookup). A `prediction` in a request is used with each of them.
+    /// The answers are the same; a benchmark of plain writing needs `mtp`.
     #[arg(long, default_value = "all", value_parser = ["all", "mtp", "lookup"])]
     draft_sources: String,
     /// Draft policy: off, gate, all, or a depth.
@@ -118,6 +118,9 @@ pub fn run(args: &Args) -> Result<String, String> {
     if let Some(port) = args.port {
         config.port = port;
     }
+    // Before the model is loaded: that takes minutes and most of the memory.
+    Server::check_address(&config)
+        .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
     let draft_text = args
         .draft
         .clone()

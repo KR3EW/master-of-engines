@@ -911,3 +911,37 @@ fn the_vulkan_backend_writes_the_tokens_of_the_reference() {
     );
     assert!(auto["backend"].as_str().unwrap().starts_with("moe-vk"));
 }
+
+/// An address the server may not or cannot listen on is reported before the model is loaded,
+/// which takes minutes and most of the memory of the machine.
+#[test]
+fn a_bad_address_is_reported_before_loading() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let serve = |port: &str, host: &str| {
+        let out = moe()
+            .args([
+                "serve",
+                "--model",
+                "/nonexistent/model",
+                "--backend",
+                "reference",
+            ])
+            .args(["--port", port])
+            .env("MOE_HOST", host)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let text = serve(&port, "127.0.0.1");
+    assert!(
+        text.contains(&format!("cannot listen on 127.0.0.1:{port}")),
+        "{text}"
+    );
+    let text = serve("0", "0.0.0.0");
+    assert!(text.contains("without a key"), "{text}");
+    // A free address goes on to the model.
+    let text = serve("0", "127.0.0.1");
+    assert!(!text.contains("cannot listen"), "{text}");
+}

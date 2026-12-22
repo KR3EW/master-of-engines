@@ -170,6 +170,13 @@ impl Server {
             .with_state(Arc::clone(&self.inner))
     }
 
+    /// Whether [`Server::bind`] can work with `config`: the address is allowed and
+    /// free now. For programs that load a model for minutes before they bind.
+    pub fn check_address(config: &Config) -> std::io::Result<()> {
+        check_bind(config, config.host)?;
+        std::net::TcpListener::bind((config.host, config.port)).map(drop)
+    }
+
     /// Binds to the configured address. An address other than loopback is
     /// refused without a key, unless the configuration allows it
     /// (`MOE_ALLOW_UNAUTHENTICATED=1`).
