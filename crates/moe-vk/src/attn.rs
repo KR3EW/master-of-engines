@@ -967,9 +967,12 @@ pub(crate) fn dense_stages(
         plan,
         strict,
     };
-    let (pipeline, id, rows_per_unit, x_groups) = if let Some(tile) =
-        tile::key(d, m.rows, kernels.fast.dattn_wide)
-        && m.rows == 4608
+    let (pipeline, id, rows_per_unit, x_groups) = if let Some(tile) = tile::key(
+        d,
+        m.rows,
+        kernels.fast.dattn_wide,
+        kernels.fast.dattn_tile_wave,
+    ) && m.rows == 4608
         && kernels.fast.dattn_tile
     {
         let key = crate::trunkgen::TrunkKey::Prod(tile);

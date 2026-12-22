@@ -773,6 +773,7 @@ fn halves(v: DenseVariant, rows: u32) -> bool {
         && matches!(
             v,
             DenseVariant::Tile {
+                shuffle: false,
                 bfe: true,
                 rowvec: false,
                 fma: false,
