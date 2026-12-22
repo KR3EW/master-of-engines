@@ -27,6 +27,8 @@
 - `moe-bench` states for every task where the tokens came from (draft head, lookup, plain
   passes), separates reasoning from the answer and read from reused prompt tokens, measures
   2, 4, 8 and 16 users, and can run without lookup (`--without-lookup`).
+- The deviation of the profile from the reference model when it reads a prompt, measured on
+  German and English texts, with its limits: [accuracy](docs/accuracy.md#measured-the-profile-radeon-8060s).
 - Result format 0.4 with the power limit, the rounding class and the kind of every
   approximation. Files of the formats 0.2 and 0.3 stay valid and are shown unranked.
 

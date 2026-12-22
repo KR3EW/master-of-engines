@@ -153,6 +153,49 @@ The interval says how much the number would move with *other texts of the same k
 nothing about texts of another kind, and nothing about the run-to-run variation of a backend
 that is not deterministic.
 
+## Measured: the profile `radeon-8060s`
+
+How far the profile is from the tier `exact` when it reads a prompt. `KL(exact ‖ fast)` in nats, prompts of 411, 640,
+1,024 and 2,048 tokens:
+
+| | Positions | `kl_mean` | Median | 99th percentile | Largest | Same most likely token |
+|---|---:|---:|---:|---:|---:|---:|
+| German | 320 | 0.0156 ± 0.0077 | 0.0063 | 0.082 | 1.10 | 94.4 % |
+| English | 320 | 0.0130 ± 0.0029 | 0.0079 | 0.092 | 0.25 | 92.5 % |
+| Both | 640 | 0.0143 ± 0.0045 | 0.0074 | 0.092 | 1.10 | 93.4 % |
+
+**This is our own measurement and not a confirmed result.** No reference is published yet that others could compare
+with, and the [methodology](methodology.md#accuracy) asks for at least 1,024 positions on each of the two paths. Result
+files for the leaderboard therefore keep `accuracy.status` at `not-measured`.
+
+- **Texts.** Ten pairs of a German and an English text: eight are official versions of the same publications of the
+  European Commission from October to December 2026 (questions and answers, a speech, a statement, information pages;
+  © European Union, CC BY 4.0), one is prose from our corpus (the same genre, not a translation) and one is a chat
+  written in both languages. They are not the corpus described below, and `moe-eval` did not produce these numbers.
+- **Positions.** Each text was cut to each of the four lengths and read as one prompt from an empty state. Eight
+  positions count per prompt: the last one and seven before it, 48 tokens apart. That makes 10 texts × 4 lengths ×
+  8 positions per language.
+- **Both sides on the same device**, with the published weights. The reference used the recipe `exact` and exact
+  arithmetic, the candidate the recipe `fast-v0` and the prompt kernels of the profile (`pdense_x`, `h128v`). Complete
+  rows of logits were compared.
+- **Uncertainty.** The range is a 95 % interval over the ten texts (Student's t), not over positions, because the
+  positions of one text are not independent. It is wide for German: one text has a mean of 0.044, most of it from the
+  single position with 1.10. The difference between the languages, 0.003 ± 0.007, is not significant.
+- **Where it comes from.** The same recipe with exact arithmetic deviates by 0.0141, so nearly everything is the
+  recipe and the prompt kernels add next to nothing.
+- **Which versions.** 0.1.0 and the current version use the same recipe. Their prompt kernels are the measured ones or
+  gave the same bits on the full model in every prompt compared.
+
+**What the profile approximates.** The recipe `fast-v0` stores part of the weights in 4 to 8 bits; the routed experts keep
+the published format. Reading a prompt uses FP16 operands, so its results are not bit-identical to generating the same
+tokens; that rounding is part of the numbers above. The experts of the generating kernels add in another fixed order.
+Every expert the model selects is computed, in every layer, for prompts, written tokens and drafts alike. The output head
+finds the token that all logits would give; shortcuts exist only in the draft head, whose proposals the model verifies.
+
+**Not covered:** the kernels of the profile that generate. They read the same weights but add in another order than the
+kernels measured here. Prompts beyond 2,048 tokens were only sampled with two pairs of texts, and other kinds of text,
+code for example, can deviate more or less.
+
 ## The corpus
 
 `eval/corpus/` holds 48 texts written for this project and dedicated to the public domain
