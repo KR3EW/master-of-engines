@@ -258,6 +258,9 @@ pub struct Profile {
     /// Fold write passes into the fewest submissions the admission proves.
     #[serde(default)]
     pub one: bool,
+    /// Give a folded plan two clean series in a row and a second round to prove itself.
+    #[serde(default)]
+    patient_rehearsal: bool,
     prefill: Prompt,
     write: serde_json::Value,
 }
@@ -402,6 +405,7 @@ impl Profile {
         // A release cache may be mounted read-only. Do not mix driver-private
         // pipeline blobs with the portable verified modules.
         o.device.pipeline_cache_file = None;
+        o.patient_rehearsal = self.patient_rehearsal;
         o.max_conversations = HELD as u32 + 1;
         // All their pages in one buffer, as large as the memory plan counts them: the write
         // path attends directly to one or two buffers only.

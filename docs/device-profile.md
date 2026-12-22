@@ -85,9 +85,12 @@ several users) into fewer submissions. A folded plan is admitted only if eight c
 identical bits and three times the longest submission of each stays below 99 ms. Two warm
 passes run before them, because the first pass after a new recording follows a pause of
 the device and is often slower. They must give the same bits, and twice their time must
-stay below 99 ms. If one slow rehearsal alone stands in the way, a complete new series
-runs under the same limits, at most twice, and the last series decides. Other bits, a pass
-above half the limit or a device error are never repeated. Without a proof the previous
+stay below 99 ms. With `patient_rehearsal`, as in the profile: after a slow rehearsal the plan needs two clean series in direct
+succession, within five in total and under the same limits. If only slow rehearsals stood in
+the way, one more round runs at the end of the warm-up, before any request; it always needs
+two clean series, and what was proved before stays. Without the switch there are at
+most three series, and the last one decides. Other bits, a pass above half the limit
+or a device error are never repeated. Without a proof the previous
 plan stays. The log has a `decode-one series` line with all times of each series. The
 commands and their order do not change. `startup.write_plans` in the memory plan event
 lists the submissions for each count of rows and whether they are folded. A later pass

@@ -6,6 +6,7 @@
   "chain": true,
   "direct": true,
   "one": true,
+  "patient_rehearsal": true,
   "prefill": {
     "chunk": 10240,
     "pair": "h128v",

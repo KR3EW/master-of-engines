@@ -21,6 +21,8 @@
 - The words the draft head can propose were counted again, with German and English chats and EU
   documents next to source code. In twelve German answers it had no word for 2.9 % of the tokens
   instead of 8.8 %. Sources and licences: `NOTICE`.
+- After a slow rehearsal a folded write plan needs two clean series in a row and gets up to
+  five, and one more round at the end of the warm-up (`patient_rehearsal` in the profile).
 - Two users who copy get the copied token as their draft row; with three users the row that is
   left goes to one who copies.
 - The memory limit of the profile follows the free memory of the machine: 16 GB stay free for
