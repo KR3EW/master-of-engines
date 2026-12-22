@@ -12,7 +12,7 @@ use moe_core::{
     RowRequest, StateImage,
 };
 use moe_engine::toy::{ToyBackend, ToyError};
-use moe_engine::{Engine, EngineConfig, ExactReuse, Finish, Policy, Request, SamplerParams};
+use moe_engine::{Engine, EngineConfig, Event, ExactReuse, Finish, Policy, Request, SamplerParams};
 
 const VOCAB: usize = 64;
 /// Starts a message.
@@ -286,6 +286,7 @@ fn exact() -> ExactReuse {
         native: true,
         parts: vec![INST],
         grid: 4096,
+        slack: 0,
     }
 }
 
@@ -304,6 +305,24 @@ fn setup_for(
     exact_reuse: Option<ExactReuse>,
     max_parked_bytes: u64,
     prefill_chunk: usize,
+) -> Setup {
+    setup_quiet(
+        users,
+        held,
+        exact_reuse,
+        max_parked_bytes,
+        prefill_chunk,
+        std::time::Duration::ZERO,
+    )
+}
+
+fn setup_quiet(
+    users: usize,
+    held: usize,
+    exact_reuse: Option<ExactReuse>,
+    max_parked_bytes: u64,
+    prefill_chunk: usize,
+    settle_after: std::time::Duration,
 ) -> Setup {
     let counters = Arc::new(Counters::default());
     let conversations = (held + users).max(3);
@@ -328,6 +347,7 @@ fn setup_for(
             read_pause_long: std::time::Duration::from_micros(150),
             exact_reuse,
             max_parked_bytes,
+            settle_after,
             ..EngineConfig::default()
         },
     )
@@ -356,6 +376,33 @@ impl Setup {
         assert_eq!(summary.finish, Finish::Length);
         let rows = self.counters.prompt_rows.load(Relaxed) - before;
         (tokens, summary.cached_tokens as usize, rows)
+    }
+
+    /// Goes away after `tokens` tokens of the answer, as a client that stops it.
+    fn stop_after(&self, prompt: &[u32], tokens: usize) {
+        let answer = self
+            .engine
+            .generate(Request {
+                seed: Some(5),
+                sampler: SamplerParams::greedy(),
+                ..Request::new(prompt.to_vec(), 30_000)
+            })
+            .unwrap();
+        let mut seen = 0;
+        while seen < tokens {
+            match answer.recv() {
+                Some(Event::Token { .. }) => seen += 1,
+                Some(Event::End(e)) => panic!("ended by itself: {:?}", e.finish),
+                Some(_) => {}
+                None => panic!("the worker is gone"),
+            }
+        }
+        drop(answer);
+        let start = std::time::Instant::now();
+        while self.engine.stats().active > 0 {
+            assert!(start.elapsed().as_secs() < 20, "the answer went on");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -701,5 +748,142 @@ fn users_that_come_and_go_stay_exact() {
         let stats = s.engine.stats();
         assert_eq!((stats.fork_errors, stats.failed), (0, 0));
         assert!(stats.parked_bytes <= 3_000_000);
+    }
+}
+
+/// A turn that follows at once reads the answer and what is new in one piece; the answer is
+/// read by itself only when nobody asks for a while.
+#[test]
+fn a_turn_that_follows_at_once_finds_nothing_begun() {
+    let quiet = |ms| {
+        let after = std::time::Duration::from_millis(ms);
+        setup_quiet(1, 1, Some(exact()), 0, 10_240, after)
+    };
+    let prompt = text(400, 9_001);
+    let next = |s: &Setup| {
+        let (answer, _, _) = s.ask_for(&prompt, 200);
+        [&prompt[..], &answer, &text(401, 21)].concat()
+    };
+    let s = quiet(60_000);
+    let turn = next(&s);
+    let (tokens, cached, rows) = s.ask(&turn);
+    assert_eq!(tokens, cold(&turn));
+    assert_eq!((cached, rows), (9_000, 221));
+    assert_eq!(s.engine.stats().settled_tokens, 0);
+    let s = quiet(20);
+    let turn = next(&s);
+    settled(&s, 100);
+    let (tokens, cached, _) = s.ask(&turn);
+    assert_eq!((tokens, cached), (cold(&turn), 9_200));
+}
+
+/// A client stops the answer, or takes all of it, and sends the next turn without what the
+/// model thought: only what is new is read, for one user and for four at the same time.
+#[test]
+fn a_stopped_answer_leaves_its_prompt() {
+    for (users, held) in [(1, 1), (4, 4)] {
+        for n in [3_001usize, 15_003] {
+            for after_ms in [0, 60_000] {
+                let after = std::time::Duration::from_millis(after_ms);
+                let s = setup_quiet(users, held, Some(exact()), 0, 10_240, after);
+                let prompts: Vec<_> = (0..users).map(|u| text(500 + u as u64, n)).collect();
+                std::thread::scope(|scope| {
+                    for (u, prompt) in prompts.iter().enumerate() {
+                        let s = &s;
+                        scope.spawn(move || {
+                            if u % 4 == 2 {
+                                s.ask_for(prompt, 90);
+                            } else {
+                                s.stop_after(prompt, 5 + 30 * u);
+                            }
+                        });
+                    }
+                });
+                for (u, prompt) in prompts.iter().enumerate() {
+                    let next = [&prompt[..], &text(600 + u as u64, 30)].concat();
+                    let (tokens, cached, _) = s.ask(&next);
+                    assert_eq!(tokens, cold(&next), "{users} users, {n} tokens");
+                    assert_eq!(cached, (n - 1) / 4 * 4, "{users} users, user {u}");
+                }
+            }
+        }
+    }
+}
+
+/// The four next turns come at the same time, after longer chats of others: every one goes on
+/// from the end of its own prompt.
+#[test]
+fn next_turns_at_the_same_time_all_find_their_prompt() {
+    let after = std::time::Duration::from_secs(60);
+    for (n, others) in [(2_950usize, 6_000), (14_500, 6_000), (14_500, 500)] {
+        for order in 0..3u64 {
+            let s = setup_quiet(8, 4, Some(exact()), 0, 10_240, after);
+            let together = |prompts: &[Vec<u32>], stop: bool| -> Vec<(Vec<u32>, usize)> {
+                std::thread::scope(|scope| {
+                    let run = |(u, p): (usize, &Vec<u32>)| {
+                        let (s, p) = (&s, p.clone());
+                        scope.spawn(move || {
+                            if stop && u != 2 {
+                                s.stop_after(&p, 20 + u);
+                                return (Vec::new(), 0);
+                            }
+                            let (tokens, cached, _) = s.ask_for(&p, 24);
+                            (tokens, cached)
+                        })
+                    };
+                    let all: Vec<_> = prompts.iter().enumerate().map(run).collect();
+                    all.into_iter().map(|t| t.join().unwrap()).collect()
+                })
+            };
+            let many = |seed: u64, n: usize| -> Vec<Vec<u32>> {
+                (0..4)
+                    .map(|u| text(seed + 10 * order + u, n + 37 * u as usize))
+                    .collect()
+            };
+            together(&many(700, others), false);
+            let first = many(800, n);
+            together(&first, true);
+            let next: Vec<_> = (0u64..)
+                .zip(&first)
+                .map(|(u, p)| [&p[..], &text(900 + u, 20 + 7 * u as usize)].concat())
+                .collect();
+            for (u, (tokens, cached)) in together(&next, false).into_iter().enumerate() {
+                assert_eq!(tokens, cold(&next[u]));
+                assert_eq!(
+                    cached,
+                    (first[u].len() - 1) / 4 * 4,
+                    "{n} tokens after {others}, chat {u}: {:?}",
+                    s.engine.stats().checkpoints_dropped
+                );
+            }
+        }
+    }
+}
+
+/// A stopped answer comes back empty, so the next message is joined to the last one and the
+/// tokens at its end change: the turn goes on from just before them, wherever the end lies in
+/// a group of rows. Short chats that are fresh stay although longer ones are held.
+#[test]
+fn a_changed_end_costs_a_few_rows() {
+    let reuse = ExactReuse {
+        slack: 8,
+        ..exact()
+    };
+    let after = std::time::Duration::from_secs(60);
+    for n in 3_000..3_008usize {
+        let s = setup_quiet(4, 4, Some(reuse.clone()), 0, 10_240, after);
+        for u in 0..4 {
+            s.ask(&text(1000 + u, 7_000));
+        }
+        let prompts: Vec<_> = (0..4).map(|u| text(1010 + u, n)).collect();
+        for prompt in &prompts {
+            s.stop_after(prompt, 9);
+        }
+        for (u, prompt) in (0u64..).zip(&prompts) {
+            let next = [&prompt[..n - 2], &text(1020 + u, 25)].concat();
+            let (tokens, cached, _) = s.ask(&next);
+            assert_eq!(tokens, cold(&next));
+            assert_eq!(cached, (n - 1 - 8) / 4 * 4, "{n} tokens, chat {u}");
+        }
     }
 }

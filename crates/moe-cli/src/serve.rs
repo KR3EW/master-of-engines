@@ -44,6 +44,10 @@ pub struct Args {
     /// suffix K, M, G, T; 0: none). A later prompt takes them back without reading.
     #[arg(long, value_parser = model::parse_bytes, default_value = "0", requires = "hold")]
     park_bytes: u64,
+    /// With --hold: milliseconds without a request before a finished answer is read again as a
+    /// prompt, so that a later turn finds it read. A very large number: never.
+    #[arg(long, default_value_t = 300, requires = "hold")]
+    reread_after_ms: u64,
     /// Print the memory plan of the Vulkan backend for these settings (weights and the
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
     #[arg(long)]
@@ -239,6 +243,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         engine_config.max_active = backend.users.unwrap_or(1) as usize;
         engine_config.max_held = held as usize;
         engine_config.max_parked_bytes = args.park_bytes;
+        engine_config.settle_after = std::time::Duration::from_millis(args.reread_after_ms);
         engine_config.exact_reuse = Some(model::exact_reuse(&loaded));
         config.max_concurrent = engine_config.max_active;
     }

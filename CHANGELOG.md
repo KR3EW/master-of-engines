@@ -22,6 +22,15 @@
   the rest of the system. That allows 65536 tokens per user for up to four users and 49152 for
   eight.
 
+### Fixed
+
+- With `--hold` a chat goes on from the end of its last prompt also after the client stopped
+  the answer and sends it back empty, for several users at the same time. The chats that ended
+  last stay, however short they are.
+- With `--hold` a finished answer is read again only after 300 ms without a request
+  (`--reread-after-ms`). A turn that follows at once reads the answer and what is new together.
+- The log of a request named rates below zero, and the time per pass of another number of rows.
+
 ## 0.1.1
 
 **Read this before you update from 0.1.0:**

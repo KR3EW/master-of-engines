@@ -157,13 +157,15 @@ the number of tokens it holds divided by how many requests ago it was last used.
 is held, the conversation that ended last is not chosen while another can go. Nothing is dropped
 for being idle, and a conversation that is being read or written is never dropped.
 
-`moe serve --hold N` holds N finished conversations (1 to 4) and changes what is reused: an
+`moe serve --hold N` holds the last N finished or stopped conversations (1 to 4) and changes what is reused: an
 answer then has the tokens it would have after a cold read. A backend may round the rows of a
 prompt in groups and written tokens in another way, so a prompt continues only from checkpoints
 at whole groups inside what was read as a prompt: every 4096 tokens or more, after the first
 and the last message start, where two prompts parted, and at the end. The answer is read again
 as a prompt after it is out, while no request waits, so the next turn reads only what is new; a
-request that arrives meanwhile and does not continue it stops that. The next turn of a chat goes
+request that arrives meanwhile and does not continue it stops that. It begins
+after 300 ms without a request (`--reread-after-ms`), so that a turn that follows at once reads
+the answer and what is new in one piece. The next turn of a chat goes
 on in place. With `--users` prompts are read one after the other, and a prompt may continue
 from what the chat of another user has read, also while that one is written.
 

@@ -26,6 +26,10 @@ pub struct ExactReuse {
     pub parts: Vec<u32>,
     /// Smallest distance of the checkpoints in between.
     pub grid: usize,
+    /// How far before its end a prompt leaves its last checkpoint. A client that sends no
+    /// answer back for a stopped turn has its next message joined to the last one, which
+    /// changes the tokens at the very end.
+    pub slack: usize,
 }
 
 impl ExactReuse {
@@ -51,7 +55,7 @@ impl ExactReuse {
             .max(1)
             .next_multiple_of(step);
         let mut out = Vec::new();
-        for at in std::iter::once(target)
+        for at in std::iter::once(target.saturating_sub(self.slack))
             .chain(shared.iter().copied())
             .chain(first)
             .chain(last)
@@ -185,6 +189,7 @@ mod tests {
             native: true,
             parts: vec![3],
             grid: 100,
+            slack: 0,
         }
     }
 
