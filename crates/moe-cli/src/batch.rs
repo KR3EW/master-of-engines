@@ -613,6 +613,7 @@ fn one(
             cache_key: None,
             draft: None,
             pass_rule: None,
+            background: false,
         })
         .map_err(|e| e.to_string())?;
     let mut tokens = Vec::new();

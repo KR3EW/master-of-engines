@@ -72,6 +72,7 @@ A field with the value `null` counts as absent.
 | `return_progress` | With `stream: true`: prompt reading progress as SSE comment lines (`: prompt_progress processed=… total=… cached=…`) |
 | `draft` | `true` or `false`: compute draft rows for this request or not. `true` also drafts while more users write than the server is set to draft for, as far as the rows of a pass allow. Absent: the engine decides. The answer is the same either way |
 | `pass_rule` | `limits` or `count`: how the writing requests share the rows of a pass (see the device profile). It replaces the setting of the server only while every writing request asks for the same. The answer is the same either way |
+| `service_tier` | Only with `moe serve --background auto`, and only the value `"flex"`: nobody waits for this answer. See "Requests in the background". Everything else: accepted and ignored |
 | `return_token_ids` | `true` adds the ids of the generated tokens: `choices[0].token_ids` in every stream chunk (the tokens since the previous chunk; a chunk can carry none or several) and in the answer without a stream. Absent or `false`: no such field |
 | `continue_final_message` | The last message, an assistant message, is the start of the answer (same as `prefix: true` on that message) |
 
@@ -241,6 +242,29 @@ Without a device profile and without `--hold` reuse does not promise the tokens 
 Log probabilities (`logprobs`) describe the distribution of the model: the softmax of its logits at
 that position, before temperature, `top_p`, `top_k` and `min_p` are applied. They do not change
 with the sampling settings of the request.
+
+### Requests in the background
+
+A client may prepare something nobody waits for yet, for example the summary of a long chat, written
+ahead of time while its user goes on. With one user that request would hold the only
+place: the next question waits for its end, and after `MOE_QUEUE_TIMEOUT_S` (60 s) it is answered
+with 503.
+
+`moe serve --background auto` heeds `service_tier: "flex"`. Such a request takes no place of the
+others. While another request is there it stops: a writing one after the current pass, with its
+state kept; one whose prompt is read after the current submission, and it goes on from the last
+chunk. Then it runs on at full speed. Its tokens and those of the others are the same as without a
+pause. One request at a time runs in the background, the next one waits. While it is open
+one finished conversation less is held, so at least two are needed (`--hold 2`), and if memory runs
+short it is the first to end, with an error. While others take longer than ten seconds, it gets a
+pass of its own now and then, so that its client sees that it goes on. The default is `off`: the
+field is ignored, as every other `service_tier` always is.
+
+A client marks such a request itself, with one more field in the body:
+
+```json
+{ "service_tier": "flex" }
+```
 
 ## Messages
 

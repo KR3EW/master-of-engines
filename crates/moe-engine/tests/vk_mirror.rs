@@ -302,6 +302,7 @@ fn engine_drafts_on_the_device_equal_those_of_the_reference() {
                 cache_key: None,
                 draft: None,
                 pass_rule: None,
+                background: false,
             })
             .unwrap()
             .collect()
@@ -399,6 +400,7 @@ fn copied_chains_on_the_device_equal_plain_writing() {
                 cache_key: None,
                 draft: None,
                 pass_rule: None,
+                background: false,
             })
             .unwrap()
             .collect()
@@ -507,6 +509,7 @@ fn wide_copied_chains_on_the_device_equal_plain_writing() {
                         cache_key: None,
                         draft: None,
                         pass_rule: None,
+                        background: false,
                     })
                     .unwrap()
                     .collect()

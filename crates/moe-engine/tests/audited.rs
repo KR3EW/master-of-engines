@@ -103,6 +103,7 @@ fn a_client_that_does_not_read_holds_up_nobody() {
         prediction: Vec::new(),
         draft: None,
         pass_rule: None,
+        background: false,
     };
     let unread = moe_server::Engine::generate(&e, request(1, 3000)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);

@@ -119,6 +119,7 @@ impl moe_server::Engine for Engine {
             "max_rows_per_pass": config.max_rows_per_pass,
             "max_draft_rows": config.max_draft_rows,
             "pass_rule": config.pass_rule.name(),
+            "background": config.background,
             "conversations_per_pass": (config.conversations_per_pass != usize::MAX)
                 .then_some(config.conversations_per_pass),
             "draft_conversations": (config.draft_conversations != usize::MAX)
@@ -175,6 +176,7 @@ impl moe_server::Engine for Engine {
             cache_key: request.conversation,
             draft: request.draft,
             pass_rule: request.pass_rule.as_deref().and_then(PassRule::from_name),
+            background: request.background,
         };
         let (tx, stream) = EventStream::channel(capacity);
         self.submit(engine_request, Box::new(ServerSink(tx)))

@@ -56,6 +56,8 @@ struct Inner {
     log: LogSink,
     stats: Stats,
     slots: Arc<Semaphore>,
+    /// The slot of the one request in the background.
+    background: Arc<Semaphore>,
     queued: AtomicUsize,
     counter: AtomicU64,
     /// Starts and ends of chat requests, to tell whether a request ran alone.
@@ -114,6 +116,7 @@ impl Inner {
         self.config
             .max_concurrent
             .saturating_sub(self.slots.available_permits())
+            + (1 - self.background.available_permits().min(1))
     }
 }
 
@@ -139,6 +142,7 @@ impl Server {
                 log,
                 stats: Stats::default(),
                 slots,
+                background: Arc::new(Semaphore::new(1)),
                 queued: AtomicUsize::new(0),
                 counter: AtomicU64::new(0),
                 chat_events: AtomicU64::new(0),
@@ -226,6 +230,7 @@ impl Server {
             "auth": config.api_key.is_some(),
             "max_body_bytes": config.max_body_bytes,
             "max_concurrent": config.max_concurrent,
+            "background": config.background,
             "max_queue": config.max_queue,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
@@ -934,8 +939,13 @@ impl Drop for Queued<'_> {
     }
 }
 
-async fn acquire_slot(inner: &Inner) -> Result<OwnedSemaphorePermit, ApiError> {
-    if let Ok(permit) = Arc::clone(&inner.slots).try_acquire_owned() {
+async fn acquire_slot(inner: &Inner, background: bool) -> Result<OwnedSemaphorePermit, ApiError> {
+    let slots = if background {
+        &inner.background
+    } else {
+        &inner.slots
+    };
+    if let Ok(permit) = Arc::clone(slots).try_acquire_owned() {
         return Ok(permit);
     }
     let waiting = inner.queued.fetch_add(1, Ordering::SeqCst);
@@ -954,7 +964,7 @@ async fn acquire_slot(inner: &Inner) -> Result<OwnedSemaphorePermit, ApiError> {
             )
         });
     }
-    let wait = Arc::clone(&inner.slots).acquire_owned();
+    let wait = Arc::clone(slots).acquire_owned();
     match tokio::time::timeout(inner.config.queue_timeout, wait).await {
         Ok(Ok(permit)) => Ok(permit),
         _ => Err(ApiError {
@@ -1678,6 +1688,7 @@ async fn chat_inner(
     let (defaults, _) = resolve_defaults(inner, Some(&model.id));
     let mut params = raw.into_params(&ParseContext {
         capabilities: model.capabilities,
+        background: inner.config.background,
         reasoning_efforts: &efforts,
         default_reasoning_effort: default_effort.as_deref(),
         defaults: &defaults,
@@ -1729,7 +1740,7 @@ async fn chat_inner(
     }
 
     let waiting = Instant::now();
-    let permit = acquire_slot(inner).await?;
+    let permit = acquire_slot(inner, params.background).await?;
     log.queue = waiting.elapsed();
 
     let prediction = match &params.prediction {
@@ -1770,6 +1781,7 @@ async fn chat_inner(
             prediction,
             draft: params.draft,
             pass_rule: params.pass_rule.clone(),
+            background: params.background,
         })
         .map_err(engine_error)?;
 

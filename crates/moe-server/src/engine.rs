@@ -116,6 +116,10 @@ pub struct GenerateRequest {
     /// Request field `pass_rule` (`limits` or `count`): how the writing requests share the
     /// rows of a pass, if all of them ask for the same. It must not change the output.
     pub pass_rule: Option<String>,
+    /// Request field `service_tier: "flex"`, where the server is set to heed it
+    /// ([`crate::Config::background`]): nobody waits for this answer, so the engine lets every
+    /// other request go first. It must not change the output.
+    pub background: bool,
 }
 
 /// Log probability of a generated token and of its alternatives, in the

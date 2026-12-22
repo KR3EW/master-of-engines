@@ -49,6 +49,9 @@ pub struct Config {
     pub max_body_bytes: usize,
     /// Generations that run at the same time.
     pub max_concurrent: usize,
+    /// Heed `service_tier: "flex"`: such a request runs in the background, on a slot of its
+    /// own, and gives way to all others. Off: the field is accepted and ignored.
+    pub background: bool,
     /// Requests that may wait for a free slot.
     pub max_queue: usize,
     /// Longest wait for a free slot.
@@ -79,6 +82,7 @@ impl Default for Config {
             allow_unauthenticated: false,
             max_body_bytes: 16 * 1024 * 1024,
             max_concurrent: 1,
+            background: false,
             max_queue: 16,
             queue_timeout: Duration::from_secs(60),
             idle_timeout: None,

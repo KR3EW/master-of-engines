@@ -449,6 +449,27 @@ fn setup_quiet(
     Setup { engine, counters }
 }
 
+/// One user, reading in small chunks, and requests in the background that give way.
+fn setup_background(held: usize, chunk: usize) -> Setup {
+    let counters = Arc::new(Counters::default());
+    counters.slow.store(1, Relaxed);
+    let engine = Engine::start(
+        Rounding::new(counters.clone(), (held + 1).max(3), CAPACITY),
+        EngineConfig {
+            draft: Policy::Off,
+            prefill_chunk: chunk,
+            context_length: 49_152,
+            max_active: 1,
+            max_held: held,
+            exact_reuse: Some(exact()),
+            background: true,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    Setup { engine, counters }
+}
+
 impl Setup {
     /// The answer, the reused and the computed prompt tokens.
     fn ask(&self, prompt: &[u32]) -> (Vec<u32>, usize, u64) {
@@ -1211,4 +1232,73 @@ fn a_stop_in_the_thoughts_keeps_the_prompt() {
         lost.is_empty(),
         "(mode, prompt, users, tokens said, reused): {lost:?}"
     );
+}
+
+/// A client that condenses its history sends the same system text and tools, then something
+/// new. What came before the first message is not read again, however long the chat was.
+#[test]
+fn a_condensed_history_reuses_everything_before_the_first_message() {
+    let system = text(77, 3000);
+    for (held, parked) in [(1, 0), (3, 0), (1, 1 << 30)] {
+        let s = setup(held, Some(exact()), parked);
+        let mut prompt = chat(&system, 1, 700);
+        for n in 0..14 {
+            let (answer, _, _) = s.ask(&prompt);
+            prompt = turn(&prompt, &answer, 100 + n, 900);
+        }
+        s.ask(&prompt);
+        let condensed = chat(&system, 9000, 4000);
+        let (answer, cached, _) = s.ask(&condensed);
+        assert!(
+            cached + 8 >= system.len(),
+            "{held}, {parked}: reused {cached}"
+        );
+        assert_eq!(answer, cold(&condensed));
+    }
+}
+
+/// Questions beside a summary whose prompt is read in chunks, with few finished chats held:
+/// everybody gets the tokens of a cold read, and what the summary had read is not lost.
+#[test]
+fn a_summary_broken_off_while_read_goes_on_at_a_checkpoint() {
+    let mut stops = 0;
+    for (held, moments) in [(2, 1), (2, 4), (3, 6)] {
+        let chunk = 512;
+        let s = setup_background(held, chunk);
+        let long = chat(&text(500, 400), 501, 40_000);
+        let summary = s
+            .engine
+            .generate(Request {
+                seed: Some(5),
+                sampler: SamplerParams::greedy(),
+                background: true,
+                ..Request::new(long.clone(), 24)
+            })
+            .unwrap();
+        let mut asked = chat(&text(77, 300), 78, 200);
+        for n in 0..moments {
+            // Until it has read some more.
+            while let Some(Event::Prompt { processed, .. }) = summary.recv() {
+                if processed as usize > (n + 1) * 2 * chunk {
+                    break;
+                }
+            }
+            let (answer, _, _) = s.ask(&asked);
+            assert_eq!(answer, cold(&asked), "{held}, question {n}");
+            asked = turn(&asked, &answer, 90 + n as u64, 60);
+        }
+        let (answer, end) = summary.collect().unwrap();
+        assert_eq!(end.finish, Finish::Length);
+        assert_eq!(end.cached_tokens, 0);
+        assert_eq!(answer, cold(&long), "{held}");
+        stops += s.engine.stats().background_stops;
+        let rows = s.counters.prompt_rows.load(Relaxed);
+        let most = long.len() + moments * 4 * chunk + 2 * asked.len();
+        assert!(
+            (rows as usize) < most,
+            "{held}: {rows} rows read, {most} at most"
+        );
+        s.engine.shutdown();
+    }
+    assert!(stops >= 8, "hardly ever broken off: {stops}");
 }

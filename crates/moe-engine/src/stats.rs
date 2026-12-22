@@ -165,6 +165,8 @@ pub struct EngineStats {
     pub prefill_interleaved_passes: u64,
     /// Prefills ended before their prompt was in (the request was cancelled or failed).
     pub prefill_aborts: u64,
+    /// Times the prompt of a request in the background was broken off for another request.
+    pub background_stops: u64,
     /// Prefills running right now.
     pub prefills_running: u64,
     /// Requests that got a first token, and the sum, largest and most recent of their times
@@ -268,6 +270,7 @@ impl EngineStats {
             },
             "interleaved_write_passes": self.prefill_interleaved_passes,
             "aborted": self.prefill_aborts,
+            "background_stops": self.background_stops,
             "running": self.prefills_running,
         });
         let first_token = json!({

@@ -192,6 +192,8 @@ pub struct ChatParams {
     /// `pass_rule`: how the writing requests share the rows of a pass; absent: the engine
     /// decides
     pub pass_rule: Option<String>,
+    /// `service_tier: "flex"`, if the server heeds it: nobody waits for the answer
+    pub background: bool,
     /// Fields that were accepted without effect.
     pub ignored: Vec<String>,
     /// Changes the server made to the request, in words.
@@ -200,6 +202,8 @@ pub struct ChatParams {
 
 /// What parsing needs to know about the model and the server.
 pub struct ParseContext<'a> {
+    /// Whether `service_tier: "flex"` counts ([`crate::Config::background`]).
+    pub background: bool,
     /// Capabilities of the selected model.
     pub capabilities: Capabilities,
     /// Reasoning efforts the model accepts.
@@ -377,6 +381,12 @@ impl RawBody {
         let mut ignored = Vec::new();
         for name in names {
             self.check_name(name, &mut ignored)?;
+        }
+        // Any other tier, and any other type, changes nothing and stays in the list.
+        let background = context.background
+            && matches!(self.value("service_tier")?, Some(Value::String(tier)) if tier == "flex");
+        if background {
+            ignored.retain(|name| name != "service_tier");
         }
 
         let messages = self
@@ -777,6 +787,7 @@ impl RawBody {
                     _ => Err(expected("pass_rule", "\"limits\" or \"count\"", &value)),
                 })
                 .transpose()?,
+            background,
             ignored,
             adjusted,
         })

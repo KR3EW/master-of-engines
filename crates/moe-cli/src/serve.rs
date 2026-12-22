@@ -171,6 +171,12 @@ pub struct Args {
     /// half of that. 0: one submission of the prompt, then one pass.
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=2000))]
     read_pause_ms: Option<u32>,
+    /// What a request with `service_tier: "flex"` means: `off` (default): nothing, the field is
+    /// ignored. `auto`: nobody waits for its answer, for example the summary a client prepares
+    /// while its user goes on; it runs beside the others and gives way to them. The answers
+    /// are the same either way.
+    #[arg(long, default_value = "off", value_parser = ["off", "auto"])]
+    background: String,
     /// Set by the server for the process that prepares the file of `--head-screen`.
     #[arg(long, hide = true)]
     prepare_head_screen: bool,
@@ -415,6 +421,13 @@ pub fn run(args: &Args) -> Result<String, String> {
         },
     };
     engine_config.max_held_bytes = held_limit;
+    engine_config.background = args.background == "auto";
+    config.background = engine_config.background;
+    if engine_config.background && engine_config.max_held < 2 {
+        return Err(
+            "--background auto needs room for two finished conversations (--hold 2 or more)".into(),
+        );
+    }
     choose_sources(&mut engine_config, &args.draft_sources);
     log(&json!({"event": "memory", "max_held_bytes": held_limit, "source": held_source}));
     let model::Loaded {

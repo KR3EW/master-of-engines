@@ -193,6 +193,8 @@ struct Conversation {
     prompt_len: usize,
     stop: StopState,
     finish: Option<FinishReason>,
+    /// Gets no rows for now ([`Driver::set_paused`]).
+    paused: bool,
     /// Drafts for this conversation: always, never, or as the driver is set.
     draft: Option<bool>,
     /// Its place in the queue for a row: the ticket of its last one; 0: none yet.
@@ -351,6 +353,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             prompt_len: prompt.len(),
             stop,
             finish,
+            paused: false,
             draft: None,
             served: 0,
             turn: false,
@@ -375,6 +378,20 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         if let Some(i) = self.index_of(conversation) {
             self.conversations[i].draft = draft;
         }
+    }
+
+    /// Leaves a conversation out of the passes from the next one on, or takes it in again. Its
+    /// state, its drafts and what was learned about it stay; its tokens are the same either way.
+    pub fn set_paused(&mut self, conversation: ConversationId, paused: bool) {
+        if let Some(i) = self.index_of(conversation) {
+            self.conversations[i].paused = paused;
+        }
+    }
+
+    /// Whether a conversation is left out of the passes ([`Driver::set_paused`]).
+    pub fn is_paused(&self, conversation: ConversationId) -> bool {
+        self.index_of(conversation)
+            .is_some_and(|i| self.conversations[i].paused)
     }
 
     /// Changes how the rows of a pass are shared from the next pass on:
@@ -431,11 +448,11 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         Some(c.tokens.split_off(c.prompt_len))
     }
 
-    /// Number of running conversations.
+    /// Number of running conversations, without those that are paused.
     pub fn active(&self) -> usize {
         self.conversations
             .iter()
-            .filter(|c| c.finish.is_none())
+            .filter(|c| c.finish.is_none() && !c.paused)
             .count()
     }
 
@@ -497,7 +514,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             conversations
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.finish.is_none())
+                .filter(|(_, c)| c.finish.is_none() && !c.paused)
                 .map(|(i, _)| i),
         );
         if s.active.is_empty() {

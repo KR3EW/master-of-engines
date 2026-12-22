@@ -124,6 +124,14 @@ pub struct EngineConfig {
     ///
     /// [`LONG_PLACES`]: crate::LONG_PLACES
     pub long_answer_after: Duration,
+    /// Let requests in the background ([`Request::background`]) give way: one of them may be
+    /// open beside the others, and it is computed only while no other request is there. Off:
+    /// they are requests like any other. The tokens are the same either way. While it is open
+    /// one finished conversation less is held, so [`EngineConfig::max_held`] must be above one.
+    pub background: bool,
+    /// While others are computed for longer than this, the answer in the background gets a
+    /// pass of its own, so that its client sees that it goes on.
+    pub background_pass_after: Duration,
     /// Read one prompt at a time, in the order of arrival. For a backend whose fast prompt
     /// path holds one prompt: a second one would be read on the write path, slower and with
     /// other rounding. `false`: the prompt with the fewest tokens left goes first.
@@ -209,6 +217,8 @@ impl Default for EngineConfig {
             conversations_per_pass: usize::MAX,
             long_answer_after: Duration::ZERO,
             draft_conversations: usize::MAX,
+            background: false,
+            background_pass_after: Duration::from_secs(10),
             serial_prompts: false,
             read_pause: Duration::ZERO,
             read_pause_long: Duration::ZERO,
@@ -259,6 +269,9 @@ pub struct Request {
     /// request asks for the same; otherwise [`EngineConfig::pass_rule`]. The output is the
     /// same either way.
     pub pass_rule: Option<PassRule>,
+    /// Nobody waits for the answer: with [`EngineConfig::background`] it gives way to every
+    /// other request. The output is the same either way.
+    pub background: bool,
 }
 
 impl Request {
@@ -275,6 +288,7 @@ impl Request {
             cache_key: None,
             draft: None,
             pass_rule: None,
+            background: false,
         }
     }
 }
