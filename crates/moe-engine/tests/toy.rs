@@ -1707,6 +1707,8 @@ fn users_share_passes_and_keep_their_tokens() {
         draft_conversations: 1,
         serial_prompts: true,
         prefill_chunk: 16,
+        // The context would cut the request that has to last until it is dropped.
+        context_length: u32::MAX,
         ..EngineConfig::default()
     };
     let alone: Vec<Vec<u32>> = users
@@ -1730,10 +1732,10 @@ fn users_share_passes_and_keep_their_tokens() {
         };
         let shared = Engine::start(ToyBackend::new(VOCAB, 3), settings).unwrap();
         let gone = shared
-            // Long enough not to end by itself on a busy machine.
+            // Never ends by itself, however late this thread gets to drop it.
             .generate(request(
                 &prompt(99, 200),
-                50_000,
+                u32::MAX,
                 SamplerParams::greedy(),
                 1,
             ))
