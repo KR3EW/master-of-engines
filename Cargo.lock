@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "moe-bench"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "serde",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "moe-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "moe-core",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "moe-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "moe-format",
  "moe-sample",
@@ -527,11 +527,11 @@ dependencies = [
 
 [[package]]
 name = "moe-draft"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "moe-engine"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "moe-core",
  "moe-draft",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "moe-eval"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "moe-core",
  "moe-draft",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "moe-format"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "memmap2",
  "serde",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "moe-pack"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "memmap2",
  "moe-format",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "moe-ref"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "moe-core",
  "moe-format",
@@ -600,11 +600,11 @@ dependencies = [
 
 [[package]]
 name = "moe-sample"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "moe-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "futures-core",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "moe-tokenizer"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fancy-regex",
  "serde",
@@ -628,11 +628,11 @@ dependencies = [
 
 [[package]]
 name = "moe-twin"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "moe-vk"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ash",
  "moe-core",

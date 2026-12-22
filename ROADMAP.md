@@ -29,7 +29,7 @@ from producing more than one token per pass.
 | M4 | GPU backend, tier `exact` | matches the reference within tolerance | built; bit-equal to the kernel twins on macOS (MoltenVK) and on an AMD Radeon 8060S (RADV); with the published weights on the Radeon every discrete decision equals the scalar reference; no speed numbers published |
 | M5 | Tier `fast`: mixed-precision trunk with local cache and measured deviation, exact pre-sorted output head | deviation published, speed within the cost model | recipes, pack cache and the presorted head built; deviation on the real model not published yet |
 | M6 | Drafting: multi-token prediction with exact multi-row verification and state rollback, keyed sampling, cost gate, prompt lookup | faster than the fastest engine we can measure on the same device, same script, same night, compared on English tasks | built and tested on the tiny test models; no numbers from the device published |
-| M7 | OpenAI-compatible server, `moe-bench`, leaderboard page, release | **0.1.0** | server, `moe-bench` and the page built; no release |
+| M7 | OpenAI-compatible server, `moe-bench`, leaderboard page, release | **0.1.0** | server, `moe-bench` and the page built; released as 0.1.0 for one model and one device class |
 
 First model: Mistral 5 Nano. First device class: AMD Strix Halo, 128 GB.
 

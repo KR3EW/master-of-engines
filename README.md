@@ -2,10 +2,69 @@
 
 An inference engine built for one thing: running Mixture-of-Experts language models as fast as the hardware allows.
 
-> **Status: pre-alpha.** Work in progress. Version 0.1 has not been released yet, and there are **no published speed
-> numbers** for this engine yet. Read the [status](#status) before you rely on anything here.
+> **Status: 0.1.0, the first release.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
+> Strix Halo, 128 GB) for one user at a time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
-See the [Radeon 8060S guide](docs/device-profile.md) for running the HTTP server or a batch with the fast profile.
+## Install and run
+
+You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the Vulkan driver RADV of Mesa 26.3.2,
+about 74 GB of memory the GPU can use, and the published checkpoint
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (63 GB).
+
+Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.1.0` into one
+directory, then:
+
+```sh
+sha256sum --check SHA256SUMS
+chmod +x moe moe-bench
+tar -xf moe-kernel-cache-radeon-8060s-*.tar.xz
+CACHE="$PWD/moe-kernel-cache-radeon-8060s/kernel-cache"
+MODEL=/path/to/checkpoint
+
+./moe serve --model "$MODEL" --device-profile radeon-8060s --plan-only              # memory plan, nothing is loaded
+./moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --port 8080
+```
+
+Loading takes minutes. The server then answers OpenAI-compatible requests on `127.0.0.1`:
+
+```sh
+curl -sN http://127.0.0.1:8080/v1/chat/completions \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+At the default context of 24576 tokens the profile needs about 69.6 GB of GPU memory and keeps 4 GB free; at 65536
+tokens about 72.5 GB plus the same reserve. Details: [device profile](docs/device-profile.md),
+[server](docs/server.md).
+
+## Measurements
+
+**Not filled in yet.** Every cell marked *pending* waits for the acceptance run of 0.1.0; no number is implied.
+Measured over HTTP with `moe-bench` under the [methodology](docs/methodology.md).
+
+| | Value |
+|---|---|
+| Device | *pending* |
+| Power limit | about 90 W, *to be confirmed by the run* |
+| Program version | 0.1.0, commit *pending* |
+
+| Generation, tokens per second | English | German (additional series) |
+|---|---:|---:|
+| `decode-short` | *pending* | *pending* |
+| `decode-long` | *pending* | *pending* |
+| `agent-prose` | *pending* | *pending* |
+| `agent-code` | *pending* | *pending* |
+| `agent-extract` | *pending* | *pending* |
+| **Mean** | *pending* | *pending* |
+
+| Reading a prompt, tokens per second | `prefill-2k` | `prefill-8k` | `prefill-18k` |
+|---|---:|---:|---:|
+| English | *pending* | *pending* | *pending* |
+
+| Deviation from the reference, mean KL divergence in nats | German | English | Together |
+|---|---:|---:|---:|
+| Profile `radeon-8060s` | *pending* | *pending* | *pending* |
+
+What the deviation means and how it is measured: [accuracy](docs/accuracy.md).
 
 ## Goals
 
@@ -32,14 +91,8 @@ What exists, as source code in `crates/`:
 | Accuracy measurement | `moe-eval` | against the scalar reference on the tiny test models |
 | Benchmark tool | `moe-bench` | against its built-in toy server |
 
-What does not exist yet:
-
-- **No speed number of this engine is published**, and the [leaderboard](leaderboard/README.md) has no results. The
-  first numbers will appear there, measured with `moe-bench` under the [methodology](docs/methodology.md): English
-  tasks for the ranking, German as an additional series, always with the accuracy next to the speed.
-- No published deviation of the fast precision recipes on the real model; the numbers from the tiny test models say
-  nothing about it.
-- No release, no binaries.
+The [leaderboard](leaderboard/README.md) has no results yet. Its ranking uses English tasks, with German as an
+additional series and the accuracy next to the speed.
 
 Run the tests:
 
