@@ -31,7 +31,7 @@ body:
     attributes:
       label: MoE version or commit
       description: Output of `moe --version`, or the commit you built from.
-      placeholder: "0.1.0 or a commit hash"
+      placeholder: "0.1.1 or a commit hash"
     validations:
       required: true
   - type: input

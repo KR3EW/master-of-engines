@@ -2,7 +2,7 @@
 
 An inference engine built for one thing: running Mixture-of-Experts language models as fast as the hardware allows.
 
-> **Status: 0.1.0, the first release.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
+> **Status: 0.1.1, an early version.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one user at a time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
 ## Why MoE
@@ -44,11 +44,11 @@ shown, under the same rules for everyone.
 ## Install and run
 
 You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the Vulkan driver RADV of Mesa 26.3.2,
-about 74 GB of memory the GPU can use, and the published checkpoint
+about 75 GB of memory the GPU can use, and the published checkpoint
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (63 GB).
 
-Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.1.0` into one
-directory, then:
+Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.1.1` into one
+directory (the kernel cache of 0.1.0 does not fit), then:
 
 ```sh
 sha256sum --check SHA256SUMS
@@ -75,8 +75,10 @@ else on the machine. Details: [device profile](docs/device-profile.md),
 
 ## Measurements
 
+> **Placeholder:** the tables of speed below still show 0.1.0. The values of 0.1.1 follow after its measurement.
+
 Measured over HTTP with `moe-bench` under the [methodology](docs/methodology.md), one user, with exactly the files
-attached to the release.
+attached to the release 0.1.0.
 
 | | Value |
 |---|---|

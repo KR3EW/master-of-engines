@@ -211,7 +211,7 @@ Prompts of 411, 640, 1,024 and 2,048 tokens on the device of the profile.
 
 ### Both series
 
-**Which versions.** 0.1.0 and the current version use the same recipe. Their prompt kernels are the ones of series 2 or
+**Which versions.** 0.1.0 and 0.1.1 use the same recipe. Their prompt kernels are the ones of series 2 or
 gave the same bits on the full model in every prompt compared.
 
 **What the profile approximates.** The recipe `fast-v0` stores part of the weights in 4 to 8 bits; the routed experts keep

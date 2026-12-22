@@ -1,9 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
-> **Placeholder, to be replaced before the release:** speed and power of this version,
-> measured on the full model over HTTP. Until then nothing here says how much faster it is.
+**Read this before you update from 0.1.0:**
+
+- **The kernel cache of 0.1.0 does not fit.** `moe` 0.1.1 refuses it before it opens the GPU.
+  Download the archive attached to this release together with the program.
+- **New result files use format 0.4.** `moe-bench` asks for the power limit and the rounding
+  class in the manifest. Files of the formats 0.2 and 0.3 stay valid and are shown unranked.
+- **Defaults of the profile `radeon-8060s` changed:** prompts are read in chunks of up to 10240
+  tokens instead of 8192, which takes about 1 GB more memory at the default context, and on
+  an integrated GPU buffers come from system memory instead of the small fixed part.
+
+> **Placeholder:** speed and power of this version, measured on the full model over HTTP.
+> Until they are here, nothing says how much faster it is.
 
 ### Changed
 
@@ -13,15 +23,13 @@
 - Prompts with the profile: chunks of up to 10240 tokens instead of 8192, taller tiles for
   the dense products (`pdense_wide`), an attention that joins its weight sums with its
   products (`attn_merged`) and a preparation of the recurrent state in one pass
-  (`gdp_fold`). Each is a switch of the profile and keeps every output bit. The memory plan
-  grows by about 1 GB at the default context.
+  (`gdp_fold`). Each is a switch of the profile and keeps every output bit.
 - A folded write pass is rehearsed warm before it is judged, and one slow repeat alone asks
   for a complete new series instead of refusing the plan. The counted repeats keep their
   limit; the two warm passes before them have the limit of a plan in use (twice the time
   below 99 ms instead of three times).
 - The module list of the profile names the 509 modules the profile can ask for, instead of
-  1955 of which most had no recorded source. The kernel cache of 0.1.0 does not fit; use the
-  one attached to the release of this version.
+  1955 of which most had no recorded source.
 
 ### Added
 
