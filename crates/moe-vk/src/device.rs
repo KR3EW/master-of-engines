@@ -1700,6 +1700,13 @@ impl Gpu {
         vk_err(what)(code)
     }
 
+    /// The error of a run that stopped while submissions may be under way. Whatever the reason,
+    /// nobody knows when they end: the device counts as lost, and nothing it could use goes back.
+    fn unfinished(&mut self, what: &'static str, code: vk::Result) -> Error {
+        self.lost = true;
+        vk_err(what)(code)
+    }
+
     /// Changes the per-submission limits (seconds). The abort limit stays
     /// under the bound the device was opened with ([`AbortBound`]).
     pub fn set_limits(&mut self, budget_s: f64, abort_s: f64) {
@@ -1905,6 +1912,14 @@ impl Gpu {
 
     /// Destroys a buffer. Recorded sequences that use it become unusable.
     pub fn destroy_buffer(&mut self, b: BufferId) {
+        if self.lost {
+            // A wait ran out: the device may still use the buffer. Nobody else can any more,
+            // and the memory stays until the process ends.
+            if let Some(slot) = self.bufs.get_mut(b.0 as usize) {
+                *slot = None;
+            }
+            return;
+        }
         let stale: Vec<[BufferId; BINDINGS]> = self
             .sets
             .keys()
@@ -2751,7 +2766,12 @@ impl Gpu {
 
     /// Releases a recorded sequence.
     pub fn free_recorded(&mut self, rec: Recorded) {
-        // SAFETY: `run` always waits for completion, so nothing is pending.
+        if self.lost {
+            // The commands may still be running: they stay until the process ends.
+            return;
+        }
+        // SAFETY: `run` waits for completion, and after a wait that ran out the device is lost,
+        // so nothing is pending.
         unsafe {
             for f in rec.fences {
                 self.device.destroy_fence(f, None);
@@ -2838,7 +2858,9 @@ impl Gpu {
                 code: "the device was lost before".into(),
             });
         }
-        if let Some(walk) = &mut self.cache_walk {
+        if let Some(walk) = &mut self.cache_walk
+            && !crate::null_driver::takes_submissions()
+        {
             // No kernel runs on a device opened for a walk over a kernel cache.
             if !walk.begun {
                 return Err(Error::CacheWalk(format!(
@@ -2941,7 +2963,7 @@ impl Gpu {
                             return Err(self.device_err("queue submit", e));
                         }
                         if let Err(e) = self.device.wait_for_fences(&[*fence], true, wait_ns) {
-                            return Err(self.device_err("wait for fence", e));
+                            return Err(self.unfinished("wait for fence", e));
                         }
                         let secs = t.elapsed().as_secs_f64();
                         self.device
@@ -2963,16 +2985,20 @@ impl Gpu {
                     }
                 }
                 RunMode::Batched => {
-                    for (cb, fence) in rec.cbs.iter().zip(&rec.fences) {
+                    for (s, (cb, fence)) in rec.cbs.iter().zip(&rec.fences).enumerate() {
                         let cbs = [*cb];
                         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
                         if let Err(e) = self.device.queue_submit(self.queue, &si, *fence) {
+                            if s > 0 {
+                                // The ones before are under way.
+                                return Err(self.unfinished("queue submit", e));
+                            }
                             return Err(self.device_err("queue submit", e));
                         }
                     }
                     if !rec.fences.is_empty() {
                         if let Err(e) = self.device.wait_for_fences(&rec.fences, true, wait_ns) {
-                            return Err(self.device_err("wait for fences", e));
+                            return Err(self.unfinished("wait for fences", e));
                         }
                         self.device
                             .reset_fences(&rec.fences)

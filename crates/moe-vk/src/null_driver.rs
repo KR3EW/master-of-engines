@@ -4,9 +4,9 @@
 //! kernel, so it needs no device either: this driver answers the queries of
 //! [`Gpu::new`](crate::Gpu::new) like the device of a [`WalkIdentity`], hands
 //! out host memory that is never written, and accepts pipelines and command
-//! buffers without looking at them. It cannot run anything: there is no
-//! function to submit work, and a call of a function that is missing here ends
-//! the process with its name.
+//! buffers without looking at them. It cannot run anything. For tests it can
+//! take submissions and answer them as told ([`take_submissions`]). A call of a
+//! function that is missing here ends the process with its name.
 //!
 //! [`enable`] switches the whole process over. A process that did so opens
 //! devices for a walk only; [`Gpu::new`](crate::Gpu::new) refuses anything
@@ -21,6 +21,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static IDENTITY: OnceLock<WalkIdentity> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static ANSWER: AtomicU64 = AtomicU64::new(0);
+static UNDER_WAY: AtomicU64 = AtomicU64::new(0);
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// How submissions end when this driver takes them ([`take_submissions`]). For tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// The first wait finds the work done.
+    Done = 1,
+    /// Waits run out while the work goes on.
+    RunsOut = 2,
+    /// Work is refused for lack of memory while earlier work is under way.
+    Refused = 3,
+    /// The wait itself fails for lack of memory; the work goes on.
+    WaitFails = 4,
+}
+
+/// From now on [`Gpu::run`](crate::Gpu::run) hands its work to this driver, which computes
+/// nothing, instead of skipping it. For tests of what happens around a submission.
+pub fn take_submissions(answer: Answer) {
+    ANSWER.store(answer as u64, Ordering::SeqCst);
+}
+
+/// Whether submissions go to this driver.
+pub(crate) fn takes_submissions() -> bool {
+    enabled() && ANSWER.load(Ordering::SeqCst) != 0
+}
+
+/// Objects given back to this driver while work was under way: a real driver could still be
+/// using them.
+pub fn given_back_too_early() -> u64 {
+    GIVEN_BACK.load(Ordering::SeqCst)
+}
+
+fn give_back() {
+    if UNDER_WAY.load(Ordering::SeqCst) != 0 {
+        GIVEN_BACK.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 const EXTENSIONS: [&CStr; 4] = [
     c"VK_KHR_cooperative_matrix",
@@ -328,8 +367,33 @@ functions! {
         *out = NEXT.fetch_add(1, Ordering::Relaxed);
         vk::Result::SUCCESS
     }
-    destroy_object(_d: vk::Device, _object: u64, _host: Host) {}
-    destroy_top(_object: u64, _host: Host) {}
+    submit(_q: vk::Queue, n: u32, _s: *const c_void, _f: vk::Fence) -> vk::Result {
+        let refused = ANSWER.load(Ordering::SeqCst) == Answer::Refused as u64;
+        if refused && UNDER_WAY.load(Ordering::SeqCst) > 0 {
+            return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+        }
+        UNDER_WAY.fetch_add(u64::from(n), Ordering::SeqCst);
+        vk::Result::SUCCESS
+    }
+    wait_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence, _all: vk::Bool32, _ns: u64) -> vk::Result {
+        match ANSWER.load(Ordering::SeqCst) {
+            a if a == Answer::RunsOut as u64 => vk::Result::TIMEOUT,
+            a if a == Answer::WaitFails as u64 => vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            _ => {
+                UNDER_WAY.store(0, Ordering::SeqCst);
+                vk::Result::SUCCESS
+            }
+        }
+    }
+    reset_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence) -> vk::Result {
+        vk::Result::SUCCESS
+    }
+    destroy_object(_d: vk::Device, _object: u64, _host: Host) {
+        give_back();
+    }
+    destroy_top(_object: u64, _host: Host) {
+        give_back();
+    }
     create_pipelines(_d: vk::Device, _cache: vk::PipelineCache, n: u32, _ci: *const c_void, _host: Host, out: *mut vk::Pipeline) -> vk::Result {
         for i in 0..n as usize {
             *out.add(i) = handle();
@@ -365,6 +429,7 @@ functions! {
         vk::Result::SUCCESS
     }
     free(_d: vk::Device, m: vk::DeviceMemory, _host: Host) {
+        give_back();
         if m != vk::DeviceMemory::null() {
             let (p, layout) = *Box::from_raw(m.as_raw() as *mut (*mut u8, Layout));
             release(p, layout);
@@ -386,6 +451,7 @@ functions! {
         vk::Result::SUCCESS
     }
     free_sets(_d: vk::Device, _pool: vk::DescriptorPool, _n: u32, _sets: *const vk::DescriptorSet) -> vk::Result {
+        give_back();
         vk::Result::SUCCESS
     }
     update_sets(_d: vk::Device, _n: u32, _w: *const c_void, _m: u32, _c: *const c_void) {}
@@ -395,14 +461,18 @@ functions! {
         }
         vk::Result::SUCCESS
     }
-    free_commands(_d: vk::Device, _pool: vk::CommandPool, _n: u32, _c: *const vk::CommandBuffer) {}
+    free_commands(_d: vk::Device, _pool: vk::CommandPool, _n: u32, _c: *const vk::CommandBuffer) {
+        give_back();
+    }
     begin(_c: vk::CommandBuffer, _bi: *const c_void) -> vk::Result {
         vk::Result::SUCCESS
     }
     end(_c: vk::CommandBuffer) -> vk::Result {
         vk::Result::SUCCESS
     }
+    /// Waits without a limit: afterwards the work is done.
     idle(_d: vk::Device) -> vk::Result {
+        UNDER_WAY.store(0, Ordering::SeqCst);
         vk::Result::SUCCESS
     }
     bind_pipeline(_c: vk::CommandBuffer, _at: vk::PipelineBindPoint, _p: vk::Pipeline) {}
@@ -464,6 +534,9 @@ fn function(name: &CStr) -> vk::PFN_vkVoidFunction {
         b"vkCreateShaderModule" => create_object,
         b"vkDestroyShaderModule" => destroy_object,
         b"vkCreateFence" => create_object,
+        b"vkQueueSubmit" => submit,
+        b"vkWaitForFences" => wait_fences,
+        b"vkResetFences" => reset_fences,
         b"vkDestroyFence" => destroy_object,
         b"vkCreateQueryPool" => create_object,
         b"vkDestroyQueryPool" => destroy_object,
