@@ -36,6 +36,12 @@ impl Target {
         format!("{}/health", self.root())
     }
 
+    /// Address of the statistics route (not part of the OpenAI interface, optional).
+    #[must_use]
+    pub fn stats_url(&self) -> String {
+        format!("{}/v1/moe/stats", self.root())
+    }
+
     fn root(&self) -> &str {
         let trimmed = self.base_url.trim_end_matches('/');
         trimmed.strip_suffix("/v1").unwrap_or(trimmed)
@@ -125,6 +131,10 @@ pub struct StreamTiming {
     pub first_reasoning_s: Option<f64>,
     /// First content token (or tool call).
     pub first_content_s: Option<f64>,
+    /// Last chunk that carried reasoning text.
+    pub last_reasoning_s: Option<f64>,
+    /// Last chunk that carried content (or a tool call).
+    pub last_content_s: Option<f64>,
     /// Last chunk that carried generated text.
     pub last_token_s: Option<f64>,
     /// Chunk that carried the finish reason.
@@ -147,13 +157,34 @@ pub struct StreamTiming {
     pub token_ids: Vec<u64>,
 }
 
+/// Fewest tokens of a phase for which a rate is reported. Below that, a rate says more about
+/// how the endpoint groups its chunks than about its speed.
+pub const MIN_PHASE_TOKENS: u64 = 32;
+
+/// How the generated tokens divide into reasoning and answer, see [`StreamTiming::phases`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Phases {
+    /// Reasoning tokens.
+    pub reasoning_tokens: u64,
+    /// All other generated tokens.
+    pub answer_tokens: u64,
+    /// Rate from the first to the last reasoning token.
+    pub reasoning_tok_s: Option<f64>,
+    /// Rate from the first to the last token of the answer.
+    pub answer_tok_s: Option<f64>,
+}
+
 impl StreamTiming {
-    fn empty(outcome: Outcome, total_s: f64) -> Self {
+    /// A stream that ended this way before anything arrived.
+    #[must_use]
+    pub fn empty(outcome: Outcome, total_s: f64) -> Self {
         Self {
             outcome,
             headers_s: None,
             first_reasoning_s: None,
             first_content_s: None,
+            last_reasoning_s: None,
+            last_content_s: None,
             last_token_s: None,
             finish_s: None,
             total_s,
@@ -250,16 +281,66 @@ impl StreamTiming {
         (per_pass, accepted, pass_ms)
     }
 
-    /// Prompt tokens divided by the time to the first token. `None` without `usage`.
+    /// Reasoning and answer apart, if the endpoint reports how many tokens were reasoning.
+    /// The rate of a phase is its tokens after the first one divided by the time from its
+    /// first to its last token. The pause between the two phases belongs to neither. There
+    /// is no rate for a phase of fewer than [`MIN_PHASE_TOKENS`] tokens, and none at all if
+    /// reasoning went on after the answer had begun.
+    #[must_use]
+    pub fn phases(&self) -> Option<Phases> {
+        let usage = self.usage?;
+        let reasoning_tokens = usage.reasoning_tokens?;
+        let answer_tokens = usage.completion_tokens.checked_sub(reasoning_tokens)?;
+        let apart = match (self.last_reasoning_s, self.first_content_s) {
+            (Some(reasoning), Some(answer)) => reasoning <= answer,
+            _ => true,
+        };
+        let rate = |tokens: u64, first: Option<f64>, last: Option<f64>| {
+            let window = last? - first?;
+            #[allow(clippy::cast_precision_loss)]
+            (apart && tokens >= MIN_PHASE_TOKENS && window > 0.0)
+                .then(|| (tokens - 1) as f64 / window)
+        };
+        Some(Phases {
+            reasoning_tokens,
+            answer_tokens,
+            reasoning_tok_s: rate(
+                reasoning_tokens,
+                self.first_reasoning_s,
+                self.last_reasoning_s,
+            ),
+            answer_tok_s: rate(answer_tokens, self.first_content_s, self.last_content_s),
+        })
+    }
+
+    /// Prompt tokens the endpoint really read: all but the reused ones. `None` if it does not
+    /// say how many it reused.
+    #[must_use]
+    pub fn cold_prompt_tokens(&self) -> Option<u64> {
+        let usage = self.usage?;
+        Some(usage.prompt_tokens.saturating_sub(usage.cached_tokens?))
+    }
+
+    /// Cold reading rate: the prompt tokens that were really read, divided by the time to the
+    /// first token. Reused tokens never count. If the endpoint does not report reused tokens,
+    /// all prompt tokens count; the caller must then know that nothing could be reused.
     #[must_use]
     pub fn prefill_tok_s(&self) -> Option<f64> {
-        let usage = self.usage?;
+        let all = self.usage?.prompt_tokens;
+        self.per_ttft(self.cold_prompt_tokens().unwrap_or(all))
+    }
+
+    /// Effective reading rate: all prompt tokens, reused ones included, divided by the time to
+    /// the first token. It says how soon a prompt was ready, not how fast it was read.
+    #[must_use]
+    pub fn effective_prefill_tok_s(&self) -> Option<f64> {
+        self.per_ttft(self.usage?.prompt_tokens)
+    }
+
+    fn per_ttft(&self, tokens: u64) -> Option<f64> {
         let ttft = self.first_token_or_finish_s()?;
-        if usage.prompt_tokens == 0 || ttft <= 0.0 {
-            return None;
-        }
         #[allow(clippy::cast_precision_loss)]
-        Some(usage.prompt_tokens as f64 / ttft)
+        (tokens > 0 && ttft > 0.0).then(|| tokens as f64 / ttft)
     }
 
     /// True if the stream ended normally.
@@ -477,6 +558,7 @@ fn absorb_event(event: &Value, now: f64, timing: &mut StreamTiming) {
         .is_some_and(|calls| !calls.is_empty());
     if let Some(text) = reasoning {
         timing.first_reasoning_s.get_or_insert(now);
+        timing.last_reasoning_s = Some(now);
         timing.reasoning_chars += text.chars().count();
         timing.reasoning_text.push_str(text);
     }
@@ -486,6 +568,9 @@ fn absorb_event(event: &Value, now: f64, timing: &mut StreamTiming) {
     }
     if tool_call {
         timing.first_content_s.get_or_insert(now);
+    }
+    if content.is_some() || tool_call {
+        timing.last_content_s = Some(now);
     }
     if reasoning.is_some() || content.is_some() || tool_call {
         timing.last_token_s = Some(now);
@@ -517,37 +602,45 @@ const ACTIVITY_FIELDS: [&str; 8] = [
     "busy",
 ];
 
-/// Asks the health route whether the endpoint is busy with something else.
+/// The body of a successful GET request, sent with the key of the target if it has one.
+pub(crate) fn get_text(target: &Target, url: &str) -> Option<String> {
+    let mut request = agent(Duration::from_secs(5)).get(url);
+    if let Some(key) = &target.api_key {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    let mut response = request.call().ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    response.body_mut().read_to_string().ok()
+}
+
+/// Asks the health route whether the endpoint is busy with something else. The counters may
+/// stand at the top of the answer or in an object `requests`.
 #[must_use]
 pub fn health(target: &Target) -> Health {
-    let Ok(mut response) = agent(Duration::from_secs(5))
-        .get(target.health_url())
-        .call()
-    else {
-        return Health::Unknown;
-    };
-    if response.status().as_u16() != 200 {
-        return Health::Unknown;
-    }
-    let Ok(text) = response.body_mut().read_to_string() else {
+    let Some(text) = get_text(target, &target.health_url()) else {
         return Health::Unknown;
     };
     let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&text) else {
         return Health::UpNoActivityInfo;
     };
+    let nested = fields.get("requests").and_then(Value::as_object);
     let mut known = false;
     let mut busy = 0;
-    for name in ACTIVITY_FIELDS {
-        match fields.get(name) {
-            Some(Value::Number(count)) => {
-                known = true;
-                busy += count.as_u64().unwrap_or(0);
+    for group in [Some(&fields), nested].into_iter().flatten() {
+        for name in ACTIVITY_FIELDS {
+            match group.get(name) {
+                Some(Value::Number(count)) => {
+                    known = true;
+                    busy += count.as_u64().unwrap_or(0);
+                }
+                Some(Value::Bool(flag)) => {
+                    known = true;
+                    busy += u64::from(*flag);
+                }
+                _ => {}
             }
-            Some(Value::Bool(flag)) => {
-                known = true;
-                busy += u64::from(*flag);
-            }
-            _ => {}
         }
     }
     match (known, busy) {

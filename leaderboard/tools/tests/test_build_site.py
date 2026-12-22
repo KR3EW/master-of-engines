@@ -288,7 +288,7 @@ class Tables(SiteCase):
         self.assertIn("account-a", fast)
         self.assertIn("output hash over token ids", fast)
         # Tier and accuracy of the generating path stand next to the speed.
-        self.assertIn("9.8 tok/s 9.7 to 9.9, 5 runs fast KLD 0.0456 generating", fast)
+        self.assertIn("9.8 tok/s 9.7 to 9.9, 5 runs, spread 0.9 % fast KLD 0.0456 generating", fast)
         # What format 0.3 adds: drafting, marks, sampling preset, compute path, device profile.
         self.assertIn("1.90 tokens per pass", fast)
         self.assertIn("76.0 % accepted", fast)
@@ -414,6 +414,72 @@ class Languages(SiteCase):
         legacy_row = " ".join(page.row_text[legacy].split())
         self.assertIn("9.8 tok/s", legacy_row)
         self.assertIn("other engine", legacy_row)
+
+
+class Statements(SiteCase):
+    """What format 0.4 states next to a speed is on the page."""
+
+    def row(self, document):
+        added = self.add(document)
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        page = parse(page_text)
+        self.assertEqual(page.errors, [])
+        return " ".join(page.row_text[added].split())
+
+    def test_origin_phases_reading_and_users(self):
+        row = self.row(variant(examples.base_document, "account-a"))
+        self.assertIn("39.1 % draft head", row)  # 4000 of 10240
+        self.assertIn("5.9 % lookup", row)
+        self.assertIn("55.1 % without a draft", row)
+        self.assertIn("reasoning 9.2 tok/s", row)
+        self.assertIn("answer 10.1 tok/s", row)
+        self.assertIn("0.4 % reused", row)  # 10 of 2560 prompt tokens
+        self.assertIn("effective 100.6 tok/s", row)
+        self.assertIn("2 users", row)
+        self.assertIn("slowest 7.4", row)
+        self.assertIn("all writing 30.1 s", row)
+
+    def test_conditions(self):
+        row = self.row(variant(examples.base_document, "account-a"))
+        self.assertIn("power limit 120 W", row)
+        self.assertIn("rounding example-f16", row)
+        self.assertIn("context lookup on", row)
+        self.assertIn("parts of the model left out", row)
+        self.assertIn("spread", row)
+
+    def test_what_is_not_reported_is_named_and_not_zero(self):
+        row = self.row(variant(examples.not_measured_document, "account-a"))
+        self.assertIn("power limit unknown", row)
+        self.assertIn("context lookup not reported", row)
+        self.assertIn("reused tokens not reported", row)
+        self.assertNotIn("0.0 % lookup", row)
+
+    def test_a_mostly_copied_rate_is_marked_and_ranks_last(self):
+        def copied(document):
+            for item in document["scenarios"]:
+                if item["id"] == "decode-long":
+                    item["runs"] = [50.0, 50.1, 49.9, 50.0, 50.0]
+                    item["origin"] = examples.origin(10240, 1000, 8000)
+        fast = self.add(variant(examples.base_document, "account-a", engine_hash="a", mutate=copied))
+        slow = self.add(variant(examples.base_document, "account-b", engine_hash="b"))
+        _, _, page_text = self.build()
+        page = parse(page_text)
+        self.assertEqual(list(page.rows), [slow, fast])
+        self.assertIn("mostly copied", page.row_text[fast])
+        self.assertNotIn("mostly copied", page.row_text[slow])
+        # It does not set the best known value either.
+        self.assertNotIn("50.0", page.row_text[slow])
+
+    def test_format_0_3_files_are_shown_but_not_ranked(self):
+        legacy = self.add(variant(examples.legacy_format_0_3_document, "account-a", engine_hash="old"))
+        current = self.add(variant(examples.base_document, "account-b", engine_hash="new"))
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        page = parse(page_text)
+        self.assertEqual(page.rows[legacy], "format-0.3")
+        self.assertEqual(page.rows[current], "submitted")
+        self.assertIn("9.8 tok/s", page.row_text[legacy])
 
 
 class Bounds(SiteCase):
@@ -652,7 +718,7 @@ class Arguments(unittest.TestCase):
             self.assertIn(build_site.category_of(document, set()), build_site.CATEGORY_NAMES)
         document["submission"]["state"] = "withdrawn"
         self.assertIsNone(build_site.category_of(document, set()))
-        with open(os.path.join(TOOLS, "..", "schema", "result-0.3.schema.json"), encoding="utf-8") as handle:
+        with open(os.path.join(TOOLS, "..", "schema", "result-0.4.schema.json"), encoding="utf-8") as handle:
             schema_states = json.load(handle)["properties"]["submission"]["properties"]["state"]["enum"]
         self.assertEqual(sorted(schema_states), ["confirmed", "disputed", "reproduced-1", "submitted", "withdrawn"])
 

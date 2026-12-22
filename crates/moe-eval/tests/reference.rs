@@ -290,7 +290,7 @@ fn bundles_with_accepted_drafts_write_the_reference_text_exactly() {
     }
 }
 
-/// A leaderboard result file (schema 0.2) from one of the validator's own examples with the
+/// A leaderboard result file from one of the validator's own examples with the
 /// accuracy, tier and switches of a manifest.
 fn leaderboard_file(manifest: &AccuracyManifest, reference_id: &str) -> serde_json::Value {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -311,6 +311,15 @@ fn leaderboard_file(manifest: &AccuracyManifest, reference_id: &str) -> serde_js
     document["settings"]["tier"] = manifest.candidate.tier.clone().into();
     document["settings"]["approximations"] =
         serde_json::to_value(&manifest.candidate.approximations).expect("switches");
+    // The accuracy manifest does not know the kind of a switch; the submitter adds it. The
+    // recipes of these tests change number formats only.
+    for switch in document["settings"]["approximations"]
+        .as_array_mut()
+        .expect("list")
+    {
+        switch["kind"] = "number-format".into();
+    }
+    document["settings"]["computes_full_model"] = true.into();
     document["notes"] = "Accuracy measured on random tiny weights; not a speed result.".into();
     document["result_id"] = result_id(&document).into();
     document
@@ -339,6 +348,14 @@ fn result_id(d: &serde_json::Value) -> String {
     }
     parts.push(s(&d["determinism"]["kind"]));
     parts.push(s(&d["determinism"]["sequence_sha256"]));
+    parts.push(s(&d["settings"]["rounding_class"]));
+    parts.push(s(&d["settings"]["context_lookup"]));
+    let limit = &d["conditions"]["power_limit_w"];
+    parts.push(
+        limit
+            .as_str()
+            .map_or_else(|| limit.to_string(), str::to_owned),
+    );
     sha256_hex(parts.join("\n").as_bytes())[..12].to_string()
 }
 

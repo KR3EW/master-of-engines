@@ -52,6 +52,26 @@ pub struct ToyConfig {
     /// Report drafting counters in `usage.draft` as an engine that commits this many tokens
     /// per forward pass would (see [`toy_draft_counts`]). The timeline does not change.
     pub draft_tokens_per_pass: Option<u64>,
+    /// Say in `usage` how many prompt tokens were reused.
+    pub with_cached_count: bool,
+    /// Offer `GET /v1/moe/stats` with running totals that assign the tokens of every answer to
+    /// draft sources in these shares.
+    pub engine_counters: Option<ToyOrigin>,
+    /// Say in the health answer whether context lookup is on (`engine.lookup`).
+    pub lookup: Option<bool>,
+    /// Put the activity counter of the health answer into an object `requests`.
+    pub nested_health: bool,
+}
+
+/// How the toy server claims to have produced its tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToyOrigin {
+    /// Percent of every answer accepted from the draft head.
+    pub mtp_pct: u64,
+    /// Percent of every answer accepted from context lookup.
+    pub lookup_pct: u64,
+    /// Tokens of somebody else that show up in the totals with every answer.
+    pub foreign_tokens: u64,
 }
 
 /// The drafting counters the toy server reports for `completion` tokens at `per_pass`
@@ -83,6 +103,10 @@ impl Default for ToyConfig {
             health: true,
             foreign_in_flight: 0,
             draft_tokens_per_pass: None,
+            with_cached_count: true,
+            engine_counters: None,
+            lookup: None,
+            nested_health: false,
         }
     }
 }
@@ -104,6 +128,9 @@ pub struct ToyStats {
     /// first and to the last token as sent. The yardstick for the measurement tests, because
     /// a sleeping thread can wake up late.
     pub timelines: Mutex<Vec<(f64, f64)>>,
+    /// Running totals: generated tokens, of those from the draft head, of those from lookup
+    /// (see [`ToyConfig::engine_counters`]).
+    pub origin: Mutex<(u64, u64, u64)>,
 }
 
 /// A running toy server. It stops when dropped.
@@ -255,11 +282,24 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
 
     if method == "GET" && path == "/health" && config.health {
         let in_flight = stats.in_flight.load(Ordering::Relaxed) + config.foreign_in_flight;
-        return respond(
-            &mut stream,
-            "200 OK",
-            &json!({"status": "ok", "in_flight": in_flight}).to_string(),
-        );
+        let mut answer = json!({"status": "ok"});
+        if config.nested_health {
+            answer["requests"] = json!({"active": in_flight, "queued": 0});
+        } else {
+            answer["in_flight"] = json!(in_flight);
+        }
+        if let Some(lookup) = config.lookup {
+            answer["engine"] = json!({"lookup": lookup});
+        }
+        return respond(&mut stream, "200 OK", &answer.to_string());
+    }
+    if method == "GET" && path == "/v1/moe/stats" && config.engine_counters.is_some() {
+        let (tokens, mtp, lookup) = stats.origin.lock().map_or((0, 0, 0), |totals| *totals);
+        let answer = json!({"engine": {"completion_tokens": tokens, "draft_sources": [
+            {"name": "model", "accepted_tokens": mtp},
+            {"name": "lookup", "accepted_tokens": lookup},
+        ]}});
+        return respond(&mut stream, "200 OK", &answer.to_string());
     }
     if method != "POST" || !path.ends_with("/chat/completions") {
         return respond(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
@@ -387,6 +427,12 @@ fn stream_tokens(
         }
         send_event(stream, &payload)?;
     }
+    // Before the end of the stream: whoever sees the end also sees it in the totals.
+    if let (Some(origin), Ok(mut totals)) = (config.engine_counters, shared.stats.origin.lock()) {
+        totals.0 += completion_tokens + origin.foreign_tokens;
+        totals.1 += completion_tokens * origin.mtp_pct / 100;
+        totals.2 += completion_tokens * origin.lookup_pct / 100;
+    }
     if let Ok(mut timelines) = shared.stats.timelines.lock() {
         timelines.push((sent_first, sent_last));
     }
@@ -402,12 +448,14 @@ fn stream_tokens(
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-                "prompt_tokens_details": {"cached_tokens": cached_tokens},
                 "completion_tokens_details": {
                     "reasoning_tokens": config.reasoning_tokens.min(completion_tokens)
                 },
             },
         });
+        if config.with_cached_count {
+            usage["usage"]["prompt_tokens_details"] = json!({"cached_tokens": cached_tokens});
+        }
         if let Some(per_pass) = config.draft_tokens_per_pass {
             let (passes, proposed, accepted) = toy_draft_counts(completion_tokens, per_pass);
             usage["usage"]["draft"] = json!({

@@ -7,9 +7,10 @@ Benchmark results for MoE and for other engines, as plain JSON files in this rep
 > `crates/moe-bench`), which exists in a first implementation; no result has been submitted yet. All tolerances
 > and thresholds below are starting values and have not been calibrated with real runs.
 >
-> **Format 0.3 is the current format.** Files of format 0.2 stay valid and are shown, unranked, because they do not
-> record the language of the tasks; new submissions must use 0.3. Files of format 0.1 are no longer accepted. What
-> changed is listed under [Format 0.3](#format-03) and [Format 0.2](#format-02).
+> **Format 0.4 is the current format.** Files of the formats 0.3 and 0.2 stay valid and are shown, unranked: 0.3 does
+> not state where the tokens came from and under which conditions the session ran, 0.2 does not record the language of
+> the tasks. New submissions must use 0.4. Files of format 0.1 are no longer accepted. What changed is listed under
+> [Format 0.4](#format-04), [Format 0.3](#format-03) and [Format 0.2](#format-02).
 
 How the numbers are measured is described in [docs/methodology.md](../docs/methodology.md). What the benchmark tool
 records about a machine, and what it never records, is in [docs/bench-privacy.md](../docs/bench-privacy.md).
@@ -36,8 +37,8 @@ an honest one. The only protection that holds is independent repetition. Therefo
 
 | Path | Content |
 |---|---|
-| `schema/result-0.3.schema.json` | The file format (JSON Schema 2020-12). Unknown fields are rejected. |
-| `schema/result-0.2.schema.json` | The previous format. Files in it stay valid and are shown unranked; new submissions use 0.3. |
+| `schema/result-0.4.schema.json` | The file format (JSON Schema 2020-12). Unknown fields are rejected. |
+| `schema/result-0.3.schema.json`, `schema/result-0.2.schema.json` | The previous formats. Files in them stay valid and are shown unranked; new submissions use 0.4. |
 | `schema/result-0.1.schema.json` | The retired first format, kept for reference. Files in it are refused. |
 | `schema/model-card-0.1.schema.json`, `schema/device-profile-0.1.schema.json` | Model card and device profile, see [docs/formats/](../docs/formats/). |
 | `models/` | Model cards, one per model: `models/<model>.json`. The page takes the bytes per token for the bandwidth bound from here. |
@@ -79,6 +80,10 @@ an honest one. The only protection that holds is independent repetition. Therefo
 - The parts of the format fit together: measured accuracy has its reference and both paths, accuracy that is not
   measured carries no values; the list of approximation switches is empty exactly for the tier `exact`; a
   determinism hash over token ids comes with the ids, one over text without them.
+- What stands next to a speed adds up: the origins of the tokens to the generated tokens, reasoning and answer to the
+  same number, read and reused prompt tokens to the prompt. A cold reading scenario reused at most 5 % of its prompt,
+  no token came from lookup if lookup is stated as off, users that hardly wrote at the same time are marked, and
+  `settings.computes_full_model` agrees with the kinds of the approximation switches.
 - No string looks like private data: private network addresses, home-directory or system paths, local host names, MAC
   addresses, mail addresses, URLs, invisible characters.
 - For a new submission: the format is the current one, the state is `submitted`, `submission.github` is the account
@@ -105,15 +110,47 @@ So that every implementation computes the same values, the derived fields are de
   `moe-result`, `schema_version`, `created_utc`, `submission.github` in lower case, `challenge.value`, `engine.name`,
   `engine.version`, `engine.binary_sha256`, the `sha256` of every model file in the listed order,
   `hardware.class_id`, `settings.tier`, one value `name=value` for every entry of `settings.approximations` in the
-  listed order, `determinism.kind`, `determinism.sequence_sha256`.
+  listed order, `determinism.kind`, `determinism.sequence_sha256`. From format 0.4 also `settings.rounding_class`,
+  `settings.context_lookup` and `conditions.power_limit_w` (a decimal number, or `unknown`), because sessions that
+  differ only in these can produce the same output.
 
   The identifier names the file and detects duplicates. It is not a signature and does not protect the measurements.
 - `median`, `min`, `max`: of the raw `runs`. `cv_pct`: sample standard deviation (n − 1) divided by the mean, times 100.
   Reported values may be rounded; the validator accepts a deviation of 0.1 % or 0.001, whichever is larger.
 
+## Format 0.4
+
+Format 0.4 replaces 0.3 for new submissions. It states next to every speed what the speed is made of. What an endpoint
+does not report is written as `not-reported`, never as zero. Definitions are in
+[docs/methodology.md](../docs/methodology.md); the changes:
+
+| Field | Mandatory | Content |
+|---|---|---|
+| `scenarios[].origin` | on `decode-*` and `parallel-*-total` | generated tokens, and of those `mtp` (draft head), `lookup` (copied from the context) and `normal`, summed over the counted runs; or `not-reported` |
+| `scenarios[].writing` | on `decode-*` | tokens and rate of `reasoning` and of `answer`; or `not-reported` |
+| `scenarios[].reading` | on `prefill-*` | `prompt`, `cold` and `reused` tokens and `effective_tok_s`; or `not-reported`. The value of the scenario counts cold tokens only. |
+| `scenarios[].users` | on `parallel-*-total` | number of users, and per run the seconds in which all of them wrote |
+| `scenarios[].id` | | new: `parallel-2-*` and `parallel-8-*`; `parallel-*-writing` (sum while anybody wrote) and `parallel-*-slowest` |
+| `scenarios[].marks` | | new: `short-window`, `not-simultaneous` |
+| `conditions.power_limit_w` | yes | whole watts, or `unknown` (then never `confirmed`) |
+| `settings.rounding_class` | yes | the name the engine gives to its arithmetic, or `unknown` |
+| `settings.context_lookup` | yes | `on`, `off` or `not-reported` |
+| `settings.computes_full_model` | yes | `false` if experts or layers are left out anywhere, `true` if not, or `unknown` |
+| `settings.approximations[].kind` | yes | `number-format`, `skipped-experts`, `skipped-layers`, `output-head`, `other` or `unknown` |
+| `scenarios` | | at most 128 |
+
+```json
+{"id": "decode-long", "language": "en", "unit": "tok/s", "sampling_preset": "greedy", "warmup_runs": 1,
+ "runs": [9.8, 9.9, 9.7, 9.9, 9.8], "median": 9.8, "min": 9.7, "max": 9.9, "cv_pct": 0.852,
+ "origin": {"generated": 10240, "mtp": 4000, "lookup": 600, "normal": 5640},
+ "writing": {"reasoning": {"tokens": 3000, "tok_s": 9.2}, "answer": {"tokens": 7240, "tok_s": 10.1}}}
+```
+
+The numbers above are synthetic, like every example file.
+
 ## Format 0.3
 
-Format 0.3 replaces 0.2 for new submissions. Files of format 0.2 stay valid, are shown in a table of their own and are
+Format 0.3 replaced 0.2. Files of format 0.2 stay valid, are shown in a table of their own and are
 not ranked, because they do not say in which language their tasks were written. The changes:
 
 | Field | 0.2 | 0.3 |
@@ -207,6 +244,7 @@ A reproduction is an ordinary submission. It counts for an earlier result if bot
 - the same engine and exact engine version,
 - the same backend and the same tier (`exact` or `fast`),
 - the same list of approximation switches (`settings.approximations`),
+- the same rounding class, the same setting of the context lookup and the same power limit,
 - the same configuration class (default settings or tuned),
 - the same suite version.
 
@@ -231,7 +269,7 @@ The median of each scenario is compared with the median of the medians of the gr
 
 | Quantity | Tolerance |
 |---|---|
-| `decode-*`, `prefill-*`, `parallel-*-total`, `parallel-*-stream` | ± 5 % |
+| `decode-*`, `prefill-*`, `parallel-*-total`, `parallel-*-writing`, `parallel-*-stream`, `parallel-*-slowest` | ± 5 % |
 | `ttft-chat`, `parallel-*-ttft-p95`, `start-*` | ± 10 % |
 | `memory-peak-*` | ± 5 % |
 | accuracy, on each of the two paths | mean KL divergence ± 0.0005 absolute, top-1 agreement ± 0.2 percentage points |
@@ -282,18 +320,20 @@ Questions about the method itself (scenarios, tolerances, new hardware classes) 
 and dark. It validates every result file with `validate.py` and every model card with `validate_formats.py` first and
 writes nothing if one is invalid. Per model and hardware class it lists the result files by state (`confirmed`,
 `reproduced-1`, `submitted`), with separate tables for single devices, for results without measured accuracy, for
-files of format 0.2 and for disputed results. Withdrawn results are counted, not shown.
+files of the formats 0.3 and 0.2 and for disputed results. Withdrawn results are counted, not shown.
 
 Every row is one result file. The order and every speed column come from the English series. Next to the long
 generation rate stand three numbers: the bandwidth bound of the device (measured read bandwidth divided by the bytes
 of weights read per token, from the file's device profile and the model card; the formula is in
 [docs/methodology.md](../docs/methodology.md)), the best known value of the same model, hardware class and tier, and
 the value of the row, with its tier and the accuracy of the generating path in the same cell. Each row also shows
-the approximation switches, the accuracy on both paths, the drafting statistics if reported, and the series in other
-languages in a collapsed section with their difference to English.
+the approximation switches, the accuracy on both paths, the origin of the tokens, the rates while reasoning and while
+answering, the share of reused prompt tokens, several users, the power limit, the drafting statistics if reported, and
+the series in other languages in a collapsed section with their difference to English. A rate that was mostly copied
+from the context is marked, comes last and never counts as the best known value.
 
 Not built yet: one line per result group with the median of the medians and the range, the "outdated" category
-(there is only one suite version so far), and the ratio to a comparison engine for single devices. The state shown
+(files of suite 0.1 are in formats that are not ranked anyway), and the ratio to a comparison engine for single devices. The state shown
 is the one stored in the file; the page does not recompute it.
 
 ```sh

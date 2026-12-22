@@ -11,8 +11,8 @@ What it does:
    The model cards under leaderboard/models/ are validated too (validate_formats.py).
 2. Sorts the results into tables per model and hardware class:
    confirmed, reproduced once, submitted; separately: single devices, results without
-   measured accuracy, files of format 0.2 (task language not recorded), disputed
-   results. Withdrawn results are counted, not shown.
+   measured accuracy, files of format 0.3 (conditions not fully stated) and 0.2 (task
+   language not recorded), disputed results. Withdrawn results are counted, not shown.
 3. Writes one page, <out>/index.html: plain HTML and CSS, no JavaScript, no external
    resources, light and dark by the reader's system setting.
 
@@ -86,6 +86,12 @@ CATEGORIES = (
         "These files say how fast, but not how far the output is from the reference. The speed may have "
         "been bought with any approximation. They can never be confirmed and are not ranked against the "
         "tables above.",
+    ),
+    (
+        "format-0.3",
+        "Format 0.3: conditions not fully stated",
+        "Files of the older format 0.3 stay valid, but they do not say where the tokens came from, how many "
+        "prompt tokens were reused, or under which power limit the session ran. They are shown and not ranked.",
     ),
     (
         "format-0.2",
@@ -185,8 +191,8 @@ def category_of(document, single_classes):
         return None
     if state == "disputed":
         return "disputed"
-    if document["schema_version"] == "0.2":
-        return "format-0.2"
+    if document["schema_version"] in validate.FORMATS_WITHOUT_CONDITIONS:
+        return "format-%s" % document["schema_version"]
     if document["accuracy"]["status"] != "measured":
         return "not-measured"
     if document["hardware"]["class_id"] in single_classes:
@@ -231,10 +237,12 @@ def higher_is_better(unit):
 
 
 def sort_key(document):
-    """Fastest English long generation first; ties in a stable, content-defined order."""
+    """Fastest English long generation first; ties in a stable, content-defined order. A rate
+    that was mostly copied from the context is no generation rate: it comes last."""
     scenario = scenario_of(document, RANK_SCENARIO[0])
     median = scenario["median"] if scenario else 0.0
-    return (-float(median), document["engine"]["name"], document["result_id"])
+    copied = scenario is not None and validate.mostly_copied(scenario)
+    return (copied, -float(median), document["engine"]["name"], document["result_id"])
 
 
 def best_known(documents_with_category):
@@ -245,7 +253,7 @@ def best_known(documents_with_category):
         if category not in RANKED_CATEGORIES:
             continue
         for scenario in document["scenarios"]:
-            if language_of(scenario) != RANKED_LANGUAGE:
+            if language_of(scenario) != RANKED_LANGUAGE or validate.mostly_copied(scenario):
                 continue
             key = (document["model"]["name"], document["hardware"]["class_id"], document["settings"]["tier"],
                    scenario["id"])
@@ -376,10 +384,89 @@ def digits_for(unit):
     return 0 if unit == "ms" else 1
 
 
+def runs_text(scenario, digits):
+    """Range, number of counted runs and spread of a value."""
+    return "%s to %s, %d runs, spread %s %%" % (
+        esc(number(scenario["min"], digits)),
+        esc(number(scenario["max"], digits)),
+        len(scenario["runs"]),
+        esc(number(scenario["cv_pct"], 1)),
+    )
+
+
+def share(part, whole):
+    return "%s %%" % number(100.0 * part / whole if whole else 0.0, 1)
+
+
+def reading_text(reading):
+    if reading == validate.NOT_REPORTED:
+        return ["reused tokens not reported"]
+    return [
+        "%s reused" % share(reading["reused"], reading["prompt"]),
+        "effective %s tok/s" % number(reading["effective_tok_s"], 1),
+    ]
+
+
+def origin_cell(document):
+    """Where the tokens of the long generation came from, and the rates of its two phases."""
+    scenario = series_of(document, RANK_SCENARIO[0])
+    if scenario is None or "origin" not in scenario:
+        return '<td class="muted">not reported</td>'
+    origin, writing = scenario["origin"], scenario["writing"]
+    if origin == validate.NOT_REPORTED:
+        lines = ["origin not reported"]
+    else:
+        lines = [
+            "%s without a draft" % share(origin["normal"], origin["generated"]),
+            "%s draft head" % share(origin["mtp"], origin["generated"]),
+            "%s lookup" % share(origin["lookup"], origin["generated"]),
+        ]
+    if writing == validate.NOT_REPORTED:
+        lines.append("<small>reasoning and answer not reported</small>")
+    else:
+        for phase in ("reasoning", "answer"):
+            rate = writing[phase].get("tok_s")
+            lines.append("<small>%s %s</small>" % (
+                phase, "%s tok/s" % esc(number(rate, 1)) if rate is not None else "no rate"))
+    return '<td class="nw">%s</td>' % "<br>".join(lines)
+
+
+def users_cell(document):
+    """Several users: the sums, the median and the slowest user, and how long all wrote together."""
+    lines = []
+    for total, users in validate.USERS_BY_SCENARIO.items():
+        scenario = scenario_of(document, total)
+        if scenario is None:
+            continue
+        prefix = total[: -len("total")]
+        parts = ["sum %s" % number(scenario["median"], 1)]
+        for suffix, label in (("writing", "writing only"), ("stream", "median user"), ("slowest", "slowest")):
+            other = scenario_of(document, prefix + suffix)
+            if other is not None:
+                parts.append("%s %s" % (label, number(other["median"], 1)))
+        if "users" in scenario:
+            window = validate.statistics.median(scenario["users"]["all_writing_s"])
+            parts.append("all writing %s s" % number(window, 1))
+        text = "<li>%d users: %s tok/s" % (users, esc(", ".join(parts[:4])))
+        text += "".join("<small>%s</small>" % esc(part) for part in parts[4:])
+        if "not-simultaneous" in scenario.get("marks", []):
+            text += '<small><span class="tag warn">not at the same time</span></small>'
+        lines.append(text + "</li>")
+    if not lines:
+        return '<td class="muted">not run</td>'
+    return '<td><ul class="switches">%s</ul></td>' % "".join(lines)
+
+
 def marks_text(scenario):
     small = []
     if "token-not-visible" in scenario.get("marks", []):
         small.append('<small><span class="tag">token not visible</span></small>')
+    if "short-window" in scenario.get("marks", []):
+        small.append('<small><span class="tag warn">under one second</span></small>')
+    if validate.mostly_copied(scenario):
+        small.append('<small><span class="tag warn">mostly copied</span></small>')
+    if "reading" in scenario:
+        small.extend("<small>%s</small>" % text for text in reading_text(scenario["reading"]))
     if "sampling_preset" in scenario:
         small.append("<small>sampling %s</small>" % esc(scenario["sampling_preset"]))
     return "".join(small)
@@ -392,8 +479,7 @@ def speed_cell(document, name, best=None):
     digits = digits_for(scenario["unit"])
     parts = [
         '<td class="num">%s %s' % (esc(number(scenario["median"], digits)), esc(scenario["unit"])),
-        "<small>%s to %s, %d runs</small>"
-        % (esc(number(scenario["min"], digits)), esc(number(scenario["max"], digits)), len(scenario["runs"])),
+        "<small>%s</small>" % runs_text(scenario, digits),
     ]
     if scenario["cv_pct"] > validate.NOISY_CV_PCT:
         parts.append('<small><span class="tag warn">noisy</span></small>')
@@ -453,8 +539,7 @@ def entry_cell(document, name):
     digits = digits_for(scenario["unit"])
     parts = [
         '<td class="num"><strong>%s %s</strong>' % (esc(number(scenario["median"], digits)), esc(scenario["unit"])),
-        "<small>%s to %s, %d runs</small>"
-        % (esc(number(scenario["min"], digits)), esc(number(scenario["max"], digits)), len(scenario["runs"])),
+        "<small>%s</small>" % runs_text(scenario, digits),
         "<small>%s %s</small>" % (tag, quality),
     ]
     if scenario["cv_pct"] > validate.NOISY_CV_PCT:
@@ -529,8 +614,12 @@ def switches_cell(document):
     if not switches:
         return '<td class="muted">none</td>'
     items = "".join(
-        "<li><code>%s</code>: %s</li>" % (esc(item["name"]), esc(item["value"])) for item in switches
+        "<li><code>%s</code>: %s%s</li>" % (
+            esc(item["name"]), esc(item["value"]), " <small>%s</small>" % esc(item["kind"]) if "kind" in item else "")
+        for item in switches
     )
+    if document["settings"].get("computes_full_model") is False:
+        items += '<li><span class="tag warn">parts of the model left out</span></li>'
     return '<td><ul class="switches">%s</ul></td>' % items
 
 
@@ -561,10 +650,15 @@ def settings_cell(document):
         "%d threads" % settings["threads"],
         "tuned" if settings["tuned"] else "default settings",
     ]
+    if "context_lookup" in settings:
+        limit = document["conditions"]["power_limit_w"]
+        lines.append("power limit %s" % ("unknown" if limit == "unknown" else "%d W" % limit))
+        lines.append("context lookup %s" % esc(settings["context_lookup"].replace("-", " ")))
+        lines.append("rounding %s" % esc(settings["rounding_class"]))
     profile = document.get("device_profile")
     if profile is not None:
         lines.append("<small>read %s GB/s measured</small>" % esc(number(profile["memory_read_gb_s"], 1)))
-        if "power_limit_w" in profile:
+        if "power_limit_w" in profile and "context_lookup" not in settings:
             lines.append("<small>power limit %s W</small>" % esc(number(profile["power_limit_w"], 0)))
         if "driver" in profile:
             lines.append("<small>%s %s</small>" % (esc(profile["driver"]["name"]), esc(profile["driver"]["version"])))
@@ -616,7 +710,7 @@ def table(category, rows, single_classes, best, cards):
         "%s: this row (tier, accuracy)" % rank_label,
     ]
     head.extend(label for _, label in SPEED_COLUMNS)
-    head.extend(["Drafting", "Other languages", "Approximation switches", "Accuracy, reading",
+    head.extend(["Origin of the tokens", "Several users", "Drafting", "Other languages", "Approximation switches", "Accuracy, reading",
                  "Accuracy, generating", "Settings", "Conditions", "State", "Submitted by"])
     out = ['<div class="scroll"><table data-category="%s">' % esc(category), "<thead><tr>"]
     out.extend("<th>%s</th>" % esc(label) for label in head)
@@ -629,6 +723,8 @@ def table(category, rows, single_classes, best, cards):
         out.append(best_cell(best, document, rank_name))
         out.append(entry_cell(document, rank_name))
         out.extend(speed_cell(document, name, best_for(best, document, name)) for name, _ in SPEED_COLUMNS)
+        out.append(origin_cell(document))
+        out.append(users_cell(document))
         out.append(draft_cell(document))
         out.append(additional_cell(document))
         out.append(switches_cell(document))
@@ -663,6 +759,18 @@ one token per pass if nothing but reading the weights took time; an engine that 
 or that commits several tokens per pass, can go beyond it, which is why the basis is shown. <em>Best known</em>: the
 highest English value of the same model, hardware class and tier among the rows that count for a ranking.
 <em>This row</em>: the value of the file, with its tier and the accuracy of its generating path in the same cell.</dd>
+<dt>Origin of the tokens</dt>
+<dd>Tokens the model generated without a draft, tokens accepted from its draft head, and tokens accepted because they
+could be copied from the context (lookup), for the long generation. Copied tokens cost almost nothing. If more than
+half of the tokens were copied, the value is marked <em>mostly copied</em>, comes last and never counts as best known.
+Below: the rates while the model reasoned and while it answered. <em>Not reported</em> means that the engine does not
+say; it does not mean zero.</dd>
+<dt>Reading</dt>
+<dd>The reading rate counts only prompt tokens that were really read. Reused tokens are shown as a share, and the
+effective rate counts them too: it says how soon a prompt was ready, not how fast it was read.</dd>
+<dt>Several users</dt>
+<dd>The sum over all users including the reading of their prompts, the sum while anybody wrote, the median user, the
+slowest user, and how long all of them wrote at the same time. No value is a peak.</dd>
 <dt>Drafting</dt>
 <dd>For engines that draft tokens and verify them in one pass, if the engine reports it: tokens committed per pass,
 the share of accepted draft tokens and the time per pass. These numbers explain the speed; they are not ranked.</dd>

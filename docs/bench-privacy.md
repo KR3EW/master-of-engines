@@ -6,7 +6,7 @@ into such a file.
 > **Status: first implementation.** The benchmark tool is the crate `moe-bench` (binary `moe-bench`). Its tests run
 > against its built-in toy server on macOS and Linux. Three parts enforce the rules below: the tool's self-check
 > before it writes, the file format in
-> [leaderboard/schema/result-0.3.schema.json](../leaderboard/schema/result-0.3.schema.json), which has no field for
+> [leaderboard/schema/result-0.4.schema.json](../leaderboard/schema/result-0.4.schema.json), which has no field for
 > anything on the "never" list, and the validator in `leaderboard/tools/validate.py`, which rejects any file that
 > contains such data anyway.
 
@@ -34,10 +34,10 @@ into such a file.
 | Power | mains or battery, power profile | the operating system |
 | Software | operating system name and version, kernel release, driver names and versions, CPU governor | the operating system |
 | Device profile (optional) | measured read bandwidth of the memory, the name of the program that measured it, power limit in watts, driver name and version | your manifest file |
-| Settings | tier, approximation switches (name and value), backend, thread count, context size, engine switches | your manifest file |
-| Conditions | base CPU load as a number; temperature before and after if measured; throttling as true, false or unknown (the tool writes unknown: it does not measure it yet) | the operating system |
+| Settings | tier, approximation switches (name, kind and value), whether the whole model is computed, rounding class, backend, thread count, context size, engine switches; whether context lookup is on | your manifest file; context lookup from the health route of the engine if it says so |
+| Conditions | power limit in watts or "unknown"; base CPU load as a number; temperature before and after if measured; throttling as true, false or unknown (the tool writes unknown: it does not measure it yet) | the operating system |
 | Session | attempt counter, number of aborted runs | the tool |
-| Measurements | per scenario and language of the task texts (`en`, `de`): every raw run, median, minimum, maximum, spread, the sampling preset, the mark `token-not-visible`; drafting statistics if the engine reports them | the tool |
+| Measurements | per scenario and language of the task texts (`en`, `de`): every raw run, median, minimum, maximum, spread, the sampling preset, marks such as `token-not-visible`; token counts by origin, by phase (reasoning, answer) and by read or reused prompt, or "not reported"; drafting statistics if the engine reports them | the tool, from the answers and the counters of the engine |
 | Accuracy | deviation from the published reference on the reading and the generating path, or the statement "not measured" | your manifest file (the engine's own tooling measures it) |
 | Deterministic run | a hash of the output generated from a fixed public prompt; the 256 token ids too if the engine sends them, never the text | the tool |
 | Time | start of the session in UTC, **truncated to the full hour** | the system clock |

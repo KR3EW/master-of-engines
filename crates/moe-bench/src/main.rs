@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use moe_bench::Error;
 use moe_bench::client::{Health, RequestOptions, Target, chat_body, health, stream_chat};
 use moe_bench::machine::{CaptureOptions, MachineInfo, capture};
+use moe_bench::mean::writing_mean;
 use moe_bench::privacy::{OwnNames, ensure_clean};
 use moe_bench::report::{
     Determinism, Manifest, SessionOutput, Submission, created_utc_now, detail_report,
@@ -18,22 +19,31 @@ use moe_bench::report::{
 use moe_bench::runner::{
     RunConfig, ScenarioResult, Session, higher_is_better, run_languages, unit_of,
 };
-use moe_bench::suite::{Corpus, Lang, Suite};
-use moe_bench::toy::{ToyConfig, ToyServer};
+use moe_bench::suite::{Corpus, Kind, Lang, Suite};
+use moe_bench::toy::{ToyConfig, ToyOrigin, ToyServer};
 
 const ABOUT: &str = "Measures any OpenAI-compatible endpoint: generation rate, prompt reading rate, time to \
 first token, follow-up turns, parallel conversations, with the same tasks in English and, on request, \
 German. Writes a detail report and, when everything the leaderboard asks for is present, a result file of \
-format 0.3 (ranked on the English series only).";
+format 0.4 (ranked on the English series only).";
 
 const AFTER: &str = "\
 WHAT IS MEASURED (per request, monotonic clock, one time stamp per stream chunk)
   ttft_ms            request sent -> first generated token (reasoning or content)
   ttft_reasoning_ms  ... -> first reasoning token;  ttft_content_ms: ... -> first content token
   decode_tok_s       (completion tokens - 1) / (first token -> last token); reasoning counts
-  prefill_tok_s      prompt tokens / time to first token (cold: every prompt starts with a nonce)
+  reasoning_tok_s, answer_tok_s   the same for each of the two phases on its own
+  origin_*_tokens    tokens accepted from the draft head (mtp), copied from the context
+                     (lookup), and generated without a draft (normal); from the engine's
+                     counters. An endpoint without them is `not-reported`, never zero
+  prefill_tok_s      prompt tokens really read / time to first token (cold)
+  effective_prefill_tok_s   all prompt tokens, reused ones included / time to first token
   followup_*         turns 2..n of one conversation, where a prefix cache can help
-  total_tok_s, stream_tok_s, ttft_p95_ms   N simultaneous conversations
+  N simultaneous conversations:
+  total_tok_s        all tokens / (first request sent -> last token), reading included
+  write_total_tok_s  all tokens but the first / (first token of any -> last token of any)
+  stream_tok_s, stream_min_tok_s   median user and slowest user;  ttft_p95_ms
+  all_writing_s      how long all users wrote at the same time
   Token counts come from the endpoint's `usage`. Without it the rates are missing and the
   run is flagged `no-usage`; nothing is estimated. A one-token answer whose token never
   appears as text (a reasoning marker) is timed at its finish reason, flag `token-not-visible`.
@@ -45,22 +55,30 @@ LANGUAGES (--languages en,de)
   Engines that draft tokens are faster on text that is easy to predict, so the tasks are the
   same for every engine. The deterministic run always uses the English prompt.
 
+WITHOUT LOOKUP (--without-lookup)
+  A series of its own for an engine that was started without context lookup. The tool cannot
+  switch it off: it refuses an endpoint that says lookup is on, and a run with a token from
+  lookup fails. The label gets the suffix `-no-lookup`.
+
 RULES
   Per scenario: wait until /health reports no foreign request (if the endpoint offers it),
   one warm-up, five counted runs, median with all raw values, fixed seed, sampling fixed per
   scenario (greedy or the vendor preset). A spread above 5 % marks a metric `noisy`; single
-  runs far from the median are marked `outlier-runs`. The first failed run stops the session.
+  runs far from the median are marked `outlier-runs`; a rate taken over less than a second is
+  marked `short-window`. Tasks that copy stay out of the mean of the writing tasks.
+  The first failed run stops the session.
 
 SCENARIO SETS (--scenarios takes sets and ids, comma-separated; see `moe-bench list`)
   quick        short check of all kinds
-  leaderboard  everything the result format 0.3 knows
+  leaderboard  everything the result format 0.4 knows
   everyday     agent-style: tasks behind an 18k-token system text, copying, follow-ups, abort
   acceptance   the three tasks prose, code, extract (for comparing two engines)
+  parallel     2, 4, 8 and 16 simultaneous conversations
   all          everything
 
 FILES (written to --out-dir; only file names are printed, never directories)
   moe-bench-report-<label>.json   everything that was measured
-  <YYYYMMDD>-<result_id>.json     leaderboard result (format 0.3); only with --manifest,
+  <YYYYMMDD>-<result_id>.json     leaderboard result (format 0.4); only with --manifest,
                                   --github-user, --challenge and the leaderboard set in
                                   English (German series are added if complete). The
                                   manifest must list every approximation switch. Accuracy
@@ -135,6 +153,10 @@ struct EndpointArgs {
     /// Manifest with engine, model, settings and accuracy (needed for a leaderboard file).
     #[arg(long)]
     manifest: Option<PathBuf>,
+    /// The engine runs without context lookup: measure a series of its own, and stop if the
+    /// endpoint says or shows otherwise.
+    #[arg(long)]
+    without_lookup: bool,
 }
 
 #[derive(Args, Clone)]
@@ -252,6 +274,12 @@ struct CompareArgs {
     /// Extra request fields for A (JSON object).
     #[arg(long)]
     a_extra_body: Option<String>,
+    /// A runs without context lookup (see `run --without-lookup`).
+    #[arg(long)]
+    a_without_lookup: bool,
+    /// B runs without context lookup.
+    #[arg(long)]
+    b_without_lookup: bool,
     /// Manifest for A.
     #[arg(long)]
     a_manifest: Option<PathBuf>,
@@ -418,11 +446,12 @@ fn summary_line(result: &ScenarioResult, suite: &Suite, runs: u32) -> String {
     let summaries = result.summaries(suite);
     match summaries.get(key) {
         Some(s) => format!(
-            "{:<19} {:<22} median {:>10.2} {:<5} (min {:.2}, max {:.2}, cv {:.1} %){}{}",
+            "{:<19} {:<22} median {:>10.2} {:<5} ({} runs, min {:.2}, max {:.2}, cv {:.1} %){}{}",
             series_label(result),
             key,
             s.median,
             unit_of(key),
+            s.runs.len(),
             s.min,
             s.max,
             s.cv_pct,
@@ -574,17 +603,26 @@ fn write_outputs(
         determinism: finished.determinism.as_ref(),
         machine: prepared.machine.as_ref(),
     };
-    let report = detail_report(&output, &prepared.suite, &prepared.config, created);
+    // A broken manifest must not cost the report; it is reported right after.
+    let manifest = manifest_path
+        .map(|path| read_text(path, "manifest").and_then(|text| Manifest::parse(&text)));
+    let report = detail_report(
+        &output,
+        &prepared.suite,
+        &prepared.config,
+        manifest.as_ref().and_then(|parsed| parsed.as_ref().ok()),
+        created,
+    );
     let name = format!("moe-bench-report-{}.json", session.label);
     write_document(&common.out_dir, &name, &report, &prepared.own, &[])?;
-    let Some(manifest_path) = manifest_path else {
+    let Some(manifest) = manifest else {
         println!(
             "no leaderboard file for {}: no --manifest given",
             session.label
         );
         return Ok(());
     };
-    let manifest = Manifest::parse(&read_text(manifest_path, "manifest")?)?;
+    let manifest = manifest?;
     if let Some(preset) = &prepared.suite.forced_sampling {
         return Err(Error::Incomplete(format!(
             "no leaderboard file for {}: --sampling-preset {preset} changes what the scenarios measure",
@@ -708,13 +746,111 @@ fn check_complete(results: &[&[ScenarioResult]], runs: u32) -> Result<(), Error>
     }
 }
 
-fn label_of(text: &str) -> String {
-    let label = moe_bench::machine::clean_slug(text);
+fn label_of(text: &str, without_lookup: bool) -> String {
+    let mut label = moe_bench::machine::clean_slug(text);
     if label.is_empty() {
-        "endpoint".into()
-    } else {
-        label
+        label.push_str("endpoint");
     }
+    if without_lookup {
+        label.push_str("-no-lookup");
+    }
+    label
+}
+
+/// Reads whether the endpoint uses context lookup, and holds it to a series without.
+fn settle_lookup(session: &mut Session<'_>, without_lookup: bool) -> Result<(), Error> {
+    if without_lookup {
+        session.require_no_lookup()?;
+    } else {
+        session.read_lookup_setting();
+    }
+    println!(
+        "{}: context lookup {} (as the endpoint reports it)",
+        session.label,
+        session.lookup.label()
+    );
+    Ok(())
+}
+
+/// What stands behind the rates of a scenario, one line each.
+fn detail_lines(result: &ScenarioResult, suite: &Suite) -> Vec<String> {
+    let mut lines = Vec::new();
+    let summaries = result.summaries(suite);
+    let rate = |name: &str| {
+        summaries
+            .get(name)
+            .map_or("no rate".to_owned(), |s| format!("{:.2} tok/s", s.median))
+    };
+    if matches!(result.def.kind, Kind::Decode | Kind::Agent | Kind::Parallel) {
+        lines.push(result.origin().map_or(
+            "tokens: origin not reported by the endpoint".to_owned(),
+            |o| {
+                format!(
+                    "tokens: {} generated, {} from the draft head, {} from lookup, {} without a draft",
+                    o.generated, o.mtp, o.lookup, o.normal
+                )
+            },
+        ));
+    }
+    if matches!(result.def.kind, Kind::Decode | Kind::Agent) {
+        lines.push(
+            match (
+                result.token_sum("reasoning_tokens"),
+                result.token_sum("answer_tokens"),
+            ) {
+                (Some(reasoning), Some(answer)) => format!(
+                    "reasoning: {reasoning} tokens, {}; answer: {answer} tokens, {}",
+                    rate("reasoning_tok_s"),
+                    rate("answer_tok_s")
+                ),
+                _ => "reasoning and answer: not reported by the endpoint".to_owned(),
+            },
+        );
+    }
+    if matches!(result.def.kind, Kind::Prefill | Kind::Agent) {
+        lines.push(
+            match (
+                result.token_sum("cold_prompt_tokens"),
+                result.token_sum("cached_tokens"),
+            ) {
+                (Some(cold), Some(reused)) => format!(
+                    "prompt: {cold} tokens read, {}; {reused} reused; effective {}",
+                    rate("prefill_tok_s"),
+                    rate("effective_prefill_tok_s")
+                ),
+                _ => "prompt: reused tokens not reported by the endpoint".to_owned(),
+            },
+        );
+    }
+    if result.def.kind == Kind::Parallel
+        && let Some(window) = summaries.get("all_writing_s")
+    {
+        lines.push(format!(
+            "users: writing only {}, median user {}, slowest {}; all wrote together for {:.2} s",
+            rate("write_total_tok_s"),
+            rate("stream_tok_s"),
+            rate("stream_min_tok_s"),
+            window.median
+        ));
+    }
+    lines
+}
+
+fn mean_line(results: &[ScenarioResult], suite: &Suite, lang: Lang) -> Option<String> {
+    let mean = writing_mean(results, suite, lang)?;
+    let mut line = format!(
+        "mean of the writing tasks ({}): {:.2} tok/s over {}",
+        lang.code(),
+        mean.tok_s,
+        mean.included.join(", ")
+    );
+    for (id, reason) in &mean.excluded {
+        line.push_str(&format!("; left out: {id} ({reason})"));
+    }
+    if !mean.unchecked.is_empty() {
+        line.push_str("; share of copied tokens not reported by the endpoint");
+    }
+    Some(line)
 }
 
 fn run(args: &RunArgs) -> Result<(), Error> {
@@ -731,6 +867,12 @@ fn run(args: &RunArgs) -> Result<(), Error> {
             tok_per_s: args.toy_tok_per_s,
             with_token_ids: true,
             draft_tokens_per_pass: Some(2),
+            engine_counters: Some(ToyOrigin {
+                mtp_pct: 40,
+                lookup_pct: 10,
+                foreign_tokens: 0,
+            }),
+            lookup: Some(true),
             ..ToyConfig::default()
         };
         Some(ToyServer::start(config, 0).map_err(io_error("toy server"))?)
@@ -755,11 +897,15 @@ fn run(args: &RunArgs) -> Result<(), Error> {
     };
     let scenarios = prepared.suite.select(&common.scenarios)?;
     let created = created_utc_now();
-    let label = label_of(if args.toy {
-        "toy"
-    } else {
-        &args.endpoint.label
-    });
+    let without_lookup = args.endpoint.without_lookup;
+    let label = label_of(
+        if args.toy {
+            "toy"
+        } else {
+            &args.endpoint.label
+        },
+        without_lookup,
+    );
     let first = prepared.corpora.first().unwrap_or(&prepared.english);
     let mut sessions = vec![Session::new(
         &label,
@@ -769,6 +915,7 @@ fn run(args: &RunArgs) -> Result<(), Error> {
         &prepared.config,
         &session_id(),
     )];
+    settle_lookup(&mut sessions[0], without_lookup)?;
     let finished = measure(&mut sessions, &prepared, &scenarios, common)
         .pop()
         .unwrap_or(Finished {
@@ -781,6 +928,14 @@ fn run(args: &RunArgs) -> Result<(), Error> {
             "{}",
             summary_line(result, &prepared.suite, prepared.config.runs)
         );
+        for line in detail_lines(result, &prepared.suite) {
+            println!("    {line}");
+        }
+    }
+    for corpus in &prepared.corpora {
+        if let Some(line) = mean_line(&finished.results, &prepared.suite, corpus.lang) {
+            println!("{line}");
+        }
     }
     if let Some(d) = &finished.determinism {
         println!(
@@ -828,7 +983,10 @@ fn compare(args: &CompareArgs) -> Result<(), Error> {
             extra_body: parse_extra(extra)?,
         })
     };
-    let (label_a, mut label_b) = (label_of(&args.a_label), label_of(&args.b_label));
+    let (label_a, mut label_b) = (
+        label_of(&args.a_label, args.a_without_lookup),
+        label_of(&args.b_label, args.b_without_lookup),
+    );
     if label_a == label_b {
         label_b.push_str("-b");
     }
@@ -851,6 +1009,8 @@ fn compare(args: &CompareArgs) -> Result<(), Error> {
             &format!("{id}b"),
         ),
     ];
+    settle_lookup(&mut sessions[0], args.a_without_lookup)?;
+    settle_lookup(&mut sessions[1], args.b_without_lookup)?;
     let mut finished = measure(&mut sessions, &prepared, &scenarios, common);
     let empty = || Finished {
         results: Vec::new(),
@@ -928,8 +1088,13 @@ fn comparison(
         let mut metrics = vec![key];
         for extra in [
             "ttft_ms",
+            "reasoning_tok_s",
+            "answer_tok_s",
             "prefill_tok_s",
+            "effective_prefill_tok_s",
+            "write_total_tok_s",
             "stream_tok_s",
+            "stream_min_tok_s",
             "ttft_p95_ms",
             "first_ttft_ms",
         ] {
@@ -1018,13 +1183,21 @@ fn comparison(
         }
     }
     lines.push("~ marks a metric whose spread is above the noise limit.".into());
-    // The verdict compares the English series only; other languages are shown above.
+    // The verdict compares the English series only; other languages are shown above. A task
+    // that one of the two mostly copied says nothing about writing and stays out.
     let (mut compared, mut a_better, mut a_clear) = (0, 0, 0);
     for (result_a, result_b) in a
         .iter()
         .zip(b)
         .filter(|(result_a, _)| result_a.lang == Lang::RANKED)
     {
+        if let Some(reason) = result_a.copying().or_else(|| result_b.copying()) {
+            lines.push(format!(
+                "{} is not in the verdict ({reason}).",
+                result_a.def.id
+            ));
+            continue;
+        }
         let key = result_a.def.kind.key_metric();
         let (sum_a, sum_b) = (result_a.summaries(suite), result_b.summaries(suite));
         if let (Some(x), Some(y)) = (sum_a.get(key), sum_b.get(key)) {

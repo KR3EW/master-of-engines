@@ -2,7 +2,7 @@
 
 How speed and accuracy are measured for the leaderboard, and what makes a run valid.
 
-> **Status: first draft, suite version 0.1, result format 0.3.** A first implementation of the benchmark tool exists
+> **Status: first draft, suite version 0.2, result format 0.4.** A first implementation of the benchmark tool exists
 > as the crate `moe-bench` (binary `moe-bench`). It covers the speed scenarios through the HTTP interface and writes
 > result files; where it differs from this specification, the section [The tool: moe-bench](#the-tool-moe-bench)
 > says so. It has been run against an engine, but no result has been published yet. Every count, tolerance and
@@ -11,10 +11,10 @@ How speed and accuracy are measured for the leaderboard, and what makes a run va
 
 Related documents: the submission and review rules in [leaderboard/README.md](../leaderboard/README.md), the privacy
 rules of the tool in [bench-privacy.md](bench-privacy.md), the file format in
-[leaderboard/schema/result-0.3.schema.json](../leaderboard/schema/result-0.3.schema.json), the model card and the
+[leaderboard/schema/result-0.4.schema.json](../leaderboard/schema/result-0.4.schema.json), the model card and the
 device profile in [formats/model-card.md](formats/model-card.md) and [formats/device-profile.md](formats/device-profile.md).
-Files of format 0.2 stay readable and are shown unranked; format 0.1 is retired: its schema file stays in the
-repository, files in it are no longer accepted.
+Files of the formats 0.3 and 0.2 stay readable and are shown unranked; format 0.1 is retired: its schema file stays in
+the repository, files in it are no longer accepted.
 
 ## Principles
 
@@ -28,7 +28,10 @@ repository, files in it are no longer accepted.
 4. **Same rules for every engine.** MoE gets no special treatment, and other engines are welcome.
 5. **No total score.** A single number hides trade-offs. Every table shows every column and can be sorted by any of
    them.
-6. **Nothing here proves a run took place.** The rules make cheating harder and easier to notice. What makes a number
+6. **Unlike things stay apart.** Copied, drafted and normally generated tokens, reasoning and answer, prompt tokens
+   that were read and prompt tokens that were reused, one user and the sum of several: each has its own number. What
+   an endpoint does not report is written as `not-reported`, never as zero, and never estimated.
+7. **Nothing here proves a run took place.** The rules make cheating harder and easier to notice. What makes a number
    trustworthy is that other people reproduce it.
 
 ## Languages: compared in English
@@ -57,6 +60,38 @@ A result can carry what explains such a rate, if the engine reports it: per scen
 (tokens committed per forward pass, 1 without drafting), `draft.acceptance_pct` (accepted divided by proposed draft
 tokens) and `draft.pass_ms` (time per pass). These numbers are shown, not ranked.
 
+### Where the tokens came from
+
+A token that was copied from the context costs almost nothing. A rate says little as long as it is not known how many
+of its tokens were copied. Every `decode-*` and `parallel-*-total` scenario therefore states its `origin`, summed over
+the counted runs:
+
+| Field | Meaning |
+|---|---|
+| `mtp` | Accepted tokens that the draft head of the model proposed (multi-token prediction). |
+| `lookup` | Accepted tokens that were copied from text the engine already had, that is from the conversation. |
+| `normal` | All other tokens: the model generated them without a draft. |
+| `generated` | The sum of the three. |
+
+The numbers come from the counters of the engine. An endpoint without such counters gets `not-reported`.
+
+- **Mostly copied.** If more than half of the tokens of a scenario came from lookup, its rate measures copying. The
+  page marks it, puts it last, and never takes it as the best known value.
+- **The mean of the writing tasks** (detail report and console) covers the tasks behind the long system text. A task
+  that copies by design (`copies` in `bench/suite.json`) and a task that turned out to be mostly copied stay out, and
+  both are named next to the mean. The verdict of `moe-bench compare` leaves the same tasks out.
+- **A series without lookup** is a result of its own. Start the engine without lookup (`moe serve --draft-sources mtp`)
+  and measure with `--without-lookup`. The tool stops if the endpoint says that lookup is on, and a run in which a
+  token came from lookup fails. `settings.context_lookup` records `on`, `off` or `not-reported`.
+
+### Reasoning and answer
+
+Drafts can be accepted at different rates while a model reasons and while it answers, so the two phases can have
+different speeds. `decode-*` scenarios state both under `writing`, next to the rate over everything: the tokens of
+each phase, and its rate from its first to its last token. The pause between the phases belongs to neither. A phase of
+fewer than 32 tokens in any run has no rate. If the endpoint does not count reasoning tokens, the field is
+`not-reported`.
+
 ## Precision tiers
 
 | Tier | Meaning |
@@ -77,14 +112,16 @@ instead of 10 experts, the prompt is read with 8-bit weights and the answer is w
 head looks at a short list of candidates only. "Tier `fast`" alone does not say which of these were on.
 
 Every result therefore lists, in `settings.approximations`, **every switch that was set in the session and can change
-the output compared with tier `exact`**, each as a name and a value. Examples:
+the output compared with tier `exact`**, each as a name, a kind and a value. Examples:
 
-| Name | Example value | What it means |
-|---|---|---|
-| `trunk-precision-recipe` | name of the recipe | Which number format each tensor of the trunk uses |
-| `draft-experts` | `6 of 10` | Drafted tokens are verified with fewer experts than the model has |
-| `prefill-precision`, `decode-precision` | `8 bit`, `4 bit` | Reading the prompt computes with other weights than generating |
-| `head-approximation` | `two-stage, 512 candidates` | The output head does not evaluate the whole vocabulary |
+| Name | Kind | Example value | What it means |
+|---|---|---|---|
+| `trunk-precision-recipe` | `number-format` | name of the recipe | Which number format each tensor of the trunk uses |
+| `draft-experts` | `skipped-experts` | `6 of 10` | Drafted tokens are verified with fewer experts than the model has |
+| `prefill-precision`, `decode-precision` | `number-format` | `8 bit`, `4 bit` | Reading the prompt computes with other weights than generating |
+| `head-approximation` | `output-head` | `two-stage, 512 candidates` | The output head does not evaluate the whole vocabulary |
+
+The kinds are `number-format`, `skipped-experts`, `skipped-layers`, `output-head`, `other` and `unknown`.
 
 Rules:
 
@@ -93,6 +130,11 @@ Rules:
 - Names are lower-case identifiers chosen by the engine; values are short plain text. The names of MoE's own switches
   are the ones its documentation uses. For another engine the submitter lists what the engine's settings and
   documentation say; if that cannot be found out, the entry `undeclared` with the value `unknown` says so openly.
+- **Left-out parts of the model have a field of their own.** `settings.computes_full_model` is `true` if every expert
+  and layer the model selects is computed, for reading and for generating; `false` if a switch of the kind
+  `skipped-experts` or `skipped-layers` is set; `unknown` if a switch of the kind `unknown` is listed and none that
+  skips. A rate with `false` is not a rate of the whole model. The validator rejects a file whose field and switches
+  disagree.
 - Two results belong to the same result group only if their lists are equal.
 - The list is shown in every row of the leaderboard.
 
@@ -108,9 +150,11 @@ All scenarios use fixed prompts from a published text corpus. Token counts refer
 | `prefill-512` | tok/s | Processing 512 prompt tokens from an empty state, no cache. | yes |
 | `prefill-8k` | tok/s | Processing 8192 prompt tokens from an empty state, no cache. | yes |
 | `ttft-chat` | ms | 1024-token chat prompt through the server interface, empty state: time from sending the request to the first generated token. | planned |
-| `parallel-4-total`, `parallel-16-total` | tok/s | 4 or 16 simultaneous conversations, each 256 prompt tokens and 256 generated tokens: total rate. | no |
-| `parallel-4-stream`, `parallel-16-stream` | tok/s | The same runs: median rate per conversation. | no |
-| `parallel-4-ttft-p95`, `parallel-16-ttft-p95` | ms | The same runs: 95th percentile of the time to the first token. | no |
+| `parallel-N-total` | tok/s | N = 2, 4, 8 or 16 simultaneous users, each 256 prompt tokens and 256 generated tokens: sum over all users, including the reading of their prompts. | no |
+| `parallel-N-writing` | tok/s | The same runs: sum over all users from the first token of any user to the last token of any user. | no |
+| `parallel-N-stream` | tok/s | The same runs: rate of the median user. | no |
+| `parallel-N-slowest` | tok/s | The same runs: rate of the slowest user. | no |
+| `parallel-N-ttft-p95` | ms | The same runs: 95th percentile of the time to the first token. | no |
 | `memory-peak-rss`, `memory-peak-gpu` | MiB | Peak process memory and peak graphics memory during `decode-long` and `prefill-8k`. | no |
 | `start-warm` | ms | Process start until the first answered one-token request, model files in the page cache. | no |
 | `start-cold` | ms | The same with an emptied page cache. Needs administrator rights; left out otherwise. | no |
@@ -122,7 +166,21 @@ All scenarios use fixed prompts from a published text corpus. Token counts refer
 Time to first token and the rate of the remaining tokens are reported separately on purpose. Mixing them hides either
 a slow start or a slow stream.
 
-Not measured in suite 0.1: energy per token. The counters need administrator rights on most systems.
+**Several users.** A sum over users does not say what one of them sees, and a peak over a fraction of a second says
+nothing. The sums, the median user and the slowest user therefore stand next to each other, every rate covers whole
+answers, and `users.all_writing_s` of `parallel-N-total` states for every run how long all users wrote at the same
+time: from the latest first token to the earliest last token. If that is less than a second, the scenario carries the
+mark `short-window`; if it never happened, for example because the engine serves one user after the other, the mark
+`not-simultaneous`. A single user's generation rate over less than a second is marked `short-window` too, and a
+mandatory scenario with that mark keeps a result from being confirmed.
+
+**Reading.** The rate of `prefill-*` counts only prompt tokens that were really read. `reading` states, summed over
+the counted runs, all prompt tokens (`prompt`), the ones that were read (`cold`) and the ones that came from a cache
+(`reused`), and the effective rate over all of them. The effective rate says how soon a prompt was ready, not how fast
+it was read. A cold scenario may find at most 5 % of its prompt in a cache (the chat template); a file with more is
+rejected. If the endpoint does not count reused tokens, the field is `not-reported`.
+
+Not measured in suite 0.2: energy per token. The counters need administrator rights on most systems.
 
 ### The three numbers next to the long generation rate
 
@@ -238,11 +296,15 @@ result as "output differs"; it is not rejected.
 1. **Quiet system.** Before starting, the tool measures the base load for 10 seconds. Above 5 % CPU load, or with
    other load on the GPU, it stops. It can be forced to continue and then records `conditions.quiet = false`; such a
    file is never confirmed.
-2. **Power.** Battery operation is detected and recorded, as are the power profile and the CPU governor.
+2. **Power and arithmetic.** Battery operation is detected and recorded, as are the power profile and the CPU
+   governor. The power limit during the session is mandatory (`conditions.power_limit_w`, whole watts), because the
+   same device has another speed at another limit. `unknown` is allowed and shown; such a result is never confirmed.
+   The rounding class is mandatory as well (`settings.rounding_class`): the name the engine gives to its arithmetic.
 3. **Warm-up.** One warm-up run per scenario, which does not count.
 4. **Repetitions.** Five counted runs per scenario.
 5. **Median.** The reported value is the median of the counted runs, next to minimum, maximum and all raw values.
-6. **Spread.** A coefficient of variation above 5 % marks the scenario as noisy.
+6. **Spread.** A coefficient of variation above 5 % marks the scenario as noisy. The number of counted runs and the
+   spread stand next to every rate, on the console and on the page.
 7. **Temperature.** Temperature before and after and detected throttling are recorded. Between scenarios the tool
    waits until the start temperature is reached again, at most 120 seconds. `conditions.throttled` has three values:
    `true`, `false`, and `"unknown"` if the tool could not measure it. `unknown` is not a claim that nothing
@@ -318,14 +380,25 @@ commands. This section states how the first implementation reads the rules above
   response without `usage` yields times but no rates, and the run is flagged `no-usage`.
 - **Generation rate** (`decode-*`): generated tokens minus one, divided by the time from the first to the last token.
   Reasoning tokens count as generated tokens.
-- **Reading rate** (`prefill-*`): prompt tokens divided by the time from sending the request to the first token. This
-  includes the network and the first generated token. All `decode-*` and `prefill-*` scenarios go through the server
-  interface too, not only `ttft-chat` and `parallel-*`.
+- **Origin of the tokens**: the totals of the engine from `/v1/moe/stats` (`engine.completion_tokens` and, per entry
+  of `engine.draft_sources`, `name` and `accepted_tokens`), read before and after every run, outside the timed window.
+  The source `model` counts as `mtp`, the sources `lookup` and `prediction` count as `lookup`; if any other source has
+  accepted tokens, nothing is assigned. If the totals moved by another number of tokens than the run received, somebody
+  else used the engine: the run is flagged `counters-mismatch`, and the origin of the scenario is `not-reported`.
+- **Reasoning and answer**: `usage.completion_tokens_details.reasoning_tokens` and the arrival times of the two kinds
+  of text. If reasoning goes on after the answer has begun, neither phase gets a rate.
+- **Reused prompt tokens**: `usage.prompt_tokens_details.cached_tokens`. If the endpoint does not count them, all prompt
+  tokens of a cold scenario count as read and the run is flagged `cache-not-reported`; the counted runs of the agent
+  scenarios, which reuse their system text, then have no cold rate.
+- **Reading rate** (`prefill-*`): prompt tokens that were not reused, divided by the time from sending the request to
+  the first token. This includes the network and the first generated token. All `decode-*` and `prefill-*` scenarios go
+  through the server interface too, not only `ttft-chat` and `parallel-*`.
 - **Time to first token**: to the first token of any kind. The detail report also has the first reasoning token and
   the first content token separately.
-- **Parallel conversations**: total rate is all generated tokens divided by the time from the first request sent to
-  the last token received; rate per conversation is the median of the single rates; the 95th percentile uses the
-  nearest-rank method.
+- **Parallel conversations**: `total` is all generated tokens divided by the time from the first request sent to the
+  last token received. `writing` is all generated tokens but the very first, divided by the time from the first token
+  of any user to the last token of any user. `stream` and `slowest` are the median and the lowest of the single rates,
+  each taken like the generation rate of one conversation. The 95th percentile uses the nearest-rank method.
 - **Prompt size and how prompts are cut.** Prompts are cut from a handbook text by characters. With `--calibrate`
   the tool first measures characters per token with two one-token requests of different size that start at the
   same place of the handbook, counting the characters of every text of the request; what the endpoint adds around
@@ -372,13 +445,13 @@ report (`moe-bench-report-<label>.json`) only, because the result format has no 
 | Scenario | What it shows |
 |---|---|
 | `agent-prose`, `agent-code`, `agent-extract` | Tasks behind a system text of about 18,000 tokens, as an agent sends them all day. The warm-up reads the text cold (reported as `cold_read`); the counted runs find it cached and measure the generation rate in a long context. |
-| `agent-copy` | Reproducing a section of the system text word for word. |
+| `agent-copy` | Reproducing a section of the system text word for word. Never part of a mean. |
 | `prefill-2k`, `prefill-18k` | Cold reading in further sizes. |
 | `followup` | Several turns of one conversation: time to first token and reading rate from the second turn on, and the share of cached prompt tokens if the endpoint reports it. |
 | `abort-recovery` | Closing the connection in the middle of a long answer, then the time to first token of the next request. |
 
 `moe-bench compare` runs two endpoints in alternation, run by run (A B A B), and prints medians, ranges and the
-ratio for every series; its verdict counts the English series only.
+ratio for every series; its verdict counts the English series only, without tasks that copy.
 
 ### Measuring an engine you use every day
 
@@ -402,7 +475,9 @@ its cache afterwards if it offers that.
   request is sent twice to see whether the endpoint repeats itself; the answer to that is in the detail report.
 - **Engine, model, settings and approximation switches** cannot be seen through an HTTP address. They are stated in
   the manifest (`moe-bench manifest-template`, `moe-bench hash`). A manifest without `settings.approximations` gets
-  no result file: not declared is not the same as none.
+  no result file: not declared is not the same as none. The same holds for `settings.rounding_class`,
+  `settings.computes_full_model` and the power limit. The detail report of a session without a manifest says
+  `not-stated` for them.
 - **Temperature and throttling** are not read; `conditions.throttled` is written as `"unknown"`. No waiting for the
   start temperature between scenarios.
 - **Base load** is the load of the machine the tool runs on: two samples of `/proc/stat` on Linux, the one-minute
@@ -419,6 +494,9 @@ its cache afterwards if it offers that.
 | Invent numbers | reproduction by other accounts, challenge, comparison run | single devices stay unconfirmed |
 | Pick the best run | raw runs, median, session counters | several sessions, only the best submitted: noticed only on reproduction |
 | Recognise the benchmark | forbidden, changing challenge, measurement through the real server interface | recognition by the shape of the requests |
+| Pass copying off as writing | origin of the tokens per scenario, a series without lookup, copying tasks outside every mean | an engine that reports no counters, or wrong ones |
+| Pass a sum or a peak off as a speed | median and slowest user next to every sum, the common window, a mark on every generation rate over less than a second | none known |
+| Pass reuse off as reading | cold and reused tokens apart, a limit for cold scenarios | an engine that does not report reuse |
 | Trade quality for speed | accuracy on the reading and the generating path, every approximation switch named, no confirmation without measured accuracy | losses below the threshold; a switch that is not declared shows only as a deviation |
 | Caches | prompt cache off, empty state per run | none known |
 | A different binary than stated | binary hash, comparison with release hashes | own builds are verifiable only by reproduction |

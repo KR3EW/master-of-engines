@@ -1,5 +1,5 @@
 //! Turns measured runs into files: the detail report (everything that was measured) and the
-//! leaderboard result of format 0.3 (only what that format knows, and only if complete).
+//! leaderboard result of format 0.4 (only what that format knows, and only if complete).
 //!
 //! Every scenario is reported once per language of the task texts. The English series is the
 //! one that is ranked; a leaderboard file needs it complete. Series in other languages are
@@ -14,8 +14,10 @@ use sha2::{Digest, Sha256};
 use crate::Error;
 use crate::client::Health;
 use crate::machine::MachineInfo;
+use crate::mean::writing_mean;
+use crate::origin::LookupSetting;
 use crate::runner::{RunConfig, RunRecord, ScenarioResult, Session, unit_of};
-use crate::suite::{Lang, Suite};
+use crate::suite::{Kind, Lang, Suite};
 
 /// Version of this crate.
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -77,7 +79,63 @@ pub fn text_sha256(reasoning: &str, answer: &str) -> String {
 }
 
 /// Version of the leaderboard result format this tool writes.
-pub const SCHEMA_VERSION: &str = "0.3";
+pub const SCHEMA_VERSION: &str = "0.4";
+/// Written where an endpoint does not say something. Never replaced by zero.
+pub const NOT_REPORTED: &str = "not-reported";
+/// Share of its prompt a cold reading scenario may find in a cache (the chat template).
+const MAX_REUSED_PCT: u64 = 5;
+
+/// Where the tokens of the counted runs came from, or that the engine does not say.
+#[must_use]
+pub fn origin_json(result: &ScenarioResult) -> Value {
+    result.origin().map_or(json!(NOT_REPORTED), |origin| {
+        json!({
+            "generated": origin.generated,
+            "mtp": origin.mtp,
+            "lookup": origin.lookup,
+            "normal": origin.normal,
+        })
+    })
+}
+
+/// Reasoning and answer of the counted runs apart: tokens, and the median rate if every run
+/// had enough tokens for one.
+#[must_use]
+pub fn writing_json(result: &ScenarioResult, suite: &Suite) -> Value {
+    let summaries = result.summaries(suite);
+    let phase = |tokens: &str, rate: &str| {
+        let mut value = json!({"tokens": result.token_sum(tokens)?});
+        if let Some(rate) = summaries.get(rate) {
+            value["tok_s"] = json!(rate.median);
+        }
+        Some(value)
+    };
+    phase("reasoning_tokens", "reasoning_tok_s")
+        .zip(phase("answer_tokens", "answer_tok_s"))
+        .map_or(
+            json!(NOT_REPORTED),
+            |(reasoning, answer)| json!({"reasoning": reasoning, "answer": answer}),
+        )
+}
+
+/// Prompt tokens of the counted runs: all, really read, reused; and the effective rate.
+#[must_use]
+pub fn reading_json(result: &ScenarioResult, suite: &Suite) -> Value {
+    let sums = (|| {
+        Some((
+            result.token_sum("prompt_tokens")?,
+            result.token_sum("cold_prompt_tokens")?,
+            result.token_sum("cached_tokens")?,
+            result
+                .summaries(suite)
+                .get("effective_prefill_tok_s")?
+                .median,
+        ))
+    })();
+    sums.map_or(json!(NOT_REPORTED), |(prompt, cold, reused, effective)| {
+        json!({"prompt": prompt, "cold": cold, "reused": reused, "effective_tok_s": effective})
+    })
+}
 
 /// Result of the deterministic run.
 #[derive(Debug, Clone)]
@@ -159,6 +217,7 @@ pub fn detail_report(
     output: &SessionOutput<'_>,
     suite: &Suite,
     config: &RunConfig,
+    manifest: Option<&Manifest>,
     created: &str,
 ) -> Value {
     let scenarios: Vec<Value> = output
@@ -214,6 +273,10 @@ pub fn detail_report(
                 "max_tokens": result.def.max_tokens,
                 "sampling": result.def.sampling,
                 "flags": flags,
+                "counted_runs": result.runs.len(),
+                "origin": origin_json(result),
+                "writing": writing_json(result, suite),
+                "reading": reading_json(result, suite),
                 "metrics": metrics,
                 "warmup": result.warmup.iter().map(record_json).collect::<Vec<_>>(),
                 "raw": result.runs.iter().map(record_json).collect::<Vec<_>>(),
@@ -243,9 +306,35 @@ pub fn detail_report(
             })
         })
         .collect();
+    let writing_means: Vec<Value> = languages
+        .iter()
+        .filter_map(|lang| Some((lang, writing_mean(output.results, suite, *lang)?)))
+        .map(|(lang, mean)| {
+            let excluded: Vec<Value> = mean
+                .excluded
+                .iter()
+                .map(|(id, reason)| json!({"scenario": id, "reason": reason}))
+                .collect();
+            json!({
+                "language": lang.code(),
+                "tok_s": crate::stats::round3(mean.tok_s),
+                "included": mean.included,
+                "excluded": excluded,
+                "origin_not_reported": mean.unchecked,
+            })
+        })
+        .collect();
+    let stated = |value: Option<Value>| value.unwrap_or_else(|| json!("not-stated"));
+    let setting = |name: &str| stated(manifest.and_then(|m| m.settings.get(name).cloned()));
+    let conditions = json!({
+        "power_limit_w": stated(manifest.and_then(Manifest::power_limit)),
+        "rounding_class": setting("rounding_class"),
+        "computes_full_model": setting("computes_full_model"),
+        "approximations": setting("approximations"),
+    });
     json!({
         "format": "moe-bench-report",
-        "format_version": "0.1",
+        "format_version": "0.2",
         "created_utc": created,
         "tool": {"name": "moe-bench", "version": TOOL_VERSION, "commit": TOOL_COMMIT, "suite_version": suite.suite_version},
         "label": output.session.label,
@@ -261,6 +350,12 @@ pub fn detail_report(
             "sampling_preset_forced": suite.forced_sampling,
             "extra_body_fields": output.session.target.extra_body.keys().collect::<Vec<_>>(),
         },
+        "conditions": conditions,
+        "context_lookup": {
+            "setting": output.session.lookup.label(),
+            "series_without_lookup": output.session.without_lookup(),
+        },
+        "writing_mean": writing_means,
         "endpoint_health": health_label(output.session.last_health),
         "foreign_load_seen": output.session.foreign_load_seen,
         "session": {"aborted_runs": output.session.aborted_runs},
@@ -281,7 +376,9 @@ pub struct Manifest {
     pub model: Map<String, Value>,
     /// The `settings` object of the result format (`prompt_cache` is always written as
     /// false). It must contain `approximations`: every switch that can change the output
-    /// compared with tier `exact`, as name and value; an empty list only with tier `exact`.
+    /// compared with tier `exact`, as name, kind and value; an empty list only with tier
+    /// `exact`. Also `computes_full_model` and `rounding_class`. `context_lookup` is written
+    /// from what the endpoint reports; state it only for an endpoint that does not.
     pub settings: Map<String, Value>,
     /// Hardware class, for example `amd-strix-halo-128g`.
     pub class_id: String,
@@ -300,6 +397,10 @@ pub struct Manifest {
     /// limit, driver. Optional; it gives the page the bandwidth bound of the device.
     #[serde(default)]
     pub device_profile: Option<Map<String, Value>>,
+    /// Power limit during the session in whole watts, or `"unknown"`. May be left out if the
+    /// device profile has it.
+    #[serde(default)]
+    pub power_limit_w: Option<Value>,
     /// Optional note.
     #[serde(default)]
     pub notes: Option<String>,
@@ -315,6 +416,65 @@ impl Manifest {
             what: "manifest",
             problem: error.to_string(),
         })
+    }
+
+    /// The stated power limit: its own field, or the one of the device profile.
+    #[must_use]
+    pub fn power_limit(&self) -> Option<Value> {
+        self.power_limit_w.clone().or_else(|| {
+            self.device_profile
+                .as_ref()
+                .and_then(|profile| profile.get("power_limit_w").cloned())
+        })
+    }
+
+    /// What the conditions lack, in words for the submitter.
+    fn missing_conditions(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        let limit = self.power_limit();
+        if !limit.is_some_and(|w| w.as_u64().is_some_and(|w| w > 0) || w == "unknown") {
+            missing.push(
+                "power_limit_w in the manifest (the limit during the session in whole watts, or \"unknown\")"
+                    .into(),
+            );
+        }
+        if !self
+            .settings
+            .get("rounding_class")
+            .is_some_and(Value::is_string)
+        {
+            missing.push(
+                "settings.rounding_class in the manifest (as the engine names its arithmetic, or \"unknown\")"
+                    .into(),
+            );
+        }
+        let kinds: Vec<Option<&str>> = self
+            .settings
+            .get("approximations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|switch| switch.get("kind").and_then(Value::as_str))
+            .collect();
+        if kinds.contains(&None) {
+            missing.push("settings.approximations in the manifest: a kind for every switch".into());
+        }
+        let full = if kinds
+            .iter()
+            .any(|kind| matches!(kind, Some("skipped-experts" | "skipped-layers")))
+        {
+            json!(false)
+        } else if kinds.contains(&Some("unknown")) {
+            json!("unknown")
+        } else {
+            json!(true)
+        };
+        if self.settings.get("computes_full_model") != Some(&full) {
+            missing.push(format!(
+                "settings.computes_full_model in the manifest ({full} with the kinds of switches it lists)"
+            ));
+        }
+        missing
     }
 
     /// A template with placeholders to fill in.
@@ -338,11 +498,14 @@ impl Manifest {
             "settings": {
                 "tier": "fast",
                 "approximations": [
-                    {"name": "trunk-precision-recipe", "value": "name of the recipe"},
-                    {"name": "draft-experts", "value": "6 of 10"}
+                    {"name": "trunk-precision-recipe", "kind": "number-format", "value": "name of the recipe"},
+                    {"name": "draft-experts", "kind": "skipped-experts", "value": "6 of 10"}
                 ],
+                "computes_full_model": false,
+                "rounding_class": "name-the-engine-uses",
                 "backend": "vulkan", "threads": 1, "context": 32768, "tuned": false, "flags": []
             },
+            "power_limit_w": 120,
             "hardware": {"memory": {"type": "LPDDR5X", "speed_mts": 8000, "channels": 4, "source": "declared"}, "form": "mini-pc"},
             "device_profile": {
                 "memory_read_gb_s": 200.0, "memory_read_method": "name-of-the-measuring-program",
@@ -418,8 +581,27 @@ fn scenario_entry(
         "max": summary.max,
         "cv_pct": summary.cv_pct,
     });
-    if result.token_not_visible() {
-        entry["marks"] = json!(["token-not-visible"]);
+    let marks: Vec<&str> = ["token-not-visible", "short-window", "not-simultaneous"]
+        .into_iter()
+        .filter(|mark| result.flagged(mark))
+        .collect();
+    if !marks.is_empty() {
+        entry["marks"] = json!(marks);
+    }
+    match metric {
+        "decode_tok_s" => {
+            entry["origin"] = origin_json(result);
+            entry["writing"] = writing_json(result, suite);
+        }
+        "prefill_tok_s" => entry["reading"] = reading_json(result, suite),
+        "total_tok_s" => {
+            entry["origin"] = origin_json(result);
+            entry["users"] = json!({
+                "count": result.def.parallel,
+                "all_writing_s": summaries.get("all_writing_s")?.runs,
+            });
+        }
+        _ => {}
     }
     // Drafting statistics belong to the generation rate of one conversation.
     if metric == "decode_tok_s" {
@@ -461,7 +643,7 @@ pub fn omitted_additional_series(
     omitted
 }
 
-/// Builds the leaderboard result of format 0.3.
+/// Builds the leaderboard result of format 0.4.
 ///
 /// Every scenario of the leaderboard set appears once per language that was run; the
 /// English series must be complete, series in other languages are added when they are
@@ -529,6 +711,40 @@ pub fn leaderboard_result(
         ),
     }
 
+    missing.extend(manifest.missing_conditions());
+    let reported = output.session.lookup;
+    let declared = manifest
+        .settings
+        .get("context_lookup")
+        .and_then(Value::as_str);
+    let lookup = match reported {
+        // The endpoint does not say: the submitter's word counts.
+        LookupSetting::NotReported if output.session.without_lookup() => "off",
+        LookupSetting::NotReported => declared.unwrap_or(NOT_REPORTED),
+        known => known.label(),
+    };
+    if declared.is_some_and(|declared| declared != lookup) {
+        missing.push(format!(
+            "settings.context_lookup in the manifest contradicts the session ({lookup})"
+        ));
+    }
+    for result in output
+        .results
+        .iter()
+        .filter(|r| r.def.kind == Kind::Prefill)
+    {
+        if let (Some(prompt), Some(reused)) = (
+            result.token_sum("prompt_tokens"),
+            result.token_sum("cached_tokens"),
+        ) && reused * 100 > prompt * MAX_REUSED_PCT
+        {
+            missing.push(format!(
+                "cold runs of {} ({reused} of {prompt} prompt tokens were reused from a cache)",
+                result.def.id
+            ));
+        }
+    }
+
     // English first, then the additional languages in the order they ran.
     let mut ordered: Vec<&ScenarioResult> = output
         .results
@@ -584,6 +800,7 @@ pub fn leaderboard_result(
     merge(&mut software, &manifest.software);
     let mut settings = manifest.settings.clone();
     settings.insert("prompt_cache".into(), json!(false));
+    settings.insert("context_lookup".into(), json!(lookup));
     let determinism = output.determinism.map_or(Value::Null, |d| {
         if by_ids {
             json!({
@@ -620,7 +837,7 @@ pub fn leaderboard_result(
         "hardware": hardware,
         "software": software,
         "settings": settings,
-        "conditions": {"quiet": quiet, "idle_cpu_pct": machine.idle_cpu_pct, "throttled": "unknown"},
+        "conditions": {"quiet": quiet, "idle_cpu_pct": machine.idle_cpu_pct, "throttled": "unknown", "power_limit_w": manifest.power_limit()},
         "session": {"attempt_index": submission.attempt_index, "aborted_runs": output.session.aborted_runs},
         "scenarios": scenarios,
         "accuracy": accuracy,
@@ -666,6 +883,15 @@ pub fn result_id(document: &Value) -> Option<String> {
     }
     parts.push(text("/determinism/kind")?.into());
     parts.push(text("/determinism/sequence_sha256")?.into());
+    // Two sessions that differ only in these give the same output.
+    parts.push(text("/settings/rounding_class")?.into());
+    parts.push(text("/settings/context_lookup")?.into());
+    let limit = document.pointer("/conditions/power_limit_w")?;
+    parts.push(
+        limit
+            .as_str()
+            .map_or_else(|| limit.to_string(), str::to_owned),
+    );
     Some(sha256_hex(parts.join("\n").as_bytes())[..12].to_owned())
 }
 

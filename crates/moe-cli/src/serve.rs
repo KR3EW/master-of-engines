@@ -41,12 +41,23 @@ pub struct Args {
     /// Optional new file for submission details. Safety checks always run.
     #[arg(long)]
     submission_trace: Option<PathBuf>,
+    /// Where drafts come from: `all`, `mtp` (only the draft head of the model, no lookup in the
+    /// context) or `lookup` (only the lookup). The answers are the same; a benchmark of plain
+    /// writing needs `mtp`.
+    #[arg(long, default_value = "all", value_parser = ["all", "mtp", "lookup"])]
+    draft_sources: String,
     /// Draft policy: off, gate, all, or a depth.
     #[arg(long)]
     draft: Option<String>,
     /// TCP port to bind on the configured host.
     #[arg(long)]
     port: Option<u16>,
+}
+
+/// Leaves out the draft sources `--draft-sources` does not name.
+fn choose_sources(config: &mut moe_engine::EngineConfig, sources: &str) {
+    config.mtp = config.mtp && sources != "lookup";
+    config.lookup = config.lookup && sources != "mtp";
 }
 
 /// Which signal asked the server to stop.
@@ -143,6 +154,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         },
     };
     engine_config.max_held_bytes = held_limit;
+    choose_sources(&mut engine_config, &args.draft_sources);
     log(&json!({"event": "memory", "max_held_bytes": held_limit, "source": held_source}));
     let model::Loaded {
         backend, tokenizer, ..
@@ -193,4 +205,42 @@ pub fn run(args: &Args) -> Result<String, String> {
     })?;
     engine.shutdown();
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn sources(value: &[&str]) -> Result<(bool, bool), clap::Error> {
+        let line = [&["serve", "--model", "m"], value].concat();
+        let args = Line::try_parse_from(line)?.args;
+        let mut config = moe_engine::EngineConfig::default();
+        choose_sources(&mut config, &args.draft_sources);
+        Ok((config.mtp, config.lookup))
+    }
+
+    #[test]
+    fn the_server_can_run_without_lookup() {
+        assert_eq!(sources(&[]).expect("default"), (true, true));
+        assert_eq!(
+            sources(&["--draft-sources", "all"]).expect("all"),
+            (true, true)
+        );
+        assert_eq!(
+            sources(&["--draft-sources", "mtp"]).expect("mtp"),
+            (true, false)
+        );
+        assert_eq!(
+            sources(&["--draft-sources", "lookup"]).expect("lookup"),
+            (false, true)
+        );
+        assert!(sources(&["--draft-sources", "none"]).is_err());
+    }
 }

@@ -165,6 +165,10 @@ pub struct ScenarioDef {
     /// Number of chunks after which an `abort` scenario closes the connection.
     #[serde(default)]
     pub abort_after_chunks: Option<usize>,
+    /// True if the task consists of copying text from the prompt. Such a scenario is shown,
+    /// but stays out of the mean of the writing tasks and of the verdict of a comparison.
+    #[serde(default)]
+    pub copies: bool,
     /// Named groups this scenario belongs to.
     pub sets: Vec<String>,
     /// Leaderboard scenario id to metric name, for scenarios the result format knows.
@@ -412,7 +416,7 @@ mod tests {
     #[test]
     fn builtin_suite_and_texts_load() {
         let suite = Suite::builtin().expect("suite");
-        assert_eq!(suite.suite_version, "0.1");
+        assert_eq!(suite.suite_version, "0.2");
         for name in ["leaderboard", "everyday", "acceptance", "quick", "all"] {
             assert!(!suite.select(name).expect(name).is_empty(), "{name}");
         }

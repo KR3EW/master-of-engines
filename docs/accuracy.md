@@ -272,7 +272,7 @@ The file contains no time stamp and no host name; the same measurement gives the
 The benchmark tool copies the leaderboard's `accuracy` object from it
 (`AccuracyManifest::leaderboard_accuracy`):
 
-| Leaderboard field (format 0.3, unchanged since 0.2) | From the manifest |
+| Leaderboard field (format 0.4, unchanged since 0.2) | From the manifest |
 |---|---|
 | `status` | `measured` |
 | `reference_tier` | `reference.tier` (must be `exact`) |
@@ -282,7 +282,7 @@ The benchmark tool copies the leaderboard's `accuracy` object from it
 | `prefill.top1_agreement_pct` | `read.summary.top1_agreement × 100` |
 | `prefill.ppl_ratio` | `read.summary.ppl_ratio` |
 | `decode.*` | the same fields of `write.summary` |
-| `settings.approximations` | `candidate.approximations` |
+| `settings.approximations` | `candidate.approximations`, plus a `kind` for every switch (see [methodology.md](methodology.md#approximation-switches)) |
 
 The leaderboard takes the plain top-1 agreement. The manifest additionally holds the top-1
 agreement without near-ties, the mismatch rate of the write path and all intervals.

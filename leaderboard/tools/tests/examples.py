@@ -48,6 +48,22 @@ def scenario(name, runs, language="en", sampling_preset="greedy", **extra):
     return item
 
 
+def origin(generated, mtp, lookup):
+    """Where the tokens of the counted runs came from; the rest was generated without a draft."""
+    return {"generated": generated, "mtp": mtp, "lookup": lookup, "normal": generated - mtp - lookup}
+
+
+def writing(reasoning, reasoning_rate, answer, answer_rate):
+    return {
+        "reasoning": {"tokens": reasoning, "tok_s": reasoning_rate},
+        "answer": {"tokens": answer, "tok_s": answer_rate},
+    }
+
+
+def reading(prompt, reused, effective_rate):
+    return {"prompt": prompt, "cold": prompt - reused, "reused": reused, "effective_tok_s": effective_rate}
+
+
 def finalise(document):
     """Recompute everything that is derived from other fields."""
     for item in document.get("scenarios", []):
@@ -71,7 +87,7 @@ def base_document():
     a compute path and a device profile.
     """
     document = {
-        "schema_version": "0.3",
+        "schema_version": "0.4",
         "result_id": "000000000000",
         "created_utc": "2026-12-20T10:00:00Z",
         "submission": {"github": "example-user", "state": "submitted", "license": "CC0-1.0"},
@@ -79,7 +95,7 @@ def base_document():
             "name": "moe-bench",
             "version": "0.0.0",
             "commit": fake_gitsha("tool"),
-            "suite_version": "0.1",
+            "suite_version": "0.2",
         },
         "challenge": {"source": "git-main-commit", "value": fake_gitsha("challenge")},
         "engine": {
@@ -130,12 +146,15 @@ def base_document():
         "settings": {
             "tier": "fast",
             "approximations": [
-                {"name": "trunk-precision-recipe", "value": "example-w8"},
-                {"name": "draft-experts", "value": "6 of 10"},
-                {"name": "prefill-precision", "value": "8 bit"},
-                {"name": "decode-precision", "value": "4 bit"},
-                {"name": "head-approximation", "value": "two-stage, 512 candidates"},
+                {"name": "trunk-precision-recipe", "kind": "number-format", "value": "example-w8"},
+                {"name": "draft-experts", "kind": "skipped-experts", "value": "6 of 10"},
+                {"name": "prefill-precision", "kind": "number-format", "value": "8 bit"},
+                {"name": "decode-precision", "kind": "number-format", "value": "4 bit"},
+                {"name": "head-approximation", "kind": "output-head", "value": "two-stage, 512 candidates"},
             ],
+            "computes_full_model": False,
+            "rounding_class": "example-f16",
+            "context_lookup": "on",
             "backend": "example-backend",
             "threads": 16,
             "context": 16384,
@@ -149,23 +168,38 @@ def base_document():
             "temp_c_before": 41,
             "temp_c_after": 67,
             "throttled": False,
+            "power_limit_w": 120,
         },
         "session": {"attempt_index": 1, "aborted_runs": 0},
         "scenarios": [
             scenario("decode-short", [10.1, 10.3, 10.2, 10.0, 10.2],
-                     draft={"tokens_per_pass": 1.8, "acceptance_pct": 78.5, "pass_ms": 176.5}),
+                     draft={"tokens_per_pass": 1.8, "acceptance_pct": 78.5, "pass_ms": 176.5},
+                     origin=origin(640, 250, 40), writing=writing(200, 9.6, 440, 10.5)),
             scenario("decode-long", [9.8, 9.9, 9.7, 9.9, 9.8],
-                     draft={"tokens_per_pass": 1.9, "acceptance_pct": 76.0, "pass_ms": 193.9}),
-            scenario("prefill-512", [100.5, 101.0, 99.5, 100.0, 100.2], marks=["token-not-visible"]),
-            scenario("prefill-8k", [90.0, 91.5, 90.5, 89.5, 90.2], marks=["token-not-visible"]),
+                     draft={"tokens_per_pass": 1.9, "acceptance_pct": 76.0, "pass_ms": 193.9},
+                     origin=origin(10240, 4000, 600), writing=writing(3000, 9.2, 7240, 10.1)),
+            scenario("prefill-512", [100.5, 101.0, 99.5, 100.0, 100.2], marks=["token-not-visible"],
+                     reading=reading(2560, 10, 100.6)),
+            scenario("prefill-8k", [90.0, 91.5, 90.5, 89.5, 90.2], marks=["token-not-visible"],
+                     reading=reading(40960, 10, 90.3)),
             scenario("ttft-chat", [800.0, 790.0, 810.0, 805.0, 795.0]),
             scenario("memory-peak-rss", [1500, 1502, 1501, 1500, 1503]),
             scenario("decode-short", [9.6, 9.8, 9.7, 9.5, 9.7], language="de",
-                     draft={"tokens_per_pass": 1.6, "acceptance_pct": 74.0}),
+                     draft={"tokens_per_pass": 1.6, "acceptance_pct": 74.0},
+                     origin=origin(640, 220, 20), writing=writing(200, 9.1, 440, 10.0)),
             scenario("decode-long", [9.4, 9.5, 9.3, 9.5, 9.4], language="de",
-                     draft={"tokens_per_pass": 1.8}),
-            scenario("prefill-512", [100.1, 100.8, 99.9, 100.3, 100.0], language="de", marks=["token-not-visible"]),
-            scenario("prefill-8k", [89.8, 91.0, 90.4, 89.9, 90.0], language="de", marks=["token-not-visible"]),
+                     draft={"tokens_per_pass": 1.8},
+                     origin=origin(10240, 3700, 500), writing=writing(3000, 8.8, 7240, 9.7)),
+            scenario("prefill-512", [100.1, 100.8, 99.9, 100.3, 100.0], language="de", marks=["token-not-visible"],
+                     reading=reading(2560, 10, 100.5)),
+            scenario("prefill-8k", [89.8, 91.0, 90.4, 89.9, 90.0], language="de", marks=["token-not-visible"],
+                     reading=reading(40960, 10, 90.0)),
+            scenario("parallel-2-total", [14.0, 14.2, 14.1, 13.9, 14.0], origin=origin(2560, 900, 100),
+                     users={"count": 2, "all_writing_s": [30.1, 29.8, 30.0, 30.4, 30.2]}),
+            scenario("parallel-2-writing", [15.0, 15.2, 15.1, 14.9, 15.0]),
+            scenario("parallel-2-stream", [7.6, 7.7, 7.6, 7.5, 7.6]),
+            scenario("parallel-2-slowest", [7.4, 7.5, 7.4, 7.3, 7.4]),
+            scenario("parallel-2-ttft-p95", [2100.0, 2050.0, 2080.0, 2120.0, 2090.0]),
         ],
         "accuracy": {
             "status": "measured",
@@ -207,6 +241,8 @@ def exact_document():
     document["engine"]["binary_sha256"] = fake_sha256("binary-exact")
     document["settings"]["tier"] = "exact"
     document["settings"]["approximations"] = []
+    document["settings"]["computes_full_model"] = True
+    document["settings"]["rounding_class"] = "exact"
     for path in ("prefill", "decode"):
         document["accuracy"][path].update(
             {"kld_mean": 0.00002, "kld_p99": 0.0003, "top1_agreement_pct": 99.98, "ppl_ratio": 1.0}
@@ -219,7 +255,7 @@ def exact_document():
 
 
 def minimal_other_engine_document():
-    """Another engine, only the mandatory fields."""
+    """Another engine, only the mandatory fields; it reports no counters."""
     document = base_document()
     document["engine"] = {
         "name": "example-engine",
@@ -248,6 +284,11 @@ def minimal_other_engine_document():
         for item in document["scenarios"]
         if item["id"] in validate.REQUIRED_SCENARIOS and item["language"] == "en"
     ]
+    for item in document["scenarios"]:
+        for name in ("origin", "writing", "reading"):
+            if name in item:
+                item[name] = "not-reported"
+    document["settings"]["context_lookup"] = "not-reported"
     return finalise(document)
 
 
@@ -255,7 +296,10 @@ def not_measured_document():
     """Another engine measured over its HTTP interface: no accuracy, no token ids, throttling unknown."""
     document = minimal_other_engine_document()
     document["engine"]["binary_sha256"] = fake_sha256("binary-other-http")
-    document["settings"]["approximations"] = [{"name": "undeclared", "value": "unknown"}]
+    document["settings"]["approximations"] = [{"name": "undeclared", "kind": "unknown", "value": "unknown"}]
+    document["settings"]["computes_full_model"] = "unknown"
+    document["settings"]["rounding_class"] = "unknown"
+    document["conditions"]["power_limit_w"] = "unknown"
     document["accuracy"] = {"status": "not-measured"}
     document["conditions"]["throttled"] = "unknown"
     del document["determinism"]["token_ids"]
@@ -272,10 +316,31 @@ def reproduced_not_measured_document():
     return finalise(document)
 
 
+def without_format_0_4(document, version):
+    """Takes out everything format 0.4 added."""
+    document["schema_version"] = version
+    document["tool"]["suite_version"] = "0.1"
+    del document["conditions"]["power_limit_w"]
+    for name in ("computes_full_model", "rounding_class", "context_lookup"):
+        del document["settings"][name]
+    for item in document["settings"]["approximations"]:
+        del item["kind"]
+    document["scenarios"] = [
+        {key: value for key, value in item.items() if key not in ("origin", "writing", "reading", "users")}
+        for item in document["scenarios"]
+        if not item["id"].startswith("parallel-2-")
+    ]
+    return document
+
+
+def legacy_format_0_3_document():
+    """A file of format 0.3: conditions and the origin of the tokens not stated. Still readable."""
+    return finalise(without_format_0_4(base_document(), "0.3"))
+
+
 def legacy_format_0_2_document():
     """A file of format 0.2: no language, no draft statistics, no device profile. Still readable."""
-    document = minimal_other_engine_document()
-    document["schema_version"] = "0.2"
+    document = without_format_0_4(minimal_other_engine_document(), "0.2")
     document["engine"]["binary_sha256"] = fake_sha256("binary-other-0.2")
     for item in document["scenarios"]:
         del item["language"]
@@ -289,6 +354,7 @@ VALID = {
     "other-engine-not-measured": not_measured_document,
     "other-engine-not-measured-reproduced": reproduced_not_measured_document,
     "legacy-format-0.2": legacy_format_0_2_document,
+    "legacy-format-0.3": legacy_format_0_3_document,
 }
 
 
@@ -552,6 +618,45 @@ def _compute_path_with_spaces(document):
     document["engine"]["compute_path"] = "gen 2 fast"
 
 
+def _origin_does_not_add_up(document):
+    document["scenarios"][0]["origin"]["normal"] += 1
+
+
+def _missing_origin(document):
+    del document["scenarios"][0]["origin"]
+
+
+def _unreported_origin_as_zero(document):
+    document["scenarios"][0]["origin"] = 0
+
+
+def _reused_tokens_in_a_cold_run(document):
+    document["scenarios"][2]["reading"] = reading(2560, 1000, 164.0)
+
+
+def _missing_power_limit(document):
+    del document["conditions"]["power_limit_w"]
+
+
+def _missing_rounding_class(document):
+    del document["settings"]["rounding_class"]
+
+
+def _skipped_experts_called_a_full_model(document):
+    document["settings"]["computes_full_model"] = True
+
+
+def _lookup_off_with_tokens_from_lookup(document):
+    document["settings"]["context_lookup"] = "off"
+    finalise(document)
+
+
+def _users_that_never_wrote_together(document):
+    for item in document["scenarios"]:
+        if item["id"] == "parallel-2-total":
+            item["users"]["all_writing_s"] = [0, 0, 0, 0, 0]
+
+
 # name -> (mutation, the finding codes the validator must report, nothing else)
 INVALID = {
     "unknown-field": (_unknown_field, {"schema", "privacy"}),
@@ -601,6 +706,15 @@ INVALID = {
     "device-profile-without-bandwidth": (_device_profile_without_bandwidth, {"schema"}),
     "device-profile-with-serial-number": (_device_profile_with_serial_number, {"schema", "privacy"}),
     "compute-path-with-spaces": (_compute_path_with_spaces, {"schema"}),
+    "origin-does-not-add-up": (_origin_does_not_add_up, {"stats"}),
+    "missing-origin": (_missing_origin, {"plausibility"}),
+    "unreported-origin-as-zero": (_unreported_origin_as_zero, {"schema"}),
+    "reused-tokens-in-a-cold-run": (_reused_tokens_in_a_cold_run, {"plausibility"}),
+    "missing-power-limit": (_missing_power_limit, {"schema"}),
+    "missing-rounding-class": (_missing_rounding_class, {"schema"}),
+    "skipped-experts-called-a-full-model": (_skipped_experts_called_a_full_model, {"plausibility"}),
+    "lookup-off-with-tokens-from-lookup": (_lookup_off_with_tokens_from_lookup, {"plausibility"}),
+    "users-that-never-wrote-together": (_users_that_never_wrote_together, {"plausibility"}),
 }
 
 
@@ -623,7 +737,7 @@ def generated_files():
         files["invalid/%s.json" % name] = to_text(invalid_document(name))
     # Raw text on purpose: a JSON library would never write a key twice.
     duplicate = to_text(base_document()).replace(
-        '"schema_version": "0.3",', '"schema_version": "0.3",\n  "schema_version": "0.3",', 1
+        '"schema_version": "0.4",', '"schema_version": "0.4",\n  "schema_version": "0.4",', 1
     )
     files["invalid/duplicate-key.json"] = duplicate
     return files

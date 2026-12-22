@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use moe_bench::report::Manifest;
-use moe_bench::toy::{ToyConfig, ToyServer};
+use moe_bench::toy::{ToyConfig, ToyOrigin, ToyServer};
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_moe-bench");
@@ -162,7 +162,7 @@ fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
     let file = result_file(&dir);
     let document: Value =
         serde_json::from_str(&std::fs::read_to_string(&file).expect("file")).expect("json");
-    assert_eq!(document["schema_version"], "0.3");
+    assert_eq!(document["schema_version"], "0.4");
     assert_eq!(document["determinism"]["kind"], "token-ids");
     assert_eq!(document["accuracy"]["status"], "measured");
     assert!(document["accuracy"]["decode"].is_object());
@@ -196,7 +196,7 @@ fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
     ] {
         assert!(ids.contains(&id), "{id} missing in {ids:?}");
     }
-    // Format 0.3: one English series per scenario, with its sampling preset; the toy
+    // Since format 0.3: one English series per scenario, with its sampling preset; the toy
     // reports drafting counters, so the generation rates carry draft statistics.
     for scenario in document["scenarios"].as_array().expect("scenarios") {
         assert_eq!(scenario["language"], "en");
@@ -209,6 +209,7 @@ fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
         .find(|s| s["id"] == "decode-long")
         .expect("decode-long");
     assert_eq!(long["draft"]["tokens_per_pass"], 2.0);
+    assert_statements(&document);
     assert_eq!(document["device_profile"]["memory_read_gb_s"], 200.0);
     // The address of the endpoint is not in the file.
     let raw = std::fs::read_to_string(&file).expect("file");
@@ -237,6 +238,46 @@ fn validator_accepts_a_run(tolerate_noise: bool) -> bool {
         text(&check)
     );
     true
+}
+
+/// What format 0.4 states next to every speed. The built-in toy claims 40 % of every answer
+/// for the draft head and 10 % for lookup, rounded down per answer.
+fn assert_statements(document: &Value) {
+    let scenario = |id: &str| {
+        document["scenarios"]
+            .as_array()
+            .expect("scenarios")
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    let short = scenario("decode-short");
+    assert_eq!(
+        short["origin"],
+        serde_json::json!({"generated": 640, "mtp": 255, "lookup": 60, "normal": 325})
+    );
+    assert_eq!(short["writing"]["answer"]["tokens"], 640);
+    assert_eq!(short["writing"]["reasoning"]["tokens"], 0);
+    // 128 tokens at 4,000 tokens per second: far too short for a speed, and marked.
+    assert_eq!(short["marks"], serde_json::json!(["short-window"]));
+    let reading = &scenario("prefill-8k")["reading"];
+    let count = |name: &str| reading[name].as_u64().expect("count");
+    assert_eq!(count("cold") + count("reused"), count("prompt"));
+    assert!(count("cold") > 0);
+    for users in [2, 4, 8] {
+        let total = scenario(&format!("parallel-{users}-total"));
+        assert_eq!(total["users"]["count"], users);
+        assert_eq!(
+            total["users"]["all_writing_s"].as_array().map(Vec::len),
+            Some(5)
+        );
+        assert_eq!(total["origin"]["generated"], 5 * 256 * users);
+        scenario(&format!("parallel-{users}-writing"));
+        scenario(&format!("parallel-{users}-slowest"));
+    }
+    assert_eq!(document["settings"]["context_lookup"], "on");
+    assert_eq!(document["settings"]["computes_full_model"], false);
+    assert_eq!(document["conditions"]["power_limit_w"], 120);
 }
 
 #[test]
@@ -412,7 +453,7 @@ fn an_incomplete_session_or_manifest_gets_no_leaderboard_file() {
         ("fast", serde_json::json!([])),
         (
             "exact",
-            serde_json::json!([{"name": "draft-experts", "value": "6 of 10"}]),
+            serde_json::json!([{"name": "draft-experts", "kind": "skipped-experts", "value": "6 of 10"}]),
         ),
     ] {
         let dir = scratch(&format!("contradiction-{tier}"));
@@ -427,6 +468,39 @@ fn an_incomplete_session_or_manifest_gets_no_leaderboard_file() {
             text(&output)
         );
     }
+
+    // Conditions a speed means nothing without.
+    for (name, expected) in [
+        ("rounding_class", "settings.rounding_class"),
+        ("computes_full_model", "settings.computes_full_model"),
+    ] {
+        let dir = scratch(&format!("no-{name}"));
+        let mut manifest = Manifest::template();
+        manifest["settings"]
+            .as_object_mut()
+            .expect("settings")
+            .remove(name);
+        let output = full_run(&dir, &manifest, "decode-short", TOY);
+        assert!(!output.status.success(), "{name}");
+        assert!(text(&output).contains(expected), "{}", text(&output));
+    }
+    let dir = scratch("no-power-limit");
+    let mut manifest = Manifest::template();
+    let fields = manifest.as_object_mut().expect("object");
+    fields.remove("power_limit_w");
+    fields.remove("device_profile");
+    let output = full_run(&dir, &manifest, "decode-short", TOY);
+    assert!(text(&output).contains("power_limit_w"), "{}", text(&output));
+    // Left-out experts can not be passed off as the whole model.
+    let dir = scratch("full-model-claim");
+    let mut manifest = Manifest::template();
+    manifest["settings"]["computes_full_model"] = true.into();
+    let output = full_run(&dir, &manifest, "decode-short", TOY);
+    assert!(
+        text(&output).contains("settings.computes_full_model"),
+        "{}",
+        text(&output)
+    );
 
     // A session without the mandatory scenarios.
     let dir = scratch("too-few-scenarios");
@@ -476,6 +550,7 @@ fn foreign_endpoint_file_is_accepted(tolerate_noise: bool) -> bool {
             tok_per_s: 4000.0,
             prefill_tok_per_s: Some(20_000.0),
             reasoning_tokens: 3,
+            with_cached_count: false,
             ..ToyConfig::default()
         },
         0,
@@ -495,6 +570,12 @@ fn foreign_endpoint_file_is_accepted(tolerate_noise: bool) -> bool {
     manifest.as_object_mut().expect("object").remove("accuracy");
     manifest["settings"]["tier"] = "exact".into();
     manifest["settings"]["approximations"] = serde_json::json!([]);
+    manifest["settings"]["computes_full_model"] = true.into();
+    manifest["power_limit_w"] = "unknown".into();
+    manifest["device_profile"]
+        .as_object_mut()
+        .expect("profile")
+        .remove("power_limit_w");
     let output = full_run(
         &dir,
         &manifest,
@@ -526,6 +607,18 @@ fn foreign_endpoint_file_is_accepted(tolerate_noise: bool) -> bool {
         serde_json::json!([])
     );
     assert_eq!(document["conditions"]["throttled"], "unknown");
+    // What this endpoint does not report is named, never written as zero.
+    assert_eq!(document["settings"]["context_lookup"], "not-reported");
+    assert_eq!(document["conditions"]["power_limit_w"], "unknown");
+    for scenario in document["scenarios"].as_array().expect("scenarios") {
+        let id = scenario["id"].as_str().unwrap_or("");
+        if id.starts_with("decode-") || id.ends_with("-total") {
+            assert_eq!(scenario["origin"], "not-reported", "{id}");
+        }
+        if id.starts_with("prefill-") {
+            assert_eq!(scenario["reading"], "not-reported", "{id}");
+        }
+    }
     let determinism = &document["determinism"];
     assert_eq!(determinism["kind"], "text");
     assert!(determinism.get("token_ids").is_none());
@@ -740,4 +833,88 @@ fn compare_alternates_and_reports_the_ratio() {
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), ids.len(), "request ids repeat");
+}
+
+#[test]
+fn a_series_without_lookup_is_a_series_of_its_own() {
+    let _serial = serial();
+    let start = |lookup, lookup_pct| {
+        ToyServer::start(
+            ToyConfig {
+                tok_per_s: 1000.0,
+                lookup,
+                engine_counters: Some(ToyOrigin {
+                    mtp_pct: 40,
+                    lookup_pct,
+                    foreign_tokens: 0,
+                }),
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy")
+    };
+    let measure = |server: &ToyServer, dir: &Path| {
+        run(&[
+            "run",
+            "--url",
+            &server.base_url(),
+            "--label",
+            "engine",
+            "--without-lookup",
+            "--remote",
+            "--scenarios",
+            "agent-prose,agent-copy",
+            "--runs",
+            "2",
+            "--no-determinism",
+            "--out-dir",
+            dir.to_str().expect("path"),
+            "--quiet",
+        ])
+    };
+    let dir = scratch("without-lookup");
+    let output = measure(&start(Some(false), 0), &dir);
+    assert!(output.status.success(), "{}", text(&output));
+    // Its report does not overwrite the one of the ordinary series.
+    let report: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("moe-bench-report-engine-no-lookup.json"))
+            .expect("report"),
+    )
+    .expect("json");
+    assert_eq!(report["context_lookup"]["setting"], "off");
+    assert_eq!(report["context_lookup"]["series_without_lookup"], true);
+    let prose = &report["scenarios"][0];
+    assert_eq!(prose["origin"]["lookup"], 0);
+    assert_eq!(prose["origin"]["mtp"], 480);
+    assert_eq!(prose["counted_runs"], 2);
+    let mean = &report["writing_mean"][0];
+    assert_eq!(mean["language"], "en");
+    assert_eq!(mean["included"], serde_json::json!(["agent-prose"]));
+    assert_eq!(
+        mean["excluded"],
+        serde_json::json!([{"scenario": "agent-copy", "reason": "copying-task"}])
+    );
+    // Nothing was declared about the conditions, and the report says so.
+    assert_eq!(report["conditions"]["power_limit_w"], "not-stated");
+    let console = text(&output);
+    assert!(console.contains("from the draft head"), "{console}");
+    assert!(console.contains("mean of the writing tasks"), "{console}");
+
+    // An endpoint that says lookup is on is refused before anything is measured.
+    let server = start(Some(true), 10);
+    let output = measure(&server, &scratch("lookup-on"));
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("without lookup"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        server
+            .stats
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }

@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.3",
-  "result_id": "7aaae0cc9bca",
+  "schema_version": "0.4",
+  "result_id": "8375d78ff459",
   "created_utc": "2026-12-20T10:00:00Z",
   "submission": {
     "github": "example-user",
@@ -11,7 +11,7 @@
     "name": "moe-bench",
     "version": "0.0.0",
     "commit": "e539d0b20246fdc8724b57ca5ebf6451d4ef5122",
-    "suite_version": "0.1"
+    "suite_version": "0.2"
   },
   "challenge": {
     "source": "git-main-commit",
@@ -104,25 +104,33 @@
     "approximations": [
       {
         "name": "trunk-precision-recipe",
+        "kind": "number-format",
         "value": "example-w8"
       },
       {
         "name": "draft-experts",
+        "kind": "skipped-experts",
         "value": "6 of 10"
       },
       {
         "name": "prefill-precision",
+        "kind": "number-format",
         "value": "8 bit"
       },
       {
         "name": "decode-precision",
+        "kind": "number-format",
         "value": "4 bit"
       },
       {
         "name": "head-approximation",
+        "kind": "output-head",
         "value": "two-stage, 512 candidates"
       }
     ],
+    "computes_full_model": false,
+    "rounding_class": "example-f16",
+    "context_lookup": "on",
     "backend": "example-backend",
     "threads": 16,
     "context": 16384,
@@ -137,7 +145,8 @@
     "idle_cpu_pct": 0.8,
     "temp_c_before": 41,
     "temp_c_after": 67,
-    "throttled": false
+    "throttled": false,
+    "power_limit_w": 120
   },
   "session": {
     "attempt_index": 1,
@@ -162,6 +171,22 @@
         "acceptance_pct": 78.5,
         "pass_ms": 176.5
       },
+      "origin": {
+        "generated": 640,
+        "mtp": 250,
+        "lookup": 40,
+        "normal": 350
+      },
+      "writing": {
+        "reasoning": {
+          "tokens": 200,
+          "tok_s": 9.6
+        },
+        "answer": {
+          "tokens": 440,
+          "tok_s": 10.5
+        }
+      },
       "median": 10.2,
       "min": 10.0,
       "max": 10.3,
@@ -185,6 +210,22 @@
         "acceptance_pct": 76.0,
         "pass_ms": 193.9
       },
+      "origin": {
+        "generated": 10240,
+        "mtp": 4000,
+        "lookup": 600,
+        "normal": 5640
+      },
+      "writing": {
+        "reasoning": {
+          "tokens": 3000,
+          "tok_s": 9.2
+        },
+        "answer": {
+          "tokens": 7240,
+          "tok_s": 10.1
+        }
+      },
       "median": 9.8,
       "min": 9.7,
       "max": 9.9,
@@ -206,6 +247,12 @@
       "marks": [
         "token-not-visible"
       ],
+      "reading": {
+        "prompt": 2560,
+        "cold": 2550,
+        "reused": 10,
+        "effective_tok_s": 100.6
+      },
       "median": 100.2,
       "min": 99.5,
       "max": 101.0,
@@ -227,6 +274,12 @@
       "marks": [
         "token-not-visible"
       ],
+      "reading": {
+        "prompt": 40960,
+        "cold": 40950,
+        "reused": 10,
+        "effective_tok_s": 90.3
+      },
       "median": 90.2,
       "min": 89.5,
       "max": 91.5,
@@ -285,6 +338,22 @@
         "tokens_per_pass": 1.6,
         "acceptance_pct": 74.0
       },
+      "origin": {
+        "generated": 640,
+        "mtp": 220,
+        "lookup": 20,
+        "normal": 400
+      },
+      "writing": {
+        "reasoning": {
+          "tokens": 200,
+          "tok_s": 9.1
+        },
+        "answer": {
+          "tokens": 440,
+          "tok_s": 10.0
+        }
+      },
       "median": 9.7,
       "min": 9.5,
       "max": 9.8,
@@ -305,6 +374,22 @@
       ],
       "draft": {
         "tokens_per_pass": 1.8
+      },
+      "origin": {
+        "generated": 10240,
+        "mtp": 3700,
+        "lookup": 500,
+        "normal": 6040
+      },
+      "writing": {
+        "reasoning": {
+          "tokens": 3000,
+          "tok_s": 8.8
+        },
+        "answer": {
+          "tokens": 7240,
+          "tok_s": 9.7
+        }
       },
       "median": 9.4,
       "min": 9.3,
@@ -327,6 +412,12 @@
       "marks": [
         "token-not-visible"
       ],
+      "reading": {
+        "prompt": 2560,
+        "cold": 2550,
+        "reused": 10,
+        "effective_tok_s": 100.5
+      },
       "median": 100.1,
       "min": 99.9,
       "max": 100.8,
@@ -348,10 +439,122 @@
       "marks": [
         "token-not-visible"
       ],
+      "reading": {
+        "prompt": 40960,
+        "cold": 40950,
+        "reused": 10,
+        "effective_tok_s": 90.0
+      },
       "median": 90.0,
       "min": 89.8,
       "max": 91.0,
       "cv_pct": 0.545
+    },
+    {
+      "id": "parallel-2-total",
+      "language": "en",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        14.0,
+        14.2,
+        14.1,
+        13.9,
+        14.0
+      ],
+      "origin": {
+        "generated": 2560,
+        "mtp": 900,
+        "lookup": 100,
+        "normal": 1560
+      },
+      "users": {
+        "count": 2,
+        "all_writing_s": [
+          30.1,
+          29.8,
+          30.0,
+          30.4,
+          30.2
+        ]
+      },
+      "median": 14.0,
+      "min": 13.9,
+      "max": 14.2,
+      "cv_pct": 0.812
+    },
+    {
+      "id": "parallel-2-writing",
+      "language": "en",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        15.0,
+        15.2,
+        15.1,
+        14.9,
+        15.0
+      ],
+      "median": 15.0,
+      "min": 14.9,
+      "max": 15.2,
+      "cv_pct": 0.758
+    },
+    {
+      "id": "parallel-2-stream",
+      "language": "en",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        7.6,
+        7.7,
+        7.6,
+        7.5,
+        7.6
+      ],
+      "median": 7.6,
+      "min": 7.5,
+      "max": 7.7,
+      "cv_pct": 0.93
+    },
+    {
+      "id": "parallel-2-slowest",
+      "language": "en",
+      "unit": "tok/s",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        7.4,
+        7.5,
+        7.4,
+        7.3,
+        7.4
+      ],
+      "median": 7.4,
+      "min": 7.3,
+      "max": 7.5,
+      "cv_pct": 0.956
+    },
+    {
+      "id": "parallel-2-ttft-p95",
+      "language": "en",
+      "unit": "ms",
+      "sampling_preset": "greedy",
+      "warmup_runs": 1,
+      "runs": [
+        2100.0,
+        2050.0,
+        2080.0,
+        2120.0,
+        2090.0
+      ],
+      "median": 2090.0,
+      "min": 2050.0,
+      "max": 2120.0,
+      "cv_pct": 1.24
     }
   ],
   "accuracy": {

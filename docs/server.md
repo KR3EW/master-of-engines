@@ -426,7 +426,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
 - `draft_sources`: per source (`model` is the model's own draft head, then `lookup` and
   `prediction`) the proposals, the rows computed, the accepted tokens, the acceptance, and rows and
   accepted tokens by draft depth (`rows_by_depth`, `accepted_by_depth`, index 0 is the first token
-  after the mandatory row);
+  after the mandatory row). `moe serve --draft-sources mtp` leaves out the lookup, `--draft-sources
+  lookup` the draft head; the answers stay the same;
 - `mtp_calls`, `mtp_steps`, `mtp_coupled` (draft tokens of the draft head are drawn with the same
   sampler and noise as the answer), `mtp_mean_confidence`;
 - `held_conversations`, `held_tokens`, `held_bytes`, `max_held_bytes`, `cached_tokens`, and

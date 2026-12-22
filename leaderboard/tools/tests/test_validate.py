@@ -33,7 +33,8 @@ import examples  # noqa: E402
 import validate  # noqa: E402
 
 SCHEMA_DIR = os.path.join(TOOLS, "..", "schema")
-SCHEMA_PATH = os.path.join(SCHEMA_DIR, "result-0.3.schema.json")
+SCHEMA_PATH = os.path.join(SCHEMA_DIR, "result-0.4.schema.json")
+SCHEMA_PATH_0_3 = os.path.join(SCHEMA_DIR, "result-0.3.schema.json")
 SCHEMA_PATH_0_2 = os.path.join(SCHEMA_DIR, "result-0.2.schema.json")
 NOW = datetime.datetime(2026, 12, 21, 12, 0, 0, tzinfo=datetime.timezone.utc)
 NOW_TEXT = "2026-12-21T12:00:00Z"
@@ -118,9 +119,9 @@ class ExampleFiles(unittest.TestCase):
 
 class SchemaSubset(unittest.TestCase):
     def test_schema_uses_only_supported_keywords(self):
-        for path in (SCHEMA_PATH, SCHEMA_PATH_0_2):
+        for path in (SCHEMA_PATH, SCHEMA_PATH_0_3, SCHEMA_PATH_0_2):
             validate.SchemaValidator(load_schema(path))  # raises SchemaError otherwise
-        self.assertEqual(sorted(new_validator().validators), ["0.2", "0.3"])
+        self.assertEqual(sorted(new_validator().validators), ["0.2", "0.3", "0.4"])
 
     def test_unsupported_keyword_is_refused(self):
         for broken in (
@@ -138,7 +139,7 @@ class SchemaSubset(unittest.TestCase):
     def test_every_object_in_the_schema_is_closed(self):
         def walk(node, where):
             if isinstance(node, dict):
-                if node.get("type") == "object":
+                if "object" in str(node.get("type")):
                     self.assertIs(node.get("additionalProperties"), False, where)
                 for key, value in node.items():
                     walk(value, where + "/" + key)
@@ -224,7 +225,7 @@ class SchemaSubset(unittest.TestCase):
         documents = [build() for build in examples.VALID.values()]
         documents += [examples.invalid_document(name) for name in examples.INVALID]
         documents += [[], "text", 5, None, {}]
-        for path in (SCHEMA_PATH, SCHEMA_PATH_0_2):
+        for path in (SCHEMA_PATH, SCHEMA_PATH_0_3, SCHEMA_PATH_0_2):
             schema = load_schema(path)
             jsonschema.Draft202012Validator.check_schema(schema)
             reference = jsonschema.Draft202012Validator(schema)
@@ -482,7 +483,7 @@ class Format02(unittest.TestCase):
     def test_format_0_1_stays_as_a_file_but_is_refused(self):
         old_schema = os.path.join(TOOLS, "..", "schema", "result-0.1.schema.json")
         self.assertTrue(os.path.isfile(old_schema))
-        self.assertEqual(validate.SCHEMA_VERSION, "0.3")
+        self.assertEqual(validate.SCHEMA_VERSION, "0.4")
         document = examples.base_document()
         document["schema_version"] = "0.1"
         codes, findings = check(document)
@@ -543,19 +544,20 @@ class Format02(unittest.TestCase):
         examples.finalise(fast)
         self.assertEqual(check(fast)[0], {"plausibility"})
         exact = examples.exact_document()
-        exact["settings"]["approximations"] = [{"name": "draft-experts", "value": "6"}]
+        exact["settings"]["approximations"] = [{"name": "draft-experts", "kind": "skipped-experts", "value": "6"}]
+        exact["settings"]["computes_full_model"] = False
         examples.finalise(exact)
         self.assertEqual(check(exact)[0], {"plausibility"})
 
     def test_approximation_entries_are_name_and_value(self):
         for entry in (
-            {"name": "draft-experts"},
-            {"value": "6"},
-            {"name": "draft-experts", "value": 6},
-            {"name": "Draft Experts", "value": "6"},
-            {"name": "draft-experts", "value": ""},
-            {"name": "draft-experts", "value": "<b>6</b>"},
-            {"name": "draft-experts", "value": "6", "note": "x"},
+            {"name": "draft-experts", "kind": "skipped-experts"},
+            {"kind": "skipped-experts", "value": "6"},
+            {"name": "draft-experts", "kind": "skipped-experts", "value": 6},
+            {"name": "Draft Experts", "kind": "skipped-experts", "value": "6"},
+            {"name": "draft-experts", "kind": "skipped-experts", "value": ""},
+            {"name": "draft-experts", "kind": "skipped-experts", "value": "<b>6</b>"},
+            {"name": "draft-experts", "kind": "skipped-experts", "value": "6", "note": "x"},
             "draft-experts=6",
         ):
             document = examples.base_document()
@@ -726,7 +728,7 @@ class Format03(unittest.TestCase):
         self.assertEqual(check(document)[0], set())
         codes, findings = check(document, submission=True)
         self.assertEqual(codes, {"schema"})
-        self.assertIn("must use format 0.3", findings[0].message)
+        self.assertIn("must use format 0.4", findings[0].message)
         # Fields of 0.3 are unknown to 0.2, and 0.3 needs the language.
         with_language = copy.deepcopy(document)
         with_language["scenarios"][0]["language"] = "en"
@@ -745,6 +747,160 @@ class Format03(unittest.TestCase):
         document = examples.base_document()
         document["schema_version"] = "0.9"
         self.assertEqual(check(document)[0], {"schema"})
+
+
+class Format04(unittest.TestCase):
+    """What format 0.4 added: origin of the tokens, reasoning and answer apart, cold and reused
+    prompt tokens apart, several users, and the conditions a speed must be stated with."""
+
+    def change(self, mutate, codes, note=None):
+        document = examples.base_document()
+        mutate(document)
+        if "schema" not in codes:  # the identifier needs every field
+            examples.finalise(document)
+        got, findings = check(document)
+        self.assertEqual(got, codes, note or findings)
+
+    def scenario(self, document, name):
+        return next(item for item in document["scenarios"] if item["id"] == name)
+
+    def test_origin_is_mandatory_and_adds_up(self):
+        def put(value):
+            return lambda d: d["scenarios"][0].update(origin=value)
+        whole = {"generated": 640, "mtp": 250, "lookup": 40, "normal": 350}
+        self.change(put(whole), set())
+        self.change(put("not-reported"), set())
+        self.change(put(dict(whole, normal=351)), {"stats"})
+        self.change(put({"generated": 640, "mtp": 250, "lookup": 40}), {"schema"})
+        self.change(put(dict(whole, lookup="not-reported")), {"schema"})
+        self.change(put("unknown"), {"schema"})
+        self.change(put(0), {"schema"})
+        self.change(lambda d: d["scenarios"][0].pop("origin"), {"plausibility"})
+        self.change(lambda d: d["scenarios"][2].update(origin=whole), {"plausibility"})
+
+    def test_reasoning_and_answer_are_apart(self):
+        def put(value):
+            return lambda d: d["scenarios"][0].update(writing=value)
+        self.change(put({"reasoning": {"tokens": 200, "tok_s": 9.0}, "answer": {"tokens": 440}}), set())
+        self.change(put("not-reported"), set())
+        # Together they are all generated tokens.
+        self.change(put({"reasoning": {"tokens": 200}, "answer": {"tokens": 441}}), {"stats"})
+        self.change(put({"answer": {"tokens": 640}}), {"schema"})
+        self.change(lambda d: d["scenarios"][0].pop("writing"), {"plausibility"})
+
+    def test_reused_prompt_tokens_are_apart_and_few_in_a_cold_scenario(self):
+        def put(value):
+            return lambda d: d["scenarios"][2].update(reading=value)
+        self.change(put({"prompt": 2560, "cold": 2550, "reused": 10, "effective_tok_s": 100.6}), set())
+        self.change(put("not-reported"), set())
+        self.change(put({"prompt": 2560, "cold": 2560, "reused": 10, "effective_tok_s": 100.6}), {"stats"})
+        # More than 5 % reused: that was not a cold run.
+        self.change(put({"prompt": 2560, "cold": 2400, "reused": 160, "effective_tok_s": 107.0}), {"plausibility"})
+        # The effective rate counts more tokens over the same time, it can not be lower.
+        self.change(put({"prompt": 2560, "cold": 2550, "reused": 10, "effective_tok_s": 90.0}), {"stats"})
+        self.change(lambda d: d["scenarios"][2].pop("reading"), {"plausibility"})
+
+    def test_several_users(self):
+        def put(**values):
+            return lambda d: self.scenario(d, "parallel-2-total").update(**values)
+        window = [2.0, 2.1, 2.0, 1.9, 2.0]
+        self.change(put(users={"count": 2, "all_writing_s": window}), set())
+        self.change(put(users={"count": 4, "all_writing_s": window}), {"plausibility"})
+        self.change(put(users={"count": 2, "all_writing_s": window + [2.0]}), {"stats"})
+        self.change(lambda d: self.scenario(d, "parallel-2-total").pop("users"), {"plausibility"})
+        # Users that did not write at the same time, or hardly: the file has to say so.
+        short = {"count": 2, "all_writing_s": [0.4, 2.0, 2.0, 2.0, 2.0]}
+        self.change(put(users=short), {"plausibility"})
+        self.change(put(users=short, marks=["short-window"]), set())
+        never = {"count": 2, "all_writing_s": [0, 0, 0, 0, 0]}
+        self.change(put(users=never, marks=["not-simultaneous"]), set())
+        # The slowest user is not faster than the median user.
+        self.change(lambda d: self.scenario(d, "parallel-2-slowest").update(runs=[90.0] * 5), {"stats"})
+
+    def test_two_four_and_eight_users_are_part_of_the_format(self):
+        for users in (2, 4, 8, 16):
+            for suffix, unit in (("total", "tok/s"), ("writing", "tok/s"), ("stream", "tok/s"),
+                                 ("slowest", "tok/s"), ("ttft-p95", "ms")):
+                self.assertEqual(validate.UNIT_BY_SCENARIO["parallel-%d-%s" % (users, suffix)], unit)
+
+    def test_power_limit_is_stated(self):
+        def put(value):
+            return lambda d: d["conditions"].update(power_limit_w=value)
+        self.change(lambda d: d["conditions"].pop("power_limit_w"), {"schema"})
+        self.change(put("unknown"), {"plausibility"})  # the device profile says 120
+        self.change(put(90), {"plausibility"})
+        self.change(put(0), {"schema"})
+        self.change(put("120 W"), {"schema"})
+
+        def unknown(document):
+            document["conditions"]["power_limit_w"] = "unknown"
+            del document["device_profile"]["power_limit_w"]
+        self.change(unknown, set())
+
+        def confirmed(document):
+            unknown(document)
+            document["submission"]["state"] = "confirmed"
+        self.change(confirmed, {"state"})
+
+    def test_rounding_class_and_lookup_are_stated(self):
+        self.change(lambda d: d["settings"].pop("rounding_class"), {"schema"})
+        self.change(lambda d: d["settings"].pop("context_lookup"), {"schema"})
+        for value, codes in (("on", set()), ("not-reported", set()), ("maybe", {"schema"})):
+            self.change(lambda d, v=value: d["settings"].update(context_lookup=v), codes, value)
+        # Lookup off and tokens from lookup contradict each other.
+        self.change(lambda d: d["settings"].update(context_lookup="off"), {"plausibility"})
+
+        def without(document):
+            document["settings"]["context_lookup"] = "off"
+            for item in document["scenarios"]:
+                if "origin" in item:
+                    item["origin"]["normal"] += item["origin"]["lookup"]
+                    item["origin"]["lookup"] = 0
+        self.change(without, set())
+
+    def test_left_out_experts_have_a_field_of_their_own(self):
+        def put(kind, full):
+            def mutate(document):
+                document["settings"]["approximations"][1]["kind"] = kind
+                document["settings"]["computes_full_model"] = full
+            return mutate
+        self.change(put("skipped-experts", False), set())
+        self.change(put("skipped-experts", True), {"plausibility"})
+        self.change(put("skipped-layers", False), set())
+        self.change(put("number-format", True), set())
+        self.change(put("number-format", False), {"plausibility"})
+        self.change(put("unknown", "unknown"), set())
+        self.change(put("unknown", True), {"plausibility"})
+        self.change(put("faster", True), {"schema"})
+        self.change(lambda d: d["settings"].pop("computes_full_model"), {"schema"})
+        self.change(lambda d: d["settings"]["approximations"][0].pop("kind"), {"schema"})
+
+    def test_the_first_suite_can_not_fill_this_format(self):
+        self.change(lambda d: d["tool"].update(suite_version="0.1"), {"plausibility"})
+
+    def test_a_rate_over_less_than_a_second_is_never_confirmed(self):
+        def mutate(document):
+            document["submission"]["state"] = "confirmed"
+            document["scenarios"][0]["marks"] = ["short-window"]
+        self.change(mutate, {"state"})
+
+    def test_result_id_tells_sessions_with_other_conditions_apart(self):
+        document = examples.base_document()
+        for group, name, value in (("settings", "context_lookup", "off"), ("settings", "rounding_class", "other"),
+                                   ("conditions", "power_limit_w", 90)):
+            other = copy.deepcopy(document)
+            other[group][name] = value
+            self.assertNotEqual(validate.result_id_for(document), validate.result_id_for(other), name)
+
+    def test_format_0_3_stays_readable_but_is_not_accepted_as_new(self):
+        document = examples.legacy_format_0_3_document()
+        self.assertEqual(document["schema_version"], "0.3")
+        self.assertEqual(check(document)[0], set())
+        codes, findings = check(document, submission=True)
+        self.assertEqual(codes, {"schema"})
+        self.assertIn("must use format 0.4", findings[0].message)
+        # The identifier of an old file does not change.
+        self.assertEqual(document["result_id"], "55552593bab5")
 
 
 class SubmissionRules(unittest.TestCase):

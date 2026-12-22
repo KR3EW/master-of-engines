@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.3",
-  "result_id": "107890eb8ef0",
+  "schema_version": "0.4",
+  "result_id": "aad217d307fa",
   "created_utc": "2026-12-20T10:00:00Z",
   "submission": {
     "github": "example-user",
@@ -11,7 +11,7 @@
     "name": "moe-bench",
     "version": "0.0.0",
     "commit": "e539d0b20246fdc8724b57ca5ebf6451d4ef5122",
-    "suite_version": "0.1"
+    "suite_version": "0.2"
   },
   "challenge": {
     "source": "git-main-commit",
@@ -73,9 +73,13 @@
     "approximations": [
       {
         "name": "undeclared",
+        "kind": "unknown",
         "value": "unknown"
       }
     ],
+    "computes_full_model": "unknown",
+    "rounding_class": "unknown",
+    "context_lookup": "not-reported",
     "backend": "example-backend",
     "threads": 16,
     "context": 16384,
@@ -88,7 +92,8 @@
   "conditions": {
     "quiet": true,
     "idle_cpu_pct": 0.8,
-    "throttled": "unknown"
+    "throttled": "unknown",
+    "power_limit_w": "unknown"
   },
   "session": {
     "attempt_index": 1,
@@ -107,6 +112,8 @@
         10.0,
         10.2
       ],
+      "origin": "not-reported",
+      "writing": "not-reported",
       "median": 10.2,
       "min": 10.0,
       "max": 10.3,
@@ -124,6 +131,8 @@
         9.9,
         9.8
       ],
+      "origin": "not-reported",
+      "writing": "not-reported",
       "median": 9.8,
       "min": 9.7,
       "max": 9.9,
@@ -141,6 +150,7 @@
         100.0,
         100.2
       ],
+      "reading": "not-reported",
       "median": 100.2,
       "min": 99.5,
       "max": 101.0,
@@ -158,6 +168,7 @@
         89.5,
         90.2
       ],
+      "reading": "not-reported",
       "median": 90.2,
       "min": 89.5,
       "max": 91.5,

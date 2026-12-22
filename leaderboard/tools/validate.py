@@ -6,8 +6,8 @@ Standard library only, on purpose: the check for pull requests installs nothing.
 What is checked, in this order:
 
 1. File level: size limit, regular file, UTF-8, strict JSON (no duplicate keys, no NaN).
-2. Schema: leaderboard/schema/result-0.3.schema.json (current) or result-0.2.schema.json
-   (older files stay readable), chosen by the file's schema_version, with a small built-in
+2. Schema: leaderboard/schema/result-0.4.schema.json (current), result-0.3.schema.json or
+   result-0.2.schema.json (older files stay readable), chosen by the file's schema_version, with a small built-in
    validator that supports exactly the JSON Schema keywords the schemas use and refuses any
    other. Files of the retired format 0.1 are refused with a message that says so; a new
    submission must use the current format.
@@ -15,7 +15,9 @@ What is checked, in this order:
    identifier matches the content, the file sits where its content says it belongs,
    accuracy and determinism carry exactly the fields of their status and kind, the
    list of approximation switches is empty if and only if the tier is exact, and (from
-   format 0.3) every mandatory scenario has an English series.
+   format 0.3) every mandatory scenario has an English series. From format 0.4: the parts
+   of a token count add up, a cold reading scenario reused next to nothing, users that did
+   not write at the same time are marked, and the stated conditions fit together.
 4. Plausibility: values that are impossible or outside the rules.
 5. Private data: no string anywhere may look like a private network address, a home
    directory, a local host name, a MAC address, a mail address or a URL, and no key may
@@ -42,15 +44,17 @@ import subprocess
 import sys
 from collections import namedtuple
 
-SCHEMA_VERSION = "0.3"
+SCHEMA_VERSION = "0.4"
 # Formats this validator reads, newest first. Files of an older readable format stay valid
 # in the tree; a new submission must use SCHEMA_VERSION.
-READABLE_SCHEMA_VERSIONS = ("0.3", "0.2")
+READABLE_SCHEMA_VERSIONS = ("0.4", "0.3", "0.2")
+# Readable formats that do not state the origin of the tokens and all conditions.
+FORMATS_WITHOUT_CONDITIONS = ("0.3", "0.2")
 # Older formats: the schema files stay in the repository, files in them are refused.
 RETIRED_SCHEMA_VERSIONS = ("0.1",)
 # The language of the series that is ranked and compared with other engines.
 RANKED_LANGUAGE = "en"
-SUPPORTED_SUITE_VERSIONS = ("0.1",)
+SUPPORTED_SUITE_VERSIONS = ("0.2", "0.1")
 MAX_BYTES_DEFAULT = 256 * 1024
 RESULTS_DIR = "leaderboard/results"
 FORMAT_EPOCH = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
@@ -521,29 +525,39 @@ UNIT_BY_SCENARIO = {
     "decode-long-tail": "tok/s",
     "prefill-512": "tok/s",
     "prefill-8k": "tok/s",
-    "parallel-4-total": "tok/s",
-    "parallel-4-stream": "tok/s",
-    "parallel-16-total": "tok/s",
-    "parallel-16-stream": "tok/s",
     "ttft-chat": "ms",
-    "parallel-4-ttft-p95": "ms",
-    "parallel-16-ttft-p95": "ms",
     "start-warm": "ms",
     "start-cold": "ms",
     "memory-peak-rss": "MiB",
     "memory-peak-gpu": "MiB",
 }
+PARALLEL_USERS = (2, 4, 8, 16)
+for _users in PARALLEL_USERS:
+    for _suffix in ("total", "writing", "stream", "slowest"):
+        UNIT_BY_SCENARIO["parallel-%d-%s" % (_users, _suffix)] = "tok/s"
+    UNIT_BY_SCENARIO["parallel-%d-ttft-p95" % _users] = "ms"
 REQUIRED_SCENARIOS = ("decode-short", "decode-long", "prefill-512", "prefill-8k")
 # Scenarios that generate tokens: only these can carry draft statistics.
-GENERATING_SCENARIOS = (
-    "decode-short",
-    "decode-long",
-    "decode-long-tail",
-    "parallel-4-total",
-    "parallel-4-stream",
-    "parallel-16-total",
-    "parallel-16-stream",
+GENERATING_SCENARIOS = tuple(
+    name for name, unit in UNIT_BY_SCENARIO.items()
+    if unit == "tok/s" and name.startswith(("decode-", "parallel-"))
 )
+# Format 0.4: the scenarios that must carry each statement. Others must not carry it.
+WRITING_SCENARIOS = ("decode-short", "decode-long", "decode-long-tail")
+READING_SCENARIOS = ("prefill-512", "prefill-8k")
+USERS_BY_SCENARIO = {"parallel-%d-total" % users: users for users in PARALLEL_USERS}
+STATEMENTS = (
+    ("origin", WRITING_SCENARIOS + tuple(USERS_BY_SCENARIO)),
+    ("writing", WRITING_SCENARIOS),
+    ("reading", READING_SCENARIOS),
+    ("users", tuple(USERS_BY_SCENARIO)),
+)
+NOT_REPORTED = "not-reported"
+# A cold reading scenario may find this share of its prompt in a cache (the chat template).
+MAX_REUSED_PCT = 5.0
+# A rate over a shorter time is closer to a peak than to a speed anybody would see.
+SHORT_WINDOW_S = 1.0
+SKIPPING_KINDS = ("skipped-experts", "skipped-layers")
 _UPPER_BOUND_BY_UNIT = {
     "tok/s": 100000.0,  # far above anything memory bandwidth allows today
     "ms": 3600000.0,  # one hour
@@ -578,6 +592,13 @@ def result_id_for(document):
     parts.extend([document["hardware"]["class_id"], document["settings"]["tier"]])
     parts.extend("%s=%s" % (item["name"], item["value"]) for item in document["settings"]["approximations"])
     parts.extend([document["determinism"]["kind"], document["determinism"]["sequence_sha256"]])
+    if document["schema_version"] not in FORMATS_WITHOUT_CONDITIONS:
+        # Two sessions that differ only in these give the same output.
+        parts.extend([
+            document["settings"]["rounding_class"],
+            document["settings"]["context_lookup"],
+            str(document["conditions"]["power_limit_w"]),
+        ])
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
@@ -618,6 +639,85 @@ def parse_utc(text):
 # --------------------------------------------------------------------------------------
 # Consistency and plausibility (only called for documents that passed the schema)
 # --------------------------------------------------------------------------------------
+
+
+def mostly_copied(scenario):
+    """True if more than half of the generated tokens were copied from the context."""
+    origin = scenario.get("origin", NOT_REPORTED)
+    return origin != NOT_REPORTED and origin["lookup"] * 2 > origin["generated"]
+
+
+def check_statements(document, fail):
+    """What format 0.4 states next to a speed: do the parts add up and fit together?"""
+    if document["tool"]["suite_version"] == "0.1":
+        fail("plausibility", "/tool/suite_version", "suite 0.1 did not measure what this format states")
+    settings = document["settings"]
+    by_series = {}
+    for index, scenario in enumerate(document["scenarios"]):
+        base = "/scenarios/%d" % index
+        name = scenario["id"]
+        by_series[(name, scenario["language"])] = scenario
+        for statement, scenarios in STATEMENTS:
+            if name in scenarios and statement not in scenario:
+                fail("plausibility", "%s/%s" % (base, statement), "required for this scenario")
+            elif name not in scenarios and statement in scenario:
+                fail("plausibility", "%s/%s" % (base, statement), "does not belong to this scenario")
+        origin = scenario.get("origin", NOT_REPORTED)
+        if origin != NOT_REPORTED:
+            if origin["mtp"] + origin["lookup"] + origin["normal"] != origin["generated"]:
+                fail("stats", base + "/origin", "the parts do not add up to the generated tokens")
+            if settings["context_lookup"] == "off" and origin["lookup"] > 0:
+                fail("plausibility", base + "/origin/lookup", "tokens from lookup although lookup is stated as off")
+        writing = scenario.get("writing", NOT_REPORTED)
+        if NOT_REPORTED not in (origin, writing):
+            if writing["reasoning"]["tokens"] + writing["answer"]["tokens"] != origin["generated"]:
+                fail("stats", base + "/writing", "reasoning and answer do not add up to the generated tokens")
+        reading = scenario.get("reading", NOT_REPORTED)
+        if reading != NOT_REPORTED:
+            if reading["cold"] + reading["reused"] != reading["prompt"]:
+                fail("stats", base + "/reading", "cold and reused tokens do not add up to the prompt tokens")
+            if reading["reused"] * 100.0 > MAX_REUSED_PCT * reading["prompt"]:
+                fail("plausibility", base + "/reading/reused", "too many reused tokens for a cold scenario")
+            effective, cold = reading["effective_tok_s"], scenario["median"]
+            if effective < cold and not _close(effective, cold):
+                fail("stats", base + "/reading/effective_tok_s", "is lower than the cold rate")
+        users = scenario.get("users")
+        if users is not None:
+            if users["count"] != USERS_BY_SCENARIO.get(name, users["count"]):
+                fail("plausibility", base + "/users/count", "is not the number of users of this scenario")
+            if len(users["all_writing_s"]) != len(scenario["runs"]):
+                fail("stats", base + "/users/all_writing_s", "needs one value per counted run")
+            marks = set(scenario.get("marks", []))
+            if min(users["all_writing_s"]) < SHORT_WINDOW_S and not marks & {"short-window", "not-simultaneous"}:
+                fail("plausibility", base + "/marks", "users that hardly wrote at the same time must be marked")
+    for (name, language), scenario in by_series.items():
+        if name.endswith("-slowest"):
+            median_user = by_series.get((name[: -len("slowest")] + "stream", language))
+            slowest = scenario["median"]
+            if median_user is not None and slowest > median_user["median"] and not _close(
+                    slowest, median_user["median"]):
+                fail("stats", "/scenarios", "the slowest user is faster than the median user")
+
+    # Which parts of the model were computed: said once in words, once by the switches.
+    kinds = {item["kind"] for item in settings["approximations"]}
+    expected = False if kinds & set(SKIPPING_KINDS) else "unknown" if "unknown" in kinds else True
+    if not _json_equal(settings["computes_full_model"], expected):
+        fail("plausibility", "/settings/computes_full_model", "does not fit the kinds of the approximation switches")
+
+    limit = document["conditions"]["power_limit_w"]
+    profile_limit = document.get("device_profile", {}).get("power_limit_w")
+    if profile_limit is not None and not _json_equal(limit, profile_limit):
+        fail("plausibility", "/conditions/power_limit_w", "differs from the limit in the device profile")
+
+    if document["submission"]["state"] in ("reproduced-1", "confirmed"):
+        pointer = "/submission/state"
+        if limit == "unknown" and document["submission"]["state"] == "confirmed":
+            fail("state", pointer, "a session with an unknown power limit can not be confirmed")
+        for scenario in document["scenarios"]:
+            if (scenario["language"] == RANKED_LANGUAGE and scenario["id"] in REQUIRED_SCENARIOS
+                    and "short-window" in scenario.get("marks", [])):
+                fail("state", pointer, "a mandatory rate over less than a second can not be confirmed")
+                break
 
 
 def check_semantics(document, now):
@@ -758,6 +858,9 @@ def check_semantics(document, now):
             if ranked and scenario["id"] in REQUIRED_SCENARIOS and scenario["cv_pct"] > NOISY_CV_PCT:
                 fail("state", pointer, "a session with a noisy mandatory scenario can not be confirmed")
                 break
+
+    if document["schema_version"] not in FORMATS_WITHOUT_CONDITIONS:
+        check_statements(document, fail)
 
     return findings
 

@@ -4,18 +4,21 @@
 //! the monotonic clock. [`runner`] runs the scenarios defined as data under `bench/`
 //! ([`suite`]), one endpoint at a time or two in alternation. [`report`] turns the runs into
 //! a detail report and, when everything the leaderboard asks for is present, into a result
-//! file of format 0.3, with one series per language of the task texts (English ranked). [`machine`] describes the class of the machine without identifying it,
+//! file of format 0.4, with one series per language of the task texts (English ranked). [`machine`] describes the class of the machine without identifying it,
 //! and [`privacy`] refuses to write anything that looks like private data. [`toy`] is a
 //! stand-in server with a known timeline for tests and for trying the tool.
 
 pub mod client;
 pub mod machine;
+pub mod mean;
+pub mod origin;
 pub mod privacy;
 pub mod report;
 pub mod runner;
 pub mod stats;
 pub mod suite;
 pub mod toy;
+pub mod users;
 
 /// Errors of the benchmark tool.
 #[derive(Debug, thiserror::Error)]

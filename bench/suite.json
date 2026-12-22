@@ -1,6 +1,6 @@
 {
   "_comment": "Scenario definitions of moe-bench. Data, not code: sizes, sampling, the languages of the task texts with source and license of every text, and the mapping to leaderboard scenario ids. prompt_tokens is nominal; the real count comes from the endpoint. Agent scenarios always send the complete system text. Every scenario runs once per language; only the English series is ranked.",
-  "suite_version": "0.1",
+  "suite_version": "0.2",
   "seed": 20261220,
   "chars_per_token": 4.0,
   "noisy_cv_pct": 5.0,
@@ -202,6 +202,7 @@
       "kind": "agent",
       "prompt_tokens": 18000,
       "task": "copy",
+      "copies": true,
       "max_tokens": 1500,
       "sampling": "greedy",
       "sets": [
@@ -223,6 +224,26 @@
       ]
     },
     {
+      "id": "parallel-2",
+      "kind": "parallel",
+      "prompt_tokens": 256,
+      "max_tokens": 256,
+      "parallel": 2,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "parallel",
+        "all"
+      ],
+      "schema": {
+        "parallel-2-total": "total_tok_s",
+        "parallel-2-writing": "write_total_tok_s",
+        "parallel-2-stream": "stream_tok_s",
+        "parallel-2-slowest": "stream_min_tok_s",
+        "parallel-2-ttft-p95": "ttft_p95_ms"
+      }
+    },
+    {
       "id": "parallel-4",
       "kind": "parallel",
       "prompt_tokens": 256,
@@ -232,12 +253,35 @@
       "sets": [
         "leaderboard",
         "quick",
+        "parallel",
         "all"
       ],
       "schema": {
         "parallel-4-total": "total_tok_s",
+        "parallel-4-writing": "write_total_tok_s",
         "parallel-4-stream": "stream_tok_s",
+        "parallel-4-slowest": "stream_min_tok_s",
         "parallel-4-ttft-p95": "ttft_p95_ms"
+      }
+    },
+    {
+      "id": "parallel-8",
+      "kind": "parallel",
+      "prompt_tokens": 256,
+      "max_tokens": 256,
+      "parallel": 8,
+      "sampling": "greedy",
+      "sets": [
+        "leaderboard",
+        "parallel",
+        "all"
+      ],
+      "schema": {
+        "parallel-8-total": "total_tok_s",
+        "parallel-8-writing": "write_total_tok_s",
+        "parallel-8-stream": "stream_tok_s",
+        "parallel-8-slowest": "stream_min_tok_s",
+        "parallel-8-ttft-p95": "ttft_p95_ms"
       }
     },
     {
@@ -249,11 +293,14 @@
       "sampling": "greedy",
       "sets": [
         "leaderboard",
+        "parallel",
         "all"
       ],
       "schema": {
         "parallel-16-total": "total_tok_s",
+        "parallel-16-writing": "write_total_tok_s",
         "parallel-16-stream": "stream_tok_s",
+        "parallel-16-slowest": "stream_min_tok_s",
         "parallel-16-ttft-p95": "ttft_p95_ms"
       }
     },

@@ -6,11 +6,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use crate::Error;
 use crate::client::{
     Health, Outcome, RequestOptions, StreamTiming, Target, chat_body, stream_chat, wait_until_idle,
 };
-use crate::stats::{Summary, median, percentile, summarise};
+use crate::origin::{EngineCounters, LookupSetting, Origin};
+use crate::stats::{Summary, median, summarise};
 use crate::suite::{Corpus, Kind, Lang, ScenarioDef, Suite};
+use crate::users::{SHORT_WINDOW_S, parallel_metrics};
 
 /// Settings of a session that are not part of the suite definition.
 #[derive(Debug, Clone)]
@@ -91,12 +94,55 @@ impl ScenarioResult {
         Some((seconds, first.metrics.get("prefill_tok_s").copied()))
     }
 
+    /// Sum of a token count over the counted runs; `None` unless every run has it.
+    #[must_use]
+    pub fn token_sum(&self, metric: &str) -> Option<u64> {
+        if self.runs.is_empty() {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        self.runs
+            .iter()
+            .map(|run| run.metrics.get(metric).map(|value| value.round() as u64))
+            .sum()
+    }
+
+    /// Where the tokens came from, if the engine's counters covered every counted run.
+    #[must_use]
+    pub fn origin(&self) -> Option<Origin> {
+        Some(Origin {
+            generated: self.token_sum("completion_tokens")?,
+            mtp: self.token_sum("origin_mtp_tokens")?,
+            lookup: self.token_sum("origin_lookup_tokens")?,
+            normal: self.token_sum("origin_normal_tokens")?,
+        })
+    }
+
+    /// Why this scenario must not count as writing: a task that copies by design, or one
+    /// whose tokens mostly came from lookup.
+    #[must_use]
+    pub fn copying(&self) -> Option<&'static str> {
+        if self.def.copies {
+            Some("copying-task")
+        } else if self.origin().is_some_and(|origin| origin.mostly_lookup()) {
+            Some("mostly-lookup")
+        } else {
+            None
+        }
+    }
+
+    /// True if at least one counted run carries this flag.
+    #[must_use]
+    pub fn flagged(&self, name: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.flags.iter().any(|flag| flag == name))
+    }
+
     /// True if at least one counted run timed a single token that never appeared as text.
     #[must_use]
     pub fn token_not_visible(&self) -> bool {
-        self.runs
-            .iter()
-            .any(|run| run.flags.iter().any(|flag| flag == "token-not-visible"))
+        self.flagged("token-not-visible")
     }
 
     /// `ok`, `incomplete` (fewer counted runs than asked for) or `failed` (none).
@@ -154,6 +200,12 @@ pub struct Session<'a> {
     pub foreign_load_seen: bool,
     /// Last state of the health route.
     pub last_health: Health,
+    /// Whether the engine uses context lookup, as far as the endpoint says.
+    pub lookup: LookupSetting,
+    /// Set for a series without lookup: a run with a token from lookup then fails.
+    no_lookup: bool,
+    /// False once the endpoint turned out to have no engine counters.
+    has_counters: bool,
     /// Calibrations of the languages this session has left, to restore them on return.
     saved: Vec<(Lang, Calibration)>,
     /// Characters per token used to size prompts (nominal, or measured by `calibrate`).
@@ -199,10 +251,85 @@ impl<'a> Session<'a> {
             aborted_runs: 0,
             foreign_load_seen: false,
             last_health: Health::Unknown,
+            lookup: LookupSetting::NotReported,
+            no_lookup: false,
+            has_counters: true,
             saved: Vec::new(),
             chars_per_token: config.chars_per_token,
             overhead_tokens: 0.0,
             calibrated: false,
+        }
+    }
+
+    /// Asks the endpoint whether its engine uses context lookup, and remembers the answer.
+    pub fn read_lookup_setting(&mut self) -> LookupSetting {
+        self.lookup = LookupSetting::read(&self.target);
+        self.lookup
+    }
+
+    /// Makes this a series without context lookup. The tool cannot switch lookup off itself:
+    /// it refuses an endpoint that says lookup is on, and fails every run in which the
+    /// engine's counters show a token from lookup.
+    ///
+    /// # Errors
+    /// Fails if the endpoint reports that lookup is on.
+    pub fn require_no_lookup(&mut self) -> Result<(), Error> {
+        self.no_lookup = true;
+        if self.read_lookup_setting() == LookupSetting::On {
+            return Err(Error::Stopped(format!(
+                "{}: this is meant to be a series without lookup, but the endpoint reports that \
+                 context lookup is on; start the engine without it",
+                self.label
+            )));
+        }
+        Ok(())
+    }
+
+    /// True if this session was declared a series without lookup.
+    #[must_use]
+    pub fn without_lookup(&self) -> bool {
+        self.no_lookup
+    }
+
+    /// The engine's totals, if the endpoint offers them. Asked outside the timed window.
+    fn counters(&mut self) -> Option<EngineCounters> {
+        if !self.has_counters {
+            return None;
+        }
+        let counters = EngineCounters::read(&self.target);
+        self.has_counters = counters.is_some();
+        counters
+    }
+
+    /// Adds the origin of the tokens of a run: the change of the engine's totals around it.
+    fn add_origin(&mut self, before: Option<EngineCounters>, record: &mut RunRecord) {
+        let (Some(before), Some(tokens)) = (before, record.metrics.get("completion_tokens")) else {
+            return;
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let generated = tokens.round() as u64;
+        let Some(after) = self.counters() else {
+            return;
+        };
+        let Some(origin) = before.split(&after, generated) else {
+            record.flags.push("counters-mismatch".to_owned());
+            return;
+        };
+        for (name, value) in [
+            ("origin_mtp_tokens", origin.mtp),
+            ("origin_lookup_tokens", origin.lookup),
+            ("origin_normal_tokens", origin.normal),
+        ] {
+            #[allow(clippy::cast_precision_loss)]
+            record.metrics.insert(name.to_owned(), value as f64);
+        }
+        if self.no_lookup && origin.lookup > 0 {
+            record.ok = false;
+            "lookup-in-use".clone_into(&mut record.outcome);
+            eprintln!(
+                "{}: {} tokens came from context lookup in a series without lookup",
+                self.label, origin.lookup
+            );
         }
     }
 
@@ -400,6 +527,7 @@ impl<'a> Session<'a> {
             self.foreign_load_seen = true;
             flags.push("foreign-load-at-start".to_owned());
         }
+        let before = self.counters();
         let mut record = match def.kind {
             Kind::Decode => self.single(def, "decode", def.max_tokens),
             Kind::Prefill => self.single(def, "prefill", def.max_tokens),
@@ -409,6 +537,11 @@ impl<'a> Session<'a> {
             Kind::Parallel => self.parallel(def),
             Kind::Abort => self.abort(def),
         };
+        self.add_origin(before, &mut record);
+        if def.kind == Kind::Ttft {
+            // Its few tokens are not there to measure a generation rate.
+            record.flags.retain(|flag| flag != "short-window");
+        }
         record.flags.splice(0..0, flags);
         record.ok = record.ok && record.metrics.contains_key(def.kind.key_metric());
         if !record.ok {
@@ -467,14 +600,10 @@ impl<'a> Session<'a> {
         ];
         let timing = self.send(&messages, def, def.max_tokens, &options);
         let mut record = record_of(&timing, def.max_tokens);
-        // Only the first request of the scenario reads the handbook cold. Later requests
-        // find it cached, so their reading rate gets a name of its own.
-        if round > 0
-            && let Some(rate) = record.metrics.remove("prefill_tok_s")
-        {
-            record
-                .metrics
-                .insert("cached_prefill_tok_s".to_owned(), rate);
+        // Only the first request of the scenario reads the handbook cold. If the endpoint does
+        // not say how much a later one reused, that request has no cold rate.
+        if round > 0 && !record.metrics.contains_key("cold_prompt_tokens") {
+            record.metrics.remove("prefill_tok_s");
         }
         record
     }
@@ -495,7 +624,9 @@ impl<'a> Session<'a> {
             metrics: BTreeMap::new(),
             flags: vec![],
         };
-        let (mut ttfts, mut rates, mut shares) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ttfts, mut cold, mut effective, mut shares) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut generated = Some(0);
         for turn in 0..turns {
             let question = questions
                 .get(turn % questions.len().max(1))
@@ -518,8 +649,9 @@ impl<'a> Session<'a> {
                 record.metrics.insert("first_ttft_ms".into(), ttft * 1000.0);
             } else {
                 ttfts.push(ttft * 1000.0);
-                if let Some(rate) = timing.prefill_tok_s() {
-                    rates.push(rate);
+                effective.extend(timing.effective_prefill_tok_s());
+                if timing.cold_prompt_tokens().is_some() {
+                    cold.extend(timing.prefill_tok_s());
                 }
                 if let Some(usage) = timing.usage
                     && let Some(cached) = usage.cached_tokens
@@ -529,6 +661,9 @@ impl<'a> Session<'a> {
                     shares.push(cached as f64 / usage.prompt_tokens as f64 * 100.0);
                 }
             }
+            generated = generated
+                .zip(timing.usage)
+                .map(|(sum, usage)| sum + usage.completion_tokens);
             if timing.usage.is_none() && !record.flags.iter().any(|flag| flag == "no-usage") {
                 record.flags.push("no-usage".into());
             }
@@ -542,10 +677,19 @@ impl<'a> Session<'a> {
         record
             .metrics
             .insert("followup_ttft_ms".into(), median(&ttfts));
-        if rates.len() == ttfts.len() {
+        for (name, rates) in [
+            ("followup_prefill_tok_s", &cold),
+            ("followup_effective_prefill_tok_s", &effective),
+        ] {
+            if rates.len() == ttfts.len() {
+                record.metrics.insert(name.into(), median(rates));
+            }
+        }
+        if let Some(tokens) = generated {
+            #[allow(clippy::cast_precision_loss)]
             record
                 .metrics
-                .insert("followup_prefill_tok_s".into(), median(&rates));
+                .insert("completion_tokens".into(), tokens as f64);
         }
         if shares.len() == ttfts.len() {
             record
@@ -609,46 +753,7 @@ impl<'a> Session<'a> {
             record.outcome = bad.outcome.label();
             return record;
         }
-        let ttfts: Vec<f64> = results
-            .iter()
-            .filter_map(|(_, timing)| timing.first_token_s())
-            .map(|s| s * 1000.0)
-            .collect();
-        let rates: Vec<f64> = results
-            .iter()
-            .filter_map(|(_, timing)| timing.decode_tok_s())
-            .collect();
-        let tokens: u64 = results
-            .iter()
-            .filter_map(|(_, timing)| timing.usage)
-            .map(|u| u.completion_tokens)
-            .sum();
-        let first_start = results
-            .iter()
-            .map(|(start, _)| *start)
-            .fold(f64::INFINITY, f64::min);
-        let last_end = results
-            .iter()
-            .filter_map(|(start, timing)| timing.last_token_s.map(|last| start + last))
-            .fold(0.0, f64::max);
-        if ttfts.len() == count {
-            record
-                .metrics
-                .insert("ttft_p95_ms".into(), percentile(&ttfts, 95.0));
-            record
-                .metrics
-                .insert("ttft_median_ms".into(), median(&ttfts));
-        }
-        if rates.len() == count && last_end > first_start {
-            #[allow(clippy::cast_precision_loss)]
-            record.metrics.insert(
-                "total_tok_s".into(),
-                tokens as f64 / (last_end - first_start),
-            );
-            record.metrics.insert("stream_tok_s".into(), median(&rates));
-        } else {
-            record.flags.push("no-usage".into());
-        }
+        (record.metrics, record.flags) = parallel_metrics(&results);
         record
     }
 
@@ -816,9 +921,36 @@ pub fn record_of(timing: &StreamTiming, max_tokens: u64) -> RunRecord {
     }
     if let Some(rate) = timing.decode_tok_s() {
         metrics.insert("decode_tok_s".to_owned(), rate);
+        if let (Some(first), Some(last)) = (timing.first_token_s(), timing.last_token_s)
+            && last - first < SHORT_WINDOW_S
+        {
+            flags.push("short-window".to_owned());
+        }
+    }
+    if let Some(phases) = timing.phases() {
+        #[allow(clippy::cast_precision_loss)]
+        for (name, value) in [
+            ("reasoning_tokens", Some(phases.reasoning_tokens as f64)),
+            ("answer_tokens", Some(phases.answer_tokens as f64)),
+            ("reasoning_tok_s", phases.reasoning_tok_s),
+            ("answer_tok_s", phases.answer_tok_s),
+        ] {
+            if let Some(value) = value {
+                metrics.insert(name.to_owned(), value);
+            }
+        }
+    }
+    if let Some(tokens) = timing.cold_prompt_tokens() {
+        #[allow(clippy::cast_precision_loss)]
+        metrics.insert("cold_prompt_tokens".to_owned(), tokens as f64);
+    } else if timing.usage.is_some() {
+        flags.push("cache-not-reported".to_owned());
     }
     if let Some(rate) = timing.prefill_tok_s() {
         metrics.insert("prefill_tok_s".to_owned(), rate);
+    }
+    if let Some(rate) = timing.effective_prefill_tok_s() {
+        metrics.insert("effective_prefill_tok_s".to_owned(), rate);
     }
     let (per_pass, accepted, pass_ms) = timing.draft_stats();
     for (name, value) in [
