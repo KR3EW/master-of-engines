@@ -159,12 +159,20 @@ fn assert_clean_failure(output: &Output, needle: &str) {
 #[test]
 fn a_wrong_path_or_a_broken_model_fails_with_a_clear_message() {
     let scratch = TempDir::new("moe-cli-engine").unwrap();
+    // `moe serve` checks its address first, and another program may have the usual port.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port()
+        .to_string();
     let missing = scratch.path().join("nothing-here");
     for command in ["generate", "serve"] {
         let mut run = moe();
         run.arg(command).arg("--model").arg(&missing);
         if command == "generate" {
             run.args(["--prompt", "x"]);
+        } else {
+            run.args(["--port", &port]);
         }
         assert_clean_failure(&run.output().unwrap(), "does not exist");
     }
@@ -177,6 +185,8 @@ fn a_wrong_path_or_a_broken_model_fails_with_a_clear_message() {
         run.arg(command).arg("--model").arg(&empty);
         if command == "generate" {
             run.args(["--prompt", "x"]);
+        } else {
+            run.args(["--port", &port]);
         }
         assert_clean_failure(
             &run.output().unwrap(),
@@ -247,6 +257,7 @@ fn a_wrong_path_or_a_broken_model_fails_with_a_clear_message() {
     let output = moe()
         .args(["serve", "--model"])
         .arg(&model)
+        .args(["--port", &port])
         .env("MOE_DRAFT", "sometimes")
         .output()
         .unwrap();
