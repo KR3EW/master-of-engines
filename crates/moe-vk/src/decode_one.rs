@@ -4,6 +4,8 @@ use crate::error::{Error, Result};
 use crate::seq::{Plan, Planned};
 
 const LIMIT: f64 = 0.099;
+/// Counts of rows a folded plan can be proved for: every row stage of the write path.
+const FOLDS: [u32; 5] = [1, 2, 3, 4, 8];
 
 /// A recipe is admitted with three times its worst rehearsal below the limit. In use
 /// it stays while twice the last time is below it, the growth rule of every other
@@ -284,7 +286,7 @@ impl Book {
         rows: u32,
         trace: bool,
     ) -> Option<(f64, &Plan, &Plan)> {
-        if !self.active || trace || rows > 4 {
+        if !self.active || trace || !FOLDS.contains(&rows) {
             return None;
         }
         self.entries
@@ -342,15 +344,19 @@ impl VkBackend {
             ));
         }
         self.decode_pack.active = on;
-        for rows in 1..=4 {
+        for rows in FOLDS {
             self.drop_decode(rows);
         }
         Ok(())
     }
-    /// Records the write passes of one to four rows. Per count of rows: the submissions of
+    /// Records the write passes of one to four rows, and of eight with several users
+    /// ([`super::VkOptions::for_users`]). Per count of rows: the submissions of
     /// a pass, and whether they are a folded plan proved by the rehearsal.
     pub fn record_decode(&mut self) -> Result<Vec<(usize, bool)>> {
-        (1..=4)
+        let wide = self.opts.reserve_pages;
+        FOLDS
+            .into_iter()
+            .filter(|&rows| rows <= 4 || wide)
             .map(|rows| {
                 self.ensure_program(rows, false)?;
                 let p = &self.programs[&(rows, false)].program;
@@ -371,7 +377,7 @@ impl VkBackend {
             || self.trace.is_some()
             || self.pending.is_some()
             || self.decode_pack.active
-            || !(1..=4).contains(&rows)
+            || !FOLDS.contains(&rows)
             || !opts.mtp_context
             || draws.len() != requests.len()
             || draws.iter().any(Option::is_none)
