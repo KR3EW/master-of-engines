@@ -12,7 +12,8 @@ Design rules:
   it is harmless, accepted and named in the `X-MoE-Ignored` response header and in the log.
 - **Reject rather than answer wrongly.** If the engine cannot guarantee something (for example
   JSON that follows a schema), the request is refused with a reason.
-- **Configuration only through `MOE_*` environment variables**, read once at start.
+- **Configuration through `MOE_*` environment variables**, read once at start. `moe serve` has options of its own for
+  the engine (`moe serve --help`); `--port` wins over `MOE_PORT`, `--draft` over `MOE_DRAFT`.
 - **Loopback by default.** The server binds to `127.0.0.1` unless told otherwise.
 - **No prompt or answer text in the log.**
 
@@ -145,7 +146,7 @@ not read again). The engine of `moe serve` places a request like this:
    take each other's state away; an edited turn leaves the old version held until it is dropped.
 4. Without a source the prompt is read from the start.
 
-At most a fixed number of finished conversations is held, and they hold at most a number of bytes
+At most a fixed number of finished conversations is held (4, one with the Radeon profile), and they hold at most a number of bytes
 (`moe serve --max-held-bytes`, default half of the free memory where the backend keeps them: device
 memory after loading on the Vulkan backend, available host memory on the reference; the start log
 names the limit and where it comes from). Storage that a copied conversation shares with its
@@ -157,8 +158,10 @@ Prompts are read in steps: in chunks of the size the backend prefers (`moe serve
 sets it; 2048 by default on Vulkan, 4096 or 10240 with the Radeon profile, 64 on the reference), each chunk in short steps (one device
 submission each on the Vulkan backend). Between two steps the engine runs a writing pass of the
 other conversations, so a long prompt does not stop their tokens, and of several prompts the one
-with the fewest tokens left is read first. A request cancelled while its prompt is read keeps the
-part read up to the last chunk boundary for a later request that starts with it.
+with the fewest tokens left is read first. A request cancelled while its prompt is read keeps
+what the conversation held before it; the reference backend also keeps the part read up to the last
+chunk boundary, the Vulkan backend of `moe serve` does not. One cancelled while it
+is answered, by its client or by a stop string, stays held like a finished one.
 
 `max_tokens` above the room left in the context is lowered and reported, not refused.
 
@@ -309,7 +312,7 @@ request. Values in a request always win over defaults.
 | `MOE_API_KEY` | unset | no | If set, every route except `/health` needs `Authorization: Bearer <key>`. Compared in constant time, never logged |
 | `MOE_ALLOW_UNAUTHENTICATED` | `0` | no | `1` allows a bind outside loopback without `MOE_API_KEY`. Reported at start (`unauthenticated_bind`) |
 | `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
-| `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024) |
+| `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024). `moe serve` takes the number the engine shares its passes between if this is unset: 4, or always 1 with a device profile |
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
 | `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
 | `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
@@ -427,7 +430,7 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   `prediction`) the proposals, the rows computed, the accepted tokens, the acceptance, and rows and
   accepted tokens by draft depth (`rows_by_depth`, `accepted_by_depth`, index 0 is the first token
   after the mandatory row). `moe serve --draft-sources mtp` leaves out the lookup, `--draft-sources
-  lookup` the draft head; the answers stay the same;
+  lookup` the draft head; a `prediction` is used with both, and the answers stay the same;
 - `mtp_calls`, `mtp_steps`, `mtp_coupled` (draft tokens of the draft head are drawn with the same
   sampler and noise as the answer), `mtp_mean_confidence`;
 - `held_conversations`, `held_tokens`, `held_bytes`, `max_held_bytes`, `cached_tokens`, and

@@ -30,11 +30,12 @@ can check yourself.**
   The GPU kernels can be repeated too: every kernel source comes from the generator in this repository, CI checks the
   sources (not yet the translated bytes), and [one command](docs/device-profile.md#building-the-modules-yourself) builds
   all modules from source code and compares them with the list, byte by byte.
-- **Careful with your machine.** The memory plan is checked before any weights are uploaded, every kernel is checked by
-  SHA-256 before the GPU is opened, and no single GPU submission may run longer than 0.3 seconds. If something does not
-  fit, the engine says so and stops instead of trying its luck.
+- **Careful with your machine.** The memory plan is checked before any weights are uploaded. With the device profile
+  every kernel is checked by SHA-256 before the GPU is opened. Work is cut into submissions planned far below 0.3
+  seconds, and one that takes longer stops the engine. If something does not fit, the engine says so and stops instead
+  of trying its luck.
 - **Follow-up questions are cheap.** The server keeps the state of a conversation, so the next turn reads only what is
-  new.
+  new. The device profile keeps one finished conversation at a time.
 - **Open and written from scratch.** Apache-2.0, no code taken from other engines.
 
 What we do not claim: that MoE is the fastest engine today. That is the goal, and the leaderboard is where it has to be
@@ -67,8 +68,9 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-At the default context of 24576 tokens the profile needs about 69.6 GB of GPU memory and keeps 4 GB free; at 65536
-tokens about 72.5 GB plus the same reserve. Details: [device profile](docs/device-profile.md),
+At the default context of 24576 tokens the profile needs about 70.6 GB of GPU memory and keeps 4 GB free; at 65536
+tokens about 73.5 GB plus the same reserve. A start also asks for 10 GiB of system memory beyond that, for everything
+else on the machine. Details: [device profile](docs/device-profile.md),
 [server](docs/server.md).
 
 ## Measurements
@@ -115,8 +117,9 @@ result files still say `not-measured`. Method and limits: [accuracy](docs/accura
 ## Goals
 
 - **Speed first.** Every design decision is judged by tokens per second on real hardware.
-- **Accuracy next to speed.** The fastest mode is the default. Its deviation from the reference model belongs next to
-  every speed figure. What is measured so far, and what is not, is stated under Measurements.
+- **Accuracy next to speed.** The device profile runs the fast mode; without a profile the weights are exact. The
+  deviation of the fast mode from the reference model belongs next to every speed figure. What is measured so far, and
+  what is not, is stated under Measurements.
 - **Start narrow, stay open.** First target: AMD Strix / Strix Halo / Gorgon class machines with unified memory.
   First model: Mistral 5 Nano. The backend and model interfaces are kept open for more hardware and models.
 
@@ -129,7 +132,7 @@ What exists, as source code in `crates/`:
 | Checkpoint readers, number formats, tokenizer and prompt format | `moe-format`, `moe-tokenizer` | unit tests; tokenizer against golden cases; checkpoint readers against the headers of the published Mistral 5 Nano files (a CI job that is not blocking) |
 | Scalar reference forward pass, sampler, drafting with exact acceptance | `moe-core`, `moe-ref`, `moe-sample`, `moe-draft` | golden values of a tiny public test model with random weights and of a variant derived from it |
 | Precision recipes and the local pack cache | `moe-pack` | unit tests and the tiny test models |
-| Vulkan backend: generated kernels, the whole forward pass on the GPU, and the scalar twins of every kernel | `moe-vk`, `moe-twin` | bit-equal to the twins on macOS (MoltenVK) and on an AMD Radeon 8060S (RADV); matching the golden values of the tiny test models on macOS; with the published Mistral 5 Nano weights on the Radeon, every discrete decision (expert routing, chosen tokens) equals the scalar reference; in CI the kernel and backend tests also run on software Vulkan (lavapipe) with the tiny test models |
+| Vulkan backend: generated kernels, the whole forward pass on the GPU, and the scalar twins of every kernel | `moe-vk`, `moe-twin` | bit-equal to the twins on macOS (MoltenVK) and on an AMD Radeon 8060S (RADV); matching the golden values of the tiny test models on macOS; with the published Mistral 5 Nano weights on the Radeon, in exact arithmetic, the discrete decisions (expert routing, chosen tokens) equal the scalar reference except where two candidates are tied within rounding; in CI the kernel and backend tests also run on software Vulkan (lavapipe) with the tiny test models |
 | Engine, OpenAI-compatible server, command line (`moe generate`, `moe serve`) | `moe-engine`, `moe-server`, `moe-cli` | unit and HTTP tests with toy engines and the tiny test models |
 | Accuracy measurement | `moe-eval` | against the scalar reference on the tiny test models |
 | Benchmark tool | `moe-bench` | against its built-in toy server |

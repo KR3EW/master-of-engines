@@ -1,7 +1,8 @@
 # Accuracy: what is measured and how to read it
 
-Speed without accuracy is not a result. The fastest tier is the default of this engine, and
-its deviation from the tier `exact` is always measured and always published next to the speed.
+Speed without accuracy is not a result. The device profile uses the tier `fast`; its deviation
+from the tier `exact` belongs next to the speed. What is measured so far, and what is not, is
+listed [below](#measured-the-fast-mode). Without a profile the tier is `exact`.
 The crate `moe-eval` produces that number. This page says what it measures, how, and what the
 numbers do and do not tell you.
 

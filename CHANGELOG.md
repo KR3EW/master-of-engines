@@ -16,7 +16,9 @@
   (`gdp_fold`). Each is a switch of the profile and keeps every output bit. The memory plan
   grows by about 1 GB at the default context.
 - A folded write pass is rehearsed warm before it is judged, and one slow repeat alone asks
-  for a complete new series instead of refusing the plan. The limits are the same.
+  for a complete new series instead of refusing the plan. The counted repeats keep their
+  limit; the two warm passes before them have the limit of a plan in use (twice the time
+  below 99 ms instead of three times).
 - The module list of the profile names the 509 modules the profile can ask for, instead of
   1955 of which most had no recorded source. The kernel cache of 0.1.0 does not fit; use the
   one attached to the release of this version.
@@ -50,6 +52,11 @@
   likely cause, not a proven one. Buffers now come from system memory there. The start checks
   the room first and, if it is too small, ends with a message that says what is missing.
 - `moe-bench` could name an older commit as its own after a new commit on the same branch.
+- An answer ended by a stop string or by its client lost the whole conversation, and the
+  next turn read it again from the start (`moe serve`, also in 0.1.0).
+- A client that no longer read its stream held up the answers of all others.
+- A taken port, or an address outside loopback without a key, was reported only after the
+  model had been loaded.
 - `moe-bench` did not notice requests of others on a `moe` server while it measured.
 
 ## 0.1.0

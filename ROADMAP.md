@@ -13,8 +13,8 @@ from producing more than one token per pass.
 
 - **Load the public checkpoint.** No engine-specific repacks to download. Derived data (for example a packed trunk)
   is built locally on first start and cached next to the model.
-- **Precision tiers with measured deviation.** `exact` uses the weights as shipped and is the yardstick. `fast` is the
-  default. Every speed number is published together with its deviation from `exact`.
+- **Precision tiers with measured deviation.** `exact` uses the weights as shipped, is the yardstick and the default
+  without a device profile. `fast` is what the profile uses. Its deviation from `exact` belongs next to every speed number.
 - **A scalar reference backend is the ground truth.** Every other backend is tested against it.
 - **Backend interface from day one.** First GPU target is the AMD Radeon 8060S class (Strix Halo); the interface must
   not leak anything backend-specific.
