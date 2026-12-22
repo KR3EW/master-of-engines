@@ -535,6 +535,11 @@ impl SafetensorsFile {
         &self.path
     }
 
+    /// Entire mapped file, including the header, for content verification.
+    pub fn file_bytes(&self) -> &[u8] {
+        &self.map
+    }
+
     /// The validated header.
     pub fn header(&self) -> &Header {
         &self.header

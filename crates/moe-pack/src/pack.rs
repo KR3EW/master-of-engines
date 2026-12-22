@@ -161,7 +161,7 @@ impl PackPlan {
                 ),
                 None => (TensorClass::Other, Group::Unknown),
             };
-            let weight = WeightView::new(catalog, name)?;
+            let weight = checkpoint.weight_by_name(name)?;
             let has_fp8_scales = matches!(weight.format(), WeightFormat::Bf16Fp8Grid { .. });
             let format = recipe.format_for(&TensorTraits {
                 name,
@@ -812,7 +812,7 @@ fn write_part(
     writer.pad_to(geometry.data_offset)?;
     let mut digests = Vec::with_capacity(geometry.count);
     for planned in &plan.tensors[geometry.first..geometry.first + geometry.count] {
-        let weight = WeightView::new(checkpoint.catalog(), &planned.name)?;
+        let weight = checkpoint.weight_by_name(&planned.name)?;
         let (codes, scales, layout, report) =
             pack_tensor(&weight, planned, plan.recipe.scale_search, options)?;
         writer.pad_to(geometry.data_offset + planned.code_offset)?;

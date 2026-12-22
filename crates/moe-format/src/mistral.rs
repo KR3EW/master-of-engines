@@ -1063,7 +1063,7 @@ impl MistralCheckpoint {
 
     /// The weight for a key, with its scales attached.
     pub fn weight(&self, key: &TensorKey) -> Result<WeightView<'_>> {
-        WeightView::new(&self.catalog, &key.name())
+        self.weight_by_name(&key.name())
     }
 
     /// The weight with the given tensor name, with its scales attached.
