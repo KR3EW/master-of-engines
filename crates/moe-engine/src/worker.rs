@@ -19,7 +19,9 @@ use moe_draft::{
 use moe_sample::{LogprobSpace, SamplerParams};
 
 use crate::stats::{EngineStats, SourceCounters};
-use crate::types::{EngineConfig, Event, Finish, Request, Summary, TokenLogprob};
+use crate::types::{
+    EngineConfig, Event, Finish, LONG_PROMPT, PassRule, Request, Summary, TokenLogprob,
+};
 
 /// Where the events of one generation go.
 pub(crate) trait Sink: Send {
@@ -832,6 +834,8 @@ struct Worker<B: Backend> {
     /// Share of generated tokens missing from a short list above which the list is switched
     /// off for its conversation.
     shortlist_max_miss: f64,
+    /// Passes still due before reading goes on, so that every writing conversation gets a row.
+    owed_passes: usize,
 }
 
 /// A seed for a request that brought none. 53 bits, so that it survives JSON clients that
@@ -1077,9 +1081,9 @@ impl<B: Backend> Worker<B> {
         let device_cost = crate::cost::resolve(&config.cost, &config.backend_name);
         // The profile's limit of rows per pass with drafts (passes of more
         // rows cost far more per row on that device).
-        let max_rows = device_cost
-            .as_ref()
-            .and_then(|c| c.max_rows)
+        let max_rows = config
+            .max_draft_rows
+            .or_else(|| device_cost.as_ref().and_then(|c| c.max_rows))
             .map_or(config.max_rows_per_pass, |m| {
                 m.min(config.max_rows_per_pass)
             })
@@ -1090,6 +1094,8 @@ impl<B: Backend> Worker<B> {
             DriverConfig {
                 policy: config.draft,
                 max_rows_per_pass: max_rows,
+                conversations_per_pass: config.conversations_per_pass,
+                draft_conversations: config.draft_conversations,
                 measure_pass_time: true,
                 ..DriverConfig::default()
             },
@@ -1123,6 +1129,7 @@ impl<B: Backend> Worker<B> {
             .unwrap_or(config.shortlist_max_miss);
         Worker {
             shortlist_max_miss,
+            owed_passes: 0,
             cost_profile_name: device_cost.map(|c| c.name).unwrap_or_default(),
             config,
             prefill_chunk,
@@ -1498,8 +1505,9 @@ impl<B: Backend> Worker<B> {
     /// Runs one step of reading a prompt; hands the conversation to the driver once its
     /// prompt is in. Of the prompts still to read, the one with the fewest tokens left goes
     /// first (the oldest on a tie): a short prompt that arrives while a long one is read gets
-    /// its first token without waiting for the long one. Between two steps the worker runs a
-    /// writing pass of the conversations that write.
+    /// its first token without waiting for the long one. With
+    /// [`EngineConfig::serial_prompts`] the oldest goes first. Between two steps the worker
+    /// runs a writing pass of the conversations that write.
     fn prefill_one(&mut self) {
         let left = |job: &Job| (job.request.prompt.len() - 1).saturating_sub(job.read);
         let Some(index) = self
@@ -1507,7 +1515,13 @@ impl<B: Backend> Worker<B> {
             .iter()
             .enumerate()
             .filter(|(_, j)| j.writing_since.is_none())
-            .min_by_key(|(i, j)| (left(j), *i))
+            .min_by_key(|(i, j)| {
+                if self.config.serial_prompts {
+                    (0, *i)
+                } else {
+                    (left(j), *i)
+                }
+            })
             .map(|(i, _)| i)
         else {
             return;
@@ -1653,18 +1667,76 @@ impl<B: Backend> Worker<B> {
             hook: None,
         };
         driver.start(job.conv, prompt, rules).map_err(checked)?;
+        driver.set_draft(job.conv, job.request.draft);
         job.prompt_time = job.admitted.elapsed();
         job.writing_since = Some(Instant::now());
         // Only with `max_tokens` 0: the driver ends the conversation before the first pass.
         Ok(driver.finish_reason(job.conv))
     }
 
-    /// One writing pass over all conversations the driver holds.
+    /// Reads prompts until the writing conversations have waited long enough
+    /// ([`EngineConfig::read_pause`]). Afterwards all of them get a row before the next read.
+    fn read(&mut self) {
+        if self.owed_passes > 0 && self.driver.active() > 0 {
+            self.owed_passes -= 1;
+            return;
+        }
+        self.owed_passes = 0;
+        let begun = Instant::now();
+        // The oldest unread prompt is the one that is read ([`EngineConfig::serial_prompts`]).
+        while let Some(next) = self.jobs.iter().find(|j| j.writing_since.is_none()) {
+            let pause = if next.request.prompt.len() > LONG_PROMPT {
+                self.config.read_pause_long
+            } else {
+                self.config.read_pause
+            };
+            let step = Instant::now();
+            self.prefill_one();
+            // Without a writing conversation nobody waits: back to the queue.
+            if self.driver.active() == 0 || begun.elapsed() + step.elapsed() > pause {
+                break;
+            }
+            self.drop_cancelled();
+        }
+        if !self.config.read_pause.is_zero() {
+            let limit = self.shares().0.max(1);
+            self.owed_passes = self.driver.active().div_ceil(limit).saturating_sub(1);
+        }
+    }
+
+    /// Conversations per pass, the most writing ones with drafts, and drafts per pass.
+    fn shares(&self) -> (usize, usize, usize) {
+        let mut asked = self
+            .jobs
+            .iter()
+            .filter(|j| j.writing_since.is_some())
+            .map(|j| j.request.pass_rule);
+        let rule = asked
+            .next()
+            .flatten()
+            .filter(|rule| asked.all(|other| other == Some(*rule)))
+            .unwrap_or(self.config.pass_rule);
+        match (rule, self.driver.active()) {
+            (PassRule::Limits, _) => (
+                self.config.conversations_per_pass,
+                self.config.draft_conversations,
+                usize::MAX,
+            ),
+            (PassRule::Count, 0..=2) => (2, 2, usize::MAX),
+            (PassRule::Count, 3) => (3, 3, 1),
+            (PassRule::Count, 4 | 5) => (4, 1, usize::MAX),
+            (PassRule::Count, _) => (8, 1, usize::MAX),
+        }
+    }
+
+    /// One writing pass over the conversations the driver holds.
     fn write_one(&mut self) {
         if self.driver.active() == 0 {
             return;
         }
         let reading = self.jobs.iter().any(|j| j.prefill.is_some());
+        let (conversations, drafting, drafts) = self.shares();
+        self.driver.set_shares(conversations, drafting, drafts);
         let result = self
             .driver
             .step()
@@ -1929,7 +2001,7 @@ pub(crate) fn run<B: Backend>(
         }
         worker.admit();
         worker.drop_cancelled();
-        worker.prefill_one();
+        worker.read();
         worker.write_one();
         worker.publish();
     }

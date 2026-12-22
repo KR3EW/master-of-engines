@@ -1707,6 +1707,8 @@ async fn chat_inner(
             logprobs: params.logprobs,
             grammar: params.grammar.clone(),
             prediction,
+            draft: params.draft,
+            pass_rule: params.pass_rule.clone(),
         })
         .map_err(engine_error)?;
 

@@ -126,6 +126,8 @@ pub fn run(args: &Args) -> Result<String, String> {
             logprobs: None,
             prediction: Vec::new(),
             cache_key: None,
+            draft: None,
+            pass_rule: None,
         })
         .map_err(|e| e.to_string())?;
 

@@ -110,6 +110,12 @@ pub struct GenerateRequest {
     /// tokens. An engine may use it as a draft source; it must not change the
     /// output. Empty if the request had none.
     pub prediction: Vec<u32>,
+    /// Request field `draft`: whether to compute draft rows for this request; `None` leaves
+    /// it to the engine. It must not change the output.
+    pub draft: Option<bool>,
+    /// Request field `pass_rule` (`limits` or `count`): how the writing requests share the
+    /// rows of a pass, if all of them ask for the same. It must not change the output.
+    pub pass_rule: Option<String>,
 }
 
 /// Log probability of a generated token and of its alternatives, in the

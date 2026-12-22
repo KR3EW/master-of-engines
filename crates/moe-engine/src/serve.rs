@@ -7,7 +7,7 @@ use moe_server::{
 };
 
 use crate::engine::{Engine, SubmitError};
-use crate::types::{Event, Finish, Request};
+use crate::types::{Event, Finish, PassRule, Request};
 use crate::worker::Sink;
 
 /// Events a request can have besides one per prompt and per answer token.
@@ -115,6 +115,17 @@ impl moe_server::Engine for Engine {
             "max_held": config.max_held,
             "max_held_bytes": config.max_held_bytes,
             "max_rows_per_pass": config.max_rows_per_pass,
+            "max_draft_rows": config.max_draft_rows,
+            "pass_rule": config.pass_rule.name(),
+            "conversations_per_pass": (config.conversations_per_pass != usize::MAX)
+                .then_some(config.conversations_per_pass),
+            "draft_conversations": (config.draft_conversations != usize::MAX)
+                .then_some(config.draft_conversations),
+            "serial_prompts": config.serial_prompts,
+            "read_pause_ms": [
+                config.read_pause.as_secs_f64() * 1e3,
+                config.read_pause_long.as_secs_f64() * 1e3
+            ],
             "prefill_chunk": self.prefill_chunk(),
         }))
     }
@@ -153,6 +164,8 @@ impl moe_server::Engine for Engine {
             logprobs: request.logprobs.map(|n| n.min(MAX_TOP_LOGPROBS)),
             prediction: request.prediction,
             cache_key: request.conversation,
+            draft: request.draft,
+            pass_rule: request.pass_rule.as_deref().and_then(PassRule::from_name),
         };
         let (tx, stream) = EventStream::channel(capacity);
         self.submit(engine_request, Box::new(ServerSink(tx)))

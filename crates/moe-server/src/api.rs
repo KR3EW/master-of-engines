@@ -118,6 +118,8 @@ pub const SUPPORTED: &[&str] = &[
     "prediction",
     "return_progress",
     "return_token_ids",
+    "draft",
+    "pass_rule",
     "continue_final_message",
 ];
 
@@ -185,6 +187,11 @@ pub struct ChatParams {
     pub reasoning_effort: Option<String>,
     /// `return_token_ids`: send the ids of the generated tokens along
     pub token_ids: bool,
+    /// `draft`: compute draft rows for this request or not; absent: the engine decides
+    pub draft: Option<bool>,
+    /// `pass_rule`: how the writing requests share the rows of a pass; absent: the engine
+    /// decides
+    pub pass_rule: Option<String>,
     /// Fields that were accepted without effect.
     pub ignored: Vec<String>,
     /// Changes the server made to the request, in words.
@@ -759,6 +766,17 @@ impl RawBody {
             prediction,
             reasoning_effort: effort_name,
             token_ids: self.flag("return_token_ids")?,
+            draft: self
+                .value("draft")?
+                .map(|value| as_bool("draft", &value))
+                .transpose()?,
+            pass_rule: self
+                .value("pass_rule")?
+                .map(|value| match as_str("pass_rule", &value)? {
+                    rule @ ("limits" | "count") => Ok(rule.to_owned()),
+                    _ => Err(expected("pass_rule", "\"limits\" or \"count\"", &value)),
+                })
+                .transpose()?,
             ignored,
             adjusted,
         })
@@ -809,6 +827,8 @@ impl RawBody {
             | "prediction"
             | "return_progress"
             | "return_token_ids"
+            | "draft"
+            | "pass_rule"
             | "continue_final_message" => Ok(()),
             "metadata" | "store" | "service_tier" | "safety_identifier" => {
                 ignored.push(name.to_owned());
