@@ -240,7 +240,19 @@ jobs:
       - name: Install software Vulkan and the shader compiler
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libvulkan1 glslc
+          sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools glslc spirv-tools
+
+      - name: Restrict the test process to lavapipe
+        run: |
+          drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#drivers[@]} == 1 && -f ${drivers[0]} ]]
+          export VK_DRIVER_FILES="${drivers[0]}" VK_ICD_FILENAMES="${drivers[0]}"
+          summary="$(vulkaninfo --summary)"
+          printf '%s\n' "$summary"
+          [[ $(grep -c 'deviceType' <<< "$summary") == 1 ]]
+          grep -Eq 'deviceType[[:space:]]*=[[:space:]]*PHYSICAL_DEVICE_TYPE_CPU' <<< "$summary"
+          grep -Eq 'deviceName[[:space:]]*=[[:space:]]*llvmpipe' <<< "$summary"
+          printf 'VK_DRIVER_FILES=%s\nVK_ICD_FILENAMES=%s\n' "${drivers[0]}" "${drivers[0]}" >> "$GITHUB_ENV"
 
       # The cache only saves the download; the fetch script verifies every file.
       - name: Restore the tiny test model

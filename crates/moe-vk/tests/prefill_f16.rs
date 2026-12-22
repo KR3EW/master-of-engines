@@ -94,16 +94,13 @@ fn kernels_of_the_class_translate_and_validate() {
     eprintln!("{} kernels of the class translated", srcs.len());
 }
 
-/// Largest buffer the device test below needs (it creates one pipeline and
-/// no buffer of a model); real models need
-/// [`moe_vk::device::MIN_BUFFER_BYTES`], which a software device may lack.
-const SMALL_MIN_BUFFER_BYTES: u64 = 64 << 20;
-
 #[test]
 fn a_device_without_cooperative_matrices_refuses_the_class() {
+    // This capability check creates no model buffers.
+    let small = DeviceConfig::for_test(64 << 20);
     let cfg = DeviceConfig {
         cooperative: true,
-        ..DeviceConfig::for_test(SMALL_MIN_BUFFER_BYTES)
+        ..small.clone()
     };
     match Gpu::new(cfg) {
         Ok(gpu) => {
@@ -124,7 +121,7 @@ fn a_device_without_cooperative_matrices_refuses_the_class() {
     }
     // Without the extension enabled, a pipeline of the class is an error,
     // not a fallback.
-    let Ok(mut gpu) = Gpu::new(DeviceConfig::for_test(SMALL_MIN_BUFFER_BYTES)) else {
+    let Ok(mut gpu) = Gpu::new(small) else {
         eprintln!("SKIP: no device");
         return;
     };

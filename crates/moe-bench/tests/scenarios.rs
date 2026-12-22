@@ -215,26 +215,43 @@ fn foreign_load_and_missing_usage_are_flagged_not_hidden() {
         json!({"id": "decode", "kind": "decode", "prompt_tokens": 64, "max_tokens": 20,
         "sampling": "greedy", "sets": []}),
     );
-    let mut sessions = vec![Session::new(
-        "silent",
-        target(&silent),
-        &suite,
-        &corpus,
-        &config,
-        "t4",
-    )];
-    let mut results = run_interleaved(&mut sessions, &[decode, ttft], &config).remove(0);
+    let mut session = Session::new("silent", target(&silent), &suite, &corpus, &config, "t4");
     // Time to first token needs no token count; a rate does, and is not estimated.
-    assert_eq!(results.remove(1).runs.len(), 1);
-    let decode = results.remove(0);
-    assert!(decode.runs.is_empty());
-    assert_eq!(decode.status(1), "failed");
-    assert_eq!(decode.failed.len(), 2, "one attempt and one repetition");
-    assert!(decode.failed[0].flags.iter().any(|flag| flag == "no-usage"));
-    assert_eq!(
-        sessions[0].aborted_runs, 3,
-        "warm-up, attempt and repetition"
-    );
+    assert!(session.run_once(&ttft, 0).ok);
+    let run = session.run_once(&decode, 0);
+    assert!(!run.ok);
+    assert!(run.flags.iter().any(|flag| flag == "no-usage"));
+    assert_eq!(session.aborted_runs, 1);
+
+    // Exercise the terminal failure in a child, not in the test harness.
+    for extra in [&["--warmup", "0"][..], &["--warmup", "1"], &["--calibrate"]] {
+        let before = silent.stats.requests.load(Ordering::Relaxed);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_moe-bench"))
+            .args([
+                "run",
+                "--url",
+                &silent.base_url(),
+                "--model",
+                "toy",
+                "--label",
+                "silent",
+                "--scenarios",
+                "decode-short,decode-long",
+                "--languages",
+                "en",
+                "--runs",
+                "1",
+                "--remote",
+                "--no-determinism",
+                "--out-dir",
+                env!("CARGO_TARGET_TMPDIR"),
+            ])
+            .args(extra)
+            .output()
+            .expect("run benchmark");
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(silent.stats.requests.load(Ordering::Relaxed), before + 1);
+    }
 }
 
 #[test]
@@ -330,18 +347,7 @@ fn calibration_makes_prompts_hit_their_nominal_token_count() {
     assert!(flagged(&nominal));
     assert!(!flagged(&calibrated));
 
-    // Without token counts there is nothing to calibrate with, and nothing is guessed.
-    let silent = ToyServer::start(
-        ToyConfig {
-            with_usage: false,
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
-    let mut session = Session::new("silent", target(&silent), &suite, &corpus, &config, "t7");
-    assert!(!session.calibrate());
-    assert!(!session.calibrated);
+    // The CLI failure test covers missing usage during calibration.
 }
 
 #[test]

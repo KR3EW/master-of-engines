@@ -1,7 +1,9 @@
 //! Draft tokens from a short list ([`Backend::set_draft_shortlist`]): the MTP head draws from
 //! the listed tokens only and reads only their rows of the output matrix. With a list that holds
 //! the tokens the whole vocabulary would give, the draft is the same; with any list, every draft
-//! token is on it. The bytes the head reads per draft step are counted.
+//! token is on it. The bytes the head reads per draft step are counted. A draw from a list
+//! runs inside the submission of its draft step; as a submission of its own it gives the same
+//! tokens, confidences and hidden states (greedy and with the keyed noise of a sampler).
 //!
 //! Needs a device, `glslc` (or a filled `MOE_VK_CACHE_DIR`) and `MOE_TINY_MODEL_DIR`; skips
 //! otherwise.
@@ -9,8 +11,27 @@
 mod backend_support;
 
 use backend_support::Checkpoint;
-use moe_core::{Backend, PassOptions, Row, RowRequest};
+use moe_core::{Backend, DraftPick, DraftPicker, PassOptions, Row, RowRequest};
+use moe_sample::SamplerParams;
 use moe_vk::backend::VkOptions;
+
+/// Draws draft tokens with the keyed noise of a sampler, as the engine's coupled picker does
+/// (the device draws on its own with the same key).
+struct Coupled(SamplerParams, u64);
+
+impl DraftPicker for Coupled {
+    fn pick(&mut self, _conversation: u64, position: u64, logits: &[f32]) -> Option<DraftPick> {
+        let c = moe_sample::sample(logits, &self.0, self.1, position).ok()?;
+        Some(DraftPick {
+            token: c.token,
+            probability: 0.5,
+        })
+    }
+
+    fn sampling(&self, _conversation: u64) -> Option<(SamplerParams, u64)> {
+        Some((self.0.clone(), self.1))
+    }
+}
 
 fn tokens(seed: u64, n: usize) -> Vec<u32> {
     let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -70,8 +91,35 @@ fn drafts_from_the_short_list() {
     vk.set_draft_shortlist(1, &list);
     let short = vk.mtp_draft(1, first, 3).unwrap();
     let short_bytes = vk.last.draft_head_bytes;
+    let short_submissions = vk.last.submissions;
     assert_eq!(vk.last.draft_shortlist_steps, 3);
     assert_eq!(short.tokens, full.tokens);
+    // The head over the list as a submission of its own: the same draft, the same bytes,
+    // one more submission per step.
+    let sampler = SamplerParams {
+        temperature: 1.0,
+        min_p: 0.005,
+        ..SamplerParams::default()
+    };
+    let coupled = vk
+        .mtp_draft_with(1, first, 3, &mut Coupled(sampler.clone(), 11))
+        .unwrap();
+    assert_eq!(vk.last.draft_shortlist_steps, 3);
+    assert!(coupled.tokens.iter().all(|t| list.contains(t)));
+    vk.set_draft_shortlist_in_step(false);
+    let apart = vk.mtp_draft(1, first, 3).unwrap();
+    assert_eq!(vk.last.draft_shortlist_steps, 3);
+    assert_eq!(apart.tokens, short.tokens);
+    assert_eq!(apart.hidden, short.hidden);
+    assert_eq!(vk.last.draft_head_bytes, short_bytes);
+    assert_eq!(vk.last.submissions, short_submissions + 3);
+    let coupled_apart = vk
+        .mtp_draft_with(1, first, 3, &mut Coupled(sampler, 11))
+        .unwrap();
+    assert_eq!(coupled_apart.tokens, coupled.tokens);
+    assert_eq!(coupled_apart.probabilities, coupled.probabilities);
+    assert_eq!(coupled_apart.hidden, coupled.hidden);
+    vk.set_draft_shortlist_in_step(true);
     // The hidden states do not depend on the list.
     assert_eq!(short.hidden, full.hidden);
     let vocab = vk.desc().vocab as f64;
@@ -93,6 +141,9 @@ fn drafts_from_the_short_list() {
         "{:?}",
         drafted.tokens
     );
+    vk.set_draft_shortlist_in_step(false);
+    assert_eq!(vk.mtp_draft(1, first, 3).unwrap().tokens, drafted.tokens);
+    vk.set_draft_shortlist_in_step(true);
     // An empty list switches it off again.
     vk.set_draft_shortlist(1, &[]);
     let again = vk.mtp_draft(1, first, 3).unwrap();

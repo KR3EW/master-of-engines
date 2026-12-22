@@ -1153,6 +1153,55 @@ fn the_draft_shortlist_reaches_the_backend_and_its_coverage_is_counted() {
     assert!(counters.shortlist_len.load(Ordering::Relaxed) >= 3);
 }
 
+/// The engine switches a short list off for a conversation whose tokens are missing from it too
+/// often, and on again never without cause; the output is the same whatever it does.
+#[test]
+fn a_short_list_that_misses_too_often_is_switched_off_and_the_output_stays() {
+    let p = prompt(80, 30);
+    let (plain, _) = run(
+        &engine(Policy::Off),
+        request(&p, 200, SamplerParams::default(), 2),
+    );
+    for (max_miss, off) in [(0.0, true), (1.0, false)] {
+        let backend = ToyBackend::new(VOCAB, 3);
+        let counters = backend.counters();
+        let engine = Engine::start(
+            backend,
+            EngineConfig {
+                shortlist_frequent: vec![1, 2, 3],
+                shortlist_max_miss: max_miss,
+                ..config(Policy::Gate)
+            },
+        )
+        .unwrap();
+        let (tokens, _) = run(&engine, request(&p, 200, SamplerParams::default(), 2));
+        assert_eq!(tokens, plain, "limit {max_miss}");
+        let stats = engine.stats();
+        let (hits, misses) = stats.shortlist_coverage;
+        assert_eq!(hits + misses, 200);
+        assert!(misses > 0);
+        assert_eq!(stats.shortlists_off > 0, off, "limit {max_miss}: {stats:?}");
+        if off {
+            // The last list the backend got is the empty one: it drafts from everything.
+            assert_eq!(counters.shortlist_len.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.shortlists_off, 1);
+        } else {
+            assert!(counters.shortlist_len.load(Ordering::Relaxed) >= 3);
+        }
+        assert_eq!(
+            counters.shortlists.load(Ordering::Relaxed),
+            stats.shortlists_sent + stats.shortlists_off
+        );
+        let json = stats.to_json();
+        assert_eq!(
+            json["draft_shortlist"]["switched_off"],
+            stats.shortlists_off
+        );
+        assert!(json["fruitless_passes"].as_u64().is_some());
+        assert!(json["draft_sources"][0]["scored_by_claim"].is_array());
+    }
+}
+
 /// Coupling with the same keyed noise, on synthetic rows: a draft identical to the target
 /// always agrees; a disturbed one agrees about as often as the coupling theory says, between
 /// (1 - TV) / (1 + TV) and 1 - TV (TV: total variation distance of the two sampling
@@ -1367,6 +1416,7 @@ fn a_device_profile_keeps_passes_in_the_cheap_row_stages() {
                 name: "test".into(),
                 profile: profile.clone(),
                 draft_step_s: 0.0005,
+                draft_step_list_s: None,
                 max_rows: None,
             }),
             true,
@@ -1458,6 +1508,7 @@ fn the_profiles_row_limit_holds() {
                     name: "flat".into(),
                     profile: flat.clone(),
                     draft_step_s: 0.0001,
+                    draft_step_list_s: None,
                     max_rows: Some(4),
                 }),
                 ..EngineConfig::default()

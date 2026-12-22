@@ -181,6 +181,7 @@ fn tunings() -> Vec<KernelTuning> {
         gdp: s(["tile-rowvec", "mirror-word", "tile4", "tile-word"]),
         dense_by_form: Default::default(),
         declared: None,
+        fast: Default::default(),
     });
     out.push(KernelTuning::radeon_8060s_standard_order());
     // Products by form (the trunk of the tiny checkpoints is FP8).
@@ -321,6 +322,7 @@ fn slices_32() -> KernelTuning {
         gdp: s(["std", "mirror", "tile", "tile-rowvec"]),
         dense_by_form: Default::default(),
         declared: None,
+        fast: Default::default(),
     }
 }
 
@@ -532,6 +534,7 @@ fn check_t64(checkpoint: Checkpoint, experts: [&str; 4]) {
         gdp: s(["std", "mirror", "tile", "tile-rowvec"]),
         dense_by_form: Default::default(),
         declared: None,
+        fast: Default::default(),
     };
     let opts = |k: KernelTuning| VkOptions {
         load: LoadOptions {
@@ -637,6 +640,81 @@ fn gpu_timestamps_change_nothing_and_cover_the_parts() {
     println!("GPU seconds of a pass of 4 rows: {g:?}");
 }
 
+/// Timestamps at every change of the kind of kernel inside a part change no
+/// bit, and the stages of the tiny model get their time under finer keys.
+#[test]
+fn fine_gpu_timestamps_change_nothing_and_name_the_stages() {
+    let test = "fine_gpu_timestamps_change_nothing_and_name_the_stages";
+    let opts = |ts: bool| VkOptions {
+        load: LoadOptions {
+            precision: Precision::exact(),
+            ..LoadOptions::default()
+        },
+        max_pass_rows: 64,
+        kernels: Some(KernelTuning::standard()),
+        gpu_timestamps: ts,
+        ..VkOptions::default()
+    };
+    let Some(mut plain) = backend_support::backend(Checkpoint::Tiny, test, opts(false)) else {
+        return;
+    };
+    let tokens = Golden::open(Checkpoint::Tiny).tokens("s64");
+    let base = run(&mut plain, &tokens);
+    drop(plain);
+    let mut b = backend_support::backend(Checkpoint::Tiny, test, opts(true)).unwrap();
+    // Switched on a backend that ran: the programs are recorded again.
+    let coarse = run(&mut b, &tokens);
+    assert!(compare("coarse", &base, &coarse).is_empty());
+    b.set_gpu_timestamps_fine(true).unwrap();
+    let got = run(&mut b, &tokens);
+    let bad = compare("fine timestamps", &base, &got);
+    assert!(bad.is_empty(), "{bad:#?}");
+    b.open(3).unwrap();
+    b.forward(
+        &chain(0, &tokens[..4])
+            .into_iter()
+            .map(|mut r| {
+                r.row.conversation = 3;
+                r
+            })
+            .collect::<Vec<_>>(),
+        &PassOptions { mtp_context: true },
+    )
+    .unwrap();
+    let g = b.last.gpu_seconds.clone();
+    // The stages get their keys on every device; their times only where the
+    // device has timestamps (the coarse test checks that).
+    for part in [
+        "gdp:projections",
+        "gdp:state",
+        "gdp:output",
+        "attention:projections",
+        "attention:gather",
+        "attention:chunk",
+        "attention:sum",
+        "attention:wo",
+        "moe_other:pre",
+        "moe_other:router",
+        "moe_other:shared_w1",
+        "moe_other:mix",
+        "moe_other:up_w2",
+        "experts:up",
+        "experts:down",
+        "dense_ffn:w1",
+        "dense_ffn:w2",
+        "head:logits",
+        "mtp",
+        "rows4/gdp:state",
+    ] {
+        assert!(g.contains_key(part), "{part}: {g:?}");
+    }
+    let timed = g.values().any(|s| *s > 0.0);
+    for part in ["gdp:projections", "attention:chunk", "experts:up"] {
+        assert!(!timed || g[part] > 0.0, "{part}: {g:?}");
+    }
+    println!("GPU seconds of a pass of 4 rows by stage: {g:?}");
+}
+
 /// The faster small kernels of the trunk (read, paired read, mix, router, GDP
 /// state step) give the bits of the kernels of their keys in a whole run,
 /// at every row stage, with and without the slices of a generation.
@@ -677,6 +755,91 @@ fn fast_trunk_kernels_give_the_bits_of_the_plain_ones_on_tiny() {
 #[test]
 fn fast_trunk_kernels_give_the_bits_of_the_plain_ones_on_tiny_x32() {
     check_plain_trunk(Checkpoint::TinyX32);
+}
+
+/// The kernels a tuning names in `fast` (router with the grouping by all
+/// lanes, attention kernel with the key read once, gather with the lanes
+/// across a record) give the bits of the standard kernels in a whole run, at
+/// every row stage, alone and together, with and without the slices of a
+/// generation.
+fn check_fast_by_name(checkpoint: Checkpoint) {
+    let test = "fast_kernels_by_name_give_the_standard_bits";
+    let tokens = Golden::open(checkpoint).tokens("s64");
+    for base in [
+        KernelTuning::standard(),
+        KernelTuning::uniform("t64+dg2", "std", "std"),
+    ] {
+        let opts = |k: KernelTuning| VkOptions {
+            load: LoadOptions {
+                precision: Precision::exact(),
+                ..LoadOptions::default()
+            },
+            max_pass_rows: 64,
+            kernels: Some(k),
+            any_expert_generation: true,
+            ..VkOptions::default()
+        };
+        let Some(mut std) = backend_support::backend(checkpoint, test, opts(base.clone())) else {
+            return;
+        };
+        let limits = std.gpu().caps().limits();
+        let want = run(&mut std, &tokens);
+        drop(std);
+        let all: &[(&str, &str)] = &[
+            ("router", "group"),
+            ("attn_chunk", "kloop"),
+            ("attn_gather", "wide4"),
+        ];
+        let sets: [&[(&str, &str)]; 5] = [
+            &all[0..1],
+            &all[1..2],
+            &all[2..3],
+            &[("attn_gather", "wide16")],
+            all,
+        ];
+        for names in sets {
+            let mut t = base.clone();
+            t.name = format!("{} + {names:?}", base.name);
+            t.fast = names
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            if let Some(unmet) = t.unmet(&limits) {
+                println!(
+                    "{}: {:<60} not on this device ({unmet})",
+                    checkpoint.name(),
+                    t.name
+                );
+                continue;
+            }
+            let mut fast = backend_support::backend(checkpoint, test, opts(t.clone())).unwrap();
+            assert_eq!(fast.kernel_tuning().fast, t.fast);
+            let got = run(&mut fast, &tokens);
+            let bad = compare(&t.name, &want, &got);
+            println!(
+                "{}: {:<60} {} pipelines, {}",
+                checkpoint.name(),
+                t.name,
+                fast.gpu().pipeline_count(),
+                if bad.is_empty() {
+                    "bit-identical"
+                } else {
+                    "MISMATCH"
+                }
+            );
+            assert!(bad.is_empty(), "{}: {bad:#?}", checkpoint.name());
+        }
+    }
+}
+
+#[test]
+fn fast_kernels_by_name_give_the_standard_bits_on_tiny() {
+    check_fast_by_name(Checkpoint::Tiny);
+}
+
+#[test]
+fn fast_kernels_by_name_give_the_standard_bits_on_tiny_x32() {
+    check_fast_by_name(Checkpoint::TinyX32);
 }
 
 /// The bitfield decoder and subgroups of 32 lanes in the products give the

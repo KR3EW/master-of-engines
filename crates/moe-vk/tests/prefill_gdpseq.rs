@@ -112,47 +112,14 @@ fn sequential_plans_give_the_bits_of_the_reference() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Rows of the long chunk: a chunk of the prefill path.
-const LONG_CHUNK_ROWS: u32 = 2048;
-
-/// The largest buffer [`run_layer`] creates for a chunk of `rows` rows in `shape`.
-fn layer_buffer_bytes(shape: GdpShape, rows: u32) -> u64 {
-    let case = LayerCase::random(shape, rows, 1, &[0, rows - 1]);
-    gdpseq::layer_bytes(&case).into_iter().max().unwrap_or(0)
-}
-
 /// Nano shape over a long chunk, cut into 5 submissions, snapshots inside.
-///
-/// The work buffer of the chunk holds every row's projections, and with
-/// [`LONG_CHUNK_ROWS`] rows it is larger than what the tests with small shapes
-/// ask of a device. A device that offers it runs the whole chunk. A device with
-/// smaller buffers (software Vulkan) runs the longest chunk whose buffers fit
-/// the minimum of the small tests: still many rows per submission, five
-/// submissions and a snapshot inside one of them.
 #[test]
 fn sequential_plans_over_a_long_chunk() {
     let Some((mut gpu, mut kernels)) = common::gpu("sequential_plans_over_a_long_chunk") else {
         return;
     };
     let shape = GdpShape::NANO;
-    let limit = gpu.caps().max_buffer_bytes();
-    let rows = if layer_buffer_bytes(shape, LONG_CHUNK_ROWS) <= limit {
-        LONG_CHUNK_ROWS
-    } else {
-        let fit = (64..LONG_CHUNK_ROWS)
-            .step_by(64)
-            .rev()
-            .find(|&r| layer_buffer_bytes(shape, r) <= common::SMALL_SHAPES_MIN_BUFFER_BYTES)
-            .expect("a chunk of 64 rows fits the buffers of the small tests");
-        eprintln!(
-            "sequential_plans_over_a_long_chunk: the device offers buffers of {limit} bytes, \
-             {LONG_CHUNK_ROWS} rows need {}: running {fit} rows",
-            layer_buffer_bytes(shape, LONG_CHUNK_ROWS)
-        );
-        fit
-    };
-    assert!(rows >= 512, "{rows} rows are not a long chunk");
-    let case = LayerCase::random(shape, rows, 11, &[rows / 2 - 1, rows - 1]);
+    let case = LayerCase::random(shape, 2048, 11, &[1023, 2047]);
     let want = run_layer(&mut gpu, &mut kernels, &case, GdpKernel::Head, 1, 0).unwrap();
     let mut failures = Vec::new();
     for plan in plans(&shape) {
@@ -182,7 +149,7 @@ fn row_times() {
     for &rows in &rows_list {
         for &k in &kernels_list {
             if k == GdpKernel::Head && rows > 2048 {
-                // The per-head kernel is slow at long chunks: timed at 512 and 2048 only.
+                // 56-70 us per row: measured at 512 and 2048 only.
                 continue;
             }
             // Submissions of at most 1024 rows (the machine's abort limit).
@@ -305,11 +272,7 @@ fn dump_sources() {
             zreg: true,
             split: false,
         },
-        PfKey::GdpPack(gdpseq::GdpPackKey {
-            shape: s,
-            lanes: 4,
-            scalars: false,
-        }),
+        PfKey::GdpPack(gdpseq::GdpPackKey { shape: s, lanes: 4 }),
     ];
     for plan in GdpSeqPlan::candidates() {
         keys.push(PfKey::GdpSeq(gdpseq::GdpSeqKey { shape: s, plan }));
@@ -428,22 +391,14 @@ fn convolution_kernel_gives_the_bits_of_the_twin() {
         (small, 21, vec![20]),
     ] {
         let case = ConvCase::random(shape, rows, 5, &snaps);
+        let want = gdpconv::twin(&case);
         let mut ks = vec![ConvKernel::Rows];
         ks.extend(
             gdpconv::ConvParPlan::candidates()
                 .into_iter()
                 .map(ConvKernel::Par),
         );
-        for block in [4, 16, 32] {
-            for lanes in [1, 2, 4] {
-                ks.push(ConvKernel::Fused(moe_vk::prefill::gdpfuse::FusePlan {
-                    block: block.max(shape.taps - 1),
-                    lanes,
-                }));
-            }
-        }
         for k in ks {
-            let want = gdpconv::twin_of(&case, k);
             for seg in [rows, 16, 1] {
                 let run =
                     gdpconv::run_conv_in(&mut gpu, &mut kernels, &case, k, seg, 0, &mut ledger)
@@ -458,47 +413,4 @@ fn convolution_kernel_gives_the_bits_of_the_twin() {
         }
     }
     assert_eq!(ledger.held, 0);
-}
-
-/// Plans that expect keys and query packed by the fused convolution, on
-/// such input, against the per-head kernel on the plain input.
-#[test]
-fn prepacked_plans_give_the_bits_of_the_reference() {
-    let Some((mut gpu, mut kernels)) =
-        common::gpu("prepacked_plans_give_the_bits_of_the_reference")
-    else {
-        return;
-    };
-    let mut failures = Vec::new();
-    for shape in [
-        GdpShape::NANO,
-        GdpShape {
-            heads: 2,
-            key_dim: 16,
-            value_dim: 24,
-            steps: 2,
-            taps: 3,
-        },
-    ] {
-        let case = LayerCase::random(shape, 48, 13, &[7, 30]);
-        let want = run_layer(&mut gpu, &mut kernels, &case, GdpKernel::Head, 1, 0).unwrap();
-        for plan in plans(&shape) {
-            if !plan.packed || plan.wave > 0 {
-                continue;
-            }
-            let pp = GdpSeqPlan {
-                prepacked: true,
-                ..plan
-            };
-            let input = gdpseq::prepack_case(&case, pp.lanes);
-            let got = run_layer(&mut gpu, &mut kernels, &input, GdpKernel::Seq(pp), 3, 0).unwrap();
-            compare(
-                &format!("{shape:?} {}", pp.name()),
-                &got,
-                &want,
-                &mut failures,
-            );
-        }
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
