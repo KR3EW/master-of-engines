@@ -45,6 +45,9 @@ use crate::pack::{PackedMatrix, ScaleData};
 use crate::seq::{Program, Stage, Work};
 use std::collections::BTreeSet;
 
+#[path = "draft_draw.rs"]
+mod draft_draw;
+
 /// Lanes per workgroup of the head kernels.
 pub const HEAD_LS: u32 = 64;
 /// Lanes that share one matrix row (fixed: part of the summation order).
@@ -1087,6 +1090,7 @@ pub struct Head {
     full_stages: Vec<Stage>,
     p_pre: Option<Program>,
     p_short: Program,
+    short_stages: Vec<Stage>,
     dense: Vec<(usize, u32)>,
     dense_pre: Vec<(usize, u32)>,
     sources: usize,
@@ -1317,6 +1321,7 @@ impl Head {
             list(&mut short);
             short.push(resolve(1, 1, 0));
             let p_short = Program::build(gpu, &short, cost.seconds_per_dispatch)?;
+            let short_stages = short.clone();
             let mut dense_pre = Vec::new();
             let mut bound_bytes = 0;
             let p_pre = match spec.lowres {
@@ -1368,6 +1373,7 @@ impl Head {
                 full_stages,
                 p_pre,
                 p_short,
+                short_stages,
                 dense,
                 dense_pre,
                 sources: sources as usize,
@@ -1434,6 +1440,97 @@ impl Head {
     /// The draws of the last pass of [`Head::pass_stages`].
     pub fn read_draws(&self, gpu: &Gpu, live: u32) -> Result<Vec<HeadChoice>> {
         self.read_results(gpu, live, HeadMethod::Full)
+    }
+
+    /// The stages of the short-list method (exact logits of the listed tokens only, then
+    /// the draw), with local count sources `0..sources`, for a program that runs the head
+    /// behind other stages; see [`Head::short_pass_counts`]. The first stage waits for
+    /// everything before it. A program may hold these stages in front of those of
+    /// [`Head::pass_stages`] (the full method begins by clearing the candidate counts,
+    /// which hold the length of the list): a pass gives live units to one of the two.
+    pub fn short_pass_stages(&self) -> (Vec<Stage>, usize) {
+        let mut stages = self.short_stages.clone();
+        if let Some(Stage::Work(w)) = stages.first_mut() {
+            w.barrier_before = true;
+        }
+        (stages, self.sources)
+    }
+
+    /// Prepares a pass of [`Head::short_pass_stages`] that draws one token per live row
+    /// from `shortlist`: writes the draw parameters and the list to the device and returns
+    /// the live units per local source. `None` if the device cannot serve a row's
+    /// parameters; nothing usable was written then, and the caller draws with
+    /// [`Head::sample`] instead.
+    pub fn short_pass_counts(
+        &mut self,
+        gpu: &mut Gpu,
+        specs: &[SampleSpec],
+        shortlist: &[u32],
+    ) -> Result<Option<Vec<u32>>> {
+        let live = specs.len() as u32;
+        self.check_live(live)?;
+        self.check_shortlist(shortlist)?;
+        let l = self.layout;
+        let mut words = vec![0u32; (live * RP_WORDS) as usize];
+        for (r, s) in specs.iter().enumerate() {
+            let w = &mut words[r * RP_WORDS as usize..(r + 1) * RP_WORDS as usize];
+            if !self.params(s, shortlist.len() as u32, w) {
+                return Ok(None);
+            }
+        }
+        gpu.write_u32(self.tab, u64::from(l.rp()), &words)?;
+        self.write_shortlist(gpu, live, shortlist)?;
+        let mut counts = vec![0u32; self.sources];
+        counts[SRC_ROWS] = live;
+        Ok(Some(counts))
+    }
+
+    /// The draws of the last pass of [`Head::short_pass_stages`]. A row the device handed
+    /// back has no token ([`HeadChoice::fallback`] says why).
+    pub fn read_short_draws(&self, gpu: &Gpu, live: u32) -> Result<Vec<HeadChoice>> {
+        let mut out = self.read_results(gpu, live, HeadMethod::Shortlist)?;
+        for c in &mut out {
+            if c.fallback.is_some() {
+                c.token = None;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bytes of the exact output matrix a draw from a short list of `tokens` tokens reads
+    /// per row.
+    pub fn list_bytes(&self, tokens: usize) -> u64 {
+        tokens as u64 * self.row_bytes
+    }
+
+    fn check_shortlist(&self, shortlist: &[u32]) -> Result<()> {
+        let l = self.layout;
+        if shortlist.is_empty() || shortlist.len() > l.cap as usize {
+            return Err(Error::Range(format!(
+                "head: a short list has 1..={} tokens",
+                l.cap
+            )));
+        }
+        if shortlist.iter().any(|t| *t >= l.vocab) {
+            return Err(Error::Range(
+                "head: short list names a token outside the vocabulary".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes the list and its length for the first `live` rows.
+    fn write_shortlist(&self, gpu: &mut Gpu, live: u32, shortlist: &[u32]) -> Result<()> {
+        let l = self.layout;
+        for r in 0..live {
+            gpu.write_u32(
+                self.fl,
+                u64::from(l.cnt() + r * 2),
+                &[shortlist.len() as u32, 0],
+            )?;
+            gpu.write_u32(self.fl, u64::from(l.cl() + r * l.cap), shortlist)?;
+        }
+        Ok(())
     }
 
     /// Bytes of the exact output matrix (what computing all logits reads).
@@ -1540,6 +1637,23 @@ impl Head {
         words[10] = keys.fine as u32;
         words[11] = (keys.fine >> 32) as u32;
         true
+    }
+
+    /// Short-list chaining uses row zero of the existing head. The shortlist stays in
+    /// place; each step replaces the draw parameters with its own position key.
+    pub(crate) fn chain_slots(&self) -> ((BufferId, u64), (BufferId, u64)) {
+        (
+            (self.tab, u64::from(self.layout.rp()) * 4),
+            (self.fl, u64::from(self.layout.res()) * 4),
+        )
+    }
+
+    pub(crate) fn chain_params(&self, draw: &SampleSpec, limit: u32) -> Result<[u32; 32]> {
+        let mut words = [0; 32];
+        if !self.params(draw, limit, &mut words) {
+            return Err(Error::Plan("unsupported chain draw".into()));
+        }
+        Ok(words)
     }
 
     fn read_results(&self, gpu: &Gpu, live: u32, method: HeadMethod) -> Result<Vec<HeadChoice>> {
@@ -1664,25 +1778,8 @@ impl Head {
                 res
             }
             HeadMethod::Shortlist => {
-                if shortlist.is_empty() || shortlist.len() > l.cap as usize {
-                    return Err(Error::Range(format!(
-                        "head: a short list has 1..={} tokens",
-                        l.cap
-                    )));
-                }
-                if shortlist.iter().any(|t| *t >= l.vocab) {
-                    return Err(Error::Range(
-                        "head: short list names a token outside the vocabulary".into(),
-                    ));
-                }
-                for r in 0..live {
-                    gpu.write_u32(
-                        self.fl,
-                        u64::from(l.cnt() + r * 2),
-                        &[shortlist.len() as u32, 0],
-                    )?;
-                    gpu.write_u32(self.fl, u64::from(l.cl() + r * l.cap), shortlist)?;
-                }
+                self.check_shortlist(shortlist)?;
+                self.write_shortlist(gpu, live, shortlist)?;
                 let counts = self.dense_counts();
                 let mut counts_short = vec![0u32; counts.len()];
                 counts_short[SRC_ROWS] = live;

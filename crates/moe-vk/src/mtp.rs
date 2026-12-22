@@ -710,6 +710,72 @@ impl MtpOp {
         Ok(())
     }
 
+    /// A failed draw writes a sentinel. Keep that value in the saved result, but
+    /// never let it address the embedding table of the next speculative step.
+    pub(crate) fn guard_feedback(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        stage: &mut Stage,
+    ) -> Result<()> {
+        let Stage::Work(work) = stage else {
+            return Err(Error::Plan("missing feedback stage".into()));
+        };
+        let rows = self.spec.embedding.rows;
+        if work.label != "mtp-vec mode 0"
+            || rows == 0
+            || VEC_BODY.matches("TOK.t[row]").count() != 1
+        {
+            return Err(Error::Plan("invalid draft feedback".into()));
+        }
+        let id = format!(
+            "mtp-feedback/{}/{rows}/{}",
+            self.layout.name(),
+            self.spec.strict
+        );
+        let mut src = header(ATTN_LS, self.spec.strict, &id);
+        src.push_str(&self.layout.defines());
+        src.push_str(&mathfn::glsl());
+        src.push_str(&VEC_BODY.replace("TOK.t[row]", &format!("min(TOK.t[row], {}u)", rows - 1)));
+        work.pipeline = build(gpu, kernels, &id, &src)?;
+        Ok(())
+    }
+
+    /// Only a recorded draft has exactly one live row. Keep the eight-row
+    /// storage, counts and reduction plan; specialize just the matrix loops.
+    /// A later context pass still uses the original lists and pipelines.
+    fn narrow_draft(&self, gpu: &mut Gpu, kernels: &mut Kernels, body: &mut [Stage]) -> Result<()> {
+        use crate::kernelgen::{DenseKey, KernelKey};
+        let w = self.spec.weights;
+        let mut seen = Vec::new();
+        for mat in [w.linear, w.gate, w.down, w.up, w.shared_w1, w.shared_w2] {
+            let key = |rows| {
+                KernelKey::Dense(DenseKey {
+                    format: mat.format,
+                    cols: mat.cols,
+                    rows,
+                    plan: RowPlan::WIDE,
+                    strict: self.spec.strict,
+                })
+            };
+            let wide = kernels.pipeline(gpu, &key(self.spec.stage))?;
+            if seen.contains(&wide) {
+                continue;
+            }
+            seen.push(wide);
+            let narrow = kernels.pipeline(gpu, &key(1))?;
+            for st in body.iter_mut() {
+                if let Stage::Work(work) = st
+                    && work.pipeline == wide
+                {
+                    work.pipeline = narrow;
+                    work.label = key(1).id();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The token slots of the rows (host-written, one word per row).
     pub fn token_buffer(&self) -> BufferId {
         self.tok
@@ -738,9 +804,31 @@ impl MtpOp {
         rows: usize,
         counts: &mut crate::trunk::CountSources,
     ) -> Result<(Vec<Stage>, crate::attn::AttnSources, usize)> {
+        self.pass_stages_for_rows(
+            gpu, kernels, arena, store, source, tab, eb, layer, router, rows, counts, false,
+        )
+    }
+
+    // Only the recorded chain can promise a single live activation per step.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pass_stages_for_rows(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        arena: &Arena,
+        store: &KvStore,
+        source: HiddenSource,
+        tab: BufferId,
+        eb: &crate::moe_block::ExpertBuffers,
+        layer: u32,
+        router: (BufferId, u32, u32),
+        rows: usize,
+        counts: &mut crate::trunk::CountSources,
+        narrow: bool,
+    ) -> Result<(Vec<Stage>, crate::attn::AttnSources, usize)> {
         let s = self.spec.shape;
         let l = &self.layout;
-        let stage = self.spec.stage;
+        let stage = if narrow { 1 } else { self.spec.stage };
         let remap = |list: &[Stage], counts: &mut crate::trunk::CountSources| -> Vec<Stage> {
             let mut out = list.to_vec();
             let mut map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
@@ -925,6 +1013,9 @@ impl MtpOp {
             return Err(Error::Plan(format!(
                 "mtp: stages without a barrier before them: {missing:?}"
             )));
+        }
+        if narrow {
+            self.narrow_draft(gpu, kernels, &mut stages)?;
         }
         Ok((stages, src, base))
     }

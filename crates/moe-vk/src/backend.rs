@@ -75,6 +75,8 @@ use crate::trunk::{
 };
 use crate::trunkgen::{Epilogue, RT_NONE, RT_WORDS, TrunkKey};
 
+#[path = "draft_chain.rs"]
+mod draft_chain;
 #[path = "backend_prefill.rs"]
 mod prefill_glue;
 pub use prefill_glue::{BackendHook, PrefillDone};
@@ -151,6 +153,11 @@ pub struct VkOptions {
     /// the tokens of the conversation makes drafts cheaper but far less
     /// often right, so it only pays with a list of frequent tokens.
     pub draft_shortlist: bool,
+    /// Draw from the short list inside the submission of the draft step (the MTP block and
+    /// the head over the listed tokens in one submission). `false`: the head over the list
+    /// runs as a submission of its own after the block, for comparing the two. The drafts
+    /// are the same either way.
+    pub draft_shortlist_in_step: bool,
     /// Kernel variants per kernel kind and row stage
     /// ([`crate::kernel_choice`]); `None`: the built-in choice for the
     /// device ([`KernelTuning::for_device`]).
@@ -161,6 +168,15 @@ pub struct VkOptions {
     /// time per part in [`PassCounters::gpu_seconds`]. Off: the programs have
     /// no timestamp commands.
     pub gpu_timestamps: bool,
+    /// With [`VkOptions::gpu_timestamps`]: a timestamp wherever the kind of
+    /// kernel changes inside a part, the time keyed `part:kind` (the GDP
+    /// mixer's projections, state step and output; the attention's
+    /// projections, scores, selection, gather, chunks and sums; the router,
+    /// the shared expert and the expert kernels of a MoE sublayer; the
+    /// head's kernels). For measurements: the keys of the coarse parts then
+    /// hold only what no finer key took. A model with more kinds of stages
+    /// per program than the timestamp queries of a program is refused.
+    pub gpu_timestamps_fine: bool,
     /// With [`VkOptions::gpu_timestamps`]: write the GPU seconds per part,
     /// summed since the start, and the passes per row stage into this JSON
     /// file after every pass (for callers that see only the engine).
@@ -207,9 +223,11 @@ impl Default for VkOptions {
             prefill_chunk: 2048,
             prefill: crate::prefill::run::PrefillOptions::default(),
             draft_shortlist: DRAFT_SHORTLIST_DEFAULT,
+            draft_shortlist_in_step: true,
             kernels: None,
             any_expert_generation: false,
             gpu_timestamps: false,
+            gpu_timestamps_fine: false,
             gpu_times_file: None,
             mtp_context_output: false,
             prefill_trace: None,
@@ -523,6 +541,49 @@ struct PassProgram {
 /// Timestamp queries per program (one block per row stage).
 const TS_PER_PROGRAM: u32 = 512;
 
+/// The finer part of a stage inside a coarse part, from the stage's label
+/// ([`VkOptions::gpu_timestamps_fine`]); `None`: the stage stays in the
+/// interval it is in. With `MOE_VK_STAGE_LABELS` set, the labels are printed
+/// once per program (for extending this list).
+fn fine_part(part: &str, label: &str) -> Option<&'static str> {
+    if label.is_empty() {
+        return None;
+    }
+    let has = |s: &str| label.contains(s);
+    let starts = |s: &str| label.starts_with(s);
+    Some(match part {
+        "gdp" if has(" projections") => "gdp:projections",
+        "gdp" if has(" state") => "gdp:state",
+        "gdp" if has(" output") => "gdp:output",
+        "gdp" => "gdp:other",
+        // The norms and the write of the pending slot stay with the
+        // projections they sit between (fewer timestamps per program).
+        "attention" if starts("attn-prep") || starts("attn-post") => "attention:projections",
+        "attention" if starts("idx-score") => "attention:score",
+        "attention" if starts("idx-") => "attention:select",
+        "attention" if starts("attn-gather") => "attention:gather",
+        "attention" if starts("attn-chunk") => "attention:chunk",
+        "attention" if starts("attn-sum") => "attention:sum",
+        "attention" if has(" wo") => "attention:wo",
+        "attention" => "attention:projections",
+        "dense_ffn" if has(" w1") => "dense_ffn:w1",
+        "dense_ffn" if has(" w2") => "dense_ffn:w2",
+        "dense_ffn" => "dense_ffn:other",
+        "moe_other" if has(" router") => "moe_other:router",
+        "moe_other" if has(" shared w1") => "moe_other:shared_w1",
+        "moe_other" if has(" experts up") => "experts:up",
+        "moe_other" if has(" experts down") => "experts:down",
+        "moe_other" if has(" experts mix") => "moe_other:mix",
+        "moe_other" if has(" experts ") => "experts:other",
+        "moe_other" if has(" shared w2") || has(" up rows") => "moe_other:up_w2",
+        "moe_other" if has(" paired read") || has(" gate") || has(" down") => "moe_other:pre",
+        "moe_other" => "moe_other:other",
+        "rest" if starts("head-logits") => "head:logits",
+        "rest" if starts("head-") => "head:draw",
+        _ => return None,
+    })
+}
+
 impl PassProgram {
     fn free(self, gpu: &mut Gpu) {
         self.program.free(gpu);
@@ -577,6 +638,8 @@ struct MtpState {
     /// Programs of one draft step (hidden from the input or from the
     /// previous step).
     drafts: HashMap<bool, PassProgram>,
+    chain_enabled: bool,
+    chains: HashMap<usize, draft_chain::Chain>,
 }
 
 /// The MTP rows of a sub-pass.
@@ -666,6 +729,7 @@ pub struct VkBackend {
     stepping: Option<Box<prefill_glue::Stepping>>,
     /// Draft short lists by conversation ([`Backend::set_draft_shortlist`]).
     draft_lists: HashMap<ConversationId, Vec<TokenId>>,
+    chain_steps: u64,
     /// The kernel variants in use and their generations.
     tuning: KernelTuning,
     generations: Generations,
@@ -737,8 +801,31 @@ impl VkBackend {
     /// Opens the device, loads the checkpoint in `dir` and prepares the
     /// buffers. Programs are recorded on first use of a row stage.
     pub fn open(dir: &Path, opts: VkOptions) -> Result<VkBackend> {
-        let mut gpu = Gpu::new(opts.device.clone())?;
+        Self::open_replay(dir, opts, None)
+    }
+
+    /// Check the sealed module inventory before opening the device; retain its words.
+    pub fn open_replay(dir: &Path, opts: VkOptions, replay: Option<&str>) -> Result<VkBackend> {
         let mut kernels = Kernels::new(opts.cache_dir.clone());
+        if let Some(keys) = replay {
+            kernels.compiler.pin_replay(keys)?;
+        }
+        let mut gpu = Gpu::new(opts.device.clone())?;
+        if replay.is_some() {
+            let c = gpu.caps();
+            let target = &crate::device::WALK_DEVICES[0];
+            if c.device_name != target.device_name
+                || c.driver_name != target.driver_name
+                || c.driver_info != target.driver_info
+                || c.subgroup_size != target.subgroup_size
+                || c.max_shared_memory_size != target.shared_bytes
+                || !c.cooperative_matrix
+                || c.max_buffer_bytes() != crate::device::BUFFER_LIMIT
+                || !crate::prefill::gdpseq::quad_support()
+            {
+                return Err(Error::Compile("replay cache: wrong device profile".into()));
+            }
+        }
         if gpu.cache_walk().is_some() {
             // A backend on a device opened for a walk over a kernel cache is
             // that walk (see `kernel_cache_walk`): loading may record too.
@@ -753,6 +840,19 @@ impl VkBackend {
             &gpu.caps().limits(),
         )?
         .expert_layout()?;
+        if replay.is_some() && opts.prefill.pair.is_some() {
+            let free = gpu
+                .memory_heaps()
+                .iter()
+                .filter(|h| h.device_local)
+                .filter_map(|h| Some(h.budget?.saturating_sub(h.usage?)))
+                .max()
+                .ok_or_else(|| Error::Plan("device-local heap budget unavailable".into()))?;
+            let limit = free
+                .checked_sub(4_000_000_000)
+                .ok_or_else(|| Error::Plan("insufficient device headroom".into()))?;
+            load.max_device_bytes = Some(load.max_device_bytes.unwrap_or(limit).min(limit));
+        }
         let model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
         Self::with_model(gpu, kernels, model, opts)
     }
@@ -776,6 +876,7 @@ impl VkBackend {
             &gpu.caps().limits(),
         )?;
         let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
+        kernels.fast = tuning.fast_choice()?;
         let prefill_blocked = prefill_block(&generations, model.expert_layout);
         if prefill_blocked.is_some() {
             opts.prefill_threshold = 0;
@@ -1005,6 +1106,8 @@ impl VkBackend {
                     head: None,
                     deferred: Vec::new(),
                     drafts: HashMap::new(),
+                    chain_enabled: false,
+                    chains: HashMap::new(),
                 })
             }
             _ => None,
@@ -1065,6 +1168,7 @@ impl VkBackend {
             prefill_trace,
             stepping: None,
             draft_lists: HashMap::new(),
+            chain_steps: 0,
             tuning,
             generations,
             prefill_blocked,
@@ -1191,10 +1295,40 @@ impl VkBackend {
         let shape = (self.model.moe.hidden > 0).then(|| self.model.moe.experts_shape());
         let mut v = self.tuning.report(shape);
         v["prefill_path"] = match &self.prefill_blocked {
+            None if self.opts.prefill.rounding
+                == crate::prefill::f16::PrefillRounding::DeviceF16 =>
+            {
+                serde_json::json!("device-f16")
+            }
             None => serde_json::json!("same order as the write path"),
             Some(why) => serde_json::json!(format!("off: {why}")),
         };
         v
+    }
+
+    /// Drop isolated recordings before switching to normal packing.
+    pub fn warm_mode(&mut self, isolated: bool) {
+        for (_, p) in self.programs.drain() {
+            p.free(&mut self.gpu)
+        }
+        if let Some(m) = self.mtp.as_mut() {
+            for (_, chain) in m.chains.drain() {
+                chain.free(&mut self.gpu);
+            }
+            for (_, p) in m.drafts.drain() {
+                p.free(&mut self.gpu)
+            }
+        }
+        for (_, head) in self.heads.drain() {
+            head.free(&mut self.gpu)
+        }
+        if let Some(h) = self.mtp.as_mut().and_then(|m| m.head.take()) {
+            h.free(&mut self.gpu)
+        }
+        if let Some(p) = self.prefill.take() {
+            p.free(&mut self.gpu)
+        }
+        self.opts.prefill.profile = isolated;
     }
 
     /// Switches MTP drafts from the draft short list on or off
@@ -1205,6 +1339,12 @@ impl VkBackend {
         if !on {
             self.draft_lists.clear();
         }
+    }
+
+    /// Whether a draw from a short list runs inside the submission of its draft step
+    /// ([`VkOptions::draft_shortlist_in_step`]).
+    pub fn set_draft_shortlist_in_step(&mut self, on: bool) {
+        self.opts.draft_shortlist_in_step = on;
     }
 
     /// Switches the kernel variants: every recorded program is dropped and
@@ -1224,7 +1364,7 @@ impl VkBackend {
         }
         let (generations, slices) =
             check_tuning(&tuning, &self.model, self.opts.any_expert_generation)?;
-        if !generations.is_standard() && !self.convs.is_empty() {
+        if generations != self.generations && !self.convs.is_empty() {
             return Err(Error::Plan(
                 "kernel tuning: a new kernel generation needs a backend without open conversations"
                     .into(),
@@ -1233,7 +1373,11 @@ impl VkBackend {
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu);
         }
+        self.kernels.fast = tuning.fast_choice()?;
         if let Some(m) = self.mtp.as_mut() {
+            for (_, chain) in m.chains.drain() {
+                chain.free(&mut self.gpu);
+            }
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu);
             }
@@ -1301,6 +1445,17 @@ impl VkBackend {
     /// limit to every following run.
     pub fn set_submission_limits(&mut self, budget_s: f64, abort_s: f64) {
         self.gpu.set_limits(budget_s, abort_s);
+    }
+
+    /// Switches [`VkOptions::gpu_timestamps_fine`]: the programs are built
+    /// again on next use (as on [`VkBackend::set_kernel_tuning`]).
+    pub fn set_gpu_timestamps_fine(&mut self, on: bool) -> Result<()> {
+        if self.opts.gpu_timestamps_fine == on {
+            return Ok(());
+        }
+        self.opts.gpu_timestamps_fine = on;
+        let tuning = self.tuning.clone();
+        self.set_kernel_tuning(tuning)
     }
 
     /// Switches [`crate::DeviceConfig::all_barriers`]: the programs are built
@@ -1488,6 +1643,7 @@ impl VkBackend {
             }
             step_table.push(("commit".to_string(), count_dispatches(&stages)));
             let mut paired_read = false;
+            let mut joined_tail = None;
             for (k, step) in steps.iter().enumerate() {
                 let start = stages.len();
                 let part = match step {
@@ -1542,11 +1698,16 @@ impl VkBackend {
                         );
                     }
                     Step::Gdp(m, p) => {
-                        let mut s = m.stages(gpu, kernels, &ctx, &w, pool, &mut counts)?;
-                        if paired_read {
-                            // The paired read of the block wrote `a` already.
-                            s.remove(0);
-                        }
+                        let s = if let Some(tail) = joined_tail.take() {
+                            tail
+                        } else {
+                            let mut s = m.stages(gpu, kernels, &ctx, &w, pool, &mut counts)?;
+                            if paired_read {
+                                // The paired read of the block wrote `a` already.
+                                s.remove(0);
+                            }
+                            s
+                        };
                         paired_read = false;
                         stages.extend(s);
                         capture(
@@ -1730,15 +1891,39 @@ impl VkBackend {
                             }));
                             paired_read = true;
                         }
-                        stages.extend(m.pre_stages(
-                            gpu,
-                            kernels,
-                            &ctx,
-                            &mr,
-                            eb,
-                            &mut counts,
-                            mixer_read.is_none(),
-                        )?);
+                        if kernels.fast.gdp_joined
+                            && ctx.strict
+                            && !kernels.plain_trunk
+                            && (2..=4).contains(&stage)
+                            && let Some(Step::Gdp(g, _)) = steps.get(k + 1)
+                            && crate::variant3::joined_input::supports(g, m)
+                        {
+                            let mut tmp = CountSources::new();
+                            let pre = m.pre_stages(gpu, kernels, &ctx, &mr, eb, &mut tmp, false)?;
+                            let mix = g.stages(gpu, kernels, &ctx, &w, pool, &mut tmp)?;
+                            if let Some(mut joined) = crate::variant3::joined_input::join(
+                                gpu,
+                                kernels,
+                                &ctx,
+                                &mut counts,
+                                &pre,
+                                &mix,
+                            )? {
+                                joined_tail = Some(joined.split_off(2));
+                                stages.extend(joined);
+                            }
+                        }
+                        if joined_tail.is_none() {
+                            stages.extend(m.pre_stages(
+                                gpu,
+                                kernels,
+                                &ctx,
+                                &mr,
+                                eb,
+                                &mut counts,
+                                mixer_read.is_none(),
+                            )?);
+                        }
                         let name = m.name.trim_start_matches("layers.").to_string();
                         capture(
                             &mut stages,
@@ -1946,6 +2131,27 @@ impl VkBackend {
                         (start..stages.len()).find(|i| label_of(&stages[*i]) == "mtp hidden gather")
                     {
                         marks.push((m, "mtp"));
+                    }
+                }
+                if opts.gpu_timestamps_fine {
+                    // The MTP block at the end of the last step keeps its
+                    // one part.
+                    let end = (start..stages.len())
+                        .find(|i| label_of(&stages[*i]) == "mtp hidden gather")
+                        .unwrap_or(stages.len());
+                    let mut last = "";
+                    let print = std::env::var_os("MOE_VK_STAGE_LABELS").is_some();
+                    for (i, st) in stages.iter().enumerate().take(end).skip(start) {
+                        let label = label_of(st);
+                        if print && !label.is_empty() {
+                            eprintln!("stage label [{part}] {label}");
+                        }
+                        if let Some(name) = fine_part(part, &label)
+                            && name != last
+                        {
+                            marks.push((i, name));
+                            last = name;
+                        }
                     }
                 }
             }
@@ -2936,6 +3142,22 @@ impl VkBackend {
                     wk.weight_bytes_per_unit = 0;
                 }
             }
+            // The same head drawing from a short list: a step gives live units to one of the
+            // two, so a draw from a list needs no submission of its own. Its count sources
+            // follow those of the full head; its stages come first, because the full method
+            // begins by clearing the candidate counts the list was written to.
+            let (mut ss, sn) = head.short_pass_stages();
+            let short_base = counts.reserve(sn);
+            if short_base != base + n || sn != n {
+                return Err(Error::Plan("draft program: head count sources".into()));
+            }
+            for st in &mut ss {
+                if let Stage::Work(wk) = st {
+                    wk.count_source += short_base;
+                    wk.weight_bytes_per_unit = 0;
+                }
+            }
+            stages.extend(ss);
             stages.extend(hs);
             Ok((
                 MtpSection {
@@ -3122,6 +3344,16 @@ impl VkBackend {
             (!want_logits && list.is_none()).then_some(&draw[..]),
         )?;
         counts[prog.head_base..prog.head_base + prog.head_sources].copy_from_slice(&hc);
+        // With a list the head over the listed tokens runs in this submission, unless the
+        // device cannot serve the draw (then as a submission of its own below).
+        let mut list_in_step = false;
+        if let Some(list) = list.filter(|_| self.opts.draft_shortlist_in_step)
+            && let Some(sc) = head.short_pass_counts(&mut self.gpu, &draw, list)?
+        {
+            let at = prog.head_base + prog.head_sources;
+            counts[at..at + sc.len()].copy_from_slice(&sc);
+            list_in_step = true;
+        }
         let stats = prog.program.run(&mut self.gpu, &counts, 1, mode)?;
         self.last.add(&stats);
         if let Some((base, _)) = prog.timestamps.clone() {
@@ -3151,15 +3383,30 @@ impl VkBackend {
         self.last.draft_steps += 1;
         let (choice, logits) = match list {
             Some(list) => {
-                let (choices, pass) =
-                    head.sample(&mut self.gpu, HeadMethodVk::Shortlist, &draw, list, mode)?;
-                self.last.submissions += pass.stats.submissions;
-                self.last.dispatches += pass.stats.dispatches;
-                self.last.seconds.extend_from_slice(&pass.stats.seconds);
-                self.last.head_bytes += pass.exact_bytes;
-                self.last.draft_head_bytes += pass.exact_bytes;
+                let mut choice = None;
+                if list_in_step {
+                    let drawn = head.read_short_draws(&self.gpu, 1)?.into_iter().next();
+                    if drawn.as_ref().is_some_and(|c| c.fallback.is_none()) {
+                        let bytes = head.list_bytes(list.len());
+                        self.last.head_bytes += bytes;
+                        self.last.draft_head_bytes += bytes;
+                        choice = drawn;
+                    }
+                }
+                if choice.is_none() {
+                    // Not drawn in the step (switched off, or the device handed the row
+                    // back): the head over the list as a submission of its own.
+                    let (choices, pass) =
+                        head.sample(&mut self.gpu, HeadMethodVk::Shortlist, &draw, list, mode)?;
+                    self.last.submissions += pass.stats.submissions;
+                    self.last.dispatches += pass.stats.dispatches;
+                    self.last.seconds.extend_from_slice(&pass.stats.seconds);
+                    self.last.head_bytes += pass.exact_bytes;
+                    self.last.draft_head_bytes += pass.exact_bytes;
+                    choice = choices.into_iter().next();
+                }
                 self.last.draft_shortlist_steps += 1;
-                (choices.into_iter().next(), None)
+                (choice, None)
             }
             None => {
                 let bytes = head.matrix_bytes();
@@ -3219,6 +3466,30 @@ impl VkBackend {
             .as_ref()
             .and_then(|p| p.sampling(conversation))
             .filter(|(params, _)| device_drawable(params));
+        if (picker.is_none() || device_draw.is_some())
+            && self.can_chain(conversation, steps, before)
+        {
+            let draws: Vec<_> = (0..steps)
+                .map(|k| {
+                    device_draw
+                        .as_ref()
+                        .map_or_else(SampleSpec::greedy, |(params, seed)| {
+                            sample_spec(params, *seed, (len + 1 + k) as Position)
+                        })
+                })
+                .collect();
+            let result = self.run_chain(
+                conversation,
+                first_token,
+                &last_hidden,
+                &draws,
+                picker.is_some(),
+            );
+            if let Some(m) = &mut self.mtp {
+                m.store.truncate(conversation, before)?;
+            }
+            return result;
+        }
         for k in 0..steps {
             let position = (len + 1 + k) as Position;
             let spec = device_draw
@@ -3903,7 +4174,7 @@ impl Backend for VkBackend {
             .as_ref()
             .is_some_and(|s| s.conversation() == task.conversation());
         if task.is_native() && running {
-            return self.abort_native(true);
+            return self.abort_native(!crate::audit::enabled());
         }
         Ok(self.committed_len(task.conversation()).unwrap_or(0))
     }

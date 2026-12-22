@@ -21,7 +21,7 @@ use crate::model::{
     ConversationId, DraftRequest, DraftSource, DraftToken, ModelDraft, Proposal, Row, RowModel,
     Token, TokenPicker,
 };
-use crate::stats::{SourceStats, Stats, bump};
+use crate::stats::{SourceStats, Stats, bump, bump_claim};
 use crate::stop::{FinishReason, StopRules, StopState};
 
 /// Largest number of nodes read from one proposal.
@@ -493,6 +493,13 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                     conv,
                     &mut s.map,
                 );
+                if let Some(tree) = conv.pending.last() {
+                    for node in &tree.nodes {
+                        if node.depth > 0 {
+                            bump(&mut st.proposed_by_depth, node.depth);
+                        }
+                    }
+                }
             }
             finalize(&mut s.cands, start);
         }
@@ -625,6 +632,10 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 row = next;
             }
             stats.tokens += (conv.tokens.len() - first_new) as u64;
+            let drafted = s.rows[n_active..].iter().any(|r| r.conversation == conv.id);
+            if drafted && conv.tokens.len() - first_new == 1 {
+                stats.fruitless_passes += 1;
+            }
 
             // Learn from every proposal, computed or not.
             score(conv, gate, stats);
@@ -680,6 +691,9 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             let st = &mut stats.sources[0];
             st.proposals += 1;
             st.proposed_tokens += draft.tokens.len() as u64;
+            for k in 1..=draft.tokens.len() {
+                bump(&mut st.proposed_by_depth, k as u32);
+            }
             st.draft_cost_s += gate.step_cost(0) * draft.tokens.len() as f64;
             conv.model_draft = draft.tokens;
         }
@@ -938,6 +952,8 @@ fn score(conv: &mut Conversation, gate: &mut Gate, stats: &mut Stats) {
             if hit {
                 bump(&mut st.scored_hits_by_depth, node.depth);
             }
+            let bin = crate::gate::claim_bin(f64::from(node.claimed));
+            bump_claim(st, node.depth, bin, hit);
         }
         open
     });

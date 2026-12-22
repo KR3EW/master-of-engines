@@ -233,7 +233,7 @@ struct SourceState {
     bin_hits: [[f64; CLAIM_BINS]; DEPTH_BUCKETS],
 }
 
-fn claim_bin(claimed: f64) -> usize {
+pub(crate) fn claim_bin(claimed: f64) -> usize {
     if claimed.is_finite() {
         ((claimed.clamp(0.0, 1.0) * CLAIM_BINS as f64) as usize).min(CLAIM_BINS - 1)
     } else {
@@ -278,6 +278,7 @@ struct Fit {
 /// The cost gate. One gate serves all conversations of a driver.
 #[derive(Debug, Clone)]
 pub struct Gate {
+    chain_factors: [f64; 3],
     cfg: GateConfig,
     cost: CostTable,
     /// The table the fit started from: the shape of a pass before any pass
@@ -327,6 +328,7 @@ impl Gate {
     /// A gate with the given cost table and settings.
     pub fn new(cost: CostTable, cfg: GateConfig) -> Self {
         let mut gate = Self {
+            chain_factors: [1.; 3],
             cfg,
             cost,
             prior: cost,
@@ -458,6 +460,25 @@ impl Gate {
         }
     }
 
+    /// Initialize source zero with per-step times at each depth. Keep learning
+    /// a common level from measured drafts while preserving the ratios.
+    pub fn set_chain_times(&mut self, times: [f64; 3]) {
+        if times.iter().all(|t| t.is_finite() && *t > 0.) {
+            self.set_step_cost(0, times[0]);
+            self.chain_factors = times.map(|t| t / times[0]);
+        }
+    }
+    fn step_factor(&self, source: usize, depth: usize) -> f64 {
+        if source == 0 && (1..=3).contains(&depth) {
+            self.chain_factors[depth - 1]
+        } else {
+            1.
+        }
+    }
+    fn depth_step(&self, source: usize, depth: usize) -> f64 {
+        self.step_cost(source) * self.step_factor(source, depth)
+    }
+
     /// Records that `source` reported `seconds` for a proposal of `steps`
     /// tokens; the cost per step follows as a moving average. For a source
     /// with a planned step cost ([`plan_step_cost`](Self::plan_step_cost)) the
@@ -465,6 +486,7 @@ impl Gate {
     /// smallest of them (the first use of a draft program can take many times
     /// its price), and the moving average starts from there.
     pub fn observe_draft(&mut self, source: usize, steps: usize, seconds: f64) {
+        let seconds = seconds / self.step_factor(source, steps);
         let Some(s) = self.sources.get_mut(source) else {
             return;
         };
@@ -973,7 +995,7 @@ impl Gate {
                 };
                 reach.push(p);
                 tokens += p;
-                let t = self.expected_pass_seconds(m + k) + k as f64 * step;
+                let t = self.expected_pass_seconds(m + k) + k as f64 * self.depth_step(source, k);
                 if tokens / t > best * (1.0 + 1e-9) {
                     best = tokens / t;
                     depth = k;
@@ -1347,6 +1369,20 @@ mod tests {
     /// The planning value of a draft step belongs to the starting table: on a
     /// backend with far shorter passes the head is still asked, and its first
     /// observed drafts say what a step costs there.
+    #[test]
+    fn chain_costs_preserve_the_depth_discount() {
+        let mut g = Gate::new(CostTable::planning_baseline(), GateConfig::default());
+        let a = g.add_source(3.0);
+        let b = g.add_source(4.0);
+        assert_eq!(g.depth_step(a, 3), 3.0);
+        g.set_chain_times([2.0, 1.5, 1.0]);
+        assert_eq!(g.depth_step(a, 2), 1.5);
+        assert_eq!(g.depth_step(b, 3), 4.0);
+        g.observe_draft(a, 3, 3.0);
+        assert_eq!(g.depth_step(a, 1), 2.0);
+        g.observe_draft(a, 2, 6.0);
+        assert!((g.depth_step(a, 3) - 1.1).abs() < 1e-10);
+    }
     #[test]
     fn a_planned_step_cost_follows_the_level_until_it_is_observed() {
         let table = CostTable::planning_baseline();

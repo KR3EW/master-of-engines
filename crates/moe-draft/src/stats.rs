@@ -12,6 +12,8 @@ pub struct SourceStats {
     pub proposals: u64,
     /// Tokens in those proposals (draft steps).
     pub proposed_tokens: u64,
+    /// Valid proposed nodes before row selection, by depth.
+    pub proposed_by_depth: Vec<u64>,
     /// Time the source reported for its proposals, in seconds.
     pub draft_cost_s: f64,
     /// Rows computed for this source's tokens, by depth.
@@ -23,6 +25,14 @@ pub struct SourceStats {
     pub scored_by_depth: Vec<u64>,
     /// Of those, tokens that were right, by depth.
     pub scored_hits_by_depth: Vec<u64>,
+    /// The same proposed tokens by the confidence their source claimed: depth 1, depth 2 and
+    /// all deeper ones, each in [`CLAIM_BINS`](crate::CLAIM_BINS) bins of equal width over
+    /// `0..=1` (index `(min(depth, 3) - 1) * CLAIM_BINS + bin`). Together with
+    /// `scored_hits_by_claim` this is the calibration of the source: how often a token with a
+    /// claim in a bin was right.
+    pub scored_by_claim: Vec<u64>,
+    /// Of those, tokens that were right.
+    pub scored_hits_by_claim: Vec<u64>,
 }
 
 impl SourceStats {
@@ -54,6 +64,8 @@ pub struct Stats {
     pub discarded_rows: u64,
     /// Tokens generated.
     pub tokens: u64,
+    /// Passes with draft rows of which none was accepted (counted per conversation and pass).
+    pub fruitless_passes: u64,
     /// Per source; index 0 is the model's own draft head.
     pub sources: Vec<SourceStats>,
 }
@@ -74,6 +86,25 @@ impl Stats {
         self.passes as f64 * cost.pass_base_s
             + self.rows as f64 * cost.row_s
             + self.sources.iter().map(|s| s.draft_cost_s).sum::<f64>()
+    }
+}
+
+/// Depths the claim statistics tell apart ([`SourceStats::scored_by_claim`]).
+pub(crate) const CLAIM_STAT_DEPTHS: usize = 3;
+
+/// Counts a scored token in the claim statistics.
+pub(crate) fn bump_claim(stats: &mut SourceStats, depth: u32, bin: usize, hit: bool) {
+    let bins = crate::gate::CLAIM_BINS;
+    let size = CLAIM_STAT_DEPTHS * bins;
+    if stats.scored_by_claim.len() < size {
+        stats.scored_by_claim.resize(size, 0);
+        stats.scored_hits_by_claim.resize(size, 0);
+    }
+    let d = (depth.max(1) as usize - 1).min(CLAIM_STAT_DEPTHS - 1);
+    let i = d * bins + bin.min(bins - 1);
+    stats.scored_by_claim[i] += 1;
+    if hit {
+        stats.scored_hits_by_claim[i] += 1;
     }
 }
 
