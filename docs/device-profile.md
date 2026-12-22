@@ -46,11 +46,17 @@ produces them. `prefill.pair` selects the expert products: `h128v` by default, o
 
 Two-row generation passes join the shared products with the experts. With
 `"one": true` startup folds each write pass of one to four rows into fewer
-submissions. A folded plan is admitted only if every rehearsal gives identical bits
-and three times its longest submission stays below 99 ms. Otherwise the previous plan
-stays. The commands and their order do not change. `startup.write_plans` in the memory
-plan event lists the submissions for each count of rows and whether they are folded.
-A later pass above half that limit returns to the unfolded plan.
+submissions. A folded plan is admitted only if eight counted rehearsals in a row give
+identical bits and three times the longest submission of each stays below 99 ms. Two warm
+passes run before them, because the first pass after a new recording follows a pause of
+the device and is often slower. They must give the same bits, and twice their time must
+stay below 99 ms. If one slow rehearsal alone stands in the way, a complete new series
+runs under the same limits, at most twice, and the last series decides. Other bits, a pass
+above half the limit or a device error are never repeated. Without a proof the previous
+plan stays. The log has a `decode-one series` line with all times of each series. The
+commands and their order do not change. `startup.write_plans` in the memory plan event
+lists the submissions for each count of rows and whether they are folded. A later pass
+above half that limit returns to the unfolded plan.
 
 ## The kernel cache
 
