@@ -33,6 +33,10 @@ pub fn open_error(e: moe_vk::Error) -> String {
     )
 }
 
+/// Finished conversations `moe serve` holds with a profile: the last one, and the most
+/// valuable of those before it. The device has room for one more, the one in use.
+pub const HELD: usize = 2;
+
 /// Name of the built-in profile.
 pub const NAME: &str = "radeon-8060s";
 const PRESET: &str = include_str!("radeon-8060s.json");
@@ -315,7 +319,10 @@ impl Profile {
         // A release cache may be mounted read-only. Do not mix driver-private
         // pipeline blobs with the portable verified modules.
         o.device.pipeline_cache_file = None;
-        o.max_conversations = 3;
+        o.max_conversations = HELD as u32 + 1;
+        // All their pages in one buffer, as large as the memory plan counts them: the write
+        // path attends directly to one or two buffers only.
+        o.pages_per_buffer = o.max_context.div_ceil(o.page_tokens.max(1)) * o.max_conversations;
         let p = &mut o.prefill;
         p.attn_union = Some(UnionOptions::parse(if self.prefill.attn_merged {
             "4,256,p64m"
@@ -419,6 +426,24 @@ impl BackendArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The engine never has more conversations open than the device has room for, and their
+    /// pages fill one buffer.
+    #[test]
+    fn held_conversations_fit_the_device() {
+        let profile = Profile::parse(PRESET).unwrap();
+        for context in CONTEXTS {
+            let mut o = VkOptions {
+                max_context: context,
+                ..VkOptions::default()
+            };
+            profile.configure(&mut o).unwrap();
+            assert_eq!(o.max_conversations as usize, HELD + 1);
+            assert!(
+                o.pages_per_buffer * o.page_tokens >= o.max_context * o.max_conversations,
+                "context {context}"
+            );
+        }
+    }
     #[test]
     fn integrated_prompt_choices() {
         let mut v: serde_json::Value =

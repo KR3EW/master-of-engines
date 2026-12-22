@@ -56,7 +56,8 @@ impl Pool {
         Pool {
             toy: ToyBackend::new(VOCAB, 0),
             lens: HashMap::new(),
-            free: CONVERSATIONS + PASS_ROWS + capacity,
+            // One more for the prompt being read.
+            free: CONVERSATIONS + PASS_ROWS + capacity + 1,
             released: Released::default(),
             capacity,
             pending: 0,
@@ -255,7 +256,7 @@ fn engine(capacity: usize) -> Engine {
             context_length: 65_536,
             draft: Policy::Off,
             max_active: 1,
-            max_held: 1,
+            max_held: 2,
             max_rows_per_pass: 8,
             ..EngineConfig::default()
         },
@@ -413,6 +414,97 @@ fn stopped_requests_give_their_slots_back() {
                 }
                 talk.extend(answer);
             }
+        }
+    }
+}
+
+/// How the client goes on after an answer.
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    /// With all the model wrote, its reasoning too.
+    Returned,
+    /// Without the reasoning, as most clients do: the prompt differs from the first token of
+    /// the answer on.
+    Without,
+}
+
+/// The next turn of a short chat reads only what is new, also after conversations that are
+/// much longer: whether its answer ended by itself or was stopped by the client early (in the
+/// reasoning) or late, and whether the client returns the reasoning or not. The answer is that
+/// of a cold read.
+#[test]
+fn the_next_turn_of_a_short_chat_is_not_read_again_after_long_ones() {
+    for (length, before) in [(3000, 2), (7000, 1), (15_000, 2)] {
+        for stop in [None, Some(3), Some(40)] {
+            for next in [Next::Returned, Next::Without] {
+                let what = format!("{length} tokens after {before}, stop {stop:?}, {next:?}");
+                let e = engine(8);
+                for seed in 0..before {
+                    ask(&e, &text(70 + seed, 18_000)).unwrap();
+                }
+                let prompt = text(1, length);
+                let limit = if stop.is_some() { 5000 } else { 60 };
+                let running = e.generate(Request::new(prompt.clone(), limit)).unwrap();
+                let mut answer = Vec::new();
+                let end = loop {
+                    match running.recv().unwrap() {
+                        moe_engine::Event::Token { id, .. } => {
+                            answer.push(id);
+                            if Some(answer.len()) == stop {
+                                running.cancel();
+                            }
+                        }
+                        moe_engine::Event::End(s) => break s.finish,
+                        moe_engine::Event::Prompt { .. } => {}
+                    }
+                };
+                assert_eq!(end == Finish::Cancelled, stop.is_some(), "{what}: {end:?}");
+                let mut turn = prompt.clone();
+                let least = match next {
+                    Next::Returned => {
+                        turn.extend(&answer);
+                        prompt.len() + answer.len() - 1
+                    }
+                    Next::Without => {
+                        turn.push((answer[0] + 1) % VOCAB as u32);
+                        prompt.len() - 1
+                    }
+                };
+                turn.extend(text(9, 30));
+                let request = Request {
+                    seed: Some(1),
+                    sampler: SamplerParams::greedy(),
+                    ..Request::new(turn.clone(), 4)
+                };
+                let (tokens, summary) = e.generate(request).unwrap().collect().unwrap();
+                assert!(
+                    summary.cached_tokens as usize >= least,
+                    "{what}: {} of {least} tokens reused",
+                    summary.cached_tokens
+                );
+                assert_eq!(tokens, ask(&engine(8), &turn).unwrap(), "{what}");
+            }
+        }
+    }
+}
+
+/// Short requests of a client between two turns (a title, a summary) do not cost the long chat
+/// its state.
+#[test]
+fn a_long_chat_survives_short_requests_in_between() {
+    let e = engine(8);
+    let mut talk = text(1, 12_000);
+    for turn in 0..6 {
+        let request = Request::new(talk.clone(), 4);
+        let (answer, summary) = e.generate(request).unwrap().collect().unwrap();
+        if turn > 0 {
+            assert!(summary.cached_tokens >= 11_999, "turn {turn}: {summary:?}");
+        }
+        // The reasoning does not come back.
+        talk.push((answer[0] + 1) % VOCAB as u32);
+        talk.extend(text(200 + turn, 50));
+        for aside in 0..3 {
+            ask(&e, &text(300 + 10 * turn + aside, 500)).unwrap();
         }
     }
 }

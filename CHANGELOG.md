@@ -62,6 +62,12 @@
 - `moe-bench` could name an older commit as its own after a new commit on the same branch.
 - An answer ended by a stop string or by its client lost the whole conversation, and the
   next turn read it again from the start (`moe serve`, also in 0.1.0).
+- With the profile `radeon-8060s`, a chat that followed a much longer conversation lost its state
+  after each answer, and its next turns were read from the start, whether or not the client
+  returned the reasoning (also in 0.1.0). `moe serve` now holds two finished conversations with
+  the profile, in the memory it already planned for: the one that ended last, and the most
+  valuable of those before it. If the next turn continues the chat that ended last with its
+  earlier messages unchanged, at most the last answer and the new message are read.
 - A client that no longer read its stream held up the answers of all others.
 - A taken port, or an address outside loopback without a key, was reported only after the
   model had been loaded.

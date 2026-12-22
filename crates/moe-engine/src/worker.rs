@@ -956,11 +956,15 @@ fn held_bytes<B: Backend>(core: &Core<B>) -> u64 {
 /// Closes idle conversations, least valuable first ([`keep_value`]), until at most `keep` are
 /// left and, with `max_bytes` > 0, they hold at most `max_bytes` (as far as the backend can
 /// tell, [`Backend::state_size`]). Called only when a conversation becomes idle; nothing is
-/// closed for being idle, and a conversation that is read or written is never closed.
+/// closed for being idle, and a conversation that is read or written is never closed. With
+/// room for several, the one that ended just now (used at `clock`) stays as long as another
+/// can go: its next turn is the likeliest request, and by value alone a much longer one of
+/// before would win for many turns.
 fn evict<B: Backend>(core: &mut Core<B>, keep: usize, max_bytes: u64, clock: u64) {
     loop {
         let idle = core.convs.values().filter(|rec| !rec.busy).count();
         let over_count = idle > keep;
+        let spare_last = keep > 1 && idle > 1;
         let over_bytes = max_bytes > 0 && idle > 0 && held_bytes(core) > max_bytes;
         if !over_count && !over_bytes {
             return;
@@ -971,7 +975,7 @@ fn evict<B: Backend>(core: &mut Core<B>, keep: usize, max_bytes: u64, clock: u64
         let Some(victim) = core
             .convs
             .iter()
-            .filter(|(_, rec)| !rec.busy)
+            .filter(|(_, rec)| !rec.busy && !(spare_last && rec.last_used == clock))
             .min_by(|(a_id, a), (b_id, b)| {
                 keep_value(a, clock)
                     .total_cmp(&keep_value(b, clock))

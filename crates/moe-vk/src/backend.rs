@@ -905,7 +905,7 @@ impl VkBackend {
         let mut gdp_layer = 0u32;
         let mut trunk_bytes = 0u64;
         let mut param_bytes = 0u64;
-        let pool_slots = opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints;
+        let pool_slots = state_slots(&opts);
         let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u32;
         let pool = GdpStatePool::new(&mut gpu, model.gdp, gdp_layers.max(1), pool_slots)?;
         for block in &model.blocks {
@@ -4419,6 +4419,12 @@ pub fn submission_estimates(plan: &crate::seq::Plan) -> Vec<SubmissionEstimate> 
         .collect()
 }
 
+/// Recurrent states the pool holds: one per conversation, row of a write pass and checkpoint,
+/// and one for the prompt being read, which has a state of its own until it is committed.
+fn state_slots(opts: &VkOptions) -> u32 {
+    opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints + 1
+}
+
 /// Device bytes a [`VkBackend`] needs besides the weights, estimated from
 /// the model description and the options before anything is allocated:
 /// the GDP state pool, the key/value and indexer stores filled to
@@ -4433,7 +4439,7 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
         taps: desc.gdp.kernel as u32,
     };
     let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u64;
-    let slots = u64::from(opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints);
+    let slots = u64::from(state_slots(opts));
     let pool = slots * gdp_layers.max(1) * u64::from(gdp.layer_words()) * 4;
     let stores =
         desc.count(moe_core::desc::SublayerKind::Attention) as u64 + u64::from(desc.mtp.is_some());

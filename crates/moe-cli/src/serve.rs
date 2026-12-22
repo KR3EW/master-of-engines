@@ -146,7 +146,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut engine_config = model::engine_config(&loaded, draft);
     if backend.profile.is_some() {
         engine_config.max_active = 1;
-        engine_config.max_held = 1;
+        engine_config.max_held = crate::profile::HELD;
         config.max_concurrent = 1;
     }
     let (held_limit, held_source) = match args.max_held_bytes {

@@ -146,12 +146,13 @@ not read again). The engine of `moe serve` places a request like this:
    take each other's state away; an edited turn leaves the old version held until it is dropped.
 4. Without a source the prompt is read from the start.
 
-At most a fixed number of finished conversations is held (4, one with the Radeon profile), and they hold at most a number of bytes
+At most a fixed number of finished conversations is held (4, two with the Radeon profile), and they hold at most a number of bytes
 (`moe serve --max-held-bytes`, default half of the free memory where the backend keeps them: device
 memory after loading on the Vulkan backend, available host memory on the reference; the start log
 names the limit and where it comes from). Storage that a copied conversation shares with its
 source counts once. When one more finishes and a limit is exceeded, the least valuable is dropped:
-the number of tokens it holds divided by how many requests ago it was last used. Nothing is dropped
+the number of tokens it holds divided by how many requests ago it was last used. Where more than one
+is held, the conversation that ended last is not chosen while another can go. Nothing is dropped
 for being idle, and a conversation that is being read or written is never dropped.
 
 Prompts are read in steps: in chunks of the size the backend prefers (`moe serve --prefill-chunk`
@@ -162,6 +163,12 @@ with the fewest tokens left is read first. A request cancelled while its prompt 
 what the conversation held before it; the reference backend also keeps the part read up to the last
 chunk boundary, the Vulkan backend of `moe serve` does not. One cancelled while it
 is answered, by its client or by a stop string, stays held like a finished one.
+
+The end of every prompt is a point the engine can return to. A client that does not send the
+reasoning of an answer back, as most do, changes the conversation from the first token of that answer
+on; its next turn then reads the earlier answer, as it was sent, and the new message, but not what
+came before. This holds while the conversation is held and the earlier messages, the tools and the
+reasoning effort stay the same.
 
 `max_tokens` above the room left in the context is lowered and reported, not refused.
 

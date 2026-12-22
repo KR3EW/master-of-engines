@@ -68,7 +68,7 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-At the default context of 24576 tokens the profile needs about 70.6 GB of GPU memory and keeps 4 GB free; at 65536
+At the default context of 24576 tokens the profile needs about 70.4 GB of GPU memory and keeps 4 GB free; at 65536
 tokens about 73.5 GB plus the same reserve. A start also asks for 10 GiB of system memory beyond that, for everything
 else on the machine. Details: [device profile](docs/device-profile.md),
 [server](docs/server.md).
