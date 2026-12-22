@@ -46,6 +46,7 @@ pub struct Compiler {
     cache_dir: Option<PathBuf>,
     glslc: String,
     memory: HashMap<u64, Vec<u32>>,
+    pinned: Option<HashMap<String, Vec<u32>>>,
     /// Usage statistics.
     pub stats: CompileStats,
     /// Kernels the cache lacked, in the order they were asked for.
@@ -83,6 +84,7 @@ impl Compiler {
             cache_dir,
             glslc: std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string()),
             memory: HashMap::new(),
+            pinned: None,
             stats: CompileStats::default(),
             misses: Vec::new(),
             walk: false,
@@ -121,9 +123,70 @@ impl Compiler {
         self.cache_dir.as_deref()
     }
 
+    /// Validate every module of a recorded replay and keep the verified words.
+    /// A sealed replay never reopens a file or launches a compiler.
+    pub fn pin_replay(&mut self, manifest: &str) -> Result<usize> {
+        let dir = self
+            .cache_dir()
+            .ok_or_else(|| Error::Compile("replay needs --cache-dir".into()))?;
+        let mut pinned = HashMap::new();
+        let mut bad = Vec::new();
+        for line in manifest.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [name, size, stamp] = fields.as_slice() else {
+                return Err(Error::Compile("invalid replay manifest".into()));
+            };
+            let module = std::fs::read(dir.join(name)).ok().and_then(|b| {
+                let hash = b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+                    (h ^ u64::from(*x)).wrapping_mul(0x0000_0100_0000_01b3)
+                });
+                if size.parse::<usize>().ok() != Some(b.len())
+                    || u64::from_str_radix(stamp, 16).ok() != Some(hash)
+                {
+                    return None;
+                }
+                words(&b).filter(|w| crate::audit::supported_module(w, true))
+            });
+            match module {
+                Some(w) => {
+                    pinned.insert((*name).to_owned(), w);
+                }
+                None => bad.push(*name),
+            }
+        }
+        if !bad.is_empty() || pinned.is_empty() {
+            return Err(Error::Compile(format!(
+                "replay cache: {} missing or invalid: {}",
+                bad.len(),
+                bad.join(", ")
+            )));
+        }
+        let n = pinned.len();
+        self.pinned = Some(pinned);
+        Ok(n)
+    }
+    pub(crate) fn pinned(&self, hash: u64, coop: bool) -> Option<Result<Vec<u32>>> {
+        let entries = self.pinned.as_ref()?;
+        let suffix = if coop { ".coop.spv" } else { ".spv" };
+        let name = format!("{hash:016x}{suffix}");
+        if !entries.contains_key(&name) && crate::audit::active() {
+            eprintln!("kernel compile: unplanned replay module: {name}; offline compiler disabled");
+            std::process::exit(2);
+        }
+        Some(
+            entries
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| Error::Compile(format!("unplanned replay module: {name}"))),
+        )
+    }
     /// Returns SPIR-V for a compute shader source.
     pub fn spirv(&mut self, glsl: &str) -> Result<Vec<u32>> {
         let hash = fnv1a64(glsl);
+        if let Some(result) = self.pinned(hash, false) {
+            self.stats.memory_hits += 1;
+            return result;
+        }
         if let Some(w) = self.memory.get(&hash) {
             self.stats.memory_hits += 1;
             return Ok(w.clone());
