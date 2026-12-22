@@ -38,32 +38,32 @@ tokens about 72.5 GB plus the same reserve. Details: [device profile](docs/devic
 
 ## Measurements
 
-**Not filled in yet.** Every cell marked *pending* waits for the acceptance run of 0.1.0; no number is implied.
-Measured over HTTP with `moe-bench` under the [methodology](docs/methodology.md).
+Measured over HTTP with `moe-bench` under the [methodology](docs/methodology.md), one user, with exactly the files
+attached to the release.
 
 | | Value |
 |---|---|
-| Device | *pending* |
-| Power limit | about 90 W, *to be confirmed by the run* |
-| Program version | 0.1.0, commit *pending* |
+| Device | Ryzen AI Max+ 395, Radeon 8060S, 128 GB, RADV (Mesa 26.3.2) |
+| Power limit | about 90 W; 90 W package power while generating, 89 W while reading (medians, driver sensor) |
+| GPU clock | 2,549 MHz while generating, 2,420 MHz while reading (medians) |
+| Program version | 0.1.0, commit `ee2d9f2db502` |
 
 | Generation, tokens per second | English | German (additional series) |
 |---|---:|---:|
-| `decode-short` | *pending* | *pending* |
-| `decode-long` | *pending* | *pending* |
-| `agent-prose` | *pending* | *pending* |
-| `agent-code` | *pending* | *pending* |
-| `agent-extract` | *pending* | *pending* |
-| **Mean** | *pending* | *pending* |
+| `decode-short` | 73.9 | 72.3 |
+| `decode-long` | 68.8 | 67.4 |
+| `agent-prose` | 60.3 | 57.5 |
+| `agent-code` | 61.3 | 62.3 |
+| `agent-extract` | 65.0 | 62.6 |
+| **Mean** | **65.9** | **64.4** |
 
 | Reading a prompt, tokens per second | `prefill-2k` | `prefill-8k` | `prefill-18k` |
 |---|---:|---:|---:|
-| English | *pending* | *pending* | *pending* |
+| English | 1,347 | 1,426 | 1,331 |
 
-| Deviation from the reference, mean KL divergence in nats | German | English | Together |
-|---|---:|---:|---:|
-| Profile `radeon-8060s` | *pending* | *pending* | *pending* |
+Medians of 5 runs (`decode-short`, `decode-long`, `prefill-8k`) or 3 runs (the others), after one warm-up run each.
 
+The deviation from the reference model is **not measured yet** for the profile `radeon-8060s`.
 What the deviation means and how it is measured: [accuracy](docs/accuracy.md).
 
 ## Goals
