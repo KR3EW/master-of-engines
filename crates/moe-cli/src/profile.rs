@@ -787,7 +787,7 @@ mod tests {
         // Two held ones fit into the conversations the profile has room for anyway.
         assert_eq!(sized(Some(1), 1), ((3, 9, 288), true));
         assert_eq!(sized(Some(2), 1), ((3, 17, 288), true));
-        assert_eq!(sized(Some(4), 1), ((5, 33, 480), true));
+        assert_eq!(sized(Some(4), 1), ((5, 21, 480), true));
         assert_eq!(sized(Some(2), 8), ((10, 41, 960), true));
     }
     #[test]

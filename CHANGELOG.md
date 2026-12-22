@@ -10,9 +10,11 @@
   their number, or `--pass-users` and `--draft-users`. `--read-pause-ms` says how long they
   wait while a prompt is read. Requests can choose with `draft` and `pass_rule`. The tokens
   of an answer do not depend on who else is served.
-- `moe serve --hold N` reuses what was read before and still gives the tokens of a cold read:
-  the next turn of a chat, common beginnings of different chats, also of users who are being
-  served. `--park-bytes` keeps more conversations in host memory.
+- With a device profile finished conversations stay in memory until their place is needed: as
+  many as fit next to the users, 19 with one user and 12 with eight at 24576 tokens. What is
+  reused still gives the tokens of a cold read: the next turn of a chat, common beginnings of
+  different chats, also of users who are being served. `--hold N` sets a lower limit,
+  `--park-bytes` keeps more of them in host memory.
 - The profile chooses between one and two draft rows (`1-2`) and writes copied text in chains
   of up to four rows (`copy_rows`), with new kernels for two to eight rows. `--copy-rows 0`
   switches the chains off. The tokens stay the same.
@@ -24,10 +26,10 @@
 
 ### Fixed
 
-- With `--hold` a chat goes on from the end of its last prompt also after the client stopped
+- A chat goes on from the end of its last prompt also after the client stopped
   the answer and sends it back empty, for several users at the same time. The chats that ended
   last stay, however short they are.
-- With `--hold` a finished answer is read again only after 300 ms without a request
+- A finished answer is read again only after 300 ms without a request
   (`--reread-after-ms`). A turn that follows at once reads the answer and what is new together.
 - The log of a request named rates below zero, and the time per pass of another number of rows.
 
