@@ -87,8 +87,11 @@ fn fold(p: &Plan, a: &[f64], b: &[f64]) -> Option<Plan> {
 /// follows a pause of the device and is often slower than all later ones. It is checked
 /// like every other pass, with the limit a plan has in use instead of the reserve.
 const WARM: usize = 2;
-/// Complete series of one plan: the first and at most two more.
+/// Series of a plan whose only trouble is one repeat that blocks the next fold.
 const TRIES: usize = 3;
+/// All series of one plan in one round. The first proves the plan if it is clean. After a
+/// slow repeat it takes two clean series in direct succession.
+const SERIES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -118,6 +121,17 @@ fn worst(rows: &[Vec<f64>]) -> Vec<f64> {
         }
     }
     out
+}
+
+fn median(rows: &[Vec<f64>]) -> Vec<f64> {
+    let n = rows.first().map_or(0, Vec::len);
+    (0..n)
+        .map(|i| {
+            let mut v: Vec<f64> = rows.iter().map(|r| r[i]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        })
+        .collect()
 }
 
 /// Runs the warm passes and the counted repeats, up to the first one that fails.
@@ -165,6 +179,11 @@ fn grows(cost: &[f64], warm: &[f64]) -> bool {
         })
 }
 
+/// Whether nothing but outliers keeps a proved plan from its next fold.
+fn blocked(level: &Level) -> bool {
+    !grows(&level.cost, &level.warm) && grows(&level.usual, &level.usual)
+}
+
 /// Whether one repeat alone keeps the next plan from its reserve.
 fn single_outlier(s: &Series, warm: &[f64]) -> bool {
     s.counted.len() > 1
@@ -181,6 +200,8 @@ fn single_outlier(s: &Series, warm: &[f64]) -> bool {
 struct Level {
     /// Worst counted times of the last series; the next plan is built from them.
     cost: Vec<f64>,
+    /// Median counted times of that series: what the plan takes without its outliers.
+    usual: Vec<f64>,
     /// Worst counted times of every complete series.
     peak: Vec<f64>,
     /// Worst warm times of every series.
@@ -188,22 +209,32 @@ struct Level {
     end: End,
 }
 
-/// Rehearses one plan. A lone slow repeat asks for a complete new series under the same
-/// limits, at most twice; nothing of a failed series counts as a proof. The last series
-/// decides.
+/// Rehearses one plan under the same limits in every series; nothing of a failed series
+/// counts as a proof. A clean first series is enough. Once a series failed, or in a second
+/// round (`again`), two clean ones in direct succession are, within [`SERIES`] in total. The
+/// more often a plan may try, the more it has to show: for one that is slow in fact this is
+/// less likely than one clean series out of three.
+///
+/// Without `patient` the older rule: at most [`TRIES`] series, and the last one decides.
 fn rehearse(
     repeats: usize,
     factor: f64,
+    (patient, again): (bool, bool),
     pass: &mut dyn FnMut() -> Result<Observed>,
     log: &mut dyn FnMut(usize, &Series),
 ) -> Result<Level> {
     let mut level = Level {
         cost: Vec::new(),
+        usual: Vec::new(),
         peak: Vec::new(),
         warm: Vec::new(),
         end: End::Changed,
     };
-    for attempt in 1..=TRIES {
+    let most = if patient { SERIES } else { TRIES };
+    let mut need = if patient && again { 2 } else { 1 };
+    // Worst times of the clean series in direct succession.
+    let mut clean: Vec<Vec<f64>> = Vec::new();
+    for attempt in 1..=most {
         let s = series(repeats, factor, pass)?;
         log(attempt, &s);
         level.end = s.end;
@@ -220,15 +251,23 @@ fn rehearse(
         }
         level.warm = worst(&warm);
         if s.end == End::Slow {
+            need = if patient { 2 } else { 1 };
+            clean.clear();
             continue;
         }
-        level.cost = worst(&s.counted);
+        clean.push(worst(&s.counted));
         level.peak = if level.peak.is_empty() {
-            level.cost.clone()
+            clean[clean.len() - 1].clone()
         } else {
-            worst(&[level.peak, level.cost.clone()])
+            worst(&[level.peak, clean[clean.len() - 1].clone()])
         };
-        if !single_outlier(&s, &level.warm) {
+        if clean.len() < need {
+            level.end = End::Slow;
+            continue;
+        }
+        level.cost.clone_from(&clean[clean.len() - 1]);
+        level.usual = median(&s.counted);
+        if attempt >= TRIES || !single_outlier(&s, &level.warm) {
             break;
         }
     }
@@ -278,8 +317,18 @@ struct Recipe {
 pub(super) struct Book {
     active: bool,
     entries: Vec<Recipe>,
+    /// Counts of rows whose next plan failed, or was not reached, by slow repeats alone: one
+    /// more round.
+    open: Vec<(KernelTuning, u32)>,
 }
 impl Book {
+    fn take(&mut self, tuning: &KernelTuning, rows: u32) -> Option<Recipe> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.rows == rows && &e.tuning == tuning)?;
+        Some(self.entries.swap_remove(at))
+    }
     pub(super) fn lookup(
         &self,
         tuning: &KernelTuning,
@@ -372,6 +421,46 @@ impl VkBackend {
         opts: &PassOptions,
         draws: &[Option<SampleSpec>],
     ) -> Result<()> {
+        self.qualify(requests, opts, draws, false).map(|_| ())
+    }
+    /// The one other round of a plan that failed in [`Self::qualify_decode`] by slow repeats
+    /// alone, later in the warm-up and before any request. The limits are the same and every
+    /// plan needs two clean series. What was proved before stays unless this round proves
+    /// fewer submissions; other bits take it away. Does nothing for all other counts of rows.
+    pub fn requalify_decode(
+        &mut self,
+        requests: &[RowRequest],
+        opts: &PassOptions,
+        draws: &[Option<SampleSpec>],
+    ) -> Result<()> {
+        let rows = requests.len() as u32;
+        let tuning = self.tuning.clone();
+        let Some(at) = (self.decode_pack.open.iter()).position(|o| *o == (tuning.clone(), rows))
+        else {
+            return Ok(());
+        };
+        self.decode_pack.open.swap_remove(at);
+        eprintln!("decode-one again R{rows} {}", tuning.name);
+        let held = self.decode_pack.take(&tuning, rows);
+        let refused = self.qualify(requests, opts, draws, true)?;
+        // Never a third round.
+        self.decode_pack
+            .open
+            .retain(|o| *o != (tuning.clone(), rows));
+        let new = self.decode_pack.take(&tuning, rows);
+        if !refused && let Some(best) = better(held, new) {
+            self.decode_pack.entries.push(best);
+        }
+        Ok(())
+    }
+    /// Whether the plan was refused for good (other bits or another plan).
+    fn qualify(
+        &mut self,
+        requests: &[RowRequest],
+        opts: &PassOptions,
+        draws: &[Option<SampleSpec>],
+        again: bool,
+    ) -> Result<bool> {
         let rows = requests.len() as u32;
         if !crate::audit::in_bundled_warmup()
             || self.trace.is_some()
@@ -402,7 +491,7 @@ impl VkBackend {
             .iter()
             .any(|e| e.rows == rows && e.tuning == self.tuning)
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut reference = None;
         let mut accepted = None;
@@ -418,6 +507,7 @@ impl VkBackend {
             let level = rehearse(
                 repeats,
                 factor,
+                (self.opts.patient_rehearsal, again),
                 &mut || {
                     let output = self.forward_draw(requests, opts, draws)?;
                     let same = reference.as_ref().is_none_or(|r| identical(r, &output));
@@ -446,6 +536,9 @@ impl VkBackend {
                     );
                     self.decode_pack.entries.pop();
                     self.drop_decode(rows);
+                    if level.end == End::Slow && self.opts.patient_rehearsal {
+                        self.decode_pack.open.push((self.tuning.clone(), rows));
+                    }
                     break;
                 }
                 End::Slow | End::Over => {
@@ -492,6 +585,9 @@ impl VkBackend {
             let next = if grows(&level.cost, &level.warm) {
                 fold(p, &level.cost, &level.cost)
             } else {
+                if trial && self.opts.patient_rehearsal && blocked(&level) {
+                    self.decode_pack.open.push((self.tuning.clone(), rows));
+                }
                 None
             };
             if measured {
@@ -532,8 +628,31 @@ impl VkBackend {
             self.decode_pack.entries.push(recipe);
         }
         self.decode_pack.active = false;
-        Ok(())
+        Ok(refused)
     }
+}
+
+/// Of two proved recipes the one with fewer submissions. For the same plan the worse times of
+/// both rounds count.
+fn better(held: Option<Recipe>, new: Option<Recipe>) -> Option<Recipe> {
+    let (mut held, new) = match (held, new) {
+        (Some(h), Some(n)) => (h, n),
+        (h, n) => return h.or(n),
+    };
+    if new.selected.submissions.len() < held.selected.submissions.len() {
+        return Some(new);
+    }
+    if held.selected.submissions == new.selected.submissions {
+        for (a, b) in held
+            .selected
+            .est_seconds
+            .iter_mut()
+            .zip(&new.selected.est_seconds)
+        {
+            *a = a.max(*b);
+        }
+    }
+    Some(held)
 }
 
 #[cfg(test)]
@@ -616,11 +735,19 @@ mod tests {
     }
     /// Feeds times to a rehearsal; the pass after the last one is an error.
     fn replay(factor: f64, passes: &[(bool, &[f64])]) -> (Level, Vec<(End, usize)>, usize) {
+        replay_round(factor, false, passes)
+    }
+    fn replay_round(
+        factor: f64,
+        again: bool,
+        passes: &[(bool, &[f64])],
+    ) -> (Level, Vec<(End, usize)>, usize) {
         let mut at = 0;
         let mut log = Vec::new();
         let level = rehearse(
             8,
             factor,
+            (true, again),
             &mut || {
                 let (same, t) = *passes
                     .get(at)
@@ -650,14 +777,43 @@ mod tests {
         assert_eq!((level.end, log.len(), used), (End::Over, 1, 1));
     }
     #[test]
-    fn an_outlier_gets_a_complete_new_series() {
-        // Two warm passes, five repeats, the outlier; then all ten again.
-        let mut v = vec![OK; 18];
-        v[7] = (true, &[0.034]);
+    fn an_outlier_asks_for_two_clean_series() {
+        // At the start, in the middle or at the end of the first series: two warm passes, the
+        // repeats up to the outlier, then twice all ten.
+        for at in [2, 7, 9] {
+            let mut v = vec![OK; at + 21];
+            v[at] = (true, &[0.034]);
+            let (level, log, used) = replay(3., &v);
+            assert_eq!(log, [(End::Slow, at - 1), (End::Full, 8), (End::Full, 8)]);
+            assert_eq!((level.end, used), (End::Full, at + 21));
+            assert_eq!((level.cost, level.peak), (vec![0.023], vec![0.023]));
+        }
+        // The clean series have to follow each other.
+        let mut v = vec![OK; 3 + 10 + 3 + 20];
+        for i in [2, 15] {
+            v[i] = (true, &[0.034]);
+        }
         let (level, log, used) = replay(3., &v);
-        assert_eq!(log, [(End::Slow, 6), (End::Full, 8)]);
-        assert_eq!((level.end, used), (End::Full, 18));
-        assert_eq!(level.peak, [0.023]);
+        assert_eq!((level.end, log.len(), used), (End::Full, 5, v.len()));
+        // One clean series at the very end is not enough, and there is no sixth.
+        let mut v = vec![OK; 4 * 3 + 10];
+        for i in 0..4 {
+            v[3 * i + 2] = (true, &[0.034]);
+        }
+        let (level, log, used) = replay(3., &v);
+        assert_eq!((level.end, log.len(), used), (End::Slow, 5, v.len()));
+        assert!(level.cost.is_empty());
+        // The estimate keeps the worst of both.
+        const FAST: (bool, &[f64]) = (true, &[0.013, 0.010]);
+        let mut v = vec![FAST; 23];
+        v[2] = (true, &[0.034, 0.010]);
+        v[5] = (true, &[0.015, 0.011]);
+        let (level, _, _) = replay(3., &v);
+        assert_eq!(
+            (level.cost, level.peak),
+            (vec![0.013, 0.010], vec![0.015, 0.011])
+        );
+        let mut v = vec![OK; 18];
         // An outlier at the limit in use is no reason for another series.
         v[7] = (true, &[0.05]);
         let (level, _, used) = replay(3., &v);
@@ -686,20 +842,38 @@ mod tests {
         assert!(!grows(&level.cost, &level.warm));
     }
     #[test]
-    fn a_plan_that_stays_slow_ends_after_three_series() {
-        let slow = [(true, &[0.0331][..]); 9];
+    fn a_plan_that_stays_slow_ends_after_five_series() {
+        let slow = [(true, &[0.0331][..]); 15];
         let (level, log, used) = replay(3., &slow);
-        assert_eq!((level.end, used), (End::Slow, 9));
-        assert_eq!(log, [(End::Slow, 1); 3]);
+        assert_eq!((level.end, used), (End::Slow, 15));
+        assert_eq!(log, [(End::Slow, 1); 5]);
         assert!(level.cost.is_empty() && level.peak.is_empty());
         // A later failure outweighs an earlier complete series.
         const HALVES: (bool, &[f64]) = (true, &[0.013, 0.010]);
-        let mut v = vec![HALVES; 16];
+        let mut v = vec![HALVES; 25];
         v[4] = (true, &[0.021, 0.019]);
-        for i in [12, 15] {
+        for i in [12, 15, 18, 21, 24] {
             v[i] = (true, &[0.034, 0.010]);
         }
         assert_eq!(replay(3., &v).0.end, End::Slow);
+    }
+    /// With the switch off the rule is the older one: three series, the last one decides.
+    #[test]
+    fn without_patience_one_clean_series_out_of_three_is_enough() {
+        let run = |slow: &[usize], passes: usize| {
+            let mut at = 0;
+            let mut pass = || {
+                let t = if slow.contains(&at) { 0.034 } else { 0.023 };
+                at += 1;
+                Ok((true, vec![t]))
+            };
+            let level = rehearse(8, 3., (false, true), &mut pass, &mut |_, _| ()).unwrap();
+            assert_eq!(at, passes);
+            level.end
+        };
+        assert_eq!(run(&[7], 18), End::Full);
+        assert_eq!(run(&[2, 5], 16), End::Full);
+        assert_eq!(run(&[2, 5, 8], 9), End::Slow);
     }
     #[test]
     fn wrong_bits_end_at_once_in_every_pass() {
@@ -718,12 +892,137 @@ mod tests {
         v[1] = (true, &[0.012, 0.011]);
         assert_eq!(replay(3., &v).0.end, End::Changed);
     }
+    /// Two outliers in one series of the plan before: the fold was never tried (measured at the
+    /// start of a real run). That asks for the second round; a plan too slow without them does not.
+    #[test]
+    fn outliers_before_the_fold_leave_it_open() {
+        let run = |a: f64, b: f64, outliers: usize| {
+            let (usual, slow) = ([a, b], [a + 0.010, b]);
+            let mut v: Vec<(bool, &[f64])> = vec![(true, &usual); 10];
+            for p in v.iter_mut().skip(7).take(outliers) {
+                *p = (true, &slow);
+            }
+            let (level, log, _) = replay(3., &v);
+            assert_eq!((level.end, log.len()), (End::Full, 1));
+            (grows(&level.cost, &level.warm), blocked(&level))
+        };
+        assert_eq!(run(0.0158, 0.0117, 2), (false, true));
+        assert_eq!(run(0.0158, 0.0117, 0), (true, false));
+        assert_eq!(run(0.0180, 0.0155, 2), (false, false));
+        assert_eq!(run(0.0180, 0.0155, 0), (false, false));
+    }
+    #[test]
+    fn wrong_bits_end_a_second_round_and_the_second_clean_series() {
+        for at in [0, 9, 10, 19] {
+            let mut v = vec![OK; 20];
+            v[at] = (false, &[0.023]);
+            let (level, _, used) = replay_round(3., true, &v);
+            assert_eq!((level.end, used), (End::Changed, at + 1));
+            v[at] = (true, &[0.0495]);
+            let (level, _, used) = replay_round(3., true, &v);
+            assert_eq!((level.end, used), (End::Over, at + 1));
+        }
+        let (level, log, used) = replay_round(3., true, &[OK; 20]);
+        assert_eq!((level.end, log.len(), used), (End::Full, 2, 20));
+    }
+    /// All outcomes of five series through the rule, weighted with the chance `s` of a clean
+    /// one, against one clean series out of three: never likelier where fewer than half of the
+    /// series are clean, at the start and with the second round added.
+    #[test]
+    fn more_series_do_not_favor_a_slow_plan() {
+        let chance = |s: f64, again: bool| -> f64 {
+            (0..32u32)
+                .filter(|bits| {
+                    let mut v = Vec::new();
+                    for i in 0..5 {
+                        let clean = bits >> i & 1 == 1;
+                        v.extend(vec![OK; if clean { 10 } else { 2 }]);
+                        if !clean {
+                            v.push((true, &[0.034][..]));
+                        }
+                    }
+                    replay_round(3., again, &v).0.end == End::Full
+                })
+                .map(|bits| {
+                    let n = bits.count_ones() as i32;
+                    s.powi(n) * (1. - s).powi(5 - n)
+                })
+                .sum()
+        };
+        for i in 1..50 {
+            let s = f64::from(i) / 100.;
+            let before = 1. - (1. - s).powi(3);
+            let first = chance(s, false);
+            assert!(first < before, "{s}: {first} {before}");
+            let both = first + (1. - first) * chance(s, true);
+            assert!(both < before || s > 0.29, "{s}: {both} {before}");
+        }
+        // The whole way: the plan before has to show a series without outliers first (a single
+        // one asks for another series, three at most), and `p` of all passes are too slow in
+        // both. From 15 % on nothing passes more often than with one clean series out of
+        // three; a good plan with the measured 7.3 % still does in four of five starts.
+        let whole = |p: f64| {
+            let (s, lone) = ((1. - p).powi(8), 8. * p * (1. - p).powi(7));
+            let gate = s * (1. + lone + lone * lone);
+            let first = gate * chance(s, false);
+            let after = first + (1. - first) * s * (1. + lone) * chance(s, true);
+            // 1 - (1 - s)^3, written so that a tiny `s` does not cancel.
+            (gate * s * (3. - 3. * s + s * s), after)
+        };
+        for i in 150..1000 {
+            let (before, after) = whole(f64::from(i) / 1000.);
+            assert!(after <= before, "{i}: {after} {before}");
+        }
+        let (before, after) = whole(0.073);
+        assert!(after > 0.8 && before < 0.73, "{after} {before}");
+    }
+    #[test]
+    fn a_second_round_never_loses_a_proved_plan() {
+        let recipe = |n: usize, est: f64| Recipe {
+            tuning: KernelTuning::radeon_8060s_g128(),
+            rows: 3,
+            budget: 0.2,
+            base: Plan {
+                submissions: vec![vec![Planned::Barrier]; 4],
+                slots: vec![],
+                est_seconds: vec![0.05; 4],
+            },
+            selected: Plan {
+                submissions: vec![vec![Planned::Barrier]; n],
+                slots: vec![],
+                est_seconds: vec![est; n],
+            },
+        };
+        let show = |r: Option<Recipe>| {
+            r.map(|r| (r.selected.submissions.len(), r.selected.est_seconds[0]))
+        };
+        assert_eq!(
+            show(better(Some(recipe(2, 0.05)), Some(recipe(1, 0.08)))),
+            Some((1, 0.08))
+        );
+        assert_eq!(
+            show(better(Some(recipe(2, 0.05)), Some(recipe(2, 0.06)))),
+            Some((2, 0.06))
+        );
+        assert_eq!(
+            show(better(Some(recipe(2, 0.06)), Some(recipe(2, 0.05)))),
+            Some((2, 0.06))
+        );
+        assert_eq!(
+            show(better(Some(recipe(2, 0.05)), Some(recipe(3, 0.04)))),
+            Some((2, 0.05))
+        );
+        assert_eq!(show(better(Some(recipe(2, 0.05)), None)), Some((2, 0.05)));
+        assert_eq!(show(better(None, Some(recipe(2, 0.05)))), Some((2, 0.05)));
+        assert_eq!(show(better(None, None)), None);
+    }
     #[test]
     fn a_failed_pass_ends_the_rehearsal() {
         let mut n = 0;
         let r = rehearse(
             8,
             3.,
+            (true, false),
             &mut || {
                 n += 1;
                 Err(Error::Plan("device".into()))

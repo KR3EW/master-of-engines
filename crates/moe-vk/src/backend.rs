@@ -135,6 +135,10 @@ pub struct VkOptions {
     /// ([`VkOptions::for_users`]): the recorded passes then stay valid while
     /// several conversations grow.
     pub reserve_pages: bool,
+    /// After a slow rehearsal a folded write plan needs two clean series in a row, may try five
+    /// times and gets one more round at the end of the warm-up. Off: three series, and the last
+    /// one decides.
+    pub patient_rehearsal: bool,
     /// Reuse prompts with the bits of a cold read ([`VkOptions::hold`]): a prompt that
     /// continues a conversation takes the prefill path however few tokens are left of it, the
     /// pages of all conversations exist from the start, and conversations can go to host
@@ -235,6 +239,7 @@ impl Default for VkOptions {
             page_tokens: 256,
             pages_per_buffer: 64,
             reserve_pages: false,
+            patient_rehearsal: false,
             reuse: false,
             store_precision: StorePrecision::F32,
             strict: true,

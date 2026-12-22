@@ -901,6 +901,20 @@ fn warm_up(
                 vk.commit(&[0])?;
                 vk.close(copy)?;
             }
+            // What only slow repeats kept from its fold gets one more round here: other work
+            // lies between, the longest prefix is still there, and no request waits.
+            if one && users == 1 && i == 1 && moe_vk::audit::in_bundled_warmup() {
+                vk.fork(conversation, copy, None)?;
+                let toks = warm_tokens(9, 4, vocab);
+                for n in 1..=4 {
+                    vk.requalify_decode(
+                        &warm_chain(copy, want, &toks[..n], true),
+                        &options,
+                        &draws(want, n, true),
+                    )?;
+                }
+                vk.close(copy)?;
+            }
             if users > 1 {
                 let fold = one && i == 1 && moe_vk::audit::in_bundled_warmup();
                 warm_users(vk, conversation, want, users as usize, fold, chain, &draws)?;
@@ -992,6 +1006,22 @@ fn warm_users(
     }
     for c in convs {
         vk.close(c.0)?;
+    }
+    if fold {
+        // One more round, as with one user, on fresh copies at the same place.
+        let mut convs: Vec<(u64, usize)> = Vec::new();
+        for k in 0..users as u64 {
+            vk.fork(source, 201 + k, None)?;
+            vk.separate(201 + k)?;
+            convs.push((201 + k, want));
+        }
+        for n in [1, 2, 3, 4, 8].into_iter().filter(|&n| n <= 2 * users) {
+            let rows = warm_spread(&convs, n, &tokens);
+            vk.requalify_decode(&rows, &options, &draws(want, n, false))?;
+        }
+        for c in convs {
+            vk.close(c.0)?;
+        }
     }
     Ok(())
 }
