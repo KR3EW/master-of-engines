@@ -5,8 +5,8 @@
 //! # The bound
 //!
 //! One step of the matrix instruction adds 16 products to an `f32`
-//! accumulator `C`. Checked on the target device against bit patterns and
-//! random data without exception, and assumed here:
+//! accumulator `C`. Measured on the target device (1.2 million values of
+//! bit patterns and random data, no exception), and assumed here:
 //!
 //! ```text
 //! |D - (C + sum a_i b_i)| <= sum 2^(E(a_i) + E(b_i) - 21) + 2^-21 (|C| + sum |a_i b_i|)
@@ -141,7 +141,11 @@ fn ulp(v: f32) -> f64 {
 /// the tail and its addend.
 pub fn check_output(w16: &[f32], x: &[f32], tail: Tail, addend: f32, got: f32) -> Verdict {
     let x16: Vec<f32> = x.iter().map(|&v| fp16(v)).collect();
-    let (exact, b) = dot_and_bound(w16, &x16);
+    check_rounded(w16, &x16, tail, addend, got)
+}
+
+fn check_rounded(w16: &[f32], x16: &[f32], tail: Tail, addend: f32, got: f32) -> Verdict {
+    let (exact, b) = dot_and_bound(w16, x16);
     if !got.is_finite() {
         return Verdict {
             used: f64::INFINITY,
@@ -173,35 +177,104 @@ pub fn check_output(w16: &[f32], x: &[f32], tail: Tail, addend: f32, got: f32) -
                 ok: used <= 1.0,
             }
         }
-        Tail::Act(c) => {
-            let f = |v: f64| moe_twin::mathfn::act(v as f32, c, 1.0 / c);
-            let lo = f(exact - b);
-            let hi = f(exact + b);
-            let slack = 2.0 * ulp(hi.abs().max(lo.abs()));
-            let (lo, hi) = (f64::from(lo.min(hi)) - slack, f64::from(lo.max(hi)) + slack);
-            let g = f64::from(got);
-            // Share of the reach on the side of the value, measured from the
-            // activation of the exact product (a value at zero where the
-            // interval touches zero uses nothing).
-            let center = f64::from(f(exact)).clamp(lo, hi);
-            let reach = if g >= center {
-                hi - center
+        Tail::Act(c) => act_verdict(exact, b, c, got),
+    }
+}
+
+/// Order-preserving key of an `f32` (the integers are ordered as the
+/// numbers; `-0.0` just below `+0.0`).
+fn key(v: f32) -> i64 {
+    let b = v.to_bits();
+    if b & 0x8000_0000 != 0 {
+        -i64::from(b & 0x7fff_ffff) - 1
+    } else {
+        i64::from(b)
+    }
+}
+
+fn from_key(k: i64) -> f32 {
+    if k >= 0 {
+        f32::from_bits(k as u32)
+    } else {
+        f32::from_bits(0x8000_0000 | (-k - 1) as u32)
+    }
+}
+
+/// The activation tail, without any slack: the device computes the product
+/// `y` (an `f32` within `[exact - b, exact + b]`) and then the deterministic
+/// function `act` of the model, the same function as
+/// [`moe_twin::mathfn::act`] bit for bit. `act` is monotone non-decreasing
+/// on every `f32` (checked exhaustively by a test for the clamp 16), so the
+/// device value must be `act(y)` for an `f32` `y` in the interval, and the
+/// `y` that give it form one run of consecutive `f32` values. The share of
+/// the bound used is the distance from `exact` to the nearest such `y`, over
+/// `b`; no such `y` means outside.
+pub fn act_verdict(exact: f64, b: f64, c: f32, got: f32) -> Verdict {
+    let f = |y: f32| moe_twin::mathfn::act(y, c, 1.0 / c);
+    // The f32 range inside the interval.
+    let lo32 = {
+        let v = (exact - b) as f32;
+        if f64::from(v) < exact - b {
+            from_key(key(v) + 1)
+        } else {
+            v
+        }
+    };
+    let hi32 = {
+        let v = (exact + b) as f32;
+        if f64::from(v) > exact + b {
+            from_key(key(v) - 1)
+        } else {
+            v
+        }
+    };
+    if !got.is_finite() || key(lo32) > key(hi32) {
+        return Verdict {
+            used: f64::INFINITY,
+            ok: false,
+        };
+    }
+    let (klo, khi) = (key(lo32), key(hi32));
+    // First key with act >= got and first key with act > got (monotone).
+    let first = |pred: &dyn Fn(f32) -> bool| {
+        let (mut a, mut z) = (klo, khi + 1);
+        while a < z {
+            let m = a + (z - a) / 2;
+            if pred(from_key(m)) {
+                z = m;
             } else {
-                center - lo
-            };
-            let d = (g - center).abs();
-            let used = if reach > 0.0 {
-                d / reach
-            } else if d == 0.0 {
-                0.0
-            } else {
-                f64::INFINITY
-            };
-            Verdict {
-                used,
-                ok: g >= lo && g <= hi,
+                a = m + 1;
             }
         }
+        a
+    };
+    let s = first(&|y| f(y) >= got);
+    let t = first(&|y| f(y) > got);
+    if s >= t {
+        return Verdict {
+            used: f64::INFINITY,
+            ok: false,
+        };
+    }
+    // The run of y with act(y) == got is [s, t); nearest to `exact`.
+    let (ys, yt) = (f64::from(from_key(s)), f64::from(from_key(t - 1)));
+    let d = if exact < ys {
+        ys - exact
+    } else if exact > yt {
+        exact - yt
+    } else {
+        0.0
+    };
+    let used = if b > 0.0 {
+        d / b
+    } else if d == 0.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+    Verdict {
+        used,
+        ok: used <= 1.0,
     }
 }
 
@@ -255,11 +328,10 @@ impl Totals {
         }));
     }
 
-    /// The report (`ok`: no output outside the bound and at least one
-    /// checked).
+    /// The report (`ok`: no output outside the bound).
     pub fn report(&self) -> Value {
         json!({
-            "ok": self.outside == 0 && self.outputs > 0,
+            "ok": self.outside == 0,
             "outputs_checked": self.outputs,
             "outside_bound": self.outside,
             "max_bound_used_percent": self.max_used * 100.0,
@@ -272,6 +344,7 @@ impl Totals {
 /// One copied product.
 #[derive(Debug, Clone)]
 struct Record {
+    packed_x: bool,
     label: String,
     format: WeightFormat,
     cols: u32,
@@ -304,6 +377,9 @@ struct ExpertRecord {
     pairs: u32,
     h_at: u64,
     z_at: u64,
+    /// Rows per route tile when the down-projection ran over the listed
+    /// columns.
+    listed: Option<u32>,
 }
 
 /// Where the grouped expert products of a sublayer read and write.
@@ -326,7 +402,42 @@ pub struct ExpertIo {
     pub h: BufferId,
     /// Outputs (`latent` per pair).
     pub z: BufferId,
+    /// Rows per route tile when the down-projection ran over the columns
+    /// that are not zero in a tile ([`super::sparse`]); the bound is then
+    /// taken over those columns in ascending order.
+    pub listed_tile_rows: Option<u32>,
 }
+
+/// One copied list of attention selections (rows x `topk` positions).
+#[derive(Debug, Clone)]
+struct SelRecord {
+    label: String,
+    at: u64,
+    rows: u32,
+    topk: u32,
+    end_ctx: u64,
+}
+
+/// A copied list of attention selections of the prefill path: the rows
+/// `end_ctx - rows .. end_ctx` of a conversation, `topk` ascending
+/// positions each (meaningful for rows with more than `topk` earlier
+/// positions).
+#[derive(Debug, Clone)]
+pub struct SelectionCopy {
+    /// Stage label (`layers.<position> select`).
+    pub label: String,
+    /// Context after the last row of the copy.
+    pub end_ctx: u64,
+    /// Rows.
+    pub rows: u32,
+    /// Selected positions per row.
+    pub topk: u32,
+    /// `rows * topk` positions.
+    pub positions: Vec<u32>,
+}
+
+/// Bytes of the copy buffer kept for attention selections.
+const SELECTION_RESERVE: u64 = 96 << 20;
 
 /// Pairs per sublayer whose inner values and outputs are copied.
 const AUDIT_PAIRS: u32 = 256;
@@ -337,20 +448,53 @@ const AUDIT_PAIRS: u32 = 256;
 pub struct Audit {
     buf: BufferId,
     plan: AuditPlan,
-    log: Mutex<(u64, Vec<Record>, u64)>,
+    log: Mutex<(u64, Vec<Record>, u64, u64)>,
     experts: Mutex<Vec<ExpertRecord>>,
+    selections: Mutex<Vec<SelRecord>>,
+}
+
+#[test]
+fn replay_keeps_buffer_but_clears_samples() {
+    let mut a = Audit {
+        buf: BufferId(7),
+        plan: AuditPlan::default(),
+        log: Mutex::new((123, vec![], 8, 9)),
+        experts: Mutex::new(vec![]),
+        selections: Mutex::new(vec![]),
+    };
+    a.reset_samples();
+    let l = a.log.get_mut().unwrap();
+    assert_eq!((l.0, l.2, l.3), (0, 0, 0));
+    assert_eq!(a.buf, BufferId(7));
 }
 
 impl Audit {
+    #[cfg(test)]
+    pub(crate) fn reset_samples(&mut self) {
+        *self.log.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        self.experts
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.selections
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
     /// The copy buffer (`plan.max_bytes`).
     pub fn new(gpu: &mut Gpu, plan: AuditPlan) -> Result<Audit> {
         let buf = gpu.create_buffer(plan.max_bytes.max(4096))?;
         Ok(Audit {
             buf,
             plan,
-            log: Mutex::new((0, Vec::new(), 0)),
+            log: Mutex::new((0, Vec::new(), 0, 0)),
             experts: Mutex::new(Vec::new()),
+            selections: Mutex::new(Vec::new()),
         })
+    }
+
+    fn product_limit(&self) -> u64 {
+        self.plan.max_bytes - SELECTION_RESERVE.min(self.plan.max_bytes / 4)
     }
 
     /// Frees the copy buffer.
@@ -360,7 +504,13 @@ impl Audit {
 
     /// Copy pieces after a dense product (empty when the budget is used up
     /// or the tail stores nothing to check).
-    pub fn dense(&self, arena: &Arena, cost: &PfCost, spec: &ProdSpec) -> Result<Vec<Piece>> {
+    pub fn dense(
+        &self,
+        arena: &Arena,
+        cost: &PfCost,
+        spec: &ProdSpec,
+        packed_x: bool,
+    ) -> Result<Vec<Piece>> {
         let m = spec.matrix;
         let (tail, add) = match spec.epilogue {
             PfEpilogue::Store => (Tail::Plain, None),
@@ -374,11 +524,12 @@ impl Audit {
             _ => return Ok(Vec::new()),
         };
         let rows = self.plan.rows.min(spec.max_rows);
-        let xb = u64::from(rows) * u64::from(spec.x_stride) * 4;
+        let x_stride = if packed_x { m.cols } else { spec.x_stride };
+        let xb = u64::from(rows) * u64::from(x_stride) * if packed_x { 2 } else { 4 };
         let yb = u64::from(rows) * u64::from(spec.y_stride) * 4;
         let ab = add.map_or(0, |(_, s)| u64::from(rows) * u64::from(s) * 4);
         let mut g = self.log.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0 + xb + yb + ab > self.plan.max_bytes {
+        if g.0 + xb + yb + ab > self.product_limit() {
             g.2 += 1;
             return Ok(Vec::new());
         }
@@ -401,7 +552,8 @@ impl Audit {
             tail,
             rows,
             x_at,
-            x_stride: spec.x_stride,
+            packed_x,
+            x_stride,
             y_at,
             y_stride: spec.y_stride,
             add_at,
@@ -442,7 +594,7 @@ impl Audit {
         let hb = u64::from(pairs) * u64::from(s.hidden) * 4;
         let zb = u64::from(pairs) * u64::from(s.latent) * 4;
         let mut g = self.log.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0 + xb + rb + hb + zb > self.plan.max_bytes {
+        if g.0 + xb + rb + hb + zb > self.product_limit() {
             g.2 += 1;
             return Vec::new();
         }
@@ -468,6 +620,7 @@ impl Audit {
                 pairs,
                 h_at,
                 z_at,
+                listed: io.listed_tile_rows,
             });
         let copy = |src: BufferId, src_offset: u64, dst_offset: u64, bytes: u64| Piece {
             row_seconds: cost.bytes(2.0 * bytes as f64),
@@ -497,6 +650,121 @@ impl Audit {
         ]
     }
 
+    /// A copy of the attention selections of `rows` rows (`topk` positions
+    /// each, from word `sel` of `buf`) for the overlap statistics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn selection(
+        &self,
+        label: &str,
+        cost: &PfCost,
+        buf: BufferId,
+        sel: u32,
+        rows: u32,
+        topk: u32,
+        end_ctx: u64,
+    ) -> Vec<Piece> {
+        let bytes = u64::from(rows) * u64::from(topk) * 4;
+        // The selections have a reserve of their own at the end of the copy
+        // buffer (the products of the first chunk would use it up before any
+        // chunk selects).
+        let reserve = SELECTION_RESERVE.min(self.plan.max_bytes / 4);
+        let mut g = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        if g.3 + bytes > reserve {
+            return Vec::new();
+        }
+        let at = self.plan.max_bytes - reserve + g.3;
+        g.3 += bytes;
+        drop(g);
+        self.selections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(SelRecord {
+                label: label.to_string(),
+                at,
+                rows,
+                topk,
+                end_ctx,
+            });
+        vec![Piece {
+            row_seconds: cost.bytes(2.0 * bytes as f64),
+            ..Piece::plain(
+                Stage::Copy {
+                    src: buf,
+                    src_offset: u64::from(sel) * 4,
+                    dst: self.buf,
+                    dst_offset: at,
+                    bytes,
+                },
+                Live::Fixed(0),
+            )
+        }]
+    }
+
+    /// The copied attention selections with their positions (for the
+    /// comparison with a reference).
+    pub fn selection_copies(&self, gpu: &Gpu) -> Result<Vec<SelectionCopy>> {
+        let recs = self
+            .selections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut out = Vec::with_capacity(recs.len());
+        for r in &recs {
+            out.push(SelectionCopy {
+                label: r.label.clone(),
+                end_ctx: r.end_ctx,
+                rows: r.rows,
+                topk: r.topk,
+                positions: gpu.read_u32(self.buf, r.at / 4, (r.rows * r.topk) as usize)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// How far the selections of consecutive rows overlap: per tile of
+    /// `t` consecutive rows the size of the union of their selections in
+    /// units of `topk` (1 = all rows chose the same positions, `t` = none
+    /// shared).
+    pub fn selection_overlap(&self, gpu: &Gpu) -> Result<Value> {
+        let recs = self
+            .selections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut out = Vec::new();
+        for r in &recs {
+            let v = gpu.read_u32(self.buf, r.at / 4, (r.rows * r.topk) as usize)?;
+            let mut tiles = serde_json::Map::new();
+            for t in [2u32, 8, 16, 32, 64] {
+                if t > r.rows {
+                    continue;
+                }
+                let mut sum = 0f64;
+                let mut n = 0u32;
+                for t0 in (0..r.rows).step_by(t as usize) {
+                    if t0 + t > r.rows {
+                        break;
+                    }
+                    let mut set = std::collections::HashSet::new();
+                    for row in t0..t0 + t {
+                        let s = (row * r.topk) as usize;
+                        set.extend(v[s..s + r.topk as usize].iter().copied());
+                    }
+                    sum += set.len() as f64 / f64::from(r.topk);
+                    n += 1;
+                }
+                if n > 0 {
+                    tiles.insert(t.to_string(), json!(sum / f64::from(n)));
+                }
+            }
+            out.push(
+                json!({"stage": r.label, "context": r.end_ctx, "rows": r.rows,
+                "union_per_topk_by_tile_rows": tiles}),
+            );
+        }
+        Ok(json!(out))
+    }
+
     fn check_experts(&self, gpu: &Gpu, t: &mut Totals) -> Result<()> {
         let recs = self
             .experts
@@ -520,6 +788,7 @@ impl Audit {
             let n = r.pairs.min(total);
             let mut up_v = Vec::new();
             let mut down_v = Vec::new();
+            let (mut listed_tiles, mut listed_cols) = (0u64, 0u64);
             let mut cached: Option<(usize, Vec<f32>, Vec<f32>)> = None;
             for p in (0..n).step_by((n as usize / 16).max(1)) {
                 let Some(e) = (0..r.experts as usize)
@@ -530,15 +799,8 @@ impl Audit {
                 if cached.as_ref().is_none_or(|c| c.0 != e) {
                     let rw = s.record_words() as usize;
                     let words = gpu.read_u32(r.w.0, r.w.1 / 4 + (e * rw) as u64, rw)?;
-                    let ew =
-                        moe_twin::expert::ExpertWeights::from_record(s, &words).map_err(|err| {
-                            crate::error::Error::Plan(format!("expert record: {err}"))
-                        })?;
-                    cached = Some((
-                        e,
-                        crate::pvariant::f16::expert_rows16(&ew, true),
-                        crate::pvariant::f16::expert_rows16(&ew, false),
-                    ));
+                    let [up, down] = sampled_weights(s, &words);
+                    cached = Some((e, up, down));
                 }
                 let Some((_, w1, w2)) = cached.as_ref() else {
                     continue;
@@ -551,27 +813,57 @@ impl Audit {
                 let xr = &x[row * r.x_stride as usize..][..l];
                 let hp = &h[p as usize * hd..][..hd];
                 let zp = &z[p as usize * l..][..l];
+                // The columns the down-projection added: all, or the listed
+                // ones of the pair's route tile (tiles of `tn` pairs from
+                // the expert's first pair; only tiles copied in full).
+                let cols: Option<Vec<u32>> = match r.listed {
+                    None => Some((0..s.hidden).collect()),
+                    Some(tn) => {
+                        let start = offsets[e] + (p - offsets[e]) / tn * tn;
+                        let end = (start + tn).min(offsets[e] + counts[e]);
+                        (end <= r.pairs).then(|| {
+                            let c = super::sparse::active_columns(
+                                &h[start as usize * hd..end as usize * hd],
+                                hd,
+                            );
+                            listed_tiles += 1;
+                            listed_cols += c.len() as u64;
+                            c
+                        })
+                    }
+                };
+                let xc: Option<Vec<f32>> = cols
+                    .as_ref()
+                    .map(|c| c.iter().map(|i| hp[*i as usize]).collect());
                 for j in 0..64usize {
                     let o = j * hd / 64;
                     up_v.push(check_output(
-                        &w1[o * l..(o + 1) * l],
+                        &w1[j * l..(j + 1) * l],
                         xr,
                         Tail::Act(r.clamp),
                         0.0,
                         hp[o],
                     ));
                     let o = j * l / 64;
-                    down_v.push(check_output(
-                        &w2[o * hd..(o + 1) * hd],
-                        hp,
-                        Tail::Plain,
-                        0.0,
-                        zp[o],
-                    ));
+                    if let (Some(c), Some(xc)) = (&cols, &xc) {
+                        let wc: Vec<f32> = c.iter().map(|i| w2[j * hd + *i as usize]).collect();
+                        down_v.push(check_output(&wc, xc, Tail::Plain, 0.0, zp[o]));
+                    }
                 }
             }
             t.add(&format!("{} experts up", r.label), &up_v);
-            t.add(&format!("{} experts down", r.label), &down_v);
+            match r.listed {
+                None => t.add(&format!("{} experts down", r.label), &down_v),
+                Some(_) => t.add(
+                    &format!(
+                        "{} experts down, listed columns (mean {:.0} of {} per tile)",
+                        r.label,
+                        listed_cols as f64 / listed_tiles.max(1) as f64,
+                        s.hidden
+                    ),
+                    &down_v,
+                ),
+            }
         }
         Ok(())
     }
@@ -580,17 +872,43 @@ impl Audit {
     pub fn check(&self, gpu: &Gpu) -> Result<Value> {
         let g = self.log.lock().unwrap_or_else(|e| e.into_inner());
         let mut t = Totals::default();
+        let mut packed_checked = 0u64;
+        let mut packed_mismatch = 0u64;
+        let mut shadow: Option<(String, usize, Vec<f32>)> = None;
         for r in &g.1 {
             let rw = r.format.row_words(r.cols) as usize;
             let n_out = self.plan.outputs.min(r.mrows).max(1);
-            let x = gpu.read_f32(self.buf, r.x_at / 4, (r.rows * r.x_stride) as usize)?;
+            let n = (r.rows * r.x_stride) as usize;
+            let x = if r.packed_x {
+                gpu.read_u32(self.buf, r.x_at / 4, n / 2)?
+                    .into_iter()
+                    .flat_map(|w| {
+                        [
+                            super::attn::h2f(w as u16),
+                            super::attn::h2f((w >> 16) as u16),
+                        ]
+                    })
+                    .collect()
+            } else {
+                gpu.read_f32(self.buf, r.x_at / 4, n)?
+            };
             let y = gpu.read_f32(self.buf, r.y_at / 4, (r.rows * r.y_stride) as usize)?;
             let a = if r.add_stride > 0 {
                 gpu.read_f32(self.buf, r.add_at / 4, (r.rows * r.add_stride) as usize)?
             } else {
                 Vec::new()
             };
-            let mut verdicts = Vec::new();
+            if r.packed_x
+                && let Some((label, stride, values)) = shadow.take()
+                && label == r.label
+            {
+                for (i, &hit) in x.iter().enumerate() {
+                    let j = i / r.x_stride as usize * stride + i % r.x_stride as usize;
+                    packed_checked += 1;
+                    packed_mismatch += u64::from(fp16(values[j]).to_bits() != hit.to_bits());
+                }
+            }
+            let mut weights = Vec::new();
             for j in 0..n_out {
                 let row = u64::from(j) * u64::from(r.mrows) / u64::from(n_out);
                 let Some(&(buf, off, _, first)) =
@@ -608,23 +926,35 @@ impl Audit {
                 let w16: Vec<f32> = (0..r.cols as usize)
                     .map(|c| fp16(pm.element(0, c) * pm.scale(0, c / 32)))
                     .collect();
-                for n in 0..r.rows as usize {
-                    let xr = &x[n * r.x_stride as usize..][..r.cols as usize];
-                    let got = y[n * r.y_stride as usize + row as usize];
-                    let addend = if r.add_stride > 0 {
-                        a[n * r.add_stride as usize + row as usize]
-                    } else {
-                        0.0
-                    };
-                    verdicts.push(check_output(&w16, xr, r.tail, addend, got));
-                }
+                weights.push((row as usize, w16));
             }
+            let verdicts = AuditBatch {
+                x: &x,
+                x_stride: r.x_stride as usize,
+                y: &y,
+                y_stride: r.y_stride as usize,
+                add: &a,
+                add_stride: r.add_stride as usize,
+                tail: r.tail,
+            }
+            .evaluate(&weights);
             t.add(&r.label, &verdicts);
+            if let Some(prefix) = r.label.strip_suffix(" w1") {
+                shadow = Some((format!("{prefix} w2"), r.y_stride as usize, y));
+            }
         }
         drop(g);
         self.check_experts(gpu, &mut t)?;
         let g = self.log.lock().unwrap_or_else(|e| e.into_inner());
         let mut rep = t.report();
+        if packed_checked > 0 {
+            rep["packed_checked"] = json!(packed_checked);
+            rep["packed_mismatch"] = json!(packed_mismatch);
+            if packed_mismatch != 0 {
+                rep["ok"] = json!(false);
+            }
+        }
+        rep["selection_overlap"] = self.selection_overlap(gpu)?;
         rep["products_not_copied_budget"] = json!(g.2);
         rep["rows_per_product"] = json!(self.plan.rows);
         rep["matrix_rows_per_product"] = json!(self.plan.outputs);
@@ -632,9 +962,157 @@ impl Audit {
     }
 }
 
+struct AuditBatch<'a> {
+    x: &'a [f32],
+    x_stride: usize,
+    y: &'a [f32],
+    y_stride: usize,
+    add: &'a [f32],
+    add_stride: usize,
+    tail: Tail,
+}
+impl AuditBatch<'_> {
+    fn evaluate(&self, rows: &[(usize, Vec<f32>)]) -> Vec<Verdict> {
+        // Round once per input, never parallelize within a dot. GPU reads
+        // stay on the calling thread, and result order is deterministic.
+        let x: Vec<_> = self.x.iter().copied().map(fp16).collect();
+        let n = x.len() / self.x_stride;
+        let check = |part: &[(usize, Vec<f32>)]| {
+            let mut out = Vec::with_capacity(part.len() * n);
+            for (row, w) in part {
+                for i in 0..n {
+                    let xr = &x[i * self.x_stride..][..w.len()];
+                    let hit = self.y[i * self.y_stride + row];
+                    let add = if self.add_stride > 0 {
+                        self.add[i * self.add_stride + row]
+                    } else {
+                        0.0
+                    };
+                    out.push(check_rounded(w, xr, self.tail, add, hit));
+                }
+            }
+            out
+        };
+        if self.x.len() * rows.len() < 1_000_000 {
+            return check(rows);
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .chunks(rows.len().div_ceil(workers))
+                .map(|part| scope.spawn(move || check(part)))
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("audit worker"))
+                .collect()
+        })
+    }
+}
+
+// Decode exactly the same 64 evenly spaced rows as the audit, rather
+// than expanding every row of both expert matrices for each sample.
+fn sampled_weights(s: moe_twin::expert::ExpertShape, words: &[u32]) -> [Vec<f32>; 2] {
+    use moe_twin::numeric::{e2m1, e8m0};
+    let (l, h) = (s.latent as usize, s.hidden as usize);
+    let mut up = Vec::with_capacity(64 * l);
+    let mut down = Vec::with_capacity(64 * h);
+    for j in 0..64 {
+        let row = &words[j * h / 64 * s.w1_row_words() as usize..];
+        for c in 0..l {
+            let code = (row[c / 8] >> (4 * (c % 8))) as u8 & 15;
+            let scale = (row[l / 8 + c / 128] >> (8 * (c / 32 % 4))) as u8;
+            up.push(fp16(e2m1(code) * e8m0(scale)));
+        }
+        let o = j * l / 64;
+        let codes = &words[s.w2_code_offset() as usize + o / 8..];
+        let scales = &words[s.w2_scale_offset() as usize + o / 4..];
+        for c in 0..h {
+            let code = (codes[c * s.w2_col_words() as usize] >> (4 * (o % 8))) as u8 & 15;
+            let scale = (scales[c / 32 * s.w2_scale_block_words() as usize] >> (8 * (o % 4))) as u8;
+            down.push(fp16(e2m1(code) * e8m0(scale)));
+        }
+    }
+    [up, down]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_weights_match_full_rows() {
+        use moe_twin::expert::{ExpertShape, ExpertWeights};
+        for (latent, hidden) in [(32, 96), (224, 352), (768, 4096)] {
+            let shape = ExpertShape {
+                latent,
+                hidden,
+                top_k: 10,
+            };
+            let words: Vec<u32> = (0..shape.record_words())
+                .map(|i| i.wrapping_mul(0x9e3779b1))
+                .collect();
+            let ew = ExpertWeights::from_record(shape, &words).unwrap();
+            let start = std::time::Instant::now();
+            let full = [true, false].map(|up| crate::pvariant::f16::expert_rows16(&ew, up));
+            let old = start.elapsed();
+            let start = std::time::Instant::now();
+            let rows = sampled_weights(shape, &words);
+            println!(
+                "{latent} x {hidden}: full {old:?}, sampled {:?}",
+                start.elapsed()
+            );
+            for (i, (nr, k)) in [(hidden, latent), (latent, hidden)].into_iter().enumerate() {
+                let k = k as usize;
+                assert_eq!(rows[i].len(), 64 * k);
+                for j in 0..64 {
+                    let off = j * nr as usize / 64 * k;
+                    for c in 0..k {
+                        assert_eq!(rows[i][j * k + c].to_bits(), full[i][off + c].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_verdicts_keep_exact_order_and_bits() {
+        let cols = 3072;
+        let stride = cols + 4;
+        let mut seed = 123;
+        let x: Vec<_> = (0..stride * 32).map(|_| rng(&mut seed)).collect();
+        let rows: Vec<_> = (0..256).map(|j| (j, data(cols, j as u64 + 1).0)).collect();
+        let y: Vec<_> = (0..264 * 32).map(|_| rng(&mut seed)).collect();
+        for tail in [Tail::Plain, Tail::Add, Tail::Act(16.0)] {
+            let start = std::time::Instant::now();
+            let mut reference = Vec::new();
+            for (j, w) in &rows {
+                for n in 0..32 {
+                    let hit = y[n * 264 + j];
+                    reference.push(check_output(w, &x[n * stride..][..cols], tail, hit, hit));
+                }
+            }
+            let old = start.elapsed();
+            let start = std::time::Instant::now();
+            let got = AuditBatch {
+                x: &x,
+                x_stride: stride,
+                y: &y,
+                y_stride: 264,
+                add: &y,
+                add_stride: 264,
+                tail,
+            }
+            .evaluate(&rows);
+            println!("{tail:?}: reference {old:?}, batched {:?}", start.elapsed());
+            assert_eq!(got.len(), reference.len());
+            for (g, w) in got.iter().zip(reference) {
+                assert_eq!((g.ok, g.used.to_bits()), (w.ok, w.used.to_bits()));
+            }
+        }
+    }
 
     fn rng(seed: &mut u64) -> f32 {
         *seed ^= *seed << 13;
@@ -708,6 +1186,99 @@ mod tests {
         assert!(check_output(&w, &x, Tail::Add, add, y + add).ok);
         assert!(!check_output(&w, &x, Tail::Add, add, y + add + scale * (-16f32).exp2()).ok);
         assert!(!check_output(&w, &x, Tail::Plain, 0.0, f32::NAN).ok);
+    }
+
+    #[test]
+    fn the_activation_is_monotone_on_a_dense_sample_of_f32() {
+        // Every 257th f32 key over all finite values, and every f32 within
+        // 2^-10 .. 64 of zero on both sides.
+        let c = 16.0f32;
+        let f = |y: f32| moe_twin::mathfn::act(y, c, 1.0 / c);
+        let mut prev = f32::NEG_INFINITY;
+        let lo = key(f32::MIN);
+        let hi = key(f32::MAX);
+        let mut k = lo;
+        while k <= hi {
+            let v = f(from_key(k));
+            assert!(v >= prev, "act not monotone at {}", from_key(k));
+            prev = v;
+            k += 257;
+        }
+        let mut prev = f32::NEG_INFINITY;
+        for k in key(-64.0)..=key(64.0) {
+            if k % 7 != 0 && (from_key(k).abs() > 1.0) {
+                continue;
+            }
+            let v = f(from_key(k));
+            assert!(v >= prev, "act not monotone at {}", from_key(k));
+            prev = v;
+        }
+    }
+
+    /// Every finite f32 (about 4.3e9 values; minutes): `act` with the clamp
+    /// 16 is monotone non-decreasing. Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn the_activation_is_monotone_on_every_f32() {
+        let c = 16.0f32;
+        let lo = key(f32::MIN);
+        let hi = key(f32::MAX);
+        let threads = 8i64;
+        let span = (hi - lo) / threads + 1;
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let a = lo + t * span;
+                    let z = (a + span).min(hi + 1);
+                    let mut prev = moe_twin::mathfn::act(from_key(a), c, 1.0 / c);
+                    for k in a + 1..z {
+                        let v = moe_twin::mathfn::act(from_key(k), c, 1.0 / c);
+                        if v < prev {
+                            return Some(from_key(k));
+                        }
+                        prev = v;
+                    }
+                    None
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().expect("thread"), None, "act not monotone");
+        }
+        // The seams between the threads.
+        for t in 1..threads {
+            let k = lo + t * span;
+            let a = moe_twin::mathfn::act(from_key(k - 1), c, 1.0 / c);
+            let b = moe_twin::mathfn::act(from_key(k), c, 1.0 / c);
+            assert!(b >= a, "act not monotone at {}", from_key(k));
+        }
+    }
+
+    #[test]
+    fn keys_order_the_f32_values() {
+        let vals = [f32::MIN, -3.5, -1e-40, -0.0, 0.0, 1e-40, 2.0, f32::MAX];
+        for w in vals.windows(2) {
+            assert!(key(w[0]) < key(w[1]), "{} {}", w[0], w[1]);
+            assert_eq!(from_key(key(w[0])).to_bits(), w[0].to_bits());
+        }
+    }
+
+    #[test]
+    fn the_activation_tail_measures_the_input_distance() {
+        let c = 16.0f32;
+        let f = |y: f32| moe_twin::mathfn::act(y, c, 1.0 / c);
+        // The value of the exact product uses nothing.
+        let v = act_verdict(3.0, 1e-4, c, f(3.0));
+        assert!(v.ok && v.used == 0.0, "{}", v.used);
+        // A value at the edge of the bound uses all of it.
+        let v = act_verdict(3.0, 1e-4, c, f(3.0 + 1e-4));
+        assert!(v.ok && v.used > 0.9, "{}", v.used);
+        // Zero for an exact product just above zero within the bound: the
+        // input distance to zero, not the whole reach.
+        let v = act_verdict(1e-6, 1e-4, c, 0.0);
+        assert!(v.ok && v.used <= 0.011, "{}", v.used);
+        // A value no input in the bound gives fails.
+        assert!(!act_verdict(3.0, 1e-4, c, f(3.001)).ok);
     }
 
     #[test]

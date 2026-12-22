@@ -47,6 +47,9 @@
 //! `vec4` (read), 3 work `float` (read-out), 4 parameters, 5 work `float`
 //! (read).
 
+/// Eight-row fused GDP experiment.
+#[path = "prefill_eight.rs"]
+pub mod eight;
 use crate::error::{Error, Result};
 use crate::kernelgen::{def, header};
 use crate::mathfn;
@@ -72,15 +75,6 @@ pub struct GdpSeqPlan {
     /// Load the inputs of the next row while the current one is computed
     /// (registers; only with `packed` and `unroll`).
     pub ahead: bool,
-    /// Required subgroup size of the sequential kernel (`0`: the driver's
-    /// choice; `32` or `64` through `VK_EXT_subgroup_size_control`, where
-    /// the device offers it). Changes no bit.
-    pub wave: u32,
-    /// The convolution already normalised and packed keys and query
-    /// ([`super::gdpconv::ConvKernel::Fused`] with the same lanes); the
-    /// preparation only computes the per-head scalars. Must be paired with
-    /// that convolution ([`super::gdpfuse::paired`]).
-    pub prepacked: bool,
 }
 
 impl GdpSeqPlan {
@@ -92,17 +86,7 @@ impl GdpSeqPlan {
         packed: true,
         unroll: true,
         ahead: false,
-        wave: 0,
-        prepacked: false,
     };
-
-    /// What the kernels of the plan need from the device: with two or four
-    /// lanes per state row the lanes combine their sums by quad operations
-    /// ([`crate::requires`]); the lane index comes from the subgroup
-    /// built-ins either way.
-    pub fn requires(&self) -> crate::requires::Requires {
-        lanes_requires(self.lanes)
-    }
 
     /// Lanes per workgroup.
     pub fn local_size(&self) -> u32 {
@@ -121,9 +105,7 @@ impl GdpSeqPlan {
             && (8..=64).contains(&self.local_size())
             && self.local_size().is_power_of_two()
             && shape.key_dim.is_multiple_of(4 * self.lanes)
-            && (!self.ahead || (self.packed && self.unroll))
-            && matches!(self.wave, 0 | 32 | 64)
-            && (!self.prepacked || self.packed);
+            && (!self.ahead || (self.packed && self.unroll));
         if ok {
             Ok(())
         } else {
@@ -137,18 +119,12 @@ impl GdpSeqPlan {
     /// Short name for kernel keys and reports.
     pub fn name(&self) -> String {
         format!(
-            "l{}-g{}{}{}{}{}{}",
+            "l{}-g{}{}{}{}",
             self.lanes,
             self.group_rows,
             if self.packed { "-pk" } else { "" },
             if self.unroll { "-u" } else { "" },
-            if self.ahead { "-a" } else { "" },
-            if self.wave > 0 {
-                format!("-w{}", self.wave)
-            } else {
-                String::new()
-            },
-            if self.prepacked { "-pp" } else { "" }
+            if self.ahead { "-a" } else { "" }
         )
     }
 
@@ -164,23 +140,9 @@ impl GdpSeqPlan {
                         packed,
                         unroll,
                         ahead: false,
-                        wave: 0,
-                        prepacked: false,
                     });
                 }
             }
-        }
-        // The plans that won on the device, with 32-lane waves.
-        for (group_rows, ahead) in [(8, true), (16, true), (8, false)] {
-            v.push(GdpSeqPlan {
-                lanes: 4,
-                group_rows,
-                packed: true,
-                unroll: true,
-                ahead,
-                wave: 32,
-                prepacked: false,
-            });
         }
         for (lanes, group_rows) in [(1, 32), (4, 8), (4, 16)] {
             v.push(GdpSeqPlan {
@@ -189,8 +151,6 @@ impl GdpSeqPlan {
                 packed: true,
                 unroll: true,
                 ahead: true,
-                wave: 0,
-                prepacked: false,
             });
         }
         v
@@ -224,21 +184,13 @@ impl GdpKernel {
 
     /// The kernel for a chunk of `rows` rows on the device `caps`:
     /// [`GdpKernel::Auto`] becomes the profile's plan or the default.
-    /// A plan whose needs the device does not meet ([`GdpSeqPlan::requires`])
-    /// becomes the per-head kernel (the same bits).
     pub fn resolve(self, caps: &crate::device::Capabilities, rows: u32) -> GdpKernel {
-        let k = match self {
+        match self {
             GdpKernel::Auto => GdpKernel::Seq(
                 profile(caps)
                     .and_then(|p| pick(p.state, rows))
                     .unwrap_or(GdpSeqPlan::DEFAULT),
             ),
-            k => k,
-        };
-        match k {
-            GdpKernel::Seq(plan) if plan.requires().unmet(&caps.limits()).is_some() => {
-                GdpKernel::Head
-            }
             k => k,
         }
     }
@@ -264,10 +216,13 @@ pub struct DeviceProfile {
 
 /// The device profiles.
 ///
-/// Radeon 8060S with RADV (chosen by measurement on the device, every plan
-/// bit-equal): the plans with four lanes per state row, prepared inputs and
-/// the next row's inputs loaded ahead; the convolution keeps the row kernel,
-/// no row-parallel plan was faster there.
+/// Radeon 8060S with RADV (measured on the device, every plan bit-equal):
+/// the per-head kernel takes 27-28 µs per row and layer, the plans with
+/// four lanes per state row, prepared inputs and the next row's inputs
+/// loaded ahead 1.6-2.0 µs (all stages; the state alone 0.9-1.1 µs). The
+/// convolution keeps the row kernel: at 4,096 rows it takes 0.84 µs per row
+/// and layer there, no row-parallel plan was faster (0.84-1.6 µs), both
+/// close to the bandwidth of the device.
 pub const PROFILES: &[DeviceProfile] = &[DeviceProfile {
     device: "8060s",
     driver: "radv",
@@ -284,8 +239,6 @@ pub const PLAN_L4_G8_AHEAD: GdpSeqPlan = GdpSeqPlan {
     packed: true,
     unroll: true,
     ahead: true,
-    wave: 0,
-    prepacked: false,
 };
 
 /// As [`PLAN_L4_G8_AHEAD`] with 16 state rows per workgroup.
@@ -329,9 +282,6 @@ pub struct GdpPackKey {
     pub shape: GdpShape,
     /// Lanes per state row of the sequential kernel (fixes the order).
     pub lanes: u32,
-    /// Only the per-head scalars (`gamma`, `sigmoid(beta)`, `silu(gate)`):
-    /// keys and query come normalised and packed from the convolution.
-    pub scalars: bool,
 }
 
 fn offsets(s: &mut String, shape: &GdpShape) {
@@ -354,19 +304,6 @@ fn hexdef(s: &mut String, name: &str, value: f32) {
         "#define {name} uintBitsToFloat(0x{:08x}u)",
         value.to_bits()
     );
-}
-
-/// What the kernels with `lanes` lanes per state row need.
-pub fn lanes_requires(lanes: u32) -> crate::requires::Requires {
-    use crate::requires::{Requires, ops};
-    Requires {
-        subgroup_ops: if lanes > 1 {
-            ops::BASIC | ops::QUAD
-        } else {
-            ops::BASIC
-        },
-        ..Requires::NONE
-    }
 }
 
 fn lane_defs(s: &mut String, key_dim: u32, lanes: u32) {
@@ -714,13 +651,8 @@ impl GdpPackKey {
     pub fn id(&self) -> String {
         let s = &self.shape;
         format!(
-            "pf-gdp-pack/h{}-k{}-v{}-j{}/l{}{}",
-            s.heads,
-            s.key_dim,
-            s.value_dim,
-            s.steps,
-            self.lanes,
-            if self.scalars { "-s" } else { "" }
+            "pf-gdp-pack/h{}-k{}-v{}-j{}/l{}",
+            s.heads, s.key_dim, s.value_dim, s.steps, self.lanes
         )
     }
 
@@ -738,8 +670,6 @@ impl GdpPackKey {
             packed: true,
             unroll: true,
             ahead: false,
-            wave: 0,
-            prepacked: false,
         }
         .check(&self.shape)?;
         if self.shape.steps > self.local_size() {
@@ -754,31 +684,10 @@ impl GdpPackKey {
             "M_INV_SQRT_DK",
             1.0 / (self.shape.key_dim as f32).sqrt(),
         );
-        def(&mut s, "SCALARS_ONLY", u32::from(self.scalars));
         s.push_str(&mathfn::glsl());
         s.push_str(PACK_BODY);
         Ok(s)
     }
-}
-
-/// The pipeline of the sequential kernel: with the plan's required
-/// subgroup size where the device offers it, otherwise the driver's choice
-/// (same bits either way).
-pub fn seq_pipeline(
-    gpu: &mut crate::device::Gpu,
-    kernels: &mut crate::kernels::Kernels,
-    key: &GdpSeqKey,
-) -> Result<crate::device::PipelineId> {
-    let wave = key.plan.wave;
-    if wave > 0
-        && gpu
-            .subgroup_size_range()
-            .is_some_and(|(lo, hi)| (lo..=hi).contains(&wave))
-    {
-        let spirv = kernels.compiler.spirv(&key.glsl()?)?;
-        return gpu.pipeline_with_subgroup_size(&key.id(), &spirv, wave);
-    }
-    super::ops::pipeline(gpu, kernels, &super::kern::PfKey::GdpSeq(*key))
 }
 
 /// Whether the device offers quad operations of the subgroup in compute
@@ -875,7 +784,6 @@ pub fn seq_pieces(
         PfKey::GdpPack(GdpPackKey {
             shape,
             lanes: plan.lanes,
-            scalars: plan.prepacked,
         })
     } else {
         PfKey::GdpPrep {
@@ -900,7 +808,7 @@ pub fn seq_pieces(
         Live::Rows,
     ));
     let key = GdpSeqKey { shape, plan };
-    let pipe = seq_pipeline(gpu, kernels, &key)?;
+    let pipe = pipeline(gpu, kernels, &PfKey::GdpSeq(key))?;
     let mut pc = [0u32; PC_WORDS];
     pc[1] = at.proj.0;
     pc[2] = at.proj.1;
@@ -1025,24 +933,6 @@ impl LayerCase {
             write: vec![],
         }
     }
-}
-
-/// `case` as the fused convolution leaves it: keys and query normalised and
-/// packed for `lanes` lanes per state row, the per-head scalars raw (for
-/// plans with [`GdpSeqPlan::prepacked`]).
-pub fn prepack_case(case: &LayerCase, lanes: u32) -> LayerCase {
-    let s = &case.shape;
-    let stride = LayerCase::proj_stride(s) as usize;
-    let pr = s.proj_rows() as usize;
-    let c = s.channels() as usize;
-    let p = case.params();
-    let mut out = case.clone();
-    for row in out.proj.chunks_mut(stride) {
-        let mut r = row[..pr].to_vec();
-        moe_twin::gdp_seq::pack_ref(s, lanes as usize, &p, &mut r);
-        row[..c].copy_from_slice(&r[..c]);
-    }
-    out
 }
 
 /// What [`run_layer`] returns.
@@ -1238,7 +1128,6 @@ impl LayerRig {
                     PfKey::GdpPack(GdpPackKey {
                         shape: s,
                         lanes: plan.lanes,
-                        scalars: plan.prepacked,
                     })
                 } else {
                     PfKey::GdpPrep {
@@ -1275,10 +1164,7 @@ impl LayerRig {
                 grid: row_grid,
             });
         }
-        let sp = match &state {
-            PfKey::GdpSeq(k) => seq_pipeline(gpu, kernels, k)?,
-            _ => pipeline(gpu, kernels, &state)?,
-        };
+        let sp = pipeline(gpu, kernels, &state)?;
         let mut b = side(b5);
         b[1] = self.pool.buffer;
         let seg = seg_rows.clamp(1, rows.max(1));
@@ -2015,7 +1901,6 @@ void main() {
     if (n >= LIVE) return;
     uint h = gl_WorkGroupID.x;
     uint yb = pc.p[1] + n * pc.p[2];
-#if SCALARS_ONLY == 0
     uint qb = yb + h * DK;
     uint kb = yb + OFF_K + h * NJ * DK;
     float keep[(NJ + 1u) * PL];
@@ -2061,7 +1946,6 @@ void main() {
             }
         }
     }
-#endif
     if (lane == 0u) {
         precise float da = F.f[yb + OFF_DECAY + h] + PF(pc.p[3] + NHEADS + h);
         precise float ga = PF(pc.p[3] + h) * det_softplus(da);
@@ -2102,34 +1986,11 @@ mod tests {
             }
             for lanes in [1, 2, 4] {
                 if shape.key_dim.is_multiple_of(4 * lanes) {
-                    for scalars in [false, true] {
-                        p.push(GdpPackKey {
-                            shape,
-                            lanes,
-                            scalars,
-                        });
-                    }
+                    p.push(GdpPackKey { shape, lanes });
                 }
             }
         }
         (s, p)
-    }
-
-    #[test]
-    fn every_plan_declares_what_its_sources_need() {
-        let (seq, pack) = keys();
-        for k in &seq {
-            let found = crate::requires::scan_glsl(&k.glsl().unwrap());
-            assert!(found.within(k.plan.requires()), "{}: {found:?}", k.id());
-        }
-        for k in &pack {
-            let found = crate::requires::scan_glsl(&k.glsl().unwrap());
-            assert!(
-                found.within(lanes_requires(k.lanes)),
-                "{}: {found:?}",
-                k.id()
-            );
-        }
     }
 
     #[test]
@@ -2166,8 +2027,6 @@ mod tests {
             packed: false,
             unroll: false,
             ahead: false,
-            wave: 0,
-            prepacked: false,
         };
         assert!(bad.check(&n).is_err());
         let (s, p) = keys();

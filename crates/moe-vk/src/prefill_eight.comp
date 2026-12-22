@@ -1,0 +1,136 @@
+// One workgroup owns a head including its convolution history. As for
+// GdpSeq, except p12 = tap base and p13 = window offset in a slot.
+layout(std430,binding=1) buffer State { float s[]; } S;
+layout(std430,binding=2) readonly buffer Raw { float x[]; } X;
+layout(std430,binding=3) writeonly buffer Out { float y[]; } Y;
+layout(std430,binding=4) readonly buffer Params4 { uint p[]; } P;
+#define PF(i) uintBitsToFloat(P.p[i])
+shared float tile[8][768]; // three keys, query, three values, gate
+shared float red[8][256]; // norm scratch, then decay/beta, then RMS scratch
+
+vec3 history(uint src,uint c) {
+    uint b=src+pc.p[13]+3u*c;
+    return vec3(S.s[b],S.s[b+1u],S.s[b+2u]);
+}
+void save(uint dst,uint c,vec3 z) {
+    uint b=dst+pc.p[13]+3u*c;
+    if(b+2u<S.s.length()){ S.s[b]=z.x; S.s[b+1u]=z.y; S.s[b+2u]=z.z; }
+}
+vec4 taps(uint c) {
+    uint b=pc.p[12]+4u*c;
+    return vec4(PF(b),PF(b+1u),PF(b+2u),PF(b+3u));
+}
+float convolve(inout vec3 z,vec4 w,float raw) {
+    precise vec4 p=vec4(z,raw)*w;
+    precise float v=((0.0+p.x)+p.y)+p.z;
+    precise float a=v+p.w;
+    z=vec3(z.yz,raw);
+    return det_silu(a);
+}
+void reduce64(uint id,uint count) {
+    barrier();
+    for(uint d=32u;d>0u;d>>=1u){
+        if((id&63u)<d) for(uint i=0u;i<count;i++) red[i][id]+=red[i][id+d];
+        barrier();
+    }
+}
+void main(){
+    uint h=FIRST+gl_WorkGroupID.y+pc.p[15];
+    if(h>=NHEADS) return;
+    uint id=gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
+    uint lane=id&63u, j=id>>6u, r=id>>2u, l=id&3u;
+    uint first=pc.p[10],end=first+pc.p[11];
+    uint src=first==0u?pc.p[4]:pc.p[8];
+    uint zo=pc.p[5]+(h*DV+r)*DK+l;
+    uint a=(j<3u?OFF_K+(3u*h+j)*DK:h*DK)+lane;
+    uint b=OFF_V+h*192u+min(id,191u);
+    uint c=id<192u?b:OFF_GATE+h*DV+lane;
+    vec3 u=history(src,a),v=history(src,a+64u),w=id<192u?history(src,b):vec3(0.0);
+    vec4 ta=taps(a),tb=taps(a+64u),tc=taps(b);
+    uint snaps=P.p[pc.p[9]];
+    float z[32];
+    [[unroll]] for(uint k=0u;k<32u;k++) z[k]=S.s[src+zo+4u*k];
+    // Keep eight rows in flight. Constant indices let the driver scalarize
+    // the queue and the 32 values of this lane's state row.
+    vec3 ahead[8];
+    [[unroll]] for(uint i=0u;i<8u;i++){
+        uint start=pc.p[1]+min(first+i,end-1u)*pc.p[2];
+        ahead[i]=vec3(X.x[start+a],X.x[start+a+64u],X.x[start+c]);
+    }
+    for(uint base=first;base<end;base+=8u){
+        uint count=min(8u,end-base);
+        for(uint i=0u;i<count;i++){
+            uint n=base+i;
+            uint next=pc.p[1]+min(n+8u,end-1u)*pc.p[2];
+            vec3 raw=ahead[0];
+            [[unroll]] for(uint m=0u;m<7u;m++)ahead[m]=ahead[m+1u];
+            ahead[7]=vec3(X.x[next+a],X.x[next+a+64u],X.x[next+c]);
+            float p=convolve(u,ta,raw.x),q=convolve(v,tb,raw.y);
+            tile[i][j*128u+lane]=p;
+            tile[i][j*128u+lane+64u]=q;
+            tile[i][512u+id]=id<192u?convolve(w,tc,raw.z):det_silu(raw.z);
+            precise float sq=(0.0+p*p)+q*q;
+            red[i][id]=sq;
+            for(uint t=0u;t<snaps;t++) if(P.p[pc.p[9]+1u+2u*t]==n){
+                uint dst=P.p[pc.p[9]+2u+2u*t];
+                save(dst,a,u);save(dst,a+64u,v);if(id<192u)save(dst,b,w);
+            }
+        }
+        reduce64(id,count);
+        for(uint i=0u;i<count;i++){
+            precise float norm=red[i][j*64u]+M_KEY_EPS;
+            precise float scale=det_rsqrt(norm)*(j==3u?M_INV_SQRT_DK:1.0);
+            precise float p=tile[i][j*128u+lane]*scale;
+            precise float q=tile[i][j*128u+lane+64u]*scale;
+            tile[i][j*128u+lane]=p;
+            tile[i][j*128u+lane+64u]=q;
+        }
+        barrier();
+        if(id<count*4u){
+            uint i=id>>2u, y=pc.p[1]+(base+i)*pc.p[2];
+            if(l==3u){
+                precise float da=X.x[y+OFF_DECAY+h]+PF(pc.p[3]+NHEADS+h);
+                precise float ga=PF(pc.p[3]+h)*det_softplus(da);
+                red[i][3]=det_exp(ga);
+            }else red[i][l]=det_sigmoid(X.x[y+OFF_BETA+3u*h+l]);
+        }
+        barrier();
+        for(uint i=0u;i<count;i++){
+            [[unroll]] for(uint k=0u;k<32u;k++){precise float m=z[k]*red[i][3];z[k]=m;}
+            for(uint t=0u;t<4u;t++){
+                precise float acc=0.0;
+                [[unroll]] for(uint k=0u;k<32u;k++) acc+=z[k]*tile[i][128u*t+4u*k+l];
+                precise float pair=acc+subgroupQuadSwapHorizontal(acc);
+                precise float dt=pair+subgroupQuadSwapVertical(pair);
+                if(t<3u){
+                    precise float cf=red[i][t]*(tile[i][512u+64u*t+r]-dt);
+                    [[unroll]] for(uint k=0u;k<32u;k++){
+                        precise float m=z[k]+cf*tile[i][128u*t+4u*k+l];z[k]=m;
+                    }
+                }else if(l==0u){
+                    precise float g=dt*tile[i][704u+r];tile[i][704u+r]=g;
+                }
+            }
+            for(uint t=0u;t<snaps;t++) if(P.p[pc.p[9]+1u+2u*t]==base+i){
+                uint dst=P.p[pc.p[9]+2u+2u*t]+zo;
+                if(dst+124u<S.s.length())[[unroll]] for(uint k=0u;k<32u;k++)S.s[dst+4u*k]=z[k];
+            }
+        }
+        barrier();
+        for(uint i=j;i<8u;i+=4u){
+            float g=i<count?tile[i][704u+lane]:0.0;
+            precise float sq=g*g;red[i>>2u][id]=sq;
+        }
+        reduce64(id,(count+3u)/4u);
+        for(uint i=j;i<count;i+=4u){
+            precise float ms=red[i>>2u][j*64u]*(1.0/64.0)+M_EPS;
+            precise float outv=(tile[i][704u+lane]*det_rsqrt(ms))*PF(pc.p[3]+2u*NHEADS+h*DV+lane);
+            uint o=pc.p[6]+(base+i)*pc.p[7]+h*DV+lane;
+            if(o<Y.y.length())Y.y[o]=outv;
+        }
+        barrier();
+    }
+    save(pc.p[8],a,u);save(pc.p[8],a+64u,v);if(id<192u)save(pc.p[8],b,w);
+    uint dst=pc.p[8]+zo;
+    if(dst+124u<S.s.length())[[unroll]] for(uint k=0u;k<32u;k++)S.s[dst+4u*k]=z[k];
+}

@@ -58,12 +58,6 @@ pub const MAX_SNAPSHOTS: u32 = 16;
 /// How a [`Prefill`] is set up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrefillOptions {
-    /// Attention kernels of the prefill path: the weighted sums with every
-    /// key read once per lane (`kloop`) and the selection of the best
-    /// positions by subgroup scans ([`crate::pvariant::attn`]); the same
-    /// operations in the same order, so the same bits. `false`: the kernels
-    /// of [`PfAttnKey`].
-    pub attn_fast: bool,
     /// Largest number of rows of a chunk.
     pub max_rows: u32,
     /// Largest context of a conversation (the mirror and the score rows).
@@ -138,12 +132,46 @@ pub struct PrefillOptions {
     /// products of the first chunk for the check against the bound
     /// ([`super::f16::check`]); `None`: no copies.
     pub audit: Option<super::f16::check::AuditPlan>,
+    /// Attention over the selected records with its work groups started per
+    /// tile of this many consecutive rows (the same bits); 0 or 1: row by
+    /// row.
+    pub attn_tile_rows: u32,
+    /// Attention over the selected records for tiles of consecutive rows
+    /// over the union of their selections ([`super::f16::attn`]); its two
+    /// products are of the class `DeviceF16` whatever `rounding` says.
+    /// `None`: row by row.
+    pub attn_union: Option<super::f16::attn::UnionOptions>,
+    /// With the class `DeviceF16`: the grouped expert down-projection only
+    /// over the hidden columns that are not zero in a route tile
+    /// ([`super::f16::sparse`]; the same exact values, checked against the
+    /// bound over those columns).
+    pub expert_listed: bool,
+    /// With the class `DeviceF16`: route tiles of this many rows for the
+    /// grouped expert kernels (32, 64, 96, 128; 0: chosen by chunk size).
+    pub expert_tile_rows: u32,
+    /// With the class `DeviceF16`: the grouped expert kernels leave out the
+    /// token fragments (16 rows) of a route tile that hold no route row
+    /// ([`super::f16::sparse::skip_empty_units`]); the same values.
+    pub expert_units: bool,
+    /// Keep a bounded cache of identical full-chunk recordings.
+    pub reuse_full: bool,
+    pub pair: Option<super::f16::pair::Choice>,
+    pub pdense: Option<&'static str>,
+    pub pdense_pair: bool,
+    /// Use backend-owned FP16 strips for all trunk matrices.
+    pub pdense_resident: bool,
+    pub pdense_next: bool,
+    pub pgdp8: bool,
+    pub pstream: bool,
+    pub pmix: bool,
+    pub ppair: bool,
+    /// Keep only the final hidden row when a committed prompt needs no other outputs.
+    pub last_only: bool,
 }
 
 impl Default for PrefillOptions {
     fn default() -> Self {
         PrefillOptions {
-            attn_fast: true,
             max_rows: 2048,
             max_context: 8192,
             query_batch: 256,
@@ -175,6 +203,22 @@ impl Default for PrefillOptions {
             expert_kernels: kern2::ExpertKernels::Searched,
             rounding: super::f16::PrefillRounding::Exact,
             audit: None,
+            attn_tile_rows: 0,
+            attn_union: None,
+            expert_listed: false,
+            expert_tile_rows: 0,
+            expert_units: false,
+            reuse_full: false,
+            pair: None,
+            pdense: None,
+            pdense_pair: false,
+            pdense_resident: false,
+            pdense_next: false,
+            pgdp8: false,
+            pstream: false,
+            pmix: false,
+            ppair: false,
+            last_only: false,
             expert_slice: None,
         }
     }
@@ -470,6 +514,8 @@ struct MoeBases {
 /// What a chunk did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChunkReport {
+    /// Number of exact recording matches in the chunk.
+    pub reused: u32,
     /// Rows of the chunk.
     pub rows: u32,
     /// Position of its first row.
@@ -538,6 +584,7 @@ impl ChunkReport {
 /// The prefill path of one model: buffers, parameters and kernels.
 #[derive(Debug)]
 pub struct Prefill {
+    pub(crate) cache: super::plan::reuse::Cache,
     opts: PrefillOptions,
     regions: PfRegions,
     aw: AwRegions,
@@ -573,7 +620,23 @@ pub struct Prefill {
     /// Copies for the check of the class `DeviceF16`.
     audit: Option<super::f16::check::Audit>,
     /// FP16 weight scratch of the class `DeviceF16`.
+    pub(crate) resident: Option<super::f16::resident::Cache>,
     f16_scratch: Option<BufferId>,
+    /// FP16 activation scratch of the class `DeviceF16` (bytes).
+    f16_xscratch: Option<(BufferId, u64)>,
+    /// The lists of non-zero hidden columns per route tile.
+    f16_lists: Option<BufferId>,
+    pair: Option<bool>,
+    /// The last pass of the union attention that was planned: position of
+    /// the chunk's first row, first row and rows of the pass, word offset
+    /// of its selections (for the check after a run).
+    union_last: std::sync::Mutex<Option<(u32, u32, u32, u32)>>,
+    /// Layout, work buffers and product kernels of the union attention.
+    union: Option<(
+        super::f16::attn::UnionKey,
+        super::f16::attn::UnionBufs,
+        super::f16::attn::Products,
+    )>,
 }
 
 fn region_err(what: &str) -> Error {
@@ -594,6 +657,18 @@ impl Prefill {
         if rows == 0 || opts.query_batch == 0 || opts.max_context < rows {
             return Err(region_err("rows, query batch and context must be positive"));
         }
+        let pair = opts.pair.map(super::f16::pair::Choice::packed);
+        if let Some(packed) = pair {
+            if opts.rounding != super::f16::PrefillRounding::DeviceF16
+                || !(64..=8192).contains(&rows)
+            {
+                return Err(region_err(
+                    "expert pair requires device-f16 and 64..8192 row capacity",
+                ));
+            }
+            opts.expert_listed = false;
+            opts.expert_tile_rows = if packed { 128 } else { 96 };
+        }
         opts.dense.check()?;
         if opts.expert_kernels == kern2::ExpertKernels::Searched
             && let Some((u, d)) = kern2::fit(
@@ -612,10 +687,13 @@ impl Prefill {
             (opts.down_tm, opts.down_tqt, opts.down_tnt) = (d.tm, d.tqt, d.tnt);
         }
         if opts.rounding == super::f16::PrefillRounding::DeviceF16 {
-            // The route tiles of the class' expert kernel for this chunk size.
-            opts.expert.tn = super::f16::expert_for_rows(rows).tn();
+            // The route tiles of the class' expert kernel for this chunk size
+            // (the F32 expert kernels are not built in this class).
+            opts.expert.tn =
+                super::f16::expert_choice(rows, opts.expert_listed, opts.expert_tile_rows).tn();
+        } else {
+            opts.expert.check()?;
         }
-        opts.expert.check()?;
         // One slice as wide as the experts is the standard order.
         opts.expert_slice = opts.expert_slice.filter(|s| *s < model.moe.hidden);
         let generation = kern2::ExpertGeneration {
@@ -631,7 +709,13 @@ impl Prefill {
                     gpu.caps().max_shared_memory_size,
                 )
                 .is_some();
-            if !fits || opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+            let grouped =
+                super::f16::record::accepts(&model.moe.experts_shape(), generation.layout)
+                    && generation.slice == Some(128)
+                    && !opts.expert_listed
+                    && !opts.expert_units
+                    && (opts.pair.is_some() || rows == 2048);
+            if !fits || (opts.rounding == super::f16::PrefillRounding::DeviceF16 && !grouped) {
                 return Err(region_err(&format!(
                     "expert layout {} with slices {:?}: only the searched F32 expert kernels read it",
                     generation.layout.name(),
@@ -694,13 +778,14 @@ impl Prefill {
             .iter()
             .filter(|b| matches!(b.ffn, Some((_, DeviceFfn::Moe { .. }))))
             .count() as u64;
+        let flag = u64::from(pair.is_some()) * 4;
         let sizes = [
             regions.words * 4,
             aw.words.max(4) * 4,
             mirror_words.max(4) * 4,
             (u64::from(qb) * ctx).max(4) * 4,
-            (pairs * u64::from(es.hidden)).max(4) * 4,
-            (pairs * u64::from(es.latent)).max(4) * 4,
+            (pairs * u64::from(es.hidden)).max(4) * 4 + flag,
+            (pairs * u64::from(es.latent)).max(4) * 4 + flag,
             u64::from(route.words()) * 4,
             (moe_layers.max(1) * 4) * 4,
         ];
@@ -835,6 +920,53 @@ impl Prefill {
             } else {
                 None
             };
+            let f16_xscratch = if opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+                let bytes = u64::from(rows) * super::f16::X_SCRATCH_BYTES_PER_ROW;
+                Some((make(gpu, &mut made, bytes)?, bytes))
+            } else {
+                None
+            };
+            let f16_lists =
+                if opts.expert_listed && opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+                    let bytes = u64::from(route.max_tiles())
+                        * u64::from(super::f16::sparse::list_words(&es))
+                        * 4;
+                    if bytes > limit {
+                        return Err(region_err(
+                            "the lists of the expert columns exceed a buffer",
+                        ));
+                    }
+                    Some(make(gpu, &mut made, bytes)?)
+                } else {
+                    None
+                };
+            // The union attention: an explicit choice, so a device that
+            // does not meet its requirements is an error.
+            let union = match opts.attn_union {
+                Some(u) => {
+                    let key = super::f16::attn::UnionKey {
+                        shape: a,
+                        tile: u.tile,
+                        batch: u.batch.min(qb),
+                        context: opts.max_context,
+                    };
+                    key.check()?;
+                    if matches!(
+                        u.products,
+                        super::f16::attn::Products::Coop(_) | super::f16::attn::Products::Packed(_)
+                    ) && opts.rounding != super::f16::PrefillRounding::DeviceF16
+                    {
+                        return Err(region_err(
+                            "the union attention on the matrix instructions belongs to the rounding class device-f16",
+                        ));
+                    }
+                    key.supported(gpu, &u.products).map_err(Error::Missing)?;
+                    let bufs = super::f16::attn::UnionBufs::new_for(gpu, &key, &u.products)?;
+                    made.extend([bufs.tab, bufs.wh, bufs.xh, bufs.lg]);
+                    Some((key, bufs, u.products))
+                }
+                None => None,
+            };
             let capture = if opts.capture_streams {
                 let words = u64::from(regions.streams.1) * r * captures.len() as u64;
                 Some(make(gpu, &mut made, words.max(4) * 4)?)
@@ -842,6 +974,7 @@ impl Prefill {
                 None
             };
             Ok(Prefill {
+                cache: Default::default(),
                 opts: opts.clone(),
                 regions,
                 aw,
@@ -866,12 +999,18 @@ impl Prefill {
                 route_shape: (es.latent, es.hidden),
                 history: std::sync::Mutex::new(adapt::History::default()),
                 start_cost: opts.cost,
+                resident: None,
                 f16_scratch,
+                f16_xscratch,
+                f16_lists,
+                pair,
+                union_last: std::sync::Mutex::new(None),
+                union,
+                // Copies for `--prefill-check`: the products of the class
+                // device-f16 and, in every class, the attention selections.
                 audit: match opts.audit {
-                    Some(p) if opts.rounding == super::f16::PrefillRounding::DeviceF16 => {
-                        Some(super::f16::check::Audit::new(gpu, p)?)
-                    }
-                    _ => None,
+                    Some(p) => Some(super::f16::check::Audit::new(gpu, p)?),
+                    None => None,
                 },
             })
         })();
@@ -913,6 +1052,7 @@ impl Prefill {
 
     /// Releases every buffer.
     pub fn free(self, gpu: &mut Gpu) {
+        self.cache.clear(gpu);
         for b in [
             self.work,
             self.awb,
@@ -927,8 +1067,13 @@ impl Prefill {
         .into_iter()
         .chain(self.capture)
         .chain(self.f16_scratch)
+        .chain(self.f16_xscratch.map(|x| x.0))
+        .chain(self.f16_lists)
         {
             gpu.destroy_buffer(b);
+        }
+        if let Some((_, bufs, _)) = &self.union {
+            bufs.free(gpu);
         }
         if let Some(a) = &self.audit {
             a.free(gpu);
@@ -938,12 +1083,103 @@ impl Prefill {
     /// The check of the class `DeviceF16` over the copied products
     /// (`None` without copies).
     pub fn audit_report(&self, gpu: &Gpu) -> Result<Option<serde_json::Value>> {
-        self.audit.as_ref().map(|a| a.check(gpu)).transpose()
+        let Some(a) = &self.audit else {
+            return Ok(None);
+        };
+        let mut v = a.check(gpu)?;
+        if let Some(u) = self.union_check(gpu)? {
+            if u["ok"] == json!(false) {
+                v["ok"] = json!(false);
+            }
+            v["attention_union"] = u;
+        }
+        Ok(Some(v))
+    }
+
+    /// The check of the union attention on what its last pass left on the
+    /// device (the last attention layer of the last chunk): the exact
+    /// stages against the twin, sampled outputs of both products against
+    /// the bound, all from the device's own records, queries and
+    /// selections. `None` without the union attention or before a run.
+    fn union_check(&self, gpu: &Gpu) -> Result<Option<Value>> {
+        let last = *self.union_last.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some((key, bufs, products)), Some((base, q0, nq, sel))) = (&self.union, last) else {
+            return Ok(None);
+        };
+        let s = key.shape;
+        let (ah, da, topk) = (s.heads, s.head_dim, s.topk);
+        let qkvs = (ah + 2) * da;
+        let ctx = base + q0 + nq;
+        let kv_off = self.opts.max_context * s.idx_dim;
+        let records = gpu.read_f32(self.mirror, u64::from(kv_off), (ctx * 2 * da) as usize)?;
+        let proj = gpu.read_f32(
+            self.awb,
+            u64::from(self.aw.qkv) + u64::from(q0) * u64::from(qkvs),
+            (nq * qkvs) as usize,
+        )?;
+        let mut sels = Vec::with_capacity(nq as usize);
+        for u in 0..nq {
+            let cnt = base + q0 + u + 1;
+            sels.push(if cnt > topk {
+                gpu.read_u32(
+                    self.awb,
+                    u64::from(sel) + u64::from(u) * u64::from(topk),
+                    topk as usize,
+                )?
+            } else {
+                (0..cnt).collect()
+            });
+        }
+        let c = super::f16::attn::check_sums(
+            gpu, key, bufs, products, &records, &proj, &sels, nq, false,
+        )?;
+        let mixed = gpu.read_f32(
+            self.awb,
+            u64::from(self.aw.mixed) + u64::from(q0) * u64::from(ah * da),
+            (nq * ah * da) as usize,
+        )?;
+        let mut exact = c.exact;
+        exact.insert(
+            "wrong_divisions".into(),
+            json!(super::f16::attn::check_division(
+                gpu, key, bufs, &mixed, nq
+            )?),
+        );
+        let exact_ok = exact.values().all(|v| v.as_u64() == Some(0));
+        let bound = c.bound.report();
+        let ok = exact_ok && bound["ok"] == json!(true);
+        Ok(Some(json!({
+            "pass": {"first_row_position": base + q0, "rows": nq, "tile_rows": key.tile},
+            "products": products.name(),
+            "exact_stages": exact,
+            "exact_stages_ok": exact_ok,
+            "bound": bound,
+            "union_per_topk": c.union_total as f64 / f64::from(c.tiles.max(1)) / f64::from(topk),
+            "ok": ok,
+        })))
+    }
+
+    /// The attention selections the path copied for its check (empty
+    /// without copies).
+    pub fn audit_selections(&self, gpu: &Gpu) -> Result<Vec<super::f16::check::SelectionCopy>> {
+        match &self.audit {
+            Some(a) => a.selection_copies(gpu),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn audit_dense(&self, _gpu: &mut Gpu, cx: &Cx<'_>, spec: &ProdSpec) -> Result<Vec<Piece>> {
         match &self.audit {
-            Some(a) => a.dense(cx.arena, &self.opts.cost, spec),
+            Some(a) => a.dense(
+                cx.arena,
+                &self.opts.cost,
+                spec,
+                self.opts.pdense_pair
+                    && matches!(
+                        super::f16::label_stem(&spec.label).as_str(),
+                        "w2" | "shared w2"
+                    ),
+            ),
             None => Ok(Vec::new()),
         }
     }
@@ -1169,7 +1405,10 @@ impl Prefill {
                 params: self.params,
                 max_rows: self.opts.max_rows,
             };
+            let resident = self.resident.as_ref().and_then(|c| c.get(matrix.placement));
             let mut out = super::f16::prod_pieces(
+                resident,
+                self.opts.pdense,
                 gpu,
                 kernels,
                 cx.arena,
@@ -1177,7 +1416,28 @@ impl Prefill {
                 &spec,
                 self.f16_scratch
                     .map(|b| (b, super::f16::DENSE_SCRATCH_BYTES)),
+                self.f16_xscratch,
             )?;
+            if self.opts.pdense_pair {
+                // Preserve the F32 audit before writing the actual packed activation.
+                let shadow = self.audit.is_some()
+                    && matches!(
+                        super::f16::label_stem(&spec.label).as_str(),
+                        "w1" | "shared w1"
+                    );
+                let original = if shadow { out.last().cloned() } else { None };
+                super::f16::pdense::pair(gpu, kernels, &spec, &mut out, resident.is_some())?;
+                if let Some(original) = original {
+                    let mut packed = out.pop().expect("validated packed product");
+                    if let Stage::Work(w) = &mut packed.stage {
+                        w.barrier_before = true;
+                    }
+                    out.push(original);
+                    out.extend(self.audit_dense(gpu, cx, &spec)?);
+                    out.push(packed);
+                    return Ok(out);
+                }
+            }
             out.extend(self.audit_dense(gpu, cx, &spec)?);
             return Ok(out);
         }
@@ -1400,22 +1660,10 @@ impl Prefill {
             };
             let planned = plan(&groups, rows, budget, o.cost.seconds_per_dispatch)?;
             report.longest_estimate_s = planned.iter().map(|p| p.est_s).fold(0.0, f64::max);
-            report.estimates = planned.iter().map(|p| p.est_s).collect();
-            report.labels = planned
-                .iter()
-                .map(|p| {
-                    let n = p
-                        .stages
-                        .iter()
-                        .filter(|s| matches!(s, Stage::Work(_) | Stage::Indirect { .. }))
-                        .count();
-                    (p.label.clone(), n)
-                })
-                .collect();
-            let (planned, pending) = self.first_window(gpu, planned);
+            let (planned, pending) = self.first_window(gpu, planned)?;
             report.estimates = planned.iter().chain(&pending).map(|p| p.est_s).collect();
             report.labels = adapt::labels(planned.iter().chain(&pending));
-            let rec = Recorded::record(gpu, planned, o.cost.seconds_per_dispatch)?;
+            let rec = self.record_window(gpu, planned, rows, &mut report.reused)?;
             report.prepare_s = t0.elapsed().as_secs_f64();
             report.run.record_s = rec.record_s;
             Ok(ChunkRun {
@@ -1469,7 +1717,11 @@ impl Prefill {
             ..
         } = run;
         let all = next >= rec.len() && pending.is_empty();
-        rec.free(gpu);
+        if all {
+            self.recycle_window(gpu, rec, report.rows);
+        } else {
+            rec.free(gpu);
+        }
         if !all {
             return Err(region_err(
                 "a chunk was finished before all its submissions ran",
@@ -1478,6 +1730,13 @@ impl Prefill {
         report.run.longest_s = report.run.seconds.iter().copied().fold(0.0, f64::max);
         report.run.interruptions = report.run.submissions.saturating_sub(1);
         let es = model.moe.experts_shape();
+        if self.pair.is_some() {
+            for b in [self.eh, self.ez] {
+                if gpu.read_u32(b, gpu.buffer_bytes(b)? / 4 - 1, 1)?[0] != 0 {
+                    return Err(region_err("invalid expert tile"));
+                }
+            }
+        }
         if !self.moe.is_empty() {
             let st = gpu.read_u32(self.stats, 0, self.moe.len() * 4)?;
             for q in st.chunks(4) {
@@ -1867,7 +2126,97 @@ impl Prefill {
             strict: o.strict,
         };
         let kv_off = o.max_context * a.idx_dim;
-        for step in &self.steps {
+        let pair_read = self.capture.is_none() && d == 3072 && ns == 3 && o.ppair;
+        let mix_norm = self.capture.is_none() && o.strict && o.pmix;
+        let fuse_stream = self.capture.is_none() && d == 3072 && ns == 3 && o.pstream;
+        let next_up = fuse_stream && o.pdense_next && self.audit.is_none();
+        // A pending write must update the streams before either consumer reads.
+        // The router and mixer must agree on who owns the second read.
+        let pending_at = |index: usize| {
+            next_up
+                && matches!(
+                    index.checked_sub(1).and_then(|j| self.steps.get(j)),
+                    Some(Step::MoePost { .. })
+                )
+        };
+        let paired_at = |index: usize| {
+            pair_read
+                && !pending_at(index)
+                && matches!(self.steps.get(index), Some(Step::MoePre { .. }))
+                && matches!(
+                    self.steps.get(index + 1),
+                    Some(Step::Gdp { .. } | Step::Attn { .. })
+                )
+        };
+        for (i, step) in self.steps.iter().enumerate() {
+            // Exactly the first trunk read following an eligible up projection.
+            let after_up = |gpu: &mut Gpu, kernels: &mut Kernels, dest, read, label: &str| {
+                if next_up
+                    && let Some(Step::MoePost { moe, .. }) =
+                        i.checked_sub(1).and_then(|j| self.steps.get(j))
+                {
+                    return super::gdpseq::eight::stream::piece(
+                        gpu,
+                        kernels,
+                        label,
+                        eps,
+                        work_,
+                        self.params,
+                        r.streams,
+                        dest,
+                        r.update,
+                        read,
+                        self.moe[*moe].write,
+                        o.max_rows,
+                        &o.cost,
+                        Some(r.shared),
+                        true,
+                    );
+                }
+                self.read_piece(gpu, kernels, d, ns, eps, r.streams, dest, read, label)
+            };
+            let mixer_tail = || {
+                fuse_stream
+                    && matches!(
+                        self.steps.get(i + 1),
+                        Some(Step::Dense { .. } | Step::MoePost { .. })
+                    )
+            };
+            let ff_read = |gpu: &mut Gpu, kernels: &mut Kernels, read: u32, label: &str| {
+                if fuse_stream
+                    && let Some(Step::Gdp { write, .. } | Step::Attn { write, .. }) =
+                        i.checked_sub(1).and_then(|j| self.steps.get(j))
+                {
+                    return super::gdpseq::eight::stream::piece(
+                        gpu,
+                        kernels,
+                        label,
+                        eps,
+                        work_,
+                        self.params,
+                        r.streams,
+                        r.read,
+                        r.update,
+                        read,
+                        *write,
+                        o.max_rows,
+                        &o.cost,
+                        None,
+                        false,
+                    );
+                }
+                self.read_piece(
+                    gpu,
+                    kernels,
+                    d,
+                    ns,
+                    eps,
+                    r.streams,
+                    r.read,
+                    read,
+                    &format!("{label} read"),
+                )
+            };
             let mut pieces: Vec<Piece> = Vec::new();
             let label;
             match step {
@@ -1914,17 +2263,60 @@ impl Prefill {
                     label = format!("layers.{q} router");
                     let mb = self.moe[*moe];
                     let ms = &model.moe;
-                    pieces.push(self.read_piece(
-                        gpu,
-                        kernels,
-                        d,
-                        ns,
-                        eps,
-                        r.streams,
-                        r.z,
-                        mb.shortcut,
-                        &format!("{label} shortcut read"),
-                    )?);
+                    // The router uses z, not read. No stream changes until the mixer.
+                    if paired_at(i)
+                        && let Some(Step::Gdp { read, .. } | Step::Attn { read, .. }) =
+                            self.steps.get(i + 1)
+                    {
+                        let pipe = crate::trunk::pipeline(
+                            gpu,
+                            kernels,
+                            &TrunkKey::ReadPair {
+                                d,
+                                streams: ns,
+                                eps_bits: eps.to_bits(),
+                            },
+                        )?;
+                        let pc = [
+                            0,
+                            r.streams.0,
+                            r.streams.1,
+                            r.z.0,
+                            r.z.1,
+                            mb.shortcut,
+                            r.read.0,
+                            r.read.1,
+                            *read,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ];
+                        pieces.push(Piece::plain(
+                            work(
+                                format!("{label} paired read"),
+                                pipe,
+                                [self.params, work_, work_, self.params, self.params],
+                                pc,
+                                1,
+                                o.max_rows,
+                                o.cost.bytes(f64::from((ns + 4) * d) * 4.),
+                                true,
+                            ),
+                            Live::Rows,
+                        ));
+                    } else {
+                        pieces.push(after_up(
+                            gpu,
+                            kernels,
+                            r.z,
+                            mb.shortcut,
+                            &format!("{label} shortcut read"),
+                        )?);
+                    }
                     pieces.extend(self.prod(
                         gpu,
                         kernels,
@@ -1988,15 +2380,34 @@ impl Prefill {
                         Live::Rows,
                     ));
                     let f16 = o.rounding == super::f16::PrefillRounding::DeviceF16;
-                    let up_x = if f16 {
+                    let up_x = if self.pair.is_some() {
                         ms.hidden
-                            .div_ceil(super::f16::expert_for_rows(o.max_rows).tm())
+                            / super::f16::pair::up_tm(
+                                self.opts.pair == Some(super::f16::pair::Choice::H128x),
+                            )
+                    } else if f16 {
+                        ms.hidden.div_ceil(
+                            super::f16::expert_choice(
+                                o.max_rows,
+                                o.expert_listed,
+                                o.expert_tile_rows,
+                            )
+                            .tm(),
+                        )
                     } else {
                         ms.hidden.div_ceil(o.expert.tm)
                     };
-                    let down_x = if f16 {
-                        ms.latent
-                            .div_ceil(super::f16::expert_for_rows(o.max_rows).tm())
+                    let down_x = if self.pair.is_some() {
+                        ms.latent / super::f16::pair::TM
+                    } else if f16 {
+                        ms.latent.div_ceil(
+                            super::f16::expert_choice(
+                                o.max_rows,
+                                o.expert_listed,
+                                o.expert_tile_rows,
+                            )
+                            .tm(),
+                        )
                     } else {
                         ms.latent.div_ceil(self.down_key(ms.experts_shape())?.tm)
                     };
@@ -2081,17 +2492,15 @@ impl Prefill {
                     label = format!("layers.{pos}");
                     let g = model.gdp;
                     let pool = state.pool;
-                    pieces.push(self.read_piece(
-                        gpu,
-                        kernels,
-                        d,
-                        ns,
-                        eps,
-                        r.streams,
-                        r.read,
-                        *read,
-                        &format!("{label} read"),
-                    )?);
+                    if !i.checked_sub(1).is_some_and(paired_at) {
+                        pieces.push(after_up(
+                            gpu,
+                            kernels,
+                            r.read,
+                            *read,
+                            &format!("{label} read"),
+                        )?);
+                    }
                     pieces.extend(self.prod(
                         gpu,
                         kernels,
@@ -2129,9 +2538,12 @@ impl Prefill {
                         edge,
                         rows,
                     };
-                    pieces.extend(super::gdpconv::conv_pieces(
-                        gpu, kernels, &label, g, o.gdp_conv, &cat, &o.cost,
-                    )?);
+                    let eight = o.pgdp8;
+                    if !eight {
+                        pieces.extend(super::gdpconv::conv_pieces(
+                            gpu, kernels, &label, g, o.gdp_conv, &cat, &o.cost,
+                        )?);
+                    }
                     let seq_plan = match o.gdp_kernel.resolve(gpu.caps(), rows) {
                         GdpKernel::Seq(p) => Some(super::gdpseq::usable(p, &g)),
                         GdpKernel::Head | GdpKernel::Auto => None,
@@ -2143,7 +2555,20 @@ impl Prefill {
                         }
                         _ => None,
                     };
-                    if let Some(plan) = seq_plan {
+                    if eight {
+                        pieces.push(super::gdpseq::eight::piece(
+                            gpu,
+                            kernels,
+                            &label,
+                            g,
+                            eps,
+                            &cat,
+                            *sbase,
+                            pool.z_offset(*layer),
+                            r.gated,
+                            &o.cost,
+                        )?);
+                    } else if let Some(plan) = seq_plan {
                         let at = super::gdpseq::SeqStages {
                             pool: pool.buffer,
                             work: work_,
@@ -2273,10 +2698,14 @@ impl Prefill {
                         cx,
                         format!("{label} output"),
                         *wo,
-                        PfEpilogue::Write {
-                            streams: ns,
-                            d,
-                            store_update: true,
+                        if mixer_tail() {
+                            PfEpilogue::Store
+                        } else {
+                            PfEpilogue::Write {
+                                streams: ns,
+                                d,
+                                store_update: true,
+                            }
                         },
                         (work_, r.gated.0, r.gated.1),
                         (work_, r.update.0, r.update.1),
@@ -2321,17 +2750,15 @@ impl Prefill {
                             &self.opts.cost,
                         ));
                     }
-                    pieces.push(self.read_piece(
-                        gpu,
-                        kernels,
-                        d,
-                        ns,
-                        eps,
-                        r.streams,
-                        r.read,
-                        *read,
-                        &format!("{label} read"),
-                    )?);
+                    if !i.checked_sub(1).is_some_and(paired_at) {
+                        pieces.push(after_up(
+                            gpu,
+                            kernels,
+                            r.read,
+                            *read,
+                            &format!("{label} read"),
+                        )?);
+                    }
                     let topk = u64::from(ash.topk);
                     let selecting = cx.base + u64::from(rows) > topk;
                     let aw = self.aw;
@@ -2434,11 +2861,47 @@ impl Prefill {
                             PfAttnKernel::Score
                         }),
                     )?;
-                    let select_pipe =
-                        build_attn_fast(gpu, kernels, &akey(PfAttnKernel::Select), o.attn_fast)?;
-                    let chunk_pipe =
-                        build_attn_fast(gpu, kernels, &akey(PfAttnKernel::Chunk), o.attn_fast)?;
+                    // The round-4 kernels: same positions and bits as
+                    // `Select` and `Chunk`, faster on the target device.
+                    let select_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::SelectScan))?;
+                    let chunk_pipe = build_attn(
+                        gpu,
+                        kernels,
+                        &akey(if self.opts.attn_tile_rows > 1 {
+                            PfAttnKernel::ChunkKloopTiled(self.opts.attn_tile_rows)
+                        } else {
+                            PfAttnKernel::ChunkKloop
+                        }),
+                    )?;
                     let sum_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Sum))?;
+                    let union_pipes = match &self.union {
+                        Some((key, _, products)) => {
+                            Some(super::f16::attn::pipelines(gpu, kernels, key, products)?)
+                        }
+                        None => None,
+                    };
+                    let mut score_bufs = bufs;
+                    let mut score_pipe = score_pipe;
+                    if selecting
+                        && tile > 0
+                        && let Some((key, buffers, products)) = &self.union
+                        && super::f16::attn::packed_index::enabled(*products)
+                    {
+                        let (pack, score) = super::f16::attn::packed_index::prepare(
+                            gpu,
+                            kernels,
+                            key,
+                            &akey(PfAttnKernel::ScoreTiled(tile)),
+                            buffers,
+                            bufs,
+                            pc,
+                            rows,
+                            &o.cost,
+                        )?;
+                        pieces.push(pack);
+                        score_bufs[2] = buffers.wh;
+                        score_pipe = score;
+                    }
                     let mut q0 = 0u32;
                     while q0 < rows {
                         let nq = qb.min(rows - q0);
@@ -2462,7 +2925,7 @@ impl Prefill {
                                 work(
                                     format!("{label} scores {q0}"),
                                     score_pipe,
-                                    bufs,
+                                    score_bufs,
                                     bpc,
                                     x,
                                     units,
@@ -2486,6 +2949,54 @@ impl Prefill {
                                 ),
                                 Live::Fixed(nq),
                             ));
+                            // First selecting batch: in a long first chunk this
+                            // can be strictly after query zero.
+                            if (q0 == 0 || cx.base + u64::from(q0) <= topk)
+                                && let Some(a) = &self.audit
+                            {
+                                pieces.extend(a.selection(
+                                    &format!("{label} select"),
+                                    &o.cost,
+                                    self.awb,
+                                    aw.sel,
+                                    nq,
+                                    ash.topk,
+                                    end_ctx,
+                                ));
+                            }
+                        }
+                        if let (Some((key, ubufs, _)), Some(up)) = (&self.union, &union_pipes) {
+                            // Tiles of consecutive rows over the union of
+                            // their selections, `key.batch` rows per pass.
+                            let mut sub = 0u32;
+                            while sub < nq {
+                                let n = key.batch.min(nq - sub);
+                                *self.union_last.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((cx.base as u32, q0 + sub, n, aw.sel + sub * ash.topk));
+                                pieces.extend(super::f16::attn::pieces(
+                                    key,
+                                    up,
+                                    ubufs,
+                                    &super::f16::attn::UnionIo {
+                                        awb: self.awb,
+                                        mirror: self.mirror,
+                                        params: self.params,
+                                        qkv: aw.qkv,
+                                        sel: aw.sel + sub * ash.topk,
+                                        mixed: aw.mixed,
+                                        kv_off,
+                                    },
+                                    cx.base as u32,
+                                    q0 + sub,
+                                    n,
+                                    &o.cost,
+                                    &label,
+                                    super::f16::attn::Part::All,
+                                )?);
+                                sub += n;
+                            }
+                            q0 += nq;
+                            continue;
                         }
                         let j = end_ctx.min(topk) as f64;
                         pieces.push(units_piece(
@@ -2523,10 +3034,14 @@ impl Prefill {
                         cx,
                         format!("{label} output"),
                         mref(at.wo),
-                        PfEpilogue::Write {
-                            streams: ns,
-                            d,
-                            store_update: true,
+                        if mixer_tail() {
+                            PfEpilogue::Store
+                        } else {
+                            PfEpilogue::Write {
+                                streams: ns,
+                                d,
+                                store_update: true,
+                            }
                         },
                         (self.awb, aw.mixed, ash.heads * ash.head_dim),
                         (work_, r.update.0, r.update.1),
@@ -2563,17 +3078,7 @@ impl Prefill {
                         return Err(region_err("block without dense feed-forward"));
                     };
                     label = format!("layers.{q}");
-                    pieces.push(self.read_piece(
-                        gpu,
-                        kernels,
-                        d,
-                        ns,
-                        eps,
-                        r.streams,
-                        r.read,
-                        *read,
-                        &format!("{label} read"),
-                    )?);
+                    pieces.push(ff_read(gpu, kernels, *read, &label)?);
                     pieces.extend(self.prod(
                         gpu,
                         kernels,
@@ -2614,17 +3119,7 @@ impl Prefill {
                     let ms = &model.moe;
                     let es = ms.experts_shape();
                     let rt = self.route_now(gpu);
-                    pieces.push(self.read_piece(
-                        gpu,
-                        kernels,
-                        d,
-                        ns,
-                        eps,
-                        r.streams,
-                        r.read,
-                        mb.read,
-                        &format!("{label} read"),
-                    )?);
+                    pieces.push(ff_read(gpu, kernels, mb.read, &label)?);
                     pieces.extend(self.prod(
                         gpu,
                         kernels,
@@ -2655,70 +3150,138 @@ impl Prefill {
                         layout: model.expert_layout,
                         slice: o.expert_slice,
                     };
-                    if !generation.is_standard() && searched.is_none() {
+                    if !generation.is_standard()
+                        && searched.is_none()
+                        && o.rounding != super::f16::PrefillRounding::DeviceF16
+                    {
                         return Err(region_err(
                             "an expert generation other than the standard needs the searched kernels",
                         ));
                     }
-                    let up = if let Some((u, _)) = &searched {
-                        kern2::up_pipeline_gen(gpu, kernels, u, &es, &generation)?
-                    } else {
-                        pipeline(
-                            gpu,
-                            kernels,
-                            &PfKey::Prod(PfProdKey {
-                                format: crate::kernelgen::WeightFormat::MXFP4,
-                                cols: es.latent,
-                                lpr: ep.up_local_size / ep.up_group_rows,
-                                tiling: o.expert,
-                                strict: o.strict,
-                                epilogue: PfEpilogue::Act {
-                                    clamp_bits: ms.clamp.to_bits(),
-                                },
-                                source: RowSource::Expert { rows: es.hidden },
-                            }),
-                        )?
-                    };
                     let part_tiles = rt.part_tiles();
                     let tile_flops =
                         2.0 * f64::from(o.expert.tn) * f64::from(es.hidden) * f64::from(es.latent);
                     let up_bytes = f64::from(es.w2_code_offset()) * 4.0;
                     let spu =
                         o.cost.flops(tile_flops) + o.cost.bytes(up_bytes) / f64::from(o.expert.tn);
-                    let dk = self.down_key(es)?;
-                    let down = match &searched {
-                        Some((_, d)) if (d.tm, d.tn) == (dk.tm, dk.tn) => {
-                            kern2::down_pipeline_gen(gpu, kernels, d, &es, &generation)?
-                        }
-                        _ if !generation.is_standard() => {
-                            return Err(region_err(
-                                "the searched down-projection does not fit this expert generation",
-                            ));
-                        }
-                        _ => pipeline(gpu, kernels, &PfKey::Down(dk))?,
-                    };
                     let f16 = o.rounding == super::f16::PrefillRounding::DeviceF16;
-                    let (up, down, up_x, down_x, spu) = if f16 {
-                        let v = super::f16::expert_for_rows(o.max_rows);
-                        let (u, d) = super::f16::expert_pipelines(gpu, kernels, &es, &v)?;
-                        let t = v.tm();
-                        (
-                            u,
-                            d,
-                            es.hidden.div_ceil(t),
-                            es.latent.div_ceil(t),
-                            spu / super::f16::EXPERT_SPEEDUP,
-                        )
+                    // The F32 expert kernels only outside the class
+                    // device-f16 (its route tiles may be taller than they
+                    // support).
+                    let f32_pipes = if f16 {
+                        None
                     } else {
-                        (
+                        let up = if let Some((u, _)) = &searched {
+                            kern2::up_pipeline_gen(gpu, kernels, u, &es, &generation)?
+                        } else {
+                            pipeline(
+                                gpu,
+                                kernels,
+                                &PfKey::Prod(PfProdKey {
+                                    format: crate::kernelgen::WeightFormat::MXFP4,
+                                    cols: es.latent,
+                                    lpr: ep.up_local_size / ep.up_group_rows,
+                                    tiling: o.expert,
+                                    strict: o.strict,
+                                    epilogue: PfEpilogue::Act {
+                                        clamp_bits: ms.clamp.to_bits(),
+                                    },
+                                    source: RowSource::Expert { rows: es.hidden },
+                                }),
+                            )?
+                        };
+                        let dk = self.down_key(es)?;
+                        let down = match &searched {
+                            Some((_, d)) if (d.tm, d.tn) == (dk.tm, dk.tn) => {
+                                kern2::down_pipeline_gen(gpu, kernels, d, &es, &generation)?
+                            }
+                            _ if !generation.is_standard() => {
+                                return Err(region_err(
+                                    "the searched down-projection does not fit this expert generation",
+                                ));
+                            }
+                            _ => pipeline(gpu, kernels, &PfKey::Down(dk))?,
+                        };
+                        Some((up, down, dk.tm))
+                    };
+                    let direct = self.opts.pair == Some(super::f16::pair::Choice::H128x);
+                    let (up, down, up_x, down_x, spu) = match f32_pipes {
+                        None => {
+                            let v = super::f16::expert_choice(
+                                o.max_rows,
+                                o.expert_listed,
+                                o.expert_tile_rows,
+                            );
+                            let (u, d) = if let Some(packed) = self.pair {
+                                super::f16::ensure_deterministic(gpu, kernels)?;
+                                if generation.is_standard() {
+                                    super::f16::pair::products_variant(
+                                        gpu, kernels, es, packed, direct,
+                                    )?
+                                } else {
+                                    super::f16::record::pair_pipelines(
+                                        gpu, kernels, es, packed, direct,
+                                    )?
+                                }
+                            } else if !generation.is_standard() {
+                                super::f16::record::pipelines(gpu, kernels, &es, &v)?
+                            } else if o.expert_units {
+                                super::f16::expert_pipelines_units(gpu, kernels, &es, &v)?
+                            } else {
+                                super::f16::expert_pipelines(gpu, kernels, &es, &v)?
+                            };
+                            let t = self.pair.map_or(v.tm(), |_| super::f16::pair::TM);
+                            (
+                                u,
+                                d,
+                                es.hidden.div_ceil(if direct {
+                                    super::f16::pair::up_tm(true)
+                                } else {
+                                    t
+                                }),
+                                es.latent.div_ceil(t),
+                                spu / super::f16::EXPERT_SPEEDUP,
+                            )
+                        }
+                        Some((up, down, dtm)) => (
                             up,
                             down,
                             es.hidden.div_ceil(o.expert.tm),
-                            es.latent.div_ceil(dk.tm),
+                            es.latent.div_ceil(dtm),
                             spu,
-                        )
+                        ),
+                    };
+                    // The down-projection over the listed columns: the
+                    // lists per route tile, then the product over them.
+                    let listed = match (f32_pipes.is_none(), self.f16_lists) {
+                        (true, Some(lb)) => {
+                            let v = super::f16::expert_choice(
+                                o.max_rows,
+                                o.expert_listed,
+                                o.expert_tile_rows,
+                            );
+                            let (aid, ag) = super::f16::sparse::active_glsl(&es)?;
+                            let aspirv = kernels.compiler.spirv(&ag)?;
+                            let ap = gpu.pipeline(&aid, &aspirv)?;
+                            let mut listed_src = super::f16::sparse::down_compact_glsl(&v, &es)?;
+                            if o.expert_units {
+                                listed_src = super::f16::sparse::skip_empty_units(&listed_src)?;
+                            }
+                            let (cid, cg) = listed_src;
+                            let cp = super::f16::pipeline(gpu, kernels, &cid, &cg, v.subgroup)?;
+                            Some((lb, ap, cp))
+                        }
+                        _ => None,
+                    };
+                    let pack = if self.pair == Some(true) {
+                        let (id, source) = super::f16::pair::pack_source(direct);
+                        let code = kernels.compiler.spirv(source)?;
+                        Some(gpu.pipeline(id, &code)?)
+                    } else {
+                        None
                     };
                     let mut ups = Vec::new();
+                    let mut actives = Vec::new();
                     let mut downs = Vec::new();
                     for k in 0..rt.parts {
                         let mut pc = [0u32; PC_WORDS];
@@ -2730,12 +3293,47 @@ impl Prefill {
                         pc[9] = rt.tiles();
                         pc[10] = rt.pairs();
                         pc[PC_UNIT_OFFSET] = k * part_tiles;
+                        if self.pair.is_some() {
+                            pc[7] = o.max_rows * es.top_k;
+                            pc[8] = ms.experts;
+                        }
+                        if let Some(pipe) = pack {
+                            pieces.push(Piece::plain(
+                                Stage::Indirect {
+                                    work: Work {
+                                        label: format!("{label} experts pack part {k}"),
+                                        pipeline: pipe,
+                                        buffers: [chunk, work_, self.ez, self.params, self.routeb],
+                                        pc,
+                                        x_groups: up_x,
+                                        max_units: part_tiles,
+                                        seconds_per_unit: o
+                                            .cost
+                                            .bytes(f64::from(o.expert.tn * es.latent) * 6.0),
+                                        weight_bytes_per_unit: 0,
+                                        barrier_before: k == 0,
+                                        count_source: 0,
+                                    },
+                                    args: self.routeb,
+                                    args_offset: u64::from(rt.args(k)) * 4,
+                                },
+                                Live::Fixed(part_tiles),
+                            ));
+                            pc[4] = 0;
+                            pc[11] = if self.audit.is_some() { 256 } else { 0 };
+                        }
                         ups.push(Piece::plain(
                             Stage::Indirect {
                                 work: Work {
                                     label: format!("{label} experts up part {k}"),
                                     pipeline: up,
-                                    buffers: [chunk, work_, self.eh, self.params, self.routeb],
+                                    buffers: [
+                                        chunk,
+                                        if pack.is_some() { self.ez } else { work_ },
+                                        self.eh,
+                                        self.params,
+                                        self.routeb,
+                                    ],
                                     pc,
                                     x_groups: up_x,
                                     max_units: part_tiles,
@@ -2757,12 +3355,48 @@ impl Prefill {
                         pc[5] = if f16 { es.hidden } else { 0 };
                         pc[9] = rt.tiles();
                         pc[PC_UNIT_OFFSET] = k * part_tiles;
+                        if self.pair.is_some() {
+                            pc[7] = o.max_rows * es.top_k;
+                            pc[8] = ms.experts;
+                            if pack.is_some() {
+                                pc[4] = pc[7] * es.hidden;
+                            }
+                        }
+                        if let Some((lb, ap, _)) = listed {
+                            actives.push(Piece::plain(
+                                Stage::Indirect {
+                                    work: Work {
+                                        label: format!("{label} experts active columns part {k}"),
+                                        pipeline: ap,
+                                        buffers: [chunk, self.eh, self.ez, lb, self.routeb],
+                                        pc,
+                                        x_groups: down_x,
+                                        max_units: part_tiles,
+                                        seconds_per_unit: o
+                                            .cost
+                                            .bytes(f64::from(o.expert.tn * es.hidden) * 4.0),
+                                        weight_bytes_per_unit: 0,
+                                        barrier_before: k == 0,
+                                        count_source: 0,
+                                    },
+                                    args: self.routeb,
+                                    args_offset: u64::from(rt.args(k) + 4) * 4,
+                                },
+                                Live::Fixed(part_tiles),
+                            ));
+                        }
                         downs.push(Piece::plain(
                             Stage::Indirect {
                                 work: Work {
                                     label: format!("{label} experts down part {k}"),
-                                    pipeline: down,
-                                    buffers: [chunk, self.eh, self.ez, self.params, self.routeb],
+                                    pipeline: listed.map_or(down, |l| l.2),
+                                    buffers: [
+                                        chunk,
+                                        self.eh,
+                                        self.ez,
+                                        listed.map_or(self.params, |l| l.0),
+                                        self.routeb,
+                                    ],
                                     pc,
                                     x_groups: down_x,
                                     max_units: part_tiles,
@@ -2778,6 +3412,7 @@ impl Prefill {
                         ));
                     }
                     pieces.extend(ups);
+                    pieces.extend(actives);
                     pieces.extend(downs);
                     if f16 && let Some(a) = &self.audit {
                         pieces.extend(a.experts(
@@ -2792,45 +3427,81 @@ impl Prefill {
                                 route: (self.routeb, rt.counts(), rt.pairs()),
                                 h: self.eh,
                                 z: self.ez,
+                                listed_tile_rows: listed.map(|_| o.expert.tn),
                             },
                         ));
                     }
-                    let mix = kernels.pipeline(
-                        gpu,
-                        &KernelKey::ExpertMix {
-                            shape: es,
-                            local_size: 64,
-                            strict: o.strict,
-                        },
-                    )?;
-                    let mut pc = [0u32; PC_WORDS];
-                    pc[1] = rt.mix();
-                    pc[2] = 0;
-                    pc[3] = r.latent;
-                    pieces.push(Piece::plain(
-                        work(
-                            format!("{label} experts mix"),
-                            mix,
-                            [self.routeb, self.ez, work_, work_, work_],
-                            pc,
-                            es.latent.div_ceil(64),
-                            o.max_rows,
-                            o.cost.bytes(f64::from(es.latent * es.top_k) * 4.0),
-                            true,
-                        ),
-                        Live::Rows,
-                    ));
-                    pieces.push(self.read_piece(
-                        gpu,
-                        kernels,
-                        ms.latent,
-                        1,
-                        ms.eps,
-                        (r.latent, ms.latent),
-                        r.latent_normed,
-                        mb.latent,
-                        &format!("{label} latent norm"),
-                    )?);
+                    if mix_norm && es.latent == 768 && es.top_k == 10 {
+                        let pipe = super::pmix::pipe(gpu, kernels, ms.eps)?;
+                        let pc = [
+                            0,
+                            rt.mix(),
+                            0,
+                            r.latent_normed.0,
+                            r.latent_normed.1,
+                            mb.latent,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ];
+                        pieces.push(Piece::plain(
+                            work(
+                                format!("{label} experts mix norm"),
+                                pipe,
+                                [self.routeb, self.ez, work_, self.params, self.params],
+                                pc,
+                                1,
+                                o.max_rows,
+                                o.cost.bytes(f64::from(es.latent * (es.top_k + 3)) * 4.),
+                                true,
+                            ),
+                            Live::Rows,
+                        ));
+                    } else {
+                        let mix = kernels.pipeline(
+                            gpu,
+                            &KernelKey::ExpertMix {
+                                shape: es,
+                                local_size: 64,
+                                strict: o.strict,
+                            },
+                        )?;
+                        let mut pc = [0u32; PC_WORDS];
+                        pc[1] = rt.mix();
+                        pc[2] = 0;
+                        pc[3] = r.latent;
+                        pieces.push(Piece::plain(
+                            work(
+                                format!("{label} experts mix"),
+                                mix,
+                                [self.routeb, self.ez, work_, work_, work_],
+                                pc,
+                                es.latent.div_ceil(64),
+                                o.max_rows,
+                                o.cost.bytes(f64::from(es.latent * es.top_k) * 4.0),
+                                true,
+                            ),
+                            Live::Rows,
+                        ));
+                        pieces.push(self.read_piece(
+                            gpu,
+                            kernels,
+                            ms.latent,
+                            1,
+                            ms.eps,
+                            (r.latent, ms.latent),
+                            r.latent_normed,
+                            mb.latent,
+                            &format!("{label} latent norm"),
+                        )?);
+                    }
                     pieces.extend(self.prod(
                         gpu,
                         kernels,
@@ -2848,10 +3519,19 @@ impl Prefill {
                         cx,
                         format!("{label} up"),
                         mats.up,
-                        PfEpilogue::WriteAdd {
-                            streams: ns,
-                            d,
-                            store_update: true,
+                        if next_up
+                            && matches!(
+                                self.steps.get(i + 1),
+                                Some(Step::MoePre { .. } | Step::Gdp { .. } | Step::Attn { .. })
+                            )
+                        {
+                            PfEpilogue::Store
+                        } else {
+                            PfEpilogue::WriteAdd {
+                                streams: ns,
+                                d,
+                                store_update: true,
+                            }
                         },
                         (work_, r.latent_normed.0, r.latent_normed.1),
                         (work_, r.update.0, r.update.1),
@@ -3085,38 +3765,6 @@ impl Prefill {
     pub fn fills_mtp(&self) -> bool {
         self.mtp.is_some()
     }
-}
-
-/// [`build_attn`], with the selection and the weighted sums of the faster
-/// kernels of the same bits when `fast` (strict keys only).
-fn build_attn_fast(
-    gpu: &mut Gpu,
-    kernels: &mut Kernels,
-    key: &PfAttnKey,
-    fast: bool,
-) -> Result<crate::device::PipelineId> {
-    if fast && key.strict {
-        let (glsl, id) = match key.kernel {
-            PfAttnKernel::Select
-                if crate::pvariant::attn::select_scan_requires()
-                    .unmet(&gpu.caps().limits())
-                    .is_none() =>
-            {
-                (
-                    crate::pvariant::attn::select_scan_glsl(key.shape, key.context)?,
-                    crate::pvariant::attn::select_scan_id(key.shape, key.context),
-                )
-            }
-            PfAttnKernel::Chunk => (
-                crate::pvariant::attn::chunk_kloop_glsl(key.shape, key.context)?,
-                format!("{}/kloop", key.id()),
-            ),
-            _ => return build_attn(gpu, kernels, key),
-        };
-        let spirv = kernels.compiler.spirv(&glsl)?;
-        return gpu.pipeline(&id, &spirv);
-    }
-    build_attn(gpu, kernels, key)
 }
 
 fn build_attn(

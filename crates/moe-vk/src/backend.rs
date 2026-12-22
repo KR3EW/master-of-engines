@@ -656,6 +656,7 @@ pub struct VkBackend {
     pub last: PassCounters,
     /// The prefill path (buffers made on first use).
     prefill: Option<crate::prefill::run::Prefill>,
+    resident: Option<crate::prefill::f16::resident::Cache>,
     /// The conversation a stepwise prefill is reading (see
     /// [`VkBackend::prefill_conversation`]); nothing else may touch it.
     prefill_busy: Option<ConversationId>,
@@ -1018,7 +1019,20 @@ impl VkBackend {
             ),
             None => None,
         };
+        let resident = if opts.prefill.pdense_resident {
+            if opts.prefill.rounding != crate::prefill::f16::PrefillRounding::DeviceF16 {
+                return Err(Error::Plan("resident copies require device-f16".into()));
+            }
+            Some(crate::prefill::f16::resident::Cache::build(
+                &mut gpu,
+                &model,
+                &mut kernels,
+            )?)
+        } else {
+            None
+        };
         Ok(VkBackend {
+            resident,
             gpu,
             kernels,
             cost,

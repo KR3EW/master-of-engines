@@ -95,14 +95,12 @@ pub fn category(label: &str) -> &'static str {
     }
 }
 
-/// Start rates of the planner on a known device, or `None`.
+/// Rates of a known device (measured on it), or `None`.
 ///
-/// These are start values of the planner, not results to compare: the
-/// planner corrects them with every submission it measures, and the hard cap
-/// on every submission does not depend on them. On the AMD Radeon 8060S with
-/// RADV they are set at the slower end of what the device does (the grouped
-/// experts of the first kernel family set the product rate, so dense products
-/// are estimated pessimistically).
+/// AMD Radeon 8060S with RADV: tiled products 1.2 TFLOP/s (the grouped
+/// experts of the first kernel family; dense products run at 2.2-3.0, so
+/// their estimates are pessimistic), memory-bound kernels 60 GB/s, the GDP
+/// state 32 us per row and layer, 20 us per dispatch.
 pub fn device_cost(caps: &Capabilities) -> Option<PfCost> {
     let name = caps.device_name.to_ascii_lowercase();
     let driver = format!("{} {}", caps.driver_name, caps.driver_info).to_ascii_lowercase();
@@ -420,7 +418,7 @@ impl History {
 /// Splits packed submissions further where the hard rule needs it: stages
 /// join only while the sum of their estimates times their slowest ratio
 /// stays below `cap` seconds. A single stage above it stays alone (it was
-/// cut to the budget by the first plan; see `Prefill::first_cut`).
+/// cut to the budget by the first plan; see [`Prefill::first_cut`]).
 pub fn hard_split(
     planned: Vec<Planned>,
     hist: &History,
@@ -485,11 +483,44 @@ pub fn first_cut_budget(budget: f64, cap: f64, hist: &History) -> f64 {
     (0.25 * budget).min(cap / hist.worst_any())
 }
 
+fn replay_cap(abort: f64, half: bool) -> f64 {
+    ABORT_SHARE * abort * if half { 0.5 } else { 1.0 }
+}
+
+fn replay_split(
+    groups: Vec<Planned>,
+    hist: &History,
+    abort: f64,
+    half: bool,
+    dispatch: f64,
+) -> Result<Vec<Planned>> {
+    let cap = replay_cap(abort, half);
+    let groups = hard_split(groups, hist, cap, dispatch);
+    // hard_split normally lets an indivisible stage exceed its estimate cap.
+    if half {
+        for p in &groups {
+            let worst: f64 = p
+                .stages
+                .iter()
+                .zip(stage_estimates(p, dispatch))
+                .map(|(s, e)| e * hist.worst(s))
+                .sum();
+            if !worst.is_finite() || worst > cap {
+                return Err(crate::error::Error::Check(format!(
+                    "half budget: indivisible {} estimated {worst}s above {cap}s",
+                    p.label
+                )));
+            }
+        }
+    }
+    Ok(groups)
+}
+
 impl Prefill {
     /// The hard cap per submission in seconds at the slowest measured rates:
     /// [`ABORT_SHARE`] of the device's abort limit.
     pub(super) fn hard_cap(&self, gpu: &Gpu) -> f64 {
-        ABORT_SHARE * gpu.config().abort_s
+        replay_cap(gpu.config().abort_s, gpu.half_replay())
     }
 
     /// The budget the first plan of a chunk cuts its pieces with: a quarter
@@ -537,7 +568,7 @@ impl Prefill {
         &self,
         gpu: &Gpu,
         planned: Vec<Planned>,
-    ) -> (Vec<Planned>, Vec<Planned>) {
+    ) -> Result<(Vec<Planned>, Vec<Planned>)> {
         let o = &self.opts;
         if o.profile {
             let hard = self.hard_limit(gpu);
@@ -576,7 +607,7 @@ impl Prefill {
             } else {
                 Vec::new()
             };
-            return (out, rest);
+            return Ok((out, rest));
         }
         if o.adapt {
             let hard = self.hard_limit(gpu);
@@ -587,14 +618,20 @@ impl Prefill {
                 Vec::new()
             };
             let hist = self.history();
-            let now = hard_split(now, &hist, self.hard_cap(gpu), o.cost.seconds_per_dispatch)
-                .iter()
-                .map(|p| scaled(p, &Scales::uniform(1.0), hard, o.cost.seconds_per_dispatch))
-                .collect();
-            return (now, rest);
+            let now = replay_split(
+                now,
+                &hist,
+                gpu.config().abort_s,
+                gpu.half_replay(),
+                o.cost.seconds_per_dispatch,
+            )?
+            .iter()
+            .map(|p| scaled(p, &Scales::uniform(1.0), hard, o.cost.seconds_per_dispatch))
+            .collect();
+            return Ok((now, rest));
         }
         if o.max_submissions == 0 {
-            return (planned, Vec::new());
+            return Ok((planned, Vec::new()));
         }
         let total: f64 = planned.iter().map(|p| p.est_s).sum();
         let t = target(
@@ -603,7 +640,7 @@ impl Prefill {
             total,
             o.max_submissions,
         );
-        (
+        Ok((
             pack(
                 planned,
                 &Scales::uniform(1.0),
@@ -611,7 +648,7 @@ impl Prefill {
                 o.cost.seconds_per_dispatch,
             ),
             Vec::new(),
-        )
+        ))
     }
 
     /// Records the next window of a chunk after the current one has run:
@@ -674,12 +711,13 @@ impl Prefill {
         let t = target(self.budget(gpu), self.hard_limit(gpu), total, left);
         let packed = pack(pending, &run.scales, t, o.cost.seconds_per_dispatch);
         let hist = self.history();
-        let mut packed = hard_split(
+        let mut packed = replay_split(
             packed,
             &hist,
-            self.hard_cap(gpu),
+            gpu.config().abort_s,
+            gpu.half_replay(),
             o.cost.seconds_per_dispatch,
-        );
+        )?;
         let rest = if packed.len() > WINDOW {
             packed.split_off(WINDOW)
         } else {
@@ -705,10 +743,10 @@ impl Prefill {
             .iter()
             .map(|p| scaled(p, &run.scales, hard, o.cost.seconds_per_dispatch))
             .collect();
-        let rec = Recorded::record(gpu, recorded, o.cost.seconds_per_dispatch)?;
+        let rec = self.record_window(gpu, recorded, r.rows, &mut r.reused)?;
         r.run.record_s += rec.record_s;
         let old = std::mem::replace(&mut run.rec, rec);
-        old.free(gpu);
+        self.recycle_window(gpu, old, r.rows);
         run.next = 0;
         run.pending = rest;
         run.windows += 1;
@@ -869,7 +907,7 @@ mod tests {
     fn pack_joins_up_to_the_target_and_keeps_order() {
         let p = planned(100, 0.15);
         let packed = pack(p, &Scales::uniform(1.0 / 20.0), 0.2, 0.0);
-        // 0.15 s estimated is 7.5 ms at a scale of 1/20: 26 per 0.2 s.
+        // 0.15 s estimated is 7.5 ms measured: 26 per 0.2 s.
         assert_eq!(packed.len(), 4);
         assert!(packed.iter().all(|q| q.est_s / 20.0 <= 0.2 + 1e-12));
         let stages: usize = packed.iter().map(|q| q.stages.len()).sum();
@@ -881,6 +919,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn half_budget_limits_real_bundles() {
+        let hist = History::default();
+        let packed = pack(
+            planned(6, 0.024),
+            &Scales::uniform(0.1),
+            target(0.05, 0.1, 100., 1),
+            0.,
+        );
+        assert_eq!(packed.len(), 1);
+        let full = pack(
+            planned(6, 0.024),
+            &Scales::uniform(0.1),
+            target(0.1, 0.2, 100., 1),
+            0.,
+        );
+        assert_eq!(replay_split(full, &hist, 0.3, false, 0.).unwrap().len(), 1);
+        let half = replay_split(packed, &hist, 0.3, true, 0.).unwrap();
+        assert_eq!(half.len(), 2);
+        assert!(half.iter().all(|p| p.stages.len() == 3 && p.est_s <= 0.075));
+        assert!(replay_split(planned(1, 0.076), &hist, 0.3, true, 0.).is_err());
+        assert!(replay_split(planned(1, 0.076), &hist, 0.3, false, 0.).is_ok());
+        assert_eq!(first_cut_budget(0.05, 0.075, &hist), 0.0125);
+        assert_eq!(target(0.05, 0.1, 100., 1), 0.06);
     }
 
     #[test]

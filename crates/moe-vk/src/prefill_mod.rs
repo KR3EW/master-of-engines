@@ -26,8 +26,6 @@ pub mod attn;
 pub mod bench;
 #[path = "prefill_gdpconv.rs"]
 pub mod gdpconv;
-#[path = "prefill_gdpfuse.rs"]
-pub mod gdpfuse;
 #[path = "prefill_gdpseq.rs"]
 pub mod gdpseq;
 #[path = "prefill_gen.rs"]
@@ -36,6 +34,8 @@ pub mod kern;
 pub mod ops;
 #[path = "prefill_plan.rs"]
 pub mod plan;
+#[path = "prefill_pmix.rs"]
+pub mod pmix;
 pub use crate::kvstore::prefill_kv::PageRun;
 #[path = "prefill_coop.rs"]
 pub mod coop;

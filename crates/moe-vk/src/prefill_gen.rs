@@ -303,6 +303,8 @@ pub enum PfKey {
     GdpSeq(super::gdpseq::GdpSeqKey),
     /// In-place preparation of the GDP projections for [`PfKey::GdpSeq`].
     GdpPack(super::gdpseq::GdpPackKey),
+    /// Fused Nano GDP; RMS epsilon bits.
+    GdpEight(u32),
     /// One kernel of the row-parallel convolution (see [`super::gdpconv`]).
     ConvPar(super::gdpconv::ConvParKey),
     /// Router of one row per workgroup, plus the count per expert.
@@ -478,6 +480,7 @@ impl PfKey {
             } => format!("pf-gdp-post/h{heads}-v{value_dim}-e{eps_bits:08x}"),
             PfKey::GdpSeq(k) => k.id(),
             PfKey::GdpPack(k) => k.id(),
+            PfKey::GdpEight(e) => format!("gdp-eight-{e:08x}"),
             PfKey::ConvPar(k) => k.id(),
             PfKey::Router { experts, top_k } => format!("pf-router/e{experts}-k{top_k}"),
             PfKey::RouteScan {
@@ -502,6 +505,7 @@ impl PfKey {
             | PfKey::GdpPost { value_dim, .. } => moe_twin::trunk::gdp_state_local_size(*value_dim),
             PfKey::GdpSeq(k) => k.plan.local_size(),
             PfKey::GdpPack(k) => k.local_size(),
+            PfKey::GdpEight(_) => 256,
             PfKey::ConvPar(k) => k.local_size(),
             PfKey::Router { .. } => crate::trunkgen::ROUTER_LS,
             PfKey::RouteScan { .. } => 64,
@@ -569,6 +573,7 @@ impl PfKey {
             }
             PfKey::GdpSeq(k) => k.glsl(),
             PfKey::GdpPack(k) => k.glsl(),
+            PfKey::GdpEight(e) => Ok(super::gdpseq::eight::source(&self.id(), *e)),
             PfKey::ConvPar(k) => k.glsl(),
             PfKey::Router { experts, top_k } => {
                 if !(1..=4096).contains(experts) || !(1..=32).contains(top_k) || top_k > experts {

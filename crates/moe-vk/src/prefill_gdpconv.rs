@@ -247,10 +247,6 @@ pub enum ConvKernel {
     Rows,
     /// Row-parallel: edge copy, then one thread per channel and block.
     Par(ConvParPlan),
-    /// Fused with the preparation of keys and query (see
-    /// [`super::gdpfuse`]); only together with a plan of the sequential
-    /// kernel that expects packed keys ([`super::gdpfuse::paired`]).
-    Fused(super::gdpfuse::FusePlan),
     /// The kernel of the device's profile for the chunk size (see
     /// [`super::gdpseq::PROFILES`]), otherwise [`ConvKernel::Rows`].
     Auto,
@@ -262,7 +258,6 @@ impl ConvKernel {
         match self {
             ConvKernel::Rows => "conv-rows".into(),
             ConvKernel::Par(p) => format!("conv-par-{}", p.name()),
-            ConvKernel::Fused(p) => format!("conv-fused-{}", p.name()),
             ConvKernel::Auto => "conv-auto".into(),
         }
     }
@@ -365,7 +360,6 @@ pub fn conv_bytes(case: &ConvCase, kernel: ConvKernel) -> [u64; 4] {
     let edge = match kernel {
         ConvKernel::Rows => 0,
         ConvKernel::Par(p) => p.edge_words(s, case.rows),
-        ConvKernel::Fused(p) => p.edge_words(s, case.rows),
         // The largest edge region of any plan the profile could pick.
         ConvKernel::Auto => ConvParPlan::candidates()
             .iter()
@@ -556,49 +550,6 @@ impl ConvRig {
                         push(gpu, pipe, pc, [key.x_groups(), n, 1], spans, &key.id())?;
                         u0 += n;
                     }
-                }
-            }
-            ConvKernel::Fused(plan) => {
-                plan.check(s)?;
-                let blocks = plan.blocks(case.rows);
-                let pk = ConvParPlan {
-                    block: plan.block,
-                    lanes: 64,
-                };
-                let edge = ConvParKey {
-                    channels: ch,
-                    taps: s.taps,
-                    plan: pk,
-                    edge: true,
-                };
-                let pipe = pipeline(gpu, kernels, &PfKey::ConvPar(edge))?;
-                let mut pc = base;
-                pc[15] = 0;
-                let spans = self.spans_par(case, &edge, &pc, 0, blocks);
-                push(
-                    gpu,
-                    pipe,
-                    pc,
-                    [edge.x_groups(), blocks, 1],
-                    spans,
-                    &edge.id(),
-                )?;
-                let key = super::gdpfuse::ConvFuseKey { shape: *s, plan };
-                let pipe = fuse_pipeline(gpu, kernels, &key)?;
-                // The fused kernel touches what the row-parallel one does.
-                let same = ConvParKey {
-                    edge: false,
-                    ..edge
-                };
-                let per = (seg_rows / plan.block).max(1);
-                let mut u0 = 0;
-                while u0 < blocks {
-                    let n = per.min(blocks - u0);
-                    let mut pc = base;
-                    pc[15] = u0;
-                    let spans = self.spans_par(case, &same, &pc, u0, n);
-                    push(gpu, pipe, pc, [s.heads, n, 1], spans, &key.id())?;
-                    u0 += n;
                 }
             }
             ConvKernel::Auto => return Err(Error::Plan("convolution not resolved".into())),
@@ -852,9 +803,6 @@ pub fn conv_pieces(
     let buffers = [at.pool, at.work, at.work, at.params, at.params];
     let plan = match kernel.resolve(gpu.caps(), at.rows) {
         ConvKernel::Par(p) => fit_plan(p, &shape, at.rows, at.edge.1),
-        ConvKernel::Fused(f) => {
-            return fused_pieces(gpu, kernels, label, shape, f, at, cost, pc, buffers);
-        }
         ConvKernel::Rows | ConvKernel::Auto => None,
     };
     let Some(plan) = plan else {
@@ -935,16 +883,11 @@ pub fn selftest_section(
     let mut ledger = Ledger::search();
     let mut ks = vec![ConvKernel::Rows];
     ks.extend(ConvParPlan::candidates().into_iter().map(ConvKernel::Par));
-    ks.extend(
-        super::gdpfuse::FusePlan::candidates()
-            .into_iter()
-            .map(ConvKernel::Fused),
-    );
     let case = ConvCase::random(shape, 40, 9, &[5, 30]);
+    let want = twin(&case);
     let mut bits = Vec::new();
     let mut ok = Vec::new();
     for &k in &ks {
-        let want = twin_of(&case, k);
         let same = run_conv_in(gpu, kernels, &case, k, 14, 0, &mut ledger)
             .map(|r| differences(&r, &want) == (0, 0, 0));
         match same {
@@ -985,97 +928,4 @@ pub fn selftest_section(
         out["best"] = json!({ "kernel": name, "chunk": largest, "us_per_row_and_layer": t });
     }
     out
-}
-
-/// The pipeline of the fused kernel.
-pub fn fuse_pipeline(
-    gpu: &mut Gpu,
-    kernels: &mut Kernels,
-    key: &super::gdpfuse::ConvFuseKey,
-) -> Result<crate::device::PipelineId> {
-    let spirv = kernels.compiler.spirv(&key.glsl()?)?;
-    gpu.pipeline(&key.id(), &spirv)
-}
-
-/// The pieces of the fused convolution: edge copy and fused kernel, both cut
-/// along their blocks. The block grows until the edges fit the free region;
-/// there is no fallback (the sequential kernel expects packed keys).
-#[allow(clippy::too_many_arguments)]
-fn fused_pieces(
-    gpu: &mut Gpu,
-    kernels: &mut Kernels,
-    label: &str,
-    shape: GdpShape,
-    fuse: super::gdpfuse::FusePlan,
-    at: &ConvStages,
-    cost: &super::ops::PfCost,
-    pc: [u32; PC_WORDS],
-    buffers: [BufferId; 5],
-) -> Result<Vec<super::ops::Piece>> {
-    use super::ops::{Cut, Live, Piece, work};
-    let mut f = fuse;
-    // The packed order follows the lanes the sequential kernel really uses.
-    f.lanes = super::gdpseq::usable(
-        super::gdpseq::GdpSeqPlan {
-            lanes: f.lanes,
-            ..super::gdpseq::GdpSeqPlan::DEFAULT
-        },
-        &shape,
-    )
-    .lanes;
-    while f.edge_words(&shape, at.rows) > at.edge.1 && f.block < 64 {
-        f.block *= 2;
-    }
-    f.check(&shape)?;
-    if f.edge_words(&shape, at.rows) > at.edge.1 {
-        return Err(Error::Plan(
-            "fused convolution: the edges do not fit the free region".into(),
-        ));
-    }
-    let ch = shape.channels();
-    let blocks = f.blocks(at.rows);
-    let edge = ConvParKey {
-        channels: ch,
-        taps: shape.taps,
-        plan: ConvParPlan {
-            block: f.block,
-            lanes: 64,
-        },
-        edge: true,
-    };
-    let edge_pipe = pipeline(gpu, kernels, &PfKey::ConvPar(edge))?;
-    let key = super::gdpfuse::ConvFuseKey { shape, plan: f };
-    let fuse_pipe = fuse_pipeline(gpu, kernels, &key)?;
-    let mut out = Vec::new();
-    for (name, pipe, x, rows_per_unit) in [
-        ("edges", edge_pipe, edge.x_groups(), shape.taps - 1),
-        ("fused", fuse_pipe, shape.heads, f.block),
-    ] {
-        out.push(Piece {
-            cut: Cut::Units,
-            ..Piece::plain(
-                work(
-                    format!("{label} convolution {name}"),
-                    pipe,
-                    buffers,
-                    pc,
-                    x,
-                    blocks,
-                    cost.bytes(f64::from(ch) * f64::from(rows_per_unit) * 8.0) + 1e-7,
-                    true,
-                ),
-                Live::Fixed(blocks),
-            )
-        });
-    }
-    Ok(out)
-}
-
-/// The twin of `kernel` over `case` (outputs of the convolution channels,
-/// window, snapshot windows).
-pub fn twin_of(case: &ConvCase, kernel: ConvKernel) -> (Vec<f32>, Vec<f32>, Vec<Vec<f32>>) {
-    match kernel {
-        ConvKernel::Fused(f) => super::gdpfuse::twin(case, f.lanes),
-        _ => twin(case),
-    }
 }

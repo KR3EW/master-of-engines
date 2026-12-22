@@ -26,6 +26,11 @@
 //! the activation tiles, units the matrix row tiles; experts: `x` the
 //! matrix row tiles, units the tiles of the route table (one expert each).
 
+#[path = "prefill_pair.rs"]
+pub mod pair;
+#[path = "prefill_f16_record.rs"]
+pub mod record;
+
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -144,6 +149,17 @@ pub const DENSE_WHX: F16Variant = F16Variant {
     ..DENSE_WH
 };
 
+/// [`DENSE_WHX`] with tiles of 128 x 128 (four weight and two token
+/// fragments per subgroup): faster on the trunk and GDP forms of Mistral 5
+/// Nano on the target device, the same bits. For matrices of 4,096 rows
+/// and more.
+pub const DENSE_WHX128: F16Variant = F16Variant {
+    name: "pf16-dense-t128x128-sg8-whx",
+    frag_m: 4,
+    frag_n: 2,
+    ..DENSE_WHX
+};
+
 /// The grouped expert kernel with route tiles of 128 rows (two token
 /// fragments per subgroup): for chunks of 8,192 rows and more.
 pub const EXPERT128: F16Variant = F16Variant {
@@ -154,6 +170,10 @@ pub const EXPERT128: F16Variant = F16Variant {
     frag_n: 2,
     ..EXPERT
 };
+
+/// Bytes of the FP16 activation scratch of the path per row of a chunk
+/// (inputs up to 16,384 wide).
+pub const X_SCRATCH_BYTES_PER_ROW: u64 = 16384 * 2;
 
 /// Bytes of the FP16 weight scratch of the path (the largest dense matrix
 /// of Mistral 5 Nano: 18,528 x 3,072 halves = 114 MB); larger matrices use
@@ -242,7 +262,7 @@ shared float scr_s[SGS * 256];"#;
 /// activations stay in the cache while every weight tile of the dispatch
 /// passes once. (Token tiles fastest over the whole grid streams all
 /// activations once per weight tile: from 4,096 rows on they no longer fit
-/// the cache, and the rate drops by a large factor.)
+/// the cache.)
 const DENSE_PROLOGUE: &str = r#"    uint nx_ = gl_NumWorkGroups.x;
     uint ny_ = gl_NumWorkGroups.y;
     uint g_ = gl_WorkGroupID.y * nx_ + gl_WorkGroupID.x;
@@ -542,6 +562,54 @@ pub fn label_stem(label: &str) -> String {
 }
 
 static COMPILE_ONLY: AtomicBool = AtomicBool::new(false);
+static DENSE128_FROM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4096);
+
+type DenseWork = std::collections::BTreeMap<
+    String,
+    (u32, u32, &'static str, std::collections::BTreeSet<String>),
+>;
+static DENSE_WORK: std::sync::Mutex<DenseWork> = std::sync::Mutex::new(DenseWork::new());
+
+/// Clear process-wide reporting between serial benchmark cases.
+pub fn reset_dense_work_report() {
+    DENSE_WORK.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The dense products of the class that were planned in this process, by
+/// label stem ([`label_stem`]): matrix rows and columns, the kernel, and
+/// the number of distinct matrices (products of the model with this stem).
+/// One activation row through one product is `2 * rows * cols` floating
+/// point operations: with the fine profile this gives the rate of every
+/// product inside a whole pass.
+pub fn dense_work_report() -> serde_json::Value {
+    let map = DENSE_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::Value::Object(
+        map.iter()
+            .map(|(stem, (rows, cols, kernel, labels))| {
+                (
+                    stem.clone(),
+                    serde_json::json!({
+                        "rows": rows, "cols": cols, "kernel": kernel, "products": labels.len(),
+                        "flops_per_row": 2.0 * f64::from(*rows) * f64::from(*cols) * labels.len() as f64,
+                    }),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Sets the number of matrix rows from which the dense products of the
+/// class use the kernel with tiles of 128 x 128 ([`DENSE_WHX128`]) instead
+/// of 64 x 64 ([`DENSE_WHX`]); both give the same values. Process-wide, for
+/// measurements; the built-in value is 4096.
+pub fn set_dense128_from(rows: u32) {
+    DENSE128_FROM.store(rows.max(128), Ordering::Relaxed);
+}
+
+/// The value of [`set_dense128_from`].
+pub fn dense128_from() -> u32 {
+    DENSE128_FROM.load(Ordering::Relaxed)
+}
 
 /// With `true`, [`pipeline`] translates and caches the kernels of the class
 /// but hands out a kernel that does nothing (for filling a kernel cache on
@@ -571,6 +639,9 @@ pub fn spirv(kernels: &Kernels, glsl: &str) -> Result<Vec<u32>> {
     for b in "moe-vk-coop-spv-1".bytes().chain([0u8]).chain(glsl.bytes()) {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if let Some(result) = kernels.compiler.pinned(h, true) {
+        return result;
     }
     let file = dir.as_ref().map(|d| d.join(format!("{h:016x}.coop.spv")));
     if let Some(f) = &file
@@ -626,13 +697,7 @@ pub fn pipeline(
         Some((lo, hi)) if (lo..=hi).contains(&subgroup) => {
             gpu.pipeline_with_subgroup_size(id, &words, subgroup)
         }
-        // The kernels place their tiles by subgroup index for subgroups of
-        // `subgroup` lanes: other sizes would compute wrong results.
-        _ if gpu.caps().subgroup_size == subgroup => gpu.pipeline(id, &words),
-        _ => Err(Error::Missing(format!(
-            "the rounding class device-f16 needs subgroups of {subgroup} lanes (the device has {})",
-            gpu.caps().subgroup_size
-        ))),
+        _ => gpu.pipeline(id, &words),
     }
 }
 
@@ -721,13 +786,17 @@ pub fn dense_stage(
 /// one conversion stage per arena segment into the scratch, then the
 /// product of [`DENSE_WH`] over all rows. Otherwise one stage of [`DENSE`]
 /// per arena segment. Both give the same values.
+#[allow(clippy::too_many_arguments)]
 pub fn prod_pieces(
+    resident_weight: Option<BufferId>,
+    mode: Option<&str>,
     gpu: &mut Gpu,
     kernels: &mut Kernels,
     arena: &Arena,
     cost: &PfCost,
     spec: &ProdSpec,
     scratch: Option<(BufferId, u64)>,
+    xscratch: Option<(BufferId, u64)>,
 ) -> Result<Vec<Piece>> {
     det::ensure_deterministic(gpu, kernels)?;
     let m = spec.matrix;
@@ -753,39 +822,159 @@ pub fn prod_pieces(
         && half_bytes <= bytes
         && m.cols.is_multiple_of(32)
     {
-        let (cid, cg) = cvt_glsl(m.format, m.cols)?;
-        let cpipe = pipeline(gpu, kernels, &cid, &cg, 0)?;
-        for (i, seg) in p.segments.iter().enumerate() {
-            let lanes = seg.units as u32 * (m.cols / 32);
-            let mut pc = [0u32; PC_WORDS];
-            pc[1] = seg.units as u32;
-            pc[2] = (seg.offset / 4) as u32;
-            pc[6] = seg.first_unit as u32 * m.cols;
-            let stage = work(
-                format!("{} rows {}.. f16 convert", spec.label, seg.first_unit),
-                cpipe,
-                [arena.buffer(seg.chunk), sb, sb, spec.params, spec.params],
-                pc,
-                lanes.div_ceil(256),
-                1,
-                cost.bytes(seg.units as f64 * (row_bytes as f64 + 2.0 * f64::from(m.cols))),
-                i == 0,
-            );
-            out.push(Piece {
-                stage,
-                cut: Cut::Units,
-                live: Live::Fixed(1),
-                row_seconds: 0.0,
-                weight_bytes: seg.units * row_bytes,
-                macs_per_row: 0,
-            });
+        let panel = pdense::select(mode, &spec.label, m.rows, m.cols);
+        if resident_weight.is_none() {
+            let (cid, cg) = if panel == Some(pdense::PANEL) {
+                pdense::weight(m.format, m.cols)?
+            } else {
+                cvt_glsl(m.format, m.cols)?
+            };
+            let cpipe = pipeline(gpu, kernels, &cid, &cg, 0)?;
+            for (i, seg) in p.segments.iter().enumerate() {
+                let lanes = seg.units as u32 * (m.cols / 32);
+                let mut pc = [0u32; PC_WORDS];
+                pc[1] = seg.units as u32;
+                pc[2] = (seg.offset / 4) as u32;
+                pc[6] = seg.first_unit as u32 * m.cols;
+                if panel == Some(pdense::PANEL) {
+                    pc[7] = m.rows;
+                }
+                let stage = work(
+                    format!("{} rows {}.. f16 convert", spec.label, seg.first_unit),
+                    cpipe,
+                    [arena.buffer(seg.chunk), sb, sb, spec.params, spec.params],
+                    pc,
+                    lanes.div_ceil(256),
+                    1,
+                    cost.bytes(seg.units as f64 * (row_bytes as f64 + 2.0 * f64::from(m.cols))),
+                    i == 0,
+                );
+                out.push(Piece {
+                    stage,
+                    cut: Cut::Units,
+                    live: Live::Fixed(1),
+                    row_seconds: 0.0,
+                    weight_bytes: seg.units * row_bytes,
+                    macs_per_row: 0,
+                });
+            }
         }
-        let v = DENSE_WH;
-        let (id, glsl) = dense_glsl(&v, m.format, m.cols, &spec.epilogue)?;
+        let sb = resident_weight.unwrap_or(sb);
+        // The activations as FP16 once (the same rounding the kernel does
+        // while staging), when the scratch holds the rows.
+        let x_halves = u64::from(spec.max_rows) * u64::from(spec.x_stride);
+        let (v, io) = match xscratch {
+            Some((xb, xbytes))
+                if x_halves * 2 <= xbytes
+                    && spec.x_stride.is_multiple_of(8)
+                    && spec.x_base.is_multiple_of(8) =>
+            {
+                let (xid, xg) = if panel.is_some() {
+                    pdense::live_x()?
+                } else {
+                    cvtx_glsl()?
+                };
+                let xpipe = pipeline(gpu, kernels, &xid, &xg, 0)?;
+                let n8 = if panel.is_some() {
+                    spec.max_rows * (m.cols / 8)
+                } else {
+                    (x_halves / 8) as u32
+                };
+                let mut pc = [0u32; PC_WORDS];
+                pc[1] = n8;
+                pc[4] = spec.x_base;
+                if panel.is_some() {
+                    pc[5] = spec.x_stride / 8;
+                    pc[7] = m.cols / 8;
+                }
+                pc[6] = 0;
+                let stage = work(
+                    format!("{} f16 convert x", spec.label),
+                    xpipe,
+                    [spec.x, spec.x, xb, spec.params, spec.params],
+                    pc,
+                    n8.div_ceil(256),
+                    1,
+                    cost.bytes(x_halves as f64 * 6.0),
+                    true,
+                );
+                out.push(Piece {
+                    stage,
+                    cut: Cut::Units,
+                    live: Live::Fixed(1),
+                    row_seconds: 0.0,
+                    weight_bytes: 0,
+                    macs_per_row: 0,
+                });
+                (
+                    if let Some(tile) = panel {
+                        tile
+                    } else if m.rows >= dense128_from() {
+                        DENSE_WHX128
+                    } else {
+                        DENSE_WHX
+                    },
+                    DenseIo {
+                        x: xb,
+                        x_base: 0,
+                        ..io
+                    },
+                )
+            }
+            _ if panel.is_some() => {
+                return Err(Error::Missing(
+                    "dense panel needs activation storage".into(),
+                ));
+            }
+            _ => (DENSE_WH, io),
+        };
+        let (id, glsl) = if panel == Some(v) {
+            if !compile_only()
+                && (gpu.caps().max_shared_memory_size
+                    < v.shared_bytes(&F16Kind::Dense {
+                        format: m.format,
+                        cols: m.cols,
+                    }) + v.subgroups() * 1024
+                    || !gpu
+                        .subgroup_size_range()
+                        .is_some_and(|(lo, hi)| (lo..=hi).contains(&v.subgroup)))
+            {
+                return Err(Error::Missing(
+                    "dense panel needs shared storage and wave size control".into(),
+                ));
+            }
+            pdense::source(&v, m.format, m.cols, &spec.epilogue)?
+        } else {
+            dense_glsl(&v, m.format, m.cols, &spec.epilogue)?
+        };
+        let (id, glsl) = if resident_weight.is_some() {
+            resident::strip_source((id, glsl))?
+        } else {
+            (id, glsl)
+        };
         let pipe = pipeline(gpu, kernels, &id, &glsl, v.subgroup)?;
+        DENSE_WORK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(if panel.is_some() {
+                pdense::key(&spec.label, m.rows, m.cols)
+            } else {
+                label_stem(&spec.label)
+            })
+            .or_insert_with(|| (m.rows, m.cols, v.name, Default::default()))
+            .3
+            .insert(p.name.to_string());
         let units = m.rows.div_ceil(v.tm());
         let stage = dense_stage(
-            format!("{} f16", spec.label),
+            if panel.is_some() && spec.label.ends_with(" output") {
+                format!(
+                    "{} {} f16",
+                    spec.label.trim_end_matches(" output"),
+                    pdense::key(&spec.label, m.rows, m.cols)
+                )
+            } else {
+                format!("{} f16", spec.label)
+            },
             pipe,
             &v,
             sb,
@@ -852,6 +1041,53 @@ pub fn expert_for_rows(rows: u32) -> F16Variant {
     }
 }
 
+/// [`expert_for_rows`] for a path whose down-projection runs over the listed
+/// columns ([`sparse`]): route tiles of at most 64 rows (the listed kernel
+/// and the up-projection are both at their best there on the target
+/// device). Every choice gives the same exact values.
+pub fn expert_for(rows: u32, listed: bool) -> F16Variant {
+    if listed && rows >= 4096 {
+        EXPERT64
+    } else {
+        expert_for_rows(rows)
+    }
+}
+
+/// The grouped expert kernel with route tiles of `tile_rows` rows (32, 64,
+/// 96 or 128); `None` for another size.
+pub fn expert_with_tile(tile_rows: u32) -> Option<F16Variant> {
+    match tile_rows {
+        32 => Some(EXPERT),
+        64 => Some(EXPERT64),
+        96 => Some(sparse::EXPERT96),
+        128 => Some(EXPERT128),
+        _ => None,
+    }
+}
+
+/// The grouped expert kernel of a path: a route tile size chosen by hand
+/// ([`expert_with_tile`]) or the choice by chunk size ([`expert_for`]).
+pub fn expert_choice(rows: u32, listed: bool, tile_rows: u32) -> F16Variant {
+    expert_with_tile(tile_rows).unwrap_or_else(|| expert_for(rows, listed))
+}
+
+/// [`expert_pipelines`] with the kernels that leave out token fragments
+/// without a live route row ([`sparse::skip_empty_units`]); the same
+/// values.
+pub fn expert_pipelines_units(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    shape: &ExpertShape,
+    v: &F16Variant,
+) -> Result<(PipelineId, PipelineId)> {
+    det::ensure_deterministic(gpu, kernels)?;
+    let (iu, gu) = sparse::skip_empty_units(&expert_glsl(v, shape, true)?)?;
+    let (id, gd) = sparse::skip_empty_units(&expert_glsl(v, shape, false)?)?;
+    let up = pipeline(gpu, kernels, &iu, &gu, v.subgroup)?;
+    let down = pipeline(gpu, kernels, &id, &gd, v.subgroup)?;
+    Ok((up, down))
+}
+
 /// Pipelines of the grouped expert kernels (up, down) of the class, variant
 /// `v`.
 pub fn expert_pipelines(
@@ -888,9 +1124,10 @@ pub fn sources(
     }
     out.push(cvtx_glsl()?);
     for (f, c, e) in dense {
+        out.push(dense_glsl(&DENSE_WHX, *f, *c, e)?);
+        out.push(dense_glsl(&DENSE_WHX128, *f, *c, e)?);
         if matches!(e, PfEpilogue::Store) {
             out.push(dense_glsl_opts(&DENSE_WH, *f, *c, e, false)?);
-            out.push(dense_glsl(&DENSE_WHX, *f, *c, e)?);
         }
     }
     out.push(determinism_glsl(&DENSE)?);
@@ -900,12 +1137,18 @@ pub fn sources(
     Ok(out)
 }
 
-#[path = "prefill_f16_bench.rs"]
-pub mod bench;
+#[path = "prefill_f16_attn.rs"]
+pub mod attn;
 #[path = "prefill_f16_check.rs"]
 pub mod check;
 #[path = "prefill_f16_det.rs"]
 mod det;
+#[path = "prefill_pdense.rs"]
+pub mod pdense;
+#[path = "prefill_resident.rs"]
+pub mod resident;
+#[path = "prefill_f16_sparse.rs"]
+pub mod sparse;
 pub use det::{
     DETERMINISM_SMALL, Determinism, determinism, determinism_glsl, ensure_deterministic,
 };

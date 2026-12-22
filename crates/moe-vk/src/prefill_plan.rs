@@ -14,6 +14,9 @@ use crate::device::{Gpu, RunMode};
 use crate::error::{Error, Result};
 use crate::seq::{Program, Stage};
 
+#[path = "prefill_reuse.rs"]
+pub(crate) mod reuse;
+
 use super::kern::PC_UNIT_OFFSET;
 use super::ops::{Cut, Live, Piece};
 
@@ -227,10 +230,19 @@ pub struct Recorded {
 impl Recorded {
     /// Records the planned submissions.
     pub fn record(gpu: &mut Gpu, planned: Vec<Planned>, dispatch_s: f64) -> Result<Recorded> {
+        Self::record_with(gpu, planned, |gpu, p| {
+            Program::build(gpu, &p.stages, dispatch_s)
+        })
+    }
+    fn record_with(
+        gpu: &mut Gpu,
+        planned: Vec<Planned>,
+        mut build: impl FnMut(&mut Gpu, &Planned) -> Result<Program>,
+    ) -> Result<Recorded> {
         let t = Instant::now();
         let mut programs = Vec::with_capacity(planned.len());
         for p in &planned {
-            match Program::build(gpu, &p.stages, dispatch_s) {
+            match build(gpu, p) {
                 Ok(prog) => programs.push(prog),
                 Err(e) => {
                     for prog in programs {

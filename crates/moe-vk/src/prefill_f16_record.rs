@@ -1,0 +1,209 @@
+//! Address-only adapter between device-f16 loads and T64/DG2 write records.
+use super::*;
+// Single-source integer offsets for the CPU check and GLSL. Word offsets
+// exclude the start of the corresponding projection. No padding in this shape.
+macro_rules! address {
+    ($name:ident,$glsl:ident,($($arg:ident),+),$expr:expr) => {
+        #[cfg(test)]
+        fn $name($($arg:u32),+) -> u32 { $expr }
+        const $glsl: &str=concat!("uint ", stringify!($name),"(",$("uint ",stringify!($arg),",",)+"uint unused_) { return ",stringify!($expr),"; }\n");
+    }
+}
+address!(
+    up_code,
+    UC,
+    (row, k, w),
+    row / 64 * 6528 + k / 4 * 1088 + (k % 4 * 64 + row % 64) * 4 + w
+);
+address!(
+    up_scale,
+    US,
+    (row, k),
+    row / 64 * 6528 + k / 4 * 1088 + 1024 + row % 64
+);
+address!(
+    down_code,
+    DC,
+    (c, j),
+    c / 32 * 3264 + 192 + c % 32 / 2 * 192 + j * 2 + c % 2
+);
+address!(down_scale, DS, (c, j), c / 32 * 3264 + 2 * j);
+
+/// The sole additional record layout admitted for prefill.
+pub fn accepts(shape: &ExpertShape, layout: moe_twin::variant2::Layout) -> bool {
+    use moe_twin::variant2::{DownLayout, UpLayout};
+    layout.up == UpLayout::T64
+        && layout.down == DownLayout::Grouped(2)
+        && (shape.latent, shape.hidden, shape.top_k) == (768, 4096, 10)
+}
+/// Use the same bits and reductions; change only the four address expressions.
+pub fn source(v: &F16Variant, shape: &ExpertShape, up: bool) -> Result<(String, String)> {
+    if (shape.latent, shape.hidden, shape.top_k) != (768, 4096, 10) {
+        return Err(Error::Plan("unsupported T64/DG2 shape".into()));
+    }
+    let (id, mut src) = expert_glsl(v, shape, up)?;
+    let tagged = format!("{id}/t64-dg2");
+    src = src.replacen(&id, &tagged, 1);
+    let at = src
+        .find("void main()")
+        .ok_or_else(|| Error::Plan("missing grouped entry".into()))?;
+    if up {
+        src.insert_str(at, &[UC, US].concat());
+    } else {
+        src.insert_str(at, &[DC, DS].concat());
+    }
+    let loads = if up {
+        [
+            (
+                "W.w[cb + kb * BITS + b_]",
+                "W.w[wbase + up_code(r0+r,kb,b_,0u)]",
+            ),
+            (
+                "BLOCK_SCALE(cb + CODE_WORDS, kb)",
+                "e8m0((W.w[wbase+up_scale(r0+r,kb,0u)] >> ((kb&3u)*8u)) & 255u)",
+            ),
+        ]
+    } else {
+        [
+            (
+                "wbase + W2_CODES + col * COL_WORDS + j",
+                "wbase + W2_CODES + down_code(col,j,0u)",
+            ),
+            (
+                "wbase + W2_SCALES + (col / 32u) * SBLK_WORDS + 2u * j",
+                "wbase + W2_CODES + down_scale(col,j,0u)",
+            ),
+        ]
+    };
+    for (from, to) in loads {
+        if src.matches(from).count() != 1 {
+            return Err(Error::Plan(format!("expected one grouped load: {from}")));
+        }
+        src = src.replace(from, to);
+    }
+    Ok((tagged, src))
+}
+
+/// Read the writer's T64/DG2 records with paired prompt products. The
+/// cooperative multiply, scale byte selection and reduction order are unchanged.
+pub fn pair_source(
+    shape: ExpertShape,
+    up: bool,
+    packed: bool,
+    fast: bool,
+) -> Result<(String, String)> {
+    let (id, mut src) = pair::source_variant(shape, up, packed, fast)?;
+    let at = src
+        .find("void main()")
+        .ok_or_else(|| Error::Plan("missing paired entry".into()))?;
+    src.insert_str(at, &[UC, US, DC, DS].concat());
+    // KDW is 32 columns. Each block consumes four code words per row.
+    for (from, to, count) in [
+        (
+            "(wr)+CODE_WORDS+((blk)>>2u)",
+            "wbase+up_scale(row_,(blk),0u)",
+            2,
+        ),
+        (
+            "wr_ + (((b) * KDW) >> 3u) + CODE_AT(t)",
+            "wbase + up_code(row_,(b),CODE_AT(t),0u)",
+            1,
+        ),
+        ("col_ * COL_WORDS + m8_", "down_code(col_,m8_,0u)", 1),
+        (
+            "W2_SCALES + (((b) * KDW) / 32u + q) * SBLK_WORDS + 2u * m8_",
+            "W2_CODES + down_scale((b)*KDW+q*32u,m8_,0u)",
+            1,
+        ),
+    ] {
+        if src.matches(from).count() != count {
+            return Err(Error::Plan(format!("unexpected paired load: {from}")));
+        }
+        src = src.replace(from, to);
+    }
+    Ok((format!("{id}/t64-dg2"), src))
+}
+
+pub(crate) fn pair_pipelines(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    shape: ExpertShape,
+    packed: bool,
+    fast: bool,
+) -> Result<(PipelineId, PipelineId)> {
+    pair::check_device(gpu, packed)?;
+    let mut make = |up| {
+        let (id, g) = pair_source(shape, up, packed, fast)?;
+        pipeline(gpu, kernels, &id, &g, 32)
+    };
+    Ok((make(true)?, make(false)?))
+}
+
+pub(crate) fn pipelines(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    shape: &ExpertShape,
+    v: &F16Variant,
+) -> Result<(PipelineId, PipelineId)> {
+    ensure_deterministic(gpu, kernels)?;
+    let mut build = |up| {
+        let (id, g) = source(v, shape, up)?;
+        pipeline(gpu, kernels, &id, &g, v.subgroup)
+    };
+    Ok((build(true)?, build(false)?))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moe_twin::variant2::*;
+    #[test]
+    fn packed_pair_sources() {
+        let shape = ExpertShape {
+            latent: 768,
+            hidden: 4096,
+            top_k: 10,
+        };
+        for (packed, fast) in [(false, false), (true, false), (true, true)] {
+            for up in [false, true] {
+                let (id, source) = pair_source(shape, up, packed, fast).unwrap();
+                assert!(id.ends_with("/t64-dg2"));
+                assert!(!source.contains("(wr)+CODE_WORDS"));
+                assert!(!source.contains("col_ * COL_WORDS"));
+                assert!(source.contains("up_code(row_"));
+                assert!(source.contains("down_code(col_"));
+            }
+        }
+    }
+    #[test]
+    fn full_record_matches_twin() {
+        let s = ExpertShape {
+            latent: 768,
+            hidden: 4096,
+            top_k: 10,
+        };
+        for row in 0..s.hidden {
+            for k in 0..s.latent / 32 {
+                for w in 0..4 {
+                    assert_eq!(up_code(row, k, w), t64_code(s, row, k, w));
+                }
+                assert_eq!(up_scale(row, k), t64_scale(s, row, k / 4));
+            }
+        }
+        for c in 0..s.hidden {
+            for j in 0..s.latent / 8 {
+                assert_eq!(
+                    down_code(c, j) + s.w2_code_offset(),
+                    grouped_code(s, 2, c, j)
+                );
+                assert_eq!(
+                    down_scale(c, j) + s.w2_code_offset(),
+                    grouped_scale(s, c / 32, 2 * j)
+                );
+            }
+        }
+        for up in [false, true] {
+            let (id, g) = source(&EXPERT, &s, up).unwrap();
+            assert!(g.contains(&id));
+        }
+    }
+}

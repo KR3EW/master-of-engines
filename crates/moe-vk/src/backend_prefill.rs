@@ -168,7 +168,11 @@ impl VkBackend {
                 strict: self.opts.strict,
                 ..self.opts.prefill.clone()
             };
-            self.prefill = Some(Prefill::new(&mut self.gpu, &self.model, po)?);
+            let mut pf = Prefill::new(&mut self.gpu, &self.model, po)?;
+            if self.opts.prefill.pdense_resident {
+                pf.resident = self.resident.clone();
+            }
+            self.prefill = Some(pf);
         }
         Ok(())
     }
@@ -195,7 +199,7 @@ impl VkBackend {
             .prefill
             .take()
             .ok_or_else(|| Error::Plan("prefill path".into()))?;
-        let chunk = self.opts.prefill_chunk;
+        let chunk = prompt_chunk(&self.opts, self.opts.prefill_chunk, tokens.len());
         let mut run = pf.start_prompt_mtp(
             conversation,
             base,
@@ -618,6 +622,7 @@ impl VkBackend {
             0 => self.opts.prefill_chunk,
             n => u32::try_from(n).unwrap_or(u32::MAX),
         };
+        let chunk = prompt_chunk(&self.opts, chunk, tokens.len());
         let mtp_before = mtp.then_some(c.last_hidden.as_slice());
         let run = pf.start_prompt_mtp(
             conversation,
@@ -627,7 +632,12 @@ impl VkBackend {
             dst,
             &[],
             chunk,
-            !request.outputs.is_empty(),
+            !request.outputs.is_empty()
+                && (!pf.options().last_only
+                    || request
+                        .outputs
+                        .iter()
+                        .any(|o| o.row + 1 != request.tokens.len())),
             mtp_before,
         );
         let chunk_rows = (chunk as usize).clamp(1, pf.options().max_rows as usize);
@@ -698,7 +708,7 @@ impl VkBackend {
                         st.run.add_snapshot(at - 1, slot);
                         st.snapshots.push((at, slot));
                     }
-                    Err(e) if st.strict => {
+                    Err(e) if st.strict || crate::audit::enabled() => {
                         self.stepping = Some(st);
                         let _ = self.abort_native(false);
                         return Err(e);
@@ -865,7 +875,14 @@ impl VkBackend {
         let d = self.model.desc.dim;
         let base = run.base;
         let outputs: &[PrefillOutput] = &request.outputs;
-        if run.hidden.len() != request.tokens.len() * d {
+        let last_only = self.opts.prefill.last_only
+            && outputs.iter().all(|o| o.row + 1 == request.tokens.len());
+        let expected = if last_only {
+            d
+        } else {
+            request.tokens.len() * d
+        };
+        if run.hidden.len() != expected {
             return Err(Error::Check("prefill: hidden states missing".into()));
         }
         // Rows the device cannot draw for need their logits on the host.
@@ -897,7 +914,10 @@ impl VkBackend {
         let pending = Pending {
             hidden: outputs
                 .iter()
-                .map(|o| run.hidden[o.row * d..(o.row + 1) * d].to_vec())
+                .map(|o| {
+                    let row = if last_only { 0 } else { o.row };
+                    run.hidden[row * d..(row + 1) * d].to_vec()
+                })
                 .collect(),
             ..Pending::default()
         };
@@ -1142,11 +1162,52 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     // of the check of its bound.
     let f16 = if opts.prefill.rounding == crate::prefill::f16::PrefillRounding::DeviceF16 {
         crate::prefill::f16::DENSE_SCRATCH_BYTES
-            + opts.prefill.audit.map_or(0, |a| a.max_bytes.max(4096))
+            + r * crate::prefill::f16::X_SCRATCH_BYTES_PER_ROW
+            + if opts.prefill.pdense_resident {
+                crate::prefill::f16::resident::BYTES
+            } else {
+                0
+            }
+    } else {
+        0
+    } + opts.prefill.audit.map_or(0, |a| a.max_bytes.max(4096));
+    // The work buffers of the union attention.
+    let union = opts.prefill.attn_union.map_or(0, |u| {
+        crate::prefill::f16::attn::UnionKey {
+            shape: moe_twin::attn::AttnShape {
+                dim: desc.dim as u32,
+                heads: a.heads as u32,
+                head_dim: a.head_dim as u32,
+                idx_heads: a.indexer_heads as u32,
+                idx_dim: a.indexer_dim as u32,
+                topk: a.topk as u32,
+                idx_eps: 0.0,
+            },
+            tile: u.tile.max(1),
+            batch: u.batch.clamp(1, qb as u32),
+            context: opts.max_context.max(1),
+        }
+        .bytes_for(&u.products)
+    });
+    // The lists of the non-zero expert columns per route tile.
+    let recording_cache = if opts.prefill.reuse_full { 1 << 20 } else { 0 };
+    let lists = if opts.prefill.expert_listed
+        && opts.prefill.rounding == crate::prefill::f16::PrefillRounding::DeviceF16
+    {
+        let tn = u64::from(
+            crate::prefill::f16::expert_choice(r as u32, true, opts.prefill.expert_tile_rows).tn(),
+        );
+        ((r * top_k).div_ceil(tn) + experts) * (hidden + 1) * 4
     } else {
         0
     };
-    (work + attn + mirror + scores + experts_buf) * 4 + (8 << 20) + f16
+    (work + attn + mirror + scores + experts_buf) * 4
+        + (8 << 20)
+        + f16
+        + union
+        + lists
+        + recording_cache
+        + 8 * u64::from(opts.prefill.pair.is_some())
 }
 
 impl VkBackend {
@@ -1231,5 +1292,27 @@ fn trace_chunk(
     });
     if writeln!(file, "{line}").is_err() {
         *trace = None;
+    }
+}
+// The workspace covers the larger case; only the active range changes.
+fn prompt_chunk(opts: &VkOptions, requested: u32, rows: usize) -> u32 {
+    if opts.prefill.pair.is_some() && requested == 8192 && rows < 4096 {
+        4096
+    } else {
+        requested
+    }
+}
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+    #[test]
+    fn prompt_size_switch() {
+        let mut opts = VkOptions::default();
+        assert_eq!(prompt_chunk(&opts, 8192, 516), 8192);
+        opts.prefill.pair = Some(crate::prefill::f16::pair::Choice::H128x);
+        for (rows, chunk) in [(4095, 4096), (4096, 8192), (8192, 8192)] {
+            assert_eq!(prompt_chunk(&opts, 8192, rows), chunk);
+            assert_eq!(prompt_chunk(&opts, 4096, rows), 4096);
+        }
     }
 }
