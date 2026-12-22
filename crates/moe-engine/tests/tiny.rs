@@ -617,11 +617,14 @@ fn copied_chains_give_exactly_the_tokens_of_plain_writing() {
         for (s, sampler) in samplers().into_iter().take(2).enumerate() {
             let ask = || request(&prompt, 120, sampler.clone(), 31);
             let (plain, plain_summary) = run(&tiny.drafting(Policy::Off), ask());
-            for (max_rows, start, min_match) in [(8, 8, 3), (128, 1, 1)] {
+            for (max_rows, start, min_match, wide_rows) in
+                [(8, 8, 3, 0), (128, 1, 1, 0), (4, 8, 3, 8)]
+            {
                 let engine = tiny.engine(EngineConfig {
                     draft: Policy::FixedDepth(1),
                     copy: CopyConfig {
                         max_rows,
+                        wide_rows,
                         start,
                         min_match,
                         resume: 2,
@@ -630,7 +633,8 @@ fn copied_chains_give_exactly_the_tokens_of_plain_writing() {
                     ..EngineConfig::default()
                 });
                 let (tokens, summary) = run(&engine, ask());
-                let what = format!("text {case}, sampler {s}, {max_rows} rows from {start}");
+                let what =
+                    format!("text {case}, sampler {s}, {max_rows}/{wide_rows} rows from {start}");
                 assert_eq!(tokens, plain, "{what}");
                 assert_eq!(summary.finish, plain_summary.finish, "{what}");
                 let stats = engine.stats();

@@ -403,9 +403,10 @@ impl VkBackend {
     /// a pass, and whether they are a folded plan proved by the rehearsal.
     pub fn record_decode(&mut self) -> Result<Vec<(usize, bool)>> {
         let wide = self.opts.reserve_pages;
+        let proved: Vec<u32> = self.decode_pack.entries.iter().map(|e| e.rows).collect();
         FOLDS
             .into_iter()
-            .filter(|&rows| rows <= 4 || wide)
+            .filter(|rows| *rows <= 4 || wide || proved.contains(rows))
             .map(|rows| {
                 self.ensure_program(rows, false)?;
                 let p = &self.programs[&(rows, false)].program;

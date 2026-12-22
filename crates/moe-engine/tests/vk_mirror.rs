@@ -378,7 +378,7 @@ fn copied_chains_on_the_device_equal_plain_writing() {
             vk,
             EngineConfig {
                 draft,
-                copy: CopyConfig::rows(rows),
+                copy: CopyConfig::up_to(rows),
                 sure_source,
                 shortlist_keep,
                 max_rows_per_pass: 8,
@@ -417,4 +417,123 @@ fn copied_chains_on_the_device_equal_plain_writing() {
             }
         }
     }
+}
+
+/// Eight rows where copies hold ([`CopyConfig::up_to`]): the passes are taken, some chains
+/// break, and every token stays that of plain writing, greedy and drawn.
+#[test]
+fn wide_copied_chains_on_the_device_equal_plain_writing() {
+    let Some(dir) = tiny_dir() else { return };
+    let tokenizer = Tekken::from_file(dir.join("tekken.json")).unwrap();
+    let texts = [
+        "one two three four. ".repeat(12),
+        "let total = price * count; // Summe je Zeile\n".repeat(8),
+        "Der Hafen lag still. Die Boote lagen still. Der Wind lag still. ".repeat(6),
+    ];
+    let samplers = [
+        SamplerParams::greedy(),
+        SamplerParams {
+            temperature: 0.7,
+            ..SamplerParams::greedy()
+        },
+    ];
+    // Eight rows start cheap, so that the first long copy tries them; from then on the
+    // measured time of the device decides.
+    let cost = moe_engine::CostChoice::Given(moe_engine::DeviceCost {
+        name: "test".into(),
+        profile: moe_draft::CostProfile::new(vec![1.0, 1.1, 1.2, 1.3, 1.35, 1.4, 1.4, 1.4])
+            .unwrap(),
+        draft_step_s: 0.1,
+        draft_step_list_s: None,
+        max_rows: Some(4),
+    });
+    let (mut wide, mut broken) = (0, 0);
+    for (case, text) in texts.iter().enumerate() {
+        let prompt = PromptFormat::new(&tokenizer)
+            .unwrap()
+            .encode_chat(&ChatRequest {
+                messages: vec![Message::user(text.as_str())],
+                ..ChatRequest::default()
+            })
+            .unwrap()
+            .tokens;
+        for (s, sampler) in samplers.iter().enumerate() {
+            let mut plain = None;
+            for (draft, rows) in [
+                (Policy::Off, 0),
+                (Policy::OneOrTwo, 4),
+                (Policy::OneOrTwo, 8),
+            ] {
+                let vk = match VkBackend::open(
+                    &dir,
+                    VkOptions {
+                        max_context: 1024,
+                        device: moe_vk::DeviceConfig {
+                            abort_s: 30.0,
+                            fence_timeout_s: 60.0,
+                            min_buffer_bytes: 128 << 20,
+                            ..moe_vk::DeviceConfig::default()
+                        },
+                        ..VkOptions::default()
+                    },
+                ) {
+                    Ok(vk) => vk,
+                    Err(e) => {
+                        eprintln!("SKIP: no usable Vulkan backend ({e})");
+                        return;
+                    }
+                };
+                let engine = Engine::start(
+                    vk,
+                    EngineConfig {
+                        draft,
+                        copy: CopyConfig::up_to(rows),
+                        cost: cost.clone(),
+                        max_rows_per_pass: 8,
+                        eos: Vec::new(),
+                        ..EngineConfig::default()
+                    },
+                )
+                .unwrap();
+                let (tokens, _) = engine
+                    .generate(Request {
+                        prompt: prompt.clone(),
+                        sampler: sampler.clone(),
+                        seed: Some(11),
+                        max_tokens: 200,
+                        stop_sequences: Vec::new(),
+                        logprobs: None,
+                        prediction: Vec::new(),
+                        cache_key: None,
+                        draft: None,
+                        pass_rule: None,
+                    })
+                    .unwrap()
+                    .collect()
+                    .unwrap();
+                let stats = engine.stats();
+                let of = |n: u32| {
+                    let b = stats.passes_by_rows.iter().find(|b| b.rows == n);
+                    b.map_or(0, |b| b.passes)
+                };
+                eprintln!(
+                    "text {case}, sampler {s}, up to {rows}: {:?}, passes of 4: {}, of 8: {}",
+                    stats.copied,
+                    of(4),
+                    of(8)
+                );
+                match &plain {
+                    None => plain = Some(tokens),
+                    Some(plain) => {
+                        assert_eq!(&tokens, plain, "text {case}, sampler {s}, {rows} rows");
+                    }
+                }
+                assert!(rows == 8 || of(8) == 0);
+                wide += of(8);
+                broken += stats.copied.broken;
+            }
+        }
+    }
+    eprintln!("{wide} passes of eight rows, {broken} broken chains");
+    assert!(wide > 0, "no pass of eight rows");
 }

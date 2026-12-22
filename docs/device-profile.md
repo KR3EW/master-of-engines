@@ -23,6 +23,10 @@ Two or three copy within their share of the pass, from four on there is no room 
 `copy_rows` in a profile) sets the rows, 0 turns it off. The counters are under
 `copied_chains`.
 
+With 8, one conversation that writes alone gets eight rows where they pay: the share of copied
+tokens that were right lately is weighed against the measured time of such a pass. Where edits
+are dense, or eight rows are too slow, it stays with four. Several conversations share four.
+
 Three more switches with the same output either way; the preset has the second:
 
 - `--sure-source` (`"sure_source":true` in a run) leaves out the step of the draft head

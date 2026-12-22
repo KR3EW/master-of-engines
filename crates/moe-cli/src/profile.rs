@@ -308,7 +308,7 @@ impl Profile {
         let p = &v.prefill;
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
-            || !(v.copy_rows == 0 || (2..=4).contains(&v.copy_rows))
+            || !matches!(v.copy_rows, 0 | 2..=4 | 8)
             || (v.keep_shortlist && v.write["fast"].get("draft_panel").is_none())
             || !CHUNKS.contains(&p.chunk)
             || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
@@ -627,7 +627,7 @@ mod tests {
                 );
             }
         }
-        for (key, bad) in [("copy_rows", 1), ("copy_rows", 8)] {
+        for (key, bad) in [("copy_rows", 1), ("copy_rows", 5)] {
             let mut wrong = v.clone();
             wrong[key] = bad.into();
             assert!(Profile::parse(&wrong.to_string()).is_err(), "{key} {bad}");

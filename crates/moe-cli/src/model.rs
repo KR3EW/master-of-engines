@@ -581,6 +581,7 @@ fn load_vulkan(
             args.profile.as_ref().is_some_and(|p| p.chain),
             args.profile.as_ref().is_some_and(|p| p.one),
             args.users.unwrap_or(1),
+            copy_rows(args) > 4,
         )
         .map_err(|e| format!("first use: {e}"))?;
         if !isolated {
@@ -772,17 +773,24 @@ pub fn first_use_limit(abort_after: f64, first_use: Option<f64>) -> Result<f64, 
 /// drivers without long device work; done here, it does not fall into the first request. It
 /// runs under the abort limit the backend has: this function changes no limit. Returns the
 /// seconds it took. Changes no state the engine sees (its conversations are closed again).
+/// With `wide` one user's passes of eight rows are folded like the smaller ones.
 fn warm_up(
     vk: &mut VkBackend,
     max_rows: usize,
     chain: bool,
     one: bool,
     users: u32,
+    wide: bool,
 ) -> Result<(f64, Vec<u32>), moe_vk::Error> {
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
 
     let started = std::time::Instant::now();
+    let folds: &[usize] = if wide && max_rows >= 8 {
+        &[1, 2, 3, 4, 8]
+    } else {
+        &[1, 2, 3, 4]
+    };
     let desc = vk.desc().clone();
     let vocab = desc.vocab;
     let options = PassOptions {
@@ -880,8 +888,8 @@ fn warm_up(
                 vk.fork(conversation, copy, None)?;
                 // After both isolated rounds, at the longest prefix.
                 if one && users == 1 && i == 1 && vendor && moe_vk::audit::in_bundled_warmup() {
-                    let toks = warm_tokens(9, 4, vocab);
-                    for n in 1..=4 {
+                    let toks = warm_tokens(9, 8, vocab);
+                    for &n in folds {
                         vk.qualify_decode(
                             &warm_chain(copy, want, &toks[..n], true),
                             &options,
@@ -905,8 +913,8 @@ fn warm_up(
             // lies between, the longest prefix is still there, and no request waits.
             if one && users == 1 && i == 1 && moe_vk::audit::in_bundled_warmup() {
                 vk.fork(conversation, copy, None)?;
-                let toks = warm_tokens(9, 4, vocab);
-                for n in 1..=4 {
+                let toks = warm_tokens(9, 8, vocab);
+                for &n in folds {
                     vk.requalify_decode(
                         &warm_chain(copy, want, &toks[..n], true),
                         &options,
@@ -1185,10 +1193,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         backend,
         memory_plan,
         prefill_chunk: args.prefill_chunk,
-        copy_rows: args
-            .copy_rows
-            .or(args.profile.as_ref().map(|p| p.copy_rows))
-            .unwrap_or(0),
+        copy_rows: copy_rows(args),
         sure_source: args.sure_source,
         keep_shortlist: args.keep_shortlist
             || args.profile.as_ref().is_some_and(|p| p.keep_shortlist),
@@ -1309,6 +1314,13 @@ pub fn parse_draft(value: &str) -> Result<Policy, String> {
     }
 }
 
+/// `--copy-rows`, else what the device profile says.
+fn copy_rows(args: &BackendArgs) -> usize {
+    args.copy_rows
+        .or(args.profile.as_ref().map(|p| p.copy_rows))
+        .unwrap_or(0)
+}
+
 /// Parses `--copy-rows`: 0 or 2 to 8, the widest pass every backend computes with the bits of
 /// single rows. Longer chains would have to go through the prompt path, which rounds
 /// differently on some devices.
@@ -1339,7 +1351,7 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         } else {
             EngineConfig::default().max_rows_per_pass
         },
-        copy: moe_engine::CopyConfig::rows(loaded.copy_rows),
+        copy: moe_engine::CopyConfig::up_to(loaded.copy_rows),
         sure_source: if loaded.sure_source { SURE } else { 0.0 },
         shortlist_keep: loaded.keep_shortlist,
         // The engine takes the vendor's recommendation from the model description.

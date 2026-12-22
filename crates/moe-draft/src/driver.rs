@@ -504,6 +504,9 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         }
         s.active.sort_unstable();
         let n_active = s.active.len();
+        // What the widest copied chain costs in passes of the usual one, as measured so far.
+        let wide_price = gate.expected_pass_seconds(cfg.copy.wide_rows)
+            / gate.expected_pass_seconds(cfg.copy.max_rows);
         let vocab = model.vocab_size();
         // A fixed depth is the same for every conversation: what fits the pass if all that
         // may draft do. Nobody drafts at the expense of another conversation, and no step is
@@ -520,7 +523,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         let copies = running == 1
             || (running == n_active
                 && matches!(cfg.policy, Policy::FixedDepth(1..) | Policy::OneOrTwo));
-        let copy_room = |n: usize| cfg.copy.max_rows.saturating_sub(n);
+        let copy_room = |n: usize| cfg.copy.most_rows(running).saturating_sub(n);
         let drafts = |conv: &Conversation| {
             policy != Policy::Off
                 && conv.draft.unwrap_or(
@@ -872,7 +875,11 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 copy.observe(&cfg.copy, &conv.tokens[first_new..]);
                 if running == 1 && conv.draft != Some(false) {
                     let left = conv.stop.remaining().saturating_sub(1);
-                    copy.plan(&cfg.copy, usize::try_from(left).unwrap_or(usize::MAX));
+                    copy.plan(
+                        &cfg.copy,
+                        usize::try_from(left).unwrap_or(usize::MAX),
+                        wide_price,
+                    );
                 }
                 // The next pass is known already: the draft head has nothing to add.
                 if !copy.chain.is_empty() {
@@ -952,7 +959,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                     && conv.draft != Some(false)
                     && let Some(copy) = &mut conv.copy
                 {
-                    copy.plan(&cfg.copy, left.unwrap_or(usize::MAX));
+                    copy.plan(&cfg.copy, left.unwrap_or(usize::MAX), wide_price);
                     if !copy.chain.is_empty() {
                         s.copiers.push(ci);
                     }

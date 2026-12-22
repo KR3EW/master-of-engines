@@ -128,7 +128,11 @@ impl moe_server::Engine for Engine {
                 config.read_pause.as_secs_f64() * 1e3,
                 config.read_pause_long.as_secs_f64() * 1e3
             ],
-            "copy_rows": config.copy.max_rows.min(config.max_rows_per_pass),
+            "copy_rows": config
+                .copy
+                .max_rows
+                .max(config.copy.wide_rows)
+                .min(config.max_rows_per_pass),
             "sure_source": config.sure_source,
             "prefill_chunk": self.prefill_chunk(),
         }))

@@ -24,6 +24,10 @@ pub struct CopyConfig {
     /// 2 the rule is off. No larger than the widest pass the backend computes with the same
     /// bits as a single row.
     pub max_rows: usize,
+    /// Rows of the chain while one conversation is running and its copies hold well enough to
+    /// be worth the longer pass; no more than [`CopyConfig::max_rows`]: no wider chain. The
+    /// share of several conversations never grows with it.
+    pub wide_rows: usize,
     /// Confirmed tokens before the first chain.
     pub start: usize,
     /// Shortest repetition that is followed at all.
@@ -37,10 +41,14 @@ pub struct CopyConfig {
 /// How far from the break of a run its continuation is looked for, in tokens.
 const NEAR: usize = 48;
 
+/// What an older prediction counts against the next one.
+const KEEP: f64 = 0.99;
+
 impl Default for CopyConfig {
     fn default() -> Self {
         Self {
             max_rows: 0,
+            wide_rows: 0,
             start: 8,
             min_match: 3,
             resume: 3,
@@ -55,6 +63,32 @@ impl CopyConfig {
             max_rows,
             ..Self::default()
         }
+    }
+
+    /// Chains of up to `rows` rows; beyond four only where that pays
+    /// ([`CopyConfig::wide_rows`]).
+    pub fn up_to(rows: usize) -> Self {
+        Self {
+            wide_rows: if rows > 4 { rows } else { 0 },
+            ..Self::rows(rows.min(4))
+        }
+    }
+
+    /// Most rows of a pass with `running` conversations.
+    pub(crate) fn most_rows(&self, running: usize) -> usize {
+        if running == 1 && self.on() {
+            self.max_rows.max(self.wide_rows)
+        } else {
+            self.max_rows
+        }
+    }
+
+    /// Whether [`CopyConfig::wide_rows`] rows are worth `price` passes of
+    /// [`CopyConfig::max_rows`], if a copied token is right with chance `hold`: a chain of `n`
+    /// rows brings `1 + hold + ... + hold^(n-1)` tokens.
+    fn wide_pays(&self, hold: f64, price: f64) -> bool {
+        let tokens = |n: usize| (0..n as i32).map(|i| hold.powi(i)).sum::<f64>();
+        self.wide_rows > self.max_rows && tokens(self.wide_rows) > price * tokens(self.max_rows)
     }
 
     /// Whether chains are used at all.
@@ -107,6 +141,9 @@ pub(crate) struct CopyState {
     broke: Option<usize>,
     /// The run goes on behind that break.
     resumed: bool,
+    /// Right and wrong predictions within runs that carry chains, older ones counting less.
+    held: f64,
+    broken: f64,
     /// Tokens for the next pass after the mandatory row.
     pub(crate) chain: Vec<Token>,
 }
@@ -122,6 +159,8 @@ impl CopyState {
             since: 0,
             broke: None,
             resumed: false,
+            held: 0.0,
+            broken: 0.0,
             chain: Vec::new(),
         }
     }
@@ -135,8 +174,18 @@ impl CopyState {
                     self.at = Some(at + 1);
                     self.confirmed += 1;
                     self.since += 1;
+                    if self.confirmed == cfg.start {
+                        self.held += cfg.start as f64;
+                    } else if self.confirmed > cfg.start || self.resumed {
+                        self.held = self.held * KEEP + 1.0;
+                        self.broken *= KEEP;
+                    }
                 }
                 Some(at) => {
+                    if self.confirmed >= cfg.start || self.resumed {
+                        self.held *= KEEP;
+                        self.broken = self.broken * KEEP + 1.0;
+                    }
                     // One wrong guess about the continuation, and the count starts at zero.
                     let long = self.confirmed
                         >= if self.resumed {
@@ -197,15 +246,25 @@ impl CopyState {
             .find(|&end| tokens[end + 1 - n..=end] == *newest)
     }
 
-    /// Prepares the chain of the next pass, at most `budget` tokens.
-    pub(crate) fn plan(&mut self, cfg: &CopyConfig, budget: usize) {
+    /// Chance that the next copied token is right, by the runs so far.
+    fn hold(&self) -> f64 {
+        (self.held + 1.0) / (self.held + self.broken + 2.0)
+    }
+
+    /// Prepares the chain of the next pass, at most `budget` tokens. `price`: what a pass of
+    /// [`CopyConfig::wide_rows`] costs in passes of [`CopyConfig::max_rows`].
+    pub(crate) fn plan(&mut self, cfg: &CopyConfig, budget: usize, price: f64) {
         self.chain.clear();
         let Some(at) = self.at else { return };
         let start = if self.resumed { cfg.resume } else { cfg.start };
-        let len = cfg
-            .rows_from(self.confirmed, start)
-            .saturating_sub(1)
-            .min(budget);
+        let rows = cfg.rows_from(self.confirmed, start);
+        let wide = self.confirmed >= cfg.wide_rows && cfg.wide_pays(self.hold(), price);
+        let rows = if rows > 0 && wide {
+            cfg.wide_rows
+        } else {
+            rows
+        };
+        let len = rows.saturating_sub(1).min(budget);
         if len > 0 {
             let from = crate::lookup::Match {
                 end: at,
@@ -231,6 +290,55 @@ mod tests {
         assert_eq!(CopyConfig::rows(8).rows_after(500), 8);
     }
 
+    /// Eight rows where copies hold long enough for their price, four elsewhere, and never
+    /// eight where they cost as much as two passes of four.
+    #[test]
+    fn wide_chains_have_to_pay() {
+        let cfg = CopyConfig::up_to(8);
+        assert_eq!((cfg.max_rows, cfg.wide_rows), (4, 8));
+        assert_eq!((cfg.most_rows(1), cfg.most_rows(2)), (8, 4));
+        assert_eq!(CopyConfig::up_to(4), CopyConfig::rows(4));
+        assert_eq!(CopyConfig::up_to(0), CopyConfig::rows(0));
+        // Twice the rows bring 1 + hold^4 times the tokens.
+        for (hold, price, pays) in [
+            (0.97, 1.85, true),
+            (0.95, 1.85, false),
+            (0.95, 1.80, true),
+            (1.0, 2.0, false),
+            (1.0, 1.99, true),
+        ] {
+            assert_eq!(cfg.wide_pays(hold, price), pays, "{hold} {price}");
+        }
+        let prompt: Vec<Token> = (100..1100).collect();
+        // Copies `runs` pieces of `run` tokens with one changed token between them.
+        let after = |run: usize, runs: usize, price: f64| {
+            let mut s = CopyState::new(&cfg, &prompt);
+            for k in 0..runs {
+                let from = k * (run + 1);
+                s.observe(&cfg, &prompt[from..from + run]);
+                s.observe(&cfg, &[9000 + k as Token]);
+            }
+            let from = runs * (run + 1);
+            s.observe(&cfg, &prompt[from..from + 12]);
+            s.plan(&cfg, 99, price);
+            s.chain.len() + 1
+        };
+        assert_eq!(after(80, 6, 1.8), 8);
+        assert_eq!(after(14, 20, 1.8), 4);
+        assert_eq!(after(80, 6, 2.0), 4);
+        // The first copy has to hold for a while; without the wide chain it never matters.
+        assert_eq!(after(14, 0, 1.8), 4);
+        let mut s = CopyState::new(&cfg, &prompt);
+        s.observe(&cfg, &prompt[..60]);
+        s.plan(&cfg, 99, 1.8);
+        assert_eq!(s.chain, prompt[60..67]);
+        s.plan(&cfg, 5, 1.8);
+        assert_eq!(s.chain, prompt[60..65]);
+        let plain = CopyConfig::rows(4);
+        s.plan(&plain, 99, 1.0);
+        assert_eq!(s.chain.len(), 3);
+    }
+
     #[test]
     fn a_wrong_token_ends_the_run() {
         let cfg = CopyConfig {
@@ -240,25 +348,25 @@ mod tests {
         let prompt: Vec<Token> = (100..200).collect();
         let mut s = CopyState::new(&cfg, &prompt);
         s.observe(&cfg, &prompt[20..27]);
-        s.plan(&cfg, 99);
+        s.plan(&cfg, 99, 2.0);
         assert!(s.chain.is_empty(), "seven tokens are not enough");
         s.observe(&cfg, &prompt[27..28]);
-        s.plan(&cfg, 99);
+        s.plan(&cfg, 99, 2.0);
         assert_eq!(s.chain, prompt[28..35]);
-        s.plan(&cfg, 3);
+        s.plan(&cfg, 3, 2.0);
         assert_eq!(s.chain, prompt[28..31]);
         s.observe(&cfg, &prompt[28..36]);
-        s.plan(&cfg, 99);
+        s.plan(&cfg, 99, 2.0);
         assert_eq!(s.chain, prompt[36..51]);
         // One other token, then the copy goes on: the count starts again.
         s.observe(&cfg, &[7]);
-        s.plan(&cfg, 99);
+        s.plan(&cfg, 99, 2.0);
         assert!(s.chain.is_empty());
         s.observe(&cfg, &prompt[37..44]);
-        s.plan(&cfg, 99);
+        s.plan(&cfg, 99, 2.0);
         assert!(s.chain.is_empty());
         s.observe(&cfg, &prompt[44..45]);
-        s.plan(&cfg, 99);
+        s.plan(&cfg, 99, 2.0);
         assert_eq!(s.chain, prompt[45..52]);
     }
 
@@ -271,7 +379,7 @@ mod tests {
         let run = |written: &[Token], cfg: &CopyConfig| {
             let mut s = CopyState::new(cfg, &prompt);
             s.observe(cfg, written);
-            s.plan(cfg, 99);
+            s.plan(cfg, 99, 2.0);
             s.chain
         };
         let old = CopyConfig {
@@ -307,7 +415,7 @@ mod tests {
         let mut s = CopyState::new(&cfg, &[1, 2, 3]);
         for t in 10..500 {
             s.observe(&cfg, &[t]);
-            s.plan(&cfg, 99);
+            s.plan(&cfg, 99, 2.0);
             assert!(s.chain.is_empty());
         }
     }

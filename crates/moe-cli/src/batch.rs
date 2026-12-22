@@ -570,7 +570,7 @@ fn one(
         _ => {}
     }
     if let Some(rows) = r.copy_rows {
-        config.copy = moe_engine::CopyConfig::rows(rows);
+        config.copy = moe_engine::CopyConfig::up_to(rows);
     }
     if let Some(on) = r.sure_source {
         config.sure_source = if on { model::SURE } else { 0.0 };

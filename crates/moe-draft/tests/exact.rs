@@ -209,6 +209,8 @@ fn random_case(rng: &mut TestRng) -> Case {
         },
         copy: CopyConfig {
             max_rows: [0, 4, 8, 64, 128][rng.below(5) as usize],
+            // Taken from a draw above, like `seed_pick`.
+            wide_rows: [0, 8, 16][(picker.seed / 3 % 3) as usize],
             start: 1 + rng.below(9) as usize,
             min_match: 1 + rng.below(4) as usize,
             resume: rng.below(6) as usize,
@@ -355,6 +357,15 @@ fn truth(case: &Case, conversation: ConversationId, prompt: &[Token], len: usize
     all
 }
 
+/// Most rows a copied chain may take a pass to: the wide chain is for one conversation alone.
+fn copy_limit(copy: &CopyConfig, active: usize) -> usize {
+    if active == 1 && copy.max_rows >= 2 {
+        copy.max_rows.max(copy.wide_rows)
+    } else {
+        copy.max_rows
+    }
+}
+
 fn check_counters(driver: &Driver<ToyModel, NoisePicker>, max_rows: usize) {
     let stats = driver.stats();
     let toy = driver.model().counters();
@@ -415,7 +426,9 @@ fn single_conversation_is_identical_to_no_draft() {
         assert_eq!(driver.stats().tokens, want.len() as u64);
         check_counters(
             &driver,
-            case.cfg.max_rows_per_pass.max(case.cfg.copy.max_rows),
+            case.cfg
+                .max_rows_per_pass
+                .max(copy_limit(&case.cfg.copy, 1)),
         );
         assert!(
             driver.model().committed(conversation).is_none(),
@@ -480,7 +493,7 @@ fn several_conversations_are_identical_to_single_generation() {
                 rows <= case
                     .cfg
                     .max_rows_per_pass
-                    .max(case.cfg.copy.max_rows)
+                    .max(copy_limit(&case.cfg.copy, active))
                     .max(active),
                 "case {case_no}"
             );

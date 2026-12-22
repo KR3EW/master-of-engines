@@ -1172,6 +1172,7 @@ impl<B: Backend> Worker<B> {
                 // confirmed. The limit of the engine holds, it keeps the bits.
                 copy: moe_draft::CopyConfig {
                     max_rows: config.copy.max_rows.min(config.max_rows_per_pass),
+                    wide_rows: config.copy.wide_rows.min(config.max_rows_per_pass),
                     ..config.copy
                 },
                 sure_source: config.sure_source,
