@@ -2,8 +2,8 @@
 
 An inference engine built for one thing: running Mixture-of-Experts language models as fast as the hardware allows.
 
-> **Status: 0.1.1, an early version.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
-> Strix Halo, 128 GB) for one user at a time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
+> **Status: 0.1.2, an early version.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
+> Strix Halo, 128 GB) for one to eight users at the same time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
 ## Why MoE
 
@@ -48,8 +48,8 @@ You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the 
 about 75 GB of memory the GPU can use, and the published checkpoint
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (63 GB).
 
-Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.1.1` into one
-directory (the kernel cache of 0.1.0 does not fit), then:
+Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.1.2` into one
+directory (the kernel cache of an earlier version does not fit), then:
 
 ```sh
 sha256sum --check SHA256SUMS
@@ -69,14 +69,14 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-At the default context of 24576 tokens the profile needs about 70.4 GB of GPU memory and keeps 4 GB free; at 65536
-tokens about 73.5 GB plus the same reserve. A start also asks for 10 GiB of system memory beyond that, for everything
-else on the machine. Details: [device profile](docs/device-profile.md),
+At the default context of 24576 tokens the profile needs at least 70.5 GB of GPU memory, at 65536 tokens 73.5 GB. It takes
+more where the machine has it, up to 85 GB, to keep finished conversations; `--hold 1` keeps it small. A start leaves
+16 GB of system memory for everything else on the machine. Details: [device profile](docs/device-profile.md),
 [server](docs/server.md).
 
 ## Measurements
 
-> **Placeholder:** the tables of speed below still show 0.1.0. The values of 0.1.1 follow after its measurement.
+> **Placeholder:** the tables of speed below still show 0.1.0. The values of 0.1.2 follow after its measurement.
 
 Measured over HTTP with `moe-bench` under the [methodology](docs/methodology.md), one user, with exactly the files
 attached to the release 0.1.0.
