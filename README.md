@@ -5,6 +5,31 @@ An inference engine built for one thing: running Mixture-of-Experts language mod
 > **Status: 0.1.0, the first release.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one user at a time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
+## Why MoE
+
+**Mixture-of-Experts models at full speed on a machine you own, straight from the original checkpoint, with numbers you
+can check yourself.**
+
+- **Built only for Mixture-of-Experts.** Such a model is large, but each token uses only a small part of it. Kernels,
+  memory layout and scheduling are designed around that one fact. There is no code path for dense models that would
+  force a compromise.
+- **No repacked download.** You load the files the model vendor published. Nobody has to wait for a converted version,
+  trust one, or host one. Weights are prepared in memory while they load.
+- **Drafting never decides.** The engine guesses tokens ahead to be faster, but the model itself verifies every single
+  one before you see it. A wrong guess costs a little time, not a wrong word.
+- **Numbers you can repeat.** The figures below come from exactly the files attached to the release, with the benchmark
+  tool and the rules in this repository. We publish medians, not best runs, and we name what is not measured yet. On the
+  [leaderboard](leaderboard/README.md) a result counts as confirmed only after two other people have reproduced it.
+- **Careful with your machine.** The memory plan is checked before any weights are uploaded, every kernel is checked by
+  SHA-256 before the GPU is opened, and no single GPU submission may run longer than 0.3 seconds. If something does not
+  fit, the engine says so and stops instead of trying its luck.
+- **Follow-up questions are cheap.** The server keeps the state of a conversation, so the next turn reads only what is
+  new.
+- **Open and written from scratch.** Apache-2.0, no code taken from other engines.
+
+What we do not claim: that MoE is the fastest engine today. That is the goal, and the leaderboard is where it has to be
+shown, under the same rules for everyone.
+
 ## Install and run
 
 You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the Vulkan driver RADV of Mesa 26.3.2,
@@ -69,11 +94,8 @@ What the deviation means and how it is measured: [accuracy](docs/accuracy.md).
 ## Goals
 
 - **Speed first.** Every design decision is judged by tokens per second on real hardware.
-- **MoE only.** No dense models. The engine is shaped around expert routing and what that means for memory traffic.
-- **Bring the public checkpoint.** MoE loads the weights the model vendor (or the community) already publishes.
-  Nobody should have to host or download an engine-specific repack.
-- **Honest numbers.** The fastest mode is the default, and its deviation from the reference model is always measured
-  and reported next to the speed. A community-verified leaderboard lives in this repository.
+- **Accuracy next to speed.** The fastest mode is the default. Its deviation from the reference model belongs next to
+  every speed figure; for 0.1.0 that measurement is still missing.
 - **Start narrow, stay open.** First target: AMD Strix / Strix Halo / Gorgon class machines with unified memory.
   First model: Mistral 5 Nano. The backend and model interfaces are kept open for more hardware and models.
 
