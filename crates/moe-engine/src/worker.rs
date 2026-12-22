@@ -1594,6 +1594,8 @@ impl<B: Backend> Worker<B> {
                     rec.tokens
                         .extend_from_slice(&prompt[rec.tokens.len()..committed]);
                 }
+                // The checkpoints of earlier chunks first: they lie before those of this one.
+                settle_checkpoints(rec, false);
                 for (position, checkpoint) in step.checkpoints {
                     let position = usize::try_from(position).unwrap_or(usize::MAX);
                     if position <= target {

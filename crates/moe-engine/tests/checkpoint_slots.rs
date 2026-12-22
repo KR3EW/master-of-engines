@@ -348,3 +348,19 @@ fn an_unrelated_long_prompt_after_a_long_chat() {
         }
     }
 }
+
+/// A prompt of three chunks leaves a resuming point at every chunk end, not only at its end.
+#[test]
+fn a_prompt_of_several_chunks_keeps_its_resuming_points() {
+    let e = engine(8);
+    let first = text(1, 20_000);
+    ask(&e, &first).unwrap();
+    let mut other = first[..17_000].to_vec();
+    other.extend(text(2, 3000));
+    let (_, summary) = e
+        .generate(Request::new(other, 4))
+        .unwrap()
+        .collect()
+        .unwrap();
+    assert_eq!(summary.cached_tokens as usize, 2 * CHUNK);
+}

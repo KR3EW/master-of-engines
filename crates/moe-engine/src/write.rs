@@ -375,6 +375,8 @@ impl<B: Backend, C: Choose> ConversationWriter<B, C> {
                     rec.tokens
                         .extend_from_slice(&tokens[rec.tokens.len()..committed]);
                 }
+                // The checkpoints of earlier chunks first: they lie before those of this one.
+                settle_checkpoints(rec, false);
                 for (position, checkpoint) in step.checkpoints {
                     keep_checkpoint(
                         rec,
