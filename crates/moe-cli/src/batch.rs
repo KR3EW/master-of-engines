@@ -379,6 +379,9 @@ pub fn run(args: &Args) -> Result<String, String> {
             .map_err(crate::profile::open_error)?;
         return Ok(format!("profile cache: {n} verified"));
     }
+    if backend_args.users.is_some_and(|n| n > 1) {
+        return Err("--users: batch runs write one conversation at a time".into());
+    }
     let mut runs = runs_of(&args.runs, backend_args.profile.as_ref())?;
     let t_load = Instant::now();
     if let Some(device) = &args.kernel_cache_for {

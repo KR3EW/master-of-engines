@@ -49,6 +49,26 @@ pub struct Args {
     /// Draft policy: off, gate, all, or a depth.
     #[arg(long)]
     draft: Option<String>,
+    /// How several writing users share a pass: `count` (default) by their number: up to two
+    /// with a draft each, three with one draft in turn, four and five without drafts and at
+    /// most four per pass, from six on all in one pass. `limits`: by `--pass-users` and
+    /// `--draft-users`. `pass_rule` in all requests at once overrides it.
+    #[arg(long, value_parser = ["count", "limits"])]
+    pass_rule: Option<String>,
+    /// Rule `limits`: most writing users with whom drafts are computed (default 1); with
+    /// more, every user gets one row per pass. All drafting users get the same depth, as far
+    /// as eight rows allow. A request overrides it with `draft: true` or `false`.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+    draft_users: Option<u32>,
+    /// Rule `limits`: most users in one write pass (default 4); with more, they take turns.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
+    pass_users: Option<u32>,
+    /// Milliseconds the writing users wait at most while prompts are read, before everybody
+    /// gets a token (default 200). More: a shorter time to the first token for those who
+    /// wait, longer gaps for those who write. While a prompt above 2,048 tokens is read it is
+    /// half of that. 0: one submission of the prompt, then one pass.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=2000))]
+    read_pause_ms: Option<u32>,
     /// TCP port to bind on the configured host.
     #[arg(long)]
     port: Option<u16>,
@@ -103,6 +123,45 @@ fn log(line: &serde_json::Value) {
     eprintln!("{line}");
 }
 
+impl Args {
+    fn shares_passes(&self) -> bool {
+        self.pass_rule.is_some()
+            || self.pass_users.is_some()
+            || self.draft_users.is_some()
+            || self.read_pause_ms.is_some()
+    }
+}
+
+/// How `users` conversations share the passes and the reading of prompts.
+fn share_passes(
+    config: &mut moe_engine::EngineConfig,
+    args: &Args,
+    users: usize,
+) -> Result<(), String> {
+    use moe_engine::PassRule;
+    let limited = args.pass_users.is_some() || args.draft_users.is_some();
+    config.pass_rule = match args.pass_rule.as_deref().map(PassRule::from_name) {
+        Some(Some(PassRule::Count)) if limited => {
+            return Err("--pass-users and --draft-users belong to --pass-rule limits".into());
+        }
+        Some(rule) => rule.ok_or("unknown --pass-rule")?,
+        None if limited => PassRule::Limits,
+        None => PassRule::Count,
+    };
+    config.max_active = users;
+    config.max_held = crate::profile::HELD;
+    config.serial_prompts = true;
+    config.conversations_per_pass = args.pass_users.unwrap_or(4) as usize;
+    config.draft_conversations = args.draft_users.unwrap_or(1) as usize;
+    if users > 1 && matches!(config.draft, moe_engine::Policy::FixedDepth(_)) {
+        // Every user the same depth: two rows each for up to four.
+        config.max_draft_rows = Some(8);
+    }
+    config.read_pause = std::time::Duration::from_millis(args.read_pause_ms.unwrap_or(200).into());
+    config.read_pause_long = config.read_pause / 2;
+    Ok(())
+}
+
 pub fn run(args: &Args) -> Result<String, String> {
     let mut backend = args.backend.clone();
     backend.resolve_profile()?;
@@ -144,10 +203,16 @@ pub fn run(args: &Args) -> Result<String, String> {
         log(&json!({"event": "memory_plan", "plan": plan}));
     }
     let mut engine_config = model::engine_config(&loaded, draft);
-    if backend.profile.is_some() {
-        engine_config.max_active = 1;
-        engine_config.max_held = crate::profile::HELD;
-        config.max_concurrent = 1;
+    if backend.profile.is_some() || backend.users.is_some() {
+        let users = backend.users.unwrap_or(1) as usize;
+        share_passes(&mut engine_config, args, users)?;
+        config.max_concurrent = users;
+    } else if args.shares_passes() {
+        return Err(
+            "--pass-rule, --pass-users, --draft-users and --read-pause-ms need --users or \
+             --device-profile"
+                .into(),
+        );
     }
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),
@@ -245,5 +310,44 @@ mod tests {
             (false, true)
         );
         assert!(sources(&["--draft-sources", "none"]).is_err());
+    }
+
+    #[test]
+    fn users_share_passes_by_their_number() {
+        use moe_engine::PassRule::{Count, Limits};
+        let shared = |more: &[&str]| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
+            let mut config = moe_engine::EngineConfig {
+                draft: moe_engine::Policy::FixedDepth(1),
+                ..Default::default()
+            };
+            share_passes(&mut config, &args, 8)?;
+            Ok::<_, String>((
+                config.pass_rule,
+                config.conversations_per_pass,
+                config.draft_conversations,
+                config.read_pause.as_millis(),
+                config.read_pause_long.as_millis(),
+            ))
+        };
+        assert_eq!(shared(&[]).unwrap(), (Count, 4, 1, 200, 100));
+        // A limit alone asks for the rule it belongs to.
+        assert_eq!(
+            shared(&["--pass-users", "3"]).unwrap(),
+            (Limits, 3, 1, 200, 100)
+        );
+        assert_eq!(
+            shared(&["--draft-users", "2", "--read-pause-ms", "0"]).unwrap(),
+            (Limits, 4, 2, 0, 0)
+        );
+        assert_eq!(shared(&["--pass-rule", "limits"]).unwrap().0, Limits);
+        for bad in [
+            &["--pass-rule", "count", "--pass-users", "3"][..],
+            &["--pass-rule", "wide"],
+            &["--read-pause-ms", "2001"],
+        ] {
+            assert!(shared(bad).is_err(), "{bad:?}");
+        }
     }
 }
