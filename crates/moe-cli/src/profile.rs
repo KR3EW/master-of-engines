@@ -261,6 +261,9 @@ pub struct Profile {
     /// Give a folded plan two clean series in a row and a second round to prove itself.
     #[serde(default)]
     patient_rehearsal: bool,
+    /// Make the buffers of the prompt path before the memory of the conversations.
+    #[serde(default)]
+    prefill_first: bool,
     prefill: Prompt,
     write: serde_json::Value,
 }
@@ -406,6 +409,7 @@ impl Profile {
         // pipeline blobs with the portable verified modules.
         o.device.pipeline_cache_file = None;
         o.patient_rehearsal = self.patient_rehearsal;
+        o.prefill_first = self.prefill_first;
         o.max_conversations = HELD as u32 + 1;
         // All their pages in one buffer, as large as the memory plan counts them: the write
         // path attends directly to one or two buffers only.

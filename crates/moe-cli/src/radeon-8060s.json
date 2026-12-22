@@ -7,6 +7,7 @@
   "direct": true,
   "one": true,
   "patient_rehearsal": true,
+  "prefill_first": true,
   "prefill": {
     "chunk": 10240,
     "pair": "h128v",
