@@ -70,6 +70,7 @@ use crate::model::{DeviceFfn, DeviceMixer, DeviceModel, LoadOptions, attn_shape}
 use crate::moe_block::{ExpertBuffers, MoeRegions, MoeSublayer};
 use crate::mtp::{HiddenSource, MtpOp, MtpRegion, MtpShape, MtpSpec};
 use crate::norm::{ReadSpec, push_read_params, read_stage};
+use crate::prefill::run::{Prefill, PrefillOptions};
 use crate::seq::{Program, Stage, Work};
 use crate::trunk::{
     CountSources, MAX_STAGE, MatrixRef, Params, ParamsBuilder, ProdSpec, ROW_TABLE_BASE, TrunkCtx,
@@ -139,6 +140,9 @@ pub struct VkOptions {
     /// times and gets one more round at the end of the warm-up. Off: three series, and the last
     /// one decides.
     pub patient_rehearsal: bool,
+    /// Make the buffers of the prompt path right after the weights, before the memory of the
+    /// conversations. Off: after it, at the first prompt.
+    pub prefill_first: bool,
     /// Reuse prompts with the bits of a cold read ([`VkOptions::hold`]): a prompt that
     /// continues a conversation takes the prefill path however few tokens are left of it, the
     /// pages of all conversations exist from the start, and conversations can go to host
@@ -240,6 +244,7 @@ impl Default for VkOptions {
             pages_per_buffer: 64,
             reserve_pages: false,
             patient_rehearsal: false,
+            prefill_first: false,
             reuse: false,
             store_precision: StorePrecision::F32,
             strict: true,
@@ -970,6 +975,14 @@ impl VkBackend {
         let mut gdp_layer = 0u32;
         let mut trunk_bytes = 0u64;
         let mut param_bytes = 0u64;
+        // Buffers made last get what the machine has left over; these are read the most.
+        let (resident, prefill) = if opts.prefill_first {
+            let resident = build_resident(&mut gpu, &model, &mut kernels, &opts)?;
+            let prefill = new_prefill(&mut gpu, &model, &opts, resident.as_ref())?;
+            (Some(resident), Some(prefill))
+        } else {
+            (None, None)
+        };
         let pool_slots = state_slots(&opts);
         let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u32;
         let pool = GdpStatePool::new(&mut gpu, model.gdp, gdp_layers.max(1), pool_slots)?;
@@ -1204,17 +1217,9 @@ impl VkBackend {
             ),
             None => None,
         };
-        let resident = if opts.prefill.pdense_resident {
-            if opts.prefill.rounding != crate::prefill::f16::PrefillRounding::DeviceF16 {
-                return Err(Error::Plan("resident copies require device-f16".into()));
-            }
-            Some(crate::prefill::f16::resident::Cache::build(
-                &mut gpu,
-                &model,
-                &mut kernels,
-            )?)
-        } else {
-            None
+        let resident = match resident {
+            Some(resident) => resident,
+            None => build_resident(&mut gpu, &model, &mut kernels, &opts)?,
         };
         Ok(VkBackend {
             resident,
@@ -1247,7 +1252,7 @@ impl VkBackend {
             param_bytes,
             mtp_bytes,
             last: PassCounters::default(),
-            prefill: None,
+            prefill,
             prefill_busy: None,
             prefill_trace,
             stepping: None,
@@ -4575,6 +4580,43 @@ pub fn submission_estimates(plan: &crate::seq::Plan) -> Vec<SubmissionEstimate> 
             }
         })
         .collect()
+}
+
+/// The FP16 copies of dense weights the prompt path keeps on the device, if asked for.
+fn build_resident(
+    gpu: &mut Gpu,
+    model: &DeviceModel,
+    kernels: &mut Kernels,
+    opts: &VkOptions,
+) -> Result<Option<crate::prefill::f16::resident::Cache>> {
+    if !opts.prefill.pdense_resident {
+        return Ok(None);
+    }
+    if opts.prefill.rounding != crate::prefill::f16::PrefillRounding::DeviceF16 {
+        return Err(Error::Plan("resident copies require device-f16".into()));
+    }
+    crate::prefill::f16::resident::Cache::build(gpu, model, kernels).map(Some)
+}
+
+/// The buffers of the prompt path for chunks of [`VkOptions::prefill_chunk`] rows.
+fn new_prefill(
+    gpu: &mut Gpu,
+    model: &DeviceModel,
+    opts: &VkOptions,
+    resident: Option<&crate::prefill::f16::resident::Cache>,
+) -> Result<Prefill> {
+    let rows = opts.prefill_chunk.clamp(1, opts.max_context.max(1));
+    let po = PrefillOptions {
+        max_rows: rows,
+        max_context: opts.max_context.max(rows),
+        strict: opts.strict,
+        ..opts.prefill.clone()
+    };
+    let mut prefill = Prefill::new(gpu, model, po)?;
+    if opts.prefill.pdense_resident {
+        prefill.resident = resident.cloned();
+    }
+    Ok(prefill)
 }
 
 /// Recurrent states the pool holds: one per conversation, row of a write pass and checkpoint,

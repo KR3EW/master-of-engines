@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::prefill::plan::Interruption;
-use crate::prefill::run::{ChunkReport, Prefill, PrefillOptions, PromptRun};
+use crate::prefill::run::{ChunkReport, Prefill, PromptRun};
 use moe_core::prefill::{PrefillOutput, PrefillRowOutput};
 
 /// What runs between two submissions of a stepwise prefill.
@@ -158,20 +158,12 @@ impl VkBackend {
             ));
         }
         if self.prefill.is_none() {
-            let rows = self
-                .opts
-                .prefill_chunk
-                .clamp(1, self.opts.max_context.max(1));
-            let po = PrefillOptions {
-                max_rows: rows,
-                max_context: self.opts.max_context.max(rows),
-                strict: self.opts.strict,
-                ..self.opts.prefill.clone()
-            };
-            let mut pf = Prefill::new(&mut self.gpu, &self.model, po)?;
-            if self.opts.prefill.pdense_resident {
-                pf.resident = self.resident.clone();
-            }
+            let pf = new_prefill(
+                &mut self.gpu,
+                &self.model,
+                &self.opts,
+                self.resident.as_ref(),
+            )?;
             self.prefill = Some(pf);
         }
         Ok(())

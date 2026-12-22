@@ -185,6 +185,9 @@ start waits up to 60 seconds for an earlier process to give its memory back. Aft
 with `not started:` and the reason. The numbers come from the driver under `/sys`; where it
 reports none, only the heap budget is checked.
 
+With `prefill_first`, as in the profile, the buffers of the prompt path are made right after
+the weights, before the memory of the conversations.
+
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
 workspace and resident panels. At 24576 it requires about 70.4 GB plus 4 GB of
