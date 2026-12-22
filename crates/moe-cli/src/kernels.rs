@@ -160,7 +160,7 @@ fn walk(dir: &Path, file: &Path, context: u32, chunk: usize) -> Result<Recorded,
 
 /// Writes the checkpoint: the parameters, and one file of the real size whose
 /// header is complete and whose data is a hole.
-fn write_headers(dir: &Path) -> Result<(), String> {
+pub(crate) fn write_headers(dir: &Path) -> Result<(), String> {
     let bad = || "invalid table of shapes".to_owned();
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     let shapes: Value = serde_json::from_str(SHAPES).map_err(|e| e.to_string())?;

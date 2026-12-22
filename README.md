@@ -36,7 +36,7 @@ can check yourself.**
   seconds, and one that takes longer stops the engine. If something does not fit, the engine says so and stops instead
   of trying its luck.
 - **Follow-up questions are cheap.** The server keeps the state of a conversation, so the next turn reads only what is
-  new. The device profile keeps one finished conversation at a time.
+  new. The device profile keeps finished conversations until their place is needed.
 - **Open and written from scratch.** Apache-2.0, no code taken from other engines.
 
 What we do not claim: that MoE is the fastest engine today. That is the goal, and the leaderboard is where it has to be

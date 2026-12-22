@@ -34,19 +34,19 @@ pub struct Args {
     /// memory on the reference), named in the log.
     #[arg(long, value_parser = model::parse_bytes)]
     max_held_bytes: Option<u64>,
-    /// Hold this many finished conversations and reuse prompts exactly: the answer has the
-    /// tokens of a cold read. Prompts then continue only from checkpoints at whole groups of
-    /// rows, and what the model wrote is read again with the next turn. With --users
-    /// prompts are read one after the other. Default: off.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+    /// Hold at most this many finished conversations. They stay until their place is needed,
+    /// the one used longest ago goes first, and no time ends one. An answer has the tokens of
+    /// a cold read whatever is reused. Default with --device-profile: as many as fit the
+    /// memory plan and the free memory of the machine; without a profile: off.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(model::MAX_HELD)))]
     hold: Option<u32>,
     /// With --hold: host memory for conversations that leave the device (bytes, or with a
     /// suffix K, M, G, T; 0: none). A later prompt takes them back without reading.
-    #[arg(long, value_parser = model::parse_bytes, default_value = "0", requires = "hold")]
+    #[arg(long, value_parser = model::parse_bytes, default_value = "0")]
     park_bytes: u64,
     /// With --hold: milliseconds without a request before a finished answer is read again as a
     /// prompt, so that a later turn finds it read. A very large number: never.
-    #[arg(long, default_value_t = 300, requires = "hold")]
+    #[arg(long, default_value_t = 300)]
     reread_after_ms: u64,
     /// Print the memory plan of the Vulkan backend for these settings (weights and the
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
@@ -188,8 +188,19 @@ fn share_passes(
 
 pub fn run(args: &Args) -> Result<String, String> {
     let mut backend = args.backend.clone();
-    backend.hold = args.hold;
     backend.resolve_profile()?;
+    if backend.profile.is_some() || args.hold.is_some() {
+        // A plan is made for the memory of the profile, a start for what is free now as well.
+        let free = (!args.plan_only).then(model::free_for_a_load).flatten();
+        backend.hold = Some(model::held_that_fit(
+            &args.model,
+            &backend,
+            args.hold,
+            free,
+        )?);
+    } else if args.park_bytes > 0 {
+        return Err("--park-bytes needs --hold or --device-profile".into());
+    }
     if args.plan_only {
         let plan = model::plan_only(&args.model, &backend)?;
         return Ok(plan.to_string());
@@ -239,7 +250,8 @@ pub fn run(args: &Args) -> Result<String, String> {
                 .into(),
         );
     }
-    if let Some(held) = args.hold {
+    if let Some(held) = backend.hold {
+        log(&json!({"event": "held_conversations", "most": held, "limit": args.hold}));
         engine_config.max_active = backend.users.unwrap_or(1) as usize;
         engine_config.max_held = held as usize;
         engine_config.max_parked_bytes = args.park_bytes;
@@ -249,6 +261,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),
+        None if backend.hold.is_some() => (0, "no limit: every place has its memory".to_owned()),
         None => match model::free_state_memory(&loaded) {
             Some((free, from)) => (free / 2, format!("half of the {from} ({free} bytes)")),
             None => (0, "no limit: the free memory could not be read".to_owned()),

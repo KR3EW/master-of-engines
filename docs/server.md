@@ -148,7 +148,7 @@ not read again). The engine of `moe serve` places a request like this:
    take each other's state away; an edited turn leaves the old version held until it is dropped.
 4. Without a source the prompt is read from the start.
 
-At most a fixed number of finished conversations is held (4, two with the Radeon profile), and they hold at most a number of bytes
+Without a device profile at most four finished conversations are held, and they hold at most a number of bytes
 (`moe serve --max-held-bytes`, default half of the free memory where the backend keeps them: device
 memory after loading on the Vulkan backend, available host memory on the reference; the start log
 names the limit and where it comes from). Storage that a copied conversation shares with its
@@ -157,7 +157,16 @@ the number of tokens it holds divided by how many requests ago it was last used.
 is held, the conversation that ended last is not chosen while another can go. Nothing is dropped
 for being idle, and a conversation that is being read or written is never dropped.
 
-`moe serve --hold N` holds the last N finished or stopped conversations (1 to 4) and changes what is reused: an
+With a device profile finished and stopped conversations stay until their place is needed. At
+the start `moe` counts how many of full length fit next to the users, into the memory limit of
+the profile and into the free memory of the machine less 16 GB; `moe serve --plan-only` prints
+the number for an empty machine (`held_conversations`), the start log the one that counts. With
+24576 tokens each that is 19 next to one user and 12 next to eight. The one used longest ago
+goes first, only when a new conversation needs a place, and no time ends one. Their memory is
+taken at the start, and a short conversation takes a whole place. `--hold N` sets a lower limit
+and, without a profile, turns this on.
+
+It also changes what is reused: an
 answer then has the tokens it would have after a cold read. A backend may round the rows of a
 prompt in groups and written tokens in another way, so a prompt continues only from checkpoints
 at whole groups inside what was read as a prompt: every 4096 tokens or more, after the first
@@ -169,7 +178,7 @@ the answer and what is new in one piece. The next turn of a chat goes
 on in place. With `--users` prompts are read one after the other, and a prompt may continue
 from what the chat of another user has read, also while that one is written.
 
-With `--park-bytes SIZE` conversations beyond N move to host memory instead of being dropped,
+With `--park-bytes SIZE` conversations without a place move to host memory instead of being dropped,
 and a later prompt takes them back without reading. Common beginnings are kept once. The copies
 run after the answer is out, in submissions of at most 32 MiB. Host memory holds what users
 wrote; nothing of it is logged or written to disk, and it is gone when the server stops.

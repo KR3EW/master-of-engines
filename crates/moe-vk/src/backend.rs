@@ -277,14 +277,16 @@ impl VkOptions {
     }
 
     /// Room for `held` finished conversations next to `users` in use, and
-    /// [`VkOptions::reuse`]. One user finds eight checkpoints for every finished conversation,
-    /// several users four for each one, finished or not. One more, because a prompt being read
-    /// takes a slot of its own.
+    /// [`VkOptions::reuse`]. One user with one or two finished conversations finds eight
+    /// checkpoints for each, otherwise there are up to four for every conversation, finished or
+    /// not; a short context has no use for as many. One more, because a prompt being read takes
+    /// a slot of its own.
     pub fn hold(&mut self, held: u32, users: u32) {
         self.reuse = true;
         self.max_conversations = (held + users).max(3);
-        let checkpoints = if users > 1 {
-            4 * (held + users)
+        let checkpoints = if users > 1 || held > 2 {
+            let each = (self.max_context.div_ceil(8192) + 1).clamp(2, 4);
+            each * (held + users)
         } else {
             8 * held
         };

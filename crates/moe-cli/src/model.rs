@@ -394,7 +394,11 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
 /// weights, the estimated runtime buffers for these options and the total. Sets
 /// `opts.load.reserve_bytes` to the runtime estimate, so that the load checks the total
 /// against `--max-gpu-bytes` and the room of the device before it allocates anything.
-fn vulkan_plan(dir: &Path, opts: &mut VkOptions) -> Result<serde_json::Value, String> {
+fn vulkan_plan(
+    dir: &Path,
+    opts: &mut VkOptions,
+    held: Option<u32>,
+) -> Result<serde_json::Value, String> {
     let checkpoint =
         moe_format::MistralCheckpoint::open(dir).map_err(|e| format!("model directory: {e}"))?;
     let desc = moe_core::ModelDesc::from_params(checkpoint.params())
@@ -432,6 +436,7 @@ fn vulkan_plan(dir: &Path, opts: &mut VkOptions) -> Result<serde_json::Value, St
         serde_json::json!(opts.load.max_device_bytes.map(|max| needed <= max));
     json["max_context"] = serde_json::json!(opts.max_context);
     json["max_conversations"] = serde_json::json!(opts.max_conversations);
+    json["held_conversations"] = serde_json::json!(held);
     json["prefill_chunk"] = serde_json::json!(opts.prefill_chunk);
     json["resident_bytes_in_prefill"] = serde_json::json!(if opts.prefill.pdense_resident {
         moe_vk::prefill::f16::resident::BYTES
@@ -442,13 +447,80 @@ fn vulkan_plan(dir: &Path, opts: &mut VkOptions) -> Result<serde_json::Value, St
     Ok(json)
 }
 
+/// Most finished conversations `moe serve` holds.
+pub const MAX_HELD: u32 = 64;
+
+/// Tokens of all conversations together that one buffer of a layer can take (4 GiB).
+const MAX_HELD_TOKENS: u64 = 2_000_000;
+
+/// How many finished conversations of full length fit next to the users: into the memory limit
+/// of the plan and, with `free` bytes of system memory, so that enough stays for the rest of
+/// the machine. At most `limit`, at least one: whether that fits is up to the plan.
+pub fn held_that_fit(
+    dir: &Path,
+    args: &BackendArgs,
+    limit: Option<u32>,
+    free: Option<u64>,
+) -> Result<u32, String> {
+    let most = limit.unwrap_or(MAX_HELD).min(MAX_HELD);
+    if !matches!(args.backend, BackendKind::Vulkan) || args.max_gpu_bytes.is_none() {
+        // Nothing to count against; without a limit of its own the engine keeps a few.
+        return Ok(limit.map_or(4, |n| n.min(MAX_HELD)));
+    }
+    check_dir(dir)?;
+    let context = context_length(dir).min(args.max_context);
+    let users = u64::from(args.users.unwrap_or(1));
+    let need = |held: u32| -> Result<(u64, u64, u64), String> {
+        let sized = BackendArgs {
+            hold: Some(held),
+            ..args.clone()
+        };
+        let mut opts = vulkan_options(&sized, context)?;
+        let plan = vulkan_plan(dir, &mut opts, sized.hold)?;
+        let bytes = |key: &str| plan[key].as_u64().ok_or("memory plan: no size");
+        let states = plan["runtime_estimate_bytes"]["gdp_state_pool"]
+            .as_u64()
+            .ok_or("memory plan: no states")?;
+        Ok((
+            bytes("device_bytes_needed")?,
+            bytes("max_device_bytes")?,
+            states,
+        ))
+    };
+    // Every place takes the same.
+    let ((one, max, states), (three, _, more)) = (need(3)?, need(5)?);
+    let each = (three.saturating_sub(one) / 2).max(1);
+    let max = free.map_or(max, |f| {
+        max.min(f.saturating_sub(moe_vk::headroom::HOST_MARGIN + SPARE))
+    });
+    // The states of all of them lie in one buffer.
+    let state = (more.saturating_sub(states) / 2).max(1);
+    let pool = moe_vk::device::BUFFER_LIMIT.saturating_sub(states) / state;
+    let fit = 3 + (max.saturating_sub(one) / each).min(pool);
+    let fit = if one > max { 1 } else { fit };
+    let tokens = MAX_HELD_TOKENS / u64::from(context.max(1));
+    let fit = fit
+        .min(tokens.saturating_sub(users))
+        .clamp(1, u64::from(most));
+    u32::try_from(fit).map_err(|e| e.to_string())
+}
+
+/// System memory a load counts on besides [`moe_vk::headroom::HOST_MARGIN`]: what is free
+/// changes by a little until the buffers are made.
+const SPARE: u64 = 1_000_000_000;
+
+/// System memory that is available now, where the device takes its buffers from it.
+pub fn free_for_a_load() -> Option<u64> {
+    cfg!(target_os = "linux").then(host_available).flatten()
+}
+
 /// The memory plan `moe serve --plan-only` prints: what the Vulkan backend would load for
 /// these arguments, from the headers alone, without a device.
 pub fn plan_only(dir: &Path, args: &BackendArgs) -> Result<serde_json::Value, String> {
     check_dir(dir)?;
     let context = context_length(dir).min(args.max_context);
     let mut opts = vulkan_options(args, context)?;
-    vulkan_plan(dir, &mut opts)
+    vulkan_plan(dir, &mut opts, args.hold)
 }
 
 fn load_vulkan(
@@ -462,7 +534,7 @@ fn load_vulkan(
         return Err("device profile requires the configured context and active audit".into());
     }
     let mut opts = vulkan_options(args, context)?;
-    let mut plan = vulkan_plan(dir, &mut opts)?;
+    let mut plan = vulkan_plan(dir, &mut opts, args.hold)?;
     let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
         return Err("device profile exceeds the memory limit".into());
@@ -1276,6 +1348,69 @@ mod tests {
         for bad in ["1", "9", "32", "-1", "x"] {
             assert!(parse_copy_rows(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Conversations are held as long as the plan and the free memory have room: more with a
+    /// short context, fewer with many users, and never beyond a limit that was given.
+    #[test]
+    fn as_many_conversations_are_held_as_fit() {
+        #[derive(clap::Parser)]
+        struct Only {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let root = moe_format::testing::TempDir::new("held").unwrap();
+        let dir = root.path().join("headers");
+        crate::kernels::write_headers(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), "{}").unwrap();
+        let sized = |users: &str, context: &str| {
+            let mut args = <Only as clap::Parser>::try_parse_from([
+                "x",
+                "--device-profile",
+                "radeon-8060s",
+                "--users",
+                users,
+                "--max-context",
+                context,
+            ])
+            .unwrap()
+            .backend;
+            args.resolve_profile().unwrap();
+            args
+        };
+        // Into the memory limit, and all states into one buffer.
+        let fits = |args: &BackendArgs, held: u32| {
+            let args = BackendArgs {
+                hold: Some(held),
+                ..args.clone()
+            };
+            let plan = plan_only(&dir, &args).unwrap();
+            let states = &plan["runtime_estimate_bytes"]["gdp_state_pool"];
+            plan["fits_max_device_bytes"] == true
+                && states.as_u64().unwrap() <= moe_vk::device::BUFFER_LIMIT
+        };
+        let mut last = u32::MAX;
+        for (users, context) in [
+            ("1", "8192"),
+            ("1", "24576"),
+            ("8", "24576"),
+            ("8", "49152"),
+        ] {
+            let args = sized(users, context);
+            let held = held_that_fit(&dir, &args, None, None).unwrap();
+            assert!(held < last, "{users} users, {context}: {held}");
+            assert!(fits(&args, held) && !fits(&args, held + 1), "{held}");
+            assert_eq!(held_that_fit(&dir, &args, Some(3), None), Ok(3));
+            last = held;
+        }
+        let args = sized("8", "24576");
+        let all = held_that_fit(&dir, &args, None, None).unwrap();
+        assert!(all > 10, "{all}");
+        // Less free memory, fewer places; at least one is left to the plan to judge.
+        let free = |gb: u64| held_that_fit(&dir, &args, None, Some(gb * 1_000_000_000)).unwrap();
+        assert_eq!(free(200), all);
+        assert!(free(97) < all && free(97) > 1);
+        assert_eq!(free(20), 1);
     }
 
     #[test]

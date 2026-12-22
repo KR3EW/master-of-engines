@@ -887,3 +887,39 @@ fn a_changed_end_costs_a_few_rows() {
         }
     }
 }
+
+/// Conversations stay until their place is needed: every one of as many chats as there are
+/// places goes on from its last prompt, whatever its age, and one more takes the place of the
+/// one used longest ago only.
+#[test]
+fn chats_stay_until_their_place_is_needed() {
+    let places = 14usize;
+    // Two users: four checkpoints for every conversation.
+    let s = setup_for(2, places, Some(exact()), 0, 10_240);
+    let mut chats: Vec<_> = (0..places)
+        .map(|i| text(1100 + i as u64, if i == 0 { 9_000 } else { 300 + 50 * i }))
+        .collect();
+    let next = |chats: &mut Vec<Vec<u32>>, i: usize, round: u64| {
+        let read = chats[i].len();
+        chats[i].extend(text(1200 + 100 * round + i as u64, 12));
+        let (tokens, cached, _) = s.ask(&chats[i]);
+        assert_eq!(tokens, cold(&chats[i]), "chat {i}");
+        (cached, read)
+    };
+    for chat in &chats {
+        s.ask(chat);
+    }
+    for round in 0..3 {
+        for i in 0..places {
+            let (cached, read) = next(&mut chats, i, round);
+            assert_eq!(cached, (read - 1) / 4 * 4, "round {round}, chat {i}");
+        }
+    }
+    s.ask(&text(1199, 400));
+    assert_eq!(next(&mut chats, 0, 3).0, 0, "the oldest one went");
+    // Its return took the place of the next oldest; all others are still there.
+    for i in 2..places {
+        let (cached, read) = next(&mut chats, i, 3);
+        assert_eq!(cached, (read - 1) / 4 * 4, "chat {i}");
+    }
+}
