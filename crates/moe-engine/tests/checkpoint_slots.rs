@@ -364,3 +364,55 @@ fn a_prompt_of_several_chunks_keeps_its_resuming_points() {
         .unwrap();
     assert_eq!(summary.cached_tokens as usize, 2 * CHUNK);
 }
+
+/// Chats that are stopped again and again, while a prompt is read and while an answer is
+/// written, never use up the slots; and every answer that is not stopped is that of a fresh
+/// engine.
+#[test]
+fn stopped_requests_give_their_slots_back() {
+    let runs = std::env::var("RUNS").map_or(6, |v| v.parse().unwrap());
+    for run in 0..runs {
+        let mut state = 0x9E37_79B9u32.wrapping_mul(run + 1);
+        let mut pick = |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % n
+        };
+        let e = engine(if run % 2 == 0 { 8 } else { 10 });
+        let mut talk = text(1, 300);
+        for step in 0..60 {
+            let more = [40, 90, 700, 9000, 18_000][pick(5) as usize];
+            talk.extend(text(1000 + 60 * run + step, more));
+            if talk.len() > 50_000 || pick(9) == 0 {
+                talk.truncate(200 + pick(400) as usize);
+            }
+            if pick(2) == 0 {
+                let running = e.generate(Request::new(talk.clone(), 400)).unwrap();
+                let events = pick(12);
+                for _ in 0..events {
+                    match running.recv() {
+                        Some(moe_engine::Event::End(s)) => {
+                            assert!(!matches!(s.finish, Finish::Error(_)), "{:?}", s.finish);
+                            break;
+                        }
+                        Some(moe_engine::Event::Token { id, .. }) => talk.push(id),
+                        _ => {}
+                    }
+                }
+                drop(running);
+            } else {
+                let answer =
+                    ask(&e, &talk).unwrap_or_else(|m| panic!("run {run}, step {step}: {m}"));
+                if step % 10 == 0 {
+                    assert_eq!(
+                        answer,
+                        ask(&engine(8), &talk).unwrap(),
+                        "run {run}, step {step}"
+                    );
+                }
+                talk.extend(answer);
+            }
+        }
+    }
+}
