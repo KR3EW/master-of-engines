@@ -42,6 +42,9 @@ credentials.*
 # The secret-scanning workflow is not a secret (the "secrets.*" rule above would hide it)
 !/.github/workflows/secrets.yml
 
+# Working directory of `kernel_cache.py verify`
+/kernel-rebuild/
+
 # Benchmark result files written into the working directory are work in progress.
 # A result becomes public only by placing it under leaderboard/results/ on purpose.
 /moe-result-*.json
