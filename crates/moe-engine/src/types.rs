@@ -13,7 +13,8 @@ pub enum PassRule {
     Limits,
     /// By their number, for a device that computes four rows at a time best and eight in less
     /// time than two times four: up to two all with a draft, three with one draft in turn,
-    /// four without, five without and four per pass in turn, from six on all in one pass.
+    /// from four on without drafts, up to six with four per pass in turn, from seven on all in
+    /// one pass.
     Count,
 }
 

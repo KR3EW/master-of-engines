@@ -85,9 +85,11 @@ pub struct DriverConfig {
     pub cost: CostTable,
     /// Settings of the gate.
     pub gate: GateConfig,
-    /// Long chains while the output repeats the conversation. They are used for a
-    /// conversation that is written alone, with their own limit of rows; every policy but
-    /// [`Policy::Off`] uses them. Off by default.
+    /// Long chains while the output repeats the conversation, with their own limit of rows.
+    /// A conversation that is written alone may use all of them, under every policy but
+    /// [`Policy::Off`]. Several in one pass get an equal share each (with a fixed depth or
+    /// [`Policy::OneOrTwo`]), and a row left over goes to one that copies; where the shares
+    /// have no row besides the mandatory one, nothing changes. Off by default.
     pub copy: CopyConfig,
     /// Leave out the draft step of the model where a source without draft cost knows the
     /// next token at least this surely (learned rate, not the claim of the source). The
@@ -193,11 +195,15 @@ struct Conversation {
     finish: Option<FinishReason>,
     /// Drafts for this conversation: always, never, or as the driver is set.
     draft: Option<bool>,
-    /// The pass (counted from 1) that last held a row of it; 0: none yet.
+    /// Its place in the queue for a row: the ticket of its last one; 0: none yet.
     served: u64,
-    /// Whether it is its turn to draft ([`DriverConfig::drafts_per_pass`]), and since when.
+    /// Whether it is its turn to draft ([`DriverConfig::drafts_per_pass`]), and its place in
+    /// the queue for that.
     turn: bool,
     turn_at: u64,
+    /// Copied rows it has in the current pass, and whether it gets one more than its share.
+    copied: usize,
+    copy_extra: bool,
     model_draft: Vec<DraftToken>,
     pending: Vec<Pending>,
     /// Whether a second draft step pays, and whether this pass had one.
@@ -232,6 +238,7 @@ struct Scratch {
     accepted: Vec<u32>,
     requests: Vec<DraftRequest>,
     request_slots: Vec<usize>,
+    copiers: Vec<usize>,
     drafts: Vec<ModelDraft>,
     proposal: Proposal,
     map: Vec<u32>,
@@ -248,6 +255,8 @@ pub struct Driver<M: RowModel, P: TokenPicker> {
     gate: Gate,
     sources: Vec<Box<dyn DraftSource>>,
     conversations: Vec<Conversation>,
+    /// Counts the places handed out in the queues for rows and drafts.
+    tickets: u64,
     stats: Stats,
     scratch: Scratch,
     report: PassReport,
@@ -278,6 +287,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             gate,
             sources: Vec::new(),
             conversations: Vec::new(),
+            tickets: 0,
             stats,
             scratch: Scratch::default(),
             report: PassReport::default(),
@@ -342,6 +352,8 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             served: 0,
             turn: false,
             turn_at: 0,
+            copied: 0,
+            copy_extra: false,
             model_draft: Vec::new(),
             pending: Vec::new(),
             second: SecondStep::default(),
@@ -461,6 +473,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             gate,
             sources,
             conversations,
+            tickets,
             stats,
             scratch: s,
             report,
@@ -481,24 +494,33 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             return Ok(report);
         }
         let running = s.active.len();
-        if running > cfg.conversations_per_pass.max(1) {
-            s.active.sort_by_key(|&i| (conversations[i].served, i));
-            s.active.truncate(cfg.conversations_per_pass.max(1));
-            s.active.sort_unstable();
-        }
+        // A queue: who got a row goes to its end, in the order of this pass. With one mark for
+        // the whole pass the lowest index would win every tie and get twice the rows.
+        s.active.sort_by_key(|&i| (conversations[i].served, i));
+        s.active.truncate(cfg.conversations_per_pass.max(1));
         for &i in &s.active {
-            conversations[i].served = stats.passes + 1;
+            *tickets += 1;
+            conversations[i].served = *tickets;
         }
+        s.active.sort_unstable();
         let n_active = s.active.len();
         let vocab = model.vocab_size();
-        // A fixed depth is the same for every conversation: what fits the pass if all of
-        // them draft. Nobody drafts at the expense of another conversation.
+        // A fixed depth is the same for every conversation: what fits the pass if all that
+        // may draft do. Nobody drafts at the expense of another conversation, and no step is
+        // drafted for a row that has no place.
+        let fits = cfg.max_rows_per_pass.saturating_sub(n_active)
+            / n_active.min(cfg.drafts_per_pass.max(1));
         let policy = match cfg.policy {
-            Policy::FixedDepth(d) => {
-                Policy::FixedDepth(d.min((cfg.max_rows_per_pass / n_active).saturating_sub(1)))
-            }
+            Policy::FixedDepth(d) => Policy::FixedDepth(d.min(fits)),
+            Policy::OneOrTwo if fits < 2 => Policy::FixedDepth(fits),
             other => other,
         };
+        // Copied chains stay within the share of their conversation, so that nobody writes
+        // slower because another one copies; alone it is the whole pass.
+        let copies = running == 1
+            || (running == n_active
+                && matches!(cfg.policy, Policy::FixedDepth(1..) | Policy::OneOrTwo));
+        let copy_room = |n: usize| cfg.copy.max_rows.saturating_sub(n);
         let drafts = |conv: &Conversation| {
             policy != Policy::Off
                 && conv.draft.unwrap_or(
@@ -512,18 +534,25 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         let mut copying = false;
         for (slot, &ci) in s.active.iter().enumerate() {
             let conv = &mut conversations[ci];
-            // A copied chain is the whole pass of a conversation that is alone.
+            conv.copied = 0;
             if let Some(copy) = conv.copy.as_mut().filter(|c| !c.chain.is_empty()) {
                 let valid = copy.chain.iter().take_while(|t| **t < vocab).count();
-                copy.chain.truncate(if running == 1 { valid } else { 0 });
+                // The number of conversations can have changed since the chain was planned.
+                let room = copy_room(n_active);
+                let extra = conv.copy_extra && room % n_active > 0;
+                let share = room / n_active + usize::from(extra);
+                copy.chain
+                    .truncate(if copies { valid.min(share) } else { 0 });
                 if !copy.chain.is_empty() {
                     copying = true;
+                    conv.copied = copy.chain.len();
+                    let first = s.cands.len();
                     conv.model_draft.clear();
                     for (k, &token) in copy.chain.iter().enumerate() {
                         s.cands.push(Cand {
                             slot: slot as u32,
                             token,
-                            parent: k.checked_sub(1).map(|p| p as u32),
+                            parent: k.checked_sub(1).map(|p| (first + p) as u32),
                             depth: k as u32 + 1,
                             p_cond: 1.0,
                             p_reach: 1.0,
@@ -630,7 +659,22 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         // 2. Choose the rows.
         s.selected.clear();
         match policy {
-            _ if copying => s.selected.extend(0..s.cands.len() as u32),
+            // Copied rows are sure; the others keep one drafted row each where there is room.
+            _ if copying => {
+                let copied = |c: &Cand| c.primary == COPY;
+                let all = 0..s.cands.len() as u32;
+                s.selected
+                    .extend(all.clone().filter(|&i| copied(&s.cands[i as usize])));
+                let room = cfg.max_rows_per_pass.saturating_sub(n_active);
+                let left = room.saturating_sub(s.selected.len());
+                s.selected.extend(
+                    all.filter(|&i| {
+                        let c = &s.cands[i as usize];
+                        !copied(c) && c.chain && c.depth == 1
+                    })
+                    .take(left),
+                );
+            }
             Policy::Off => {}
             Policy::Gate => {
                 s.gcands.clear();
@@ -749,19 +793,16 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
 
         // Whose turn it is to draft for the next pass: those who waited longest for one.
         if running > cfg.drafts_per_pass {
-            for _ in 0..cfg.drafts_per_pass.min(n_active) {
-                let next = s
-                    .active
-                    .iter()
-                    .copied()
-                    .filter(|&i| conversations[i].turn_at <= stats.passes)
-                    .min_by_key(|&i| (conversations[i].turn_at, i));
-                if let Some(i) = next {
-                    conversations[i].turn_at = stats.passes + 1;
-                }
-            }
             for &i in &s.active {
-                conversations[i].turn = conversations[i].turn_at == stats.passes + 1;
+                conversations[i].turn = false;
+            }
+            for _ in 0..cfg.drafts_per_pass.min(n_active) {
+                let waiting = s.active.iter().copied().filter(|&i| !conversations[i].turn);
+                if let Some(i) = waiting.min_by_key(|&i| (conversations[i].turn_at, i)) {
+                    *tickets += 1;
+                    conversations[i].turn_at = *tickets;
+                    conversations[i].turn = true;
+                }
             }
         }
 
@@ -814,9 +855,9 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             for source in sources.iter_mut() {
                 source.observe(conv.id, &conv.tokens[first_new..]);
             }
-            if copying {
+            if conv.copied > 0 {
                 stats.copy.passes += 1;
-                if conv.finish.is_none() && conv.tokens.len() - first_new < s.rows.len() {
+                if conv.finish.is_none() && conv.tokens.len() - first_new <= conv.copied {
                     stats.copy.broken += 1;
                 }
             }
@@ -884,6 +925,66 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                     depth: depth as u32,
                 });
                 s.request_slots.push(ci);
+            }
+        }
+
+        // Copied chains of several conversations, planned once all of them are known.
+        if running > 1 {
+            let next = |c: &Conversation| c.finish.is_none();
+            let n = s
+                .active
+                .iter()
+                .filter(|&&i| next(&conversations[i]))
+                .count();
+            let (share, mut extra) = match copy_room(n) {
+                room if copies && n > 0 => (room / n, room % n),
+                _ => (0, 0),
+            };
+            s.copiers.clear();
+            for &ci in &s.active {
+                let conv = &mut conversations[ci];
+                conv.copy_extra = false;
+                let left = usize::try_from(conv.stop.remaining().saturating_sub(1));
+                if share + extra > 0
+                    && conv.finish.is_none()
+                    && conv.draft != Some(false)
+                    && let Some(copy) = &mut conv.copy
+                {
+                    copy.plan(&cfg.copy, left.unwrap_or(usize::MAX));
+                    if !copy.chain.is_empty() {
+                        s.copiers.push(ci);
+                    }
+                }
+            }
+            // A row left over goes to a copy before it goes to a guess.
+            s.copiers.sort_by_key(|&i| (conversations[i].turn_at, i));
+            let mut copied = 0;
+            for &ci in &s.copiers {
+                let conv = &mut conversations[ci];
+                conv.copy_extra = extra > 0;
+                let own = share + usize::from(conv.copy_extra);
+                extra -= usize::from(conv.copy_extra);
+                if let Some(copy) = &mut conv.copy {
+                    copy.chain.truncate(own);
+                    copied += copy.chain.len();
+                }
+            }
+            if copied > 0 {
+                // The draft head is asked only for rows that still have a place.
+                let mut left = cfg.max_rows_per_pass.saturating_sub(n + copied);
+                let mut k = 0;
+                while k < s.requests.len() {
+                    let ci = s.request_slots[k];
+                    let copy = conversations[ci].copy.as_ref();
+                    if left == 0 || copy.is_some_and(|c| !c.chain.is_empty()) {
+                        s.requests.remove(k);
+                        s.request_slots.remove(k);
+                    } else {
+                        s.requests[k].depth = 1;
+                        left -= 1;
+                        k += 1;
+                    }
+                }
             }
         }
 
