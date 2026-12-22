@@ -160,9 +160,9 @@ GPU and no model. `--moe PROGRAM` uses a `moe` program instead of building one. 
 `kernel-rebuild/modules` is a complete kernel cache for `--kernel-cache`, so the attachment of
 the release is a convenience and not something you have to trust.
 
-The same two releases gave the same bytes when built from source on macOS (arm64) and as the
-package `glslc` 2026.1 of Fedora 44 (x86-64). Building `glslc` on Linux with this command has
-not been tried yet.
+The command gave all listed bytes on macOS (arm64) and on Linux (x86-64), and so did the
+packages of Homebrew (2026.5) and Fedora 44 (2026.1). The workflow
+[kernel-rebuild](../.github/workflows/kernel-rebuild.yml) repeats it once a month.
 
 For maintainers: after a change of the kernels `kernel_cache.py record` writes both tables,
 and `kernel_cache.py pack` makes the archive. `pack` translates every module again and stops
