@@ -43,6 +43,11 @@
 
 ### Fixed
 
+- A prompt that shares its beginning with a held conversation reads only pages of its own. Before,
+  the held one could be closed while the prompt was read, a third conversation could write into
+  its last page, and the prompt went on with those rows: a wrong answer, without an error. It took
+  several requests at the same time. 0.1.0 and 0.1.1 contain it too; with their device profile
+  they serve one request at a time, without a profile up to four.
 - A chat goes on from the end of its last prompt also after the client stopped
   the answer and sends it back empty, for several users at the same time. The chats that ended
   last stay, however short they are.

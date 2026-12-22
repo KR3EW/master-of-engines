@@ -1086,6 +1086,32 @@ impl VkBackend {
         Ok(len)
     }
 
+    /// For tests: pages the chunk being read still reads from, but that its conversation does
+    /// not own; with the conversations that own them now.
+    #[doc(hidden)]
+    pub fn prompt_reads_beside_its_own(&self) -> (usize, Vec<ConversationId>) {
+        let Some(st) = &self.stepping else {
+            return (0, Vec::new());
+        };
+        let reader = st.request.conversation;
+        let mut found = 0;
+        let mut owners = std::collections::BTreeSet::new();
+        for (a, runs) in self.attn.iter().zip(st.run.reads()) {
+            for run in runs {
+                let holds = |c: ConversationId| {
+                    let len = a.store.len(c).unwrap_or(0);
+                    let all = a.store.page_runs(c, 0, len).unwrap_or_default();
+                    all.iter().any(|r| r.kv == run.kv)
+                };
+                if !holds(reader) {
+                    found += 1;
+                    owners.extend(self.convs.keys().copied().filter(|c| holds(*c)));
+                }
+            }
+        }
+        (found, owners.into_iter().collect())
+    }
+
     /// Changes the threshold of the prefill path (`0`: every pass takes the
     /// write path, as before the prefill path existed).
     pub fn set_prefill_threshold(&mut self, rows: u32) {

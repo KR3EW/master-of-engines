@@ -277,6 +277,8 @@ pub struct ChunkRun {
     scales: adapt::Scales,
     windows: u32,
     item_s: Vec<f64>,
+    /// Where the rows before the chunk are read from, per attention layer.
+    before: Vec<Vec<PageRun>>,
 }
 
 impl ChunkRun {
@@ -345,6 +347,10 @@ impl PromptRun {
         self.current
             .as_ref()
             .map(|c| (c.done(), c.submissions(), c.rec.label(c.next).to_string()))
+    }
+    /// Where the running chunk reads the rows before it, per attention layer.
+    pub(crate) fn reads(&self) -> &[Vec<PageRun>] {
+        self.current.as_ref().map_or(&[], |c| &c.before)
     }
     /// The chunk the next step begins (first position, rows), if no chunk
     /// runs and rows are left.
@@ -1665,13 +1671,19 @@ impl Prefill {
         // Room in the stores; the old context for the mirror.
         let mut old_runs = Vec::new();
         let mut new_runs = Vec::new();
-        for st in state.stores.iter_mut() {
-            old_runs.push(st.page_runs(state.conversation, 0, base)?);
-        }
         let mut fail: Option<Error> = None;
         for st in state.stores.iter_mut() {
             match st.append_rows(gpu, state.conversation, u64::from(rows)) {
                 Ok(r) => new_runs.push(r),
+                Err(e) => {
+                    fail = Some(e);
+                    break;
+                }
+            }
+            // Only now: a page shared with another conversation was replaced by a copy. The
+            // other one can end while this chunk runs, and its page goes to somebody else.
+            match st.page_runs(state.conversation, 0, base) {
+                Ok(r) => old_runs.push(r),
                 Err(e) => {
                     fail = Some(e);
                     break;
@@ -1788,6 +1800,7 @@ impl Prefill {
                 scales: adapt::Scales::default(),
                 windows: 1,
                 item_s: Vec::new(),
+                before: old_runs.clone(),
             })
         })();
         if result.is_err() {
