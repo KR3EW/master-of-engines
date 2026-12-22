@@ -351,6 +351,13 @@ pub fn expert_sources(
     } else {
         (up, down_src)
     };
+    if pair::enabled(k, shape, stage, skip) {
+        return Ok(ExpertSources {
+            up,
+            down: ExpertSource::Variant(pair::joined(shape)?),
+            stats: Some(pair::stats(shape)?),
+        });
+    }
     let stats = (!matches!(down, Down::Std)).then(|| StatsKey { shape, skip }.src());
     Ok(ExpertSources {
         up,
@@ -453,6 +460,10 @@ pub fn expert_stages(
         pc[2] = tb + t.items();
         pc[3] = 0;
         pc[4] = mb + mask_words;
+        if pair::enabled(o.variant, es, o.stage, o.skip) {
+            pair::combine(&mut stages, tb + t.up_args())?;
+            pc[5] = mb;
+        }
         stages.push(Stage::Work(Work {
             label: format!("{} experts statistics", o.label),
             pipeline: pipe,
@@ -595,6 +606,8 @@ pub fn pipeline_of(
 
 #[path = "expert_live.rs"]
 pub mod live;
+#[path = "expert_pair.rs"]
+pub(crate) mod pair;
 
 #[cfg(test)]
 mod tests {

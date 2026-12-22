@@ -104,6 +104,8 @@ pub struct ExpertKernel {
     pub live_three: bool,
     /// Parallelize the latent mix without changing its reduction order.
     pub wide_mix: bool,
+    /// Interleave the two-row shared branch with routed expert work.
+    pub weave: bool,
 }
 
 impl ExpertKernel {
@@ -115,6 +117,7 @@ impl ExpertKernel {
         live_rows: false,
         live_three: false,
         wide_mix: false,
+        weave: false,
     };
 
     /// The layout of the expert records the kernels read.
@@ -320,6 +323,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
         live_rows: false,
         live_three: false,
         wide_mix: false,
+        weave: false,
     };
     let mut out: Vec<(&'static str, ExpertKernel)> = ExpertVariant::catalogue()
         .into_iter()
@@ -348,6 +352,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
                 live_rows: false,
                 live_three: false,
                 wide_mix: false,
+                weave: false,
             },
         ));
     }
@@ -357,6 +362,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
         ("t64+dg2-live", 2),
         ("t64+dg2-live-mix", 2),
         ("t64+dg2-live-mix-r3", 2),
+        ("t64+dg2-live-mix-weave", 2),
         ("t64+dg4", 4),
         ("t64+dg8", 8),
     ] {
@@ -372,6 +378,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
                 live_rows: name.starts_with("t64+dg2-live"),
                 live_three: name.ends_with("-r3"),
                 wide_mix: name.starts_with("t64+dg2-live-mix"),
+                weave: name.ends_with("-weave"),
             },
         ));
     }

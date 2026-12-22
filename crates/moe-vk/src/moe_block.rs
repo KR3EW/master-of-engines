@@ -639,6 +639,9 @@ impl MoeSublayer {
             count_source: counts.live_rows(),
         }));
         stages.extend(self.output_stages(gpu, kernels, ctx, r, counts)?);
+        if crate::choice_expert::pair::enabled(variant, es, ctx.stage, self.skip_zero) {
+            crate::choice_expert::pair::schedule(&mut stages, r);
+        }
         Ok(stages)
     }
 
