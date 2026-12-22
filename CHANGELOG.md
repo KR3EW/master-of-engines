@@ -17,11 +17,17 @@
   grows by about 1 GB at the default context.
 - A folded write pass is rehearsed warm before it is judged, and one slow repeat alone asks
   for a complete new series instead of refusing the plan. The limits are the same.
-- The module list of the profile grew from 1955 to 2035 modules. The kernel cache of 0.1.0
-  does not fit; use the one attached to the release of this version.
+- The module list of the profile names the 509 modules the profile can ask for, instead of
+  1955 of which most had no recorded source. The kernel cache of 0.1.0 does not fit; use the
+  one attached to the release of this version.
 
 ### Added
 
+- Every kernel source comes from the generator in this repository: `moe kernels` writes them
+  all, and a table names source, generator keys and compiler of each module. CI checks the
+  sources, not yet the translated bytes. `kernel_cache.py verify` builds the modules from
+  source code and compares every byte with the list
+  ([how](docs/device-profile.md#building-the-modules-yourself)).
 - `--draft 1-2`: one draft row, or two in the passes where the second is worth its time.
 - `moe serve --draft-sources all|mtp|lookup` limits where proposed tokens come from.
 - `moe-bench` states for every task where the tokens came from (draft head, lookup, plain

@@ -27,6 +27,9 @@ can check yourself.**
 - **Numbers you can repeat.** The figures below come from exactly the files attached to the release, with the benchmark
   tool and the rules in this repository. We publish medians, not best runs, and we name what is not measured yet. On the
   [leaderboard](leaderboard/README.md) a result counts as confirmed only after two other people have reproduced it.
+  The GPU kernels can be repeated too: every kernel source comes from the generator in this repository, CI checks the
+  sources (not yet the translated bytes), and [one command](docs/device-profile.md#building-the-modules-yourself) builds
+  all modules from source code and compares them with the list, byte by byte.
 - **Careful with your machine.** The memory plan is checked before any weights are uploaded, every kernel is checked by
   SHA-256 before the GPU is opened, and no single GPU submission may run longer than 0.3 seconds. If something does not
   fit, the engine says so and stops instead of trying its luck.
