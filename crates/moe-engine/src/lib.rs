@@ -41,7 +41,7 @@ pub mod toy;
 mod types;
 mod worker;
 pub use disk::DiskOptions;
-pub use worker::{HOLD_ALL, enable_audit};
+pub use worker::{HOLD_ALL, LONG_PLACES, enable_audit};
 pub mod write;
 
 pub use cost::{CostChoice, DeviceCost, builtin_cost};

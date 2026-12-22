@@ -117,6 +117,13 @@ pub struct EngineConfig {
     /// with more, every conversation gets one row per pass. A request can ask otherwise
     /// ([`Request::draft`]).
     pub draft_conversations: usize,
+    /// An answer that is not done this long after its request was let in gets a row in every
+    /// pass, the oldest one if there are several; with more than [`LONG_PLACES`] writing
+    /// conversations the others take turns in the places left. A client that waits a fixed time
+    /// for a long answer then gets it while others write. Zero: everybody takes turns.
+    ///
+    /// [`LONG_PLACES`]: crate::LONG_PLACES
+    pub long_answer_after: Duration,
     /// Read one prompt at a time, in the order of arrival. For a backend whose fast prompt
     /// path holds one prompt: a second one would be read on the write path, slower and with
     /// other rounding. `false`: the prompt with the fewest tokens left goes first.
@@ -200,6 +207,7 @@ impl Default for EngineConfig {
             max_draft_rows: None,
             pass_rule: PassRule::Limits,
             conversations_per_pass: usize::MAX,
+            long_answer_after: Duration::ZERO,
             draft_conversations: usize::MAX,
             serial_prompts: false,
             read_pause: Duration::ZERO,

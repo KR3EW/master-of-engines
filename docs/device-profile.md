@@ -289,6 +289,12 @@ Every write pass holds at most one row per user, plus one draft row each if draf
   drafting users get the same depth, and only if eight rows hold them all. Either option
   alone selects this rule.
 
+An answer that takes longer than `--long-answer-after` seconds (off by default, counted from
+the start of its request) gets a token in every pass, one answer at a time, the oldest first.
+With more than four writing users a pass then has four rows, and the others take turns in the
+three that are left. Clients often wait a fixed time for a long answer, a summary of a whole
+conversation for example; the others write more slowly meanwhile. Nobody's tokens change.
+
 A request can override the choice of drafts with `"draft": true` or `false`. Where a text is
 copied from the conversation, two users get the copied token as their draft row, and with
 three the one draft row goes to the user who copies. From four on there is no room for it.

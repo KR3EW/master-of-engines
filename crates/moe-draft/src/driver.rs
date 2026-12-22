@@ -257,6 +257,8 @@ pub struct Driver<M: RowModel, P: TokenPicker> {
     conversations: Vec<Conversation>,
     /// Counts the places handed out in the queues for rows and drafts.
     tickets: u64,
+    /// The conversation that is in every pass ([`Driver::set_first`]).
+    first: Option<ConversationId>,
     stats: Stats,
     scratch: Scratch,
     report: PassReport,
@@ -288,6 +290,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             sources: Vec::new(),
             conversations: Vec::new(),
             tickets: 0,
+            first: None,
             stats,
             scratch: Scratch::default(),
             report: PassReport::default(),
@@ -383,6 +386,12 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         self.cfg.drafts_per_pass = drafts;
     }
 
+    /// Gives one conversation a row in every pass; the others share the places that are left.
+    /// `None`: all take turns. The output is the same either way.
+    pub fn set_first(&mut self, conversation: Option<ConversationId>) {
+        self.first = conversation;
+    }
+
     fn index_of(&self, conversation: ConversationId) -> Option<usize> {
         self.conversations.iter().position(|c| c.id == conversation)
     }
@@ -474,6 +483,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             sources,
             conversations,
             tickets,
+            first,
             stats,
             scratch: s,
             report,
@@ -496,7 +506,10 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         let running = s.active.len();
         // A queue: who got a row goes to its end, in the order of this pass. With one mark for
         // the whole pass the lowest index would win every tie and get twice the rows.
-        s.active.sort_by_key(|&i| (conversations[i].served, i));
+        s.active.sort_by_key(|&i| {
+            let c = &conversations[i];
+            (Some(c.id) != *first, c.served, i)
+        });
         s.active.truncate(cfg.conversations_per_pass.max(1));
         for &i in &s.active {
             *tickets += 1;

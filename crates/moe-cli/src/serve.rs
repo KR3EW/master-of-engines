@@ -160,6 +160,11 @@ pub struct Args {
     /// Rule `limits`: most users in one write pass (default 4); with more, they take turns.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
     pass_users: Option<u32>,
+    /// Seconds after which an answer that is still being written gets a token in every pass
+    /// (default 0: never), so that a client with a time limit gets a long answer while others
+    /// write. With more than four writing users the others get about a fifth less meanwhile.
+    #[arg(long, value_name = "SECONDS")]
+    long_answer_after: Option<u32>,
     /// Milliseconds the writing users wait at most while prompts are read, before everybody
     /// gets a token (default 200). More: a shorter time to the first token for those who
     /// wait, longer gaps for those who write. While a prompt above 2,048 tokens is read it is
@@ -229,6 +234,7 @@ impl Args {
             || self.pass_users.is_some()
             || self.draft_users.is_some()
             || self.read_pause_ms.is_some()
+            || self.long_answer_after.is_some()
     }
 }
 
@@ -263,6 +269,8 @@ fn share_passes(
     config.max_active = users;
     config.max_held = crate::profile::HELD;
     config.serial_prompts = true;
+    config.long_answer_after =
+        std::time::Duration::from_secs(args.long_answer_after.unwrap_or(0).into());
     config.conversations_per_pass = args.pass_users.unwrap_or(4) as usize;
     config.draft_conversations = args.draft_users.unwrap_or(1) as usize;
     if users > 1

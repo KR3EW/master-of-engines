@@ -108,3 +108,67 @@ fn check(
     });
     assert_eq!(got, want, "conversation {c}");
 }
+
+#[test]
+fn the_first_one_is_in_every_pass_and_the_others_share_the_rest() {
+    let toy = ToyConfig::default();
+    let picker = Copying(NoisePicker {
+        seed: 3,
+        temperature: 0.8,
+    });
+    for users in 2..=8u64 {
+        let cfg = DriverConfig {
+            policy: Policy::Off,
+            max_rows_per_pass: 8,
+            conversations_per_pass: 4,
+            ..DriverConfig::default()
+        };
+        let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+        let prompt: Vec<Token> = (0..13).collect();
+        for c in 0..users {
+            driver
+                .start(c, &prompt, StopRules::max_new_tokens(1000))
+                .unwrap();
+        }
+        let first = users - 1;
+        let count = |d: &Driver<ToyModel, Copying>| -> Vec<usize> {
+            (0..users).map(|c| d.generated(c).unwrap().len()).collect()
+        };
+        for _ in 0..5 {
+            driver.step().unwrap();
+        }
+        let before = count(&driver);
+        driver.set_first(Some(first));
+        const PASSES: usize = 84;
+        for _ in 0..PASSES {
+            driver.step().unwrap();
+        }
+        let got: Vec<usize> = count(&driver)
+            .iter()
+            .zip(&before)
+            .map(|(a, b)| a - b)
+            .collect();
+        assert_eq!(got[first as usize], PASSES, "{users} users: {got:?}");
+        let others = &got[..first as usize];
+        let (min, max) = (others.iter().min().unwrap(), others.iter().max().unwrap());
+        assert!(max - min <= 1, "{users} users: {got:?}");
+        let places = (users as usize - 1).min(3);
+        assert_eq!(others.iter().sum::<usize>(), places * PASSES);
+        // Afterwards all take turns again.
+        driver.set_first(None);
+        let before = count(&driver);
+        for _ in 0..PASSES {
+            driver.step().unwrap();
+        }
+        let got: Vec<usize> = count(&driver)
+            .iter()
+            .zip(&before)
+            .map(|(a, b)| a - b)
+            .collect();
+        let (min, max) = (got.iter().min().unwrap(), got.iter().max().unwrap());
+        assert!(max - min <= 1, "{users} users: {got:?}");
+        for c in 0..users {
+            check(&driver, &toy, &picker, c, &prompt);
+        }
+    }
+}

@@ -864,6 +864,11 @@ impl<B: Backend> RowModel for Adapter<B> {
     }
 }
 
+/// Conversations in a pass while a long answer has a row in every one
+/// ([`EngineConfig::long_answer_after`]): a pass of four rows takes little more than half the
+/// time of one with eight.
+pub const LONG_PLACES: usize = 4;
+
 /// A request that was admitted.
 struct Job {
     conv: u64,
@@ -2973,6 +2978,19 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// The answer that has a row in every pass ([`EngineConfig::long_answer_after`]).
+    fn long_answer(&self) -> Option<u64> {
+        let after = self.config.long_answer_after;
+        if after.is_zero() || self.driver.active() < 2 {
+            return None;
+        }
+        self.jobs
+            .iter()
+            .filter(|j| j.writing_since.is_some() && j.admitted.elapsed() >= after)
+            .min_by_key(|j| j.admitted)
+            .map(|j| j.conv)
+    }
+
     /// One writing pass over the conversations the driver holds.
     fn write_one(&mut self) {
         self.keep_promises();
@@ -3021,7 +3039,12 @@ impl<B: Backend> Worker<B> {
             }
         }
         let reading = self.jobs.iter().any(|j| j.prefill.is_some());
-        let (conversations, drafting, drafts) = self.shares();
+        let (mut conversations, drafting, drafts) = self.shares();
+        let long = self.long_answer();
+        if long.is_some() {
+            conversations = conversations.min(LONG_PLACES);
+        }
+        self.driver.set_first(long);
         self.driver.set_shares(conversations, drafting, drafts);
         let result = self
             .driver

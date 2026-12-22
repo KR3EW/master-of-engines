@@ -1819,3 +1819,82 @@ fn reading_goes_on_until_the_writers_have_waited() {
     // Without a limit the five are read in one go.
     assert_eq!(passes_between(600_000), 0);
 }
+
+/// An answer that takes long has a row in every pass, whoever else writes, and nobody's tokens
+/// change. A finished one gives the place to the next.
+#[test]
+fn a_long_answer_is_not_slowed_down_by_the_others() {
+    let users: Vec<Request> = (0..8)
+        .map(|i| {
+            request(
+                &prompt(120 + i, 30),
+                4000,
+                SamplerParams::greedy(),
+                i as u64,
+            )
+        })
+        .collect();
+    let settings = EngineConfig {
+        draft: Policy::Off,
+        max_active: 8,
+        conversations_per_pass: 8,
+        serial_prompts: true,
+        ..EngineConfig::default()
+    };
+    let alone: Vec<Vec<u32>> = users
+        .iter()
+        .map(|r| run(&engine(Policy::Off), r.clone()).0)
+        .collect();
+    for (after, rule) in [
+        (Duration::ZERO, PassRule::Limits),
+        (Duration::from_nanos(1), PassRule::Limits),
+        (Duration::from_nanos(1), PassRule::Count),
+    ] {
+        let shared = Engine::start(
+            ToyBackend::new(VOCAB, 3),
+            EngineConfig {
+                long_answer_after: after,
+                pass_rule: rule,
+                ..settings.clone()
+            },
+        )
+        .unwrap();
+        let mut running: Vec<_> = users
+            .iter()
+            .map(|r| shared.generate(r.clone()).unwrap())
+            .collect();
+        // The first one ends; how far are the others?
+        let first = running.remove(0);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let (done, rest) = std::thread::scope(|scope| {
+            let readers: Vec<_> = running
+                .into_iter()
+                .map(|g| {
+                    let count = &count;
+                    scope.spawn(move || {
+                        let mut got = Vec::new();
+                        while let Some(event) = g.recv() {
+                            if let Event::Token { id, .. } = event {
+                                got.push(id);
+                                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        got
+                    })
+                })
+                .collect();
+            assert_eq!(first.collect().unwrap().0, alone[0]);
+            let done = count.load(std::sync::atomic::Ordering::Relaxed);
+            let rest: Vec<Vec<u32>> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            (done, rest)
+        });
+        if after.is_zero() {
+            assert!(done > 7 * 3000, "all at the same pace: {done}");
+        } else {
+            assert!(done < 7 * 2600, "three places for seven: {done}");
+        }
+        for (i, got) in rest.iter().enumerate() {
+            assert_eq!(got, &alone[i + 1], "user {}", i + 1);
+        }
+    }
+}
