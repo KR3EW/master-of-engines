@@ -77,10 +77,20 @@ fn generate(out: &Path) -> BTreeMap<String, Source> {
         .arg(out)
         .env("GLSLC", "/nonexistent/glslc")
         .env("MOE_VULKAN_LIB", "/nonexistent/vulkan")
+        // Every walk asks for tens of gigabytes of zero memory and writes little of it. The
+        // allocator of macOS keeps large blocks that were freed and clears them by hand when it
+        // hands them out again, so that every page counts: the system then ends the command on
+        // a small machine. Without that cache each block is new. Other systems ignore this.
+        .env("MallocLargeCache", "0")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&done.stderr);
-    assert!(done.status.success(), "{text}");
+    // The status names a signal: a command ended from outside leaves no message of its own.
+    assert!(
+        done.status.success(),
+        "moe kernels ended with {}\n{text}",
+        done.status
+    );
     let report: Value =
         serde_json::from_slice(&std::fs::read(out.join("kernels.json")).unwrap()).unwrap();
     report["kernels"]
