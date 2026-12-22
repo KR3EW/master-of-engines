@@ -346,8 +346,8 @@ commands. This section states how the first implementation reads the rules above
 - **Foreign load.** Before every run the tool asks `/health`; if it reports active or queued requests, the tool waits
   and, if the endpoint stays busy, flags the run. Without such a route, foreign load shows only as spread: a metric
   with a coefficient of variation above 5 % is `noisy`, single runs more than 15 % from the median are marked.
-- **Failed runs** (error status, time limit, broken stream, missing token counts) are repeated once and counted in
-  `session.aborted_runs`.
+- **Failed runs** (error status, time limit, broken stream or missing required metrics) stop the session.
+  A warm-up or counted run is never retried automatically.
 - **Sampling.** Every scenario names its sampling preset in `bench/suite.json`, and the result file records it per
   scenario (`sampling_preset`). `greedy` is temperature 0. The vendor preset is the recommendation of the model
   vendor; for Mistral 5 Nano that is temperature 1.0, top-p 1.0, min-p 0.005 (`--vendor-sampling` replaces it). The

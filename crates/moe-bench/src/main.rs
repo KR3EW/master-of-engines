@@ -49,7 +49,7 @@ RULES
   Per scenario: wait until /health reports no foreign request (if the endpoint offers it),
   one warm-up, five counted runs, median with all raw values, fixed seed, sampling fixed per
   scenario (greedy or the vendor preset). A spread above 5 % marks a metric `noisy`; single
-  runs far from the median are marked `outlier-runs`. A failed run is repeated once and counted.
+  runs far from the median are marked `outlier-runs`. The first failed run stops the session.
 
 SCENARIO SETS (--scenarios takes sets and ids, comma-separated; see `moe-bench list`)
   quick        short check of all kinds

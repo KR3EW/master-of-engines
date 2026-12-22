@@ -53,7 +53,7 @@ pub struct ScenarioResult {
     pub warmup: Vec<RunRecord>,
     /// Counted runs that succeeded, in order.
     pub runs: Vec<RunRecord>,
-    /// Attempts that failed and were repeated or given up.
+    /// Failed attempts, if provided by the caller.
     pub failed: Vec<RunRecord>,
 }
 
@@ -305,7 +305,7 @@ impl<'a> Session<'a> {
             let messages = self.handbook_prompt(&sized, &nonce, "prefill", 0);
             let timing = self.send(&messages, &sized, 1, &options);
             let Some(usage) = timing.usage.filter(|_| timing.is_complete()) else {
-                return false;
+                std::process::exit(3);
             };
             #[allow(clippy::cast_precision_loss)]
             points.push((message_chars(&messages) as f64, usage.prompt_tokens as f64));
@@ -364,7 +364,12 @@ impl<'a> Session<'a> {
             &self.sampling(def),
             self.suite.seed,
         );
-        stream_chat(&self.target, &body, options)
+        let t = stream_chat(&self.target, &body, options);
+        if !t.is_complete() && !matches!(def.kind, Kind::Abort) {
+            eprintln!("failed request: {}", t.outcome.label());
+            std::process::exit(3);
+        }
+        t
     }
 
     fn handbook_prompt(
@@ -865,7 +870,7 @@ pub fn run_languages<'a>(
 /// (A B A B ...), so that drift and disturbances hit all of them alike. With one session
 /// this is the ordinary sequence: warm-up, then the counted runs.
 ///
-/// A failed run is repeated once; the failure is kept and counted.
+/// Any failure is terminal, including warm-up.
 pub fn run_interleaved(
     sessions: &mut [Session<'_>],
     scenarios: &[ScenarioDef],
@@ -885,21 +890,21 @@ pub fn run_interleaved(
             .collect();
         for round in 0..config.warmup_runs {
             for (session, result) in sessions.iter_mut().zip(&mut results) {
-                result.warmup.push(session.run_once(def, round));
+                let warm = session.run_once(def, round);
+                if !warm.ok {
+                    eprintln!("failed warmup");
+                    std::process::exit(3);
+                }
+                result.warmup.push(warm);
             }
         }
         for round in 0..config.runs {
             for (session, result) in sessions.iter_mut().zip(&mut results) {
-                let mut record = session.run_once(def, config.warmup_runs + round);
-                if !record.ok {
-                    result.failed.push(record);
-                    record = session.run_once(def, config.warmup_runs + round);
+                let measured = session.run_once(def, config.warmup_runs + round);
+                if !measured.ok {
+                    std::process::exit(3);
                 }
-                if record.ok {
-                    result.runs.push(record);
-                } else {
-                    result.failed.push(record);
-                }
+                result.runs.push(measured);
             }
         }
         for (list, result) in all.iter_mut().zip(results) {
