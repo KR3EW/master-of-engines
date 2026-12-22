@@ -6,7 +6,7 @@ use std::{
     io::Write,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 struct Trace {
@@ -21,6 +21,7 @@ struct Trace {
 }
 static TRACE: OnceLock<Mutex<Trace>> = OnceLock::new();
 static PHASE: AtomicU8 = AtomicU8::new(0);
+static PROMPT: AtomicBool = AtomicBool::new(false);
 const NAMES: [&str; 5] = ["upload", "single1", "single2", "bundled", "request"];
 /// Activate before opening a single server device. A driver error terminates the process.
 pub fn start(path: &std::path::Path) -> Result<(), String> {
@@ -55,6 +56,26 @@ pub fn start_guarded(path: Option<&std::path::Path>, direct: bool) -> Result<(),
         }))
         .map_err(|_| "duplicate trace".into())
 }
+/// Marks submissions as prompt processing until it is dropped.
+pub(crate) struct Prompt(());
+impl Prompt {
+    pub(crate) fn enter() -> Self {
+        PROMPT.store(true, Ordering::SeqCst);
+        Self(())
+    }
+}
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        PROMPT.store(false, Ordering::SeqCst);
+    }
+}
+fn path() -> &'static str {
+    if PROMPT.load(Ordering::SeqCst) {
+        "prompt"
+    } else {
+        "write"
+    }
+}
 /// Whether strict submission auditing was requested.
 pub fn enabled() -> bool {
     active()
@@ -73,6 +94,10 @@ pub(crate) fn half() -> bool {
 }
 pub(crate) fn phase() -> u8 {
     PHASE.load(Ordering::SeqCst)
+}
+/// Only after both isolated replay passes and before requests.
+pub fn in_bundled_warmup() -> bool {
+    PHASE.load(Ordering::SeqCst) == 3
 }
 pub(crate) fn single() -> bool {
     matches!(PHASE.load(Ordering::SeqCst), 1 | 2)
@@ -111,6 +136,7 @@ pub(crate) fn note(
     let phase = NAMES[PHASE.load(Ordering::SeqCst) as usize];
     t.n += 1;
     let id = t.n;
+    let path = path();
     t.max = t.max.max(ns as u64);
     t.slow += u64::from(ns >= 200_000_000);
     if phase == "upload" && kind == "copy" {
@@ -128,7 +154,7 @@ pub(crate) fn note(
                 row,
                 pacing::mode(),
                 format_args!(
-                    "{{\"id\":{id},\"phase\":\"{phase}\",\"kind\":\"{kind}\",\"pipeline\":{pipe},\"bytes\":{bytes},\"start_ns\":{start_ns},\"ns\":{ns},\"limit_ns\":{limit},\"ok\":{ok}}}\n"
+                    "{{\"id\":{id},\"phase\":\"{phase}\",\"path\":\"{path}\",\"kind\":\"{kind}\",\"pipeline\":{pipe},\"bytes\":{bytes},\"start_ns\":{start_ns},\"ns\":{ns},\"limit_ns\":{limit},\"ok\":{ok}}}\n"
                 ),
             )
         } else {
@@ -137,7 +163,7 @@ pub(crate) fn note(
                 row,
                 pacing::mode(),
                 format_args!(
-                    "{{\"id\":{id},\"phase\":\"{phase}\",\"kind\":\"{kind}\",\"pipeline\":{pipe},\"bytes\":{bytes},\"ns\":{ns},\"limit_ns\":{limit},\"ok\":{ok}}}\n"
+                    "{{\"id\":{id},\"phase\":\"{phase}\",\"path\":\"{path}\",\"kind\":\"{kind}\",\"pipeline\":{pipe},\"bytes\":{bytes},\"ns\":{ns},\"limit_ns\":{limit},\"ok\":{ok}}}\n"
                 ),
             )
         };
@@ -306,6 +332,15 @@ fn interval_clock() {
     let submit = t + Duration::from_nanos(78_345);
     assert_eq!(offset_ns(None, submit), None);
     assert_eq!(offset_ns(Some(t), submit), Some(78_345));
+}
+#[test]
+fn prompt_mark_ends_with_its_scope() {
+    assert_eq!(path(), "write");
+    {
+        let _prompt = Prompt::enter();
+        assert_eq!(path(), "prompt");
+    }
+    assert_eq!(path(), "write");
 }
 #[test]
 fn file_is_optional_not_admission() {

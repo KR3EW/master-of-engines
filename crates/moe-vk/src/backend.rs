@@ -52,6 +52,8 @@ use moe_core::{
     RowRequest, StateSize, TokenId,
 };
 
+#[path = "decode_one.rs"]
+mod decode_one;
 use crate::arena::Arena;
 use crate::attn::{AttnOp, AttnSources, AttnSpec, MatRef};
 use crate::counters::PassStats;
@@ -705,6 +707,7 @@ pub struct VkBackend {
     pool: GdpStatePool,
     eb: Option<ExpertBuffers>,
     programs: HashMap<(u32, bool), PassProgram>,
+    decode_pack: decode_one::Book,
     heads: HashMap<u32, Head>,
     mtp: Option<MtpState>,
     convs: HashMap<ConversationId, Conv>,
@@ -1152,6 +1155,7 @@ impl VkBackend {
             pool,
             eb,
             programs: HashMap::new(),
+            decode_pack: decode_one::Book::default(),
             heads: HashMap::new(),
             mtp,
             convs: HashMap::new(),
@@ -2214,7 +2218,8 @@ impl VkBackend {
         } else {
             None
         };
-        let program = match Program::build_write(gpu, &stages, cost.seconds_per_dispatch) {
+        let proof = self.decode_pack.lookup(self_tuning, stage, trace);
+        let program = match Program::build_decode(gpu, &stages, cost.seconds_per_dispatch, proof) {
             Ok(p) => p,
             Err(e) => {
                 for t in owned_tabs {
@@ -2398,6 +2403,9 @@ impl VkBackend {
         let stats = prog
             .program
             .run(&mut self.gpu, &counts, live, self.opts.mode)?;
+        let retire = prog.program.measured_decode()
+            && !crate::audit::in_bundled_warmup()
+            && stats.seconds.iter().any(|&s| decode_one::retires(s));
         if let Some((base, parts)) = prog.timestamps.clone() {
             let ticks = self.gpu.read_timestamps(base, parts.len() as u32 + 1)?;
             let ns = self.gpu.timestamp_period_ns();
@@ -2564,6 +2572,10 @@ impl VkBackend {
                     .or_default()
                     .extend(chosen.iter().map(|e| *e as i32));
             }
+        }
+        if retire {
+            self.decode_pack.revoke(&self.tuning, stage);
+            self.drop_decode(stage);
         }
         Ok(SubOut {
             hidden,
@@ -4144,6 +4156,7 @@ impl Backend for VkBackend {
     /// cannot take: FP8 stores, tracing, short prompts) is read in chunks of
     /// at most [`VkOptions::max_pass_rows`] rows through the write path.
     fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask> {
+        let _prompt = crate::audit::Prompt::enter();
         self.check_idle(request.conversation)?;
         let base = self.conv(request.conversation)?.tokens.len() as u64;
         let native = self.prefill_usable(&request.options)
@@ -4160,6 +4173,7 @@ impl Backend for VkBackend {
     }
 
     fn prefill_step(&mut self, task: &mut PrefillTask) -> Result<PrefillStep<VkCheckpoint>> {
+        let _prompt = crate::audit::Prompt::enter();
         if task.is_native() {
             return self.step_native(task).map(|(step, _)| step);
         }
@@ -4169,6 +4183,7 @@ impl Backend for VkBackend {
 
     /// Keeps the state of the last checkpoint the prefill handed out.
     fn prefill_abort(&mut self, task: PrefillTask) -> Result<Position> {
+        let _prompt = crate::audit::Prompt::enter();
         let running = self
             .stepping
             .as_ref()

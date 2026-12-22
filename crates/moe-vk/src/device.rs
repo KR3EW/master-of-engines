@@ -1039,6 +1039,7 @@ pub enum Cmd {
 /// A sequence of submissions recorded once and replayed any number of times.
 #[derive(Debug)]
 pub struct Recorded {
+    pub(crate) measured_decode: bool,
     details: Vec<(&'static str, u64, i64)>,
     used: Vec<u32>,
     cbs: Vec<vk::CommandBuffer>,
@@ -2139,6 +2140,7 @@ impl Gpu {
             submissions
         };
         let mut rec = Recorded {
+            measured_decode: false,
             details: submissions.iter().map(|v| audit::info(v)).collect(),
             used: if audit::active() {
                 submissions
@@ -2715,7 +2717,7 @@ impl Gpu {
                     audit::stop(e)
                 }
                 let checked = self.check_guard(g, s, &tokens);
-                let expired = ns >= u128::from(limit);
+                let expired = ns >= u128::from(limit) || (rec.measured_decode && ns >= 99_000_000);
                 if let Err(e) = &checked {
                     eprintln!("guard: {e}")
                 }

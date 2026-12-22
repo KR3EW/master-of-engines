@@ -342,6 +342,7 @@ impl Program {
             seconds_per_dispatch,
             gpu.config().budget_s,
             false,
+            None,
         )
     }
 
@@ -351,10 +352,20 @@ impl Program {
         stages: &[Stage],
         seconds_per_dispatch: f64,
     ) -> Result<Program> {
+        Self::build_decode(gpu, stages, seconds_per_dispatch, None)
+    }
+
+    /// [`Program::build_write`] with the folded plan a rehearsal on this device proved.
+    pub(crate) fn build_decode(
+        gpu: &mut Gpu,
+        stages: &[Stage],
+        seconds_per_dispatch: f64,
+        measured: Option<(f64, &Plan, &Plan)>,
+    ) -> Result<Program> {
         let priced = crate::audit::active();
         let budget = gpu.config().budget_s;
         let budget = if priced { budget.min(0.075) } else { budget };
-        Self::build_with_budget(gpu, stages, seconds_per_dispatch, budget, priced)
+        Self::build_with_budget(gpu, stages, seconds_per_dispatch, budget, priced, measured)
     }
 
     fn build_with_budget(
@@ -363,6 +374,7 @@ impl Program {
         seconds_per_dispatch: f64,
         budget: f64,
         priced: bool,
+        measured: Option<(f64, &Plan, &Plan)>,
     ) -> Result<Program> {
         let guarded: Vec<Stage>;
         let stages = if gpu.config().all_barriers {
@@ -380,7 +392,22 @@ impl Program {
         } else {
             stages
         };
-        let plan = plan(stages, budget, seconds_per_dispatch)?;
+        let stock = plan(stages, budget, seconds_per_dispatch)?;
+        let (plan, packed) = if let Some((_, base, selected)) = measured
+            && stock == *base
+            && stock.permits_packed(base, selected, gpu.config().budget_s)
+        {
+            (selected.clone(), true)
+        } else {
+            (stock, false)
+        };
+        // A proved plan carries three times its worst rehearsal as reserve. The price of
+        // the recording is the rehearsal itself.
+        let prices: Vec<f64> = if packed {
+            plan.est_seconds.iter().map(|s| s / 3.0).collect()
+        } else {
+            plan.est_seconds.clone()
+        };
         let ctl =
             gpu.create_io_buffer(u64::from(SLOT_WORDS) * 4 * plan.slots.len().max(1) as u64)?;
         let mut subs: Vec<Vec<Cmd>> = Vec::new();
@@ -490,7 +517,7 @@ impl Program {
                 capacity[w.count_source] = capacity[w.count_source].max(w.max_units);
             }
         }
-        let rec = match gpu.timed_record(&subs, &plan.est_seconds) {
+        let mut rec = match gpu.timed_record(&subs, &prices) {
             Ok(r) => r,
             Err(e) => {
                 gpu.destroy_buffer(ctl);
@@ -504,12 +531,17 @@ impl Program {
             gpu.destroy_buffer(ctl);
             return Err(Error::Plan("recording differs from priced plan".into()));
         }
+        rec.measured_decode = packed;
         Ok(Program {
             plan,
             ctl,
             rec,
             capacity,
         })
+    }
+
+    pub(crate) fn measured_decode(&self) -> bool {
+        self.rec.measured_decode
     }
 
     /// Capacity in units per count source.
