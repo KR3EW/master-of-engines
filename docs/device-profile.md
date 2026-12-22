@@ -191,6 +191,9 @@ The profile runs one active request at a time unless `--users` says otherwise.
 
 ## Several users
 
+Start lines, memory for each number of users and what is reused between requests:
+[Serving several users](several-users.md).
+
 `moe serve --users N` (1, 2, 4 or 8) writes up to N conversations at the same time, each up
 to `--max-context` tokens long. State, pages and resume points of all of them are created
 at startup and counted by the memory plan, which refuses what does not fit. The longest
