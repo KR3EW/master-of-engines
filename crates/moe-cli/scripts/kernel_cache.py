@@ -312,7 +312,10 @@ def verify(args):
             check=False,
         )
         if done.returncode != 0:
-            raise Problem("moe kernels failed: " + done.stderr.decode(errors="replace")[-800:])
+            why = done.stderr.decode(errors="replace")[-800:]
+            if done.returncode < 0:
+                why = "ended by signal %d (out of memory?)" % -done.returncode
+            raise Problem("moe kernels failed: " + why)
     sources, _ = read_sources(given)
     same_names("not every module has a source", sources.keys(), listed.keys())
     compilers = args.glslc or [build_glslc(c["release"], work) for c in origin["glslc"]]

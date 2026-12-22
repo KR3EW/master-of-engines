@@ -133,6 +133,55 @@ fn memory() -> vk::PhysicalDeviceMemoryProperties {
     m
 }
 
+/// Zero memory that takes room only where something is written. A walk asks for tens of
+/// gigabytes and writes a few megabytes. On Linux the pages come from the kernel directly:
+/// `calloc` of glibc clears blocks it hands out again by writing to all of them.
+#[cfg(target_os = "linux")]
+mod pages {
+    use std::alloc::Layout;
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn mmap(at: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64)
+        -> *mut c_void;
+        fn munmap(at: *mut c_void, n: usize) -> i32;
+    }
+    const READ_WRITE: i32 = 1 | 2;
+    /// Private, anonymous, no swap set aside.
+    const FLAGS: i32 = 0x02 | 0x20 | 0x4000;
+
+    pub unsafe fn zero_pages(layout: Layout) -> *mut u8 {
+        // SAFETY: a new anonymous mapping; it touches no existing memory.
+        let p = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                layout.size(),
+                READ_WRITE,
+                FLAGS,
+                -1,
+                0,
+            )
+        };
+        // The call reports an error as address -1.
+        if p.addr() == usize::MAX {
+            return std::ptr::null_mut();
+        }
+        p.cast()
+    }
+
+    /// # Safety
+    /// `p` comes from [`zero_pages`] with the same layout and is not used afterwards.
+    pub unsafe fn release(p: *mut u8, layout: Layout) {
+        // SAFETY: see above.
+        unsafe { munmap(p.cast(), layout.size()) };
+    }
+}
+#[cfg(not(target_os = "linux"))]
+mod pages {
+    pub use std::alloc::{alloc_zeroed as zero_pages, dealloc as release};
+}
+use pages::{release, zero_pages};
+
 /// Defines functions with the calling convention of Vulkan. The arguments are
 /// what the specification promises for the function of that name.
 macro_rules! functions {
@@ -303,7 +352,7 @@ functions! {
         let Ok(layout) = Layout::from_size_align((*ci).allocation_size.max(16) as usize, 16) else {
             return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
         };
-        let p = std::alloc::alloc_zeroed(layout);
+        let p = zero_pages(layout);
         if p.is_null() {
             return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -313,7 +362,7 @@ functions! {
     free(_d: vk::Device, m: vk::DeviceMemory, _host: Host) {
         if m != vk::DeviceMemory::null() {
             let (p, layout) = *Box::from_raw(m.as_raw() as *mut (*mut u8, Layout));
-            std::alloc::dealloc(p, layout);
+            release(p, layout);
         }
     }
     map(_d: vk::Device, m: vk::DeviceMemory, offset: u64, _size: u64, _flags: vk::MemoryMapFlags, out: *mut *mut c_void) -> vk::Result {
