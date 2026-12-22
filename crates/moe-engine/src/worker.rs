@@ -153,10 +153,10 @@ impl<B: Backend> Core<B> {
     /// checkpoints of other idle conversations first (inner ones before the last, the
     /// conversation with the most first), then inner ones of `keep`. A checkpoint is only a
     /// point to return to; dropping one costs recomputation, never correctness. Pinned
-    /// checkpoints (where cached prompts part) go last.
-    pub(crate) fn make_checkpoint_room(&mut self, keep: u64, reserve: usize) {
+    /// checkpoints (where cached prompts part) go last. Returns how many more fit now.
+    pub(crate) fn make_checkpoint_room(&mut self, keep: u64, reserve: usize) -> usize {
         let Some(capacity) = self.backend.checkpoint_capacity() else {
-            return;
+            return usize::MAX;
         };
         let held = |c: &HashMap<u64, ConvRec<B::Checkpoint>>| -> usize {
             c.values()
@@ -196,6 +196,7 @@ impl<B: Backend> Core<B> {
                 None => break,
             }
         }
+        capacity.saturating_sub(held(&self.convs))
     }
 
     /// A core without conversations.
@@ -905,6 +906,25 @@ fn thin<C>(checkpoints: &mut Vec<(usize, C)>, pinned: &[usize]) {
     }
 }
 
+/// Keeps at most `most` of the ascending lengths a prompt wants checkpoints at, spread like
+/// [`thin`] does; the end of the prompt goes last.
+fn spread(wanted: &mut Vec<usize>, most: usize, pinned: &[usize]) {
+    while wanted.len() > most {
+        let gap = |i: &usize| match *i {
+            0 => wanted[1],
+            i => wanted[i + 1] - wanted[i - 1],
+        };
+        let inner = 0..wanted.len() - 1;
+        let drop = inner
+            .clone()
+            .filter(|&i| !pinned.contains(&wanted[i]))
+            .min_by_key(gap)
+            .or_else(|| inner.min_by_key(gap))
+            .unwrap_or(0);
+        wanted.remove(drop);
+    }
+}
+
 /// How much keeping an idle conversation is worth: the tokens it saves when reused, divided
 /// by how long ago it was used (in requests). The least valuable one is closed first, so a
 /// long conversation survives a few short ones, but not forever.
@@ -1512,29 +1532,36 @@ impl<B: Backend> Worker<B> {
         {
             let mut guard = core.borrow_mut();
             let core = &mut *guard;
-            // Room for the checkpoint of this step and the one at the end of the prompt.
-            core.make_checkpoint_room(job.conv, 2);
+            let chunk = (*prefill_chunk).max(1);
+            let mut wanted: Vec<usize> = Vec::new();
+            let mut pending = 0;
+            if let Some(task) = &job.prefill {
+                let at = &task.request().checkpoints_at;
+                pending = at.iter().filter(|&&p| p > job.read as u64).count();
+            } else if let Some(rec) = core.convs.get(&job.conv) {
+                // Resuming points at every chunk end and at the end of the prompt.
+                let done = rec.tokens.len();
+                let inside = rec.pinned.iter().copied();
+                wanted = (done + chunk..target)
+                    .step_by(chunk)
+                    .chain(inside.filter(|&p| p > done && p < target))
+                    .chain((done < target).then_some(target))
+                    .collect();
+                wanted.sort_unstable();
+                wanted.dedup();
+            }
+            // Room for all checkpoints of the prompt before it begins: a backend may take
+            // those of a chunk at once, and what is dropped while it reads comes back to it
+            // only afterwards.
+            let room = core.make_checkpoint_room(job.conv, (wanted.len() + pending).max(2));
             let rec = core
                 .convs
                 .get_mut(&job.conv)
                 .ok_or_else(|| format!("conversation {} is not open", job.conv))?;
+            spread(&mut wanted, room, &rec.pinned);
             let done = rec.tokens.len();
             if job.prefill.is_none() && done < target {
-                // Resuming points at every chunk end and at the end of the prompt.
-                let chunk = (*prefill_chunk).max(1);
-                let mut checkpoints_at: Vec<u64> = (done + chunk..target)
-                    .step_by(chunk)
-                    .chain(
-                        rec.pinned
-                            .iter()
-                            .copied()
-                            .filter(|&p| p > done && p < target),
-                    )
-                    .chain(std::iter::once(target))
-                    .map(|p| p as u64)
-                    .collect();
-                checkpoints_at.sort_unstable();
-                checkpoints_at.dedup();
+                let checkpoints_at = wanted.iter().map(|&p| p as u64).collect();
                 let request = PrefillRequest {
                     conversation: job.conv,
                     tokens: prompt[done..target].to_vec(),

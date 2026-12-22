@@ -1,0 +1,350 @@
+//! The engine on a backend that hands out recurrent-state slots exactly as the Vulkan backend
+//! does: one pool for the open conversations, a prompt being read, the rows of a write pass
+//! and the checkpoints. A prompt takes the slots of all its checkpoints in a chunk when the
+//! chunk begins, and one that finds no room is an error, which ends an audited server.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use moe_core::prefill::{PrefillRequest, PrefillStep, PrefillTask};
+use moe_core::{
+    Backend, ConversationState, ModelDesc, MtpDraft, PassOptions, PassOutput, RowRequest,
+};
+use moe_engine::toy::{ToyBackend, ToyError};
+use moe_engine::{Engine, EngineConfig, Finish, Policy, Request, SamplerParams};
+
+const VOCAB: usize = 50;
+const CHUNK: usize = 8192;
+const PASS_ROWS: usize = 32;
+const CONVERSATIONS: usize = 3;
+
+/// Slots given back by dropped checkpoints; the backend takes them in at its next clean-up.
+#[derive(Clone, Default)]
+struct Released(Arc<Mutex<usize>>);
+
+struct Point {
+    len: usize,
+    released: Released,
+}
+
+impl Drop for Point {
+    fn drop(&mut self) {
+        *self.released.0.lock().unwrap() += 1;
+    }
+}
+
+/// A prompt being read.
+struct Reading {
+    done: usize,
+    recorded: bool,
+    /// Checkpoints with a slot that were not handed out yet.
+    taken: Vec<usize>,
+}
+
+struct Pool {
+    toy: ToyBackend,
+    lens: HashMap<u64, usize>,
+    free: usize,
+    released: Released,
+    capacity: usize,
+    pending: usize,
+    reading: Option<Reading>,
+}
+
+impl Pool {
+    fn new(capacity: usize) -> Self {
+        Pool {
+            toy: ToyBackend::new(VOCAB, 0),
+            lens: HashMap::new(),
+            free: CONVERSATIONS + PASS_ROWS + capacity,
+            released: Released::default(),
+            capacity,
+            pending: 0,
+            reading: None,
+        }
+    }
+    fn reclaim(&mut self) {
+        self.free += std::mem::take(&mut *self.released.0.lock().unwrap());
+    }
+    fn discard(&mut self) {
+        self.reclaim();
+        self.free += std::mem::take(&mut self.pending);
+    }
+    fn take(&mut self) -> Result<(), ToyError> {
+        self.free = self
+            .free
+            .checked_sub(1)
+            .ok_or_else(|| ToyError::Rows("state pool: all slots are in use".into()))?;
+        Ok(())
+    }
+    fn point(&self, len: usize) -> Point {
+        Point {
+            len,
+            released: self.released.clone(),
+        }
+    }
+    fn commit_tokens(&mut self, c: u64, tokens: &[u32]) -> Result<(), ToyError> {
+        for &token in tokens {
+            let position = self.toy.committed_len(c).unwrap();
+            let row = moe_core::Row {
+                conversation: c,
+                position,
+                parent: None,
+            };
+            let request = RowRequest {
+                row,
+                token,
+                logits: false,
+            };
+            self.toy.forward(&[request], &PassOptions::default())?;
+            self.toy.commit(&[0])?;
+        }
+        Ok(())
+    }
+}
+
+impl Backend for Pool {
+    type Error = ToyError;
+    type Checkpoint = Point;
+
+    fn desc(&self) -> &ModelDesc {
+        self.toy.desc()
+    }
+    fn open(&mut self, c: u64) -> Result<(), ToyError> {
+        self.discard();
+        assert!(self.lens.len() < CONVERSATIONS);
+        self.take()?;
+        self.lens.insert(c, 0);
+        self.toy.open(c)
+    }
+    fn close(&mut self, c: u64) -> Result<(), ToyError> {
+        self.discard();
+        self.lens.remove(&c);
+        self.free += 1;
+        self.toy.close(c)
+    }
+    fn committed_len(&self, c: u64) -> Option<u64> {
+        self.toy.committed_len(c)
+    }
+    fn forward(&mut self, rows: &[RowRequest], o: &PassOptions) -> Result<PassOutput, ToyError> {
+        self.discard();
+        for _ in rows {
+            self.take()?;
+            self.pending += 1;
+        }
+        self.toy.forward(rows, o)
+    }
+    fn commit(&mut self, rows: &[u32]) -> Result<(), ToyError> {
+        // The last row's slot takes the place of the committed one.
+        self.free += std::mem::take(&mut self.pending);
+        self.toy.commit(rows)
+    }
+    fn checkpoint(&mut self, c: u64) -> Result<Point, ToyError> {
+        self.reclaim();
+        self.take()?;
+        let len = self.toy.checkpoint(c)?;
+        Ok(self.point(len))
+    }
+    fn rollback(&mut self, c: u64, p: &Point) -> Result<(), ToyError> {
+        self.discard();
+        self.toy.rollback(c, &p.len)
+    }
+    fn fork(&mut self, from: u64, to: u64, p: Option<&Point>) -> Result<(), ToyError> {
+        self.discard();
+        assert!(self.lens.len() < CONVERSATIONS);
+        self.take()?;
+        self.lens.insert(to, 0);
+        self.toy.fork(from, to, p.map(|p| &p.len))
+    }
+    fn export_state(&self, c: u64) -> Result<ConversationState, ToyError> {
+        self.toy.export_state(c)
+    }
+    fn import_state(&mut self, c: u64, s: ConversationState) -> Result<(), ToyError> {
+        self.toy.import_state(c, s)
+    }
+    fn mtp_draft(&mut self, c: u64, first: u32, steps: usize) -> Result<MtpDraft, ToyError> {
+        self.toy.mtp_draft(c, first, steps)
+    }
+    fn checkpoint_capacity(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+    fn prefill_chunk(&self) -> Option<usize> {
+        Some(CHUNK)
+    }
+    fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask, ToyError> {
+        let base = self.toy.committed_len(request.conversation).unwrap();
+        request.check(base).map_err(ToyError::Rows)?;
+        if request.tokens.len() < 32 {
+            return Ok(PrefillTask::new(request, base, PASS_ROWS));
+        }
+        self.discard();
+        self.take()?;
+        self.reading = Some(Reading {
+            done: 0,
+            recorded: false,
+            taken: Vec::new(),
+        });
+        let chunk = if request.tokens.len() < 4096 {
+            4096
+        } else {
+            request.chunk
+        };
+        Ok(PrefillTask::native(request, base, chunk))
+    }
+    fn prefill_step(&mut self, task: &mut PrefillTask) -> Result<PrefillStep<Point>, ToyError> {
+        if !task.is_native() {
+            return moe_core::prefill::prefill_step_default(self, task);
+        }
+        let base = task.base() as usize;
+        let total = task.request().tokens.len();
+        let mut r = self.reading.take().unwrap();
+        let end = (r.done + task.chunk()).min(total);
+        if !r.recorded {
+            for &at in &task.request().checkpoints_at {
+                let at = at as usize;
+                if at > base + r.done && at <= base + end {
+                    if self.free <= PASS_ROWS {
+                        return Err(ToyError::Rows("no slot for a checkpoint".into()));
+                    }
+                    self.take()?;
+                    r.taken.push(at);
+                }
+            }
+            r.recorded = true;
+            let read = (base + r.done) as u64;
+            self.reading = Some(r);
+            return Ok(PrefillStep::empty(base as u64, read, false));
+        }
+        let checkpoints = r
+            .taken
+            .drain(..)
+            .map(|at| (at as u64, self.point(at)))
+            .collect();
+        r.done = end;
+        r.recorded = false;
+        let done = end == total;
+        if done {
+            self.free += 1;
+            let request = task.request().clone();
+            self.commit_tokens(request.conversation, &request.tokens)?;
+            task.set_finished();
+        } else {
+            self.reading = Some(r);
+        }
+        let read = (base + end) as u64;
+        Ok(PrefillStep {
+            checkpoints,
+            ..PrefillStep::empty(if done { read } else { base as u64 }, read, done)
+        })
+    }
+    /// As an audited server: nothing of the prompt is kept.
+    fn prefill_abort(&mut self, task: PrefillTask) -> Result<u64, ToyError> {
+        if let Some(r) = self.reading.take() {
+            self.free += 1 + r.taken.len();
+        }
+        Ok(self.toy.committed_len(task.conversation()).unwrap())
+    }
+}
+
+/// The engine as `moe serve --device-profile radeon-8060s` sets it, with room for `capacity`
+/// checkpoints (8 at a context of 24,576 tokens, 10 at 65,536).
+fn engine(capacity: usize) -> Engine {
+    Engine::start(
+        Pool::new(capacity),
+        EngineConfig {
+            context_length: 65_536,
+            draft: Policy::Off,
+            max_active: 1,
+            max_held: 1,
+            max_rows_per_pass: 8,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+fn text(seed: u32, len: usize) -> Vec<u32> {
+    (0..len as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed * 7_919) >> 9) % VOCAB as u32)
+        .collect()
+}
+
+/// Sends a prompt; the answer or the error.
+fn ask(engine: &Engine, prompt: &[u32]) -> Result<Vec<u32>, String> {
+    let (tokens, summary) = engine
+        .generate(Request {
+            seed: Some(1),
+            sampler: SamplerParams::greedy(),
+            ..Request::new(prompt.to_vec(), 4)
+        })
+        .unwrap()
+        .collect()
+        .unwrap();
+    match summary.finish {
+        Finish::Error(message) => Err(message),
+        _ => Ok(tokens),
+    }
+}
+
+/// `turns` turns of one chat; its last prompt with the answer.
+fn chat(engine: &Engine, system: &[u32], turns: u32, message: usize) -> Vec<u32> {
+    let mut all = system.to_vec();
+    for turn in 0..turns {
+        all.extend(text(100 + turn, message));
+        let answer = ask(engine, &all).unwrap_or_else(|e| panic!("turn {turn}: {e}"));
+        all.extend(answer);
+    }
+    all
+}
+
+/// A long chat, then a new one on the same system text: it wants checkpoints at the end of
+/// its prompt, where the two part and at the last page before, all in one chunk.
+#[test]
+fn a_new_chat_on_the_same_system_text_after_a_long_one() {
+    for capacity in [8, 10] {
+        for turns in 1..=12 {
+            let e = engine(capacity);
+            let system = text(1, 600);
+            chat(&e, &system, turns, 60);
+            let new = [&system[..], &text(50, 60)].concat();
+            let result = ask(&e, &new);
+            assert!(
+                result.is_ok(),
+                "{capacity} checkpoints, {turns} turns: {result:?}"
+            );
+        }
+    }
+}
+
+/// A turn that brings several chunks at once (a large tool result) into a long chat.
+#[test]
+fn a_turn_of_several_chunks_in_a_long_chat() {
+    for (capacity, large) in [(8, 17_000), (8, 23_000), (10, 26_000), (10, 50_000)] {
+        for turns in 1..=12 {
+            let e = engine(capacity);
+            let mut all = chat(&e, &text(1, 300), turns, 60);
+            all.extend(text(60, large));
+            let result = ask(&e, &all);
+            assert!(
+                result.is_ok(),
+                "{capacity} checkpoints, {turns} turns, {large} tokens: {result:?}"
+            );
+        }
+    }
+}
+
+/// Another long prompt while a long chat is held.
+#[test]
+fn an_unrelated_long_prompt_after_a_long_chat() {
+    for (capacity, large) in [(8, 17_000), (8, 24_000), (10, 26_000), (10, 60_000)] {
+        for turns in 1..=12 {
+            let e = engine(capacity);
+            chat(&e, &text(1, 300), turns, 60);
+            let result = ask(&e, &text(70, large));
+            assert!(
+                result.is_ok(),
+                "{capacity} checkpoints, {turns} turns, {large} tokens: {result:?}"
+            );
+        }
+    }
+}

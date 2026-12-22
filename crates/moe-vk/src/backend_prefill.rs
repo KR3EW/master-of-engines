@@ -688,6 +688,8 @@ impl VkBackend {
         let base = st.run.base;
         // Slots for the checkpoints inside the chunk that begins now.
         if let Some((first, n)) = st.run.next_chunk() {
+            // Checkpoints dropped since the last chunk gave theirs back.
+            self.reclaim();
             let wanted: Vec<u64> = st
                 .request
                 .checkpoints_at
@@ -708,7 +710,9 @@ impl VkBackend {
                         st.run.add_snapshot(at - 1, slot);
                         st.snapshots.push((at, slot));
                     }
-                    Err(e) if st.strict || crate::audit::enabled() => {
+                    // Without `strict` the prompt is read all the same: a missing checkpoint
+                    // costs reading again, it is no fault of the device.
+                    Err(e) if st.strict => {
                         self.stepping = Some(st);
                         let _ = self.abort_native(false);
                         return Err(e);
