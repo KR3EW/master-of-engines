@@ -24,6 +24,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 static ANSWER: AtomicU64 = AtomicU64::new(0);
 static UNDER_WAY: AtomicU64 = AtomicU64::new(0);
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+/// Allocations of memory that still succeed.
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// How submissions end when this driver takes them ([`take_submissions`]). For tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,11 @@ const BUDGET: u64 = 78_235_795_456;
 /// opens from now on. The first call decides.
 pub fn enable(identity: WalkIdentity) {
     let _ = IDENTITY.set(identity);
+}
+
+/// Lets `n` more allocations of memory succeed, then none; `u64::MAX`: all. For tests.
+pub fn let_memory_run_out_after(n: u64) {
+    ALLOCATIONS.store(n, Ordering::SeqCst);
 }
 
 /// Whether [`enable`] was called.
@@ -418,6 +425,11 @@ functions! {
     }
     /// Zero pages of the host. They cost memory only where something is written.
     allocate(_d: vk::Device, ci: *const vk::MemoryAllocateInfo<'static>, _host: Host, out: *mut vk::DeviceMemory) -> vk::Result {
+        match ALLOCATIONS.load(Ordering::SeqCst) {
+            0 => return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            u64::MAX => {}
+            n => ALLOCATIONS.store(n - 1, Ordering::SeqCst),
+        }
         let Ok(layout) = Layout::from_size_align((*ci).allocation_size.max(16) as usize, 16) else {
             return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
         };

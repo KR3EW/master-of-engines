@@ -61,7 +61,7 @@ impl KvStore {
     /// are allocated (a shared, partly filled last page is copied first) and
     /// the length grows. Returns the runs of the new positions; the caller
     /// fills them before anything reads them. [`KvStore::truncate`] takes
-    /// them back.
+    /// them back. On an error the conversation has the tokens and pages it had.
     pub fn append_rows(
         &mut self,
         gpu: &mut Gpu,
@@ -123,7 +123,14 @@ impl KvStore {
             if have >= need {
                 break;
             }
-            let p = self.alloc_page(gpu)?;
+            let p = match self.alloc_page(gpu) {
+                Ok(p) => p,
+                Err(e) => {
+                    // As before the call: the last page is the one with the last row.
+                    self.truncate(conversation, len)?;
+                    return Err(e);
+                }
+            };
             self.convs
                 .get_mut(&conversation)
                 .ok_or_else(|| no_conv(conversation))?
