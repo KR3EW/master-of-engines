@@ -1,8 +1,9 @@
 # Radeon 8060S profile
 
 The optional `radeon-8060s` profile selects both prompt processing and generation
-for Mistral 5 Nano on RADV (Mesa 26.3.2). Use the matching, trusted kernel cache
-from the binary package, not an empty directory. From a writable directory:
+for Mistral 5 Nano on RADV (Mesa 26.3.2). It needs the kernel cache of exactly this
+version of `moe`; see [The kernel cache](#the-kernel-cache) for where it comes from.
+From a writable directory:
 
 ```sh
 moe serve --model "$MODEL" --device-profile radeon-8060s --plan-only
@@ -51,6 +52,32 @@ stays. The commands and their order do not change. `startup.write_plans` in the 
 plan event lists the submissions for each count of rows and whether they are folded.
 A later pass above half that limit returns to the unfolded plan.
 
+## The kernel cache
+
+`moe` contains the [list](../crates/moe-cli/src/radeon-8060s.keys) of the SPIR-V modules
+the profile may run, each with its size and SHA-256. The cache directory must hold
+exactly these: a changed, missing or additional `.spv` file ends `moe` with exit code 2
+before the device is opened. Lists in the earlier format with 64-bit stamps are refused.
+
+Matching caches are meant to be attachments of the
+[releases](https://github.com/KR3EW/master-of-engines/releases), named
+`moe-kernel-cache-radeon-8060s-<commit>.tar.xz`. A version whose release has no such
+attachment, or that has no release, cannot use the profile; run `moe` without
+`--device-profile` then, which needs `glslc`. Compiling the modules yourself is no
+substitute: another version of `glslc` gives other bytes, and the check refuses them.
+
+```sh
+sha256sum --check moe-kernel-cache-radeon-8060s-*.tar.xz.sha256
+tar -xf moe-kernel-cache-radeon-8060s-*.tar.xz
+CACHE="$PWD/moe-kernel-cache-radeon-8060s/kernel-cache"
+moe batch --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --runs runs.json --out results.jsonl --verify-cache-only
+```
+
+The last command only checks the cache. It opens no device and loads no weights.
+[kernel_cache.py](../crates/moe-cli/scripts/kernel_cache.py) packs the archive. Its
+`BUILD-INFO.json` names the commit, the version of `glslc` and how many modules were
+translated again from their sources with equal bytes.
+
 ## Admission and memory
 
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
@@ -59,7 +86,7 @@ workspace and resident panels. At 24576 it requires about 69.6 GB plus 4 GB of
 free device headroom. The live heap budget is checked before weight upload.
 The profile runs one active request at a time.
 
-Startup checks and pins every listed module before submitting any work. No
+Startup checks and pins every listed module before opening the device. No
 runtime compiler is used. Two isolated passes and a half-budget pass exercise
 short and long prefixes before the server listens. The 300 ms submission limit
 also applies during loading. Use `--submission-trace FILE` to record each submission in a new file.
