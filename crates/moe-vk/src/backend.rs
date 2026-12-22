@@ -3210,6 +3210,40 @@ impl VkBackend {
         Ok(out)
     }
 
+    /// Appends the accepted rows to every store. The copies are run by the program of the
+    /// next pass, or flushed before anything else reads or changes the store.
+    fn commit_stores(&mut self, rows: &[u32], mtp_rows: &[u32]) -> Result<()> {
+        self.flush_commits()?;
+        for a in &mut self.attn {
+            let copies = a.store.commit_deferred(&mut self.gpu, rows)?;
+            a.deferred.extend(copies);
+        }
+        if let Some(m) = &mut self.mtp {
+            let copies = m.store.commit_deferred(&mut self.gpu, mtp_rows)?;
+            m.deferred.extend(copies);
+        }
+        Ok(())
+    }
+
+    /// Takes rows back that a store has beyond the tokens of its conversation.
+    fn shorten_stores(&mut self) -> Result<()> {
+        self.flush_commits()?;
+        for (id, c) in &self.convs {
+            let (len, mtp_len) = (c.tokens.len() as u64, c.mtp_len as u64);
+            for a in &mut self.attn {
+                if a.store.len(*id).is_some_and(|l| l > len) {
+                    a.store.truncate(*id, len)?;
+                }
+            }
+            if let Some(m) = &mut self.mtp
+                && m.store.len(*id).is_some_and(|l| l > mtp_len)
+            {
+                m.store.truncate(*id, mtp_len)?;
+            }
+        }
+        Ok(())
+    }
+
     fn commit_impl(&mut self, selected: &[u32]) -> Result<()> {
         self.reclaim();
         let Some(p) = self.pending.take() else {
@@ -3239,25 +3273,22 @@ impl VkBackend {
                     .map(|k| k as u32)
             })
             .collect();
-        self.flush_commits()?;
-        for a in &mut self.attn {
-            // Run by the program of the next pass (or flushed before
-            // anything else reads or changes the store).
-            let copies = a.store.commit_deferred(&mut self.gpu, &locals)?;
-            a.deferred.extend(copies);
-        }
-        if let Some(m) = &mut self.mtp {
-            let mlocals: Vec<u32> = selected
-                .iter()
-                .filter_map(|s| {
-                    p.last_mtp_rows
-                        .iter()
-                        .position(|r| *r == *s as usize)
-                        .map(|k| k as u32)
-                })
-                .collect();
-            let copies = m.store.commit_deferred(&mut self.gpu, &mlocals)?;
-            m.deferred.extend(copies);
+        let mlocals: Vec<u32> = selected
+            .iter()
+            .filter_map(|s| {
+                p.last_mtp_rows
+                    .iter()
+                    .position(|r| *r == *s as usize)
+                    .map(|k| k as u32)
+            })
+            .collect();
+        if let Err(e) = self.commit_stores(&locals, &mlocals) {
+            // No memory for a page of one store: the others go back to what the
+            // conversations hold, and the pass is dropped.
+            self.pending = Some(p);
+            self.shorten_stores()?;
+            self.discard()?;
+            return Err(e);
         }
         // Lengths after the commit; take back provisional rows beyond them.
         let mut keep: Vec<u32> = Vec::new();
