@@ -115,7 +115,8 @@ A conversation whose rows in a pass form one chain of at least
 `VkOptions::prefill_threshold` rows (default 32), continuing its committed
 state, is read through the prefill path (`prefill`): chunks of up to
 `prefill_chunk` rows (default 2048) with kernels built for many rows, every
-row computed with the order of operations of the write kernels, so the
+row computed with the order of operations of the write kernels. In the
+rounding class `exact` (the default here, not in the device profile) the
 result has the same bits as reading the tokens one by one (up to the sign
 of a zero): hidden states, logits and draws, GDP state, keys, values,
 indexer keys and the rows of the MTP block. Shorter bundles, trees, traced

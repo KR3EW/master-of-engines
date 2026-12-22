@@ -12,8 +12,9 @@
   tokens instead of 8192, which takes about 1 GB more memory at the default context, and on
   an integrated GPU buffers come from system memory instead of the small fixed part.
 
-> **Placeholder:** speed and power of this version, measured on the full model over HTTP.
-> Until they are here, nothing says how much faster it is.
+**Measured** on the full model over HTTP, medians, one user (0.1.0 in brackets): generating
+68.6 tokens per second in English (65.9) and 68.4 in German (64.4), reading prompts of about
+2k, 8k and 18k tokens at 1,347 (1,347), 1,418 (1,426) and 1,403 (1,331). All values: README.
 
 ### Changed
 
@@ -73,6 +74,13 @@
 - A taken port, or an address outside loopback without a key, was reported only after the
   model had been loaded.
 - `moe-bench` did not notice requests of others on a `moe` server while it measured.
+
+### Known limitations
+
+- With the profile, an answer that continues a held conversation can differ from the answer
+  to the same prompt read from the start. The rest of the prompt and the tokens the model wrote
+  itself were rounded in other groups of rows. Equal tokens are not promised.
+- The deviation of the generating kernels from the reference model is not measured yet.
 
 ## 0.1.0
 

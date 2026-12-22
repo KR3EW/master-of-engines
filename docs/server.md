@@ -170,6 +170,11 @@ on; its next turn then reads the earlier answer, as it was sent, and the new mes
 came before. This holds while the conversation is held and the earlier messages, the tools and the
 reasoning effort stay the same.
 
+Reuse saves reading, it does not promise the tokens of a cold read. With the Radeon profile the rest
+of a prompt is rounded in groups of rows that depend on where the reading starts, and tokens the model
+wrote were computed by other kernels than tokens it reads. An answer after reuse can therefore differ
+from the answer to the same prompt read from the start, also with greedy sampling.
+
 `max_tokens` above the room left in the context is lowered and reported, not refused.
 
 Log probabilities (`logprobs`) describe the distribution of the model: the softmax of its logits at

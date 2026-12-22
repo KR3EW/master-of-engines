@@ -76,32 +76,33 @@ else on the machine. Details: [device profile](docs/device-profile.md),
 
 ## Measurements
 
-> **Placeholder:** the tables of speed below still show 0.1.0. The values of 0.1.1 follow after its measurement.
-
 Measured over HTTP with `moe-bench` under the [methodology](docs/methodology.md), one user, with exactly the files
-attached to the release 0.1.0.
+attached to the release.
 
 | | Value |
 |---|---|
 | Device | Ryzen AI Max+ 395, Radeon 8060S, 128 GB, RADV (Mesa 26.3.2) |
-| Power limit | about 90 W; 90 W package power while generating, 89 W while reading (medians, driver sensor) |
-| GPU clock | 2,549 MHz while generating, 2,420 MHz while reading (medians) |
-| Program version | 0.1.0, commit `ee2d9f2db502` |
+| Power limit | about 90 W; 90 W package power while generating, 87 W while reading (medians; highest reading 90 W, driver sensor) |
+| GPU clock | 2,539 MHz while generating, 2,391 MHz while reading (medians) |
+| Program version | 0.1.1, commit `147a298db029` |
 
 | Generation, tokens per second | English | German (additional series) |
 |---|---:|---:|
-| `decode-short` | 73.9 | 72.3 |
-| `decode-long` | 68.8 | 67.4 |
-| `agent-prose` | 60.3 | 57.5 |
-| `agent-code` | 61.3 | 62.3 |
-| `agent-extract` | 65.0 | 62.6 |
-| **Mean** | **65.9** | **64.4** |
+| `decode-short` | 73.3 | 74.6 |
+| `decode-long` | 69.4 | 69.1 |
+| `agent-prose` | 63.5 | 61.8 |
+| `agent-code` | 68.2 | 67.8 |
+| `agent-extract` | 68.6 | 68.8 |
+| **Mean** | **68.6** | **68.4** |
 
 | Reading a prompt, tokens per second | `prefill-2k` | `prefill-8k` | `prefill-18k` |
 |---|---:|---:|---:|
-| English | 1,347 | 1,426 | 1,331 |
+| English | 1,347 | 1,418 | 1,403 |
 
 Medians of 5 runs (`decode-short`, `decode-long`, `prefill-8k`) or 3 runs (the others), after one warm-up run each.
+Between the slowest and the fastest run of a task lay at most 13.0 % of its median. The release was tagged after the measurement: `moe` and the
+kernel cache are the measured bytes, `moe-bench` differs only in the commit it names. Reading speed varies more than
+that from start to start, with the memory clock the system chooses: see the [device profile](docs/device-profile.md).
 
 Deviation of the fast mode from the reference model, mean `KL(exact ‖ fast)` in nats with 95 % intervals, all from our
 own measurements:

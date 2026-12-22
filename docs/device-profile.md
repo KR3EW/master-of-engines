@@ -40,6 +40,11 @@ All chunk limits are multiples of four for this reason. They gave the same
 bits on the full model for every prompt compared. Reading the same tokens after a prefix
 whose length is not a multiple of four can round differently.
 
+**Reading speed varies on this machine.** The rate follows the memory and fabric clocks, which the
+system chooses itself under the power limit. The same prompt of 18,071 tokens, read nine times in three
+starts of the server, took 1,405 to 1,674 tokens per second. Compare two reading rates only with
+the same prompt and at the same memory clock.
+
 With `prefill.pdense_x` prompt operands are written as packed FP16 in the pass that
 produces them. `prefill.pair` selects the expert products: `h128v` by default, or
 `h128x` and `h128r`. `h128r` and `h128v` need `pdense_x`.
