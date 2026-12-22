@@ -245,7 +245,8 @@ pub(crate) fn supported_module(w: &[u32], cooperative: bool) -> bool {
             10 if n > 1 => (), // OpExtension: constrained by the capability list
             11 if n > 2 => (), // OpExtInstImport
             17 if n == 2 => match w[i + 1] {
-                1 | 61 | 63 | 65 | 66 | 68 => (),
+                // 67: clustered subgroup operations, checked where such a kernel is chosen.
+                1 | 61 | 63 | 65 | 66 | 67 | 68 => (),
                 9 => half = true,
                 5345 => memory = true,
                 6022 => matrix = true,
@@ -291,6 +292,8 @@ fn cooperative_modules_need_the_enabled_memory_model() {
     w.extend([(3 << 16) | 14, 0, 3]);
     assert!(supported_module(&w, true));
     assert!(!supported_module(&w, false));
+    w[6] = 67;
+    assert!(supported_module(&w, true));
     w[10] = 5346;
     assert!(!supported_module(&w, true));
 }

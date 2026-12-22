@@ -25,7 +25,7 @@ pub(super) fn soft(key: &UnionKey, products: Products) -> Result<(String, String
 }
 
 pub(super) fn bytes(key: &UnionKey, products: &Products) -> u64 {
-    if matches!(products, Products::Packed(_)) {
+    if products.packs() {
         let extra = if *products == Products::Packed(WIDE) {
             key.shape.idx_dim
         } else {
@@ -136,6 +136,7 @@ mod tests {
     #[test]
     fn packed_layout() {
         let key = UnionKey {
+            pad: 0,
             shape: AttnShape::NANO,
             tile: 4,
             batch: 256,
@@ -173,6 +174,7 @@ mod tests {
     #[test]
     fn wide_includes_index_keys() {
         let key = UnionKey {
+            pad: 0,
             shape: AttnShape::NANO,
             context: 18432,
             batch: 256,
@@ -187,6 +189,7 @@ mod tests {
     #[test]
     fn compile_packed() {
         let key = UnionKey {
+            pad: 0,
             shape: AttnShape::NANO,
             tile: 4,
             batch: 256,

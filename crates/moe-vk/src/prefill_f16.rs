@@ -175,6 +175,15 @@ pub const EXPERT128: F16Variant = F16Variant {
 /// (inputs up to 16,384 wide).
 pub const X_SCRATCH_BYTES_PER_ROW: u64 = 16384 * 2;
 
+// The resident direct path is shape-checked; its widest input is FFN W2.
+pub(crate) fn activation_bytes(compact: bool) -> u64 {
+    if compact {
+        12288 * 2
+    } else {
+        X_SCRATCH_BYTES_PER_ROW
+    }
+}
+
 /// Bytes of the FP16 weight scratch of the path (the largest dense matrix
 /// of Mistral 5 Nano: 18,528 x 3,072 halves = 114 MB); larger matrices use
 /// [`DENSE`].
@@ -683,6 +692,11 @@ pub fn pipeline(
     glsl: &str,
     subgroup: u32,
 ) -> Result<PipelineId> {
+    if !compile_only()
+        && let Some(p) = gpu.known_pipeline(id)
+    {
+        return Ok(p);
+    }
     let words = spirv(kernels, glsl)?;
     if compile_only() {
         let p = kernels.compiler.spirv(PLACEHOLDER)?;
@@ -818,7 +832,7 @@ pub fn prod_pieces(
     let io = DenseIo::of(spec);
     let mut out = Vec::new();
     let half_bytes = u64::from(m.rows) * u64::from(m.cols) * 2;
-    if let Some((sb, bytes)) = scratch
+    if let Some((sb, bytes)) = scratch.or_else(|| resident_weight.map(|b| (b, half_bytes)))
         && half_bytes <= bytes
         && m.cols.is_multiple_of(32)
     {
@@ -1151,6 +1165,8 @@ pub mod pdense;
 pub mod resident;
 #[path = "prefill_f16_sparse.rs"]
 pub mod sparse;
+#[path = "prefill_wide.rs"]
+pub mod wide;
 pub use det::{
     DETERMINISM_SMALL, Determinism, determinism, determinism_glsl, ensure_deterministic,
 };

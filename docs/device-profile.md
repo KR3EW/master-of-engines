@@ -28,21 +28,30 @@ class: FP16 operands on cooperative matrices with FP32 accumulators. The error
 check is a per-product bound, not a promise of bit equality to scalar FP32.
 Paired experts also have a different reduction order from the list path. They
 read the generation layout directly, changing the word addresses rather than
-repacking expert weights. Dense panels stay resident. The indexer uses the p64
-union. For fewer than 4096 new prompt tokens the chunk limit is 4096; otherwise
-it is 8192. `--prefill-chunk` accepts 4096, 8192, 10240 and 12288. Every chunk reads
+repacking expert weights. Dense panels stay resident. The indexer uses the
+`p64m` union. For fewer than 4096 new prompt tokens the chunk limit is 4096; otherwise
+it is 10240. `--prefill-chunk` accepts 4096, 8192, 10240 and 12288. Every chunk reads
 nearly all experts once, so a larger limit can save a pass, but it needs more
 workspace: the memory plan refuses 12288 at the longest context. Prefix hits count
 only the remaining input. These limits do not pad the last chunk.
 
 The attention joins four rows at a time, counted from the start of the unread input.
-All chunk limits are multiples of four for this reason. 4096 and 8192 give the same
-bits on the full model; 10240 and 12288 have not been compared there yet. Reading the
-same tokens after a prefix whose length is not a multiple of four can round differently.
+All chunk limits are multiples of four for this reason. They gave the same
+bits on the full model for every prompt compared. Reading the same tokens after a prefix
+whose length is not a multiple of four can round differently.
 
 With `prefill.pdense_x` prompt operands are written as packed FP16 in the pass that
 produces them. `prefill.pair` selects the expert products: `h128v` by default, or
 `h128x` and `h128r`. `h128r` and `h128v` need `pdense_x`.
+
+Three more switches build on `pdense_x` and keep every output bit: `pdense_wide` uses
+taller tiles for the resident dense products and spaces the rows between paired ones,
+`attn_merged` joins the weight sums of the attention with its products and spaces their
+rows, and `gdp_fold` prepares the GDP convolution in one pass. All are on by default.
+
+The planner learns the rates of the device from what ran. Copies and fills alone teach
+nothing, and a slow submission with a short estimate counts only when a second one
+confirms it. Otherwise one late fence would cut every later chunk into tiny pieces.
 
 Two-row generation passes join the shared products with the experts. With
 `"one": true` startup folds each write pass of one to four rows into fewer
@@ -99,7 +108,7 @@ translated again from their sources with equal bytes.
 
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
-workspace and resident panels. At 24576 it requires about 69.6 GB plus 4 GB of
+workspace and resident panels. At 24576 it requires about 70.6 GB plus 4 GB of
 free device headroom. The live heap budget is checked before weight upload.
 The profile runs one active request at a time.
 

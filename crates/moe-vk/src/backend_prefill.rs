@@ -1146,7 +1146,7 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     );
     let ffn = (desc.dense_hidden as u64).max(m.shared_hidden as u64);
     let work =
-        r * (s * d + 5 * d + proj + heads * vd + ffn + experts + 3 * latent + heads * (j + 1)) + d;
+        r * (s * d + 6 * d + proj + heads * vd + ffn + experts + 3 * latent + heads * (j + 1)) + d;
     let a = &desc.attn;
     let (ah, da, ih, di) = (
         a.heads as u64,
@@ -1165,8 +1165,14 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     // The rounding class device-f16: the FP16 weight scratch and the copies
     // of the check of its bound.
     let f16 = if opts.prefill.rounding == crate::prefill::f16::PrefillRounding::DeviceF16 {
-        crate::prefill::f16::DENSE_SCRATCH_BYTES
-            + r * crate::prefill::f16::X_SCRATCH_BYTES_PER_ROW
+        let compact = opts.prefill.pdense_x && opts.prefill.pdense_resident;
+        let weight = if compact {
+            0
+        } else {
+            crate::prefill::f16::DENSE_SCRATCH_BYTES
+        };
+        weight
+            + r * crate::prefill::f16::activation_bytes(compact)
             + if opts.prefill.pdense_resident {
                 crate::prefill::f16::resident::BYTES
             } else {
@@ -1178,6 +1184,7 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     // The work buffers of the union attention.
     let union = opts.prefill.attn_union.map_or(0, |u| {
         crate::prefill::f16::attn::UnionKey {
+            pad: u.products.pad(),
             shape: moe_twin::attn::AttnShape {
                 dim: desc.dim as u32,
                 heads: a.heads as u32,

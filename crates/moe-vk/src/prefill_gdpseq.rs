@@ -50,6 +50,9 @@
 /// Eight-row fused GDP experiment.
 #[path = "prefill_eight.rs"]
 pub mod eight;
+/// Convolution and preparation in one pass.
+#[path = "prefill_gdpfold.rs"]
+pub mod fold;
 use crate::error::{Error, Result};
 use crate::kernelgen::{def, header};
 use crate::mathfn;

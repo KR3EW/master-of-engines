@@ -481,6 +481,7 @@ impl Audit {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+
     /// The copy buffer (`plan.max_bytes`).
     pub fn new(gpu: &mut Gpu, plan: AuditPlan) -> Result<Audit> {
         let buf = gpu.create_buffer(plan.max_bytes.max(4096))?;
@@ -509,7 +510,7 @@ impl Audit {
         arena: &Arena,
         cost: &PfCost,
         spec: &ProdSpec,
-        packed_x: bool,
+        packed_x: Option<u32>,
     ) -> Result<Vec<Piece>> {
         let m = spec.matrix;
         let (tail, add) = match spec.epilogue {
@@ -524,7 +525,8 @@ impl Audit {
             _ => return Ok(Vec::new()),
         };
         let rows = self.plan.rows.min(spec.max_rows);
-        let x_stride = if packed_x { m.cols } else { spec.x_stride };
+        let x_stride = packed_x.unwrap_or(spec.x_stride);
+        let packed_x = packed_x.is_some();
         let xb = u64::from(rows) * u64::from(x_stride) * if packed_x { 2 } else { 4 };
         let yb = u64::from(rows) * u64::from(spec.y_stride) * 4;
         let ab = add.map_or(0, |(_, s)| u64::from(rows) * u64::from(s) * 4);
@@ -899,14 +901,14 @@ impl Audit {
                 Vec::new()
             };
             if r.packed_x
+                && r.label.ends_with(" w2")
                 && let Some((label, stride, values)) = shadow.take()
                 && label == r.label
             {
-                for (i, &hit) in x.iter().enumerate() {
-                    let j = i / r.x_stride as usize * stride + i % r.x_stride as usize;
-                    packed_checked += 1;
-                    packed_mismatch += u64::from(fp16(values[j]).to_bits() != hit.to_bits());
-                }
+                let (n, bad) =
+                    packed_rows(&x, r.x_stride as usize, r.cols as usize, &values, stride);
+                packed_checked += n;
+                packed_mismatch += bad;
             }
             let mut weights = Vec::new();
             for j in 0..n_out {
@@ -1038,9 +1040,50 @@ fn sampled_weights(s: moe_twin::expert::ExpertShape, words: &[u32]) -> [Vec<f32>
     [up, down]
 }
 
+/// Packed hidden rows (`stride` halves apart, `cols` of them in use) against
+/// the unpacked shadow of the same activation: values compared, mismatches.
+fn packed_rows(
+    x: &[f32],
+    stride: usize,
+    cols: usize,
+    shadow: &[f32],
+    shadow_stride: usize,
+) -> (u64, u64) {
+    let mut bad = 0;
+    let mut n = 0;
+    for (row, want) in x.chunks(stride).zip(shadow.chunks(shadow_stride)) {
+        for (hit, v) in row[..cols].iter().zip(&want[..cols]) {
+            n += 1;
+            bad += u64::from(fp16(*v).to_bits() != hit.to_bits());
+        }
+    }
+    (n, bad)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_packed_rows_are_read_where_they_were_written() {
+        let (rows, cols, wide) = (5usize, 4096usize, 12288usize);
+        let stride = super::super::wide::hidden_stride(cols as u32) as usize;
+        let value = |r: usize, c: usize| ((r * 131 + c * 7) % 1009) as f32 * 0.37;
+        let mut shadow = vec![-1.0; rows * wide];
+        let mut x = vec![f32::NAN; rows * stride];
+        for r in 0..rows {
+            for c in 0..cols {
+                shadow[r * wide + c] = value(r, c);
+                x[r * stride + c] = fp16(value(r, c));
+            }
+        }
+        let n = (rows * cols) as u64;
+        assert_eq!(packed_rows(&x, stride, cols, &shadow, wide), (n, 0));
+        // One flipped value is found, and so is the stride without the gap.
+        x[3 * stride + 17] += 1.0;
+        assert_eq!(packed_rows(&x, stride, cols, &shadow, wide), (n, 1));
+        assert!(packed_rows(&x, cols, cols, &shadow, wide).1 > n / 2);
+    }
 
     #[test]
     fn sampled_weights_match_full_rows() {

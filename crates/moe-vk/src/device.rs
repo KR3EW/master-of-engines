@@ -1849,6 +1849,13 @@ impl Gpu {
             .collect())
     }
 
+    /// The pipeline made under `key`, if there is one. Asking first spares
+    /// the caller the kernel's text and its SPIR-V: a key stands for one
+    /// pipeline in [`Gpu::pipeline`] too.
+    pub fn known_pipeline(&self, key: &str) -> Option<PipelineId> {
+        self.pipe_keys.get(key).copied()
+    }
+
     /// Returns the pipeline for `key`, creating it from `spirv` on first use.
     /// The key must identify the SPIR-V uniquely.
     pub fn pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {

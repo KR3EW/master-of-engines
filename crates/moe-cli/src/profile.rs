@@ -60,6 +60,15 @@ struct Prompt {
     pmix: bool,
     #[serde(default)]
     pdense_x: bool,
+    /// Taller tiles for the resident dense products.
+    #[serde(default)]
+    pdense_wide: bool,
+    /// Attention with merged weight sums and spaced rows (`p64m` instead of `p64`).
+    #[serde(default)]
+    attn_merged: bool,
+    /// GDP preparation in one pass over the rows.
+    #[serde(default)]
+    gdp_fold: bool,
 }
 impl Profile {
     /// The draft policy of the profile, by its name.
@@ -80,6 +89,7 @@ impl Profile {
             || (matches!(p.pair.as_str(), "h128r" | "h128v") && !p.pdense_x)
             || (p.pdense_x && !(p.pair != "s96" && p.next && p.ppair && !p.pmix))
             || (p.next && !p.resident)
+            || ((p.pdense_wide || p.attn_merged || p.gdp_fold) && !p.pdense_x)
         {
             return Err("unsupported device profile".into());
         }
@@ -147,7 +157,13 @@ impl Profile {
         o.device.pipeline_cache_file = None;
         o.max_conversations = 3;
         let p = &mut o.prefill;
-        p.attn_union = Some(UnionOptions::parse("4,256,p64")?);
+        p.attn_union = Some(UnionOptions::parse(if self.prefill.attn_merged {
+            "4,256,p64m"
+        } else {
+            "4,256,p64"
+        })?);
+        p.pdense_wide = self.prefill.pdense_wide;
+        p.pgdp_fold = self.prefill.gdp_fold;
         p.pdense_x = self.prefill.pdense_x;
         p.pair = Some(match self.prefill.pair.as_str() {
             "s96" => Choice::S96,
@@ -261,8 +277,13 @@ mod tests {
             let mut opts = VkOptions::default();
             a.configure(&mut opts).unwrap();
             assert!(opts.prefill.pdense_x && opts.prefill.pair == Some(expected));
-            v["prefill"]["pdense_x"] = false.into();
-            assert_eq!(Profile::parse(&v.to_string()).is_ok(), pair == "h128x");
+            let mut plain = v.clone();
+            plain["prefill"]["pdense_x"] = false.into();
+            assert!(Profile::parse(&plain.to_string()).is_err());
+            for key in ["pdense_wide", "attn_merged", "gdp_fold"] {
+                plain["prefill"][key] = false.into();
+            }
+            assert_eq!(Profile::parse(&plain.to_string()).is_ok(), pair == "h128x");
         }
         v["prefill"]["pdense_x"] = true.into();
         v["prefill"]["next"] = false.into();
@@ -288,6 +309,17 @@ mod tests {
             serde_json::from_str(include_str!("radeon-8060s.json")).unwrap();
         assert!(a.one);
         assert!(a.prefill.pdense_x && o.prefill.pair == Some(Choice::H128v));
+        assert!(o.prefill.pdense_wide && o.prefill.pgdp_fold);
+        assert_eq!(
+            o.prefill.attn_union,
+            Some(UnionOptions::parse("4,256,p64m").unwrap())
+        );
+        // Each of the three is a switch of its own, on top of `pdense_x`.
+        for key in ["pdense_wide", "attn_merged", "gdp_fold"] {
+            let mut one = v.clone();
+            one["prefill"][key] = false.into();
+            assert!(Profile::parse(&one.to_string()).is_ok(), "{key}");
+        }
         assert_eq!(a.write["expert"]["2"], "t64+dg2-live-mix-weave");
         assert_eq!(a.write["fast"]["draft_panel"], "32768");
         let mut plain = v.clone();
@@ -365,7 +397,7 @@ mod tests {
     #[test]
     fn defaults_and_context_fallback() {
         let a = parse(&[]).unwrap();
-        assert_eq!((a.max_context, a.prefill_chunk), (24576, Some(8192)));
+        assert_eq!((a.max_context, a.prefill_chunk), (24576, Some(10240)));
         for chunk in ["8192", "10240", "12288"] {
             let a = parse(&["--prefill-chunk", chunk]).unwrap();
             assert_eq!(a.prefill_chunk.unwrap().to_string(), chunk);

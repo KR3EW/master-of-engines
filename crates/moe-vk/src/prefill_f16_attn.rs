@@ -61,6 +61,8 @@ use moe_twin::attn::AttnShape;
 mod packed;
 #[path = "prefill_attn_packed_index.rs"]
 pub(crate) mod packed_index;
+#[path = "prefill_attn_weights4.rs"]
+pub mod weights4;
 
 /// Lanes of the union kernel.
 pub const LS_UNION: u32 = 256;
@@ -81,6 +83,9 @@ pub enum Products {
     CoopGather(F16Variant),
     /// Interleaved half records prepared once per layer and chunk.
     Packed(F16Variant),
+    /// [`Products::Packed`] whose first product also leaves the peaks of
+    /// its rows, so that the weights read the products once ([`weights4`]).
+    Peaks(F16Variant),
     /// A plain `f32` kernel with the twin's order of sums, tiles of
     /// `tm x tn`.
     Twin {
@@ -120,14 +125,20 @@ impl Products {
 
     fn tm(&self) -> u32 {
         match self {
-            Products::Coop(v) | Products::CoopGather(v) | Products::Packed(v) => v.tm(),
+            Products::Coop(v)
+            | Products::CoopGather(v)
+            | Products::Packed(v)
+            | Products::Peaks(v) => v.tm(),
             Products::Twin { tm, .. } | Products::TwinGather { tm, .. } => *tm,
         }
     }
 
     fn tn(&self) -> u32 {
         match self {
-            Products::Coop(v) | Products::CoopGather(v) | Products::Packed(v) => v.tn(),
+            Products::Coop(v)
+            | Products::CoopGather(v)
+            | Products::Packed(v)
+            | Products::Peaks(v) => v.tn(),
             Products::Twin { tn, .. } | Products::TwinGather { tn, .. } => *tn,
         }
     }
@@ -136,7 +147,10 @@ impl Products {
     pub fn gathers(&self) -> bool {
         matches!(
             self,
-            Products::Packed(_) | Products::CoopGather(_) | Products::TwinGather { .. }
+            Products::Packed(_)
+                | Products::Peaks(_)
+                | Products::CoopGather(_)
+                | Products::TwinGather { .. }
         )
     }
 
@@ -144,8 +158,23 @@ impl Products {
     pub fn cooperative(&self) -> bool {
         matches!(
             self,
-            Products::Coop(_) | Products::CoopGather(_) | Products::Packed(_)
+            Products::Coop(_) | Products::CoopGather(_) | Products::Packed(_) | Products::Peaks(_)
         )
+    }
+
+    /// The [`UnionKey::pad`] these products want: rows a power of two apart
+    /// would all start in the same memory channel.
+    pub fn pad(&self) -> u32 {
+        if matches!(self, Products::Peaks(_)) {
+            192
+        } else {
+            0
+        }
+    }
+
+    /// Whether the products read records packed once per layer and chunk.
+    pub fn packs(&self) -> bool {
+        matches!(self, Products::Packed(_) | Products::Peaks(_))
     }
 
     /// Estimated seconds for `flops` of a product (cautious for the plain
@@ -163,6 +192,7 @@ impl Products {
         match self {
             Products::Coop(v) => v.name.to_string(),
             Products::Packed(v) => format!("{}-packed", v.name),
+            Products::Peaks(v) => format!("{}-packed-peaks", v.name),
             Products::CoopGather(v) => format!("{}-gather", v.name),
             Products::Twin { tm, tn } => format!("twin-f32-t{tm}x{tn}"),
             Products::TwinGather { tm, tn } => format!("twin-f32-t{tm}x{tn}-gather"),
@@ -199,13 +229,14 @@ impl UnionOptions {
             Some("64") => Products::COOP64,
             Some("g64") => Products::GATHER64,
             Some("p64") => Products::Packed(DENSE_WHX),
+            Some("p64m") => Products::Peaks(DENSE_WHX),
             Some("p128") => Products::Packed(packed::WIDE),
             Some("g128") => Products::GATHER128,
             Some("twin") => Products::Twin { tm: 64, tn: 64 },
             Some("gtwin") => Products::TwinGather { tm: 64, tn: 64 },
             Some(x) => {
                 return Err(format!(
-                    "unknown product kernel {x} (64, 128, g64, g128, p64, p128, twin, gtwin)"
+                    "unknown product kernel {x} (64, 128, g64, g128, p64, p64m, p128, twin, gtwin)"
                 ));
             }
         };
@@ -243,6 +274,10 @@ pub struct UnionKey {
     pub batch: u32,
     /// Context capacity (positions).
     pub context: u32,
+    /// Spare words between two rows of products and spare halves between
+    /// two rows of weights, beyond [`UnionKey::u_cap`]
+    /// ([`Products::pad`]). A multiple of 64.
+    pub pad: u32,
 }
 
 impl UnionKey {
@@ -256,6 +291,7 @@ impl UnionKey {
             && s.heads <= 16
             && s.head_dim.is_multiple_of(64)
             && s.topk.is_multiple_of(64)
+            && self.pad.is_multiple_of(64)
             && s.topk > 0;
         if !ok {
             return Err(Error::Plan(format!(
@@ -286,17 +322,31 @@ impl UnionKey {
     /// What the kernels need from a device.
     pub fn requirements(&self, products: &Products) -> Requirements {
         let union = 4 * (2 * self.bitmap_words() + 1);
-        let soft = 4 * (self.u_cap() / 32 + LS_GLUE);
+        let soft = if matches!(products, Products::Peaks(_)) {
+            4 * weights4::own_words(self) + 16 * (LS_GLUE + 8)
+        } else {
+            4 * (self.u_cap() / 32 + LS_GLUE)
+        };
+        let union = if matches!(products, Products::Peaks(_)) {
+            union + 4 * self.tile * weights4::own_words(self)
+        } else {
+            union
+        };
         Requirements {
             shared_bytes: union.max(soft).max(match products {
-                Products::Packed(v) => {
-                    8 * (v.tn() * (v.k_depth / 4 + 1) + v.tm() * (v.k_depth / 4 + 1))
+                Products::Packed(v) | Products::Peaks(v) => {
+                    4 * 128
+                        + 8 * 4 * 256
+                        + 8 * (v.tn() * (v.k_depth / 4 + 1) + v.tm() * (v.k_depth / 4 + 1))
                 }
                 _ => 0,
             }),
             cooperative: products.cooperative(),
             subgroup: match products {
-                Products::Coop(v) | Products::CoopGather(v) | Products::Packed(v) => v.subgroup,
+                Products::Coop(v)
+                | Products::CoopGather(v)
+                | Products::Packed(v)
+                | Products::Peaks(v) => v.subgroup,
                 Products::Twin { .. } | Products::TwinGather { .. } => 0,
             },
         }
@@ -304,7 +354,7 @@ impl UnionKey {
 
     /// Whether `gpu` meets the [`Requirements`]; the reason if not.
     pub fn supported(&self, gpu: &Gpu, products: &Products) -> std::result::Result<(), String> {
-        if matches!(products, Products::Packed(_)) && packed::bytes(self, products) >= 1u64 << 32 {
+        if products.packs() && packed::bytes(self, products) >= 1u64 << 32 {
             return Err("packed attention reaches 4 GiB".into());
         }
         let r = self.requirements(products);
@@ -326,6 +376,12 @@ impl UnionKey {
         self.context
             .next_multiple_of(64)
             .min(self.tile * self.shape.topk)
+    }
+
+    /// Words from one row of products to the next, halves from one row of
+    /// weights to the next.
+    pub fn row_step(&self) -> u32 {
+        self.u_cap() + self.pad
     }
 
     /// Tiles of a batch.
@@ -383,13 +439,13 @@ impl UnionKey {
     /// Halves of the query buffer.
     pub fn xh_halves(&self) -> u64 {
         self.ph_base()
-            + u64::from(self.tiles()) * u64::from(self.tile_tokens()) * u64::from(self.u_cap())
+            + u64::from(self.tiles()) * u64::from(self.tile_tokens()) * u64::from(self.row_step())
     }
 
     /// Word offset of the weighted sums in the product buffer (the scaled
     /// products start at 0).
     pub fn num_base(&self) -> u64 {
-        u64::from(self.tiles()) * u64::from(self.tile_tokens()) * u64::from(self.u_cap())
+        u64::from(self.tiles()) * u64::from(self.tile_tokens()) * u64::from(self.row_step())
     }
 
     /// Words of the product buffer.
@@ -410,16 +466,31 @@ impl UnionKey {
     /// FP16 copies of keys and values).
     pub fn bytes_for(&self, products: &Products) -> u64 {
         if products.gathers() {
-            self.bytes() - self.wh_halves() * 2 + packed::bytes(self, products)
+            self.bytes() - self.wh_halves() * 2
+                + packed::bytes(self, products)
+                + 4 * u64::from(self.tab_extra(products))
         } else {
             self.bytes()
         }
     }
 
+    fn tab_extra(&self, products: &Products) -> u32 {
+        if matches!(products, Products::Peaks(_)) {
+            weights4::extra_words(self)
+        } else {
+            0
+        }
+    }
+
     fn id_tail(&self) -> String {
         let s = &self.shape;
+        let pad = if self.pad > 0 {
+            format!("-p{}", self.pad)
+        } else {
+            String::new()
+        };
         format!(
-            "a{}x{}-k{}-t{}-b{}-l{}",
+            "a{}x{}-k{}-t{}-b{}-l{}{pad}",
             s.heads, s.head_dim, s.topk, self.tile, self.batch, self.context
         )
     }
@@ -477,6 +548,11 @@ impl UnionKey {
     /// Identifier and GLSL of the weight kernel (unit: a row).
     pub fn soft_glsl(&self) -> Result<(String, String)> {
         self.check()?;
+        if self.pad != 0 {
+            return Err(Error::Plan(
+                "the plain weight kernel takes no padding".into(),
+            ));
+        }
         let id = format!("pf16/attn-weights/{}", self.id_tail());
         let mut o = header(LS_GLUE, true, &id);
         self.defs(&mut o);
@@ -1092,7 +1168,7 @@ impl UnionBufs {
         key.check()?;
         let mut made: Vec<BufferId> = Vec::new();
         let sizes = [
-            u64::from(key.tab_words()) * 4,
+            u64::from(key.tab_words() + key.tab_extra(products)) * 4,
             if products.gathers() {
                 packed::bytes(key, products)
             } else {
@@ -1156,32 +1232,56 @@ pub fn pipelines(
 ) -> Result<UnionPipes> {
     key.supported(gpu, products).map_err(Error::Missing)?;
     let plain = |gpu: &mut Gpu, kernels: &mut Kernels, src: (String, String)| {
+        if let Some(p) = gpu.known_pipeline(&src.0) {
+            return Ok(p);
+        }
         let spirv = kernels.compiler.spirv(&src.1)?;
         gpu.pipeline(&src.0, &spirv)
     };
-    let union = plain(gpu, kernels, key.union_glsl()?)?;
+    let peaks = matches!(products, Products::Peaks(_));
+    let union = plain(
+        gpu,
+        kernels,
+        if peaks {
+            weights4::union_own(key)?
+        } else {
+            key.union_glsl()?
+        },
+    )?;
     let gather = plain(
         gpu,
         kernels,
-        if matches!(products, Products::Packed(_)) {
+        if products.packs() {
             packed::pack(key)?
         } else {
             key.gather_glsl()?
         },
     )?;
-    let soft = plain(gpu, kernels, packed::soft(key, *products)?)?;
+    let soft = plain(
+        gpu,
+        kernels,
+        if peaks {
+            weights4::weights_peaks(key)?
+        } else {
+            packed::soft(key, *products)?
+        },
+    )?;
     let norm = plain(gpu, kernels, key.norm_glsl()?)?;
     let (qk, wv) = match products {
-        Products::Coop(v) | Products::CoopGather(v) | Products::Packed(v) => {
+        Products::Coop(v) | Products::CoopGather(v) | Products::Packed(v) | Products::Peaks(v) => {
             super::ensure_deterministic(gpu, kernels)?;
-            let make = if matches!(products, Products::Packed(_)) {
+            let make = if products.packs() {
                 packed::product
             } else if products.gathers() {
                 gather_product_glsl
             } else {
                 product_glsl
             };
-            let (iq, gq) = make(&key.shape, v, false)?;
+            let (iq, gq) = if peaks {
+                weights4::product_peaks(key, v)?
+            } else {
+                make(&key.shape, v, false)?
+            };
             let (iw, gw) = make(&key.shape, v, true)?;
             (
                 super::pipeline(gpu, kernels, &iq, &gq, v.subgroup)?,
@@ -1233,6 +1333,22 @@ pub fn sources(key: &UnionKey) -> Result<Vec<(String, String, bool)>> {
     out.push((id, body, false));
     let (id, body) = packed::pack(key)?;
     out.push((id, body, false));
+    let wide = UnionKey {
+        pad: Products::Peaks(DENSE_WHX).pad(),
+        ..*key
+    };
+    if weights4::source(&wide).is_ok() && key.tile == 4 {
+        for (id, body) in [
+            weights4::union_own(&wide)?,
+            weights4::weights_peaks(&wide)?,
+            packed::pack(&wide)?,
+            wide.norm_glsl()?,
+        ] {
+            out.push((id, body, false));
+        }
+        let (id, body) = weights4::product_peaks(&wide, &DENSE_WHX)?;
+        out.push((id, body, true));
+    }
     for values in [false, true] {
         let (id, body) = packed::product(&key.shape, &packed::WIDE, values)?;
         out.push((id, body, true));
@@ -1317,7 +1433,13 @@ pub fn pieces(
             tiles,
         ));
         let gathers = pipes.products.gathers();
-        let packed = matches!(pipes.products, Products::Packed(_));
+        let packed = pipes.products.packs();
+        // The first product's spare binding takes the partial peaks.
+        let spare = if matches!(pipes.products, Products::Peaks(_)) {
+            bufs.xh
+        } else {
+            io.params
+        };
         let records = if packed { bufs.wh } else { io.mirror };
         if packed && q0 == 0 {
             let units = key.context.div_ceil(16);
@@ -1360,11 +1482,11 @@ pub fn pieces(
         pc[4] = 0;
         pc[5] = da;
         pc[6] = 0;
-        pc[7] = ucap;
+        pc[7] = key.row_step();
         pc[10] = rt;
         pc[11] = nq;
         pc[12] = key.tile_tokens() * da;
-        pc[13] = key.tile_tokens() * ucap;
+        pc[13] = key.tile_tokens() * key.row_step();
         pc[14] = key.tile;
         if gathers {
             // Keys through the lists from the records, queries from their
@@ -1382,7 +1504,7 @@ pub fn pieces(
                 format!("{label} query-key f16 {q0}"),
                 pipes.qk,
                 if gathers {
-                    [records, io.awb, bufs.lg, io.params, bufs.tab]
+                    [records, io.awb, bufs.lg, spare, bufs.tab]
                 } else {
                     [bufs.wh, bufs.xh, bufs.lg, io.params, bufs.tab]
                 },
@@ -1402,7 +1524,9 @@ pub fn pieces(
                 pipes.soft,
                 [bufs.tab, io.awb, bufs.lg, bufs.wh, bufs.xh],
                 spc,
-                if pipes.products == Products::Packed(packed::WIDE) {
+                if pipes.products == Products::Packed(packed::WIDE)
+                    || matches!(pipes.products, Products::Peaks(_))
+                {
                     4
                 } else {
                     1
@@ -1420,12 +1544,12 @@ pub fn pieces(
         pc[2] = key.vt_base() as u32;
         pc[3] = da * ucap;
         pc[4] = key.ph_base() as u32;
-        pc[5] = ucap;
+        pc[5] = key.row_step();
         pc[6] = key.num_base() as u32;
         pc[7] = da;
         pc[10] = rt;
         pc[11] = nq;
-        pc[12] = key.tile_tokens() * ucap;
+        pc[12] = key.tile_tokens() * key.row_step();
         pc[13] = key.tile_tokens() * da;
         pc[14] = key.tile;
         if gathers {
@@ -1834,6 +1958,7 @@ pub fn check_sums(
     let tab = gpu.read_u32(bufs.tab, 0, key.tab_words() as usize)?;
     let tiles = nq.div_ceil(key.tile);
     let ucap = key.u_cap() as usize;
+    let step = key.row_step() as usize;
     let mut exact = serde_json::Map::new();
     let mut union_total = 0u64;
     let mut bad_union = 0u64;
@@ -1961,7 +2086,7 @@ pub fn check_sums(
             let row = t * key.tile as usize + n / ah as usize;
             let h = n % ah as usize;
             let tok = row * ah as usize + h;
-            let lg = gpu.read_f32(bufs.lg, (tok * ucap) as u64, u)?;
+            let lg = gpu.read_f32(bufs.lg, (tok * step) as u64, u)?;
             let qv: Vec<f32> = qh[n * da as usize..][..da as usize]
                 .iter()
                 .map(|x| h2f(*x))
@@ -1976,7 +2101,7 @@ pub fn check_sums(
             let (w, den) = weights_of(&lg, &ranks[n / ah as usize], s.inv_root());
             let pw = gpu.read_u32(
                 bufs.xh,
-                (key.ph_base() as usize + tok * ucap) as u64 / 2,
+                (key.ph_base() as usize + tok * step) as u64 / 2,
                 upad / 2,
             )?;
             let ph = halves(&pw);
@@ -2098,6 +2223,7 @@ pub fn rig(gpu: &mut Gpu, kernels: &mut Kernels, cfg: &RigConfig) -> Result<Valu
         return Err(Error::Range("rig: rows must fit the context".into()));
     }
     let key = UnionKey {
+        pad: 0,
         shape: s,
         tile: cfg.tile,
         batch: cfg.rows,
@@ -2515,6 +2641,7 @@ mod tests {
     #[test]
     fn kernels_generate_and_translate() {
         let key = UnionKey {
+            pad: 0,
             shape: AttnShape::NANO,
             tile: 8,
             batch: 256,
@@ -2565,6 +2692,7 @@ mod tests {
     fn layout_stays_below_the_buffer_limit() {
         for (tile, batch, context) in [(8, 256, 20480), (16, 256, 20480), (64, 256, 131_072)] {
             let key = UnionKey {
+                pad: 0,
                 shape: AttnShape::NANO,
                 tile,
                 batch,
@@ -2574,6 +2702,7 @@ mod tests {
             assert!(key.bytes() < 4 << 30);
         }
         let key = UnionKey {
+            pad: 0,
             shape: AttnShape::NANO,
             tile: 64,
             batch: 2048,

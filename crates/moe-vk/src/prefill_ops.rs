@@ -12,9 +12,12 @@ use super::kern::{PC_UNIT_OFFSET, PfEpilogue, PfKey, PfProdKey, RowSource, Tilin
 
 /// Builds (or fetches) the pipeline of a prefill kernel.
 pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &PfKey) -> Result<PipelineId> {
-    let glsl = key.glsl()?;
-    let spirv = kernels.compiler.spirv(&glsl)?;
-    gpu.pipeline(&key.id(), &spirv)
+    let id = key.id();
+    if let Some(p) = gpu.known_pipeline(&id) {
+        return Ok(p);
+    }
+    let spirv = kernels.compiler.spirv(&key.glsl()?)?;
+    gpu.pipeline(&id, &spirv)
 }
 
 /// Device rates the planner estimates durations from. Measured values of a

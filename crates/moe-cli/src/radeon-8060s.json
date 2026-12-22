@@ -4,13 +4,16 @@
   "direct": true,
   "one": true,
   "prefill": {
-    "chunk": 8192,
+    "chunk": 10240,
     "pair": "h128v",
     "ppair": true,
     "resident": true,
     "next": true,
     "pmix": false,
-    "pdense_x": true
+    "pdense_x": true,
+    "pdense_wide": true,
+    "attn_merged": true,
+    "gdp_fold": true
   },
   "write": {
     "moe_kernel_tuning": 1,

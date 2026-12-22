@@ -162,7 +162,13 @@ pub struct PrefillOptions {
     pub pdense_resident: bool,
     pub pdense_next: bool,
     pub pdense_x: bool,
+    /// Taller tiles for the resident dense products.
+    pub pdense_wide: bool,
     pub pgdp8: bool,
+    /// Convolution and preparation of the GDP projections in one pass
+    /// ([`super::gdpseq::fold`]), then the state kernel with eight state
+    /// rows per workgroup for every chunk size. No choice changes a bit.
+    pub pgdp_fold: bool,
     pub pstream: bool,
     pub pmix: bool,
     pub ppair: bool,
@@ -216,7 +222,9 @@ impl Default for PrefillOptions {
             pdense_resident: false,
             pdense_next: false,
             pdense_x: false,
+            pdense_wide: false,
             pgdp8: false,
+            pgdp_fold: false,
             pstream: false,
             pmix: false,
             ppair: false,
@@ -672,6 +680,23 @@ impl Prefill {
             opts.expert_tile_rows = if packed { 128 } else { 96 };
         }
         opts.dense.check()?;
+        let caps = gpu.caps();
+        if opts.pdense_wide
+            && (caps.max_work_group_invocations < 512
+                || caps.max_work_group_size[0] < 512
+                || caps.max_shared_memory_size < 65536)
+        {
+            return Err(region_err("the wide dense products need larger workgroups"));
+        }
+        if opts
+            .attn_union
+            .is_some_and(|u| matches!(u.products, super::f16::attn::Products::Peaks(_)))
+            && caps.subgroup_ops & crate::requires::ops::CLUSTERED == 0
+        {
+            return Err(region_err(
+                "the merged attention needs clustered subgroup operations",
+            ));
+        }
         if opts.expert_kernels == kern2::ExpertKernels::Searched
             && let Some((u, d)) = kern2::fit(
                 &model.moe.experts_shape(),
@@ -917,13 +942,15 @@ impl Prefill {
             };
             let params = p.create(gpu)?.buffer;
             made.push(params);
-            let f16_scratch = if opts.rounding == super::f16::PrefillRounding::DeviceF16 {
+            let compact = opts.pdense_x && opts.pdense_resident;
+            let f16_scratch = if opts.rounding == super::f16::PrefillRounding::DeviceF16 && !compact
+            {
                 Some(make(gpu, &mut made, super::f16::DENSE_SCRATCH_BYTES)?)
             } else {
                 None
             };
             let f16_xscratch = if opts.rounding == super::f16::PrefillRounding::DeviceF16 {
-                let bytes = u64::from(rows) * super::f16::X_SCRATCH_BYTES_PER_ROW;
+                let bytes = u64::from(rows) * super::f16::activation_bytes(compact);
                 Some((make(gpu, &mut made, bytes)?, bytes))
             } else {
                 None
@@ -947,6 +974,7 @@ impl Prefill {
             let union = match opts.attn_union {
                 Some(u) => {
                     let key = super::f16::attn::UnionKey {
+                        pad: u.products.pad(),
                         shape: a,
                         tile: u.tile,
                         batch: u.batch.min(qb),
@@ -955,7 +983,9 @@ impl Prefill {
                     key.check()?;
                     if matches!(
                         u.products,
-                        super::f16::attn::Products::Coop(_) | super::f16::attn::Products::Packed(_)
+                        super::f16::attn::Products::Coop(_)
+                            | super::f16::attn::Products::Packed(_)
+                            | super::f16::attn::Products::Peaks(_)
                     ) && opts.rounding != super::f16::PrefillRounding::DeviceF16
                     {
                         return Err(region_err(
@@ -1178,18 +1208,28 @@ impl Prefill {
         }
     }
 
-    fn audit_dense(&self, _gpu: &mut Gpu, cx: &Cx<'_>, spec: &ProdSpec) -> Result<Vec<Piece>> {
+    fn audit_dense(
+        &self,
+        _gpu: &mut Gpu,
+        cx: &Cx<'_>,
+        spec: &ProdSpec,
+        direct: bool,
+    ) -> Result<Vec<Piece>> {
         match &self.audit {
-            Some(a) => a.dense(
-                cx.arena,
-                &self.opts.cost,
-                spec,
-                self.opts.pdense_pair
+            Some(a) => a.dense(cx.arena, &self.opts.cost, spec, {
+                let second = self.opts.pdense_pair
                     && matches!(
                         super::f16::label_stem(&spec.label).as_str(),
                         "w2" | "shared w2"
-                    ),
-            ),
+                    );
+                let cols = spec.matrix.cols;
+                // Halves per packed row, as the producer laid them out.
+                if second && self.wide() {
+                    Some(super::f16::wide::hidden_stride(cols))
+                } else {
+                    (direct || second).then_some(cols)
+                }
+            }),
             None => Ok(Vec::new()),
         }
     }
@@ -1392,8 +1432,12 @@ impl Prefill {
         Ok(Piece::plain(stage, Live::Rows))
     }
 
+    fn wide(&self) -> bool {
+        self.opts.pdense_wide && self.direct_x()
+    }
+
     fn direct_x(&self) -> bool {
-        self.opts.pdense_x && self.audit.is_none() && self.capture.is_none()
+        self.opts.pdense_x && self.capture.is_none()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1409,8 +1453,27 @@ impl Prefill {
         y: (BufferId, u32, u32),
         epi_pc: [u32; 5],
     ) -> Result<Vec<Piece>> {
+        self.prod_at(
+            gpu, kernels, cx, label, matrix, epilogue, x, y, epi_pc, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prod_at(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        cx: &Cx<'_>,
+        label: String,
+        matrix: MatrixRef,
+        epilogue: PfEpilogue,
+        x: (BufferId, u32, u32),
+        y: (BufferId, u32, u32),
+        epi_pc: [u32; 5],
+        post: Option<u32>,
+    ) -> Result<Vec<Piece>> {
         if self.opts.rounding == super::f16::PrefillRounding::DeviceF16 {
-            let spec = ProdSpec {
+            let mut spec = ProdSpec {
                 label: label.clone(),
                 matrix,
                 tiling: self.opts.dense,
@@ -1444,36 +1507,52 @@ impl Prefill {
                     .map(|b| (b, super::f16::DENSE_SCRATCH_BYTES)),
                 self.f16_xscratch,
             )?;
+            let word = post.or_else(|| {
+                if self.direct_x() {
+                    super::f16::direct_x::address(
+                        self.regions,
+                        self.opts.max_rows,
+                        &super::f16::label_stem(&label),
+                    )
+                } else {
+                    None
+                }
+            });
+            let mut original = None;
             if self.opts.pdense_pair {
-                // Preserve the F32 audit before writing the actual packed activation.
-                let shadow = self.audit.is_some()
+                if self.audit.is_some()
                     && matches!(
                         super::f16::label_stem(&spec.label).as_str(),
                         "w1" | "shared w1"
-                    );
-                let original = if shadow { out.last().cloned() } else { None };
-                super::f16::pdense::pair(gpu, kernels, &spec, &mut out, resident.is_some())?;
-                if let Some(original) = original {
-                    let mut packed = out.pop().expect("validated packed product");
-                    if let Stage::Work(w) = &mut packed.stage {
-                        w.barrier_before = true;
+                    )
+                {
+                    // Audit the F32 activation with the same packed input as the real W1.
+                    let mut copy = out.clone();
+                    if let Some(at) = word {
+                        super::f16::direct_x::bind(&mut copy, x.0, at, matrix.cols)?;
                     }
-                    out.push(original);
-                    out.extend(self.audit_dense(gpu, cx, &spec)?);
-                    out.push(packed);
-                    return Ok(out);
+                    original = copy.pop();
                 }
+                super::f16::pdense::pair(gpu, kernels, &spec, &mut out, resident.is_some())?;
             }
-            if self.direct_x()
-                && let Some(word) = super::f16::direct_x::address(
-                    self.regions,
-                    self.opts.max_rows,
-                    &super::f16::label_stem(&label),
-                )
-            {
-                super::f16::direct_x::bind(&mut out, x.0, word, matrix.cols)?;
+            if let Some(at) = word {
+                super::f16::direct_x::bind(&mut out, x.0, at, matrix.cols)?;
+                spec.x_base = at;
             }
-            out.extend(self.audit_dense(gpu, cx, &spec)?);
+            if self.wide() {
+                super::f16::wide::apply(gpu, kernels, &self.opts.cost, &spec, &mut out)?;
+            }
+            if let Some(original) = original {
+                let mut packed = out.pop().expect("validated packed product");
+                if let Stage::Work(w) = &mut packed.stage {
+                    w.barrier_before = true;
+                }
+                out.push(original);
+                out.extend(self.audit_dense(gpu, cx, &spec, word.is_some())?);
+                out.push(packed);
+            } else {
+                out.extend(self.audit_dense(gpu, cx, &spec, word.is_some())?);
+            }
             return Ok(out);
         }
         prod_pieces(
@@ -2176,10 +2255,13 @@ impl Prefill {
         {
             return Err(region_err("pdense_x incompatible configuration"));
         }
+        if o.pdense_wide && !o.pdense_x {
+            return Err(region_err("pdense_wide requires pdense_x"));
+        }
         let pair_read = self.capture.is_none() && d == 3072 && ns == 3 && o.ppair;
         let mix_norm = self.capture.is_none() && o.strict && o.pmix;
         let fuse_stream = self.capture.is_none() && d == 3072 && ns == 3 && o.pstream;
-        let next_up = fuse_stream && o.pdense_next && self.audit.is_none();
+        let next_up = fuse_stream && o.pdense_next && (direct || self.audit.is_none());
         // A pending write must update the streams before either consumer reads.
         // The router and mixer must agree on who owns the second read.
         let pending_at = |index: usize| {
@@ -2649,12 +2731,33 @@ impl Prefill {
                         rows,
                     };
                     let eight = o.pgdp8;
-                    if !eight {
+                    let fold = o.pgdp_fold && !eight;
+                    if fold {
+                        pieces.extend(super::gdpseq::fold::pieces(
+                            gpu,
+                            kernels,
+                            &label,
+                            g,
+                            super::gdpseq::fold::FoldPlan::DEFAULT,
+                            &cat,
+                            *sbase,
+                            &o.cost,
+                        )?);
+                    } else if !eight {
                         pieces.extend(super::gdpconv::conv_pieces(
                             gpu, kernels, &label, g, o.gdp_conv, &cat, &o.cost,
                         )?);
                     }
                     let seq_plan = match o.gdp_kernel.resolve(gpu.caps(), rows) {
+                        _ if fold => {
+                            let p = super::gdpseq::PLAN_L4_G8_AHEAD;
+                            if super::gdpseq::usable(p, &g) != p {
+                                return Err(Error::Missing(
+                                    "folded GDP preparation needs subgroup quads".into(),
+                                ));
+                            }
+                            Some(p)
+                        }
                         GdpKernel::Seq(p) => Some(super::gdpseq::usable(p, &g)),
                         GdpKernel::Head | GdpKernel::Auto => None,
                     };
@@ -2695,9 +2798,17 @@ impl Prefill {
                             max_rows: o.max_rows,
                             speedup,
                         };
-                        pieces.extend(super::gdpseq::seq_pieces(
+                        let mut stages = super::gdpseq::seq_pieces(
                             gpu, kernels, &label, g, eps, plan, &at, &o.cost,
-                        )?);
+                        )?;
+                        if fold {
+                            // The projections are prepared already.
+                            match &stages[0].stage {
+                                Stage::Work(w) if w.label.ends_with(" pack") => stages.remove(0),
+                                _ => return Err(region_err("missing GDP preparation")),
+                            };
+                        }
+                        pieces.extend(stages);
                     } else {
                         let pipe = pipeline(
                             gpu,
@@ -2825,7 +2936,7 @@ impl Prefill {
                             super::f16::direct_x::post_pipe(gpu, kernels, (key.id(), key.glsl()?))?;
                         post.pc[12] = r.read.0;
                     }
-                    pieces.extend(self.prod(
+                    pieces.extend(self.prod_at(
                         gpu,
                         kernels,
                         cx,
@@ -2843,10 +2954,8 @@ impl Prefill {
                         (work_, r.gated.0, r.gated.1),
                         (work_, r.update.0, r.update.1),
                         [*write, r.streams.0, r.streams.1, 0, 0],
+                        packed_post.then_some(r.read.0),
                     )?);
-                    if packed_post {
-                        super::f16::direct_x::bind(&mut pieces, work_, r.read.0, g.gate_len())?;
-                    }
                     pieces.extend(self.capture_piece(cap_index, rows));
                     cap_index += 1;
                 }
@@ -2969,7 +3078,7 @@ impl Prefill {
                         [0; 5],
                     )?);
                     if selecting {
-                        pieces.extend(self.prod(
+                        pieces.extend(self.prod_at(
                             gpu,
                             kernels,
                             cx,
@@ -2979,10 +3088,8 @@ impl Prefill {
                             (self.awb, aw.xq, d),
                             (self.awb, aw.qi, ash.idx_heads * ash.idx_dim),
                             [0; 5],
+                            direct.then_some(aw.xq),
                         )?);
-                        if direct {
-                            super::f16::direct_x::bind(&mut pieces, self.awb, aw.xq, d)?;
-                        }
                     }
                     let pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Post))?;
                     pieces.push(units_piece(
@@ -3196,7 +3303,7 @@ impl Prefill {
                         ));
                         q0 += nq;
                     }
-                    pieces.extend(self.prod(
+                    pieces.extend(self.prod_at(
                         gpu,
                         kernels,
                         cx,
@@ -3214,15 +3321,8 @@ impl Prefill {
                         (self.awb, aw.mixed, ash.heads * ash.head_dim),
                         (work_, r.update.0, r.update.1),
                         [*write, r.streams.0, r.streams.1, 0, 0],
+                        packed_divide.as_ref().map(|_| aw.mixed),
                     )?);
-                    if packed_divide.is_some() {
-                        super::f16::direct_x::bind(
-                            &mut pieces,
-                            self.awb,
-                            aw.mixed,
-                            ash.heads * ash.head_dim,
-                        )?;
-                    }
                     for run in &new_runs[*index] {
                         pieces.push(copy_piece(
                             Stage::Copy {
@@ -3984,7 +4084,10 @@ fn build_attn(
     kernels: &mut Kernels,
     key: &PfAttnKey,
 ) -> Result<crate::device::PipelineId> {
-    let glsl = key.glsl()?;
-    let spirv = kernels.compiler.spirv(&glsl)?;
-    gpu.pipeline(&key.id(), &spirv)
+    let id = key.id();
+    if let Some(p) = gpu.known_pipeline(&id) {
+        return Ok(p);
+    }
+    let spirv = kernels.compiler.spirv(&key.glsl()?)?;
+    gpu.pipeline(&id, &spirv)
 }
