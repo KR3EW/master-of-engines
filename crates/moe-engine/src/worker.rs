@@ -2079,7 +2079,7 @@ impl<B: Backend> Worker<B> {
             ),
             (PassRule::Count, 0..=2) => (2, 2, usize::MAX),
             (PassRule::Count, 3) => (3, 3, 1),
-            (PassRule::Count, 4 | 5) => (4, 1, usize::MAX),
+            (PassRule::Count, 4..=6) => (4, 1, usize::MAX),
             (PassRule::Count, _) => (8, 1, usize::MAX),
         }
     }

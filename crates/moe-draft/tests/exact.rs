@@ -8,7 +8,7 @@ use moe_draft::toy::{NoisePicker, OracleSource, TestRng, ToyConfig, ToyModel};
 use moe_draft::{
     ByteStop, ConversationId, CopyConfig, CostTable, DraftSource, Driver, DriverConfig,
     FinishReason, GateConfig, LookupConfig, LookupSource, Policy, Proposal, RowModel,
-    SharedLookupConfig, SharedLookupSource, StopRules, StopState, Token,
+    SharedLookupConfig, SharedLookupSource, StopRules, StopState, Token, TokenPicker,
 };
 
 /// Everything needed to rebuild the stop rules (they are not `Clone`).
@@ -1107,10 +1107,10 @@ fn a_sure_source_leaves_the_draft_step_out() {
     assert!(without.passes <= with.passes + 5);
 }
 
-/// A conversation without drafts gets no copied chain either, and one that shares the device
-/// with others none while they write.
+/// A conversation without drafts gets no copied chain either, and four that share a pass of
+/// four rows have no room for one.
 #[test]
-fn copied_chains_need_a_conversation_alone_that_drafts() {
+fn copied_chains_need_room_and_a_conversation_that_drafts() {
     let toy = ToyConfig {
         vocab: 12,
         order: 1,
@@ -1148,8 +1148,117 @@ fn copied_chains_need_a_conversation_alone_that_drafts() {
     assert_eq!(none, (0, 0));
     let (alone, rows) = run(1, None);
     assert!(rows.0 > 50, "{rows:?}");
-    let (shared, two) = run(2, None);
-    assert_eq!(two.0, 0);
+    let (shared, four) = run(4, None);
+    assert_eq!(four.0, 0);
     assert_eq!(plain, alone);
     assert_eq!(plain, shared);
+}
+
+/// With more conversations than places everybody gets the same number of rows, whatever the
+/// numbers are; a late one is served at once and then waits like the others.
+#[test]
+fn the_queue_is_fair() {
+    let toy = ToyConfig::default();
+    let picker = NoisePicker {
+        seed: 4,
+        temperature: 0.5,
+    };
+    for (users, limit) in [(5, 4), (6, 4), (7, 4), (8, 3), (3, 2)] {
+        let cfg = DriverConfig {
+            policy: Policy::Off,
+            conversations_per_pass: limit,
+            ..DriverConfig::default()
+        };
+        let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+        let start = |driver: &mut Driver<ToyModel, NoisePicker>, c: u64| {
+            let rules = StopRules::max_new_tokens(1000);
+            driver.start(c, &[1 + c as u32, 4], rules).unwrap();
+        };
+        for c in 0..users - 1 {
+            start(&mut driver, c);
+        }
+        for _ in 0..7 {
+            driver.step().unwrap();
+        }
+        start(&mut driver, users - 1);
+        let mut rows = vec![0u32; users as usize];
+        for _ in 0..12 * users {
+            for t in &driver.step().unwrap().tokens {
+                rows[t.0 as usize] += 1;
+            }
+        }
+        let (least, most) = (rows.iter().min().unwrap(), rows.iter().max().unwrap());
+        assert!(most - least <= 1, "{users} users, {limit} places: {rows:?}");
+    }
+}
+
+/// Copied chains with several conversations: two get a sure row each instead of a guess,
+/// the row left over with three goes to the one that copies, four and more have no room.
+/// Nobody loses a row to a copy, and the tokens are those without chains.
+#[test]
+fn copies_stay_within_their_share() {
+    // A picker that repeats the prompt over and over, so that every conversation copies.
+    #[derive(Clone, Copy)]
+    struct Repeat;
+    impl TokenPicker for Repeat {
+        fn pick(&self, _: ConversationId, position: u64, _: &[f32]) -> Token {
+            (position % 13) as Token
+        }
+    }
+    let toy = ToyConfig {
+        mtp_depth: 2,
+        ..ToyConfig::default()
+    };
+    let prompt: Vec<Token> = (0..39).map(|i| i % 13).collect();
+    let write = |users: u64, rows: usize, places: usize| {
+        let cfg = DriverConfig {
+            policy: Policy::OneOrTwo,
+            max_rows_per_pass: 4,
+            conversations_per_pass: places,
+            draft_conversations: 3,
+            drafts_per_pass: if users == 3 { 1 } else { usize::MAX },
+            copy: CopyConfig::rows(rows),
+            ..DriverConfig::default()
+        };
+        let mut driver = Driver::new(ToyModel::new(toy), Repeat, cfg);
+        for c in 0..users {
+            driver
+                .start(c, &prompt, StopRules::max_new_tokens(90))
+                .unwrap();
+        }
+        let mut widest = 0;
+        for _ in 0..12 {
+            driver.step().unwrap();
+        }
+        let steps = driver.model().counters().draft_steps;
+        for _ in 0..8 {
+            let report = driver.step().unwrap();
+            widest = widest.max(report.rows);
+            assert!(
+                rows == 0 || report.tokens.len() == report.rows,
+                "every row is right"
+            );
+        }
+        let asked = driver.model().counters().draft_steps - steps;
+        driver.run().unwrap();
+        let out: Vec<_> = (0..users)
+            .map(|c| driver.generated(c).unwrap().to_vec())
+            .collect();
+        (widest, asked, driver.stats().copy.clone(), out)
+    };
+    for (users, places, rows) in [
+        (1, 4, 4),
+        (2, 4, 4),
+        (3, 4, 4),
+        (4, 4, 4),
+        (6, 4, 4),
+        (8, 8, 8),
+    ] {
+        let (widest, asked, copy, out) = write(users, 4, places);
+        assert_eq!(widest, rows, "{users} users");
+        assert_eq!(copy.passes > 0, users < 4, "{users} users: {copy:?}");
+        assert_eq!((copy.broken, asked), (0, 0), "{users} users");
+        assert_eq!(copy.rows, copy.accepted);
+        assert_eq!(out, write(users, 0, places).3);
+    }
 }

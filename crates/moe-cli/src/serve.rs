@@ -60,9 +60,9 @@ pub struct Args {
     #[arg(long)]
     draft: Option<String>,
     /// How several writing users share a pass: `count` (default) by their number: up to two
-    /// with a draft each, three with one draft in turn, four and five without drafts and at
-    /// most four per pass, from six on all in one pass. `limits`: by `--pass-users` and
-    /// `--draft-users`. `pass_rule` in all requests at once overrides it.
+    /// with a draft each, three with one draft in turn, from four on without drafts, up to six
+    /// with at most four per pass in turn, from seven on all in one pass. `limits`: by
+    /// `--pass-users` and `--draft-users`. `pass_rule` in all requests at once overrides it.
     #[arg(long, value_parser = ["count", "limits"])]
     pass_rule: Option<String>,
     /// Rule `limits`: most writing users with whom drafts are computed (default 1); with
@@ -163,9 +163,19 @@ fn share_passes(
     config.serial_prompts = true;
     config.conversations_per_pass = args.pass_users.unwrap_or(4) as usize;
     config.draft_conversations = args.draft_users.unwrap_or(1) as usize;
-    if users > 1 && matches!(config.draft, moe_engine::Policy::FixedDepth(_)) {
-        // Every user the same depth: two rows each for up to four.
-        config.max_draft_rows = Some(8);
+    if users > 1
+        && matches!(
+            config.draft,
+            moe_engine::Policy::FixedDepth(_) | moe_engine::Policy::OneOrTwo
+        )
+    {
+        // By number no pass with drafts has more than four rows; with limits every user can
+        // have two rows, for up to four users.
+        config.max_draft_rows = Some(if config.pass_rule == PassRule::Count {
+            4
+        } else {
+            8
+        });
     }
     config.read_pause = std::time::Duration::from_millis(args.read_pause_ms.unwrap_or(200).into());
     config.read_pause_long = config.read_pause / 2;
