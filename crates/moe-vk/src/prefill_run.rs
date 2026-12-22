@@ -662,10 +662,10 @@ impl Prefill {
         let pair = opts.pair.map(super::f16::pair::Choice::packed);
         if let Some(packed) = pair {
             if opts.rounding != super::f16::PrefillRounding::DeviceF16
-                || !(64..=8192).contains(&rows)
+                || !(64..=super::f16::pair::MAX_ROWS).contains(&rows)
             {
                 return Err(region_err(
-                    "expert pair requires device-f16 and 64..8192 row capacity",
+                    "expert pair requires device-f16 and 64..16384 row capacity",
                 ));
             }
             opts.expert_listed = false;

@@ -1296,7 +1296,7 @@ fn trace_chunk(
 }
 // The workspace covers the larger case; only the active range changes.
 fn prompt_chunk(opts: &VkOptions, requested: u32, rows: usize) -> u32 {
-    if opts.prefill.pair.is_some() && requested == 8192 && rows < 4096 {
+    if opts.prefill.pair.is_some() && requested >= 8192 && rows < 4096 {
         4096
     } else {
         requested
@@ -1310,8 +1310,12 @@ mod adaptive_tests {
         let mut opts = VkOptions::default();
         assert_eq!(prompt_chunk(&opts, 8192, 516), 8192);
         opts.prefill.pair = Some(crate::prefill::f16::pair::Choice::H128x);
-        for (rows, chunk) in [(4095, 4096), (4096, 8192), (8192, 8192)] {
-            assert_eq!(prompt_chunk(&opts, 8192, rows), chunk);
+        for requested in [8192, 10240, 12288] {
+            assert_eq!(prompt_chunk(&opts, requested, 4095), 4096);
+            assert_eq!(prompt_chunk(&opts, requested, 4096), requested);
+            assert_eq!(prompt_chunk(&opts, requested, 8400), requested);
+        }
+        for rows in [4095, 4096, 8192] {
             assert_eq!(prompt_chunk(&opts, 4096, rows), 4096);
         }
     }

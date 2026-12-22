@@ -50,6 +50,8 @@ impl Choice {
         self != Self::S96
     }
 }
+/// Largest row capacity the route tables and the bound on live tiles are checked for.
+pub const MAX_ROWS: u32 = 16384;
 /// Matrix rows per workgroup.
 pub const TM: u32 = 256;
 const DIRECT_WAVES: u32 = 4;
@@ -585,7 +587,7 @@ mod tail_tests {
     use super::*;
     #[test]
     fn live_upper_bound_is_tight() {
-        for rows in 1..=8192u32 {
+        for rows in 1..=MAX_ROWS {
             let pairs = rows * 10;
             let bound = live_tiles(rows, 512, 10, 128);
             let first = pairs.min(512);
