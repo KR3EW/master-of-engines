@@ -54,7 +54,8 @@ pub struct Args {
     #[arg(long)]
     model: PathBuf,
     /// The runs: a JSON file `{"runs": [{"name", "prompt" | "prompt_file", "max_tokens",
-    /// "seed", "temperature", "draft", "draft_sources", "draft_shortlist",
+    /// "seed", "temperature", "draft", "draft_sources", "copy_rows", "sure_source", "keep_shortlist",
+    /// "draft_shortlist",
     /// "draft_shortlist_in_step", "kernel_tuning", "time_limit_s"}, ...]}` (all but `name` and
     /// the prompt optional).
     #[arg(long)]
@@ -291,6 +292,12 @@ struct Run {
     temperature: Option<f32>,
     draft: Policy,
     sources: String,
+    /// `--copy-rows` for this run (default: the one of the command line).
+    copy_rows: Option<usize>,
+    /// `--sure-source` for this run.
+    sure_source: Option<bool>,
+    /// `--keep-shortlist` for this run.
+    keep_shortlist: Option<bool>,
     chain: bool,
     shortlist: bool,
     /// Draw from the short list inside the submission of the draft step (the default).
@@ -350,6 +357,10 @@ fn parse_runs(v: &Value, base: &std::path::Path) -> Result<Vec<Run>, String> {
         if !["all", "mtp", "lookup"].contains(&sources.as_str()) {
             return Err(format!("run {name}: draft_sources {sources:?}"));
         }
+        let copy_rows = match r.get("copy_rows") {
+            None => None,
+            Some(v) => Some(model::parse_copy_rows(&v.to_string())?),
+        };
         if r.get("draft_chain").is_some() || r.get("series").is_some() {
             return Err("select chained drafts through the profile".into());
         }
@@ -370,6 +381,9 @@ fn parse_runs(v: &Value, base: &std::path::Path) -> Result<Vec<Run>, String> {
             temperature: r["temperature"].as_f64().map(|t| t as f32),
             draft,
             sources,
+            copy_rows,
+            sure_source: r["sure_source"].as_bool(),
+            keep_shortlist: r["keep_shortlist"].as_bool(),
             chain: false,
             shortlist: r["draft_shortlist"].as_bool().unwrap_or(false),
             shortlist_in_step: r["draft_shortlist_in_step"].as_bool().unwrap_or(true),
@@ -555,6 +569,15 @@ fn one(
         "lookup" => config.mtp = false,
         _ => {}
     }
+    if let Some(rows) = r.copy_rows {
+        config.copy = moe_engine::CopyConfig::rows(rows);
+    }
+    if let Some(on) = r.sure_source {
+        config.sure_source = if on { model::SURE } else { 0.0 };
+    }
+    if let Some(on) = r.keep_shortlist {
+        config.shortlist_keep = on;
+    }
 
     let before = shared.lock().chain_steps();
     let gpu_before = shared.lock().gpu_totals().clone();
@@ -631,6 +654,9 @@ fn one(
         "backend": backend_name,
         "draft": format!("{:?}", r.draft),
         "draft_sources": r.sources,
+        "copy_rows": r.copy_rows,
+        "sure_source": r.sure_source,
+        "keep_shortlist": r.keep_shortlist,
         "draft_chain":r.chain,"chain_steps":after-before,
         "draft_shortlist": r.shortlist,
         "draft_shortlist_in_step": r.shortlist_in_step,

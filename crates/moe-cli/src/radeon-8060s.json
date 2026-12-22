@@ -1,5 +1,7 @@
 {
-  "draft": 1,
+  "draft": 2,
+  "one_or_two": true,
+  "copy_rows": 4,
   "chain": true,
   "direct": true,
   "one": true,
@@ -92,8 +94,8 @@
       },
       "i5-e4m4/c12288": {
         "1": "mirror-bfe@w32",
-        "2": "tile2-bfe@w32",
-        "4": "tile4-bfe@w32",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile4-bfe@w32"
       },
       "i8-e4m4/c768": {
@@ -116,56 +118,56 @@
       },
       "i5-e4m4/c3072/m4096": {
         "1": "std",
-        "2": "tile2-bfe",
-        "4": "tile4-bfe",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile4-bfe@w32"
       },
       "i5-e4m4/c4096/m3072": {
         "1": "std",
-        "2": "tile2-bfe",
-        "4": "tile4-bfe@w32",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile4-bfe@w32"
       },
       "i5-e4m4/c768/m3072": {
         "1": "mirror-bfe",
-        "2": "mirror-bfe",
-        "4": "mirror-bfe",
+        "2": "wave2",
+        "4": "wave4",
         "8": "tile2"
       },
       "i5-e4m4/c768/m3072/compact-write": {
         "1": "std",
-        "2": "tile4-bfe",
-        "4": "tile4-bfe",
+        "2": "std",
+        "4": "std",
         "8": "std"
       },
       "i6-e4m4/c1536/l32/m3072/narrow-write": {
         "1": "tile4-bfe",
-        "2": "tile4-bfe",
-        "4": "tile4-bfe",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile2-bfe"
       },
       "i5-e4m4/c3072/m768": {
         "1": "tile2-bfe",
-        "2": "tile2-bfe",
-        "4": "tile2-bfe",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile4-bfe@w32"
       },
       "i8-e4m4/c3072/m512": {
         "1": "std",
-        "2": "mirror",
-        "4": "tile2-bfe",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile4-bfe@w32"
       },
       "i5-e4m4/c3072/m12288": {
         "1": "tile2-bfe@w32",
-        "2": "tile2-bfe@w32",
-        "4": "tile4-bfe@w32",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile4-bfe@w32"
       },
       "i6-e4m4/c4096/m3072": {
         "1": "std",
-        "2": "tile2",
-        "4": "tile4-bfe@w32",
+        "2": "wave2",
+        "4": "wave2",
         "8": "tile4-bfe@w32"
       }
     },
@@ -177,7 +179,7 @@
       "dattn_block": "block",
       "dattn_tile": "tile",
       "gdp_state": "quad-wide",
-      "gdp_input": "tile",
+      "gdp_input": "tile-any",
       "draft_rows": "one",
       "draft_panel": "32768",
       "decode_order": "wide",

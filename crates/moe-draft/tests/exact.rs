@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use moe_draft::toy::{NoisePicker, OracleSource, TestRng, ToyConfig, ToyModel};
 use moe_draft::{
-    ByteStop, ConversationId, CostTable, DraftSource, Driver, DriverConfig, FinishReason,
-    GateConfig, LookupConfig, LookupSource, Policy, Proposal, RowModel, SharedLookupConfig,
-    SharedLookupSource, StopRules, StopState, Token,
+    ByteStop, ConversationId, CopyConfig, CostTable, DraftSource, Driver, DriverConfig,
+    FinishReason, GateConfig, LookupConfig, LookupSource, Policy, Proposal, RowModel,
+    SharedLookupConfig, SharedLookupSource, StopRules, StopState, Token,
 };
 
 /// Everything needed to rebuild the stop rules (they are not `Clone`).
@@ -207,6 +207,13 @@ fn random_case(rng: &mut TestRng) -> Case {
             explore_every: rng.below(5) as u32,
             ..GateConfig::default()
         },
+        copy: CopyConfig {
+            max_rows: [0, 4, 8, 64, 128][rng.below(5) as usize],
+            start: 1 + rng.below(9) as usize,
+            min_match: 1 + rng.below(4) as usize,
+            resume: rng.below(6) as usize,
+        },
+        sure_source: [0.0, 0.3, 0.75][rng.below(3) as usize],
     };
     Case { toy, picker, cfg }
 }
@@ -359,11 +366,11 @@ fn check_counters(driver: &Driver<ToyModel, NoisePicker>, max_rows: usize) {
     assert_eq!(stats.tokens, stats.rows - stats.discarded_rows);
     assert!(stats.accepted_draft_rows <= stats.draft_rows);
     assert_eq!(
-        stats.sources.iter().map(|s| s.rows()).sum::<u64>(),
+        stats.sources.iter().map(|s| s.rows()).sum::<u64>() + stats.copy.rows,
         stats.draft_rows
     );
     assert_eq!(
-        stats.sources.iter().map(|s| s.accepted()).sum::<u64>(),
+        stats.sources.iter().map(|s| s.accepted()).sum::<u64>() + stats.copy.accepted,
         stats.accepted_draft_rows
     );
     assert!(stats.draft_rows <= stats.passes * max_rows.saturating_sub(1) as u64);
@@ -406,7 +413,10 @@ fn single_conversation_is_identical_to_no_draft() {
         );
         assert_eq!(streamed, want, "{context}");
         assert_eq!(driver.stats().tokens, want.len() as u64);
-        check_counters(&driver, case.cfg.max_rows_per_pass);
+        check_counters(
+            &driver,
+            case.cfg.max_rows_per_pass.max(case.cfg.copy.max_rows),
+        );
         assert!(
             driver.model().committed(conversation).is_none(),
             "released at the end"
@@ -467,7 +477,11 @@ fn several_conversations_are_identical_to_single_generation() {
             let active = driver.active();
             let rows = driver.step().unwrap().rows;
             assert!(
-                rows <= case.cfg.max_rows_per_pass.max(active),
+                rows <= case
+                    .cfg
+                    .max_rows_per_pass
+                    .max(case.cfg.copy.max_rows)
+                    .max(active),
                 "case {case_no}"
             );
             assert!(rows >= active.min(case.cfg.conversations_per_pass));
@@ -963,4 +977,179 @@ fn drafts_go_round() {
     assert_eq!(out, plain);
     assert!(one.iter().all(|&n| (1..=20).contains(&n)), "{one:?}");
     assert_eq!(write(3).1, plain);
+}
+
+#[test]
+fn copied_chains_keep_the_output_and_shorten_a_repetition() {
+    // Greedy output of a small order-1 model runs into a cycle: one long copy.
+    let toy = ToyConfig {
+        vocab: 12,
+        order: 1,
+        seed: 5,
+        ..ToyConfig::default()
+    };
+    let picker = NoisePicker {
+        seed: 0,
+        temperature: 0.0,
+    };
+    let run = |policy, rows| {
+        moe_draft::generate(
+            ToyModel::new(toy),
+            picker,
+            DriverConfig {
+                policy,
+                copy: CopyConfig::rows(rows),
+                ..DriverConfig::default()
+            },
+            Vec::new(),
+            9,
+            &[4],
+            StopRules::max_new_tokens(600),
+        )
+        .unwrap()
+    };
+    let (plain, _, one) = run(Policy::FixedDepth(0), 0);
+    assert_eq!(one.passes, 600);
+    assert_eq!(one.copy, Default::default());
+    let mut last = 600;
+    for rows in [4, 8, 32, 128] {
+        let (out, reason, stats) = run(Policy::FixedDepth(0), rows);
+        assert_eq!(out, plain, "{rows} rows");
+        assert_eq!(reason, FinishReason::Length);
+        assert!(stats.passes < last, "{rows} rows: {} passes", stats.passes);
+        assert_eq!(stats.copy.accepted, stats.copy.rows, "a cycle never breaks");
+        assert_eq!(stats.draft_rows, stats.copy.rows);
+        last = stats.passes;
+    }
+    // Off means off, also with the rule set.
+    assert_eq!(run(Policy::Off, 128).2.passes, 600);
+}
+
+#[test]
+fn copied_chains_wait_while_several_conversations_write() {
+    let toy = ToyConfig {
+        vocab: 12,
+        order: 1,
+        seed: 5,
+        ..ToyConfig::default()
+    };
+    let picker = NoisePicker {
+        seed: 0,
+        temperature: 0.0,
+    };
+    let cfg = DriverConfig {
+        policy: Policy::FixedDepth(0),
+        copy: CopyConfig::rows(8),
+        ..DriverConfig::default()
+    };
+    let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+    driver
+        .start(1, &[4], StopRules::max_new_tokens(200))
+        .unwrap();
+    for _ in 0..40 {
+        driver.step().unwrap();
+    }
+    let alone = driver.stats().copy.passes;
+    assert!(alone > 0);
+    driver
+        .start(2, &[4], StopRules::max_new_tokens(30))
+        .unwrap();
+    while driver.active() == 2 {
+        assert_eq!(driver.step().unwrap().rows, 2);
+    }
+    assert_eq!(driver.stats().copy.passes, alone);
+    driver.run().unwrap();
+    for c in [1, 2] {
+        let n = driver.generated(c).unwrap().len();
+        let want = ToyModel::reference(&toy, &picker, c, &[4], {
+            let mut left = n;
+            move |_| {
+                left -= 1;
+                left == 0
+            }
+        });
+        assert_eq!(driver.generated(c).unwrap(), want);
+    }
+}
+
+/// A sure free source takes over: no draft step while the output repeats itself, the same
+/// output, and no pass more than with the draft head.
+#[test]
+fn a_sure_source_leaves_the_draft_step_out() {
+    let toy = ToyConfig {
+        vocab: 12,
+        order: 1,
+        seed: 5,
+        mtp_depth: 1,
+        ..ToyConfig::default()
+    };
+    let run = |sure_source| {
+        let picker = NoisePicker {
+            seed: 0,
+            temperature: 0.0,
+        };
+        let sources: Vec<Box<dyn moe_draft::DraftSource>> =
+            vec![Box::new(moe_draft::LookupSource::new(Default::default()))];
+        let cfg = DriverConfig {
+            policy: Policy::FixedDepth(1),
+            sure_source,
+            ..DriverConfig::default()
+        };
+        let stop = StopRules::max_new_tokens(400);
+        moe_draft::generate(ToyModel::new(toy), picker, cfg, sources, 9, &[4], stop).unwrap()
+    };
+    let (plain, _, with) = run(0.0);
+    let (same, _, without) = run(0.75);
+    assert_eq!(plain, same);
+    assert_eq!(with.sure_passes, 0);
+    assert!(without.sure_passes > 100, "{}", without.sure_passes);
+    assert!(without.sources[0].proposals < with.sources[0].proposals);
+    assert!(without.passes <= with.passes + 5);
+}
+
+/// A conversation without drafts gets no copied chain either, and one that shares the device
+/// with others none while they write.
+#[test]
+fn copied_chains_need_a_conversation_alone_that_drafts() {
+    let toy = ToyConfig {
+        vocab: 12,
+        order: 1,
+        seed: 5,
+        mtp_depth: 1,
+        ..ToyConfig::default()
+    };
+    let run = |users: u64, draft: Option<bool>| {
+        let picker = NoisePicker {
+            seed: 0,
+            temperature: 0.0,
+        };
+        let cfg = DriverConfig {
+            policy: Policy::OneOrTwo,
+            copy: moe_draft::CopyConfig::rows(4),
+            ..DriverConfig::default()
+        };
+        let mut driver = Driver::new(ToyModel::new(toy), picker, cfg);
+        for c in 0..users {
+            driver
+                .start(c, &[4], StopRules::max_new_tokens(200))
+                .unwrap();
+            driver.set_draft(c, draft);
+        }
+        // Once the others are done, the last one is alone and may copy again.
+        while driver.active() == users as usize {
+            driver.step().unwrap();
+        }
+        let stats = driver.stats();
+        let rows = (stats.copy.rows, stats.draft_rows);
+        driver.run().unwrap();
+        (driver.generated(0).unwrap().to_vec(), rows)
+    };
+    let (plain, none) = run(1, Some(false));
+    assert_eq!(none, (0, 0));
+    let (alone, rows) = run(1, None);
+    assert!(rows.0 > 50, "{rows:?}");
+    let (shared, two) = run(2, None);
+    assert_eq!(two.0, 0);
+    assert_eq!(plain, alone);
+    assert_eq!(plain, shared);
 }

@@ -1158,6 +1158,13 @@ impl<B: Backend> Worker<B> {
                 conversations_per_pass: config.conversations_per_pass,
                 draft_conversations: config.draft_conversations,
                 measure_pass_time: true,
+                // Not the profile's limit: that one weighs guesses, a copied chain is
+                // confirmed. The limit of the engine holds, it keeps the bits.
+                copy: moe_draft::CopyConfig {
+                    max_rows: config.copy.max_rows.min(config.max_rows_per_pass),
+                    ..config.copy
+                },
+                sure_source: config.sure_source,
                 ..DriverConfig::default()
             },
         );
@@ -1188,6 +1195,12 @@ impl<B: Backend> Worker<B> {
             .as_ref()
             .and_then(crate::cost::DeviceCost::shortlist_max_miss)
             .unwrap_or(config.shortlist_max_miss);
+        // No share is above 1.
+        let shortlist_max_miss = if config.shortlist_keep {
+            1.0
+        } else {
+            shortlist_max_miss
+        };
         Worker {
             shortlist_max_miss,
             owed_passes: 0,
@@ -2226,6 +2239,8 @@ impl<B: Backend> Worker<B> {
             shortlists_sent: core.counters.shortlists_sent,
             shortlists_off: core.counters.shortlists_off,
             fruitless_passes: driver.fruitless_passes,
+            copied: driver.copy.clone(),
+            sure_passes: driver.sure_passes,
             prompt_tokens: self.totals.prompt_tokens,
             cached_tokens: self.totals.cached_tokens,
             completion_tokens: self.totals.completion_tokens,

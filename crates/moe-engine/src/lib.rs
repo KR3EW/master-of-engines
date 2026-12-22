@@ -52,5 +52,5 @@ pub use types::{
 };
 pub use write::{CheckedToken, Choose, ConversationWriter, StepReport, WriteConfig, WriteError};
 
-pub use moe_draft::{ManualClock, Policy, SharedClock};
+pub use moe_draft::{CopyConfig, ManualClock, Policy, SharedClock};
 pub use moe_sample::SamplerParams;

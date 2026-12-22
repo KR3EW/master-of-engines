@@ -1167,7 +1167,7 @@ fn a_short_list_that_misses_too_often_is_switched_off_and_the_output_stays() {
         &engine(Policy::Off),
         request(&p, 200, SamplerParams::default(), 2),
     );
-    for (max_miss, off) in [(0.0, true), (1.0, false)] {
+    for (max_miss, keep, off) in [(0.0, false, true), (1.0, false, false), (0.0, true, false)] {
         let backend = ToyBackend::new(VOCAB, 3);
         let counters = backend.counters();
         let engine = Engine::start(
@@ -1175,6 +1175,7 @@ fn a_short_list_that_misses_too_often_is_switched_off_and_the_output_stays() {
             EngineConfig {
                 shortlist_frequent: vec![1, 2, 3],
                 shortlist_max_miss: max_miss,
+                shortlist_keep: keep,
                 ..config(Policy::Gate)
             },
         )

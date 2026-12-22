@@ -9,7 +9,10 @@ mod refcommon;
 
 use std::path::{Path, PathBuf};
 
-use moe_engine::{Engine, EngineConfig, Finish, Policy, Request, SamplerParams, Summary};
+use moe_core::{Backend as _, ConversationState, PassOptions, Row, RowRequest};
+use moe_engine::{
+    CopyConfig, Engine, EngineConfig, Finish, Policy, Request, SamplerParams, Summary,
+};
 use moe_ref::{RefBackend, RefModel, WeightMode};
 use moe_tokenizer::{ChatRequest, Message, PromptFormat, Tekken};
 
@@ -598,5 +601,107 @@ fn exact_reuse_gives_the_tokens_of_a_fresh_read() {
         );
         assert_eq!(summary.cached_tokens % 4, 0);
         assert_eq!(summary.cached_tokens > 0, i > 0, "prompt {i}");
+    }
+}
+
+/// Long chains copied from the conversation give the same tokens as plain writing (greedy
+/// output of this model runs into repetitions). Chains that break: the test below and the
+/// random models of `moe-draft`.
+#[test]
+fn copied_chains_give_exactly_the_tokens_of_plain_writing() {
+    let Some(tiny) = Tiny::open() else { return };
+    let (mut rows, mut accepted) = (0, 0);
+    for (case, text) in ["Hello, who are you?", REPETITIVE].into_iter().enumerate() {
+        let prompt = tiny.user(text);
+        for (s, sampler) in samplers().into_iter().take(2).enumerate() {
+            let ask = || request(&prompt, 120, sampler.clone(), 31);
+            let (plain, plain_summary) = run(&tiny.drafting(Policy::Off), ask());
+            for (max_rows, start, min_match) in [(8, 8, 3), (128, 1, 1)] {
+                let engine = tiny.engine(EngineConfig {
+                    draft: Policy::FixedDepth(1),
+                    copy: CopyConfig {
+                        max_rows,
+                        start,
+                        min_match,
+                        resume: 2,
+                    },
+                    max_rows_per_pass: 128,
+                    ..EngineConfig::default()
+                });
+                let (tokens, summary) = run(&engine, ask());
+                let what = format!("text {case}, sampler {s}, {max_rows} rows from {start}");
+                assert_eq!(tokens, plain, "{what}");
+                assert_eq!(summary.finish, plain_summary.finish, "{what}");
+                let stats = engine.stats();
+                assert_eq!(
+                    stats.passes + stats.accepted_draft_rows,
+                    tokens.len() as u64,
+                    "{what}"
+                );
+                rows += stats.copied.rows;
+                accepted += stats.copied.accepted;
+            }
+        }
+    }
+    eprintln!("tiny model: {accepted} of {rows} copied rows accepted");
+    assert!(accepted > 0);
+}
+
+/// Taking back the end of a long chain leaves the state of a conversation that never saw it.
+#[test]
+fn the_end_of_a_long_chain_is_taken_back() {
+    let Some(tiny) = Tiny::open() else { return };
+    let mut backend = RefBackend::new(RefModel::load(&tiny.dir, WeightMode::Fp8).unwrap());
+    let options = PassOptions { mtp_context: true };
+    let tokens: Vec<u32> = tiny
+        .user(REPETITIVE)
+        .into_iter()
+        .cycle()
+        .take(180)
+        .collect();
+    let chain = |c: u64, at: usize, n: usize| -> Vec<RowRequest> {
+        (0..n)
+            .map(|i| RowRequest {
+                row: Row {
+                    conversation: c,
+                    position: (at + i) as u64,
+                    parent: i.checked_sub(1).map(|p| p as u32),
+                },
+                token: tokens[at + i],
+                logits: true,
+            })
+            .collect()
+    };
+    let prefix = 40;
+    let mut state = |keep: usize, rows: usize| -> (ConversationState, Vec<u32>) {
+        let c = 1;
+        backend.open(c).unwrap();
+        backend.forward(&chain(c, 0, prefix), &options).unwrap();
+        backend
+            .commit(&(0..prefix as u32).collect::<Vec<_>>())
+            .unwrap();
+        let mut at = prefix;
+        while at < prefix + keep {
+            backend.forward(&chain(c, at, rows), &options).unwrap();
+            let n = rows.min(prefix + keep - at);
+            backend.commit(&(0..n as u32).collect::<Vec<_>>()).unwrap();
+            at += n;
+        }
+        let state = backend.export_state(c).unwrap();
+        let next = backend.forward(&chain(c, at, 1), &options).unwrap();
+        let bits = next
+            .logits(0)
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        backend.close(c).unwrap();
+        (state, bits)
+    };
+    for keep in [1, 7, 33, 64] {
+        let single = state(keep, 1);
+        for rows in [8, 64, 128] {
+            assert!(state(keep, rows) == single, "{keep} of {rows} rows kept");
+        }
     }
 }

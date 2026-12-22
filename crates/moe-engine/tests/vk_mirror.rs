@@ -12,7 +12,7 @@ use moe_core::{
     Backend, ConversationId, ConversationState, DraftPick, DraftPicker, ModelDesc, MtpDraft,
     PassOptions, PassOutput, PickSpec, PickedDraft, PickedPass, Position, RowRequest, TokenId,
 };
-use moe_engine::{Engine, EngineConfig, Policy, Request, SamplerParams};
+use moe_engine::{CopyConfig, Engine, EngineConfig, Policy, Request, SamplerParams};
 use moe_ref::{RefBackend, RefModel, WeightMode};
 use moe_tokenizer::{ChatRequest, Message, PromptFormat, Tekken};
 use moe_vk::backend::{VkBackend, VkOptions};
@@ -327,5 +327,94 @@ fn engine_drafts_on_the_device_equal_those_of_the_reference() {
         assert_eq!(rep.draft_token_mismatches, 0, "{:?}", rep.first_mismatch);
         assert!(rep.worst_hidden < 2e-4 && rep.worst_mtp_hidden < 2e-4);
         assert!(rep.worst_draft_hidden < 2e-4);
+    }
+}
+
+/// Copied chains on the device: a pass of up to eight rows gives every row the bits it has
+/// alone, so the output is that of plain writing.
+#[test]
+fn copied_chains_on_the_device_equal_plain_writing() {
+    let Some(dir) = tiny_dir() else { return };
+    let tokenizer = Tekken::from_file(dir.join("tekken.json")).unwrap();
+    let prompt = PromptFormat::new(&tokenizer)
+        .unwrap()
+        .encode_chat(&ChatRequest {
+            messages: vec![Message::user("one two three four. ".repeat(12))],
+            ..ChatRequest::default()
+        })
+        .unwrap()
+        .tokens;
+    let mut plain = None;
+    for (draft, rows, sure_source, shortlist_keep) in [
+        (Policy::Off, 0, 0.0, false),
+        (Policy::FixedDepth(1), 4, 0.0, false),
+        (Policy::OneOrTwo, 4, 0.0, false),
+        (Policy::OneOrTwo, 4, 0.0, true),
+        (Policy::FixedDepth(1), 8, 0.75, true),
+        (Policy::FixedDepth(1), 0, 0.75, true),
+        (Policy::FixedDepth(2), 0, 0.0, true),
+    ] {
+        let vk = match VkBackend::open(
+            &dir,
+            VkOptions {
+                max_context: 1024,
+                device: moe_vk::DeviceConfig {
+                    abort_s: 30.0,
+                    fence_timeout_s: 60.0,
+                    // Enough for this checkpoint; software drivers offer no more.
+                    min_buffer_bytes: 128 << 20,
+                    ..moe_vk::DeviceConfig::default()
+                },
+                ..VkOptions::default()
+            },
+        ) {
+            Ok(vk) => vk,
+            Err(e) => {
+                eprintln!("SKIP: no usable Vulkan backend ({e})");
+                return;
+            }
+        };
+        let engine = Engine::start(
+            vk,
+            EngineConfig {
+                draft,
+                copy: CopyConfig::rows(rows),
+                sure_source,
+                shortlist_keep,
+                max_rows_per_pass: 8,
+                eos: Vec::new(),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (tokens, _) = engine
+            .generate(Request {
+                prompt: prompt.clone(),
+                sampler: SamplerParams::greedy(),
+                seed: Some(11),
+                max_tokens: 120,
+                stop_sequences: Vec::new(),
+                logprobs: None,
+                prediction: Vec::new(),
+                cache_key: None,
+                draft: None,
+                pass_rule: None,
+            })
+            .unwrap()
+            .collect()
+            .unwrap();
+        let stats = engine.stats();
+        let (copied, sure) = (stats.copied, stats.sure_passes);
+        eprintln!("{draft:?}, {rows} rows: {copied:?}, {sure} draft steps left out");
+        match &plain {
+            None => plain = Some(tokens),
+            Some(plain) => {
+                assert_eq!(&tokens, plain, "{rows} rows");
+                assert_eq!(copied.accepted > 0, rows > 0, "copied chains");
+                if sure_source > 0.0 && rows == 0 {
+                    assert!(sure > 0, "no draft step was left out");
+                }
+            }
+        }
     }
 }
