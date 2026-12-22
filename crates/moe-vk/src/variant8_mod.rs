@@ -59,9 +59,9 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("gdp_state", vec!["std".into(), "quad".into()]),
         (
             "draft_panel",
-            ["std", "4096", "16384", "32768", "40960"]
-                .map(str::to_string)
-                .to_vec(),
+            std::iter::once("std".to_string())
+                .chain(crate::head::PANEL_SIZES.map(|n| n.to_string()))
+                .collect(),
         ),
         ("draft_rows", vec!["std".into(), "one".into()]),
         ("router", vec!["std".into(), "group".into()]),
@@ -248,6 +248,11 @@ mod tests {
             FastChoice::default()
         );
         assert!(FastChoice::default().names().is_empty());
+        for size in ["4096", "40960"] {
+            let mut other = m.clone();
+            other.insert("draft_panel".into(), size.into());
+            assert!(FastChoice::from_names(&other).is_err(), "{size}");
+        }
         m.insert("attn_gather".to_string(), "wide7".to_string());
         assert!(FastChoice::from_names(&m).is_err());
         let mut u = BTreeMap::new();

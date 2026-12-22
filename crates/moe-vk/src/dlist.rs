@@ -3,6 +3,8 @@ use super::*;
 const PITCH: usize = 412;
 const TOP: u32 = 64;
 const TILE: u32 = 1024;
+/// The panel sizes there are kernels for; the kernel catalogue offers these.
+pub(crate) const PANEL_SIZES: [usize; 2] = [16384, 32768];
 
 // E4M4 block scale times four, nearest signed nibble with saturation.
 // A row is 384 words of codes, one exponent and 24 packed scale words.
@@ -125,7 +127,7 @@ impl Panel {
 // over the same project sources (moe-engine/examples/frequent_tokens, --keep
 // 40960), then token merge order. No prompts or continuations are inputs.
 fn order(n: usize, vocab: u32) -> Result<Vec<u32>> {
-    if vocab != 262144 || !matches!(n, 16384 | 32768) {
+    if vocab != 262144 || !PANEL_SIZES.contains(&n) {
         return Err(Error::Plan(
             "draft panel: unsupported vocabulary or size".into(),
         ));
@@ -187,7 +189,7 @@ impl Head {
             return Err(Error::Plan("draft panel: unsupported workgroup".into()));
         }
         if self.panel.is_some()
-            || !matches!(n, 16384 | 32768)
+            || !PANEL_SIZES.contains(&n)
             || l.dim != 3072
             || l.stage != 1
             || l.cap != 4096
@@ -415,7 +417,7 @@ mod tests {
     fn compile_panels() {
         let dir = std::env::var_os("MOE_VK_CACHE_DIR").unwrap();
         let mut c = crate::compile::Compiler::new(Some(dir.into()));
-        for n in [16384, 32768] {
+        for n in PANEL_SIZES.map(|n| n as u32) {
             for (kind, src) in [("i4", SCAN), ("tile", RADIX), ("final", RADIX)] {
                 let (name, shader) = source(kind, n, src);
                 let code = c.spirv(&shader).unwrap();
