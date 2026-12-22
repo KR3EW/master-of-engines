@@ -1,5 +1,5 @@
 //! The acceptance rule for a comparison of the device against the reference
-//! on the same weights (`vk_generate --compare-ref`).
+//! on the same weights.
 //!
 //! A fixed bound on the largest deviation over all positions depends on how
 //! long the run is; the rule here judges the distribution and the decisions
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn one_outlier_above_the_old_bound_is_only_a_warning() {
-        // The fast-v0 case of the first night: 2.002e-4 at one position of
+        // A fast-v0 regression case: 2.002e-4 at one position of
         // 133, all decisions equal.
         let mut p: Vec<Position> = (0..133).map(|i| pos(i, 2e-5, 1.0, true)).collect();
         p[57].deviation = 2.002e-4;

@@ -1,5 +1,7 @@
 # moe-server
 
+For the combined Vulkan prompt and generation path see [device profiles](device-profile.md).
+
 `moe-server` is the HTTP interface of MoE: an OpenAI-compatible chat completions server in front of
 an inference engine. The crate contains no model code. It talks to an engine through the `Engine`
 trait and to the tokenizer through the `ChatCodec` trait, and ships a toy engine for tests.
@@ -152,7 +154,7 @@ the number of tokens it holds divided by how many requests ago it was last used.
 for being idle, and a conversation that is being read or written is never dropped.
 
 Prompts are read in steps: in chunks of the size the backend prefers (`moe serve --prefill-chunk`
-sets it; 2048 on the Vulkan backend, 64 on the reference), each chunk in short steps (one device
+sets it; 2048 by default on Vulkan, 4096 or 8192 with the Radeon profile, 64 on the reference), each chunk in short steps (one device
 submission each on the Vulkan backend). Between two steps the engine runs a writing pass of the
 other conversations, so a long prompt does not stop their tokens, and of several prompts the one
 with the fewest tokens left is read first. A request cancelled while its prompt is read keeps the

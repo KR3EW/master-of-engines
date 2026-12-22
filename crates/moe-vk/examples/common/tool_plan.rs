@@ -1,5 +1,5 @@
-//! The memory plan of the draft measuring tools (`vk_draft_step`, `vk_draft_check`): the
-//! sizes they open the backend with, and a check that the plan fits the device's buffer limit
+//! The memory plan of the draft checker: the sizes it opens the backend
+//! with, and a check that the plan fits the device's buffer limit
 //! for a model, done from its description before any device work (and testable without a
 //! device or weights: `tests/tool_plan.rs` checks it for the full model shape).
 

@@ -47,21 +47,16 @@ that needs `VK_KHR_cooperative_matrix`.
 | `kernel_choice`, `choice_expert` | which kernel variant runs per kernel kind, row stage and matrix form: a tuning file, a name or the built-in profile of the device (`VkOptions::kernels`, `--kernel-tuning`); the report names the generation of the expert kernels |
 | `requires` | what a kernel variant needs from the device, as data (smallest subgroup, subgroup operations, workgroup memory), and the same read back from a kernel's source; a choice the device cannot honour is an error when it was asked for and falls back to the standard kernels when it came from a built-in profile |
 | `guard` | the kernel of the submission guard: every submission ends with a word the host checks after the fence (`DeviceConfig::submission_guard`, on by default) |
-| `acceptance` | the rule that judges a run against the scalar reference (`vk_generate --compare-ref`) |
+| `acceptance` | the rule that judges a run against the scalar reference |
 | `pvariant` | kernel variants of the prefill path and their search on a device |
 
 ## Rules built in
 
-* No submission is planned above 0.3 s (configurable); longer work is split
-  along its unit axis. A submission measured above the abort limit (1 s,
-  configurable: `DeviceConfig::abort_s`, `vk_generate --abort-after`,
-  `moe --abort-after`) stops the run with an error. The limit holds from
-  the first submission on: neither the library nor the tools raise it on
-  their own, also not for the upload of a model. A caller that allows more
-  for the submissions that use something for the first time (the upload,
-  fresh pages, new kernels) says so with `--first-use-abort-after` (`moe`,
-  `vk_generate`); the limits are set back after the first use, also when it
-  failed, and the tools name both in their report.
+* The server and batch commands enforce at most 0.3 seconds per submission,
+  from the first upload through shutdown. No first-use exception is allowed.
+  The device profile pins the verified kernel cache before opening Vulkan.
+  Two isolated warm-up rounds precede a half-budget round. Only pipelines
+  seen in both isolated rounds may run after them.
 * A submission the driver reports complete although its last command did not
   run is an error, not wrong numbers: the host checks a guard word after
   every fence (`MOE_VK_SUBMISSION_GUARD=0` switches the check off).
@@ -257,9 +252,9 @@ no results of a walk, only the list of kernels.
 moe batch --model /path/to/model --runs runs.json --out walk.jsonl \
     --kernel-cache /path/to/cache --kernel-cache-for this
 # For another device (the backend reports its identity and so makes its
-# choices of kernels, plans and tiles); the same for vk_generate.
-cargo run --release -p moe-vk --example vk_generate -- /path/to/model \
-    --runs runs.json --out walk.jsonl --cache-dir /path/to/cache \
+# choices of kernels, plans and tiles).
+moe batch --model /path/to/model --runs runs.json --out walk.jsonl \
+    --kernel-cache /path/to/cache \
     --kernel-cache-for radeon-8060s-radv
 # Check: the same command without a compiler (GLSLC=/nonexistent) lists the
 # kernels the cache lacks and fails if there are any.
@@ -278,14 +273,6 @@ cargo run --release -p moe-vk --example vk_selftest -- --out report.json
 cargo run --release -p moe-vk --example vk_selftest -- \
     --full --dense-rows 9216 --copies 16 --experts 512 --rounds 9 \
     --zero-share 0.88 --tune --tune-store tune.json --cache-dir /path/to/cache
-```
-
-A model directory with one command (prompt, generation with the draw on
-the device, optional comparison with the reference backend):
-
-```sh
-cargo run --release -p moe-vk --example vk_generate -- /path/to/model \
-    --prompt 64 --gen 32 --mtp --compare-ref --cache-dir /path/to/cache --out run.json
 ```
 
 The self-test program prints the capability check list, checks every kernel against

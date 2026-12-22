@@ -5,6 +5,8 @@ An inference engine built for one thing: running Mixture-of-Experts language mod
 > **Status: pre-alpha.** Work in progress. Version 0.1 has not been released yet, and there are **no published speed
 > numbers** for this engine yet. Read the [status](#status) before you rely on anything here.
 
+See the [Radeon 8060S guide](docs/device-profile.md) for running the HTTP server or a batch with the fast profile.
+
 ## Goals
 
 - **Speed first.** Every design decision is judged by tokens per second on real hardware.
