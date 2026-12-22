@@ -1480,6 +1480,9 @@ impl<B: Backend> Worker<B> {
             let Some((request, mut sink, submitted)) = self.waiting.pop_front() else {
                 break;
             };
+            // What ended since the last pass and is still to be moved out holds places the new
+            // conversation may need.
+            self.park_rest();
             self.queued.fetch_sub(1, Ordering::Relaxed);
             self.totals.requests += 1;
             if sink.cancelled() {
@@ -2413,8 +2416,10 @@ pub(crate) fn run<B: Backend>(
                 Err(TryRecvError::Empty) => break,
             }
         }
-        worker.admit();
+        // First those who left: who stops an answer and asks again at once finds the
+        // conversation free.
         worker.drop_cancelled();
+        worker.admit();
         worker.read();
         worker.write_one();
         worker.park_rest();

@@ -115,3 +115,38 @@ fn a_client_that_does_not_read_holds_up_nobody() {
     }
     drop(unread);
 }
+
+/// `moe serve` with a device profile holds two finished conversations. A chat that is stopped
+/// after longer ones goes on without reading its prompt again, and the latest of the longer
+/// ones is still there afterwards.
+#[test]
+fn a_stopped_chat_is_kept_beside_longer_ones() {
+    moe_engine::enable_audit();
+    let backend = ToyBackend::new(VOCAB, 0).with_pass_delay(Duration::from_micros(200));
+    let config = EngineConfig {
+        context_length: 65_536,
+        max_active: 1,
+        max_held: 2,
+        prefill_chunk: 10_240,
+        ..EngineConfig::default()
+    };
+    let e = Engine::start(backend, config).unwrap();
+    let reused = |prompt: &[u32]| {
+        let running = e.generate(ask(prompt.to_vec(), 4)).unwrap();
+        running.collect().unwrap().1.cached_tokens
+    };
+    let (longest, long) = (text(8, 30_000), text(9, 17_967));
+    assert_eq!((reused(&longest), reused(&long)), (0, 0));
+    let prompt = text(1, 3272);
+    let running = e.generate(ask(prompt.clone(), 3000)).unwrap();
+    let mut said = 0;
+    while said < 12 {
+        said += usize::from(matches!(running.recv(), Some(Event::Token { .. })));
+    }
+    drop(running);
+    // The client leaves the thoughts out: the next prompt parts right behind the last one.
+    let mut next = prompt.clone();
+    next.extend(text(5, 12));
+    assert_eq!(reused(&next), 3271);
+    assert!(reused(&longest) > 0 || reused(&long) > 0);
+}

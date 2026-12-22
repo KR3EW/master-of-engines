@@ -147,9 +147,13 @@ impl Backend for Rounding {
             assert_eq!(r.row.position, conv.tokens.len() as u64, "chains only");
             conv.write(r.token);
             let state = conv.last();
-            let logits: Vec<f32> = (0..VOCAB as u64)
+            let mut logits: Vec<f32> = (0..VOCAB as u64)
                 .map(|t| (mix(state, t) >> 44) as f32 / 1e5)
                 .collect();
+            // Texts that begin with 9 repeat themselves, with a change now and then.
+            if conv.tokens[0] == 9 && conv.tokens.len() > 40 && !mix(state, 99).is_multiple_of(50) {
+                logits[conv.tokens[conv.tokens.len() - 13] as usize] += 14.0;
+            }
             out.push_row(&hidden, r.logits.then_some(&logits[..]), None);
             self.pass.push((c, r.token));
         }
@@ -922,4 +926,165 @@ fn chats_stay_until_their_place_is_needed() {
         let (cached, read) = next(&mut chats, i, 3);
         assert_eq!(cached, (read - 1) / 4 * 4, "chat {i}");
     }
+}
+
+/// Eight users under the audit, as `moe serve` runs them: one system text for most, answers that
+/// repeat themselves (copied chains) at several temperatures, requests given up while they are
+/// read and while they write, and clients that stop reading. Every answer is that of a cold read
+/// alone, nobody waits for a client that does not read, and at the end nothing is left over.
+#[test]
+fn busy_users_stay_exact() {
+    moe_engine::enable_audit();
+    let runs = std::env::var("RUNS").map_or(3, |v| v.parse().unwrap());
+    let mut copied = 0;
+    for run in 0..runs {
+        let users = [8usize, 3, 4, 2, 5][run as usize % 5];
+        let held = 1 + run as usize % 3;
+        let counters = Arc::new(Counters::default());
+        let chunk = [10_240, 512][run as usize % 2];
+        let engine = Engine::start(
+            Rounding::new(
+                counters.clone(),
+                (held + users).max(3),
+                EACH * (held + users),
+            ),
+            EngineConfig {
+                draft: Policy::FixedDepth(1),
+                mtp: false,
+                prefill_chunk: chunk,
+                context_length: 49_152,
+                max_active: users,
+                max_held: held,
+                max_rows_per_pass: 8,
+                max_draft_rows: Some([4, 8][run as usize % 2]),
+                serial_prompts: true,
+                conversations_per_pass: [4, 8][run as usize / 2 % 2],
+                draft_conversations: 4,
+                pass_rule: if run % 3 == 0 {
+                    moe_engine::PassRule::Count
+                } else {
+                    moe_engine::PassRule::Limits
+                },
+                copy: moe_engine::CopyConfig::rows([4, 8, 6][run as usize % 3]),
+                read_pause: std::time::Duration::from_micros(300),
+                read_pause_long: std::time::Duration::from_micros(150),
+                exact_reuse: Some(exact()),
+                max_parked_bytes: [0, 3_000_000][run as usize % 2],
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let alone = |r: &Request| {
+            let s = setup(0, Some(exact()), 0);
+            let r = Request {
+                draft: None,
+                ..r.clone()
+            };
+            s.engine.generate(r).unwrap().collect().unwrap().0
+        };
+        let mut system = text(700 + run, 3001);
+        system[0] = 9;
+        std::thread::scope(|scope| {
+            for u in 0..users as u64 {
+                let (engine, system, alone) = (&engine, &system, &alone);
+                scope.spawn(move || {
+                    let mut unread = Vec::new();
+                    let mut prompt = chat(system, 710 + u, 50);
+                    for k in 0..14u64 {
+                        let h = mix(mix(run, u), k);
+                        let request = Request {
+                            seed: Some(h),
+                            sampler: SamplerParams {
+                                temperature: [0.0, 0.3, 1.0, 1.5][h as usize % 4],
+                                top_p: [1.0, 0.9][h as usize / 4 % 2],
+                                ..SamplerParams::greedy()
+                            },
+                            draft: [None, None, None, Some(false), Some(true)][h as usize / 8 % 5],
+                            cache_key: [None, Some(1), Some(u)][h as usize / 64 % 3],
+                            ..Request::new(prompt.clone(), 20 + (h / 128 % 100) as u32)
+                        };
+                        match h / 1024 % 8 {
+                            0 => drop(engine.generate(request.clone()).unwrap()),
+                            1 | 2 => {
+                                // Given up while it writes; the chat goes on behind what was said.
+                                let long = Request {
+                                    max_tokens: 3000,
+                                    ..request.clone()
+                                };
+                                let running = engine.generate(long).unwrap();
+                                let mut said = Vec::new();
+                                while said.len() < (h / 9000 % 30) as usize {
+                                    match running.recv() {
+                                        Some(moe_engine::Event::Token { id, .. }) => said.push(id),
+                                        Some(moe_engine::Event::End(e)) => panic!("{:?}", e.finish),
+                                        Some(_) => {}
+                                        None => panic!("no end"),
+                                    }
+                                }
+                                drop(running);
+                                prompt = turn(&prompt, &said, h ^ 5, 3);
+                                continue;
+                            }
+                            3 if unread.is_empty() => {
+                                unread.push(engine.generate(request.clone()).unwrap())
+                            }
+                            _ => {}
+                        }
+                        let (tokens, _) =
+                            engine.generate(request.clone()).unwrap().collect().unwrap();
+                        assert_eq!(tokens, alone(&request), "run {run}, user {u}, request {k}");
+                        prompt = turn(&prompt, &tokens, h, 1 + h as usize % 70);
+                        if h.is_multiple_of(11) {
+                            prompt.extend(text(h, 11_000));
+                        }
+                        if prompt.len() > 30_000 {
+                            prompt.truncate(2000 + h as usize % 900);
+                        }
+                    }
+                });
+            }
+        });
+        let stats = engine.stats();
+        assert_eq!((stats.fork_errors, stats.failed), (0, 0));
+        copied += stats.copied.accepted;
+        drop(engine);
+        assert_eq!(counters.live.load(Relaxed), 0, "checkpoints left over");
+    }
+    assert!(copied > 100, "{copied} copied rows");
+}
+
+/// The everyday stop: an answer is stopped while the model thinks, and the client sends the chat
+/// on without the thoughts. The next prompt parts right behind the last one; what was read of
+/// that is not read again, with and without exact reuse, for short and long prompts.
+#[test]
+fn a_stop_in_the_thoughts_keeps_the_prompt() {
+    let mut lost = Vec::new();
+    for (name, reuse) in [("plain", None), ("hold", Some(exact()))] {
+        for n in [90usize, 700, 3271, 12_000] {
+            for (users, said) in [(1usize, 1usize), (1, 12), (4, 12)] {
+                let s = setup_for(users, 1, reuse.clone(), 0, 10_240);
+                let prompt = chat(&text(800, 40), 801, n);
+                let running = s
+                    .engine
+                    .generate(Request::new(prompt.clone(), 5000))
+                    .unwrap();
+                let mut count = 0;
+                while count < said {
+                    if let Some(moe_engine::Event::Token { .. }) = running.recv() {
+                        count += 1;
+                    }
+                }
+                drop(running);
+                let next = turn(&prompt, &text(802, 5), 803, 9);
+                let (_, cached, _) = s.ask(&next);
+                if cached + 4 < prompt.len() - 1 {
+                    lost.push((name, prompt.len(), users, said, cached));
+                }
+            }
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "(mode, prompt, users, tokens said, reused): {lost:?}"
+    );
 }
