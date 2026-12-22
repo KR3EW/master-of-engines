@@ -153,20 +153,42 @@ The interval says how much the number would move with *other texts of the same k
 nothing about texts of another kind, and nothing about the run-to-run variation of a backend
 that is not deterministic.
 
-## Measured: the profile `radeon-8060s`
+## Measured: the fast mode
 
-How far the profile is from the tier `exact` when it reads a prompt. `KL(exact ‖ fast)` in nats, prompts of 411, 640,
-1,024 and 2,048 tokens:
+How far the recipe `fast-v0` is from the tier `exact`: `KL(exact ‖ fast)` in nats. There are two series. They used
+different texts, lengths and arithmetic, so they do not replace each other, and neither is *the* value.
 
-| | Positions | `kl_mean` | Median | 99th percentile | Largest | Same most likely token |
-|---|---:|---:|---:|---:|---:|---:|
-| German | 320 | 0.0156 ± 0.0077 | 0.0063 | 0.082 | 1.10 | 94.4 % |
-| English | 320 | 0.0130 ± 0.0029 | 0.0079 | 0.092 | 0.25 | 92.5 % |
-| Both | 640 | 0.0143 ± 0.0045 | 0.0074 | 0.092 | 1.10 | 93.4 % |
+| Series | Path | Language | Texts | Positions | `kl_mean` (95 %) | Median | 99th percentile | Largest | Same most likely token |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1, corpus | reading | English | 27 | 2,160 | **0.0195** (0.013 to 0.028) | 0.0085 | 0.141 | 6.36 | 93.2 % |
+| 1, corpus | generating | English | 27 | 1,728 | **0.0276** (0.013 to 0.051) | 0.0078 | 0.256 | 10.01 | 93.4 % |
+| 2, prompt kernels | reading | German | 10 | 320 | 0.0156 (0.008 to 0.023) | 0.0063 | 0.082 | 1.10 | 94.4 % |
+| 2, prompt kernels | reading | English | 10 | 320 | 0.0130 (0.010 to 0.016) | 0.0079 | 0.092 | 0.25 | 92.5 % |
 
-**This is our own measurement and not a confirmed result.** No reference is published yet that others could compare
-with, and the [methodology](methodology.md#accuracy) asks for at least 1,024 positions on each of the two paths. Result
-files for the leaderboard therefore keep `accuracy.status` at `not-measured`.
+**These are our own measurements and not confirmed results.** No reference is published yet that others could compare
+with, and the kernels of the profile that generate were not measured. Result files for the leaderboard therefore keep
+`accuracy.status` at `not-measured`.
+
+What to take from it:
+
+- **Typical positions are close, single ones are not.** The median stays below 0.01 everywhere, but the largest value is
+  10. The mean depends strongly on whether such a position is in the sample, hence the wide intervals.
+- **Chats are the worst kind of text measured.** The two chats of series 1 have means of 0.07 and 0.11 when reading and
+  0.11 and 0.27 when generating. Without them the means would be lower; they are part of the result.
+- **Generating:** 7.2 % of the sampled tokens differed from those of the reference, given the same text before them.
+
+### Series 1: our corpus, reading and generating
+
+Made with `moe-eval` on the scalar CPU backend, both sides, from the published weights. The 27 English texts of the
+corpus below (prose, code, technical text, tables, structured data, numbers, two chats, one long text). Reading: the
+first 80 tokens of each text, every position. Generating: 64 tokens after a prompt of 32, sampled with the settings of
+the vendor and with drafts, as described above. The intervals are bootstrap intervals over texts. The texts are short,
+so the series says nothing about long prompts. The scalar backend computes the recipe exactly; the profile adds the
+rounding of its own kernels.
+
+### Series 2: longer prompts with the prompt kernels of the profile
+
+Prompts of 411, 640, 1,024 and 2,048 tokens on the device of the profile.
 
 - **Texts.** Ten pairs of a German and an English text: eight are official versions of the same publications of the
   European Commission from October to December 2026 (questions and answers, a speech, a statement, information pages;
@@ -178,23 +200,28 @@ files for the leaderboard therefore keep `accuracy.status` at `not-measured`.
 - **Both sides on the same device**, with the published weights. The reference used the recipe `exact` and exact
   arithmetic, the candidate the recipe `fast-v0` and the prompt kernels of the profile (`pdense_x`, `h128v`). Complete
   rows of logits were compared.
-- **Uncertainty.** The range is a 95 % interval over the ten texts (Student's t), not over positions, because the
+- **Uncertainty.** The intervals are 95 % intervals over the ten texts (Student's t), not over positions, because the
   positions of one text are not independent. It is wide for German: one text has a mean of 0.044, most of it from the
   single position with 1.10. The difference between the languages, 0.003 ± 0.007, is not significant.
 - **Where it comes from.** The same recipe with exact arithmetic deviates by 0.0141, so nearly everything is the
   recipe and the prompt kernels add next to nothing.
-- **Which versions.** 0.1.0 and the current version use the same recipe. Their prompt kernels are the measured ones or
-  gave the same bits on the full model in every prompt compared.
+- **An earlier, smaller run** on the device gave 0.028 for three German prose texts (192 positions) and 0.006 for one
+  generated English log (192 positions). So few texts show mostly the choice of texts.
+
+### Both series
+
+**Which versions.** 0.1.0 and the current version use the same recipe. Their prompt kernels are the ones of series 2 or
+gave the same bits on the full model in every prompt compared.
 
 **What the profile approximates.** The recipe `fast-v0` stores part of the weights in 4 to 8 bits; the routed experts keep
 the published format. Reading a prompt uses FP16 operands, so its results are not bit-identical to generating the same
-tokens; that rounding is part of the numbers above. The experts of the generating kernels add in another fixed order.
+tokens; that rounding is part of the numbers of series 2. The experts of the generating kernels add in another fixed order.
 Every expert the model selects is computed, in every layer, for prompts, written tokens and drafts alike. The output head
 finds the token that all logits would give; shortcuts exist only in the draft head, whose proposals the model verifies.
 
 **Not covered:** the kernels of the profile that generate. They read the same weights but add in another order than the
-kernels measured here. Prompts beyond 2,048 tokens were only sampled with two pairs of texts, and other kinds of text,
-code for example, can deviate more or less.
+kernels measured here. Generating German text was not measured, and prompts beyond 2,048 tokens were only sampled with
+two pairs of texts.
 
 ## The corpus
 

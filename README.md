@@ -13,13 +13,13 @@ can check yourself.**
 - **Built only for Mixture-of-Experts.** Such a model is large, but each token uses only a small part of it. Kernels,
   memory layout and scheduling are designed around that one fact. There is no code path for dense models that would
   force a compromise.
-- **Accuracy stands next to speed.** We measure how far the fast mode is from the original model and publish it with its
-  uncertainty, in English and German with the same number of texts. When it reads a prompt, `KL(exact ‖ fast)` is
-  0.013 ± 0.003 nats for English and 0.016 ± 0.008 for German. This is our own measurement and not confirmed by others
-  yet; for generating it is still to come. No expert the model selects is left out and no layer is skipped, for drafted
-  tokens either. What the fast mode does approximate is named: part of the weights in 4 to 8 bits, FP16 products when
-  reading, and another order of sums in the experts when generating. The faster kernels added since 0.1.0 change no
-  output bit. [Method and limits](docs/accuracy.md#measured-the-profile-radeon-8060s).
+- **Accuracy stands next to speed.** We measure how far the fast mode is from the original model and publish what we
+  find, the worse values too. Mean `KL(exact ‖ fast)` in nats: 0.013 to 0.020 for reading English, 0.016 for reading
+  German, 0.028 for generating English. Chats deviate most. These are our own measurements with small samples, not
+  confirmed by others yet. No expert the model selects is left out and no layer is skipped, for drafted tokens either.
+  What the fast mode does approximate is named: part of the weights in 4 to 8 bits, FP16 products when reading, and
+  another order of sums in the experts when generating. The faster kernels added since 0.1.0 change no output bit.
+  [All values, method and limits](docs/accuracy.md#measured-the-fast-mode).
 - **No repacked download.** You load the files the model vendor published. Nobody has to wait for a converted version,
   trust one, or host one. Weights are prepared in memory while they load.
 - **Drafting never decides.** The engine guesses tokens ahead to be faster, but the model itself verifies every single
@@ -98,17 +98,25 @@ attached to the release.
 
 Medians of 5 runs (`decode-short`, `decode-long`, `prefill-8k`) or 3 runs (the others), after one warm-up run each.
 
-Deviation from the reference model when reading a prompt, `KL(exact ‖ fast)` in nats: **0.013 ± 0.003** for English
-and 0.016 ± 0.008 for German; the most likely token is the same at 92.5 % and 94.4 % of the positions. This is our own
-measurement at 640 positions, with no published reference yet and fewer positions than our methodology asks for, so
-result files still say `not-measured`. The kernels that generate are not covered. Method and limits:
-[accuracy](docs/accuracy.md#measured-the-profile-radeon-8060s).
+Deviation of the fast mode from the reference model, mean `KL(exact ‖ fast)` in nats with 95 % intervals, all from our
+own measurements:
+
+| | Texts | Positions | Mean | Same most likely token |
+|---|---:|---:|---:|---:|
+| Reading, English, our corpus | 27 | 2,160 | 0.020 (0.013 to 0.028) | 93.2 % |
+| **Generating, English, our corpus** | 27 | 1,728 | **0.028** (0.013 to 0.051) | 93.4 % |
+| Reading, English, longer prompts | 10 | 320 | 0.013 (0.010 to 0.016) | 92.5 % |
+| Reading, German, longer prompts | 10 | 320 | 0.016 (0.008 to 0.023) | 94.4 % |
+
+The first two rows were computed on the CPU with the same weights, the last two with the prompt kernels of the profile.
+Generating with the kernels of the profile, and generating German, are not measured. No reference is published yet, so
+result files still say `not-measured`. Method and limits: [accuracy](docs/accuracy.md#measured-the-fast-mode).
 
 ## Goals
 
 - **Speed first.** Every design decision is judged by tokens per second on real hardware.
 - **Accuracy next to speed.** The fastest mode is the default. Its deviation from the reference model belongs next to
-  every speed figure. So far it is measured for reading a prompt, not yet for generating.
+  every speed figure. What is measured so far, and what is not, is stated under Measurements.
 - **Start narrow, stay open.** First target: AMD Strix / Strix Halo / Gorgon class machines with unified memory.
   First model: Mistral 5 Nano. The backend and model interfaces are kept open for more hardware and models.
 
