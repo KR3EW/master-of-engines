@@ -10,6 +10,9 @@
   their number, or `--pass-users` and `--draft-users`. `--read-pause-ms` says how long they
   wait while a prompt is read. Requests can choose with `draft` and `pass_rule`. The tokens
   of an answer do not depend on who else is served.
+- `moe serve --hold N` reuses what was read before and still gives the tokens of a cold read:
+  the next turn of a chat, common beginnings of different chats, also of users who are being
+  served. `--park-bytes` keeps more conversations in host memory.
 
 ## 0.1.1
 

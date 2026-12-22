@@ -18,6 +18,7 @@ use moe_draft::{
 };
 use moe_sample::{LogprobSpace, SamplerParams};
 
+use crate::reuse::{Lot, Parked, worth_parking};
 use crate::stats::{EngineStats, SourceCounters};
 use crate::types::{
     EngineConfig, Event, Finish, LONG_PROMPT, PassRule, Request, Summary, TokenLogprob,
@@ -40,6 +41,9 @@ pub(crate) enum Command {
 
 /// Checkpoints kept per conversation.
 pub(crate) const MAX_CHECKPOINTS: usize = 8;
+
+/// Written tokens from which on reading them again after the answer is worth a pass.
+const SETTLE_MIN: usize = 64;
 
 /// Tokens per page of the stores the pinned checkpoints round down to ([`ConvRec::pinned`]).
 const PIN_PAGE: usize = 256;
@@ -126,6 +130,14 @@ pub(crate) struct Counters {
     passes_by_rows: Vec<(u64, f64)>,
     /// Checkpoints dropped to stay within what the backend can hold.
     checkpoints_dropped: u64,
+    parks: u64,
+    park_seconds: f64,
+    park_longest_s: f64,
+    loads: u64,
+    /// Seconds spent finding, copying and loading what prompts reuse.
+    reuse_seconds: f64,
+    settled_tokens: u64,
+    settle_seconds: f64,
 }
 
 /// The backend and everything that mirrors its state.
@@ -147,6 +159,12 @@ pub(crate) struct Core<B: Backend> {
     /// Accepted rows since they were last taken: (position of the chosen token, chosen token,
     /// logits it was chosen from).
     pub(crate) accepted: Vec<(u64, u32, Vec<f32>)>,
+    /// Conversations are continued from checkpoints only ([`crate::ExactReuse`]): the last one
+    /// of a conversation is worth most.
+    pub(crate) exact: bool,
+    /// Checkpoints a conversation may keep. Those of conversations in use cannot be dropped
+    /// for others, so with several users each has its share.
+    pub(crate) share: usize,
 }
 
 impl<B: Backend> Core<B> {
@@ -188,7 +206,7 @@ impl<B: Backend> Core<B> {
             // last one of an idle conversation, then pinned ones.
             let pick = (0..n.saturating_sub(1))
                 .find(|&i| !rec.pinned.contains(&rec.checkpoints[i].0))
-                .or_else(|| (id != keep).then(|| n - 1))
+                .or_else(|| (id != keep && (!self.exact || n == 1)).then(|| n - 1))
                 .or_else(|| (n > 1).then_some(0));
             match pick {
                 Some(i) => {
@@ -214,6 +232,8 @@ impl<B: Backend> Core<B> {
             keep_logits: false,
             pass_logits: Vec::new(),
             accepted: Vec::new(),
+            exact: false,
+            share: MAX_CHECKPOINTS,
         }
     }
 }
@@ -815,6 +835,16 @@ struct Totals {
     last_seed: Option<u64>,
 }
 
+/// An answer being read as a prompt after it was written ([`Worker::settle_step`]).
+struct Settling {
+    conv: u64,
+    task: PrefillTask,
+    /// The conversation up to the point the reading ends at.
+    tokens: Vec<u32>,
+    /// Where it began.
+    from: usize,
+}
+
 struct Worker<B: Backend> {
     config: EngineConfig,
     /// Rows per prefill chunk: the configuration's, else the backend's preference.
@@ -826,6 +856,11 @@ struct Worker<B: Backend> {
     jobs: Vec<Job>,
     next_conv: u64,
     clock: u64,
+    /// Conversations in host memory ([`EngineConfig::max_parked_bytes`]).
+    lot: Lot,
+    /// The conversation that finished last, while its answer may still be read again.
+    to_settle: Option<u64>,
+    settling: Option<Settling>,
     totals: Totals,
     stats: Arc<Mutex<EngineStats>>,
     queued: Arc<AtomicUsize>,
@@ -876,12 +911,12 @@ pub(crate) fn keep_checkpoint<C>(rec: &mut ConvRec<C>, position: usize, checkpoi
     if position > rec.tokens.len() {
         if rec.ahead.last().is_none_or(|(p, _)| *p < position) {
             rec.ahead.push((position, checkpoint));
-            thin(&mut rec.ahead, &rec.pinned);
+            thin(&mut rec.ahead, &rec.pinned, MAX_CHECKPOINTS);
         }
         return;
     }
     rec.checkpoints.push((position, checkpoint));
-    thin(&mut rec.checkpoints, &rec.pinned);
+    thin(&mut rec.checkpoints, &rec.pinned, MAX_CHECKPOINTS);
 }
 
 /// Moves the checkpoints a prefill handed out ahead of the committed length into the list
@@ -898,10 +933,10 @@ pub(crate) fn settle_checkpoints<C>(rec: &mut ConvRec<C>, drop_rest: bool) {
     }
 }
 
-/// Keeps at most [`MAX_CHECKPOINTS`], spread over the conversation: drops the inner
-/// checkpoint whose neighbours are closest together, never a pinned one.
-fn thin<C>(checkpoints: &mut Vec<(usize, C)>, pinned: &[usize]) {
-    if checkpoints.len() > MAX_CHECKPOINTS
+/// Keeps at most `most`, spread over the conversation: drops the inner checkpoint whose
+/// neighbours are closest together, never a pinned one.
+fn thin<C>(checkpoints: &mut Vec<(usize, C)>, pinned: &[usize], most: usize) {
+    while checkpoints.len() > most.max(2)
         && let Some(drop) = (1..checkpoints.len() - 1)
             .filter(|&i| !pinned.contains(&checkpoints[i].0))
             .min_by_key(|&i| checkpoints[i + 1].0 - checkpoints[i - 1].0)
@@ -965,6 +1000,17 @@ fn held_bytes<B: Backend>(core: &Core<B>) -> u64 {
 /// can go: its next turn is the likeliest request, and by value alone a much longer one of
 /// before would win for many turns.
 fn evict<B: Backend>(core: &mut Core<B>, keep: usize, max_bytes: u64, clock: u64) {
+    evict_to(core, keep, max_bytes, clock, |_, _| {});
+}
+
+/// [`evict`] with a last look at every conversation before it is closed.
+fn evict_to<B: Backend>(
+    core: &mut Core<B>,
+    keep: usize,
+    max_bytes: u64,
+    clock: u64,
+    mut before: impl FnMut(&mut Core<B>, u64),
+) {
     loop {
         let idle = core.convs.values().filter(|rec| !rec.busy).count();
         let over_count = idle > keep;
@@ -990,6 +1036,7 @@ fn evict<B: Backend>(core: &mut Core<B>, keep: usize, max_bytes: u64, clock: u64
         else {
             return;
         };
+        before(core, victim);
         core.convs.remove(&victim);
         let _ = core.backend.close(victim).inspect_err(|e| audit_failure(e));
         core.counters.evictions += 1;
@@ -1068,6 +1115,20 @@ impl<B: Backend> Worker<B> {
                 mtp_context: mtp_depth > 0,
             },
         )));
+        if config.exact_reuse.is_some() {
+            let mut core = core.borrow_mut();
+            core.exact = true;
+            if let Some(capacity) = core.backend.checkpoint_capacity()
+                && config.max_active > 1
+            {
+                let share = capacity / (config.max_active + config.max_held);
+                core.share = share.clamp(2, MAX_CHECKPOINTS);
+            }
+        }
+        let lot = Lot {
+            max_bytes: config.max_parked_bytes,
+            ..Lot::default()
+        };
         let shared = Rc::new(Shared::with_shortlist(shortlist));
         let adapter = Adapter {
             core: Rc::clone(&core),
@@ -1140,6 +1201,9 @@ impl<B: Backend> Worker<B> {
             jobs: Vec::new(),
             next_conv: 1,
             clock: 0,
+            lot,
+            to_settle: None,
+            settling: None,
             totals: Totals::default(),
             stats,
             queued,
@@ -1163,7 +1227,9 @@ impl<B: Backend> Worker<B> {
     ///    backend cannot fork, a source under the same key is rolled back in place.
     /// 4. Without a source a new conversation is opened.
     fn place(&mut self, prompt: &[u32], key: Option<u64>) -> Result<(u64, usize), String> {
+        let started = Instant::now();
         let (conv, reuse) = self.place_inner(prompt, key)?;
+        self.core.borrow_mut().counters.reuse_seconds += started.elapsed().as_secs_f64();
         Ok((conv, reuse))
     }
 
@@ -1181,6 +1247,7 @@ impl<B: Backend> Worker<B> {
                     .take_while(|(a, b)| a == b)
                     .count()
             })
+            .chain(self.lot.parked.iter().map(|p| p.image.common(prompt)))
             .max()
             .unwrap_or(0)
             .min(limit)
@@ -1196,7 +1263,9 @@ impl<B: Backend> Worker<B> {
         let min_reuse = self.config.min_reuse.max(1);
         let mut candidates: Vec<Candidate> = Vec::new();
         for (&id, rec) in &core.convs {
-            if rec.busy {
+            // With exact reuse also one that writes: its prompt is read and does not change
+            // any more. None is being read when a request is placed ([`Worker::admit`]).
+            if rec.busy && !core.exact {
                 continue;
             }
             let common = rec
@@ -1206,7 +1275,7 @@ impl<B: Backend> Worker<B> {
                 .take_while(|(a, b)| a == b)
                 .count()
                 .min(limit);
-            let (reuse, checkpoint) = if common == rec.tokens.len() {
+            let (reuse, checkpoint) = if common == rec.tokens.len() && !core.exact {
                 (common, None)
             } else {
                 match rec.checkpoints.iter().rposition(|(p, _)| *p <= common) {
@@ -1225,9 +1294,31 @@ impl<B: Backend> Worker<B> {
                 last_used: rec.last_used,
             });
         }
-        let keyed = best_candidate(&candidates, true);
+        // A copy is cheap next to reading: with exact reuse the longest one counts, whoever's.
+        let keyed = best_candidate(&candidates, true).filter(|_| !core.exact);
         let id = self.next_conv;
         self.next_conv += 1;
+        let held = best_candidate(&candidates, false).map_or(0, |(_, reuse, _)| reuse);
+        if let Some((at, point, reuse)) = self.lot.best(prompt, limit, key)
+            && reuse > held.max(min_reuse - 1)
+        {
+            let parked = &mut self.lot.parked[at];
+            match core.backend.load_image(id, &parked.image, point) {
+                Ok(true) => {
+                    parked.last_used = clock;
+                    let mut rec = ConvRec::new(key, clock);
+                    rec.tokens = prompt[..reuse].to_vec();
+                    save_checkpoint(&mut core.backend, id, &mut rec, reuse)?;
+                    core.convs.insert(id, rec);
+                    core.counters.loads += 1;
+                    core.counters.cache_hits += 1;
+                    return Ok((id, reuse));
+                }
+                Ok(false) => {}
+                // The prompt is read instead.
+                Err(e) => audit_failure(&e),
+            }
+        }
         if let Some((source, reuse, checkpoint)) =
             keyed.or_else(|| best_candidate(&candidates, false))
         {
@@ -1246,6 +1337,27 @@ impl<B: Backend> Worker<B> {
                 rec.key = key.or(rec.key);
                 core.counters.cache_hits += 1;
                 core.counters.keyed_hits += u64::from(by_key);
+                return Ok((source, reuse));
+            }
+            // Up to its last checkpoint the prompt repeats the held conversation, and what the
+            // model wrote after it is not continued from with exact reuse: nothing is lost by
+            // going on in place, and the turns of one chat do not fill the places of others.
+            if core.exact
+                && !owned_by_other
+                && let Some(i) = checkpoint
+                && let Some(rec) = core.convs.get_mut(&source)
+                && !rec.busy
+                && i + 1 == rec.checkpoints.len()
+            {
+                core.backend
+                    .rollback(source, &rec.checkpoints[i].1)
+                    .map_err(checked)?;
+                rec.tokens.truncate(reuse);
+                rec.busy = true;
+                rec.last_used = clock;
+                rec.key = key.or(rec.key);
+                core.counters.rollbacks += 1;
+                core.counters.cache_hits += 1;
                 return Ok((source, reuse));
             }
             // Copy the common part; the held conversation keeps its state (its owner, or
@@ -1327,6 +1439,13 @@ impl<B: Backend> Worker<B> {
     /// Moves waiting requests into free places.
     fn admit(&mut self) {
         while self.jobs.len() < self.config.max_active.max(1) {
+            // With exact reuse one prompt after the other: the backend's prompt path holds
+            // one, and the next request may begin with what this one is reading.
+            if self.config.exact_reuse.is_some()
+                && self.jobs.iter().any(|j| j.writing_since.is_none())
+            {
+                break;
+            }
             let Some((request, mut sink, submitted)) = self.waiting.pop_front() else {
                 break;
             };
@@ -1359,6 +1478,10 @@ impl<B: Backend> Worker<B> {
                         && let Some(rec) = self.core.borrow_mut().convs.get_mut(&conv)
                     {
                         let page = common / PIN_PAGE * PIN_PAGE;
+                        let common = match &self.config.exact_reuse {
+                            Some(exact) => exact.floor(common),
+                            None => common,
+                        };
                         rec.pinned = [page, common].into_iter().filter(|&p| p > reuse).collect();
                         rec.pinned.dedup();
                     }
@@ -1453,13 +1576,19 @@ impl<B: Backend> Worker<B> {
                 if let Some(rec) = core.convs.get_mut(&job.conv) {
                     rec.busy = false;
                     rec.last_used = self.clock;
+                    if core.exact {
+                        self.to_settle = Some(job.conv);
+                    }
                 }
-                evict(
-                    core,
-                    self.config.max_held,
-                    self.config.max_held_bytes,
-                    self.clock,
-                );
+                // With a place in host memory the rest waits until the request has ended.
+                if self.lot.max_bytes == 0 {
+                    evict(
+                        core,
+                        self.config.max_held,
+                        self.config.max_held_bytes,
+                        self.clock,
+                    );
+                }
             } else {
                 core.convs.remove(&job.conv);
                 let _ = core
@@ -1491,6 +1620,184 @@ impl<B: Backend> Worker<B> {
             first_token_time,
             seed: job.seed,
         }));
+    }
+
+    /// With exact reuse: reads the answer of the conversation that finished last as a prompt,
+    /// so that its next turn starts behind it with the bits of a cold read. Only while no
+    /// request is there; one device submission per call. `false`: nothing (more) to do.
+    fn settle_step(&mut self) -> bool {
+        if self.settling.is_none() {
+            match self.settle_begin() {
+                Ok(Some(settling)) => self.settling = Some(settling),
+                Ok(None) => return false,
+                Err(message) => {
+                    audit_failure(message);
+                    return false;
+                }
+            }
+        }
+        let Some(settling) = self.settling.as_mut() else {
+            return false;
+        };
+        let started = Instant::now();
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let step = core.backend.prefill_step(&mut settling.task);
+        core.counters.settle_seconds += started.elapsed().as_secs_f64();
+        let done = match step {
+            Ok(step) => {
+                if step.done
+                    && let Some(rec) = core.convs.get_mut(&settling.conv)
+                {
+                    rec.tokens.clone_from(&settling.tokens);
+                    rec.busy = false;
+                    let native = settling.task.is_native();
+                    let exact = self.config.exact_reuse.as_ref();
+                    if exact.is_some_and(|e| native || !e.native) {
+                        for (position, checkpoint) in step.checkpoints {
+                            keep_checkpoint(rec, position as usize, checkpoint);
+                        }
+                    }
+                    core.counters.settled_tokens += (settling.tokens.len() - settling.from) as u64;
+                }
+                step.done
+            }
+            Err(e) => {
+                audit_failure(&e);
+                core.convs.remove(&settling.conv);
+                let _ = core.backend.close(settling.conv);
+                true
+            }
+        };
+        drop(guard);
+        if done {
+            self.settling = None;
+            self.publish();
+        }
+        !done
+    }
+
+    fn settle_begin(&mut self) -> Result<Option<Settling>, String> {
+        let (Some(conv), Some(exact)) = (self.to_settle.take(), &self.config.exact_reuse) else {
+            return Ok(None);
+        };
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let ends = |rec: &ConvRec<B::Checkpoint>| {
+            let from = rec.checkpoints.last()?.0;
+            let end = exact.floor(rec.tokens.len());
+            (!rec.busy && end >= from + SETTLE_MIN).then_some((from, end))
+        };
+        let Some((from, end)) = core.convs.get(&conv).and_then(ends) else {
+            return Ok(None);
+        };
+        if core.make_checkpoint_room(conv, 1) == 0 {
+            return Ok(None);
+        }
+        let Some(rec) = core.convs.get_mut(&conv) else {
+            return Ok(None);
+        };
+        let Some((_, last)) = rec.checkpoints.last() else {
+            return Ok(None);
+        };
+        core.backend.rollback(conv, last).map_err(checked)?;
+        let mut tokens = std::mem::take(&mut rec.tokens);
+        tokens.truncate(end);
+        rec.tokens = tokens[..from].to_vec();
+        rec.busy = true;
+        let request = PrefillRequest {
+            conversation: conv,
+            tokens: tokens[from..].to_vec(),
+            checkpoints_at: vec![end as u64],
+            outputs: Vec::new(),
+            options: core.options,
+            chunk: self.prefill_chunk.next_multiple_of(exact.step.max(1)),
+        };
+        let task = core.backend.prefill_begin(request).map_err(checked)?;
+        Ok(Some(Settling {
+            conv,
+            task,
+            tokens,
+            from,
+        }))
+    }
+
+    /// A request is there: goes on with an answer being read if the request continues it (it
+    /// would read the same rows itself), else gives up at once.
+    fn settle_for(&mut self, prompt: Option<&[u32]>) {
+        let Some(settling) = &self.settling else {
+            return;
+        };
+        if prompt.is_some_and(|p| p.starts_with(&settling.tokens)) {
+            while self.settle_step() {}
+            return;
+        }
+        let Some(settling) = self.settling.take() else {
+            return;
+        };
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        match core.backend.prefill_abort(settling.task) {
+            Ok(committed) => {
+                if let Some(rec) = core.convs.get_mut(&settling.conv) {
+                    let committed = (committed as usize).min(settling.tokens.len());
+                    rec.tokens = settling.tokens[..committed].to_vec();
+                    rec.busy = false;
+                }
+            }
+            Err(e) => {
+                audit_failure(&e);
+                core.convs.remove(&settling.conv);
+                let _ = core.backend.close(settling.conv);
+            }
+        }
+    }
+
+    /// Moves idle conversations beyond [`EngineConfig::max_held`] to host memory. Runs after
+    /// the last event of a request is out, so nobody waits for the copy but the next request.
+    fn park_rest(&mut self) {
+        let Worker {
+            core,
+            lot,
+            config,
+            clock,
+            ..
+        } = self;
+        if lot.max_bytes == 0 {
+            return;
+        }
+        let (held, bytes, clock) = (config.max_held, config.max_held_bytes, *clock);
+        evict_to(&mut core.borrow_mut(), held, bytes, clock, |core, id| {
+            let Some(rec) = core.convs.get(&id) else {
+                return;
+            };
+            let Some(&(end, _)) = rec.checkpoints.last() else {
+                return;
+            };
+            if lot.covers(&rec.tokens[..end], clock) {
+                return;
+            }
+            let started = Instant::now();
+            let known: Vec<_> = lot.parked.iter().map(|p| &p.image).collect();
+            let points = worth_parking(&rec.checkpoints);
+            match core.backend.save_image(id, &points, &known) {
+                Ok(Some(image)) => {
+                    let parked = Parked {
+                        image,
+                        key: rec.key,
+                        last_used: rec.last_used,
+                    };
+                    lot.add(parked, clock);
+                    core.counters.parks += 1;
+                }
+                Ok(None) => {}
+                // It is gone then, as without host memory.
+                Err(e) => audit_failure(&e),
+            }
+            let seconds = started.elapsed().as_secs_f64();
+            core.counters.park_seconds += seconds;
+            core.counters.park_longest_s = core.counters.park_longest_s.max(seconds);
+        });
     }
 
     /// Ends every job whose receiver asked to stop or went away.
@@ -1550,36 +1857,62 @@ impl<B: Backend> Worker<B> {
         {
             let mut guard = core.borrow_mut();
             let core = &mut *guard;
-            let chunk = (*prefill_chunk).max(1);
-            let mut wanted: Vec<usize> = Vec::new();
-            let mut pending = 0;
-            if let Some(task) = &job.prefill {
-                let at = &task.request().checkpoints_at;
-                pending = at.iter().filter(|&&p| p > job.read as u64).count();
-            } else if let Some(rec) = core.convs.get(&job.conv) {
-                // Resuming points at every chunk end and at the end of the prompt.
-                let done = rec.tokens.len();
-                let inside = rec.pinned.iter().copied();
-                wanted = (done + chunk..target)
-                    .step_by(chunk)
-                    .chain(inside.filter(|&p| p > done && p < target))
-                    .chain((done < target).then_some(target))
-                    .collect();
-                wanted.sort_unstable();
-                wanted.dedup();
+            let exact = config.exact_reuse.as_ref();
+            let chunk = match exact {
+                // Chunks end where rows are rounded together, too.
+                Some(e) => prefill_chunk.next_multiple_of(e.step.max(1)),
+                None => *prefill_chunk,
             }
+            .max(1);
+            let mut wanted = match (&job.prefill, core.convs.get(&job.conv)) {
+                (None, Some(rec)) if rec.tokens.len() < target => {
+                    let done = rec.tokens.len();
+                    match exact {
+                        Some(e) => e.points(prompt, done, &rec.pinned),
+                        // Resuming points at every chunk end and at the end of the prompt.
+                        None => (done + chunk..target)
+                            .step_by(chunk)
+                            .chain(
+                                rec.pinned
+                                    .iter()
+                                    .copied()
+                                    .filter(|&p| p > done && p < target),
+                            )
+                            .chain(std::iter::once(target))
+                            .collect(),
+                    }
+                }
+                _ => Vec::new(),
+            };
             // Room for all checkpoints of the prompt before it begins: a backend may take
             // those of a chunk at once, and what is dropped while it reads comes back to it
             // only afterwards.
+            if exact.is_some() {
+                wanted.truncate(core.share);
+            } else {
+                wanted.sort_unstable();
+                wanted.dedup();
+            }
+            let pending = job.prefill.as_ref().map_or(0, |task| {
+                let at = &task.request().checkpoints_at;
+                at.iter().filter(|&&p| p > job.read as u64).count()
+            });
             let room = core.make_checkpoint_room(job.conv, (wanted.len() + pending).max(2));
+            if exact.is_some() {
+                // The most useful ones come first.
+                wanted.truncate(room);
+            } else if let Some(rec) = core.convs.get(&job.conv) {
+                spread(&mut wanted, room, &rec.pinned);
+            }
+            wanted.sort_unstable();
+            wanted.dedup();
             let rec = core
                 .convs
                 .get_mut(&job.conv)
                 .ok_or_else(|| format!("conversation {} is not open", job.conv))?;
-            spread(&mut wanted, room, &rec.pinned);
             let done = rec.tokens.len();
             if job.prefill.is_none() && done < target {
-                let checkpoints_at = wanted.iter().map(|&p| p as u64).collect();
+                let checkpoints_at = wanted.into_iter().map(|p| p as u64).collect();
                 let request = PrefillRequest {
                     conversation: job.conv,
                     tokens: prompt[done..target].to_vec(),
@@ -1614,13 +1947,18 @@ impl<B: Backend> Worker<B> {
                 }
                 // The checkpoints of earlier chunks first: they lie before those of this one.
                 settle_checkpoints(rec, false);
+                // Rows read on another path have other bits than those of a cold read.
+                let good = exact.is_none_or(|e| !e.native || task.is_native());
                 for (position, checkpoint) in step.checkpoints {
                     let position = usize::try_from(position).unwrap_or(usize::MAX);
-                    if position <= target {
+                    if position <= target && good {
                         keep_checkpoint(rec, position, checkpoint);
                     }
                 }
                 settle_checkpoints(rec, step.done);
+                if step.done {
+                    thin(&mut rec.checkpoints, &rec.pinned, core.share);
+                }
                 if read > job.read {
                     counters.prefill_passes += 1;
                     job.read = read;
@@ -1643,7 +1981,9 @@ impl<B: Backend> Worker<B> {
             }
             // Make sure the start of the answer can be returned to (a fully cached prompt has
             // no checkpoint there yet).
-            save_checkpoint(&mut core.backend, job.conv, rec, target)?;
+            if exact.is_none() {
+                save_checkpoint(&mut core.backend, job.conv, rec, target)?;
+            }
         }
         shared.picks.borrow_mut().insert(
             job.conv,
@@ -1697,6 +2037,8 @@ impl<B: Backend> Worker<B> {
                 break;
             }
             self.drop_cancelled();
+            // With exact reuse the next prompt is let in only now that this one is read.
+            self.admit();
         }
         if !self.config.read_pause.is_zero() {
             let limit = self.shares().0.max(1);
@@ -1870,6 +2212,16 @@ impl<B: Backend> Worker<B> {
             picked_rows: core.counters.picked_rows,
             head_shortcuts: core.counters.head_shortcuts,
             checkpoints_dropped: core.counters.checkpoints_dropped,
+            parked: self.lot.parked.len() as u64,
+            parked_bytes: self.lot.bytes(),
+            parked_dropped: self.lot.dropped,
+            parks: core.counters.parks,
+            park_seconds: core.counters.park_seconds,
+            park_longest_s: core.counters.park_longest_s,
+            loads: core.counters.loads,
+            reuse_seconds: core.counters.reuse_seconds,
+            settled_tokens: core.counters.settled_tokens,
+            settle_seconds: core.counters.settle_seconds,
             shortlist_coverage: self.shared.shortlist.borrow().coverage(),
             shortlists_sent: core.counters.shortlists_sent,
             shortlists_off: core.counters.shortlists_off,
@@ -1983,11 +2335,25 @@ pub(crate) fn run<B: Backend>(
     worker.publish();
     'serve: loop {
         if worker.idle() {
-            match rx.recv() {
-                Ok(Command::Generate(request, sink, at)) => {
+            let command = loop {
+                if !worker.settle_step() {
+                    break rx.recv().ok();
+                }
+                match rx.try_recv() {
+                    Ok(command) => break Some(command),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => break None,
+                }
+            };
+            match command {
+                Some(Command::Generate(request, sink, at)) => {
+                    worker.settle_for(Some(&request.prompt));
                     worker.waiting.push_back((request, sink, at));
                 }
-                Ok(Command::Shutdown) | Err(_) => break,
+                Some(Command::Shutdown) | None => {
+                    worker.settle_for(None);
+                    break;
+                }
             }
         }
         loop {
@@ -2003,6 +2369,7 @@ pub(crate) fn run<B: Backend>(
         worker.drop_cancelled();
         worker.read();
         worker.write_one();
+        worker.park_rest();
         worker.publish();
     }
     worker.abort_all("the engine was shut down");

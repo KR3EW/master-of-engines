@@ -114,6 +114,8 @@ impl moe_server::Engine for Engine {
             "max_active": config.max_active,
             "max_held": config.max_held,
             "max_held_bytes": config.max_held_bytes,
+            "exact_reuse": config.exact_reuse.is_some(),
+            "max_parked_bytes": config.max_parked_bytes,
             "max_rows_per_pass": config.max_rows_per_pass,
             "max_draft_rows": config.max_draft_rows,
             "pass_rule": config.pass_rule.name(),

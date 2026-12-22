@@ -63,6 +63,7 @@
 //! tolerances; discrete choices equal).
 
 use crate::desc::ModelDesc;
+use crate::image::StateImage;
 use crate::prefill::{PrefillRequest, PrefillStep, PrefillTask};
 use crate::row::{ConversationId, Position, Row, TokenId};
 use crate::state::ConversationState;
@@ -533,6 +534,32 @@ pub trait Backend {
     fn checkpoint_bytes(&self, checkpoint: &Self::Checkpoint) -> Option<u64> {
         let _ = checkpoint;
         None
+    }
+
+    /// Copies a conversation to host memory, up to the last of `points` (checkpoints of it,
+    /// ascending). What an image of `known` holds for the same tokens is shared with it instead
+    /// of copied, so equal tokens must have left equal bits. The conversation stays as it is.
+    /// `None` (the default): the backend cannot.
+    fn save_image(
+        &mut self,
+        conversation: ConversationId,
+        points: &[&Self::Checkpoint],
+        known: &[&StateImage],
+    ) -> Result<Option<StateImage>, Self::Error> {
+        let _ = (conversation, points, known);
+        Ok(None)
+    }
+
+    /// Opens `conversation` with the state of `image` at its point `point`: the bits it was
+    /// saved with. `false` (the default): the backend cannot, and nothing is open.
+    fn load_image(
+        &mut self,
+        conversation: ConversationId,
+        image: &StateImage,
+        point: usize,
+    ) -> Result<bool, Self::Error> {
+        let _ = (conversation, image, point);
+        Ok(false)
     }
 
     /// Creates conversation `to` as a copy of conversation `from`: at the position of

@@ -676,6 +676,30 @@ mod tests {
         }
     }
     #[test]
+    fn holding_conversations_sizes_the_backend_and_is_off_by_default() {
+        let sized = |hold: Option<u32>, users: u32| {
+            let a = parse(&[]).unwrap();
+            let mut o = VkOptions {
+                max_context: a.max_context,
+                max_pass_rows: a.max_pass_rows,
+                max_checkpoints: a.max_checkpoints,
+                ..VkOptions::default()
+            };
+            a.profile.as_ref().unwrap().configure(&mut o).unwrap();
+            if let Some(n) = hold {
+                o.hold(n, users);
+            }
+            let sizes = (o.max_conversations, o.max_checkpoints, o.pages_per_buffer);
+            (sizes, o.reuse)
+        };
+        assert_eq!(sized(None, 1), ((3, 8, 288), false));
+        // Two held ones fit into the conversations the profile has room for anyway.
+        assert_eq!(sized(Some(1), 1), ((3, 9, 288), true));
+        assert_eq!(sized(Some(2), 1), ((3, 17, 288), true));
+        assert_eq!(sized(Some(4), 1), ((5, 33, 480), true));
+        assert_eq!(sized(Some(2), 8), ((10, 41, 960), true));
+    }
+    #[test]
     fn incompatible_settings_are_not_silently_overridden() {
         for (k, v) in [
             ("--tier", "exact"),

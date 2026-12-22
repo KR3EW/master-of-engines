@@ -34,6 +34,16 @@ pub struct Args {
     /// memory on the reference), named in the log.
     #[arg(long, value_parser = model::parse_bytes)]
     max_held_bytes: Option<u64>,
+    /// Hold this many finished conversations and reuse prompts exactly: the answer has the
+    /// tokens of a cold read. Prompts then continue only from checkpoints at whole groups of
+    /// rows, and what the model wrote is read again with the next turn. With --users
+    /// prompts are read one after the other. Default: off.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+    hold: Option<u32>,
+    /// With --hold: host memory for conversations that leave the device (bytes, or with a
+    /// suffix K, M, G, T; 0: none). A later prompt takes them back without reading.
+    #[arg(long, value_parser = model::parse_bytes, default_value = "0", requires = "hold")]
+    park_bytes: u64,
     /// Print the memory plan of the Vulkan backend for these settings (weights and the
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
     #[arg(long)]
@@ -164,6 +174,7 @@ fn share_passes(
 
 pub fn run(args: &Args) -> Result<String, String> {
     let mut backend = args.backend.clone();
+    backend.hold = args.hold;
     backend.resolve_profile()?;
     if args.plan_only {
         let plan = model::plan_only(&args.model, &backend)?;
@@ -213,6 +224,13 @@ pub fn run(args: &Args) -> Result<String, String> {
              --device-profile"
                 .into(),
         );
+    }
+    if let Some(held) = args.hold {
+        engine_config.max_active = backend.users.unwrap_or(1) as usize;
+        engine_config.max_held = held as usize;
+        engine_config.max_parked_bytes = args.park_bytes;
+        engine_config.exact_reuse = Some(model::exact_reuse(&loaded));
+        config.max_concurrent = engine_config.max_active;
     }
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),
