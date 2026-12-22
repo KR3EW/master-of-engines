@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+> **Placeholder, to be replaced before the release:** speed and power of this version,
+> measured on the full model over HTTP. Until then nothing here says how much faster it is.
+
+### Changed
+
+- Generation with the profile `radeon-8060s`: the mixer and the routed experts of a block
+  run side by side (`decode_order`), with new kernels for passes of three rows and faster
+  dense products. The output bits stay the same.
+- Prompts with the profile: chunks of up to 10240 tokens instead of 8192, taller tiles for
+  the dense products (`pdense_wide`), an attention that joins its weight sums with its
+  products (`attn_merged`) and a preparation of the recurrent state in one pass
+  (`gdp_fold`). Each is a switch of the profile and keeps every output bit. The memory plan
+  grows by about 1 GB at the default context.
+- A folded write pass is rehearsed warm before it is judged, and one slow repeat alone asks
+  for a complete new series instead of refusing the plan. The limits are the same.
+- The module list of the profile grew from 1955 to 2035 modules. The kernel cache of 0.1.0
+  does not fit; use the one attached to the release of this version.
+
+### Added
+
+- `--draft 1-2`: one draft row, or two in the passes where the second is worth its time.
+- `moe serve --draft-sources all|mtp|lookup` limits where proposed tokens come from.
+- `moe-bench` states for every task where the tokens came from (draft head, lookup, plain
+  passes), separates reasoning from the answer and read from reused prompt tokens, measures
+  2, 4, 8 and 16 users, and can run without lookup (`--without-lookup`).
+- Result format 0.4 with the power limit, the rounding class and the kind of every
+  approximation. Files of the formats 0.2 and 0.3 stay valid and are shown unranked.
+
+### Fixed
+
+- Prompts of several chunks lost the checkpoints of all chunks but the last, so a second
+  conversation with the same long beginning read it again.
+- One late fence after a tiny submission could make the prompt planner cut every later
+  chunk into its smallest pieces.
+- `moe-bench` did not notice requests of others on a `moe` server while it measured.
+
 ## 0.1.0
 
 The first release: Mistral 5 Nano on one class of machine, from the published checkpoint.
