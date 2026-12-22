@@ -908,10 +908,11 @@ pub fn parse_draft(value: &str) -> Result<Policy, String> {
         "gate" => Ok(Policy::Gate),
         "off" | "0" => Ok(Policy::Off),
         "all" => Ok(Policy::All),
+        "1-2" => Ok(Policy::OneOrTwo),
         other => other
             .parse::<usize>()
             .map(Policy::FixedDepth)
-            .map_err(|_| format!("draft: expected gate, off, all or a depth, got {other:?}")),
+            .map_err(|_| format!("draft: expected gate, off, all, 1-2 or a depth, got {other:?}")),
     }
 }
 

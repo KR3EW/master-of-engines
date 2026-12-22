@@ -16,7 +16,7 @@
 //! without drafts would have stopped.
 
 use crate::clock::{MonotonicClock, SharedClock};
-use crate::gate::{CostTable, Gate, GateCandidate, GateConfig};
+use crate::gate::{CostTable, Gate, GateCandidate, GateConfig, SecondStep};
 use crate::model::{
     ConversationId, DraftRequest, DraftSource, DraftToken, ModelDraft, Proposal, Row, RowModel,
     Token, TokenPicker,
@@ -41,6 +41,11 @@ pub enum Policy {
     Gate,
     /// Always the best chain up to this depth, whatever it costs.
     FixedDepth(usize),
+    /// One draft row, or two where the second is worth its time: the claims of the chain,
+    /// read as the gate reads them, against the price of a pass with one row more. The
+    /// draft head takes its second step only while that paid lately
+    /// ([`crate::gate::SecondStep`]).
+    OneOrTwo,
     /// Every proposed row, most likely first, up to the row limit.
     All,
     /// No drafts.
@@ -161,6 +166,9 @@ struct Conversation {
     finish: Option<FinishReason>,
     model_draft: Vec<DraftToken>,
     pending: Vec<Pending>,
+    /// Whether a second draft step pays, and whether this pass had one.
+    second: SecondStep,
+    drafted_two: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +305,8 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             finish,
             model_draft: Vec::new(),
             pending: Vec::new(),
+            second: SecondStep::default(),
+            drafted_two: false,
         });
         Ok(())
     }
@@ -424,6 +434,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 conv.model_draft.clear();
                 continue;
             }
+            conv.drafted_two = conv.model_draft.len() == 2;
             if !conv.model_draft.is_empty() {
                 s.proposal.clear();
                 for d in conv.model_draft.drain(..) {
@@ -461,6 +472,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 let ask = match cfg.policy {
                     Policy::Gate => gate.draft_depth_in(conv.id, id, n_active, budget, &s.covered),
                     Policy::FixedDepth(d) => d.min(budget),
+                    Policy::OneOrTwo => budget.min(2),
                     Policy::All => budget,
                     Policy::Off => 0,
                 };
@@ -521,6 +533,28 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 s.selected.extend((0..s.cands.len() as u32).filter(|&i| {
                     s.cands[i as usize].chain && s.cands[i as usize].depth as usize <= d
                 }));
+                s.selected.sort_by_key(|&i| (s.cands[i as usize].depth, i));
+                s.selected
+                    .truncate(cfg.max_rows_per_pass.saturating_sub(n_active));
+            }
+            Policy::OneOrTwo => {
+                let chain = |c: &&Cand| c.chain && c.depth <= 2;
+                for (slot, &ci) in s.active.iter().enumerate() {
+                    let conv = &mut conversations[ci];
+                    let (row, step) = gate.second_prices(conv.id, n_active);
+                    let second = s
+                        .cands
+                        .iter()
+                        .find(|c| c.slot == slot as u32 && chain(c) && c.depth == 2)
+                        .map_or(0.0, |c| c.p_reach);
+                    if conv.drafted_two {
+                        conv.second.learn(second - row, step);
+                    }
+                    s.selected.extend((0..s.cands.len() as u32).filter(|&i| {
+                        let c = &s.cands[i as usize];
+                        c.slot == slot as u32 && chain(&c) && (c.depth == 1 || second > row)
+                    }));
+                }
                 s.selected.sort_by_key(|&i| (s.cands[i as usize].depth, i));
                 s.selected
                     .truncate(cfg.max_rows_per_pass.saturating_sub(n_active));
@@ -662,6 +696,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             let depth = match cfg.policy {
                 Policy::Gate => gate.draft_depth_in(conv.id, 0, active_after, max, &s.covered),
                 Policy::FixedDepth(d) => d.min(max),
+                Policy::OneOrTwo => max.min(1 + usize::from(conv.second.ask())),
                 Policy::All => max,
                 Policy::Off => 0,
             };

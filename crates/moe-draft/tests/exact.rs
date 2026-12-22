@@ -172,7 +172,8 @@ fn random_case(rng: &mut TestRng) -> Case {
         seed: rng.next_u64(),
         temperature: [0.0, 0.3, 1.0, 2.5][rng.below(4) as usize],
     };
-    let policy = match rng.below(10) {
+    let policy = match rng.below(12) {
+        10..=11 => Policy::OneOrTwo,
         0..=3 => Policy::Gate,
         4..=6 => Policy::All,
         7..=8 => Policy::FixedDepth(rng.below(9) as usize),

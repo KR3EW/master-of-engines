@@ -210,3 +210,27 @@ fn conversation_statistics_start_from_the_shared_ones_and_can_be_turned_off() {
         gate.p_accept(source, 1, 0.7)
     );
 }
+
+/// One or two rows: never far behind one row, and ahead of it where the chain holds.
+#[test]
+fn one_or_two_rows_follow_the_conversation() {
+    for (accuracy, least) in [
+        (0.2, 0.96),
+        (0.4, 0.96),
+        (0.6, 0.97),
+        (0.8, 1.03),
+        (0.95, 1.12),
+    ] {
+        let s = SimSetup {
+            accuracy,
+            tokens: 6000,
+            ..setup()
+        };
+        let one = simulate(&s, Policy::FixedDepth(1)).tokens_per_s;
+        let rule = simulate(&s, Policy::OneOrTwo).tokens_per_s;
+        assert!(
+            rule > least * one,
+            "accuracy {accuracy}: {rule} against {one}"
+        );
+    }
+}

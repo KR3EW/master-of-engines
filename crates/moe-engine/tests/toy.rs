@@ -88,6 +88,7 @@ fn drafts_never_change_the_output() {
     let policies = [
         Policy::Gate,
         Policy::All,
+        Policy::OneOrTwo,
         Policy::FixedDepth(1),
         Policy::FixedDepth(3),
         Policy::FixedDepth(8),
@@ -961,6 +962,7 @@ fn the_engine_reads_no_logits_without_logprobs() {
         for policy in [
             Policy::Off,
             Policy::Gate,
+            Policy::OneOrTwo,
             Policy::FixedDepth(1),
             Policy::FixedDepth(3),
             Policy::All,

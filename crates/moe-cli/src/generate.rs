@@ -43,8 +43,8 @@ pub struct Args {
     /// Write one token per pass, without drafts.
     #[arg(long)]
     no_draft: bool,
-    /// How draft rows are chosen: gate, off, all or a fixed depth. The output is the same for
-    /// every setting.
+    /// How draft rows are chosen: gate, off, all, 1-2 (one row, or two where the second
+    /// pays) or a fixed depth. The output is the same for every setting.
     #[arg(long, default_value = "gate", conflicts_with = "no_draft")]
     draft: String,
     /// Where drafts come from: `all` (every source the model and backend offer), `mtp` (only the
@@ -263,6 +263,7 @@ fn draft_name(policy: Policy) -> String {
         Policy::Gate => "gate".to_owned(),
         Policy::Off => "off".to_owned(),
         Policy::All => "all".to_owned(),
+        Policy::OneOrTwo => "1-2".to_owned(),
         Policy::FixedDepth(depth) => depth.to_string(),
     }
 }

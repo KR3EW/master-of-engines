@@ -203,6 +203,38 @@ impl Default for GateConfig {
     }
 }
 
+/// Passes over which [`SecondStep`] averages what a second draft step brought.
+const SECOND_WINDOW: f64 = 16.0;
+
+/// While the second step does not pay, it is still drafted every this many passes.
+const SECOND_PROBE: u32 = 16;
+
+/// Whether the draft head takes a second step in a conversation
+/// ([`crate::Policy::OneOrTwo`]). It does as long as the running mean of its surplus is
+/// not negative: what the row behind it is expected to bring beyond its price (nothing
+/// if the row is not computed), minus the price of the step itself. All in tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SecondStep {
+    surplus: f64,
+    asked: u32,
+}
+
+impl SecondStep {
+    /// Draft two steps now?
+    pub fn ask(&mut self) -> bool {
+        self.asked = self.asked.wrapping_add(1);
+        self.surplus >= 0.0 || self.asked.is_multiple_of(SECOND_PROBE)
+    }
+
+    /// Two steps were drafted: `gain` of the second row beyond its price, `step` the
+    /// price of the second step.
+    pub fn learn(&mut self, gain: f64, step: f64) {
+        if gain.is_finite() && step.is_finite() {
+            self.surplus += (gain.max(0.0) - step - self.surplus) / SECOND_WINDOW;
+        }
+    }
+}
+
 /// A candidate row offered to [`Gate::select`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateCandidate {
@@ -477,6 +509,19 @@ impl Gate {
     }
     fn depth_step(&self, source: usize, depth: usize) -> f64 {
         self.step_cost(source) * self.step_factor(source, depth)
+    }
+
+    /// Prices of a second draft row and of the second step of the model's draft head for
+    /// `conversation`, in tokens: the time each adds, times the rate of passes with one
+    /// draft row. `mandatory` rows are in the pass anyway.
+    pub fn second_prices(&self, conversation: u64, mandatory: usize) -> (f64, f64) {
+        let m = mandatory.max(1);
+        let one = self.expected_pass_seconds(m + 1);
+        let row = (self.expected_pass_seconds(m + 2) - one).max(0.0);
+        let first = self.depth_step(0, 1);
+        let step = (2.0 * self.depth_step(0, 2) - first).max(0.0);
+        let rate = (m as f64 + self.typical_in(conversation, 0, 1)) / (one + first);
+        (rate * row, rate * step)
     }
 
     /// Records that `source` reported `seconds` for a proposal of `steps`

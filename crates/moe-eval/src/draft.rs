@@ -62,6 +62,7 @@ impl DraftSettings {
         let policy = match self.policy {
             Policy::Gate => String::from("gate"),
             Policy::FixedDepth(depth) => format!("fixed-depth-{depth}"),
+            Policy::OneOrTwo => "one-or-two".to_owned(),
             Policy::All => String::from("all"),
             Policy::Off => String::from("off"),
         };
