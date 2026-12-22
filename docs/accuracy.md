@@ -174,15 +174,18 @@ What to take from it:
 
 - **Typical positions are close, single ones are not.** The median stays below 0.01 everywhere, but the largest value is
   10. The mean depends strongly on whether such a position is in the sample, hence the wide intervals.
-- **Chats are the worst kind of text measured.** The two chats of series 1 have means of 0.07 and 0.11 when reading and
-  0.11 and 0.27 when generating. Without them the means would be lower; they are part of the result.
+- **Answers in the chat format are not measured yet.** Series 1 contains two chats, but only their beginnings: reading
+  covered the system text and the start of the user's question, and generating continued the system text after 32
+  tokens, which is not how a conversation runs. These two texts have the highest means of the series, 0.07 and 0.11
+  when reading and 0.11 and 0.27 when generating, and hold its largest values. They are part of the result, but they
+  do not say how far answers in a chat deviate. The chat of series 2 was read as plain text, without control tokens.
 - **Generating:** 7.2 % of the sampled tokens differed from those of the reference, given the same text before them.
 
 ### Series 1: our corpus, reading and generating
 
 Made with `moe-eval` on the scalar CPU backend, both sides, from the published weights. The 27 English texts of the
-corpus below (prose, code, technical text, tables, structured data, numbers, two chats, one long text). Reading: the
-first 80 tokens of each text, every position. Generating: 64 tokens after a prompt of 32, sampled with the settings of
+corpus below (prose, code, technical text, tables, structured data, numbers, the beginnings of two chats, one long
+text). Reading: the first 80 tokens of each text, every position. Generating: 64 tokens after a prompt of 32, sampled with the settings of
 the vendor and with drafts, as described above. The intervals are bootstrap intervals over texts. The texts are short,
 so the series says nothing about long prompts. The scalar backend computes the recipe exactly; the profile adds the
 rounding of its own kernels.

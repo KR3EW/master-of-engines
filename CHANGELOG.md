@@ -44,7 +44,8 @@
   passes), separates reasoning from the answer and read from reused prompt tokens, measures
   2, 4, 8 and 16 users, and can run without lookup (`--without-lookup`).
 - The deviation of the fast mode from the reference model, from all our measurements so far, for
-  reading (English and German) and generating (English), with their limits:
+  reading (English and German) and generating (English), with their limits; answers in the
+  chat format are not measured yet:
   [accuracy](docs/accuracy.md#measured-the-fast-mode).
 - Result format 0.4 with the power limit, the rounding class and the kind of every
   approximation. Files of the formats 0.2 and 0.3 stay valid and are shown unranked.
