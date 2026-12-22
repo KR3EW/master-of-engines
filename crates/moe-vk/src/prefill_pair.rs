@@ -6,6 +6,8 @@
 use super::*;
 use crate::kernelgen::DECODE_FUNCTIONS;
 use crate::mathfn;
+#[path = "prefill_pair_vector.rs"]
+pub mod vector;
 const FAST_SCALES: (u8, u8) = (114, 140);
 const ZERO_SCALE: u8 = 99;
 /// Check tile storage and wave size before loading weights.
@@ -36,8 +38,13 @@ pub enum Choice {
     H128,
     /// Packed intermediates with a direct read by the up projection.
     H128x,
+    H128r,
+    H128v,
 }
 impl Choice {
+    pub fn direct(self) -> bool {
+        matches!(self, Self::H128x | Self::H128r | Self::H128v)
+    }
     /// Whether pack and the packed intermediate storage are required.
     pub fn packed(self) -> bool {
         self != Self::S96
@@ -563,3 +570,30 @@ void main() {
     }
 }
 "#;
+
+/// Every nonempty expert gets one tile for one pair; every additional
+/// tile of that expert needs at least `tile` more pairs. Each first
+/// tile costs the least, so maximize the number of nonempty experts.
+pub fn live_tiles(rows: u32, experts: u32, k: u32, tile: u32) -> u32 {
+    let pairs = rows * k;
+    let first = experts.min(pairs);
+    first + (pairs - first) / tile
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    #[test]
+    fn live_upper_bound_is_tight() {
+        for rows in 1..=8192u32 {
+            let pairs = rows * 10;
+            let bound = live_tiles(rows, 512, 10, 128);
+            let first = pairs.min(512);
+            assert!(bound <= pairs.div_ceil(128) + 512);
+            assert!(bound >= first && first + (bound - first) * 128 <= pairs);
+            assert!(first + (bound + 1 - first) * 128 > pairs);
+        }
+        assert_eq!(live_tiles(1621, 512, 10, 128), 634);
+        assert_eq!(live_tiles(1621, 512, 10, 128).div_ceil(11), 58);
+    }
+}

@@ -843,6 +843,9 @@ impl VkBackend {
             &gpu.caps().limits(),
         )?
         .expert_layout()?;
+        if opts.prefill.pair == Some(crate::prefill::f16::pair::Choice::H128v) {
+            crate::prefill::f16::pair::vector::check_device(&gpu)?;
+        }
         if replay.is_some() && opts.prefill.pair.is_some() {
             let free = gpu
                 .memory_heaps()

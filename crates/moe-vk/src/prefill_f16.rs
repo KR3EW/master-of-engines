@@ -1143,6 +1143,8 @@ pub mod attn;
 pub mod check;
 #[path = "prefill_f16_det.rs"]
 mod det;
+#[path = "prefill_direct_x.rs"]
+pub mod direct_x;
 #[path = "prefill_pdense.rs"]
 pub mod pdense;
 #[path = "prefill_resident.rs"]

@@ -2020,17 +2020,67 @@ pub fn check_division(
     mixed: &[f32],
     nq: u32,
 ) -> Result<u64> {
+    check_mixed(gpu, key, bufs, Mixed::F32(mixed), nq)
+}
+
+/// The mixed output of a batch as its last writer left it.
+#[derive(Debug, Clone, Copy)]
+pub enum Mixed<'a> {
+    /// One `f32` per value ([`UnionKey::norm_glsl`]).
+    F32(&'a [f32]),
+    /// Two halves per word, the lower one first (the same kernel through
+    /// [`super::direct_x::post`]).
+    Packed(&'a [u32]),
+}
+
+/// First word and number of words of the mixed output of the rows
+/// `q0 .. q0 + nq` in a region that starts at word `base`. Packed rows
+/// follow each other without a gap: half the stride, not just half the
+/// length.
+pub fn mixed_words(base: u32, q0: u32, nq: u32, width: u32, packed: bool) -> (u64, usize) {
+    let stride = if packed { width / 2 } else { width };
+    (
+        u64::from(base) + u64::from(q0) * u64::from(stride),
+        nq as usize * stride as usize,
+    )
+}
+
+/// [`check_division`] for either form of the output.
+pub fn check_mixed(
+    gpu: &Gpu,
+    key: &UnionKey,
+    bufs: &UnionBufs,
+    mixed: Mixed<'_>,
+    nq: u32,
+) -> Result<u64> {
     let (ah, da) = (key.shape.heads, key.shape.head_dim);
     let num = gpu.read_f32(bufs.lg, key.num_base(), (nq * ah * da) as usize)?;
     let den = gpu.read_u32(bufs.tab, u64::from(key.tab_den()), (nq * ah) as usize)?;
+    wrong_divisions(&num, &den, da as usize, mixed)
+}
+
+/// Values of `mixed` that are not, bit for bit, the twin's quotient of
+/// `sums` (`da` per row and head) and the weight sums `den` (`f32` bits);
+/// packed values against the quotient rounded once to FP16.
+fn wrong_divisions(sums: &[f32], den: &[u32], da: usize, mixed: Mixed<'_>) -> Result<u64> {
+    let have = match mixed {
+        Mixed::F32(v) => v.len(),
+        Mixed::Packed(v) => v.len() * 2,
+    };
+    if have != sums.len() || sums.len() != den.len() * da {
+        return Err(Error::Range("mixed output of the division check".into()));
+    }
     let mut bad = 0u64;
-    for (tok, sums) in num.chunks(da as usize).enumerate() {
-        let want = divide(sums, f32::from_bits(den[tok]));
-        bad += mixed[tok * da as usize..][..da as usize]
-            .iter()
-            .zip(&want)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count() as u64;
+    for (tok, (row, d)) in sums.chunks(da).zip(den).enumerate() {
+        for (i, want) in divide(row, f32::from_bits(*d)).into_iter().enumerate() {
+            let at = tok * da + i;
+            bad += u64::from(match mixed {
+                Mixed::F32(v) => v[at].to_bits() != want.to_bits(),
+                Mixed::Packed(v) => {
+                    (v[at / 2] >> (16 * (at % 2))) as u16 != super::direct_x::half(want)
+                }
+            });
+        }
     }
     Ok(bad)
 }
@@ -2350,6 +2400,91 @@ mod tests {
                 assert_eq!(h2f(h).to_bits(), want.to_bits(), "{v:e}");
             }
         }
+    }
+
+    // The last batch of a chunk of 1,900 rows, as the packed division
+    // kernel leaves it: uvec2 index p12 / 2 + (p9 + u) * (AH * DA / 4) + e.
+    #[test]
+    fn packed_divisions_are_read_where_the_kernel_writes_them() {
+        const AH: usize = 16;
+        const DA: usize = 256;
+        const W: usize = AH * DA;
+        let (base, q0, nq) = (64u32, 1792u32, 108u32);
+        let n = nq as usize * W;
+        let mut sums: Vec<f32> = crate::synth::random_vec(n, 40.0, 0x0d1f);
+        // Midpoints, subnormal halves, overflow, signed zeros.
+        let special = [
+            f32::from_bits(0x3f80_1000),
+            f32::from_bits(0x3f80_3000),
+            f32::from_bits(0xbcf5_3000),
+            2f32.powi(-25),
+            -3.0 * 2f32.powi(-25),
+            5.5 * 2f32.powi(-24),
+            65519.996,
+            65520.0,
+            -70000.0,
+            -0.0,
+        ];
+        sums[..special.len()].copy_from_slice(&special);
+        let mut den = vec![1f32.to_bits(); nq as usize * AH];
+        for (i, d) in den.iter_mut().enumerate().skip(1) {
+            *d = (1.0 + i as f32 * 0.37).to_bits();
+        }
+        let want: Vec<f32> = sums
+            .chunks(DA)
+            .zip(&den)
+            .flat_map(|(s, d)| divide(s, f32::from_bits(*d)))
+            .collect();
+        assert_eq!(want[..special.len()], special);
+        let mut aw = vec![0u32; base as usize + (q0 + nq) as usize * W];
+        for u in 0..nq as usize {
+            for e in 0..W / 4 {
+                let o = base as usize / 2 + (q0 as usize + u) * (W / 4) + e;
+                let v = &want[u * W + 4 * e..][..4];
+                let h = |i: usize| u32::from(super::super::direct_x::half(v[i]));
+                aw[2 * o] = h(0) | (h(1) << 16);
+                aw[2 * o + 1] = h(2) | (h(3) << 16);
+            }
+        }
+        let count = |aw: &[u32], packed: bool| {
+            let (at, len) = mixed_words(base, q0, nq, W as u32, packed);
+            let got = &aw[at as usize..][..len];
+            if packed {
+                return wrong_divisions(&sums, &den, DA, Mixed::Packed(got)).unwrap();
+            }
+            let got: Vec<f32> = got.iter().map(|w| f32::from_bits(*w)).collect();
+            wrong_divisions(&sums, &den, DA, Mixed::F32(&got)).unwrap()
+        };
+        // Read as f32 at the f32 address nothing fits: that place holds no
+        // output of this chunk at all.
+        let as_f32 = count(&aw, false);
+        let zeros = want.iter().filter(|v| v.to_bits() == 0).count() as u64;
+        assert_eq!(as_f32, n as u64 - zeros);
+        assert_eq!(count(&aw, true), 0);
+        // Every single flipped bit counts, at both ends and in between.
+        let (at, len) = mixed_words(base, q0, nq, W as u32, true);
+        for word in [0, 1, 4, len / 2, len - 1] {
+            for bit in 0..32 {
+                aw[at as usize + word] ^= 1 << bit;
+                assert_eq!(count(&aw, true), 1, "word {word} bit {bit}");
+                aw[at as usize + word] ^= 1 << bit;
+            }
+        }
+        // A row further on is not this row.
+        aw.copy_within(at as usize..at as usize + len - W / 2, at as usize + W / 2);
+        assert!(count(&aw, true) > n as u64 / 2);
+        // The f32 form keeps its exact comparison.
+        let mut plain = want.clone();
+        assert_eq!(
+            wrong_divisions(&sums, &den, DA, Mixed::F32(&plain)).unwrap(),
+            0
+        );
+        plain[77] = f32::from_bits(plain[77].to_bits() ^ 1);
+        assert_eq!(
+            wrong_divisions(&sums, &den, DA, Mixed::F32(&plain)).unwrap(),
+            1
+        );
+        assert!(wrong_divisions(&sums, &den, DA, Mixed::Packed(&aw[..8])).is_err());
     }
 
     #[test]

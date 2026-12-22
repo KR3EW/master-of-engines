@@ -92,7 +92,14 @@ pub fn pair_source(
     packed: bool,
     fast: bool,
 ) -> Result<(String, String)> {
-    let (id, mut src) = pair::source_variant(shape, up, packed, fast)?;
+    grouped(pair::source_variant(shape, up, packed, fast)?)
+}
+
+pub fn vector_source(shape: ExpertShape, up: bool) -> Result<(String, String)> {
+    grouped(pair::vector::source(shape, up)?)
+}
+
+fn grouped((id, mut src): (String, String)) -> Result<(String, String)> {
     let at = src
         .find("void main()")
         .ok_or_else(|| Error::Plan("missing paired entry".into()))?;
@@ -130,10 +137,19 @@ pub(crate) fn pair_pipelines(
     shape: ExpertShape,
     packed: bool,
     fast: bool,
+    vector: bool,
 ) -> Result<(PipelineId, PipelineId)> {
-    pair::check_device(gpu, packed)?;
+    if vector {
+        pair::vector::check_device(gpu)?;
+    } else {
+        pair::check_device(gpu, packed)?;
+    }
     let mut make = |up| {
-        let (id, g) = pair_source(shape, up, packed, fast)?;
+        let (id, g) = if vector {
+            vector_source(shape, up)?
+        } else {
+            pair_source(shape, up, packed, fast)?
+        };
         pipeline(gpu, kernels, &id, &g, 32)
     };
     Ok((make(true)?, make(false)?))
@@ -163,6 +179,11 @@ mod tests {
             hidden: 4096,
             top_k: 10,
         };
+        for up in [false, true] {
+            let (id, s) = vector_source(shape, up).unwrap();
+            assert!(id.starts_with("pf16/pair/h128v/") && id.ends_with("/t64-dg2"));
+            assert!(s.contains("up_code(row_") && s.contains("down_code(col_"));
+        }
         for (packed, fast) in [(false, false), (true, false), (true, true)] {
             for up in [false, true] {
                 let (id, source) = pair_source(shape, up, packed, fast).unwrap();

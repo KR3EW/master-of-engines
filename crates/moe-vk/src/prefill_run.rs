@@ -161,6 +161,7 @@ pub struct PrefillOptions {
     /// Use backend-owned FP16 strips for all trunk matrices.
     pub pdense_resident: bool,
     pub pdense_next: bool,
+    pub pdense_x: bool,
     pub pgdp8: bool,
     pub pstream: bool,
     pub pmix: bool,
@@ -214,6 +215,7 @@ impl Default for PrefillOptions {
             pdense_pair: false,
             pdense_resident: false,
             pdense_next: false,
+            pdense_x: false,
             pgdp8: false,
             pstream: false,
             pmix: false,
@@ -1133,24 +1135,32 @@ impl Prefill {
         let c = super::f16::attn::check_sums(
             gpu, key, bufs, products, &records, &proj, &sels, nq, false,
         )?;
-        let mixed = gpu.read_f32(
-            self.awb,
-            u64::from(self.aw.mixed) + u64::from(q0) * u64::from(ah * da),
-            (nq * ah * da) as usize,
-        )?;
+        // The packed producers divide straight into FP16 pairs.
+        let packed = self.direct_x();
+        let (at, words) = super::f16::attn::mixed_words(self.aw.mixed, q0, nq, ah * da, packed);
+        let wrong = if packed {
+            let mixed = gpu.read_u32(self.awb, at, words)?;
+            super::f16::attn::check_mixed(
+                gpu,
+                key,
+                bufs,
+                super::f16::attn::Mixed::Packed(&mixed),
+                nq,
+            )?
+        } else {
+            let mixed = gpu.read_f32(self.awb, at, words)?;
+            super::f16::attn::check_division(gpu, key, bufs, &mixed, nq)?
+        };
         let mut exact = c.exact;
-        exact.insert(
-            "wrong_divisions".into(),
-            json!(super::f16::attn::check_division(
-                gpu, key, bufs, &mixed, nq
-            )?),
-        );
+        exact.insert("wrong_divisions".into(), json!(wrong));
         let exact_ok = exact.values().all(|v| v.as_u64() == Some(0));
         let bound = c.bound.report();
         let ok = exact_ok && bound["ok"] == json!(true);
         Ok(Some(json!({
             "pass": {"first_row_position": base + q0, "rows": nq, "tile_rows": key.tile},
             "products": products.name(),
+            "mixed_format": if packed { "fp16-packed" } else { "f32" },
+            "divisions_checked": nq * ah * da,
             "exact_stages": exact,
             "exact_stages_ok": exact_ok,
             "bound": bound,
@@ -1375,6 +1385,10 @@ impl Prefill {
         Ok(Piece::plain(stage, Live::Rows))
     }
 
+    fn direct_x(&self) -> bool {
+        self.opts.pdense_x && self.audit.is_none() && self.capture.is_none()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prod(
         &self,
@@ -1403,7 +1417,12 @@ impl Prefill {
                 y_stride: y.2,
                 epi_pc,
                 params: self.params,
-                max_rows: self.opts.max_rows,
+                // Bound the dispatched tile grid, not the workspace capacity.
+                max_rows: if self.direct_x() {
+                    cx.rows.next_multiple_of(128).min(self.opts.max_rows)
+                } else {
+                    self.opts.max_rows
+                },
             };
             let resident = self.resident.as_ref().and_then(|c| c.get(matrix.placement));
             let mut out = super::f16::prod_pieces(
@@ -1437,6 +1456,15 @@ impl Prefill {
                     out.push(packed);
                     return Ok(out);
                 }
+            }
+            if self.direct_x()
+                && let Some(word) = super::f16::direct_x::address(
+                    self.regions,
+                    self.opts.max_rows,
+                    &super::f16::label_stem(&label),
+                )
+            {
+                super::f16::direct_x::bind(&mut out, x.0, word, matrix.cols)?;
             }
             out.extend(self.audit_dense(gpu, cx, &spec)?);
             return Ok(out);
@@ -2126,6 +2154,21 @@ impl Prefill {
             strict: o.strict,
         };
         let kv_off = o.max_context * a.idx_dim;
+        let direct = self.direct_x();
+        if direct
+            && !(o.pdense_next
+                && o.pstream
+                && o.ppair
+                && o.pdense_pair
+                && o.pdense_resident
+                && o.pdense == Some("mixed")
+                && !o.pmix
+                && d == 3072
+                && ns == 3
+                && o.rounding == super::f16::PrefillRounding::DeviceF16)
+        {
+            return Err(region_err("pdense_x incompatible configuration"));
+        }
         let pair_read = self.capture.is_none() && d == 3072 && ns == 3 && o.ppair;
         let mix_norm = self.capture.is_none() && o.strict && o.pmix;
         let fuse_stream = self.capture.is_none() && d == 3072 && ns == 3 && o.pstream;
@@ -2141,7 +2184,7 @@ impl Prefill {
         };
         let paired_at = |index: usize| {
             pair_read
-                && !pending_at(index)
+                && (direct || !pending_at(index))
                 && matches!(self.steps.get(index), Some(Step::MoePre { .. }))
                 && matches!(
                     self.steps.get(index + 1),
@@ -2151,6 +2194,41 @@ impl Prefill {
         for (i, step) in self.steps.iter().enumerate() {
             // Exactly the first trunk read following an eligible up projection.
             let after_up = |gpu: &mut Gpu, kernels: &mut Kernels, dest, read, label: &str| {
+                if direct {
+                    let write = if let Some(Step::MoePost { moe, .. }) =
+                        i.checked_sub(1).and_then(|j| self.steps.get(j))
+                    {
+                        Some((self.moe[*moe].write, true))
+                    } else {
+                        None
+                    };
+                    let (second, attn) = match step {
+                        Step::MoePre { .. } => match self.steps.get(i + 1) {
+                            Some(Step::Gdp { read, .. }) => (Some(*read), false),
+                            Some(Step::Attn { read, .. }) => (Some(*read), true),
+                            _ => return Err(region_err("packed router missing next mixer")),
+                        },
+                        Step::Gdp { .. } => (None, false),
+                        Step::Attn { .. } => (None, true),
+                        _ => return Err(region_err("unexpected packed reader")),
+                    };
+                    return super::f16::direct_x::read(
+                        gpu,
+                        kernels,
+                        r,
+                        work_,
+                        self.params,
+                        o.max_rows,
+                        &o.cost,
+                        label,
+                        eps,
+                        read,
+                        second,
+                        write,
+                        attn,
+                        false,
+                    );
+                }
                 if next_up
                     && let Some(Step::MoePost { moe, .. }) =
                         i.checked_sub(1).and_then(|j| self.steps.get(j))
@@ -2183,6 +2261,30 @@ impl Prefill {
                     )
             };
             let ff_read = |gpu: &mut Gpu, kernels: &mut Kernels, read: u32, label: &str| {
+                if direct {
+                    let write = match i.checked_sub(1).and_then(|j| self.steps.get(j)) {
+                        Some(Step::Gdp { write, .. } | Step::Attn { write, .. }) => {
+                            Some((*write, false))
+                        }
+                        _ => None,
+                    };
+                    return super::f16::direct_x::read(
+                        gpu,
+                        kernels,
+                        r,
+                        work_,
+                        self.params,
+                        o.max_rows,
+                        &o.cost,
+                        label,
+                        eps,
+                        read,
+                        None,
+                        write,
+                        false,
+                        false,
+                    );
+                }
                 if fuse_stream
                     && let Some(Step::Gdp { write, .. } | Step::Attn { write, .. }) =
                         i.checked_sub(1).and_then(|j| self.steps.get(j))
@@ -2264,7 +2366,8 @@ impl Prefill {
                     let mb = self.moe[*moe];
                     let ms = &model.moe;
                     // The router uses z, not read. No stream changes until the mixer.
-                    if paired_at(i)
+                    if !direct
+                        && paired_at(i)
                         && let Some(Step::Gdp { read, .. } | Step::Attn { read, .. }) =
                             self.steps.get(i + 1)
                     {
@@ -2383,7 +2486,7 @@ impl Prefill {
                     let up_x = if self.pair.is_some() {
                         ms.hidden
                             / super::f16::pair::up_tm(
-                                self.opts.pair == Some(super::f16::pair::Choice::H128x),
+                                self.opts.pair.is_some_and(super::f16::pair::Choice::direct),
                             )
                     } else if f16 {
                         ms.hidden.div_ceil(
@@ -2692,6 +2795,29 @@ impl Prefill {
                             ));
                         }
                     }
+                    // The input of projections is dead. Keep GDP norm output
+                    // there so no writer can race an unconsumed raw value.
+                    let packed_post = direct && !eight && (seq_plan.is_some() || o.gdp_split);
+                    if packed_post {
+                        let key = PfKey::GdpPost {
+                            heads: g.heads,
+                            value_dim: g.value_dim,
+                            eps_bits: eps.to_bits(),
+                        };
+                        let Some(Stage::Work(post)) = pieces.last_mut().map(|p| &mut p.stage)
+                        else {
+                            return Err(region_err("missing GDP post"));
+                        };
+                        if !post.label.ends_with(" read-out norm")
+                            || g.value_dim != 64
+                            || g.heads != 24
+                        {
+                            return Err(region_err("invalid GDP post"));
+                        }
+                        post.pipeline =
+                            super::f16::direct_x::post_pipe(gpu, kernels, (key.id(), key.glsl()?))?;
+                        post.pc[12] = r.read.0;
+                    }
                     pieces.extend(self.prod(
                         gpu,
                         kernels,
@@ -2711,6 +2837,9 @@ impl Prefill {
                         (work_, r.update.0, r.update.1),
                         [*write, r.streams.0, r.streams.1, 0, 0],
                     )?);
+                    if packed_post {
+                        super::f16::direct_x::bind(&mut pieces, work_, r.read.0, g.gate_len())?;
+                    }
                     pieces.extend(self.capture_piece(cap_index, rows));
                     cap_index += 1;
                 }
@@ -2785,7 +2914,16 @@ impl Prefill {
                         plan: RowPlan::WIDE,
                     };
                     if selecting {
-                        let pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Prep))?;
+                        let prep = akey(PfAttnKernel::Prep);
+                        let pipe = if direct {
+                            super::f16::direct_x::post_pipe(
+                                gpu,
+                                kernels,
+                                (prep.id(), prep.glsl()?),
+                            )?
+                        } else {
+                            build_attn(gpu, kernels, &prep)?
+                        };
                         pieces.push(units_piece(
                             work(
                                 format!("{label} indexer norm"),
@@ -2835,6 +2973,9 @@ impl Prefill {
                             (self.awb, aw.qi, ash.idx_heads * ash.idx_dim),
                             [0; 5],
                         )?);
+                        if direct {
+                            super::f16::direct_x::bind(&mut pieces, self.awb, aw.xq, d)?;
+                        }
                     }
                     let pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Post))?;
                     pieces.push(units_piece(
@@ -2874,6 +3015,15 @@ impl Prefill {
                         }),
                     )?;
                     let sum_pipe = build_attn(gpu, kernels, &akey(PfAttnKernel::Sum))?;
+                    let packed_divide = if direct && let Some((key, _, _)) = &self.union {
+                        Some(super::f16::direct_x::post_pipe(
+                            gpu,
+                            kernels,
+                            key.norm_glsl()?,
+                        )?)
+                    } else {
+                        None
+                    };
                     let union_pipes = match &self.union {
                         Some((key, _, products)) => {
                             Some(super::f16::attn::pipelines(gpu, kernels, key, products)?)
@@ -2993,6 +3143,17 @@ impl Prefill {
                                     &label,
                                     super::f16::attn::Part::All,
                                 )?);
+                                if let Some(pipe) = packed_divide {
+                                    let Some(Stage::Work(divide)) =
+                                        pieces.last_mut().map(|p| &mut p.stage)
+                                    else {
+                                        return Err(region_err("missing divide"));
+                                    };
+                                    if !divide.label.contains(" divide ") {
+                                        return Err(region_err("invalid divide"));
+                                    }
+                                    divide.pipeline = pipe;
+                                }
                                 sub += n;
                             }
                             q0 += nq;
@@ -3047,6 +3208,14 @@ impl Prefill {
                         (work_, r.update.0, r.update.1),
                         [*write, r.streams.0, r.streams.1, 0, 0],
                     )?);
+                    if packed_divide.is_some() {
+                        super::f16::direct_x::bind(
+                            &mut pieces,
+                            self.awb,
+                            aw.mixed,
+                            ash.heads * ash.head_dim,
+                        )?;
+                    }
                     for run in &new_runs[*index] {
                         pieces.push(copy_piece(
                             Stage::Copy {
@@ -3204,7 +3373,7 @@ impl Prefill {
                         };
                         Some((up, down, dk.tm))
                     };
-                    let direct = self.opts.pair == Some(super::f16::pair::Choice::H128x);
+                    let direct = self.opts.pair.is_some_and(super::f16::pair::Choice::direct);
                     let (up, down, up_x, down_x, spu) = match f32_pipes {
                         None => {
                             let v = super::f16::expert_choice(
@@ -3214,13 +3383,16 @@ impl Prefill {
                             );
                             let (u, d) = if let Some(packed) = self.pair {
                                 super::f16::ensure_deterministic(gpu, kernels)?;
-                                if generation.is_standard() {
+                                let vector = o.pair == Some(super::f16::pair::Choice::H128v);
+                                if generation.is_standard() && vector {
+                                    super::f16::pair::vector::products(gpu, kernels, es)?
+                                } else if generation.is_standard() {
                                     super::f16::pair::products_variant(
                                         gpu, kernels, es, packed, direct,
                                     )?
                                 } else {
                                     super::f16::record::pair_pipelines(
-                                        gpu, kernels, es, packed, direct,
+                                        gpu, kernels, es, packed, direct, vector,
                                     )?
                                 }
                             } else if !generation.is_standard() {
@@ -3283,7 +3455,21 @@ impl Prefill {
                     let mut ups = Vec::new();
                     let mut actives = Vec::new();
                     let mut downs = Vec::new();
-                    for k in 0..rt.parts {
+                    // Preserve the full scan, offsets, part size and costs. Only
+                    // suppress work whose indirect Y count is provably zero.
+                    let parts = if matches!(
+                        o.pair,
+                        Some(super::f16::pair::Choice::H128r | super::f16::pair::Choice::H128v)
+                    ) && rows < o.max_rows
+                    {
+                        rt.parts.min(
+                            super::f16::pair::live_tiles(rows, ms.experts, ms.top_k, o.expert.tn)
+                                .div_ceil(part_tiles),
+                        )
+                    } else {
+                        rt.parts
+                    };
+                    for k in 0..parts {
                         let mut pc = [0u32; PC_WORDS];
                         pc[2] = (seg.offset / 4) as u32;
                         pc[3] = es.record_words();
@@ -3490,17 +3676,36 @@ impl Prefill {
                             ),
                             Live::Rows,
                         ));
-                        pieces.push(self.read_piece(
-                            gpu,
-                            kernels,
-                            ms.latent,
-                            1,
-                            ms.eps,
-                            (r.latent, ms.latent),
-                            r.latent_normed,
-                            mb.latent,
-                            &format!("{label} latent norm"),
-                        )?);
+                        if self.direct_x() {
+                            pieces.push(super::f16::direct_x::read(
+                                gpu,
+                                kernels,
+                                r,
+                                work_,
+                                self.params,
+                                o.max_rows,
+                                &o.cost,
+                                &format!("{label} latent norm"),
+                                ms.eps,
+                                mb.latent,
+                                None,
+                                None,
+                                false,
+                                true,
+                            )?);
+                        } else {
+                            pieces.push(self.read_piece(
+                                gpu,
+                                kernels,
+                                ms.latent,
+                                1,
+                                ms.eps,
+                                (r.latent, ms.latent),
+                                r.latent_normed,
+                                mb.latent,
+                                &format!("{label} latent norm"),
+                            )?);
+                        }
                     }
                     pieces.extend(self.prod(
                         gpu,
