@@ -1261,6 +1261,7 @@ pub fn exact_reuse(loaded: &Loaded) -> moe_engine::ExactReuse {
             .filter_map(special)
             .collect(),
         grid: 4096,
+        slack: 8,
     }
 }
 

@@ -560,6 +560,7 @@ fn exact_reuse_gives_the_tokens_of_a_fresh_read() {
             native: false,
             parts: tiny.tokenizer.special_id("[INST]").into_iter().collect(),
             grid: 4096,
+            slack: 0,
         }),
         ..EngineConfig::default()
     };

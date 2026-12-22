@@ -257,6 +257,7 @@ fn the_engine_answers_like_after_a_cold_read() {
                     native: true,
                     parts: vec![3],
                     grid: 512,
+                    slack: 0,
                 }),
                 ..EngineConfig::default()
             },

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -992,7 +992,8 @@ fn held_bytes<B: Backend>(core: &Core<B>) -> u64 {
         .sum()
 }
 
-/// Closes idle conversations, least valuable first ([`keep_value`]), until at most `keep` are
+/// Closes idle conversations, least valuable first ([`keep_value`]; with exact reuse the one
+/// that was used longest ago), until at most `keep` are
 /// left and, with `max_bytes` > 0, they hold at most `max_bytes` (as far as the backend can
 /// tell, [`Backend::state_size`]). Called only when a conversation becomes idle; nothing is
 /// closed for being idle, and a conversation that is read or written is never closed. With
@@ -1022,13 +1023,16 @@ fn evict_to<B: Backend>(
         if !over_count {
             core.counters.byte_evictions += 1;
         }
+        let exact = core.exact;
         let Some(victim) = core
             .convs
             .iter()
             .filter(|(_, rec)| !rec.busy && !(spare_last && rec.last_used == clock))
             .min_by(|(a_id, a), (b_id, b)| {
-                keep_value(a, clock)
-                    .total_cmp(&keep_value(b, clock))
+                // Few places, one per chat: the last chats stay, however short they are.
+                let value = |rec| if exact { 0.0 } else { keep_value(rec, clock) };
+                value(a)
+                    .total_cmp(&value(b))
                     .then(a.last_used.cmp(&b.last_used))
                     .then(a_id.cmp(b_id))
             })
@@ -2350,7 +2354,19 @@ pub(crate) fn run<B: Backend>(
     worker.publish();
     'serve: loop {
         if worker.idle() {
+            // A request that follows at once finds nothing begun.
+            let early = match worker.to_settle {
+                Some(_) => match rx.recv_timeout(worker.config.settle_after) {
+                    Ok(command) => Some(Some(command)),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => Some(None),
+                },
+                None => None,
+            };
             let command = loop {
+                if let Some(command) = early {
+                    break command;
+                }
                 if !worker.settle_step() {
                     break rx.recv().ok();
                 }

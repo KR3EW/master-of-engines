@@ -130,6 +130,10 @@ pub struct EngineConfig {
     /// The same while a prompt with more than [`LONG_PROMPT`] tokens is read, which would
     /// otherwise slow everybody down for seconds.
     pub read_pause_long: Duration,
+    /// How long no request must have come before a finished answer is read again as a prompt
+    /// ([`EngineConfig::exact_reuse`]). A request that comes sooner reads the answer itself,
+    /// together with what is new, in one piece instead of two.
+    pub settle_after: Duration,
     /// Prompt tokens read per chunk; `0` (the default): the backend's preference
     /// ([`moe_core::Backend::prefill_chunk`]), else 64. A prompt is read in steps
     /// ([`moe_core::Backend::prefill_step`]); between two steps the engine runs a writing pass of
@@ -192,6 +196,7 @@ impl Default for EngineConfig {
             serial_prompts: false,
             read_pause: Duration::ZERO,
             read_pause_long: Duration::ZERO,
+            settle_after: Duration::ZERO,
             prefill_chunk: 0,
             max_active: 4,
             max_held: 4,
