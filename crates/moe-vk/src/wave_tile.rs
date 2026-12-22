@@ -171,10 +171,8 @@ mod tests {
                     let glsl = k.glsl()?;
                     let found = crate::requires::scan_glsl(&glsl);
                     assert!(found.within(variant.requires()), "{found:?}");
-                    if rows <= 3 {
-                        if let Some(kernels) = &mut kernels {
-                            kernels.compiler.spirv(&glsl)?;
-                        }
+                    if let Some(kernels) = &mut kernels {
+                        kernels.compiler.spirv(&glsl)?;
                     }
                 }
             }

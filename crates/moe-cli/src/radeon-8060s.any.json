@@ -4,25 +4,25 @@
       "1": "mirror-bfe@w32",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile4-bfe@w32"
+      "8": "wave2"
     },
     "i5-e4m4/c3072/m4096": {
       "1": "std",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile4-bfe@w32"
+      "8": "wave2"
     },
     "i5-e4m4/c4096/m3072": {
       "1": "std",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile4-bfe@w32"
+      "8": "wave2"
     },
     "i5-e4m4/c768/m3072": {
       "1": "mirror-bfe",
       "2": "wave2",
       "4": "wave4",
-      "8": "tile2"
+      "8": "wave2"
     },
     "i5-e4m4/c768/m3072/compact-write": {
       "1": "std",
@@ -34,34 +34,35 @@
       "1": "tile4-bfe",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile2-bfe"
+      "8": "wave2"
     },
     "i5-e4m4/c3072/m768": {
       "1": "tile2-bfe",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile4-bfe@w32"
+      "8": "wave2"
     },
     "i8-e4m4/c3072/m512": {
       "1": "std",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile4-bfe@w32"
+      "8": "wave2"
     },
     "i5-e4m4/c3072/m12288": {
       "1": "tile2-bfe@w32",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile4-bfe@w32"
+      "8": "wave2"
     },
     "i6-e4m4/c4096/m3072": {
       "1": "std",
       "2": "wave2",
       "4": "wave2",
-      "8": "tile4-bfe@w32"
+      "8": "wave2"
     }
   },
   "fast": {
-    "gdp_input": "tile-any"
+    "gdp_input": "tile-any",
+    "dattn_tile": "wave"
   }
 }

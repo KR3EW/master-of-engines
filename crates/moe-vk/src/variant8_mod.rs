@@ -65,6 +65,8 @@ pub struct FastChoice {
     pub dattn_block: bool,
     /// Use the four-output input-projection tile.
     pub dattn_tile: bool,
+    /// ... as wave tiles at two and more rows.
+    pub dattn_tile_wave: bool,
     /// The three choices above at eight rows too.
     pub dattn_wide: bool,
     /// Whole logit rows of four and eight rows with kept activations.
@@ -113,7 +115,10 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("attn_gather", gather),
         ("dattn_direct", vec!["std".into(), "auto".into()]),
         ("dattn_block", vec!["std".into(), "block".into()]),
-        ("dattn_tile", vec!["std".into(), "tile".into()]),
+        (
+            "dattn_tile",
+            vec!["std".into(), "tile".into(), "wave".into()],
+        ),
         ("head_rows", vec!["std".into(), "keep".into()]),
         (
             "dattn_wide",
@@ -143,7 +148,10 @@ impl FastChoice {
             match (k.as_str(), v.as_str()) {
                 ("dattn_direct", n) => c.dattn_direct = n == "auto",
                 ("dattn_block", n) => c.dattn_block = n == "block",
-                ("dattn_tile", n) => c.dattn_tile = n == "tile",
+                ("dattn_tile", n) => {
+                    c.dattn_tile = n != "std";
+                    c.dattn_tile_wave = n == "wave";
+                }
                 ("head_rows", n) => c.head_keep = n == "keep",
                 ("dattn_wide", n) => {
                     c.dattn_wide = n != "std";
@@ -193,6 +201,7 @@ impl FastChoice {
             (self.dattn_direct, "dattn_direct", "auto"),
             (self.dattn_block, "dattn_block", "block"),
             (self.dattn_tile, "dattn_tile", "tile"),
+            (self.dattn_tile_wave, "dattn_tile", "wave"),
             (self.head_keep, "head_rows", "keep"),
             (self.router_free, "router_next", "free"),
             (self.host_lean, "host_read", "lean"),
