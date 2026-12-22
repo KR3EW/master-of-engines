@@ -363,6 +363,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
         ("t64+dg2-live-mix", 2),
         ("t64+dg2-live-mix-r3", 2),
         ("t64+dg2-live-mix-weave", 2),
+        ("t64+dg2-live-mix-weave-r3", 2),
         ("t64+dg4", 4),
         ("t64+dg8", 8),
     ] {
@@ -378,7 +379,7 @@ pub fn expert_catalogue() -> Vec<(&'static str, ExpertKernel)> {
                 live_rows: name.starts_with("t64+dg2-live"),
                 live_three: name.ends_with("-r3"),
                 wide_mix: name.starts_with("t64+dg2-live-mix"),
-                weave: name.ends_with("-weave"),
+                weave: name.contains("-weave"),
             },
         ));
     }

@@ -23,6 +23,9 @@ pub struct Kernels {
     /// the kernel it replaces ([`crate::variant8`]); the default keeps the
     /// standard kernels.
     pub fast: crate::variant8::FastChoice,
+    /// Leave out the copy of every sublayer output, which only a trace reads
+    /// (set per recorded pass).
+    pub skip_update: bool,
     ids: HashMap<KernelKey, PipelineId>,
 }
 
@@ -33,6 +36,7 @@ impl Kernels {
             compiler: Compiler::new(cache_dir),
             plain_trunk: false,
             fast: crate::variant8::FastChoice::default(),
+            skip_update: false,
             ids: HashMap::new(),
         }
     }

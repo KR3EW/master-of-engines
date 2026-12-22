@@ -58,6 +58,17 @@ commands and their order do not change. `startup.write_plans` in the memory plan
 lists the submissions for each count of rows and whether they are folded. A later pass
 above half that limit returns to the unfolded plan.
 
+Two-row passes run in the order `chains` (`write.fast.decode_order`): the mixer and the
+routed experts of a block run side by side. The preset also has the kernels for three rows
+and the faster products that come with them, at depth one. A profile of its own may
+change these settings; the output bits are the same with each:
+
+- Without `decode_order` two-row passes keep the plain order.
+- `write` as in `radeon-8060s.write.json` has neither the order nor the kernels of
+  `radeon-8060s.rows3.json`. Take all entries of that file or none.
+- `"draft": 2` proposes two draft rows; `"one_or_two": true` with it chooses between one
+  and two in every pass, from the confidence of the draft head and the measured times.
+
 ## The kernel cache
 
 `moe` contains the [list](../crates/moe-cli/src/radeon-8060s.keys) of the SPIR-V modules

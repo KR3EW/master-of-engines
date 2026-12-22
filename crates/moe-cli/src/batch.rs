@@ -296,7 +296,7 @@ fn runs_of(path: &PathBuf, profile: Option<&crate::profile::Profile>) -> Result<
                 return Err("incompatible profile run".into());
             }
             if run.get("draft").is_none() {
-                run["draft"] = json!(p.draft.to_string());
+                run["draft"] = json!(p.policy());
             }
             if run.get("draft_shortlist").is_none() {
                 run["draft_shortlist"] = json!(true);

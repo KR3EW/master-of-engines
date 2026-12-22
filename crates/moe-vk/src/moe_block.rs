@@ -640,7 +640,7 @@ impl MoeSublayer {
         }));
         stages.extend(self.output_stages(gpu, kernels, ctx, r, counts)?);
         if crate::choice_expert::pair::enabled(variant, es, ctx.stage, self.skip_zero) {
-            crate::choice_expert::pair::schedule(&mut stages, r);
+            crate::choice_expert::pair::schedule(&mut stages, r, ctx.stage);
         }
         Ok(stages)
     }
@@ -683,7 +683,7 @@ impl MoeSublayer {
                 strict: ctx.strict,
                 streams: s.streams,
                 d: s.d,
-                store_update: self.store_update,
+                store_update: self.store_update && !kernels.skip_update,
             });
             let pipe = pipeline(gpu, kernels, &key)?;
             let mut pc = [0u32; PC_WORDS];
@@ -752,7 +752,7 @@ impl MoeSublayer {
                 epilogue: Epilogue::WriteAdd {
                     streams: s.streams,
                     d: s.d,
-                    store_update: self.store_update,
+                    store_update: self.store_update && !kernels.skip_update,
                 },
                 epi_pc: [self.write_base, r.streams.0, r.streams.1],
                 epi_pc2: [r.shared.0, r.shared.1],

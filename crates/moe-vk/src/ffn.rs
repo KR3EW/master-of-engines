@@ -172,7 +172,7 @@ impl DenseFfn {
                 epilogue: Epilogue::Write {
                     streams: self.streams,
                     d: self.d,
-                    store_update: self.store_update,
+                    store_update: self.store_update && !kernels.skip_update,
                 },
                 epi_pc: [self.write_base, layout.streams_base, layout.streams_stride],
                 epi_pc2: [0; 2],

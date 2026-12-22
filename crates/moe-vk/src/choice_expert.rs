@@ -354,7 +354,7 @@ pub fn expert_sources(
     if pair::enabled(k, shape, stage, skip) {
         return Ok(ExpertSources {
             up,
-            down: ExpertSource::Variant(pair::joined(shape)?),
+            down: ExpertSource::Variant(pair::joined(shape, stage)?),
             stats: Some(pair::stats(shape)?),
         });
     }

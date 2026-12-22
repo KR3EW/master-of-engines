@@ -749,6 +749,8 @@ fn tile_tag(v: DenseVariant, rows: u32) -> String {
 
 #[path = "compact_up.rs"]
 pub mod compact_up;
+#[path = "narrow_out.rs"]
+pub mod narrow_out;
 
 /// Product with epilogue in a tile variant: 64 lanes per matrix row (the
 /// lane split and tree of [`RowPlan::WIDE`]), `G` matrix rows per workgroup,

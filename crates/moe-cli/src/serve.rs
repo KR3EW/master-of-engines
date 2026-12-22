@@ -110,7 +110,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let draft_text = args
         .draft
         .clone()
-        .or_else(|| backend.profile.as_ref().map(|p| p.draft.to_string()))
+        .or_else(|| backend.profile.as_ref().map(|p| p.policy()))
         .or_else(|| std::env::var("MOE_DRAFT").ok())
         .unwrap_or_else(|| "gate".into());
     let draft = model::parse_draft(&draft_text).map_err(|error| {

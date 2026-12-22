@@ -68,6 +68,14 @@ pub enum Stage {
         /// Byte offset of the counts.
         args_offset: u64,
     },
+    /// The units of `work` from `first` on, up to `work.max_units`: a part of
+    /// a stage whose other units run elsewhere in the pass.
+    Piece {
+        /// The kernel; its count source counts the units of the whole stage.
+        work: Work,
+        /// First unit.
+        first: u32,
+    },
     /// Copies a byte range on the device (trace snapshots of work regions).
     Copy {
         /// Source buffer.
@@ -211,8 +219,12 @@ pub fn plan(stages: &[Stage], budget_s: f64, seconds_per_dispatch: f64) -> Resul
                 });
                 cur_est += est;
             }
-            Stage::Work(w) => {
-                if w.max_units == 0 {
+            Stage::Work(w) | Stage::Piece { work: w, .. } => {
+                let start = match stage {
+                    Stage::Piece { first, .. } => *first,
+                    _ => 0,
+                };
+                if w.max_units <= start {
                     continue;
                 }
                 let room = budget_s - seconds_per_dispatch;
@@ -230,7 +242,7 @@ pub fn plan(stages: &[Stage], budget_s: f64, seconds_per_dispatch: f64) -> Resul
                 };
                 // The guaranteed minimum of maxComputeWorkGroupCount.
                 let cap_units = cap_units.min(MAX_UNITS_PER_DISPATCH);
-                let mut first = 0u32;
+                let mut first = start;
                 while first < w.max_units {
                     let cap = cap_units.min(w.max_units - first);
                     let est = f64::from(cap) * w.seconds_per_unit + seconds_per_dispatch;
@@ -243,7 +255,7 @@ pub fn plan(stages: &[Stage], budget_s: f64, seconds_per_dispatch: f64) -> Resul
                     // one queue are ordered, but their memory effects are
                     // not visible to each other without one.
                     if w.barrier_before
-                        && first == 0
+                        && first == start
                         && !(cur.is_empty() && out.submissions.is_empty())
                     {
                         cur.push(Planned::Barrier);
@@ -382,7 +394,10 @@ impl Program {
                 .iter()
                 .cloned()
                 .map(|mut s| {
-                    if let Stage::Work(w) | Stage::Indirect { work: w, .. } = &mut s {
+                    if let Stage::Work(w)
+                    | Stage::Indirect { work: w, .. }
+                    | Stage::Piece { work: w, .. } = &mut s
+                    {
                         w.barrier_before = true;
                     }
                     s
@@ -473,7 +488,7 @@ impl Program {
                     }
                     Planned::Dispatch { stage, slot } => {
                         let (w, grid) = match &stages[*stage] {
-                            Stage::Work(w) => (
+                            Stage::Work(w) | Stage::Piece { work: w, .. } => (
                                 w,
                                 GridSrc::Indirect {
                                     buffer: ctl,
@@ -510,7 +525,9 @@ impl Program {
         }
         let mut capacity = Vec::new();
         for s in stages {
-            if let Stage::Work(w) | Stage::Indirect { work: w, .. } = s {
+            if let Stage::Work(w) | Stage::Indirect { work: w, .. } | Stage::Piece { work: w, .. } =
+                s
+            {
                 if capacity.len() <= w.count_source {
                     capacity.resize(w.count_source + 1, 0);
                 }

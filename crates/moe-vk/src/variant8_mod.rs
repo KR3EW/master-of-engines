@@ -28,6 +28,8 @@ pub const GATHER_GROUPS: [u32; 5] = [64, 32, 16, 8, 4];
 /// The kernels chosen by name; the default is the standard kernel of each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct FastChoice {
+    /// Independent stages of a two-row pass side by side.
+    pub decode_order: crate::decode_order::DecodeOrder,
     /// Issue the independent shortcut and GDP products together.
     pub gdp_joined: bool,
     /// Register-resident state for the small row stages.
@@ -38,6 +40,10 @@ pub struct FastChoice {
     pub draft_panel: u32,
     /// Router with the grouping by all lanes.
     pub router_group: bool,
+    /// No copy of the sublayer outputs outside traces.
+    pub no_update: bool,
+    /// No barrier between a router and the mixer behind it ([`crate::router_free`]).
+    pub router_free: bool,
     /// Attention kernel with the key read once per lane.
     pub attn_kloop: bool,
     /// Records per workgroup of the wide gather (`0`: the standard gather).
@@ -55,6 +61,12 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
     let mut gather = vec!["std".to_string()];
     gather.extend(GATHER_GROUPS.iter().map(|g| format!("wide{g}")));
     vec![
+        (
+            "decode_order",
+            crate::decode_order::DecodeOrder::NAMES
+                .map(str::to_string)
+                .to_vec(),
+        ),
         ("gdp_input", vec!["std".into(), "joined".into()]),
         ("gdp_state", vec!["std".into(), "quad".into()]),
         (
@@ -65,6 +77,8 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ),
         ("draft_rows", vec!["std".into(), "one".into()]),
         ("router", vec!["std".into(), "group".into()]),
+        ("router_next", vec!["std".into(), "free".into()]),
+        ("update_copy", vec!["std".into(), "none".into()]),
         ("attn_chunk", vec!["std".into(), "kloop".into()]),
         ("attn_gather", gather),
         ("dattn_direct", vec!["std".into(), "auto".into()]),
@@ -95,6 +109,9 @@ impl FastChoice {
                 ("dattn_direct", n) => c.dattn_direct = n == "auto",
                 ("dattn_block", n) => c.dattn_block = n == "block",
                 ("dattn_tile", n) => c.dattn_tile = n == "tile",
+                ("decode_order", n) => {
+                    c.decode_order = crate::decode_order::DecodeOrder::from_name(n);
+                }
                 ("gdp_input", n) => c.gdp_joined = n == "joined",
                 ("gdp_state", n) => c.gdp_quad = n == "quad",
                 ("draft_panel", n) if n != "std" => {
@@ -104,6 +121,8 @@ impl FastChoice {
                 }
                 ("draft_rows", n) => c.draft_one = n == "one",
                 ("router", n) => c.router_group = n == "group",
+                ("router_next", n) => c.router_free = n == "free",
+                ("update_copy", n) => c.no_update = n == "none",
                 ("attn_chunk", n) => c.attn_kloop = n == "kloop",
                 ("attn_gather", "std") => c.attn_gather = 0,
                 ("attn_gather", n) => {
@@ -125,10 +144,15 @@ impl FastChoice {
             (self.dattn_direct, "dattn_direct", "auto"),
             (self.dattn_block, "dattn_block", "block"),
             (self.dattn_tile, "dattn_tile", "tile"),
+            (self.router_free, "router_next", "free"),
+            (self.no_update, "update_copy", "none"),
         ] {
             if on {
                 m.insert(k.into(), v.into());
             }
+        }
+        if self.decode_order.any() {
+            m.insert("decode_order".into(), "chains".into());
         }
         if self.gdp_joined {
             m.insert("gdp_input".into(), "joined".into());
@@ -237,6 +261,8 @@ mod tests {
             ("dattn_direct", "auto"),
             ("dattn_block", "block"),
             ("dattn_tile", "tile"),
+            ("router_next", "free"),
+            ("update_copy", "none"),
             ("draft_rows", "one"),
             ("draft_panel", "32768"),
         ] {

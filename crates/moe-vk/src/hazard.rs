@@ -239,6 +239,44 @@ pub enum SameStage {
     /// Parts of one matrix over the segments of its placement (a declared
     /// kernel of [`MATRIX_SEGMENT_KERNELS`]).
     Segments,
+    /// Two stages whose ranges, from their push constants, do not meet
+    /// ([`disjoint_products`]), or parts of the index scores ([`score_parts`]).
+    Disjoint,
+}
+
+/// Two products that only store (gate and latent input of one block) from
+/// the same input: neither writes what the other reads or writes. Input and
+/// output rows, bases and strides are push constants of the kernel.
+fn disjoint_products(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
+    const ROWS: u32 = crate::trunk::MAX_STAGE;
+    const COLS: u32 = 3072;
+    let stores =
+        |n: &str| n.starts_with("trunk-prod/") && n.contains("/c3072/") && n.contains("/store");
+    if !names.iter().all(|n| stores(n)) {
+        return false;
+    }
+    let (p, q) = (&a.2, &b.2);
+    // Same input, same stride of the output rows.
+    if p[4] != q[4] || p[5] != q[5] || p[7] != q[7] || p[7] == 0 {
+        return false;
+    }
+    let apart = |x: u32, n: u32, y: u32, m: u32| x + n <= y || y + m <= x;
+    // Inside one row of the output the two ranges lie side by side.
+    let row = p[6].min(q[6]);
+    let side =
+        apart(p[6], p[1], q[6], q[1]) && p[6] - row + p[1] <= p[7] && q[6] - row + q[1] <= p[7];
+    let input = (p[4], (ROWS - 1) * p[5] + COLS);
+    side && [p, q]
+        .iter()
+        .all(|w| apart(input.0, input.1, w[6], (ROWS - 1) * w[7] + w[1]))
+}
+
+/// Scores of the key buffers and of the pending slots: own positions, and
+/// counters that every part only adds to atomically.
+fn score_parts(a: &DispatchKey, b: &DispatchKey, name: &str) -> bool {
+    name.starts_with("idx-score")
+        && (0..BINDINGS).all(|i| i == SEGMENT_BINDING || a.1[i] == b.1[i])
+        && (3..PC_WORDS).all(|i| a.2[i] == b.2[i])
 }
 
 /// Whether `a` and `b` (same kernel `name`) are parts of one stage.
@@ -250,6 +288,9 @@ pub fn same_stage(a: &DispatchKey, b: &DispatchKey, name: &str) -> Option<SameSt
     let bufs: Vec<usize> = (0..BINDINGS).filter(|i| a.1[*i] != b.1[*i]).collect();
     if bufs.is_empty() && pcs.iter().all(|w| *w == UNIT_OFFSET_WORD) {
         return Some(SameStage::Pieces);
+    }
+    if score_parts(a, b, name) {
+        return Some(SameStage::Disjoint);
     }
     let declared = MATRIX_SEGMENT_KERNELS
         .iter()
@@ -367,7 +408,9 @@ impl Checker {
             }
         };
         let excuse = |t: &Touch| match (&mine, &t.cmd) {
-            (Some(a), Some(b)) => same_stage(a, b, &name(a.0)),
+            (Some(a), Some(b)) => same_stage(a, b, &name(a.0)).or_else(|| {
+                disjoint_products(a, b, [&name(a.0), &name(b.0)]).then_some(SameStage::Disjoint)
+            }),
             _ => None,
         };
         for (b, lo, hi) in &reads {
@@ -734,5 +777,52 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
             k.command(0, 1, &seg(8, 64, 4096), &acc, &name);
             assert!(!k.found.is_empty(), "{kernel}");
         }
+    }
+
+    /// Gate and latent input of one block: neighbouring ranges of the same
+    /// output rows. Any overlap, with each other or with the input, is no
+    /// excuse.
+    #[test]
+    fn products_into_disjoint_ranges_are_excused() {
+        let names = [
+            "trunk-prod/i8-e4m4/c3072/r2/x/strict/store/mirror",
+            "trunk-prod/i5-e4m4/c3072/r2/x/strict/store/tile2",
+        ];
+        let key = |p: u32, rows: u32, y: u32| -> DispatchKey {
+            let mut pc = [0u32; PC_WORDS];
+            pc[1] = rows;
+            (pc[4], pc[5], pc[6], pc[7]) = (100_000, 3072, y, 1280);
+            (PipelineId(p), [BufferId(7); BINDINGS], pc)
+        };
+        let gate = key(0, 512, 0);
+        assert!(disjoint_products(&gate, &key(1, 768, 512), names));
+        // One row further down, over the edge of the row, into the input.
+        assert!(!disjoint_products(&gate, &key(1, 768, 511), names));
+        assert!(!disjoint_products(&gate, &key(1, 769, 512), names));
+        assert!(!disjoint_products(
+            &key(0, 512, 99_000),
+            &key(1, 768, 99_512),
+            names
+        ));
+        let mut other = key(1, 768, 512);
+        other.2[7] = 1284;
+        assert!(!disjoint_products(&gate, &other, names));
+        assert!(!disjoint_products(
+            &gate,
+            &key(1, 768, 512),
+            [names[0], "trunk-prod/i5-e4m4/c3072/r2/x/strict/write/tile2"]
+        ));
+    }
+
+    #[test]
+    fn scores_of_two_buffers_are_excused() {
+        let mut a: DispatchKey = (PipelineId(0), [BufferId(1); BINDINGS], [0; PC_WORDS]);
+        let mut b = a;
+        a.1[SEGMENT_BINDING] = BufferId(2);
+        (b.2[1], b.2[2]) = (64, 1);
+        assert_eq!(same_stage(&a, &b, "idx-score/x"), Some(SameStage::Disjoint));
+        assert_eq!(same_stage(&a, &b, "idx-hist/x"), None);
+        b.1[4] = BufferId(9);
+        assert_eq!(same_stage(&a, &b, "idx-score/x"), None);
     }
 }

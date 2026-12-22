@@ -601,6 +601,7 @@ impl Prefill {
                 for ((stage, live), est) in p.stages.iter().zip(&p.live).zip(ests) {
                     let mut stage = stage.clone();
                     let label = match &mut stage {
+                        Stage::Piece { work, .. } => work.label.clone(),
                         Stage::Work(w) | Stage::Indirect { work: w, .. } => {
                             w.count_source = 0;
                             w.label.clone()

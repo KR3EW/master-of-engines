@@ -1,35 +1,33 @@
-//! Exact two-row expert kernels for G-slice-128.
+//! Exact two- and three-row expert kernels for G-slice-128.
 use super::{Error, ExpertShape, KernelSrc, Mode, Result};
 use crate::variant2::expert::{down_grouped_glsl, up_t64_glsl};
 fn cut<'a>(s: &'a str, tag: &str) -> Result<(&'a str, &'a str)> {
     s.split_once(tag)
         .ok_or_else(|| Error::Plan(format!("G128 code changed: {tag}")))
 }
-fn live(id: String, glsl: String) -> Result<KernelSrc> {
-    match super::live::specialize(super::ExpertSource::Variant(KernelSrc { id, glsl }), 2)? {
+fn live(id: String, glsl: String, rows: u32) -> Result<KernelSrc> {
+    match super::live::specialize(super::ExpertSource::Variant(KernelSrc { id, glsl }), rows)? {
         super::ExpertSource::Variant(k) => Ok(k),
         _ => unreachable!(),
     }
 }
 /// One workgroup per (item, 128 columns). The existing indirect down grid
 /// cycles through experts first. The up result never leaves shared memory.
-pub(super) fn joined(shape: ExpertShape) -> Result<KernelSrc> {
-    let d = down_grouped_glsl(shape, 2, 2, 128, true, Mode::Full);
-    let id = String::from("expert-pair/128/prefetch/dg2/r2");
-    let up = up_t64_glsl(shape, 2, false, false, Mode::Full);
+pub(super) fn joined(shape: ExpertShape, rows: u32) -> Result<KernelSrc> {
+    let d = down_grouped_glsl(shape, rows, 2, 128, true, Mode::Full);
+    let id = format!("expert-pair/128/prefetch/dg2/r{rows}");
+    let up = up_t64_glsl(shape, rows, false, false, Mode::Full);
     let (prefix, body) = cut(&up.glsl, "void main()")?;
     let mut glsl = prefix
         .replace(&up.id, &id)
         .replace("#define LS 64\n", "#define LS 128\n")
         .replace("float h[]; } H;", "float z[]; } P;");
+    glsl.push_str(&format!(
+        "\n#define S 32\n#define SLICE 128\n#define DG 2\n#define NG 16\n#define SKIP 1\nshared float hs[{}];",
+        rows * 128
+    ));
     glsl.push_str(
         r#"
-#define S 32
-#define SLICE 128
-#define DG 2
-#define NG 16
-#define SKIP 1
-shared float hs[256];
 shared uint sm[4];
 void main(){
  uint lid=gl_LocalInvocationID.x;
@@ -80,7 +78,7 @@ void main(){
             .replace("pc.p[3] + ((slot", "pc.p[6] + ((slot")
             .replace("<= pc.p[5]", "<= pc.p[8]"),
     );
-    live(id, glsl)
+    live(id, glsl, rows)
 }
 /// Count exactly the mask words written by this item instead of rescanning H.
 pub(super) fn stats(shape: ExpertShape) -> Result<KernelSrc> {
@@ -98,7 +96,10 @@ pub(crate) fn enabled(
     stage: u32,
     skip: bool,
 ) -> bool {
-    k.weave && skip && stage == 2 && (s.latent, s.hidden, s.top_k) == (768, 4096, 10)
+    k.weave
+        && skip
+        && (stage == 2 || (stage == 3 && k.live_three))
+        && (s.latent, s.hidden, s.top_k) == (768, 4096, 10)
 }
 /// Keep the down grid, its Z bound and its indirect argument. The fused
 /// kernel instead takes its latent input, stride and mask bounds from up.
@@ -121,7 +122,11 @@ pub(super) fn combine(stages: &mut Vec<crate::seq::Stage>, up_args: u32) -> Resu
 /// regions do not alias. Stats uses only tables and masks; w2 uses hidden
 /// and shared. Every consumer retains its full barrier. Leave dual or
 /// segmented products in the original order.
-pub(crate) fn schedule(stages: &mut [crate::seq::Stage], r: &crate::moe_block::MoeRegions) {
+pub(crate) fn schedule(
+    stages: &mut [crate::seq::Stage],
+    r: &crate::moe_block::MoeRegions,
+    rows: u32,
+) {
     use crate::seq::Stage::{Fill, Indirect, Work};
     let [
         Work(_),
@@ -136,7 +141,7 @@ pub(crate) fn schedule(stages: &mut [crate::seq::Stage], r: &crate::moe_block::M
     else {
         return;
     };
-    let end = |(base, stride): (u32, u32)| u64::from(base) + 2 * u64::from(stride);
+    let end = |(base, stride): (u32, u32)| u64::from(base) + u64::from(rows) * u64::from(stride);
     if !w1.label.contains(" shared w1 ")
         || !w2.label.contains(" shared w2 ")
         || !pair.barrier_before
@@ -186,6 +191,25 @@ mod weave_tests {
                 assert!(b.last().unwrap().contains("M.m[pc.p[5]"));
             } else {
                 assert_eq!(a, b);
+            }
+        }
+        // The three-row choice adds stage three and leaves every other stage alone.
+        let old = expert_variant("t64+dg2-live-mix-r3")?;
+        let three = expert_variant("t64+dg2-live-mix-weave-r3")?;
+        assert_eq!(old.layout(), three.layout());
+        for n in [1, 2, 3, 4, 8] {
+            let src = |k| {
+                super::super::expert_sources(k, shape, n, ExpertPlan::DEFAULT, true, true)?.glsl()
+            };
+            let c = src(three)?;
+            match n {
+                2 => assert_eq!(c, src(opt)?),
+                3 => {
+                    assert_ne!(c, src(old)?);
+                    assert!(c[1].contains("shared float hs[384];") && c[1].contains("run3()"));
+                    assert!(c[1].contains("expert-pair/128/prefetch/dg2/r3/live-3"));
+                }
+                _ => assert_eq!(c, src(old)?),
             }
         }
         Ok(())

@@ -604,9 +604,11 @@ pub fn prod_stages_from(
         epilogue: spec.epilogue,
         variant: crate::kernel_choice::product_variant(wanted, m.format, m.plan),
     };
-    let (pk, pipeline) = if let Some((compact, id, glsl)) =
-        crate::trunkgen::compact_up::select(pk, m.rows, ctx.forms)?
-    {
+    let special = match crate::trunkgen::compact_up::select(pk, m.rows, ctx.forms)? {
+        None => crate::trunkgen::narrow_out::select(pk, m.rows, ctx.forms)?,
+        some => some,
+    };
+    let (pk, pipeline) = if let Some((compact, id, glsl)) = special {
         let words = kernels.compiler.spirv(&glsl)?;
         (compact, gpu.pipeline(&id, &words)?)
     } else {

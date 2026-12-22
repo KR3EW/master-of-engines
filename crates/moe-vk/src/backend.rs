@@ -1602,6 +1602,7 @@ impl VkBackend {
         let eps = desc.norm_eps;
         let w = regions.work;
         let mr = regions.moe();
+        kernels.skip_update = kernels.fast.no_update && !trace;
         let mut counts = CountSources::new();
         let mut stages: Vec<Stage> = Vec::new();
         let mut attn_built = Vec::new();
@@ -1791,7 +1792,7 @@ impl VkBackend {
                                 epilogue: Epilogue::Write {
                                     streams,
                                     d,
-                                    store_update: true,
+                                    store_update: !kernels.skip_update,
                                 },
                                 epi_pc: [a.write_base, w.streams_base, w.streams_stride],
                                 epi_pc2: [0; 2],
@@ -2169,6 +2170,26 @@ impl VkBackend {
                 gpu.destroy_buffer(t);
             }
             return Err(e);
+        }
+        // One owner per block: the two chains take every block they know; the router
+        // rule sees only the blocks left over, because a block of the chains has no
+        // barrier behind its router any more.
+        let order = kernels.fast.decode_order;
+        let mut done = (0, 0, 0);
+        if stage == 2 && !trace && !opts.gpu_timestamps_fine {
+            done = crate::decode_order::apply(order, &mut stages, &mut marks);
+        }
+        let mut routers = 0;
+        if kernels.fast.router_free
+            && let Some(eb) = eb
+        {
+            routers = crate::router_free::release(&mut stages, eb.tables);
+        }
+        if order.any() || kernels.fast.router_free {
+            eprintln!(
+                "pass-order R{stage} chains={}+{} head={} routers={routers}",
+                done.0, done.1, done.2
+            );
         }
         let trace_buf = if trace && trace_words > 0 {
             Some(gpu.create_buffer(u64::from(trace_words) * 4)?)
@@ -3692,7 +3713,12 @@ fn commit_counts(
 fn count_dispatches(stages: &[Stage]) -> usize {
     stages
         .iter()
-        .filter(|s| matches!(s, Stage::Work(_) | Stage::Indirect { .. }))
+        .filter(|s| {
+            matches!(
+                s,
+                Stage::Work(_) | Stage::Indirect { .. } | Stage::Piece { .. }
+            )
+        })
         .count()
 }
 

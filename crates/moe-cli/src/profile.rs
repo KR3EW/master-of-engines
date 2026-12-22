@@ -38,6 +38,9 @@ const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub draft: usize,
+    /// Choose between one and two draft rows in every pass (with `draft` 2).
+    #[serde(default)]
+    pub one_or_two: bool,
     pub chain: bool,
     pub direct: bool,
     /// Fold write passes into the fewest submissions the admission proves.
@@ -59,10 +62,19 @@ struct Prompt {
     pdense_x: bool,
 }
 impl Profile {
+    /// The draft policy of the profile, by its name.
+    pub fn policy(&self) -> String {
+        if self.one_or_two {
+            "1-2".into()
+        } else {
+            self.draft.to_string()
+        }
+    }
     fn parse(text: &str) -> Result<Self, String> {
         let v: Self = serde_json::from_str(text).map_err(|e| format!("device profile: {e}"))?;
         let p = &v.prefill;
         if !(1..=3).contains(&v.draft)
+            || (v.one_or_two && v.draft != 2)
             || !CHUNKS.contains(&p.chunk)
             || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
             || (matches!(p.pair.as_str(), "h128r" | "h128v") && !p.pdense_x)
@@ -73,9 +85,10 @@ impl Profile {
         }
         // The sealed inventory covers the preset and its measured alternatives,
         // not arbitrary kernels from a user-supplied tuning document.
-        let mut allowed = serde_json::from_str::<Self>(include_str!("radeon-8060s.json"))
-            .map_err(|e| e.to_string())?
-            .write;
+        // The choices below start from the two-row settings without them.
+        let mut allowed: serde_json::Value =
+            serde_json::from_str(include_str!("radeon-8060s.write.json"))
+                .map_err(|e| e.to_string())?;
         let fast = &v.write["fast"];
         for opt in ["gdp_state", "gdp_input", "draft_rows", "draft_panel"] {
             if fast.get(opt).is_none() {
@@ -96,6 +109,21 @@ impl Profile {
         }
         if v.write["expert"]["2"] == "t64+dg2-live-mix-r3" {
             allowed["expert"]["2"] = "t64+dg2-live-mix-r3".into();
+        }
+        // The kernels for three rows and what comes with them: all of them or none.
+        if v.write["expert"]["4"] == "t64+dg2-live-mix-weave-r3" {
+            let more: serde_json::Value =
+                serde_json::from_str(include_str!("radeon-8060s.rows3.json"))
+                    .map_err(|e| e.to_string())?;
+            for part in ["expert", "fast", "dense_by_form"] {
+                let into = allowed[part].as_object_mut().ok_or("invalid profile")?;
+                for (key, value) in more[part].as_object().ok_or("invalid profile")? {
+                    into.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if fast.get("decode_order").is_some_and(|o| o == "chains") {
+            allowed["fast"]["decode_order"] = "chains".into();
         }
         if let Some(panel) = fast.get("draft_panel")
             && (panel == "16384" || panel == "32768")
@@ -280,6 +308,37 @@ mod tests {
             sized["write"]["fast"]["draft_panel"] = panel.into();
             assert!(Profile::parse(&sized.to_string()).is_err(), "{panel}");
         }
+        // The preset has the order and the kernels for three rows, at depth one.
+        assert!(!a.one_or_two && a.policy() == "1" && a.write["fast"]["decode_order"] == "chains");
+        assert_eq!(a.write["expert"]["4"], "t64+dg2-live-mix-weave-r3");
+        let more: serde_json::Value =
+            serde_json::from_str(include_str!("radeon-8060s.rows3.json")).unwrap();
+        let mut all = v.clone();
+        all["write"] = serde_json::from_str(include_str!("radeon-8060s.write.json")).unwrap();
+        assert!(Profile::parse(&all.to_string()).is_ok(), "neither");
+        all["draft"] = 2.into();
+        all["one_or_two"] = true.into();
+        all["write"]["fast"]["decode_order"] = "chains".into();
+        assert!(Profile::parse(&all.to_string()).is_ok(), "order alone");
+        for part in ["expert", "fast", "dense_by_form"] {
+            for (key, value) in more[part].as_object().unwrap() {
+                all["write"][part][key] = value.clone();
+            }
+        }
+        assert_eq!(all["write"], v["write"]);
+        let p = Profile::parse(&all.to_string()).unwrap();
+        p.configure(&mut VkOptions::default()).unwrap();
+        assert_eq!(p.policy(), "1-2");
+        for (part, key) in [
+            ("fast", "router_next"),
+            ("dense_by_form", "i5-e4m4/c3072/m768"),
+        ] {
+            let mut partial = all.clone();
+            partial["write"][part].as_object_mut().unwrap().remove(key);
+            assert!(Profile::parse(&partial.to_string()).is_err(), "{key}");
+        }
+        all["draft"] = 1.into();
+        assert!(Profile::parse(&all.to_string()).is_err());
         let mut unplanned = v.clone();
         unplanned["write"]["dense"]["1"] = "tile2".into();
         assert!(Profile::parse(&unplanned.to_string()).is_err());
@@ -307,7 +366,7 @@ mod tests {
     fn defaults_and_context_fallback() {
         let a = parse(&[]).unwrap();
         assert_eq!((a.max_context, a.prefill_chunk), (24576, Some(8192)));
-        for chunk in ["10240", "12288"] {
+        for chunk in ["8192", "10240", "12288"] {
             let a = parse(&["--prefill-chunk", chunk]).unwrap();
             assert_eq!(a.prefill_chunk.unwrap().to_string(), chunk);
         }
