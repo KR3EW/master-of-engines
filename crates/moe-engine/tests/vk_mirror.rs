@@ -300,6 +300,8 @@ fn engine_drafts_on_the_device_equal_those_of_the_reference() {
                 logprobs: None,
                 prediction: Vec::new(),
                 cache_key: None,
+                draft: None,
+                pass_rule: None,
             })
             .unwrap()
             .collect()

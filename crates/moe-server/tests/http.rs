@@ -1842,6 +1842,28 @@ async fn prediction_and_cache_keys_reach_the_engine() {
     }
     assert_eq!(server.post(&user("x")).await.status, 200);
     assert!(server.engine.last_request().unwrap().prediction.is_empty());
+    assert_eq!(server.engine.last_request().unwrap().draft, None);
+    for on in [true, false] {
+        let response = server.post(&with(user("x"), json!({"draft": on}))).await;
+        assert_eq!(response.status, 200, "{}", response.text());
+        assert_eq!(server.engine.last_request().unwrap().draft, Some(on));
+    }
+    let response = server.post(&with(user("x"), json!({"draft": 1}))).await;
+    assert_eq!(response.status, 400, "{}", response.text());
+    let sent = server
+        .post(&with(user("x"), json!({"pass_rule": "count"})))
+        .await;
+    assert_eq!(sent.status, 200, "{}", sent.text());
+    assert_eq!(
+        server.engine.last_request().unwrap().pass_rule.as_deref(),
+        Some("count")
+    );
+    for bad in [json!(0), json!("wide")] {
+        let response = server
+            .post(&with(user("x"), json!({"pass_rule": bad})))
+            .await;
+        assert_eq!(response.status, 400, "{}", response.text());
+    }
     for (bad, param) in [
         (json!({"type": "image", "content": "x"}), "prediction.type"),
         (json!({"type": "content", "content": 5}), "prediction"),

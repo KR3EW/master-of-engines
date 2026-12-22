@@ -5,6 +5,38 @@ use std::time::Duration;
 use moe_draft::Policy;
 use moe_sample::SamplerParams;
 
+/// How the writing conversations share the rows of a pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PassRule {
+    /// By [`EngineConfig::conversations_per_pass`] and [`EngineConfig::draft_conversations`].
+    #[default]
+    Limits,
+    /// By their number, for a device that computes four rows at a time best and eight in less
+    /// time than two times four: up to two all with a draft, three with one draft in turn,
+    /// four without, five without and four per pass in turn, from six on all in one pass.
+    Count,
+}
+
+impl PassRule {
+    /// Name in a request and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            PassRule::Limits => "limits",
+            PassRule::Count => "count",
+        }
+    }
+
+    /// The rule of a name.
+    pub fn from_name(name: &str) -> Option<PassRule> {
+        [PassRule::Limits, PassRule::Count]
+            .into_iter()
+            .find(|rule| rule.name() == name)
+    }
+}
+
+/// Prompts with more tokens than this are long ([`EngineConfig::read_pause_long`]).
+pub const LONG_PROMPT: usize = 2048;
+
 /// Settings of an engine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineConfig {
@@ -61,6 +93,30 @@ pub struct EngineConfig {
     pub cost: crate::cost::CostChoice,
     /// Upper limit of rows in a writing pass.
     pub max_rows_per_pass: usize,
+    /// Rows a pass with drafts may have, in place of the limit of the device's cost profile.
+    pub max_draft_rows: Option<usize>,
+    /// How the writing conversations share the rows of a pass.
+    pub pass_rule: PassRule,
+    /// With [`PassRule::Limits`]: most conversations in one writing pass; with more, they take
+    /// turns.
+    pub conversations_per_pass: usize,
+    /// With [`PassRule::Limits`]: most writing conversations with which drafts are computed;
+    /// with more, every conversation gets one row per pass. A request can ask otherwise
+    /// ([`Request::draft`]).
+    pub draft_conversations: usize,
+    /// Read one prompt at a time, in the order of arrival. For a backend whose fast prompt
+    /// path holds one prompt: a second one would be read on the write path, slower and with
+    /// other rounding. `false`: the prompt with the fewest tokens left goes first.
+    pub serial_prompts: bool,
+    /// How long the writing conversations wait at most while prompts are read, before each of
+    /// them gets its next row. Several submissions of a prompt, and several short prompts,
+    /// then follow each other without a pass between them. A submission is only begun if one
+    /// as long as the last still fits; a single one may take longer. Zero: one submission,
+    /// one pass.
+    pub read_pause: Duration,
+    /// The same while a prompt with more than [`LONG_PROMPT`] tokens is read, which would
+    /// otherwise slow everybody down for seconds.
+    pub read_pause_long: Duration,
     /// Prompt tokens read per chunk; `0` (the default): the backend's preference
     /// ([`moe_core::Backend::prefill_chunk`]), else 64. A prompt is read in steps
     /// ([`moe_core::Backend::prefill_step`]); between two steps the engine runs a writing pass of
@@ -107,6 +163,13 @@ impl Default for EngineConfig {
             mtp_chain_s: None,
             cost: crate::cost::CostChoice::Builtin,
             max_rows_per_pass: 16,
+            max_draft_rows: None,
+            pass_rule: PassRule::Limits,
+            conversations_per_pass: usize::MAX,
+            draft_conversations: usize::MAX,
+            serial_prompts: false,
+            read_pause: Duration::ZERO,
+            read_pause_long: Duration::ZERO,
             prefill_chunk: 0,
             max_active: 4,
             max_held: 4,
@@ -141,6 +204,14 @@ pub struct Request {
     /// conversation last used under the same key is reused first; one under another key is
     /// never taken over, only copied. `None`: placement by the longest common prefix alone.
     pub cache_key: Option<u64>,
+    /// Drafts for this request: `Some(true)` also with more writing conversations than
+    /// [`EngineConfig::draft_conversations`], as far as the rows fit; `Some(false)` never.
+    /// `None`: as the engine is set. The output is the same either way.
+    pub draft: Option<bool>,
+    /// How to share the rows of a pass while this one writes. It counts only if every writing
+    /// request asks for the same; otherwise [`EngineConfig::pass_rule`]. The output is the
+    /// same either way.
+    pub pass_rule: Option<PassRule>,
 }
 
 impl Request {
@@ -155,6 +226,8 @@ impl Request {
             logprobs: None,
             prediction: Vec::new(),
             cache_key: None,
+            draft: None,
+            pass_rule: None,
         }
     }
 }

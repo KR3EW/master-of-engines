@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use moe_engine::toy::ToyBackend;
 use moe_engine::{
-    Engine, EngineConfig, Event, Finish, Policy, Request, SamplerParams, SubmitError, Summary,
+    Engine, EngineConfig, Event, Finish, PassRule, Policy, Request, SamplerParams, SubmitError,
+    Summary,
 };
 
 const VOCAB: usize = 50;
@@ -31,6 +32,8 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         logprobs: None,
         prediction: Vec::new(),
         cache_key: None,
+        draft: None,
+        pass_rule: None,
     }
 }
 
@@ -1678,4 +1681,138 @@ fn the_engine_keeps_the_checkpoints_within_what_the_backend_holds() {
     }
     assert!(most.load(Ordering::Relaxed) <= 6);
     assert!(limited.stats().checkpoints_dropped > 0);
+}
+
+/// Several users: one row each while more write than the draft limit allows, the request can
+/// ask for drafts, prompts are read in the order of arrival, and nobody's tokens change when
+/// others join, leave early or cancel.
+#[test]
+fn users_share_passes_and_keep_their_tokens() {
+    let users: Vec<Request> = (0..8)
+        .map(|i| {
+            request(
+                &prompt(i + 50, 300 - 30 * i as usize),
+                40 + i * 11,
+                SamplerParams::greedy(),
+                7,
+            )
+        })
+        .collect();
+    let settings = EngineConfig {
+        draft: Policy::FixedDepth(1),
+        max_active: 8,
+        max_draft_rows: Some(8),
+        conversations_per_pass: 4,
+        draft_conversations: 1,
+        serial_prompts: true,
+        prefill_chunk: 16,
+        ..EngineConfig::default()
+    };
+    let alone: Vec<Vec<u32>> = users
+        .iter()
+        .map(|r| run(&engine(Policy::Off), r.clone()).0)
+        .collect();
+    for (n, draft, pass_rule, pause) in [
+        (2, None, None, 0),
+        (2, Some(true), None, 5),
+        (4, Some(true), None, 0),
+        (4, None, None, 200),
+        (8, None, None, 0),
+        (3, None, Some(PassRule::Count), 5),
+        (5, None, Some(PassRule::Count), 0),
+        (8, None, Some(PassRule::Count), 200),
+    ] {
+        let settings = EngineConfig {
+            read_pause: Duration::from_millis(pause),
+            read_pause_long: Duration::from_millis(pause / 2),
+            ..settings.clone()
+        };
+        let shared = Engine::start(ToyBackend::new(VOCAB, 3), settings).unwrap();
+        let gone = shared
+            // Long enough not to end by itself on a busy machine.
+            .generate(request(
+                &prompt(99, 200),
+                50_000,
+                SamplerParams::greedy(),
+                1,
+            ))
+            .unwrap();
+        let running: Vec<_> = users[..n - 1]
+            .iter()
+            .map(|r| {
+                let r = r.clone();
+                shared
+                    .generate(Request {
+                        draft,
+                        pass_rule,
+                        ..r
+                    })
+                    .unwrap()
+            })
+            .collect();
+        // One user leaves in the middle, another one comes late.
+        while !matches!(gone.recv(), Some(Event::Token { .. })) {}
+        drop(gone);
+        let late = shared
+            .generate(Request {
+                draft,
+                pass_rule,
+                ..users[n - 1].clone()
+            })
+            .unwrap();
+        for (i, generation) in running.into_iter().chain([late]).enumerate() {
+            assert_eq!(generation.collect().unwrap().0, alone[i], "{n} users, {i}");
+        }
+        let stats = shared.stats();
+        assert_eq!((stats.completed, stats.cancelled), (n as u64, 1));
+        let most = stats.passes_by_rows.iter().map(|b| b.rows).max().unwrap();
+        assert!(most <= 8, "{:?}", stats.passes_by_rows);
+    }
+}
+
+/// With a pause allowed, prompts are read in larger pieces between the passes of the others,
+/// who still get tokens meanwhile, and one request alone cannot change how the passes are shared.
+#[test]
+fn reading_goes_on_until_the_writers_have_waited() {
+    let passes_between = |pause: u64| {
+        let engine = Engine::start(
+            ToyBackend::new(VOCAB, 3).with_pass_delay(Duration::from_millis(2)),
+            EngineConfig {
+                draft: Policy::Off,
+                max_active: 8,
+                conversations_per_pass: 4,
+                serial_prompts: true,
+                prefill_chunk: 16,
+                read_pause: Duration::from_millis(pause),
+                read_pause_long: Duration::from_millis(pause),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let writer = engine
+            .generate(request(&prompt(1, 20), 400, SamplerParams::greedy(), 1))
+            .unwrap();
+        while !matches!(writer.recv(), Some(Event::Token { .. })) {}
+        let readers: Vec<_> = (0..5)
+            .map(|i| {
+                let r = request(&prompt(i + 2, 321), 3, SamplerParams::greedy(), 1);
+                let pass_rule = (i == 0).then_some(PassRule::Count);
+                engine.generate(Request { pass_rule, ..r }).unwrap()
+            })
+            .collect();
+        for r in readers {
+            r.collect().unwrap();
+        }
+        let stats = engine.stats();
+        drop(writer);
+        assert!(stats.passes_by_rows.iter().any(|b| b.rows > 1));
+        stats.prefill_interleaved_passes
+    };
+    // A pass after every step of the five prompts, then only after several steps.
+    let every = passes_between(0);
+    assert!(every >= 40, "{every}");
+    let fewer = passes_between(100);
+    assert!(fewer >= 1 && fewer * 2 <= every, "{fewer} of {every}");
+    // Without a limit the five are read in one go.
+    assert_eq!(passes_between(600_000), 0);
 }

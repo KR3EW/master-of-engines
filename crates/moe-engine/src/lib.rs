@@ -45,7 +45,9 @@ pub use engine::{Engine, Generation, SubmitError};
 pub use frequent::{DEFAULT_BUILTIN_TOKENS, builtin_frequent};
 pub use shortlist::DraftShortlist;
 pub use stats::{EngineStats, PassBucket, SourceCounters};
-pub use types::{EngineConfig, Event, Finish, Request, Summary, TokenLogprob};
+pub use types::{
+    EngineConfig, Event, Finish, LONG_PROMPT, PassRule, Request, Summary, TokenLogprob,
+};
 pub use write::{CheckedToken, Choose, ConversationWriter, StepReport, WriteConfig, WriteError};
 
 pub use moe_draft::{ManualClock, Policy, SharedClock};
