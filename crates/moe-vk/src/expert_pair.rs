@@ -80,6 +80,42 @@ void main(){
     );
     live(id, glsl, rows)
 }
+/// The pair for up to eight rows of an expert, four at a time. With rows of
+/// different conversations most experts serve one or two rows; registers for
+/// eight would cost every one of them. A fifth row reads the record again.
+pub(super) fn joined_wide(shape: ExpertShape) -> Result<KernelSrc> {
+    let k = joined(shape, 4)?;
+    let id = format!("{}/x2", k.id);
+    let mut glsl = k.glsl.replace(&k.id, &id);
+    for (from, to, n) in [
+        (
+            "m=T.t[tb+1u],slot=T.t[tb+2u];",
+            "m=min(4u,T.t[tb+1u]-OFF),slot=T.t[tb+2u]+OFF;",
+            4,
+        ),
+        ("T.t[tb + 4u + n]", "T.t[tb + 4u + OFF + n]", 4),
+        (
+            "M.m[mw]=sm[lid];",
+            "M.m[mw]=(OFF==0u?0u:M.m[mw])|sm[lid];",
+            4,
+        ),
+        ("void run4(", "void run4(", 1),
+        ("void main(){\n uint m=", "void main(){\n uint total=", 1),
+        (
+            "ITEM_WORDS+1u];\n if(m==1u)",
+            "ITEM_WORDS+1u];\n for(OFF=0u;OFF<total;OFF+=4u){\n uint m=min(4u,total-OFF);\n if(m==1u)",
+            1,
+        ),
+        (" run4();\n}\n", " run4();\n barrier();\n }\n}\n", 1),
+        ("shared uint sm[4];", "shared uint sm[4];\nuint OFF;", 1),
+    ] {
+        if glsl.matches(from).count() != n {
+            return Err(Error::Plan(format!("expert pair changed: {from}")));
+        }
+        glsl = glsl.replace(from, to);
+    }
+    Ok(KernelSrc { id, glsl })
+}
 /// Count exactly the mask words written by this item instead of rescanning H.
 pub(super) fn stats(shape: ExpertShape) -> Result<KernelSrc> {
     let k = super::StatsKey { shape, skip: true }.src();
@@ -98,7 +134,7 @@ pub(crate) fn enabled(
 ) -> bool {
     k.weave
         && skip
-        && (stage == 2 || (stage == 3 && k.live_three))
+        && (stage == 2 || (stage == 3 && k.live_three) || (stage >= 4 && k.wide_rows))
         && (s.latent, s.hidden, s.top_k) == (768, 4096, 10)
 }
 /// Keep the down grid, its Z bound and its indirect argument. The fused
@@ -210,6 +246,36 @@ mod weave_tests {
                     assert!(c[1].contains("expert-pair/128/prefetch/dg2/r3/live-3"));
                 }
                 _ => assert_eq!(c, src(old)?),
+            }
+        }
+        Ok(())
+    }
+
+    /// Four and eight rows: other stages keep their sources, and every kernel
+    /// translates.
+    #[test]
+    fn wide_sources() -> Result<()> {
+        let mut kernels = crate::kernels::for_test("wide_sources");
+        let shape = ExpertShape {
+            latent: 768,
+            hidden: 4096,
+            top_k: 10,
+        };
+        let three = expert_variant("t64+dg2-live-mix-weave-r3")?;
+        let wide = expert_variant("t64+dg2-live-mix-weave-wide")?;
+        assert_eq!(three.layout(), wide.layout());
+        for n in [1, 2, 3, 4, 8] {
+            let src = |k| {
+                super::super::expert_sources(k, shape, n, ExpertPlan::DEFAULT, true, true)?.glsl()
+            };
+            let (a, b) = (src(three)?, src(wide)?);
+            assert_eq!(a == b, n < 4);
+            if n >= 4 {
+                assert!(b[1].contains("run4()") && !b[1].contains("run5()"));
+                assert_eq!(n == 8, b[1].contains("OFF+=4u"));
+                if let Some(kernels) = &mut kernels {
+                    kernels.compiler.spirv(&b[1])?;
+                }
             }
         }
         Ok(())

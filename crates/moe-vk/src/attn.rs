@@ -967,7 +967,8 @@ pub(crate) fn dense_stages(
         plan,
         strict,
     };
-    let (pipeline, id, rows_per_unit, x_groups) = if let Some(tile) = tile::key(d, m.rows)
+    let (pipeline, id, rows_per_unit, x_groups) = if let Some(tile) =
+        tile::key(d, m.rows, kernels.fast.dattn_wide)
         && m.rows == 4608
         && kernels.fast.dattn_tile
     {
@@ -1247,14 +1248,15 @@ impl AttnOp {
         // bits, see `crate::variant8`).
         let fast = kernels.fast;
 
-        let direct = stage <= 4
+        let wide = fast.dattn_wide;
+        let direct = (stage <= 4 || wide)
             && (1..=2).contains(&nbuf)
             && !l.fp8
             && s == AttnShape::NANO
             && l.page == 256
             && fast.dattn_direct;
         let quad = direct
-            && stage <= 2
+            && (stage <= 2 || fast.dattn_wide_quad)
             && gpu.caps().max_shared_memory_size >= 29696
             && gpu.caps().max_work_group_invocations >= 256
             && gpu.caps().max_work_group_size[0] >= 256;
@@ -1288,7 +1290,7 @@ impl AttnOp {
             let (sid, score) =
                 crate::indexer::stream::source(&AttnLayout { stage, ..l }, strict, false);
             let p_score = pipe(gpu, sid, score)?;
-            let blocked = l.page == 256 && (2..=4).contains(&stage) && fast.dattn_block;
+            let blocked = l.page == 256 && stage >= 2 && (stage <= 4 || wide) && fast.dattn_block;
             let block_pages = if blocked { 4 } else { 1 };
             let grid_rows = if blocked { stage } else { 1 };
             let mut select_pipe = |k| {

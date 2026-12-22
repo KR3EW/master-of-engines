@@ -26,7 +26,6 @@ pub fn select(
         || p.format != WeightFormat::int_e4m4(6)
         || p.plan != plan
         || !p.strict
-        || p.rows > 4
         || !matches!(
             p.epilogue,
             Epilogue::Write {
@@ -82,6 +81,7 @@ mod tests {
 
     #[test]
     fn only_the_mixer_output_changes() -> Result<()> {
+        let mut kernels = crate::kernels::for_test("only_the_mixer_output_changes");
         let p = ProdKey {
             cols: 1536,
             format: WeightFormat::int_e4m4(6),
@@ -102,13 +102,19 @@ mod tests {
         let forms = |n: &str| -> Result<Vec<(String, DenseVariant)>> {
             Ok(vec![(FORM.to_string(), dense_variant(n)?)])
         };
-        for rows in 1..=4 {
+        for rows in [1, 2, 3, 4, 8] {
             for (name, g) in [("tile2-bfe", 2), ("tile4-bfe", 4), ("rowvec-g4-bfe", 4)] {
                 let (key, id, s) = select(ProdKey { rows, ..p }, 3072, &forms(name)?)?.unwrap();
                 assert_eq!(key.rows_per_unit(), g);
                 assert!(id.ends_with("/narrow32") && s.contains(&id));
                 assert!(s.contains("#define LS 32\n") && s.contains("#define NBLK 48\n"));
                 assert!(s.contains("acc[n] = sh[q * R + n]"));
+                if rows == 8 {
+                    assert_eq!(name != "rowvec-g4-bfe", s.contains("acc[g * R + h + n]"));
+                    if let Some(kernels) = &mut kernels {
+                        kernels.compiler.spirv(&s)?;
+                    }
+                }
             }
         }
         let on = forms("tile4-bfe")?;
@@ -116,7 +122,6 @@ mod tests {
         assert!(select(p, 3072, &forms("std")?)?.is_none());
         assert!(select(p, 3072, &forms("tile4")?)?.is_none());
         assert!(select(p, 3071, &on)?.is_none());
-        assert!(select(ProdKey { rows: 8, ..p }, 3072, &on)?.is_none());
         assert!(select(ProdKey { cols: 3072, ..p }, 3072, &on)?.is_none());
         assert!(
             select(

@@ -299,6 +299,23 @@ impl Profile {
         if fast.get("decode_order").is_some_and(|o| o == "chains") {
             allowed["fast"]["decode_order"] = "chains".into();
         }
+        // The kernels and the order for passes of up to eight rows: all of them or none, and
+        // only on top of those for three.
+        if v.write["expert"]["8"] == "t64+dg2-live-mix-weave-wide" {
+            for text in [
+                include_str!("radeon-8060s.rows3.json"),
+                include_str!("radeon-8060s.wide.json"),
+            ] {
+                let more: serde_json::Value =
+                    serde_json::from_str(text).map_err(|e| e.to_string())?;
+                for (part, entries) in more.as_object().ok_or("invalid profile")? {
+                    let into = allowed[part].as_object_mut().ok_or("invalid profile")?;
+                    for (key, value) in entries.as_object().ok_or("invalid profile")? {
+                        into.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
         if let Some(panel) = fast.get("draft_panel")
             && (panel == "16384" || panel == "32768")
         {
@@ -478,8 +495,8 @@ mod tests {
         a.configure(&mut o).unwrap();
         assert_eq!(a.draft, 1);
         assert!(a.chain && a.direct);
-        assert_eq!(a.write["fast"]["gdp_state"], "quad");
-        assert_eq!(a.write["fast"]["gdp_input"], "joined");
+        assert_eq!(a.write["fast"]["gdp_state"], "quad-wide");
+        assert_eq!(a.write["fast"]["gdp_input"], "tile");
         assert_eq!(a.write["fast"]["draft_rows"], "one");
         assert!(
             o.prefill.pair.is_some()
@@ -489,6 +506,32 @@ mod tests {
         );
         let mut v: serde_json::Value =
             serde_json::from_str(include_str!("radeon-8060s.json")).unwrap();
+        // The preset has the kernels for up to eight rows; without them it is the preset with
+        // those for three, which the rest of this test starts from.
+        assert_eq!(a.write["expert"]["8"], "t64+dg2-live-mix-weave-wide");
+        assert_eq!(a.write["fast"]["decode_order"], "wide");
+        let wide: serde_json::Value =
+            serde_json::from_str(include_str!("radeon-8060s.wide.json")).unwrap();
+        for (part, entries) in wide.as_object().unwrap() {
+            for key in entries.as_object().unwrap().keys() {
+                let mut partial = v.clone();
+                partial["write"][part][key] = "std".into();
+                assert!(
+                    Profile::parse(&partial.to_string()).is_err(),
+                    "{part} {key}"
+                );
+            }
+        }
+        v["write"] = serde_json::from_str(include_str!("radeon-8060s.write.json")).unwrap();
+        v["write"]["fast"]["decode_order"] = "chains".into();
+        let rows3: serde_json::Value =
+            serde_json::from_str(include_str!("radeon-8060s.rows3.json")).unwrap();
+        for (part, entries) in rows3.as_object().unwrap() {
+            for (key, value) in entries.as_object().unwrap() {
+                v["write"][part][key] = value.clone();
+            }
+        }
+        let a = Profile::parse(&v.to_string()).unwrap();
         assert!(a.one);
         assert!(a.prefill.pdense_x && o.prefill.pair == Some(Choice::H128v));
         assert!(o.prefill.pdense_wide && o.prefill.pgdp_fold);

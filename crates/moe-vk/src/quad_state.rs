@@ -36,7 +36,7 @@ pub fn check(c: &Capabilities) -> Result<()> {
 
 /// Nano shape, standard state ABI and arithmetic order.
 pub fn kernel(eps: f32, rows: u32) -> Result<KernelSrc> {
-    if !(1..=4).contains(&rows) {
+    if !matches!(rows, 1..=4 | 8) {
         return Err(Error::Plan("quad state: expected one to four rows".into()));
     }
     let id = format!("gdp-quad/r{rows}/e{:08x}", eps.to_bits());
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn register_state_limits() {
         let mut kernels = crate::kernels::for_test("register_state_limits");
-        for r in 1..=4 {
+        for r in [1, 2, 3, 4, 8] {
             let k = kernel(1e-5, r).unwrap();
             assert!(k.glsl.contains(&format!("#define ROWS {r}")));
             assert!(crate::requires::scan_glsl(&k.glsl).within(NEEDS));

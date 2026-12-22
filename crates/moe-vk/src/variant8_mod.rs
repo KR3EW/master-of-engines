@@ -32,8 +32,14 @@ pub struct FastChoice {
     pub decode_order: crate::decode_order::DecodeOrder,
     /// Issue the independent shortcut and GDP products together.
     pub gdp_joined: bool,
+    /// ... at eight rows too.
+    pub gdp_joined_wide: bool,
+    /// ... in tiles that keep the activations ([`crate::variant3::mixer_input`]).
+    pub gdp_tile: bool,
     /// Register-resident state for the small row stages.
     pub gdp_quad: bool,
+    /// ... at eight rows too.
+    pub gdp_quad_wide: bool,
     /// Use one-row draft kernels inside a requested chain.
     pub draft_one: bool,
     /// Packed proposal panel size for a one-row draft chain. Zero keeps the exact list.
@@ -54,6 +60,12 @@ pub struct FastChoice {
     pub dattn_block: bool,
     /// Use the four-output input-projection tile.
     pub dattn_tile: bool,
+    /// The three choices above at eight rows too.
+    pub dattn_wide: bool,
+    /// Whole logit rows of four and eight rows with kept activations.
+    pub head_keep: bool,
+    /// Four heads per workgroup quarter at more than two rows.
+    pub dattn_wide_quad: bool,
 }
 
 /// The names a tuning may give per key.
@@ -67,8 +79,19 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
                 .map(str::to_string)
                 .to_vec(),
         ),
-        ("gdp_input", vec!["std".into(), "joined".into()]),
-        ("gdp_state", vec!["std".into(), "quad".into()]),
+        (
+            "gdp_input",
+            vec![
+                "std".into(),
+                "joined".into(),
+                "joined-wide".into(),
+                "tile".into(),
+            ],
+        ),
+        (
+            "gdp_state",
+            vec!["std".into(), "quad".into(), "quad-wide".into()],
+        ),
         (
             "draft_panel",
             std::iter::once("std".to_string())
@@ -84,6 +107,11 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("dattn_direct", vec!["std".into(), "auto".into()]),
         ("dattn_block", vec!["std".into(), "block".into()]),
         ("dattn_tile", vec!["std".into(), "tile".into()]),
+        ("head_rows", vec!["std".into(), "keep".into()]),
+        (
+            "dattn_wide",
+            vec!["std".into(), "rows".into(), "quad".into()],
+        ),
     ]
 }
 
@@ -109,11 +137,23 @@ impl FastChoice {
                 ("dattn_direct", n) => c.dattn_direct = n == "auto",
                 ("dattn_block", n) => c.dattn_block = n == "block",
                 ("dattn_tile", n) => c.dattn_tile = n == "tile",
+                ("head_rows", n) => c.head_keep = n == "keep",
+                ("dattn_wide", n) => {
+                    c.dattn_wide = n != "std";
+                    c.dattn_wide_quad = n == "quad";
+                }
                 ("decode_order", n) => {
                     c.decode_order = crate::decode_order::DecodeOrder::from_name(n);
                 }
-                ("gdp_input", n) => c.gdp_joined = n == "joined",
-                ("gdp_state", n) => c.gdp_quad = n == "quad",
+                ("gdp_input", n) => {
+                    c.gdp_joined = n != "std";
+                    c.gdp_joined_wide = n == "joined-wide" || n == "tile";
+                    c.gdp_tile = n == "tile";
+                }
+                ("gdp_state", n) => {
+                    c.gdp_quad = n != "std";
+                    c.gdp_quad_wide = n == "quad-wide";
+                }
                 ("draft_panel", n) if n != "std" => {
                     c.draft_panel = n
                         .parse()
@@ -144,6 +184,7 @@ impl FastChoice {
             (self.dattn_direct, "dattn_direct", "auto"),
             (self.dattn_block, "dattn_block", "block"),
             (self.dattn_tile, "dattn_tile", "tile"),
+            (self.head_keep, "head_rows", "keep"),
             (self.router_free, "router_next", "free"),
             (self.no_update, "update_copy", "none"),
         ] {
@@ -151,14 +192,35 @@ impl FastChoice {
                 m.insert(k.into(), v.into());
             }
         }
+        if self.dattn_wide {
+            let n = if self.dattn_wide_quad { "quad" } else { "rows" };
+            m.insert("dattn_wide".into(), n.into());
+        }
         if self.decode_order.any() {
-            m.insert("decode_order".into(), "chains".into());
+            let n = if self.decode_order.wide {
+                "wide"
+            } else {
+                "chains"
+            };
+            m.insert("decode_order".into(), n.into());
         }
         if self.gdp_joined {
-            m.insert("gdp_input".into(), "joined".into());
+            let n = if self.gdp_tile {
+                "tile"
+            } else if self.gdp_joined_wide {
+                "joined-wide"
+            } else {
+                "joined"
+            };
+            m.insert("gdp_input".into(), n.into());
         }
         if self.gdp_quad {
-            m.insert("gdp_state".into(), "quad".into());
+            let n = if self.gdp_quad_wide {
+                "quad-wide"
+            } else {
+                "quad"
+            };
+            m.insert("gdp_state".into(), n.into());
         }
         if self.draft_panel != 0 {
             m.insert("draft_panel".into(), self.draft_panel.to_string());
@@ -186,6 +248,9 @@ impl FastChoice {
     /// memory beyond the standard kernel's.
     pub fn requires(&self) -> Vec<(String, Requires)> {
         let mut out = Vec::new();
+        if self.head_keep {
+            out.push(("wide head `keep`".into(), crate::head::keep::NEEDS));
+        }
         if self.gdp_joined {
             out.push((
                 "fast GDP input `joined`".into(),
@@ -249,6 +314,9 @@ mod tests {
             c,
             FastChoice {
                 gdp_joined: false,
+                gdp_joined_wide: false,
+                gdp_tile: false,
+                gdp_quad_wide: false,
                 gdp_quad: false,
                 router_group: true,
                 attn_kloop: true,

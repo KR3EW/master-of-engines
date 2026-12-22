@@ -50,6 +50,8 @@ mod dlist;
 pub(crate) use dlist::{PANEL_SIZES, panel_bytes};
 #[path = "draft_draw.rs"]
 mod draft_draw;
+#[path = "head_keep.rs"]
+pub mod keep;
 
 /// Lanes per workgroup of the head kernels.
 pub const HEAD_LS: u32 = 64;
@@ -1162,6 +1164,26 @@ impl Head {
             gpu.write_f32(tab, KEY_COUNT as u64, &hi)?;
 
             let strict = spec.strict;
+            let wide = kernels.fast.head_keep && matches!(spec.stage, 4 | 8);
+            let format = spec.exact.format;
+            let (all, all_groups) = if wide {
+                (
+                    keep::kernel(&layout, format, spec.stage, strict)?,
+                    keep::x_groups(),
+                )
+            } else {
+                let k = HeadKernel::Logits {
+                    format,
+                    rows: spec.stage,
+                    list: false,
+                };
+                let src = crate::variant::rig::KernelSrc {
+                    id: k.id(&layout, strict),
+                    glsl: k.glsl(&layout, strict)?,
+                };
+                (src, HEAD_GW)
+            };
+            let p_all = build(gpu, kernels, &all.id, &all.glsl)?;
             let mut pipe = |gpu: &mut Gpu, k: HeadKernel| -> Result<PipelineId> {
                 build(
                     gpu,
@@ -1170,15 +1192,6 @@ impl Head {
                     &k.glsl(&layout, strict)?,
                 )
             };
-            let format = spec.exact.format;
-            let p_all = pipe(
-                gpu,
-                HeadKernel::Logits {
-                    format,
-                    rows: spec.stage,
-                    list: false,
-                },
-            )?;
             let p_list = pipe(
                 gpu,
                 HeadKernel::Logits {
@@ -1236,7 +1249,7 @@ impl Head {
                     pipeline: p_all,
                     buffers: [arena.buffer(*chunk), spec.x, log, log, log],
                     pc,
-                    x_groups: HEAD_GW,
+                    x_groups: all_groups,
                     max_units: n_units,
                     seconds_per_unit: cost.seconds(unit_bytes),
                     weight_bytes_per_unit: unit_bytes,

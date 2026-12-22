@@ -735,14 +735,15 @@ fn tile_tag(v: DenseVariant, rows: u32) -> String {
             w32,
             ..
         } => format!(
-            "/tile-g{}{}{}{}{}{}{}",
+            "/tile-g{}{}{}{}{}{}{}{}",
             v.rows_per_group(rows),
             if shuffle { "-shuffle" } else { "" },
             if rowvec { "-rowvec" } else { "" },
             if fma { "-fma" } else { "" },
             if word { "-word" } else { "" },
             if bfe { "-bfe" } else { "" },
-            if w32 { "-w32" } else { "" }
+            if w32 { "-w32" } else { "" },
+            if halves(v, rows) { "-half4" } else { "" }
         ),
     }
 }
@@ -761,6 +762,60 @@ pub mod narrow_out;
 fn prod_tile_glsl(p: &ProdKey, id: &str) -> Result<String> {
     tile_source(p, id, 64, PROD_TILE_BODY)
 }
+
+/// Whether eight rows of the pass share one read of the codes in two halves
+/// of four: twice the inputs of four rows would cost registers, and with them
+/// waves in flight.
+fn halves(v: DenseVariant, rows: u32) -> bool {
+    rows == 8
+        && matches!(
+            v,
+            DenseVariant::Tile {
+                bfe: true,
+                rowvec: false,
+                fma: false,
+                ..
+            }
+        )
+}
+
+/// The tile text with the block sums of four rows at a time. Every sum keeps
+/// its terms and their order.
+fn halved(body: &str) -> Result<String> {
+    let changed = || Error::Plan("product: the tile text changed".into());
+    let from = "        PREC vec4 t[GR];\n";
+    let to = "#else\n        // tv[";
+    let (head, rest) = body.split_once(from).ok_or_else(changed)?;
+    let (_, tail) = rest.split_once(to).ok_or_else(changed)?;
+    Ok(format!("{head}{HALVES}{to}{tail}"))
+}
+
+const HALVES: &str = r#"        for (uint h = 0u; h < R; h += 4u) {
+            PREC vec4 t[G * 4];
+            for (uint e = 0u; e < G * 4u; e++) t[e] = vec4(0.0);
+            for (uint j = 0u; j < 8u; j++) {
+                vec4 xv[4];
+                for (uint n = 0u; n < 4u; n++) xv[n] = XV.x[xb[h + n] + k * 8u + j];
+                for (uint g = 0u; g < G; g++) {
+                    vec4 v = DEC4(g * BITS, j);
+                    for (uint n = 0u; n < 4u; n++) {
+                        PREC vec4 prod = v * xv[n];
+                        t[g * 4u + n] += prod;
+                    }
+                }
+            }
+            for (uint g = 0u; g < G; g++) {
+                float sc = BLOCK_SCALE(pc.p[2] + min(r0 + g, nrows - 1u) * ROW_WORDS + CODE_WORDS, k);
+                for (uint n = 0u; n < 4u; n++) {
+                    PREC float s01 = t[g * 4u + n].x + t[g * 4u + n].y;
+                    PREC float s23 = t[g * 4u + n].z + t[g * 4u + n].w;
+                    PREC float blocksum = s01 + s23;
+                    PREC float scaled = sc * blocksum;
+                    acc[g * R + h + n] += scaled;
+                }
+            }
+        }
+"#;
 
 fn tile_source(p: &ProdKey, id: &str, lanes: u32, body: &str) -> Result<String> {
     let DenseVariant::Tile {
@@ -834,7 +889,11 @@ fn tile_source(p: &ProdKey, id: &str, lanes: u32, body: &str) -> Result<String> 
         s.push_str(crate::variant3::dense::BFE_DECODER);
     }
     s.push_str(&mathfn::glsl());
-    s.push_str(body);
+    if halves(p.variant, p.rows) {
+        s.push_str(&halved(body)?);
+    } else {
+        s.push_str(body);
+    }
     s.push_str(PROD_EPILOGUE);
     s.push_str("    }\n}\n");
     Ok(s)
