@@ -10,8 +10,11 @@ use crate::engine::{Engine, SubmitError};
 use crate::types::{Event, Finish, Request};
 use crate::worker::Sink;
 
-/// Events the worker may be ahead of the HTTP side before it waits.
-const STREAM_CAPACITY: usize = 256;
+/// Events a request can have besides one per prompt and per answer token.
+const OTHER_EVENTS: usize = 16;
+
+/// Bound of the channel, above any context.
+const MAX_EVENTS: usize = 1 << 24;
 
 /// Largest number of alternatives reported per token.
 const MAX_TOP_LOGPROBS: u32 = 20;
@@ -126,6 +129,14 @@ impl moe_server::Engine for Engine {
             ));
         }
         let sampling = request.sampling;
+        // Room for every event of the request: the worker serves all conversations and must
+        // never wait for one client that does not read. The channel grows as it fills.
+        let capacity = request
+            .prompt
+            .len()
+            .saturating_add(sampling.max_tokens as usize)
+            .saturating_add(OTHER_EVENTS)
+            .min(MAX_EVENTS);
         let engine_request = Request {
             prompt: request.prompt,
             sampler: SamplerParams {
@@ -143,7 +154,7 @@ impl moe_server::Engine for Engine {
             prediction: request.prediction,
             cache_key: request.conversation,
         };
-        let (tx, stream) = EventStream::channel(STREAM_CAPACITY);
+        let (tx, stream) = EventStream::channel(capacity);
         self.submit(engine_request, Box::new(ServerSink(tx)))
             .map_err(|error| match error {
                 SubmitError::Invalid(m) => EngineError::Invalid(m),

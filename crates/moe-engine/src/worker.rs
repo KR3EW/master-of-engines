@@ -1409,7 +1409,7 @@ impl<B: Backend> Worker<B> {
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         self.clock += 1;
-        let mut keep_state = keep_state && !(auditing() && matches!(finish, Finish::Cancelled));
+        let mut keep_state = keep_state;
         {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
