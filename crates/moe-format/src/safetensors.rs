@@ -447,6 +447,7 @@ fn check_coverage(
 /// A memory-mapped safetensors file with a validated header.
 pub struct SafetensorsFile {
     path: PathBuf,
+    file: File,
     map: Mmap,
     data_start: usize,
     header: Header,
@@ -524,6 +525,7 @@ impl SafetensorsFile {
 
         Ok(SafetensorsFile {
             path: path.to_path_buf(),
+            file,
             map,
             data_start,
             header,
@@ -538,6 +540,65 @@ impl SafetensorsFile {
     /// Entire mapped file, including the header, for content verification.
     pub fn file_bytes(&self) -> &[u8] {
         &self.map
+    }
+
+    /// Brings a range of the file into the page cache with plain reads and maps it, so that a
+    /// use of the mapping does not wait for the disk. `buf` is scratch space. Returns the bytes
+    /// read: 0 if the range was in memory.
+    pub(crate) fn fetch(
+        &self,
+        range: std::ops::Range<usize>,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<u64> {
+        if range.is_empty() || self.resident(&range) {
+            return Ok(0);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            buf.resize(range.len(), 0);
+            self.file.read_exact_at(buf, range.start as u64)?;
+        }
+        #[cfg(not(unix))]
+        let _ = buf;
+        // A file system with a cache of its own (ZFS) keeps what was read there; this moves it
+        // to where the mapping finds it. Older kernels do not know the call: then the first use
+        // does it.
+        #[cfg(target_os = "linux")]
+        let _ = self
+            .map
+            .advise_range(memmap2::Advice::PopulateRead, range.start, range.len());
+        Ok(range.len() as u64)
+    }
+
+    /// Whether all pages of a range are in memory. `false` if that cannot be told.
+    #[cfg(target_os = "linux")]
+    fn resident(&self, range: &std::ops::Range<usize>) -> bool {
+        // SAFETY: `sysconf` has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let Some(page) = usize::try_from(page).ok().filter(|p| p.is_power_of_two()) else {
+            return false;
+        };
+        let start = range.start & !(page - 1);
+        let mut pages = vec![0u8; (range.end - start).div_ceil(page)];
+        let Some(bytes) = self.map.get(start..range.end) else {
+            return false;
+        };
+        // SAFETY: the mapping starts at a page, so `bytes` does too and lies inside of it;
+        // `pages` has one entry per page of the range. The call only writes to `pages`.
+        let rc = unsafe {
+            libc::mincore(
+                bytes.as_ptr().cast_mut().cast(),
+                bytes.len(),
+                pages.as_mut_ptr().cast(),
+            )
+        };
+        rc == 0 && pages.iter().all(|p| p & 1 == 1)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn resident(&self, _: &std::ops::Range<usize>) -> bool {
+        false
     }
 
     /// The validated header.

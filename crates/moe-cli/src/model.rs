@@ -553,7 +553,7 @@ fn load_vulkan(
     )
     .map_err(crate::profile::open_error)?;
     let rr = &backend.model().report;
-    plan["startup"] = serde_json::json!({"open_s":start.elapsed().as_secs_f64(),"model_s":rr.seconds,"expert_reorder_s":rr.expert_reorder_seconds,"upload_s":rr.upload_seconds,"pack_s":rr.pack_cache_seconds});
+    plan["startup"] = serde_json::json!({"open_s":start.elapsed().as_secs_f64(),"model_s":rr.seconds,"expert_reorder_s":rr.expert_reorder_seconds,"read_wait_s":rr.read_wait_seconds,"read_bytes":rr.read_bytes,"upload_s":rr.upload_seconds,"pack_s":rr.pack_cache_seconds});
     let mut seconds = 0.;
     let mut rounds = Vec::new();
     if moe_vk::audit::enabled()

@@ -52,6 +52,7 @@ pub mod error;
 pub mod mistral;
 pub mod numeric;
 pub mod params;
+pub mod readahead;
 pub mod safetensors;
 pub mod summary;
 pub mod testing;

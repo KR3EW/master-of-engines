@@ -44,6 +44,9 @@ pub fn open_error(e: moe_vk::Error) -> String {
 /// valuable of those before it. The device has room for one more, the one in use.
 pub const HELD: usize = 2;
 
+/// Most threads of `load_readers`: each takes 16 MiB of memory while it reads.
+const MAX_LOAD_READERS: usize = 32;
+
 /// Name of the built-in profile.
 pub const NAME: &str = "radeon-8060s";
 const PRESET: &str = include_str!("radeon-8060s.json");
@@ -264,6 +267,9 @@ pub struct Profile {
     /// Make the buffers of the prompt path before the memory of the conversations.
     #[serde(default)]
     prefill_first: bool,
+    /// Threads that read the weight files in order ahead of their use; 0: none.
+    #[serde(default)]
+    load_readers: usize,
     prefill: Prompt,
     write: serde_json::Value,
 }
@@ -410,6 +416,7 @@ impl Profile {
         o.device.pipeline_cache_file = None;
         o.patient_rehearsal = self.patient_rehearsal;
         o.prefill_first = self.prefill_first;
+        o.load.readers = self.load_readers.min(MAX_LOAD_READERS);
         o.max_conversations = HELD as u32 + 1;
         // All their pages in one buffer, as large as the memory plan counts them: the write
         // path attends directly to one or two buffers only.
@@ -562,6 +569,25 @@ mod tests {
         v["prefill"]["next"] = false.into();
         assert!(Profile::parse(&v.to_string()).is_err());
     }
+    /// Reading ahead is off unless a profile asks for it, and never takes more than its limit.
+    #[test]
+    fn readers_of_the_weight_files_are_asked_for() {
+        let readers = |n: Option<u64>| {
+            let mut v: Value = serde_json::from_str(PRESET).unwrap();
+            match n {
+                Some(n) => v["load_readers"] = n.into(),
+                None => drop(v.as_object_mut().unwrap().remove("load_readers")),
+            }
+            let mut o = VkOptions::default();
+            let profile = Profile::parse(&v.to_string()).unwrap();
+            profile.configure(&mut o).unwrap();
+            o.load.readers
+        };
+        assert_eq!(readers(None), 0);
+        assert_eq!(readers(Some(8)), 8);
+        assert_eq!(readers(Some(5000)), MAX_LOAD_READERS);
+    }
+
     #[test]
     fn profile_is_complete() {
         let a = Profile::parse(include_str!("radeon-8060s.json")).unwrap();

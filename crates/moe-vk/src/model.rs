@@ -28,6 +28,7 @@ use moe_core::desc::{AttnDesc, ModelDesc};
 use moe_core::weights::{
     AttnWeights as CoreAttn, Connection, FfnWeights, MixerWeights, ModelWeights, MoeWeights,
 };
+use moe_format::readahead::{Gate, read_ahead};
 use moe_format::{MistralCheckpoint, WeightFormat as Stored, WeightView};
 
 use crate::arena::{Arena, ArenaPlan, UploadMode};
@@ -170,6 +171,9 @@ pub struct LoadOptions {
     pub upload: UploadMode,
     /// Threads for reordering the experts (0: all cores).
     pub threads: usize,
+    /// Threads that read the weight files in order ahead of their use
+    /// ([`moe_format::readahead`]). 0: every use reads through the mapping itself.
+    pub readers: usize,
     /// Buffer size limit of the arena (`None`: the device limit).
     pub chunk_limit: Option<u64>,
     /// Largest number of bytes the process may hold on the device (weights
@@ -209,6 +213,7 @@ impl Default for LoadOptions {
             precision: Precision::exact(),
             upload: UploadMode::GpuCopy,
             threads: 0,
+            readers: 0,
             chunk_limit: None,
             max_device_bytes: None,
             reserve_bytes: 0,
@@ -311,6 +316,11 @@ pub struct LoadReport {
     pub seconds: f64,
     /// Seconds spent reordering experts (wall clock, all threads).
     pub expert_reorder_seconds: f64,
+    /// Seconds the load waited for the readers of the weight files
+    /// ([`moe_format::readahead`]); not part of the reordering.
+    pub read_wait_seconds: f64,
+    /// Bytes the readers read; the rest was in the page cache.
+    pub read_bytes: u64,
     /// Experts reordered.
     pub experts: u64,
     /// Seconds spent uploading.
@@ -1541,7 +1551,13 @@ fn run_job(
     buf: &mut Vec<u8>,
     report: &mut LoadReport,
     cache: Option<&moe_pack::PackCache>,
+    gate: &Gate<'_>,
 ) -> Result<()> {
+    if let Job::Matrix { .. } = job {
+        let t = Instant::now();
+        gate.wait(job_spans(job, cache.is_some()));
+        report.read_wait_seconds += t.elapsed().as_secs_f64();
+    }
     match job {
         Job::Matrix {
             placement,
@@ -1632,6 +1648,9 @@ fn run_job(
             while first < n {
                 let k = EXPERT_BATCH.min(n - first);
                 let t = Instant::now();
+                gate.wait(expert_spans(moe, first..first + k));
+                report.read_wait_seconds += t.elapsed().as_secs_f64();
+                let t = Instant::now();
                 let words = expert_records(moe, shape, threads, first, k, layout)?;
                 report.expert_reorder_seconds += t.elapsed().as_secs_f64();
                 buf.clear();
@@ -1645,6 +1664,34 @@ fn run_job(
         }
     }
     Ok(())
+}
+
+/// The stored tensors `job` reads from the checkpoint, in the order of their use. Matrices that
+/// come from a `moe-pack` cache are left out.
+fn job_spans<'w>(job: &Job<'w>, cached: bool) -> Vec<&'w [u8]> {
+    let mut spans = Vec::new();
+    match job {
+        Job::Matrix { format, parts, .. } => {
+            for part in parts {
+                let view = part.view;
+                let packed = matches!(part.storage, Storage::Packed(..));
+                if is_raw(view, *format) || !(cached && packed) {
+                    spans.push(view.raw());
+                    spans.extend(view.scales().map(|s| s.raw()));
+                }
+            }
+        }
+        Job::Experts { moe, .. } => spans.extend(expert_spans(moe, 0..moe.expert_w1.len())),
+    }
+    spans
+}
+
+/// The stored tensors of some experts.
+fn expert_spans<'w>(moe: &MoeWeights<'w>, experts: std::ops::Range<usize>) -> Vec<&'w [u8]> {
+    experts
+        .flat_map(|e| [&moe.expert_w1[e], &moe.expert_w2[e]])
+        .flat_map(|w| std::iter::once(w.raw()).chain(w.scales().map(|s| s.raw())))
+        .collect()
 }
 
 /// How much the device can still take, from the heaps its buffers come
@@ -1792,7 +1839,12 @@ impl DeviceModel {
         // too tight for that gets a safety stop here and decides itself: a
         // limit of its own for the load, or `UploadMode::Direct`, where the
         // host writes the pages and the upload submits nothing.
-        let result = (|| -> Result<()> {
+        let spans: Vec<&[u8]> = jobs
+            .iter()
+            .flat_map(|job| job_spans(job, cache.is_some()))
+            .collect();
+        let files = checkpoint.catalog().files();
+        let result = read_ahead(files, &spans, opts.readers, |gate| -> Result<()> {
             let mut done = 0u64;
             for job in &jobs {
                 let p = match job {
@@ -1810,6 +1862,7 @@ impl DeviceModel {
                     &mut buf,
                     &mut report,
                     cache.as_ref().map(|(c, _)| c),
+                    gate,
                 )?;
                 let pl = arena.plan().placement(p)?;
                 done += pl.bytes();
@@ -1820,8 +1873,9 @@ impl DeviceModel {
                     name: pl.name.clone(),
                 });
             }
+            report.read_bytes = gate.read_bytes();
             Ok(())
-        })();
+        });
         if let Err(e) = result {
             if !gpu.is_lost() {
                 arena.free(gpu);

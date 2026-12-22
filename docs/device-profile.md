@@ -199,6 +199,14 @@ reports none, only the heap budget is checked.
 With `prefill_first`, as in the profile, the buffers of the prompt path are made right after
 the weights, before the memory of the conversations.
 
+`"load_readers": N` in a profile lets N threads read the weight files in their order, up to
+512 MiB ahead of their use, instead of leaving it to the page faults of many threads. That helps
+where the files are not in the page cache, most of all on hard disks; 8 is a good number. Parts
+that are in the page cache are not read again. The weights are the same bytes either way, and
+each thread takes 16 MiB of memory while the model is loaded. Off by default. `startup` in the
+memory plan event has `read_wait_s`, the time the load waited for the readers, and `read_bytes`,
+what they had to read.
+
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
 workspace and resident panels. At 24576 it requires at least 70.5 GB plus 4 GB of
