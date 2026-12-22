@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
+
+**Read this before you update from 0.1.1:**
+
+- **The kernel cache of 0.1.1 does not fit.** Download the archive attached to this release
+  together with the program.
+- **The profile takes more memory where it is free:** up to 85 GB instead of about 70 GB, to
+  keep finished conversations. `--hold 1` keeps it small. A start leaves 16 GB of system
+  memory for the rest of the machine, 10 GiB before.
+- **Defaults of the profile `radeon-8060s` changed:** one or two draft rows in every pass, and
+  copied text in chains of up to four rows.
+
+> **Placeholder:** speed and power of this version, measured on the full model over HTTP.
+> Until they are here, nothing says how much faster it is.
 
 ### Added
 
