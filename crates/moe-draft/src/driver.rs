@@ -60,6 +60,16 @@ pub struct DriverConfig {
     /// Upper limit of rows per pass. Every active conversation always gets
     /// its mandatory row; the limit only caps draft rows.
     pub max_rows_per_pass: usize,
+    /// Most conversations in one pass. With more running, those that waited longest go first,
+    /// so that everyone gets a row at least every `ceil(running / limit)` passes. For a
+    /// device on which one wide pass takes longer than two narrow ones.
+    pub conversations_per_pass: usize,
+    /// Most running conversations with which drafts are computed; with more, every pass holds
+    /// the mandatory rows only. [`Driver::set_draft`] overrides it per conversation.
+    pub draft_conversations: usize,
+    /// Most conversations with a draft in one pass, among those the driver is set to draft
+    /// for; with more, they take turns.
+    pub drafts_per_pass: usize,
     /// Upper limit of the depth asked from a source.
     pub max_draft_len: usize,
     /// Allow several alternatives for the same position (tree). Without it
@@ -79,6 +89,9 @@ impl Default for DriverConfig {
         Self {
             policy: Policy::Gate,
             max_rows_per_pass: 16,
+            conversations_per_pass: usize::MAX,
+            draft_conversations: usize::MAX,
+            drafts_per_pass: usize::MAX,
             max_draft_len: 16,
             tree: true,
             measure_pass_time: false,
@@ -164,6 +177,13 @@ struct Conversation {
     prompt_len: usize,
     stop: StopState,
     finish: Option<FinishReason>,
+    /// Drafts for this conversation: always, never, or as the driver is set.
+    draft: Option<bool>,
+    /// The pass (counted from 1) that last held a row of it; 0: none yet.
+    served: u64,
+    /// Whether it is its turn to draft ([`DriverConfig::drafts_per_pass`]), and since when.
+    turn: bool,
+    turn_at: u64,
     model_draft: Vec<DraftToken>,
     pending: Vec<Pending>,
     /// Whether a second draft step pays, and whether this pass had one.
@@ -303,12 +323,34 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             prompt_len: prompt.len(),
             stop,
             finish,
+            draft: None,
+            served: 0,
+            turn: false,
+            turn_at: 0,
             model_draft: Vec::new(),
             pending: Vec::new(),
             second: SecondStep::default(),
             drafted_two: false,
         });
         Ok(())
+    }
+
+    /// Drafts for one conversation: `Some(true)` also with more running conversations than
+    /// [`DriverConfig::draft_conversations`], `Some(false)` never, `None` as the driver is set.
+    /// The rows still have to fit the pass. The output is the same either way.
+    pub fn set_draft(&mut self, conversation: ConversationId, draft: Option<bool>) {
+        if let Some(i) = self.index_of(conversation) {
+            self.conversations[i].draft = draft;
+        }
+    }
+
+    /// Changes how the rows of a pass are shared from the next pass on:
+    /// [`DriverConfig::conversations_per_pass`], [`DriverConfig::draft_conversations`] and
+    /// [`DriverConfig::drafts_per_pass`].
+    pub fn set_shares(&mut self, conversations: usize, drafting: usize, drafts: usize) {
+        self.cfg.conversations_per_pass = conversations;
+        self.cfg.draft_conversations = drafting;
+        self.cfg.drafts_per_pass = drafts;
     }
 
     fn index_of(&self, conversation: ConversationId) -> Option<usize> {
@@ -391,7 +433,8 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         Ok(())
     }
 
-    /// Runs one pass over all active conversations.
+    /// Runs one pass over the active conversations, at most
+    /// [`DriverConfig::conversations_per_pass`] of them.
     pub fn step(&mut self) -> Result<&PassReport, Error<M::Error>> {
         let Self {
             model,
@@ -419,8 +462,32 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         if s.active.is_empty() {
             return Ok(report);
         }
+        let running = s.active.len();
+        if running > cfg.conversations_per_pass.max(1) {
+            s.active.sort_by_key(|&i| (conversations[i].served, i));
+            s.active.truncate(cfg.conversations_per_pass.max(1));
+            s.active.sort_unstable();
+        }
+        for &i in &s.active {
+            conversations[i].served = stats.passes + 1;
+        }
         let n_active = s.active.len();
         let vocab = model.vocab_size();
+        // A fixed depth is the same for every conversation: what fits the pass if all of
+        // them draft. Nobody drafts at the expense of another conversation.
+        let policy = match cfg.policy {
+            Policy::FixedDepth(d) => {
+                Policy::FixedDepth(d.min((cfg.max_rows_per_pass / n_active).saturating_sub(1)))
+            }
+            other => other,
+        };
+        let drafts = |conv: &Conversation| {
+            policy != Policy::Off
+                && conv.draft.unwrap_or(
+                    running <= cfg.draft_conversations.max(1)
+                        && (running <= cfg.drafts_per_pass || conv.turn),
+                )
+        };
 
         // 1. Proposals of all sources, merged into one tree per conversation.
         s.cands.clear();
@@ -430,7 +497,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 .unwrap_or(usize::MAX)
                 .min(cfg.max_draft_len);
             let start = s.cands.len();
-            if cfg.policy == Policy::Off || budget == 0 {
+            if !drafts(conv) || budget == 0 {
                 conv.model_draft.clear();
                 continue;
             }
@@ -469,7 +536,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 if costly {
                     best_chain(&s.cands, start, &mut s.covered);
                 }
-                let ask = match cfg.policy {
+                let ask = match policy {
                     Policy::Gate => gate.draft_depth_in(conv.id, id, n_active, budget, &s.covered),
                     Policy::FixedDepth(d) => d.min(budget),
                     Policy::OneOrTwo => budget.min(2),
@@ -518,7 +585,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
 
         // 2. Choose the rows.
         s.selected.clear();
-        match cfg.policy {
+        match policy {
             Policy::Off => {}
             Policy::Gate => {
                 s.gcands.clear();
@@ -631,6 +698,24 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             });
         }
 
+        // Whose turn it is to draft for the next pass: those who waited longest for one.
+        if running > cfg.drafts_per_pass {
+            for _ in 0..cfg.drafts_per_pass.min(n_active) {
+                let next = s
+                    .active
+                    .iter()
+                    .copied()
+                    .filter(|&i| conversations[i].turn_at <= stats.passes)
+                    .min_by_key(|&i| (conversations[i].turn_at, i));
+                if let Some(i) = next {
+                    conversations[i].turn_at = stats.passes + 1;
+                }
+            }
+            for &i in &s.active {
+                conversations[i].turn = conversations[i].turn_at == stats.passes + 1;
+            }
+        }
+
         // 5. Accept along the one correct path; stop rules cut it.
         s.accepted.clear();
         s.requests.clear();
@@ -693,7 +778,8 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             if used_up {
                 s.covered.resize(free_rows, 1.0);
             }
-            let depth = match cfg.policy {
+            let depth = match policy {
+                _ if !drafts(conv) => 0,
                 Policy::Gate => gate.draft_depth_in(conv.id, 0, active_after, max, &s.covered),
                 Policy::FixedDepth(d) => d.min(max),
                 Policy::OneOrTwo => max.min(1 + usize::from(conv.second.ask())),
