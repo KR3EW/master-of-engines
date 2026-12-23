@@ -38,20 +38,21 @@ empty machine, the second how much memory the plan has with `--hold 1`, the smal
 
 | Users | 16384 | 24576 | 32768 | 49152 | 65536 |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 24 | 19 | 17 | 11 | 8 |
-| 2 | 23 | 18 | 16 | 10 | 7 |
-| 4 | 21 | 16 | 14 | 8 | 5 |
-| 8 | 17 | 12 | 10 | 4 | 1 |
+| 1 | 24 | 19 | 16 | 11 | 8 |
+| 2 | 23 | 18 | 15 | 10 | 7 |
+| 4 | 21 | 16 | 13 | 8 | 5 |
+| 8 | 17 | 12 | 9 | 4 | 1 |
 
 | GB with `--hold 1`, users | 16384 | 24576 | 32768 | 49152 | 65536 |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 69.9 | 70.5 | 71.1 | 72.3 | 73.5 |
-| 2 | 69.9 | 70.6 | 71.2 | 72.5 | 73.7 |
-| 4 | 70.9 | 72.1 | 73.1 | 75.0 | 77.0 |
-| 8 | 73.0 | 75.0 | 76.7 | 80.2 | 83.7 |
+| 1 | 70.8 | 71.4 | 72.0 | 73.2 | 74.4 |
+| 2 | 70.8 | 71.5 | 72.1 | 73.3 | 74.5 |
+| 4 | 71.8 | 73.0 | 73.9 | 75.9 | 77.9 |
+| 8 | 73.8 | 75.9 | 77.6 | 81.1 | 84.5 |
 
 Both come from the plan, not from runs with every combination. Without `--hold` the plan takes
-81 to 85 GB.
+81 to 85 GB. 0.6 GB of it are for the [screen of the output matrix](device-profile.md#screening-the-output-matrix);
+`--head-screen off` frees them.
 
 Next to the plan the GPU needs 4 GB of room and the machine 16 GB of available memory. A start
 that does not find them ends with `not started:` and the reason, before the weights are

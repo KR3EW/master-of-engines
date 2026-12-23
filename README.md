@@ -79,9 +79,10 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-At the default context of 24576 tokens the profile needs at least 70.5 GB of GPU memory, at 65536 tokens 73.5 GB. It takes
+At the default context of 24576 tokens the profile needs at least 71.4 GB of GPU memory, at 65536 tokens 74.4 GB. It takes
 more where the machine has it, up to 85 GB, to keep finished conversations; `--hold 1` keeps it small. A start leaves
-16 GB of system memory for everything else on the machine. Details: [device profile](docs/device-profile.md),
+16 GB of system memory for everything else on the machine. The very first start makes a file with which writing is
+faster and took about four minutes longer; `--head-screen off` does without. Details: [device profile](docs/device-profile.md),
 [server](docs/server.md).
 
 ## Measurements
