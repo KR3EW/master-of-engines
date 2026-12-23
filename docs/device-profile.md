@@ -14,23 +14,39 @@ moe batch --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
 A minimal `runs.json` is `{"runs":[{"name":"example","prompt":"Count to five."}]}`.
 Use `--draft off` on the server or `"draft":"off"` in a run to disable proposals.
 
+The profile has these on. None of them changes a token, and each can be switched off in a copy of
+the [profile JSON](../crates/moe-cli/src/radeon-8060s.json):
+
+| In the profile | What it does |
+|---|---|
+| `awake` | one processor core wakes now and then while the GPU computes |
+| `prefill.sieve` | a quick estimate leaves out most of the exact scores in long prompts |
+| `load_readers`: 8 | reads the weight files in order |
+| `copy_rows`: 8, `copy_edits` | copies longer passages at once and repeats a change |
+| `head_screen` | [screens the output matrix](#screening-the-output-matrix) |
+
+With all of them on and all of them off, in two starts each, one user got 85 instead of 79 tokens
+per second for prose, 125 to 130 instead of 114 while changing given text, and prompts were read at
+1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same tokens. With
+several users they are not measured.
+
 While the output repeats the conversation (edited files, corrected or quoted text), up to
-four rows per pass verify the copied tokens. A chain starts after eight repeated tokens and
+eight rows per pass verify the copied tokens. A chain starts after eight repeated tokens and
 ends with the first wrong one; close behind a changed word it starts again after three. The
-rows take the write path, so the output does not change. One writing user can fill all four rows.
+rows take the write path, so the output does not change. One writing user can fill all of them.
 Two or three copy within their share of the pass, from four on there is no room for it
 ([Several users](#several-users)). `"draft": false` in a request keeps it out. `--copy-rows` (or `"copy_rows"` in a run, or
 `copy_rows` in a profile) sets the rows, 0 turns it off. The counters are under
 `copied_chains`.
 
-With 8, one conversation that writes alone gets eight rows where they pay: the share of copied
+With 8, as in the profile, one conversation that writes alone gets eight rows where they pay: the share of copied
 tokens that were right lately is weighed against the measured time of such a pass. Where edits
 are dense, or eight rows are too slow, it stays with four. Several conversations share four.
 
 `--copy-edits` (`"copy_edits":true` in a run or a profile) repeats a change while copying: once
 a word was renamed or a field added, the same change is proposed where the source has the same
 tokens again. It counts the places that stayed unchanged and stops as soon as more of its
-proposals were wrong than right. The preset leaves it off.
+proposals were wrong than right. The profile has it on.
 
 Three more switches with the same output either way; the preset has the second:
 
@@ -212,7 +228,7 @@ the weights, before the memory of the conversations.
 512 MiB ahead of their use, instead of leaving it to the page faults of many threads. That helps
 where the files are not in the page cache, most of all on hard disks; 8 is a good number. Parts
 that are in the page cache are not read again. The weights are the same bytes either way, and
-each thread takes 16 MiB of memory while the model is loaded. Off by default. `startup` in the
+each thread takes 16 MiB of memory while the model is loaded. The profile has 8, 0 is off. `startup` in the
 memory plan event has `read_wait_s`, the time the load waited for the readers, and `read_bytes`,
 what they had to read.
 
@@ -230,7 +246,7 @@ The profile runs one active request at a time unless `--users` says otherwise.
 ## Screening the output matrix
 
 `--head-screen [DIR]` reads about half of the bytes of the output matrix in most write passes.
-Off by default. The matrix is stored a second time in rotated coordinates with two and four
+On with the profile (`head_screen`), `--head-screen off` switches it off. The matrix is stored a second time in rotated coordinates with two and four
 bits; an upper bound of every logit then rules out the tokens that cannot win. What is left is
 computed with the ordinary weights and drawn as always, so the tokens are the same with and
 without it. Rows whose list becomes too long use the full matrix.

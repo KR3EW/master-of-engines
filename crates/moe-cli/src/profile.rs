@@ -88,9 +88,12 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             Ok(())
         };
     add("preset".into(), &preset, &CONTEXTS, &CHUNKS)?;
-    let mut sieve = preset.clone();
-    sieve["prefill"]["sieve"] = true.into();
-    add("sieve".into(), &sieve, &CONTEXTS, &CHUNKS)?;
+    // The preset without what can be switched off again; the alternatives below start from it.
+    let mut plain = preset.clone();
+    plain["prefill"]["sieve"] = false.into();
+    plain["copy_rows"] = 4.into();
+    plain["copy_edits"] = false.into();
+    add("plain".into(), &plain, &CONTEXTS, &CHUNKS)?;
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -101,7 +104,7 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         (true, true, false, &CONTEXTS[3..4]),
         (false, false, false, &CONTEXTS[3..4]),
     ] {
-        let mut v = preset.clone();
+        let mut v = plain.clone();
         for (key, on) in [
             ("pdense_wide", wide),
             ("attn_merged", merged),
@@ -131,7 +134,7 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         ("s96", false, [false, false, false, false], &CONTEXTS[3..4]),
         ("s96", false, [false, false, false, true], &CONTEXTS[3..4]),
     ] {
-        let mut v = preset.clone();
+        let mut v = plain.clone();
         let p = &mut v["prefill"];
         p["pair"] = pair.into();
         for (key, on) in [
@@ -185,7 +188,7 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
                 if whole && !(state && input && rows) {
                     continue;
                 }
-                let mut v = preset.clone();
+                let mut v = plain.clone();
                 if expert != "preset" {
                     v["write"] = two_rows.clone();
                 }
@@ -286,6 +289,9 @@ pub struct Profile {
     /// Threads that read the weight files in order ahead of their use; 0: none.
     #[serde(default)]
     load_readers: usize,
+    /// `--head-screen` in the default directory.
+    #[serde(default)]
+    pub head_screen: bool,
     prefill: Prompt,
     write: serde_json::Value,
 }
@@ -485,6 +491,9 @@ impl Profile {
 }
 impl BackendArgs {
     pub fn resolve_profile(&mut self) -> Result<(), String> {
+        let named = self.head_screen.take();
+        let off = named.as_deref() == Some(std::path::Path::new("off"));
+        self.head_screen = named.filter(|_| !off);
         let Some(name) = &self.device_profile else {
             return Ok(());
         };
@@ -552,6 +561,9 @@ impl BackendArgs {
                 .min(MAX_DEVICE_BYTES),
         );
         self.budget = self.budget.min(0.2);
+        if profile.head_screen && !off && self.head_screen.is_none() {
+            self.head_screen = Some("auto".into());
+        }
         self.profile = Some(profile);
         Ok(())
     }
@@ -623,13 +635,43 @@ mod tests {
         assert_eq!(readers(Some(5000)), MAX_LOAD_READERS);
     }
 
+    /// The screen comes with the profile, in the default directory; the command line can name
+    /// another one or switch it off, also in the second process, which gets the same words.
+    #[test]
+    fn the_command_line_decides_about_the_screen() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let screen = |words: &[&str]| {
+            let line = [&["moe", "--max-pass-rows", "32"], words].concat();
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.resolve_profile().unwrap();
+            args.head_screen
+        };
+        let profile = ["--device-profile", NAME];
+        assert_eq!(screen(&profile), Some("auto".into()));
+        for (word, want) in [("off", None), ("/d", Some("/d".into()))] {
+            assert_eq!(
+                screen(&[&profile[..], &["--head-screen", word]].concat()),
+                want
+            );
+            assert_eq!(screen(&["--head-screen", word]), want);
+        }
+        assert_eq!(screen(&[]), None);
+    }
+
     #[test]
     fn profile_is_complete() {
         let a = Profile::parse(include_str!("radeon-8060s.json")).unwrap();
         let mut o = VkOptions::default();
         a.configure(&mut o).unwrap();
-        assert_eq!((a.policy().as_str(), a.copy_rows), ("1-2", 4));
-        assert!(a.keep_shortlist && !a.copy_edits);
+        assert_eq!((a.policy().as_str(), a.copy_rows), ("1-2", 8));
+        assert!(a.keep_shortlist && a.copy_edits);
+        assert!(a.head_screen && a.awake.is_some());
+        assert!(o.prefill.index_coop && o.load.readers == 8);
         assert!(a.chain && a.direct);
         assert_eq!(a.write["fast"]["gdp_state"], "quad-wide");
         assert_eq!(a.write["fast"]["gdp_input"], "tile-any");
@@ -668,8 +710,6 @@ mod tests {
             assert!(Profile::parse(&wrong.to_string()).is_err(), "{key} {bad}");
         }
         let mut edits = v.clone();
-        edits["copy_edits"] = true.into();
-        assert!(Profile::parse(&edits.to_string()).unwrap().copy_edits);
         edits["copy_rows"] = 0.into();
         assert!(Profile::parse(&edits.to_string()).is_err());
         for (part, entries) in wide.as_object().unwrap() {
@@ -686,6 +726,7 @@ mod tests {
         v["draft"] = 1.into();
         v["one_or_two"] = false.into();
         v["copy_rows"] = 0.into();
+        v["copy_edits"] = false.into();
         v["keep_shortlist"] = false.into();
         v["write"]["fast"]["decode_order"] = "chains".into();
         let rows3: serde_json::Value =

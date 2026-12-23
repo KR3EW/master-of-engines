@@ -161,6 +161,8 @@ fn walk(
     .backend;
     args.resolve_profile()?;
     args.kernel_cache = None;
+    // Not the file of this machine: settings with the screen get a blank one below.
+    args.head_screen = None;
     if screened {
         let vocab = crate::prepare::vocab(dir)?;
         args.screen = Some(std::sync::Arc::new(

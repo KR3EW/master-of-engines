@@ -1,13 +1,16 @@
 {
   "draft": 2,
   "one_or_two": true,
-  "copy_rows": 4,
+  "copy_rows": 8,
+  "copy_edits": true,
   "keep_shortlist": true,
   "chain": true,
   "direct": true,
   "one": true,
   "patient_rehearsal": true,
   "prefill_first": true,
+  "load_readers": 8,
+  "head_screen": true,
   "awake": { "awake_us": 1000, "every_us": 4000 },
   "prefill": {
     "chunk": 10240,
@@ -19,7 +22,8 @@
     "pdense_x": true,
     "pdense_wide": true,
     "attn_merged": true,
-    "gdp_fold": true
+    "gdp_fold": true,
+    "sieve": true
   },
   "write": {
     "moe_kernel_tuning": 1,
