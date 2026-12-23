@@ -1,0 +1,27 @@
+{
+ "system": "Du bist ein freundlicher Assistent. Antworte knapp und auf Deutsch.",
+ "effort": "low",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Mein Hund ist 11 Jahre alt und will plötzlich keine Treppen mehr gehen. Muss ich mir Sorgen machen?"
+  },
+  {
+   "role": "assistant",
+   "content": "Bitte lass das **in den nächsten Tagen tierärztlich ansehen**. Ein plötzlicher Wechsel hat fast immer einen Grund, bei älteren Hunden meist Schmerzen in Gelenken oder Rücken.\n\n**Sofort in die Praxis**, wenn er\n\n- die Hinterbeine nachzieht oder einknickt,\n- aufschreit oder sich nicht anfassen lässt,\n- Urin oder Kot nicht mehr halten kann.\n\nBis zum Termin: keine Treppen, keine Sprünge, kurze Runden auf weichem Boden und rutschfeste Teppiche. **Gib ihm keine Schmerzmittel für Menschen**, Ibuprofen und Paracetamol sind für Hunde giftig.",
+   "reasoning": "Older dog, sudden change: pain is likely. Name the warning signs, what to do until the appointment, and the danger of human painkillers."
+  },
+  {
+   "role": "user",
+   "content": "Er frisst normal und wedelt auch. Reicht nächste Woche?"
+  },
+  {
+   "role": "assistant",
+   "content": "Wenn keines der Warnzeichen da ist, ja. Fressen und Wedeln schließen Schmerzen aber nicht aus, viele Hunde zeigen sie kaum. Film ihn beim Aufstehen und Gehen: In der Praxis laufen aufgeregte Hunde oft völlig normal, das Video hilft dann mehr als jede Beschreibung."
+  },
+  {
+   "role": "user",
+   "content": "Mache ich. Was kostet so eine Untersuchung ungefähr?"
+  }
+ ]
+}

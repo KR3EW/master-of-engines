@@ -120,10 +120,11 @@ pub struct BackendArgs {
     #[arg(long)]
     pub pack_cache: Option<PathBuf>,
     /// Pack the weights for the inputs they really get: same size, same speed, closer to the
-    /// original model. The first start computes some texts exactly on the processor, which
-    /// takes a few minutes, and keeps the result (about 3 GB) in the directory of
-    /// `--pack-cache`, or in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`; later starts read it. If
-    /// this fails, the start goes on with the usual packing and says so. Needs a packed tier.
+    /// original model. This needs some texts computed exactly on the processor once, which takes
+    /// some minutes; the result (about 3 GB) stays in the directory of `--pack-cache`, or in
+    /// `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. `moe serve` starts at once with the usual packing,
+    /// does this while it is idle and uses the result from the next start on; other commands do
+    /// it first. If it fails, everything goes on with the usual packing. Needs a packed tier.
     /// Changes the answers; off without this option.
     #[arg(long)]
     pub calibrate: bool,
@@ -1777,7 +1778,7 @@ pub fn free_state_memory(loaded: &Loaded) -> Option<(u64, &'static str)> {
 
 /// Memory the operating system reports as available: `MemAvailable` on Linux, free plus
 /// inactive pages (`vm_stat`) on macOS.
-fn host_available() -> Option<u64> {
+pub fn host_available() -> Option<u64> {
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = meminfo
             .lines()

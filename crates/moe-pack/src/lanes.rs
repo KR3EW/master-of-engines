@@ -1,7 +1,24 @@
 //! Matrix products whose bits do not depend on the machine: a fixed number of lanes, a fixed
-//! order, multiplication and addition rounded separately. What `feedback-1` packs with, and the
+//! order, multiplication and addition rounded separately. What `feedback-2` packs with, and the
 //! pass that finds the inputs.
 #![allow(clippy::needless_range_loop)]
+
+use std::sync::OnceLock;
+
+static TURN: OnceLock<fn()> = OnceLock::new();
+
+/// Has `turn` called between two pieces of work, some ten milliseconds each: whoever computes
+/// beside a server waits there while a request is served. The first call counts.
+pub fn set_turn(turn: fn()) {
+    let _ = TURN.set(turn);
+}
+
+/// Between two pieces of work.
+pub fn turn() {
+    if let Some(turn) = TURN.get() {
+        turn();
+    }
+}
 
 const LANES: usize = 8;
 const LANES_F64: usize = 4;

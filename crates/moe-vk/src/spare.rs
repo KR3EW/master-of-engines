@@ -45,7 +45,7 @@ pub(crate) fn cores() -> usize {
 }
 
 /// Between two pieces of work: waits while requests are computed.
-pub(crate) fn turn() {
+pub fn turn() {
     while CORES.load(Ordering::Relaxed) > 0 && BUSY.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
     }

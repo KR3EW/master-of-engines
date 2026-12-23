@@ -257,6 +257,18 @@ impl Screen {
         Ok(bytes.len() as u64)
     }
 
+    /// [`Screen::make`], with a line in the log about how it went.
+    pub fn make_and_tell(&self, dir: &Path, states: &[f32]) {
+        let clock = Instant::now();
+        match self.make(dir, states) {
+            Ok(bytes) => log(&json!({"event": "preparation", "state": "done",
+                "percent": 100, "file": self.file, "bytes": bytes,
+                "seconds": clock.elapsed().as_secs_f64(),
+                "message": "The next start of the server uses it."})),
+            Err(e) => skipped(&e),
+        }
+    }
+
     fn named(&self, e: impl std::fmt::Display) -> String {
         format!("{}: {e}", self.file.display())
     }
@@ -325,7 +337,7 @@ const IN_USE: Duration = Duration::from_secs(24 * 3600);
 /// Age from which a file under a temporary name belongs to a writer that was interrupted.
 const ABANDONED: Duration = Duration::from_secs(3600);
 /// Cores for the part on the processor.
-const CORES: usize = 4;
+pub const CORES: usize = 4;
 
 fn log(event: &serde_json::Value) {
     eprintln!("{event}");
@@ -363,7 +375,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 }
 
 /// Lowers the priority of this thread and of those it starts.
-fn step_back() {
+pub fn step_back() {
     #[cfg(target_os = "linux")]
     // SAFETY: changes the priority of the calling thread only.
     unsafe {
@@ -478,14 +490,7 @@ impl Reading {
             .name("moe-prepare".into())
             .spawn(move || {
                 step_back();
-                let clock = Instant::now();
-                match screen.make(&dir, &states) {
-                    Ok(bytes) => log(&json!({"event": "preparation", "state": "done",
-                        "percent": 100, "file": screen.file, "bytes": bytes,
-                        "seconds": clock.elapsed().as_secs_f64(),
-                        "message": "The next start of the server uses it."})),
-                    Err(e) => skipped(&e),
-                }
+                screen.make_and_tell(&dir, &states);
             });
         if let Err(e) = started {
             skipped(&e.to_string());

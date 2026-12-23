@@ -335,16 +335,21 @@ without it. Rows whose list becomes too long use the full matrix.
 `--calibrate` packs the weights of the trunk so that rounding hurts less: same size, same
 kernels, same speed. Off by default. It changes the answers, as another recipe would.
 
-- **First start.** Built-in texts (English, German, code, tool calls) go through the exact model
-  on the processor before the device is opened; every matrix is rounded for the inputs it gets.
-  This happens once per checkpoint and recipe. Nothing is downloaded, and no weights are part
-  of a release.
-- **Later starts** read the file from the directory of `--pack-cache`, or from
-  `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. A damaged file is made again.
-- **If it fails,** the start goes on with the usual packing and prints `calibration_failed`
-  with the reason.
-- **Repeatable.** The same checkpoint, recipe and revision give the same bytes; the number of
-  processor threads does not matter.
+- **`moe serve` starts at once,** with the usual packing. While nobody asks for anything, built-in
+  texts go through the exact model on four processor cores with low priority, and every matrix is
+  rounded for the inputs it gets. A request interrupts this; the pause takes effect within one
+  piece of work, some ten milliseconds. **The next start uses the result.** The weights never
+  change while a server runs.
+- **One pass for both files.** With `--head-screen` the final states of the same texts also give
+  that file, and the model is not read a second time.
+- **Other commands** (`generate`, `batch`) do the work first and then start.
+- **Once per checkpoint and recipe.** Nothing is downloaded, and no weights are part of a release.
+  The file takes about 3 GB in the directory of `--pack-cache`, or in `$XDG_CACHE_HOME/moe` or
+  `~/.cache/moe`. A damaged file is made again. The work needs 8 GB of free host memory.
+- **If it fails,** the server goes on with the usual packing and prints `calibration_failed`
+  with the reason. If the server ends before the work is done, the next one begins anew.
+- **Repeatable.** The same checkpoint, recipe and revision give the same bytes; neither the
+  number of processor threads nor an interruption matters.
 
 ## Several users
 

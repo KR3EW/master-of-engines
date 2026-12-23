@@ -17,7 +17,7 @@ use moe_core::weights::{
 };
 use moe_core::{ModelDesc, TokenId};
 use moe_format::{MistralCheckpoint, WeightView};
-use moe_pack::lanes::{dot, panel};
+use moe_pack::lanes::{dot, panel, turn};
 use moe_pack::{PackFormat, ScaleSearch};
 use rayon::prelude::*;
 
@@ -106,7 +106,10 @@ pub fn product(x: &[f32], w: &[f32], cols: usize, parallel: bool) -> Vec<f32> {
     if tokens == 0 {
         return by_row;
     }
-    let work = |(w, out): (&[f32], &mut [f32])| panel(x, w, cols, out);
+    let work = |(w, out): (&[f32], &mut [f32])| {
+        turn();
+        panel(x, w, cols, out);
+    };
     let mut out = vec![0f32; tokens * rows];
     let turn = |(t, out): (usize, &mut [f32]), by_row: &[f32]| {
         for (r, v) in out.iter_mut().enumerate() {
@@ -194,6 +197,14 @@ impl<'a> Blocks<'a> {
     /// Whether the model has no blocks.
     pub fn is_empty(&self) -> bool {
         self.weights.blocks.is_empty()
+    }
+
+    /// The router bias of a block; empty without experts.
+    pub fn router_bias(&self, index: usize) -> Result<Vec<f32>> {
+        match &self.weights.blocks[index].ffn {
+            Some((_, _, FfnWeights::Moe(w))) => exact(&w.router_bias),
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// The output matrix.
@@ -368,6 +379,7 @@ impl<'a> Blocks<'a> {
         let done: Vec<Vec<f32>> = tasks
             .par_iter()
             .map(|&(first, n, h)| {
+                turn();
                 let mut z = vec![0f32; dv * dk];
                 let mut out = vec![0f32; n * dv];
                 let mut k_hat = vec![0f32; dk];

@@ -81,7 +81,7 @@ fn the_same_texts_give_the_same_file_with_any_number_of_threads() {
             .num_threads(threads)
             .build()
             .unwrap();
-        let made = pool
+        let (made, states) = pool
             .install(|| pack_with_texts(&checkpoint, &recipe, &out, &texts(), &mut |_, _| Ok(())))
             .unwrap();
         PackCache::open(&out, &recipe, &made.key)
@@ -89,6 +89,7 @@ fn the_same_texts_give_the_same_file_with_any_number_of_threads() {
             .verify()
             .unwrap();
         assert_eq!(made.files.len(), 1);
+        assert_eq!(states.len(), 76 * checkpoint.params().dim);
         files.push(std::fs::read(&made.files[0]).unwrap());
     }
     assert!(files.windows(2).all(|w| w[0] == w[1]));

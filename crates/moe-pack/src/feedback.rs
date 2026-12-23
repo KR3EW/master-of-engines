@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::codec::{ScaleSearch, int_scale, pack_int_block, scale_code};
 use crate::error::{Error, Result};
 use crate::format::{BLOCK, Layout, PackFormat, scale_exp_for};
-use crate::lanes::{panel, panel_f64, panel_strided};
+use crate::lanes::{panel, panel_f64, panel_strided, turn};
 use crate::pack::{Planes, effective_weights};
 
 /// The feedback coefficients for inputs of one width.
@@ -102,6 +102,7 @@ fn moments(rows: &[f32], cols: usize, first: usize, n: usize) -> Vec<f64> {
     h.par_chunks_mut(TILE * n)
         .enumerate()
         .for_each(|(part, out)| {
+            turn();
             let first = part * TILE;
             let own = out.len() / n;
             let a = &t[first * count..(first + own) * count];
@@ -177,6 +178,7 @@ fn upper_factor(h: &mut [f64], n: usize) -> Result<()> {
             .par_chunks_mut(TILE * n)
             .enumerate()
             .for_each(|(part, rows)| {
+                turn();
                 let first = part * TILE;
                 let own = rows.len() / n;
                 let a = &right[first * w..(first + own) * w];
@@ -370,6 +372,7 @@ pub fn pack_values(
         .zip(scales.par_chunks_mut(ROWS * layout.scale_row_stride))
         .zip(values.par_chunks(ROWS * layout.cols))
         .try_for_each(|((codes, scales), values)| {
+            turn();
             encode_rows(&layout, values, feedback, codes, scales)
         })?;
     Ok(Planes {

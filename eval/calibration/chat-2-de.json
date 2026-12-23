@@ -1,0 +1,22 @@
+{
+ "effort": "high",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Ich möchte mit 52 noch Gitarre lernen. Ist das realistisch, und wie fange ich an?"
+  },
+  {
+   "role": "assistant",
+   "content": "Ja, das ist realistisch. Kinder lernen nicht grundsätzlich schneller, sie üben nur meist regelmäßiger. Nach drei Monaten mit täglich 15 Minuten begleiten die meisten Erwachsenen einfache Lieder.\n\n**So würde ich anfangen**\n\n| Woche | Ziel |\n|---|---|\n| 1–2 | Haltung, Stimmen, die Akkorde Em und Am |\n| 3–5 | G, C und D, langsame Wechsel mit Metronom |\n| 6–8 | ein Schlagmuster, das erste ganze Lied |\n\n- **Instrument:** Eine gebrauchte Konzertgitarre mit Nylonsaiten schont die Finger. Lass dir im Laden die Saitenlage prüfen.\n- **Üben:** lieber jeden Tag eine Viertelstunde als sonntags zwei Stunden.\n- **Schmerzen:** An den Fingerkuppen sind sie anfangs normal, im Handgelenk nicht. Dann stimmt die Haltung nicht.\n\nFünf oder sechs Stunden bei einer Lehrkraft am Anfang lohnen sich, weil falsche Gewohnheiten später schwer loszuwerden sind. Welche Musik möchtest du denn spielen?",
+   "reasoning": "The user is 52 and asks whether learning the guitar is realistic. Answer in German. They want honesty and a concrete start. I should say yes, explain why, then give a short plan. Mention common problems: finger pain, wrist, string height. A table for the first weeks could help. End with one question about the style, because it decides between classical and steel strings."
+  },
+  {
+   "role": "user",
+   "content": "Eher Blues. Ändert das etwas?"
+  },
+  {
+   "role": "assistant",
+   "content": "Ein wenig. Für Blues passt eine **Westerngitarre mit dünnen Stahlsaiten** (Stärke 10 oder 11) oder gleich eine E-Gitarre, bei der die Saiten am leichtesten zu drücken sind. Beginne mit dem zwölftaktigen Schema in A: Es braucht nur drei Akkorde, A7, D7 und E7, und klingt vom ersten Tag an nach Blues."
+  }
+ ]
+}

@@ -1,0 +1,22 @@
+{
+ "effort": "high",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Is it true that we only use ten percent of our brain? My colleague swears by it."
+  },
+  {
+   "role": "assistant",
+   "content": "No, that is a myth. Brain scans show activity in practically every region over the course of a day, even during sleep. And there is a simple argument: the brain makes up about 2 percent of body weight but uses roughly **20 percent of the energy**. Evolution would not have kept such an expensive organ mostly idle.\n\nTwo things probably keep the myth alive:\n\n- **Not everything is active at once.** That is normal. In a city, not every light is on at the same time either, and yet no house is superfluous. If all neurons fired together, the result would be a seizure.\n- **It is a comforting idea.** It promises hidden reserves, which is why advertising likes it.\n\nIf you want a friendly line for your colleague: damage to almost any small area has noticeable effects. With 90 percent in reserve, that should not happen.",
+   "reasoning": "The claim is a well-known myth. I should say so directly, give the strongest evidence (imaging, energy use, damage studies), explain where the misunderstanding comes from, and give something the user can tell the colleague without being rude."
+  },
+  {
+   "role": "user",
+   "content": "What about getting better at remembering names, then?"
+  },
+  {
+   "role": "assistant",
+   "content": "That works, but through technique rather than unused capacity. Say the name aloud once, connect it with something you can picture, and recall it again after a minute and after an hour. The recalling is what fixes it, not the hearing."
+  }
+ ]
+}

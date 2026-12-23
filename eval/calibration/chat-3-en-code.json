@@ -1,0 +1,15 @@
+{
+ "system": "You are a senior engineer. Be concise. Show code only when it helps.",
+ "effort": "high",
+ "messages": [
+  {
+   "role": "user",
+   "content": "This Go function leaks goroutines when the caller gives up. Why?\n\n```go\nfunc first(urls []string) string {\n\tch := make(chan string)\n\tfor _, u := range urls {\n\t\tgo func(u string) { ch <- fetch(u) }(u)\n\t}\n\treturn <-ch\n}\n```"
+  },
+  {
+   "role": "assistant",
+   "content": "The channel is **unbuffered**, and only one value is ever received. Every goroutine except the fastest blocks forever on `ch <- ...`, together with whatever `fetch` returned.\n\nThe smallest fix is a buffer with room for everyone:\n\n```go\nch := make(chan string, len(urls))\n```\n\nNow the slow ones can deliver their result and exit. They still finish their requests, though. To stop that work as well, pass a context:\n\n```go\nfunc first(ctx context.Context, urls []string) (string, error) {\n\tctx, cancel := context.WithCancel(ctx)\n\tdefer cancel()\n\tch := make(chan string, len(urls))\n\tfor _, u := range urls {\n\t\tgo func() {\n\t\t\tif body, err := fetch(ctx, u); err == nil {\n\t\t\t\tch <- body\n\t\t\t}\n\t\t}()\n\t}\n\tselect {\n\tcase body := <-ch:\n\t\treturn body, nil\n\tcase <-ctx.Done():\n\t\treturn \"\", ctx.Err()\n\t}\n}\n```\n\nOne gap remains: if every request fails, this waits for the caller's deadline. Count the failures if that matters to you.",
+   "reasoning": "Unbuffered channel, one receive, n sends. The remaining n-1 goroutines block. Fix one: buffer. Fix two: context cancellation so the requests stop. I should check the edge case: all fail, then nothing is sent and we wait on ctx.Done. Mention it. Since Go 1.22 the loop variable is per iteration, so no parameter needed."
+  }
+ ]
+}

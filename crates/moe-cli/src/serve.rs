@@ -420,16 +420,42 @@ pub fn run(args: &Args) -> Result<String, String> {
             backend.head_screen = None;
         }
     }
+    // The same with --calibrate: a start never waits for it.
+    let mut calibration = None;
+    if std::mem::take(&mut backend.calibrate) {
+        let recipe = model::recipe(&backend.tier)?.ok_or("--calibrate needs a packed tier")?;
+        let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+        let dir = match &backend.pack_cache {
+            Some(dir) => Ok(dir.clone()),
+            None => crate::prepare::default_dir(env("XDG_CACHE_HOME"), env("HOME")),
+        };
+        match dir.and_then(|dir| crate::calibrate::at_start(&args.model, &recipe, dir)) {
+            Ok(crate::calibrate::AtStart::Ready(recipe, dir)) => {
+                log(&json!({"event": "calibration", "state": "used", "directory": dir}));
+                backend.packed = Some(recipe);
+                backend.pack_cache = Some(dir);
+            }
+            Ok(crate::calibrate::AtStart::Later(work)) => calibration = Some(work),
+            Err(why) => log(&json!({"event": "calibration_failed", "reason": why,
+                "message": "The server starts as without --calibrate."})),
+        }
+    }
     moe_vk::audit::start_guarded(
         args.submission_trace.as_deref(),
         backend.profile.as_ref().is_some_and(|p| p.direct),
     )?;
     moe_engine::enable_audit();
     let mut loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
-    if let (Some((screen, why)), model::AnyBackend::Vulkan(vk)) = (missing, &mut loaded.backend)
-        && let Some(work) = screen.later(&args.model, &loaded.tokenizer, &why)
-    {
-        vk.set_spare_work(work);
+    if let model::AnyBackend::Vulkan(vk) = &mut loaded.backend {
+        let work = match (calibration, missing) {
+            // One pass over texts makes both files.
+            (Some(work), missing) => Some(work.work(missing.map(|(screen, _)| screen))),
+            (None, Some((screen, why))) => screen.later(&args.model, &loaded.tokenizer, &why),
+            (None, None) => None,
+        };
+        if let Some(work) = work {
+            vk.set_spare_work(work);
+        }
     }
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));

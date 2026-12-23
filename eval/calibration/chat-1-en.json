@@ -1,0 +1,23 @@
+{
+ "effort": "low",
+ "messages": [
+  {
+   "role": "user",
+   "content": "My compost heap smells like rotten eggs. What am I doing wrong?"
+  },
+  {
+   "role": "assistant",
+   "content": "That smell almost always means one thing: **too wet and not enough air**. Without oxygen, other bacteria take over, and they produce hydrogen sulphide.\n\n**What to do now**\n\n1. Turn the heap completely, so that air gets to the bottom.\n2. Mix in dry, brown material: torn cardboard, straw, dead leaves or wood chips. Roughly two buckets for every bucket of kitchen scraps.\n3. Cover it loosely if it has been raining a lot.\n\n**How to tell it worked:** squeeze a handful. It should feel like a wrung-out sponge, with one or two drops at most. The smell usually disappears within two or three days.\n\nTo keep it that way, add a layer of brown material every time you bring out kitchen scraps, and avoid thick layers of grass clippings. They mat together and shut the air out.",
+   "reasoning": "The user has a smelly compost heap. Rotten eggs means hydrogen sulphide, so it is anaerobic: too wet, too much nitrogen, too little air. Give the cause first, then steps, then how to check."
+  },
+  {
+   "role": "user",
+   "content": "Can I throw in cooked rice and citrus peel?"
+  },
+  {
+   "role": "assistant",
+   "content": "- **Citrus peel:** yes, in normal household amounts. It breaks down slowly, so cut it up. The old warning about acid only matters for small worm bins.\n- **Cooked rice:** better not in an open heap. It attracts rats and turns slimy. In a closed, rodent-proof bin a small portion mixed deep into the middle is fine.",
+   "reasoning": "Two separate items. Citrus is fine, chop it. Cooked starch attracts rats."
+  }
+ ]
+}

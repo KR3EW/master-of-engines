@@ -1,0 +1,103 @@
+{
+ "effort": "low",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "fahrplan",
+    "description": "Verbindungen im Nahverkehr.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "von": {
+       "type": "string"
+      },
+      "nach": {
+       "type": "string"
+      },
+      "ankunft": {
+       "type": "string",
+       "description": "HH:MM"
+      }
+     },
+     "required": [
+      "von",
+      "nach"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "stoerungen",
+    "description": "Aktuelle Störungen einer Linie.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "linie": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "linie"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Ich muss um 9 Uhr am Hafenmuseum sein und wohne an der Lindenallee. Wann muss ich los?"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "reasoning": "Look up connections arriving before nine.",
+   "tool_calls": [
+    {
+     "id": "m1n2b3v4c",
+     "type": "function",
+     "function": {
+      "name": "fahrplan",
+      "arguments": "{\"von\": \"Lindenallee\", \"nach\": \"Hafenmuseum\", \"ankunft\": \"08:55\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "m1n2b3v4c",
+   "content": "{\"verbindungen\":[{\"ab\":\"08:12\",\"an\":\"08:41\",\"linie\":\"U4\",\"umstieg\":0},{\"ab\":\"08:22\",\"an\":\"08:51\",\"linie\":\"U4\",\"umstieg\":0},{\"ab\":\"08:19\",\"an\":\"08:54\",\"linie\":\"Bus 71\",\"umstieg\":1}]}"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "reasoning": "The U4 is best. Check whether it runs normally.",
+   "tool_calls": [
+    {
+     "id": "x5y6z7a8s",
+     "type": "function",
+     "function": {
+      "name": "stoerungen",
+      "arguments": "{\"linie\": \"U4\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "x5y6z7a8s",
+   "content": "{\"linie\":\"U4\",\"meldungen\":[\"Aufzug Hafenmuseum außer Betrieb bis 18.05.\"]}"
+  },
+  {
+   "role": "assistant",
+   "content": "Nimm die **U4 um 8:12 Uhr**, dann bist du um 8:41 Uhr da. Die nächste um 8:22 Uhr käme um 8:51 Uhr an, das ist knapp, falls du noch eine Karte kaufen musst.\n\n**Achtung:** Am Hafenmuseum ist der Aufzug außer Betrieb. Mit Kinderwagen oder Rollstuhl ist der Bus 71 um 8:19 Uhr die bessere Wahl, er braucht einen Umstieg und ist um 8:54 Uhr dort."
+  },
+  {
+   "role": "user",
+   "content": "Danke! Und zurück gegen 16 Uhr?"
+  }
+ ]
+}

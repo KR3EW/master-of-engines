@@ -1,0 +1,105 @@
+{
+ "effort": "high",
+ "system": "You help staff of a small library. Use the catalogue before you answer.",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "catalogue",
+    "description": "Search the library catalogue.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string"
+      },
+      "author": {
+       "type": "string"
+      },
+      "available_only": {
+       "type": "boolean"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "reserve",
+    "description": "Reserve a copy for a reader.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "copy_id": {
+       "type": "string"
+      },
+      "reader": {
+       "type": "string"
+      },
+      "until": {
+       "type": "string",
+       "description": "ISO date"
+      }
+     },
+     "required": [
+      "copy_id",
+      "reader"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Reader 5531 would like something by Ines Halloran, ideally the one about lighthouses. Hold it until Friday, today is Monday 12 May 2031."
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "reasoning": "I need to look for the author first, then find the book about lighthouses. Friday is 16 May 2031.",
+   "tool_calls": [
+    {
+     "id": "q1w2e3r4t",
+     "type": "function",
+     "function": {
+      "name": "catalogue",
+      "arguments": "{\"author\": \"Ines Halloran\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "q1w2e3r4t",
+   "content": "[{\"copy_id\":\"C-1180\",\"title\":\"The Keeper's Arithmetic\",\"subject\":\"lighthouses\",\"year\":2019,\"available\":true},{\"copy_id\":\"C-0942\",\"title\":\"Salt Roads\",\"subject\":\"trade\",\"year\":2012,\"available\":false}]"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "reasoning": "The first title is about lighthouses and it is available. Reserve that copy until 2031-05-16.",
+   "tool_calls": [
+    {
+     "id": "y5u6i7o8p",
+     "type": "function",
+     "function": {
+      "name": "reserve",
+      "arguments": "{\"copy_id\": \"C-1180\", \"reader\": \"5531\", \"until\": \"2031-05-16\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "y5u6i7o8p",
+   "content": "{\"status\":\"reserved\",\"shelf\":\"H2\"}"
+  },
+  {
+   "role": "assistant",
+   "content": "*The Keeper's Arithmetic* by Ines Halloran is reserved for reader 5531 until **Friday, 16 May**. It is waiting on shelf H2.\n\nHer other book in the catalogue, *Salt Roads*, is about trade and is currently on loan.",
+   "reasoning": "Done. Tell them the title, the date and the shelf, and mention the other book briefly."
+  }
+ ]
+}

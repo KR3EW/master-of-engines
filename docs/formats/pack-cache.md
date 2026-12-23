@@ -263,7 +263,7 @@ The block scale is chosen by the recipe's `scale_search`:
   neighbours of the best candidate so far. Candidates for `mxfp4`: the `max` exponent and its two
   neighbours. Ties keep the earlier candidate, the `max` scale first, so `mse`
   is never worse than `max` on any block.
-* `feedback-1`: matrices with an `int*` format whose inputs are known are rounded with error
+* `feedback-2`: matrices with an `int*` format whose inputs are known are rounded with error
   feedback; all others as with `mse`. Columns are rounded one after the other, and each makes
   up for the errors of the earlier ones, weighted with the second moments of the inputs (GPTQ,
   Frantar et al. 2022, in the LDL form of Chee et al. 2023). Layout and size do not change.
@@ -272,7 +272,7 @@ The block scale is chosen by the recipe's `scale_search`:
 
 Integers are `q = clamp(round_half_even(x / s))`. Non-finite source values are
 an error. The encoders are deterministic; chunking and thread count do not
-change the output. For `feedback-1` this includes the pass over the texts: it runs on the
+change the output. For `feedback-2` this includes the pass over the texts: it runs on the
 processor with a fixed order of sums, without fused operations and without the maths library
 of the system.
 

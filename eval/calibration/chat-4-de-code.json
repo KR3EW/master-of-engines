@@ -1,0 +1,22 @@
+{
+ "effort": "low",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Mein CSS-Grid läuft auf dem Handy rechts aus dem Bildschirm. Die Karten sollen umbrechen.\n\n.karten { display: grid; grid-template-columns: repeat(4, 280px); gap: 24px; }"
+  },
+  {
+   "role": "assistant",
+   "content": "Vier feste Spalten zu 280 px brauchen mit Abständen 1.192 px, egal wie schmal das Gerät ist. Lass den Browser die Anzahl bestimmen:\n\n```css\n.karten {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));\n  gap: 24px;\n}\n```\n\n- `auto-fit` legt so viele Spalten an, wie passen.\n- `minmax(…, 1fr)` verteilt den Rest gleichmäßig.\n- `min(280px, 100%)` verhindert, dass eine Karte auf sehr schmalen Geräten übersteht.\n\nBleibt trotzdem ein Rand rechts, steckt meist ein langes Wort oder ein Bild dahinter. Dann hilft `overflow-wrap: anywhere` für Text und `max-width: 100%` für Bilder.",
+   "reasoning": "Fixed columns cause the overflow. Use auto-fit with minmax. Mention the narrow case and the usual second cause."
+  },
+  {
+   "role": "user",
+   "content": "Klappt! Jetzt sind aber die Karten in einer Zeile unterschiedlich hoch."
+  },
+  {
+   "role": "assistant",
+   "content": "Im Grid sind die Zellen selbst schon gleich hoch, nur der Inhalt füllt sie nicht. Gib der Karte `height: 100%` und richte sie innen als Spalte aus:\n\n```css\n.karte { height: 100%; display: flex; flex-direction: column; }\n.karte footer { margin-top: auto; }\n```\n\nDamit rutscht die Fußzeile in jeder Karte an den unteren Rand."
+  }
+ ]
+}

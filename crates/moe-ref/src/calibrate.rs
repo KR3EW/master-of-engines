@@ -72,6 +72,21 @@ impl<'a> Calibrator<'a> {
     }
 }
 
+/// Runs `work` on `cores` threads of its own, each of which calls `start` first.
+pub fn on_cores<T: Send>(
+    cores: usize,
+    start: fn(),
+    work: impl FnOnce() -> T + Send,
+) -> std::io::Result<T> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cores)
+        .thread_name(|i| format!("moe-texts-{i}"))
+        .start_handler(move |_| start())
+        .build()
+        .map_err(std::io::Error::other)?;
+    Ok(pool.install(work))
+}
+
 /// The recipe with plain rounding, which is what to fall back to.
 pub fn plain(recipe: &Recipe) -> Recipe {
     Recipe {
@@ -81,14 +96,15 @@ pub fn plain(recipe: &Recipe) -> Recipe {
 }
 
 /// Writes the pack cache of `recipe`, which asks for [`ScaleSearch::Feedback`], into `out`.
-/// `progress` hears of every finished block and can end the work with an error.
+/// `progress` hears of every finished block and can end the work with an error. Also returns
+/// the final states of all tokens, one after the other: what `--head-screen` is made from.
 pub fn pack_with_texts(
     checkpoint: &MistralCheckpoint,
     recipe: &Recipe,
     out: &Path,
     texts: &[Vec<TokenId>],
     progress: &mut dyn FnMut(usize, usize) -> std::result::Result<(), String>,
-) -> Result<PackOutcome> {
+) -> Result<(PackOutcome, Vec<f32>)> {
     if recipe.scale_search != ScaleSearch::Feedback {
         return Err(crate::Error::Weights("the recipe rounds plainly".into()));
     }
@@ -106,17 +122,16 @@ pub fn pack_with_texts(
     if calibrator.planes.is_empty() {
         return Err(crate::Error::Weights("no matrix was packed".into()));
     }
+    let states = blocks.finish(&lane)?;
+    drop(lane);
     let options = PackOptions {
         measure: false,
         ..PackOptions::default()
     };
-    Ok(pack_checkpoint_with(
-        checkpoint,
-        recipe,
-        out,
-        &options,
-        &|name| calibrator.planes.get(name),
-    )?)
+    let made = pack_checkpoint_with(checkpoint, recipe, out, &options, &|name| {
+        calibrator.planes.get(name)
+    })?;
+    Ok((made, states))
 }
 
 /// The values of packed planes.

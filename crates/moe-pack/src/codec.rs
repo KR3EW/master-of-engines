@@ -81,7 +81,7 @@ pub enum ScaleSearch {
     /// Rounding with error feedback ([`crate::feedback`]) for the matrices whose inputs are
     /// known, [`ScaleSearch::MinSquaredError`] for the others. The number is the revision of
     /// the method and of the texts the inputs come from: another one is another file.
-    #[serde(rename = "feedback-1")]
+    #[serde(rename = "feedback-2")]
     Feedback,
 }
 
@@ -91,7 +91,7 @@ impl ScaleSearch {
         match self {
             ScaleSearch::MinSquaredError => "mse",
             ScaleSearch::Max => "max",
-            ScaleSearch::Feedback => "feedback-1",
+            ScaleSearch::Feedback => "feedback-2",
         }
     }
 }
