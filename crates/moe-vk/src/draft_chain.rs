@@ -349,6 +349,17 @@ impl VkBackend {
         self.join = enabled;
     }
 
+    /// Joins however long both take, for the test that compares the bits: a software device is
+    /// too slow for the limit. Refused on every other device, where the limit protects it.
+    #[doc(hidden)]
+    pub fn join_without_time_limit(&mut self) -> Result<()> {
+        if self.gpu.caps().device_type != "CPU" {
+            return Err(Error::Range("only a software device has no limit".into()));
+        }
+        self.join_untimed = true;
+        Ok(())
+    }
+
     /// The commands between a chain of one step and a pass of two rows: the drafted token
     /// becomes the token of the second row, for the trunk and for the draft block. A draw that
     /// failed left a sentinel; it must not address the embedding table, and the pass is
@@ -414,7 +425,11 @@ impl VkBackend {
             && self.pool.free_slots() >= 2
             && (!crate::audit::active() || crate::audit::phase() >= 4)
             && self.joined_in_row < JOINED_IN_ROW
-            && fits_joined(self.chain_alone_s, self.pair_alone_s)
+            && if self.join_untimed {
+                self.chain_alone_s.is_some() && self.pair_alone_s.is_some()
+            } else {
+                fits_joined(self.chain_alone_s, self.pair_alone_s)
+            }
             && self
                 .programs
                 .get(&(2, false))

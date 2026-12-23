@@ -30,6 +30,11 @@ fn open(join: bool) -> Option<VkBackend> {
         max_context: 4096,
         // Without the short list there is no chain, and nothing to join.
         draft_shortlist: true,
+        // One submission per pass, as the folded plan of the write path has it.
+        cost: moe_vk::CostModel {
+            weight_bytes_per_s: 1e15,
+            seconds_per_dispatch: 1e-12,
+        },
         ..VkOptions::default()
     };
     let mut b = backend_support::backend(Checkpoint::TinyX32, "joined_draft", options)?;
@@ -39,6 +44,8 @@ fn open(join: bool) -> Option<VkBackend> {
     b.set_draft_chain(true);
     b.set_draft_shortlist_in_step(true);
     b.set_join(join);
+    // A real device keeps its limit and is fast enough for it.
+    let _ = b.join_without_time_limit();
     b.open(1).unwrap();
     let list: Vec<u32> = (0..4096).collect();
     b.set_draft_shortlist(1, &list);

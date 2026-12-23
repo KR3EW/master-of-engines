@@ -818,6 +818,8 @@ pub struct VkBackend {
     /// Drafts of one step run in one submission with the pass behind them
     /// ([`VkBackend::set_join`]).
     join: bool,
+    /// See [`VkBackend::join_without_time_limit`].
+    join_untimed: bool,
     /// The caller will ask for the last token and the one drafted token next.
     pair_expected: bool,
     /// Live counts of the chain that goes before the pass being prepared.
@@ -1381,6 +1383,7 @@ impl VkBackend {
             vision: None,
             encoding: None,
             join: false,
+            join_untimed: false,
             pair_expected: false,
             joint: None,
             ahead: None,
@@ -2827,7 +2830,7 @@ impl VkBackend {
             match stats.seconds.as_slice() {
                 [one] if !joined => self.pair_alone_s = Some(*one),
                 // Slower than the two by themselves were: apart again.
-                [one] if decode_one::retires(*one) => self.join = false,
+                [one] if !self.join_untimed && decode_one::retires(*one) => self.join = false,
                 [_] => {}
                 _ => self.pair_alone_s = None,
             }
