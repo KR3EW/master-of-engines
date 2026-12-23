@@ -168,9 +168,17 @@ pub struct BackendArgs {
     /// instead of planning for the longest context at the start. Needs sparse buffers.
     #[arg(long)]
     pub grow_context: bool,
-    /// With `--grow-context`: most tokens of all conversations together (default 1572864).
+    /// With `--grow-context`: most tokens of all conversations together. Without it the free
+    /// memory is the limit, and the start log says how many conversations fit.
     #[arg(long, value_name = "TOKENS", requires = "grow_context")]
     pub total_context: Option<u32>,
+    /// With `--grow-context`: number format in which conversations are kept (default: that of
+    /// the device profile). `f32` keeps what was computed; `f16` takes half the memory, `fp8`,
+    /// the storage format of the vendor's reference, about a quarter. Both round, so tokens
+    /// can differ from `f32`.
+    #[arg(long, value_name = "FORMAT", value_parser = moe_vk::kvstore::StorePrecision::NAMES,
+          requires = "grow_context")]
+    pub conversation_format: Option<String>,
     /// With `--grow-context`: bytes of the machine that stay available to everything else.
     /// Idle conversations are closed when less is left.
     #[arg(long, value_parser = parse_bytes, default_value = "16G", requires = "grow_context")]
@@ -294,6 +302,16 @@ pub struct Loaded {
 /// The weights of a tier: `None` for the vendor's reading, a recipe otherwise; `bf16` is the
 /// stored reading.
 impl BackendArgs {
+    /// Number format of the conversation stores: the option, else the device profile.
+    pub fn conversation_format(&self) -> &str {
+        match (&self.conversation_format, &self.profile) {
+            (Some(format), _) => format,
+            (None, Some(p)) if self.grow_context => p.long_conversation_format(),
+            (None, Some(p)) => p.conversation_format(),
+            (None, None) => "f32",
+        }
+    }
+
     /// The kernel cache of the command line, else the one of the environment.
     pub fn kernel_cache_dir(&self) -> Option<PathBuf> {
         self.kernel_cache.clone().or_else(|| {
@@ -368,10 +386,6 @@ const GROW_OPEN: u32 = 1024;
 /// client that condenses one sends the summary as a request of its own.
 const KEEP_FREE_FLOOR: u64 = 8 << 30;
 
-/// Most tokens of all conversations together unless `--total-context` says otherwise: more
-/// than fit beside the model in 128 GB.
-const GROW_TOTAL: u32 = 1_572_864;
-
 /// `--draft-window`: nothing, or enough for the longest selection and a chunk of rows.
 fn parse_window(text: &str) -> Result<u32, String> {
     match text.parse::<u32>() {
@@ -383,7 +397,7 @@ fn parse_window(text: &str) -> Result<u32, String> {
 /// Growing conversation memory up to `context` tokens, shared by all conversations.
 fn grow_options(
     context: u32,
-    total: Option<u32>,
+    total: u32,
     keep_free: u64,
     idle_release: u64,
     draft_window: u32,
@@ -393,7 +407,7 @@ fn grow_options(
     let mut classes: Vec<u32> = CLASSES.into_iter().filter(|c| *c < context).collect();
     classes.push(context);
     moe_vk::backend::memory::GrowOptions {
-        tokens: total.unwrap_or(GROW_TOTAL).max(context),
+        tokens: total.max(context),
         host_reserve: keep_free,
         host_floor: keep_free.min(KEEP_FREE_FLOOR),
         classes,
@@ -530,9 +544,17 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     }
     if args.grow_context {
         options.device.sparse_buffers = true;
+        options.store_precision =
+            moe_vk::kvstore::StorePrecision::from_name(args.conversation_format())
+                .ok_or("--conversation-format: f32, f16 or fp8")?;
+        // As many as the format has addresses for: the free memory is the limit.
+        let most = moe_vk::backend::memory::most_tokens(
+            options.store_precision,
+            moe_vk::attn::AttnShape::NANO.head_dim,
+        );
         options.grow = Some(grow_options(
             context,
-            args.total_context,
+            args.total_context.unwrap_or(most),
             args.keep_free,
             args.idle_release,
             args.draft_window,

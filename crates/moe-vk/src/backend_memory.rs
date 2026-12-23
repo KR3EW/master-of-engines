@@ -23,6 +23,30 @@ use crate::error::{Error, Result};
 use crate::headroom::{DEVICE_MARGIN, Room, TABLES_AT_LEAST};
 use std::time::{Duration, Instant};
 
+/// Recurrent states a conversation keeps: its own and those at places where it may go on.
+const STATES_EACH: u64 = 5;
+
+/// Bytes one pool buffer of the stores spans at most. Kernels address it with 32 bits; address
+/// space alone takes no memory.
+const POOL_SPAN: u64 = 3 << 30;
+
+/// The most tokens the stores have addresses for with keys and values of `key_dim` numbers:
+/// fewer bytes per token, more tokens. Whether they have memory is asked when it is needed.
+pub fn most_tokens(precision: crate::kvstore::StorePrecision, key_dim: u32) -> u32 {
+    let row = u64::from(crate::store_format::record_words(precision, 2 * key_dim)) * 4;
+    let tokens = u32::try_from(POOL_SPAN / row.max(1)).unwrap_or(u32::MAX);
+    tokens / 16_384 * 16_384
+}
+
+/// What the memory of a growing backend is enough for ([`VkBackend::conversation_room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationRoom {
+    /// Conversations of the length asked for that fit at the same time.
+    pub conversations: u64,
+    /// The longest that fits as often as was asked for, in whole thousands; 0: not even that.
+    pub tokens_each: u64,
+}
+
 /// How conversation memory grows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrowOptions {
@@ -761,6 +785,54 @@ impl VkBackend {
         Ok(())
     }
 
+    /// How many conversations of `tokens` tokens fit at the same time into the memory that is
+    /// free now, above the reserve, and how long `users` of them can be. `None`: the memory
+    /// does not grow, or the machine does not say what is free.
+    pub fn conversation_room(&self, users: u32, tokens: u32) -> Option<ConversationRoom> {
+        let m = self.memory.as_ref()?;
+        // Free memory, and what the stores hold without a conversation.
+        let page = u64::from(self.opts.page_tokens);
+        let page_bytes = m.segment_bytes / u64::from(m.opts.segment_pages);
+        let spare =
+            self.available()?.saturating_sub(m.reserve()) + self.free_pages() as u64 * page_bytes;
+        let addresses = u64::from(m.opts.pages(self.opts.page_tokens));
+        let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);
+        let fit = |tokens: u64| {
+            // The buffers for reading are there once, whoever reads.
+            let class = m.opts.class(tokens).unwrap_or(tokens as u32);
+            let once = bytes(class).saturating_sub(bytes(m.prefill));
+            // A page that is begun, and one to copy it to.
+            let pages = tokens.div_ceil(page) + 2;
+            let window = self.draft_store().map_or(0, |(_, window)| {
+                pages.min(window as u64) * self.draft_segment_bytes()
+                    / u64::from(m.opts.segment_pages)
+            });
+            let each = pages * page_bytes + window + STATES_EACH * self.pool.slot_bytes();
+            (spare.saturating_sub(once) / each.max(1)).min(addresses / pages)
+        };
+        let users = u64::from(users.max(1));
+        let longest = u64::from(tokens);
+        let tokens_each = if fit(longest) >= users {
+            longest
+        } else {
+            // The longest whole thousand that fits; more tokens never fit more often.
+            let (mut yes, mut no) = (0, longest.div_ceil(1000));
+            while yes + 1 < no {
+                let middle = (yes + no) / 2;
+                if fit(middle * 1000) >= users {
+                    yes = middle;
+                } else {
+                    no = middle;
+                }
+            }
+            yes * 1000
+        };
+        Some(ConversationRoom {
+            conversations: fit(longest),
+            tokens_each,
+        })
+    }
+
     /// An answer instead of buffers the machine has no room for.
     fn class_has_room(&self, class: u32) -> Result<()> {
         let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);
@@ -996,6 +1068,16 @@ mod tests {
         assert!(!takes(&room(gib / 2, 4 * gib), gib / 2), "shared memory");
         assert!(!takes(&room(32 << 20, 38 * gib), gib / 2), "page tables");
         assert!(takes(&Room::default(), gib), "nothing reported");
+    }
+
+    #[test]
+    fn fewer_bytes_per_token_are_more_tokens() {
+        use crate::kvstore::StorePrecision;
+        let most =
+            StorePrecision::NAMES.map(|n| most_tokens(StorePrecision::from_name(n).unwrap(), 256));
+        assert_eq!(most, [1_572_864, 3_145_728, 6_094_848]);
+        // Eight conversations of half a million tokens have addresses with `fp8`.
+        assert!(most[2] > 8 * 524_288);
     }
 
     #[test]

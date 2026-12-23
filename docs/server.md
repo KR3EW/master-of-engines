@@ -185,6 +185,31 @@ run after the answer is out, in submissions of at most 32 MiB. Host memory holds
 wrote; it is never logged, it is gone when the server stops, and it is written to disk only if
 you name a directory for that (`--disk-dir`, below).
 
+### Long conversations
+
+With `--grow-context` a conversation takes memory as it grows, up to `--max-context` tokens, and
+idle conversations stay until their memory is needed. All of them together may take what the
+machine has free after the start, less what `--keep-free` leaves to everything else (default 16
+GB). There is no fixed number: memory the graphics driver keeps for later counts as free, and
+`--total-context` sets a limit only if you want one.
+
+The start log says in one sentence what fits (event `conversation_room`), and if it is less than
+`--users` conversations of full length, how long they can be instead:
+
+    The free memory is not enough for 8 conversations of 524288 tokens at the same time (fp8):
+    2 of them fit, or 8 fit with up to 131000 tokens each.
+
+`--conversation-format` chooses how the keys and values of conversations are kept:
+
+| Format | Memory per 500,000 tokens | |
+|---|---:|---|
+| `f32` | 11.5 GB | What was computed, unrounded. |
+| `f16` | 5.8 GB | Rounded to half precision. |
+| `fp8` | 3.0 GB | The storage format of the vendor's reference: 8-bit numbers with a power of two per 128 values. The queries of the indexer are rounded in the same way, as there. |
+
+`f16` and `fp8` round what later tokens read, so answers can differ from `f32`. Without the option
+the device profile decides.
+
 ### Conversations on disk
 
 A conversation of 500,000 tokens takes about 11.5 GB of memory with Mistral 5 Nano and many

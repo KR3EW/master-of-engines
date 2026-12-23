@@ -271,6 +271,39 @@ fn grows_for_one(backend: &model::BackendArgs) -> Result<(), String> {
     }
 }
 
+/// One sentence for the start log: what the free memory is enough for.
+fn room_message(
+    room: moe_vk::backend::memory::ConversationRoom,
+    users: u32,
+    context: u32,
+    format: &str,
+) -> String {
+    let n = room.conversations;
+    let many = |n: u64| {
+        if n == 1 {
+            "conversation"
+        } else {
+            "conversations"
+        }
+    };
+    if n >= u64::from(users) {
+        return format!(
+            "The free memory holds {n} {} of {context} tokens at the same time ({format}).",
+            many(n)
+        );
+    }
+    let instead = match (room.tokens_each, users) {
+        (0, _) => "close other programs, use fewer users or a smaller format".to_owned(),
+        (each, 1) => format!("a conversation can have up to {each} tokens"),
+        (each, users) => format!("{users} fit with up to {each} tokens each"),
+    };
+    format!(
+        "The free memory is not enough for {users} {} of {context} tokens at the same time \
+         ({format}): {n} of them fit, or {instead}.",
+        many(users.into())
+    )
+}
+
 /// How `users` conversations share the passes and the reading of prompts.
 fn share_passes(
     config: &mut moe_engine::EngineConfig,
@@ -432,9 +465,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     if args.disk.disk_dir.is_some() {
         let mut origin = disk_origin(&args.model, loaded.memory_plan.as_ref())?;
-        if let Some(p) = &backend.profile {
-            origin.push_str(p.conversation_format());
-        }
+        origin.push_str(backend.conversation_format());
         engine_config.disk = args.disk.options(origin)?;
     }
     let (held_limit, held_source) = match args.max_held_bytes {
@@ -460,6 +491,18 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.max_body_bytes = PICTURE_BODY_BYTES;
     }
     log(&json!({"event": "memory", "max_held_bytes": held_limit, "source": held_source}));
+    if let model::AnyBackend::Vulkan(vk) = &loaded.backend {
+        let users = backend.users.unwrap_or(1);
+        let context = backend.max_context;
+        if let Some(room) = vk.conversation_room(users, context) {
+            let format = backend.conversation_format();
+            log(
+                &json!({"event": "conversation_room", "conversations": room.conversations,
+                "tokens": context, "users": users, "tokens_each": room.tokens_each,
+                "format": format, "message": room_message(room, users, context, format)}),
+            );
+        }
+    }
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;
@@ -581,6 +624,59 @@ mod tests {
         assert_eq!(joined(&["--join-prompts", "8"], 8), Ok(8));
         assert_eq!(joined(&["--join-prompts", "8"], 2), Ok(2));
         assert!(joined(&["--join-prompts", "9"], 8).is_err());
+    }
+
+    #[test]
+    fn long_conversations_have_a_format_of_their_own() {
+        let format = |more: &[&str]| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let mut args = Line::try_parse_from(line).unwrap().args.backend;
+            args.resolve_profile().unwrap();
+            args.conversation_format().to_owned()
+        };
+        assert_eq!(format(&[]), "f32");
+        assert_eq!(
+            format(&["--grow-context", "--conversation-format", "fp8"]),
+            "fp8"
+        );
+        let profile = [
+            "--device-profile",
+            "radeon-8060s",
+            "--max-context",
+            "524288",
+        ];
+        let with = |more: &[&str]| format(&[&profile[..], &["--grow-context"], more].concat());
+        // Whatever the profile has, each can be asked for.
+        for f in moe_vk::kvstore::StorePrecision::NAMES {
+            assert_eq!(with(&["--conversation-format", f]), f);
+        }
+        let bad = ["serve", "--model", "m", "--conversation-format", "fp8"];
+        assert!(
+            Line::try_parse_from(bad).is_err(),
+            "only with --grow-context"
+        );
+    }
+
+    #[test]
+    fn the_start_says_in_a_sentence_what_fits() {
+        let say = |conversations, tokens_each, users| {
+            let room = moe_vk::backend::memory::ConversationRoom {
+                conversations,
+                tokens_each,
+            };
+            room_message(room, users, 524_288, "fp8")
+        };
+        assert_eq!(
+            say(9, 524_288, 8),
+            "The free memory holds 9 conversations of 524288 tokens at the same time (fp8)."
+        );
+        assert_eq!(
+            say(2, 131_000, 8),
+            "The free memory is not enough for 8 conversations of 524288 tokens at the same \
+             time (fp8): 2 of them fit, or 8 fit with up to 131000 tokens each."
+        );
+        assert!(say(0, 300_000, 1).ends_with("a conversation can have up to 300000 tokens."));
+        assert!(say(0, 0, 4).contains("fewer users"));
     }
 
     #[test]

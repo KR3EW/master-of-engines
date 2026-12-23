@@ -170,7 +170,8 @@ fn every_kernel_runs_alone_in_two_rounds() {
         ("preset/c24576/p10240", "1"),
         ("preset/c24576/p10240", "8"),
         // Memory that grows with the conversations warms up at its first size.
-        ("grow/c131072/p4096", "1"),
+        ("grow-f32/c131072/p4096", "1"),
+        ("grow-fp8/c131072/p4096", "1"),
     ] {
         let dir = TempDir::new("warm-rounds").unwrap();
         let text = moe_kernels(

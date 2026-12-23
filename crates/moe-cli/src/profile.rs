@@ -102,18 +102,19 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     plain["copy_edits"] = false.into();
     add("plain".into(), &plain, &CONTEXTS, &CHUNKS)?;
     // Growing memory: every start uses the kernels of its shorter classes too.
-    add("grow".into(), &preset, &GROWN, &CHUNKS[..1])?;
+    // `--conversation-format` can ask for each format, whatever the preset has.
+    for format in moe_vk::kvstore::StorePrecision::NAMES {
+        let mut v = preset.clone();
+        v["long_conversation_format"] = format.into();
+        add(format!("grow-{format}"), &v, &GROWN, &CHUNKS[..1])?;
+    }
+    plain["long_conversation_format"] = "f32".into();
     add("grow-plain".into(), &plain, &GROWN, &CHUNKS[..1])?;
     let mut live = preset.clone();
     live["prefill"]["pdense_live"] = true.into();
     live["prefill"]["moe_beside"] = true.into();
     live["prefill"]["gdp_beside"] = true.into();
     add("live".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
-    for format in ["f16", "fp8"] {
-        let mut v = preset.clone();
-        v["conversation_format"] = format.into();
-        add(format!("grow-{format}"), &v, &GROWN, &CHUNKS[..1])?;
-    }
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -340,6 +341,9 @@ pub struct Profile {
     /// Number format of the keys and values of conversations: `f32`, `f16` or `fp8`.
     #[serde(default = "f32_store")]
     conversation_format: String,
+    /// The same with `--grow-context`, where conversations get long; without it as above.
+    #[serde(default)]
+    long_conversation_format: Option<String>,
     prefill: Prompt,
     write: serde_json::Value,
 }
@@ -521,6 +525,13 @@ impl Profile {
     /// Number format of the conversation stores.
     pub fn conversation_format(&self) -> &str {
         &self.conversation_format
+    }
+
+    /// The same for conversations that grow.
+    pub fn long_conversation_format(&self) -> &str {
+        self.long_conversation_format
+            .as_ref()
+            .unwrap_or(&self.conversation_format)
     }
 
     pub fn configure(&self, o: &mut VkOptions) -> Result<(), String> {
