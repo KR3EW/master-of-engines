@@ -506,9 +506,8 @@ fn load_chunk(job: &ChunkJob<'_, '_>, first_row: usize, rows: usize) -> Result<C
     }
     let normative: Option<Vec<f32>> = match &grid {
         Some((grid, block)) if layout.format != PackFormat::Fp8E4m3 => {
-            let fp8_codes = fp8::encode_blocks(&stored, grid, *block)?;
             let mut effective = vec![0f32; stored.len()];
-            fp8::decode_blocks(&fp8_codes, grid, *block, &mut effective)?;
+            fp8::round_blocks(&stored, grid, *block, &mut effective)?;
             Some(effective)
         }
         _ => None,

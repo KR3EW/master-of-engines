@@ -92,6 +92,58 @@ fn e4m3_from_f64(value: f64) -> u8 {
     sign | code.min(E4M3_MAX_CODE)
 }
 
+/// What [`encode_blocks`] followed by [`decode_blocks`] gives, bit for bit, without the codes in
+/// between: every value rounded to the FP8 grid of its block.
+pub fn round_blocks(
+    values: &[f32],
+    scales: &[f32],
+    block: usize,
+    out: &mut [f32],
+) -> Result<(), FormatError> {
+    check_blocks(values.len(), scales.len(), block)?;
+    check_len("fp8 output", values.len(), out.len())?;
+    if let Some(block) = scales.iter().position(|s| !(s.is_finite() && *s > 0.0)) {
+        return Err(FormatError::InvalidScale { block });
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        unsafe { round_avx2(values, scales, block, out) };
+        return Ok(());
+    }
+    round_body(values, scales, block, out);
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn round_avx2(values: &[f32], scales: &[f32], block: usize, out: &mut [f32]) {
+    round_body(values, scales, block, out);
+}
+
+#[inline(always)]
+fn round_body(values: &[f32], scales: &[f32], block: usize, out: &mut [f32]) {
+    let blocks = values.chunks_exact(block).zip(scales);
+    for ((values, &scale), out) in blocks.zip(out.chunks_exact_mut(block)) {
+        for (&value, out) in values.iter().zip(out) {
+            let x = value as f64 / scale as f64;
+            // A NaN fails the comparison and stays one below.
+            let m = if x.abs() >= E4M3_MAX as f64 {
+                E4M3_MAX as f64
+            } else {
+                x.abs()
+            };
+            // The distance of E4M3 values around `m`: 2^(e - 3) with e at least -6.
+            let field = (m.to_bits() >> 52) as i64;
+            let field = if field < 1023 - 6 { 1023 - 6 } else { field };
+            let step = f64::from_bits(((field - 3) as u64) << 52);
+            let back = f64::from_bits(((2046 - (field - 3)) as u64) << 52);
+            let rounded = (m * back).round_ties_even() * step;
+            *out = rounded.copysign(x) as f32 * scale;
+        }
+    }
+}
+
 /// Decodes block-scaled FP8: `out[i] = E4M3(codes[i]) * scales[i / block]`.
 ///
 /// Required: `codes.len() == out.len() == block * scales.len()` and `block > 0`.
@@ -351,5 +403,42 @@ mod tests {
                 FormatError::InvalidScale { block: 1 }
             );
         }
+    }
+
+    /// All BF16 values on scales of every kind, and values around the ends of the grid.
+    #[test]
+    fn rounding_blocks_is_encoding_and_decoding() {
+        let mut values: Vec<f32> = (0..=u16::MAX)
+            .map(|bits| f32::from_bits(u32::from(bits) << 16))
+            .collect();
+        for near in [448.0f32, 432.0, 464.0, 0.015625, 0.001953125, 0.0009765625] {
+            for step in -20i32..20 {
+                let v = f32::from_bits((near.to_bits() as i32 + step) as u32);
+                values.extend([v, -v]);
+            }
+        }
+        values.resize(values.len().next_multiple_of(32), 0.3);
+        for scale in [
+            1.0f32,
+            2f32.powi(-9),
+            2f32.powi(-60),
+            2f32.powi(100),
+            0.7,
+            3.1e-5,
+        ] {
+            let scales = vec![scale; values.len() / 32];
+            let mut want = vec![0f32; values.len()];
+            let codes = encode_blocks(&values, &scales, 32).unwrap();
+            decode_blocks(&codes, &scales, 32, &mut want).unwrap();
+            let mut got = vec![0f32; values.len()];
+            round_blocks(&values, &scales, 32, &mut got).unwrap();
+            for ((x, a), b) in values.iter().zip(&got).zip(&want) {
+                assert!(
+                    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                    "{x:e} on {scale:e}: {a:e}, not {b:e}"
+                );
+            }
+        }
+        assert!(round_blocks(&[1.0; 32], &[0.0], 32, &mut [0.0; 32]).is_err());
     }
 }

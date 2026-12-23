@@ -27,7 +27,10 @@ use moe_format::numeric::{e8m0, fp8, mxfp4};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE, exponent_of};
+#[cfg(test)]
+use crate::format::exponent_of;
+use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE};
+use crate::lanes;
 
 /// Revision of the encoders. Part of every cache key: bump it whenever an encoder may produce
 /// different bytes for the same input.
@@ -48,6 +51,7 @@ pub fn int_scale(code: u8, scale_exp: i32) -> f32 {
 
 /// The scale code whose scale is nearest to `scale` (`up = false`) or the smallest one that is
 /// not below it (`up = true`), saturating at both ends of the grid.
+#[cfg(test)]
 fn scale_code(scale: f64, scale_exp: i32, up: bool) -> u8 {
     // In units of 2^scale_exp the grid runs from 16 to 31 * 2^15.
     let units = scale / 2f64.powi(scale_exp);
@@ -173,18 +177,20 @@ pub fn encode_rows(
                     "scale exponent {scale_exp} is outside {SCALE_EXP_RANGE:?}"
                 )));
             }
-            for_each_block(
-                layout,
-                values,
-                codes,
-                scales,
-                |block, code_out, scale_out| {
-                    let (q, scale) = encode_int_block(block, bits, search, scale_exp);
-                    pack_bits(&q, bits, code_out);
-                    scale_out[0] = scale;
-                    Ok(())
-                },
-            )
+            let encoder = lanes::Encoder {
+                grid: lanes::Grid::new(scale_exp),
+                bits: bits as usize,
+                factors: clip_factors(bits),
+                search,
+            };
+            let rows = values
+                .chunks_exact(layout.cols)
+                .zip(codes.chunks_exact_mut(layout.code_row_stride))
+                .zip(scales.chunks_exact_mut(layout.scale_row_stride));
+            for ((row, codes), scales) in rows {
+                encoder.row(row, codes, scales);
+            }
+            Ok(())
         }
     }
 }
@@ -278,6 +284,7 @@ fn clip_factors(bits: u32) -> &'static [f32] {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn quantize_int(block: &[f32; BLOCK], scale: f32, qmax: f32) -> [i8; BLOCK] {
     let mut q = [0i8; BLOCK];
@@ -287,6 +294,7 @@ fn quantize_int(block: &[f32; BLOCK], scale: f32, qmax: f32) -> [i8; BLOCK] {
     q
 }
 
+#[cfg(test)]
 #[inline]
 fn int_error(block: &[f32; BLOCK], q: &[i8; BLOCK], scale: f32) -> f64 {
     let mut sum = 0f64;
@@ -298,7 +306,9 @@ fn int_error(block: &[f32; BLOCK], q: &[i8; BLOCK], scale: f32) -> f64 {
     sum
 }
 
+/// The plain encoder, which says what [`crate::lanes`] has to give.
 /// Encodes one block as integers of `bits` bits and returns them with the scale code.
+#[cfg(test)]
 fn encode_int_block(
     block: &[f32; BLOCK],
     bits: u32,
@@ -363,6 +373,7 @@ fn encode_int_block(
 }
 
 /// Writes 32 two's complement integers of `bits` bits into `4 * bits` bytes.
+#[cfg(test)]
 fn pack_bits(q: &[i8; BLOCK], bits: u32, out: &mut [u8]) {
     let mask = (1u64 << bits) - 1;
     let mut acc = 0u64;
@@ -1017,6 +1028,140 @@ mod tests {
                 let decoded = decode_tensor(&layout, &codes, &scales).unwrap();
                 assert_eq!(decoded.len(), 210);
             }
+        }
+    }
+
+    /// The encoder in lanes gives the bytes of the plain one: every width and search, short
+    /// last blocks, ties, zeros, subnormal values and scales at both ends of the grid.
+    #[test]
+    fn lanes_give_the_bytes_of_the_plain_encoder() {
+        let mut rng = Rng::new(77);
+        let mut compared = 0;
+        for format in [
+            PackFormat::Int4,
+            PackFormat::Int5,
+            PackFormat::Int6,
+            PackFormat::Int8,
+        ] {
+            for search in [ScaleSearch::MinSquaredError, ScaleSearch::Max] {
+                for (round, cols) in [768, 768, 768, 256, 300, 31, 1].into_iter().enumerate() {
+                    let rows = 24;
+                    let mut values = random_matrix(&mut rng, rows, cols);
+                    for (i, v) in values.iter_mut().enumerate() {
+                        match (round, i / BLOCK % 11) {
+                            (1, 0) => *v = 0.0,
+                            (1, 1) if i % 5 > 0 => *v = -0.0,
+                            // Whole and half steps of one scale: ties everywhere.
+                            (1, 2) => *v = (rng.next_u64() % 31) as f32 * 0.5 - 7.5,
+                            (1, 3) => *v = f32::from_bits((rng.next_u64() % 4000) as u32),
+                            (2, 4) => *v *= 1e30,
+                            (2, 5) => *v = f32::MAX * (rng.unit() as f32 - 0.5),
+                            _ => {}
+                        }
+                    }
+                    let fitted = Layout::new(format, &[rows, cols]).unwrap().fitted(&values);
+                    for exp in [fitted.scale_exp, fitted.scale_exp + 9, -180, 108] {
+                        let layout = fitted.with_scale_exp(exp.clamp(-180, 108));
+                        let mut codes = vec![0xaa; layout.code_len()];
+                        let mut scales = vec![0xaa; layout.scale_len()];
+                        encode_rows(&layout, &values, None, search, &mut codes, &mut scales)
+                            .unwrap();
+                        let mut want = (vec![0; codes.len()], vec![0; scales.len()]);
+                        let bits = format.code_bits();
+                        for_each_block(
+                            &layout,
+                            &values,
+                            &mut want.0,
+                            &mut want.1,
+                            |block, code, scale| {
+                                let (q, c) =
+                                    encode_int_block(block, bits, search, layout.scale_exp);
+                                pack_bits(&q, bits, code);
+                                scale[0] = c;
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                        assert!(codes == want.0, "{format} {search:?} {cols} {exp}");
+                        assert!(scales == want.1, "{format} {search:?} {cols} {exp}");
+                        compared += scales.len();
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "{compared}");
+    }
+
+    #[test]
+    fn the_grid_rounds_like_the_plain_function() {
+        let mut rng = Rng::new(5);
+        for exp in [-180, -31, -18, 0, 7, 108] {
+            let grid = lanes::Grid::new(exp);
+            for i in 0..40_000 {
+                let units = match i % 4 {
+                    // Between and on the points of the grid, and halfway.
+                    0 => rng.unit() * 40.0,
+                    1 => (rng.next_u64() % 4096) as f64 * 0.25,
+                    2 => 2f64.powf(rng.unit() * 24.0),
+                    _ => {
+                        (rng.next_u64() % 64) as f64 * 2f64.powi((rng.next_u64() % 16) as i32) * 0.5
+                    }
+                };
+                let scale = units * 2f64.powi(exp);
+                for up in [false, true] {
+                    assert_eq!(
+                        grid.code(scale, up),
+                        scale_code(scale, exp, up),
+                        "{scale:e}"
+                    );
+                }
+            }
+            for scale in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MIN_POSITIVE, 1e300] {
+                for up in [false, true] {
+                    assert_eq!(
+                        grid.code(scale, up),
+                        scale_code(scale, exp, up),
+                        "{scale:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `cargo test --release -p moe-pack --lib -- --ignored speed --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn speed_of_the_encoders() {
+        let mut rng = Rng::new(3);
+        let (rows, cols) = (16, 3072);
+        let values = random_matrix(&mut rng, rows, cols);
+        for format in [PackFormat::Int4, PackFormat::Int5, PackFormat::Int6] {
+            let layout = Layout::new(format, &[rows, cols]).unwrap().fitted(&values);
+            let (mut c, mut s) = (vec![0; layout.code_len()], vec![0; layout.scale_len()]);
+            let bits = format.code_bits();
+            let search = ScaleSearch::MinSquaredError;
+            // The least of many: other programs only make it longer.
+            let least = |run: &mut dyn FnMut()| {
+                let times = (0..400).map(|_| {
+                    let start = std::time::Instant::now();
+                    run();
+                    start.elapsed().as_secs_f64() * 1e9 / values.len() as f64
+                });
+                times.fold(f64::MAX, f64::min)
+            };
+            let plain = least(&mut || {
+                for_each_block(&layout, &values, &mut c, &mut s, |block, code, scale| {
+                    let (q, at) = encode_int_block(block, bits, search, layout.scale_exp);
+                    pack_bits(&q, bits, code);
+                    scale[0] = at;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            let lanes = least(&mut || {
+                encode_rows(&layout, &values, None, search, &mut c, &mut s).unwrap();
+            });
+            println!("{format}: plain {plain:.1} ns, lanes {lanes:.1} ns per value");
         }
     }
 }
