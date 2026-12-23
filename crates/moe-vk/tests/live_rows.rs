@@ -209,7 +209,7 @@ fn run(
         .pipeline(&format!("written-out/{}", source.0), &words_of)
         .expect("pipeline");
     let mut pieces = Vec::new();
-    for (i, (first, end)) in parts.iter().enumerate() {
+    for (first, end) in parts {
         let mut pc = [0u32; PC_WORDS];
         pc[1] = m;
         pc[5] = cols;
@@ -224,7 +224,9 @@ fn run(
         pieces.push(Piece {
             cut: Cut::Never,
             ..Piece::plain(
-                work("dense".into(), pipe, bufs, pc, tiles, 1, 1e-9, i == 0),
+                // Behind a barrier each, as in the prompt path, which never has two of them
+                // beside each other.
+                work("dense".into(), pipe, bufs, pc, tiles, 1, 1e-9, true),
                 Live::Fixed(1),
             )
         });
@@ -252,7 +254,6 @@ fn run(
 
 #[test]
 fn leaving_out_empty_rows_changes_no_word() {
-    // The parts write the same buffer beside each other, as in the prompt path.
     let Some((mut gpu, mut kernels)) = common::gpu("live_rows") else {
         return;
     };
