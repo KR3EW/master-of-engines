@@ -30,6 +30,8 @@ pub struct Kernels {
     pub ordered_drafts: u32,
     /// Blocks recorded with the routed product first (`moe_up` of a tuning).
     pub up_first_blocks: u32,
+    /// What [`crate::prefill::f16::ensure_deterministic`] found with these kernels.
+    pub(crate) matrix_test: Option<bool>,
     ids: HashMap<KernelKey, PipelineId>,
     /// Pipelines by what their source is made from ([`Kernels::made`]).
     made: HashMap<String, PipelineId>,
@@ -45,6 +47,7 @@ impl Kernels {
             skip_update: false,
             ordered_drafts: 0,
             up_first_blocks: 0,
+            matrix_test: None,
             ids: HashMap::new(),
             made: HashMap::new(),
         }

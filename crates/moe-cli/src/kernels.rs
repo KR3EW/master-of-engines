@@ -88,6 +88,9 @@ pub fn run(args: &Args) -> Result<String, String> {
     write_headers(&dir.0)?;
     let mut settings = profile::settings()?;
     settings.retain(|s| args.only.as_ref().is_none_or(|o| s.0.contains(o)));
+    if settings.is_empty() {
+        return Err("--only: no setting has this in its name".into());
+    }
     // Every setting is a backend of its own; the results are merged in the order of the list.
     let next = AtomicUsize::new(0);
     let done = Mutex::new(BTreeMap::new());

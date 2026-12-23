@@ -154,6 +154,19 @@ fn a_barrier_left_out_is_noticed() {
     }
 }
 
+/// A server opens one setting per process. Whatever a process does only once, the walk over all
+/// settings sees with the switches of the first: here the test of the matrix instruction.
+#[test]
+fn a_setting_alone_needs_no_other_kernels() {
+    let dir = TempDir::new("one-setting").unwrap();
+    for (i, only) in ["even-rows/c24576", "all-on/"].into_iter().enumerate() {
+        // Fails if a kernel is not in the list.
+        moe_kernels(&dir.path().join(i.to_string()), &["--only", only]);
+    }
+    let (ok, text) = moe_kernels_without(None, &dir.path().join("none"), &["--only", "no-such"]);
+    assert!(!ok && text.contains("no setting"), "{text}");
+}
+
 #[test]
 fn every_module_comes_from_the_generator() {
     let dir = TempDir::new("kernel-sources").unwrap();

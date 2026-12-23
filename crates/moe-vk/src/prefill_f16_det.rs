@@ -2,8 +2,6 @@
 //! same bits for the same products, whatever the run, the place in memory
 //! and the tile size. A device that fails is refused the class.
 
-use std::sync::Mutex;
-
 use serde_json::{Value, json};
 
 use super::{DENSE, DenseIo, dense_glsl, dense_stage, pipeline};
@@ -174,31 +172,25 @@ pub fn determinism(gpu: &mut Gpu, kernels: &mut Kernels) -> Result<Determinism> 
     })
 }
 
-static CHECKED: Mutex<Option<(String, bool)>> = Mutex::new(None);
-
-/// Runs [`determinism`] once per process and device; an error when the
-/// device is not deterministic (the class is refused, no fallback).
+/// Runs [`determinism`] once per set of kernels; an error when the device is not deterministic
+/// (the class is refused, no fallback). Once per process would not do: a switch can change the
+/// kernels of the test, and a walk over all settings has to find those of each.
 pub fn ensure_deterministic(gpu: &mut Gpu, kernels: &mut Kernels) -> Result<()> {
     if super::compile_only() {
         return Ok(());
     }
-    let name = gpu.caps().device_name.clone();
-    {
-        let g = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((n, ok)) = &*g
-            && *n == name
-        {
-            return if *ok { Ok(()) } else { Err(refused(&name)) };
+    let ok = match kernels.matrix_test {
+        Some(ok) => ok,
+        None => {
+            // With the driver that computes nothing only the kernels were asked for.
+            let ok = determinism(gpu, kernels)?.deterministic || crate::null_driver::enabled();
+            kernels.matrix_test = Some(ok);
+            ok
         }
-    }
-    let mut d = determinism(gpu, kernels)?;
-    // With the driver that computes nothing only the kernels were asked for.
-    d.deterministic |= crate::null_driver::enabled();
-    *CHECKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((name.clone(), d.deterministic));
-    if d.deterministic {
-        Ok(())
-    } else {
-        Err(refused(&name))
+    };
+    match ok {
+        true => Ok(()),
+        false => Err(refused(&gpu.caps().device_name)),
     }
 }
 
