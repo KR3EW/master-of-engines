@@ -122,7 +122,8 @@ pub struct BackendArgs {
     /// exactly; the drawn tokens are the same. Needs a file made from this checkpoint and recipe
     /// (0.5 GB) in this directory; without a directory in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`.
     /// `moe serve` makes it at the first start, which takes some minutes, and again if it is
-    /// damaged. Needs subgroups of 64 lanes. Off without this option.
+    /// damaged; if it cannot be made, the server starts without it. Needs subgroups of 64 lanes.
+    /// `off`: not, also where the device profile has it on.
     #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "auto")]
     pub head_screen: Option<PathBuf>,
     /// The checked file of `head_screen`.
@@ -1174,7 +1175,15 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
     check_dir(dir)?;
     let mut args = args.clone();
     if args.head_screen.is_some() && args.screen.is_none() {
-        args.screen = Some(crate::prepare::Screen::of(dir, &args)?.open()?);
+        match crate::prepare::Screen::of(dir, &args).and_then(|s| s.open()) {
+            Ok(screen) => args.screen = Some(screen),
+            // Nobody named a directory: the file only makes things faster.
+            Err(why) if args.head_screen.as_deref() == Some(Path::new("auto")) => {
+                crate::prepare::without(&why);
+                args.head_screen = None;
+            }
+            Err(e) => return Err(e),
+        }
     }
     let args = &args;
     let cache = args.kernel_cache_dir();

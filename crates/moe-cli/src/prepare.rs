@@ -174,6 +174,18 @@ pub struct Screen {
     recipe: moe_pack::Recipe,
 }
 
+/// Bytes of the file for the first supported model, a little more than it takes.
+const FILE_BYTES: usize = 540_000_000;
+
+/// Says that the program goes on without the screen, and why.
+pub fn without(why: &str) {
+    eprintln!(
+        "{}",
+        json!({"event": "head_screen_off", "reason": why,
+            "message": "Going on without the file: the answers are the same, writing is slower."})
+    );
+}
+
 impl Screen {
     /// Names the file. Reads the headers and samples of the weight files.
     pub fn of(dir: &Path, args: &BackendArgs) -> Result<Screen, String> {
@@ -241,22 +253,30 @@ impl Screen {
             "{}",
             json!({"event": "head_screen_missing", "file": self.file,
                 "key": self.key.to_string(), "reason": why,
-                "message": "making it from the checkpoint; this takes some minutes"})
+                "message": "Making a file with which the server writes faster; the answers are the \
+                    same without it. This start takes about four minutes longer, later ones do \
+                    not. --head-screen off does without."})
         );
+        self.writable()?;
         self.start()?;
         // A file that fails right after it was made is not made a second time.
         self.open()
     }
 
-    /// Starts the second process with the arguments of this one and waits for it. Any failure
-    /// ends the start: after a stop of the device nothing may open it again.
+    /// Whether the directory takes a file of this size, found out before minutes go into it: a
+    /// disk that stays full must not cost them at every start.
+    fn writable(&self) -> Result<(), String> {
+        let probe = self.file.with_extension("probe");
+        store(&probe, &vec![0u8; FILE_BYTES])
+            .and_then(|()| std::fs::remove_file(&probe))
+            .map_err(|e| format!("{}: {e}", self.file.display()))
+    }
+
+    /// Starts the second process with the arguments of this one and waits for it. A stop of the
+    /// device ends this one too: nothing may open it again. After any other failure the server
+    /// goes on without the file.
     fn start(&self) -> Result<(), String> {
-        let failed = |why: String| {
-            format!(
-                "--head-screen: {why}; {} was not made. Without --head-screen the server starts as before",
-                self.file.display()
-            )
-        };
+        let failed = |why: String| format!("{why}; {} was not made", self.file.display());
         let program = std::env::current_exe().map_err(|e| failed(e.to_string()))?;
         let mut child = std::process::Command::new(program)
             .args(std::env::args_os().skip(1))
@@ -298,11 +318,6 @@ impl Screen {
                 Ok(())
             }
         };
-        // A directory that cannot be written is found out before the model is loaded.
-        let probe = self.file.with_extension("probe");
-        store(&probe, b"")
-            .and_then(|()| std::fs::remove_file(&probe))
-            .map_err(|e| format!("{}: {e}", self.file.display()))?;
         let clock = Instant::now();
         let loaded = model::load(dir, None, args)?;
         let AnyBackend::Vulkan(mut vk) = loaded.backend else {
@@ -393,6 +408,27 @@ mod tests {
             store(&screen.file, &bytes[..len]).unwrap();
             assert!(screen.open().is_err());
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_written_is_only_a_reason() {
+        let dir = std::env::temp_dir().join(format!("moe-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        let screen = |file: PathBuf| Screen {
+            file,
+            key: moe_pack::Digest([5; 32]),
+            recipe: moe_pack::Recipe::fast_v0(),
+        };
+        // A file where the directory should be: refused before a second process is started.
+        let why = screen(dir.join("file/head-screen-x.bin")).open_or_make();
+        assert!(why.unwrap_err().contains("head-screen-x.bin"));
+        // The probe leaves nothing behind.
+        screen(dir.join("new/head-screen-x.bin"))
+            .writable()
+            .unwrap();
+        assert_eq!(std::fs::read_dir(dir.join("new")).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

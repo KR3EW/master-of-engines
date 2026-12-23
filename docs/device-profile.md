@@ -239,12 +239,12 @@ without it. Rows whose list becomes too long use the full matrix.
   `head-screen-<key>.bin`, 535 MB, in `DIR`, or without `DIR` in `$XDG_CACHE_HOME/moe` or
   `~/.cache/moe`. The key names the checkpoint and the recipe.
 - **First start.** `moe serve` starts itself once more, loads the model, reads 16 short built-in
-  texts, writes the file and then starts as usual. This takes some minutes and up to 2.5 GB of
-  host memory beside the model.
+  texts, writes the file and then starts as usual. This took about four minutes in the one
+  start it was measured in, and takes up to 2.5 GB of host memory beside the model.
 - **Later starts** check size, SHA-256, checkpoint and recipe, and compare the file with the
   matrix on the device. A damaged file is made again.
-- **If it cannot be made,** the start ends with the reason. Without the option the server starts
-  as before.
+- **If it cannot be made,** because the directory cannot be written or the disk is full, the log
+  says why (`head_screen_off`) and the server starts without it.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
 - **Not used** in a pass where a row asks for `logprobs`, `top_k`, `logit_bias` or `top_p` below
   1: these need every logit.

@@ -84,7 +84,7 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=2000))]
     read_pause_ms: Option<u32>,
     /// Set by the server for the process that prepares the file of `--head-screen`.
-    #[arg(long, hide = true, requires = "head_screen")]
+    #[arg(long, hide = true)]
     prepare_head_screen: bool,
     /// TCP port to bind on the configured host.
     #[arg(long)]
@@ -234,12 +234,18 @@ pub fn run(args: &Args) -> Result<String, String> {
     })?;
     let mut preparing = None;
     if backend.head_screen.is_some() {
-        let screen = crate::prepare::Screen::of(&args.model, &backend)?;
+        let screen = crate::prepare::Screen::of(&args.model, &backend);
         if args.prepare_head_screen {
             backend.head_screen = None;
-            preparing = Some(screen);
+            preparing = Some(screen?);
         } else {
-            backend.screen = Some(screen.open_or_make()?);
+            match screen.and_then(|s| s.open_or_make()) {
+                Ok(data) => backend.screen = Some(data),
+                Err(why) => {
+                    crate::prepare::without(&why);
+                    backend.head_screen = None;
+                }
+            }
         }
     }
     // Two processes, two traces.
