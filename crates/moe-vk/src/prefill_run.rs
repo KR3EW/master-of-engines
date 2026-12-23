@@ -4630,10 +4630,13 @@ impl Prefill {
                         }
                     }
                     // The routed experts wait for memory, the shared one computes; they touch
-                    // no buffer of each other but the weights. The checks read in between.
+                    // no buffer of each other but the weights. The audit reads in between.
                     let together = o.moe_beside && self.audit.is_none() && actives.is_empty();
                     let after = if together && !packs.is_empty() {
-                        pieces.extend(super::ops::beside(packs, vec![read]));
+                        // Both use the work buffer, in regions of their own. A barrier costs
+                        // less than a rule for it in the check.
+                        pieces.push(read);
+                        pieces.extend(packs);
                         pieces.extend(super::ops::beside(shared_w1, ups));
                         pieces.extend(super::ops::beside(shared_w2, downs));
                         Vec::new()
