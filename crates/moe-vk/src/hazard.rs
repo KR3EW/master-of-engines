@@ -240,7 +240,7 @@ pub enum SameStage {
     /// kernel of [`MATRIX_SEGMENT_KERNELS`]).
     Segments,
     /// Two stages whose ranges, from their push constants, do not meet
-    /// ([`disjoint_products`]), or parts of the index scores ([`score_parts`]).
+    /// ([`disjoint_products`], [`crate::prefill::gdplag::apart`]), or parts of the index scores ([`score_parts`]).
     Disjoint,
 }
 
@@ -409,7 +409,9 @@ impl Checker {
         };
         let excuse = |t: &Touch| match (&mine, &t.cmd) {
             (Some(a), Some(b)) => same_stage(a, b, &name(a.0)).or_else(|| {
-                disjoint_products(a, b, [&name(a.0), &name(b.0)]).then_some(SameStage::Disjoint)
+                let names = [&*name(a.0), &*name(b.0)];
+                (disjoint_products(a, b, names) || crate::prefill::gdplag::apart(a, b, names))
+                    .then_some(SameStage::Disjoint)
             }),
             _ => None,
         };

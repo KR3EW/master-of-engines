@@ -137,11 +137,16 @@ fn cut_piece(piece: &Piece, rows: u32, budget: f64, dispatch_s: f64) -> Result<V
             }
             Ok(out)
         }
-        (Stage::Work(w), Cut::Rows) => {
+        (Stage::Work(w), Cut::Rows | Cut::Span(..)) => {
             // The rows of the piece: fewer than those of the chunk for a part of it.
             let rows = match w.pc[11] {
                 0 => rows,
                 n => n.min(rows),
+            };
+            // A stretch keeps its place in the order; what follows of it waits as ever.
+            let (start, rows, waits) = match piece.cut {
+                Cut::Span(first, n) => (first, n.min(rows.saturating_sub(first)), w.barrier_before),
+                _ => (0, rows, true),
             };
             if rows == 0 {
                 return Ok(Vec::new());
@@ -161,11 +166,11 @@ fn cut_piece(piece: &Piece, rows: u32, budget: f64, dispatch_s: f64) -> Result<V
             while first < rows {
                 let n = per.min(rows - first);
                 let mut part = w.clone();
-                part.pc[10] = first;
+                part.pc[10] = start + first;
                 part.pc[11] = n;
                 part.seconds_per_unit = piece.row_seconds * f64::from(n) / f64::from(units.max(1));
-                part.barrier_before = true;
-                part.label = format!("{} rows {first}+{n}", w.label);
+                part.barrier_before = waits || first > 0;
+                part.label = format!("{} rows {}+{n}", w.label, start + first);
                 out.push((Stage::Work(part), units));
                 first += n;
             }

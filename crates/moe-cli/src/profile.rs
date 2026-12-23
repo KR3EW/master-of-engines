@@ -100,6 +100,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     // Growing memory: every start uses the kernels of its shorter classes too.
     add("grow".into(), &preset, &GROWN, &CHUNKS[..1])?;
     add("grow-plain".into(), &plain, &GROWN, &CHUNKS[..1])?;
+    let mut live = preset.clone();
+    live["prefill"]["pdense_live"] = true.into();
+    live["prefill"]["moe_beside"] = true.into();
+    live["prefill"]["gdp_beside"] = true.into();
+    add("live".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -332,6 +337,15 @@ struct Prompt {
     /// Taller tiles for the resident dense products.
     #[serde(default)]
     pdense_wide: bool,
+    /// Leave out the empty rows of the last tile of a dense product.
+    #[serde(default)]
+    pdense_live: bool,
+    /// Convolution and state of a GDP layer beside its input product, some rows behind.
+    #[serde(default)]
+    gdp_beside: bool,
+    /// The shared expert of a layer beside its routed experts.
+    #[serde(default)]
+    moe_beside: bool,
     /// Attention with merged weight sums and spaced rows (`p64m` instead of `p64`).
     #[serde(default)]
     attn_merged: bool,
@@ -383,6 +397,9 @@ impl Profile {
             || (p.pdense_x && !(p.pair != "s96" && p.next && p.ppair && !p.pmix))
             || (p.next && !p.resident)
             || ((p.pdense_wide || p.attn_merged || p.gdp_fold) && !p.pdense_x)
+            || (p.pdense_live && !p.pdense_wide)
+            || (p.moe_beside && !p.pdense_x)
+            || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
         {
             return Err("unsupported device profile".into());
         }
@@ -500,6 +517,9 @@ impl Profile {
             "4,256,p64"
         })?);
         p.pdense_wide = self.prefill.pdense_wide;
+        p.pdense_live = self.prefill.pdense_live;
+        p.moe_beside = self.prefill.moe_beside;
+        p.gdp_beside = self.prefill.gdp_beside;
         p.pgdp_fold = self.prefill.gdp_fold;
         p.index_coop = self.prefill.sieve;
         p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };

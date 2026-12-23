@@ -173,6 +173,15 @@ pub struct PrefillOptions {
     pub pdense_x: bool,
     /// Taller tiles for the resident dense products.
     pub pdense_wide: bool,
+    /// With `pdense_wide`: leave out the empty rows of the last token tile
+    /// ([`super::f16::wide::live_source`]).
+    pub pdense_live: bool,
+    /// Convolution and state of a GDP layer beside its input product, some rows behind
+    /// ([`super::gdplag`]). With `pdense_wide` and `pgdp_fold`.
+    pub gdp_beside: bool,
+    /// The shared expert beside the routed ones, without a barrier between them
+    /// ([`super::ops::beside`]).
+    pub moe_beside: bool,
     pub pgdp8: bool,
     /// Convolution and preparation of the GDP projections in one pass
     /// ([`super::gdpseq::fold`]), then the state kernel with eight state
@@ -235,6 +244,9 @@ impl Default for PrefillOptions {
             pdense_next: false,
             pdense_x: false,
             pdense_wide: false,
+            pdense_live: false,
+            moe_beside: false,
+            gdp_beside: false,
             pgdp8: false,
             pgdp_fold: false,
             pstream: false,
@@ -1845,7 +1857,8 @@ impl Prefill {
                 spec.x_base = at;
             }
             if self.wide() {
-                super::f16::wide::apply(gpu, kernels, &self.opts.cost, &spec, &mut out)?;
+                let live = self.opts.pdense_live.then_some(cx.rows);
+                super::f16::wide::apply(gpu, kernels, &self.opts.cost, &spec, live, &mut out)?;
             }
             if let Some(original) = original {
                 let mut packed = out.pop().expect("validated packed product");
@@ -3335,7 +3348,7 @@ impl Prefill {
                             &format!("{label} read"),
                         )?);
                     }
-                    pieces.extend(self.prod(
+                    let input = self.prod(
                         gpu,
                         kernels,
                         cx,
@@ -3345,7 +3358,26 @@ impl Prefill {
                         (work_, r.read.0, r.read.1),
                         (work_, r.proj.0, r.proj.1),
                         [0; 5],
-                    )?);
+                    )?;
+                    // Steps a stretch of rows apart, if the chunk is long enough.
+                    let lag = (o.gdp_beside
+                        && segs.len() == 1
+                        && self.wide()
+                        && o.pgdp_fold
+                        && !o.pgdp8
+                        && self.audit.is_none()
+                        && g == moe_twin::trunk::GdpShape::NANO
+                        && input.len() == 1)
+                        .then(|| super::gdplag::stretches(rows))
+                        .flatten();
+                    let input = if lag.is_some() {
+                        input
+                    } else {
+                        pieces.extend(input);
+                        Vec::new()
+                    };
+                    let tall = super::f16::wide::select("projections", proj.rows, proj.cols)
+                        .map(|form| (form, proj.format, proj.cols));
                     // The convolution over the rows; a row-parallel plan
                     // keeps its edges in the read-out and inner-value
                     // regions (adjacent), which nothing reads before the
@@ -3355,11 +3387,12 @@ impl Prefill {
                     let gated_end =
                         u64::from(r.gated.0) + u64::from(r.gated.1) * u64::from(o.max_rows);
                     // Parts before the last have their read-out in `gated` already.
-                    let edge = if gated_end == u64::from(r.hidden.0) && segs.len() == 1 {
-                        (r.gated.0, edge_end - u64::from(r.gated.0))
-                    } else {
-                        (r.hidden.0, edge_end - u64::from(r.hidden.0))
-                    };
+                    let edge =
+                        if gated_end == u64::from(r.hidden.0) && segs.len() == 1 && lag.is_none() {
+                            (r.gated.0, edge_end - u64::from(r.gated.0))
+                        } else {
+                            (r.hidden.0, edge_end - u64::from(r.hidden.0))
+                        };
                     let mut packed_post = false;
                     // The rows of a conversation follow each other; those of two do not.
                     for seg in segs {
@@ -3566,6 +3599,34 @@ impl Prefill {
                                         Live::Rows,
                                     ));
                                 }
+                            }
+                            if let (Some(cut), [whole]) = (&lag, &input[..]) {
+                                let steps = std::mem::take(pieces);
+                                let [edges, fold, state, post] = &steps[..] else {
+                                    return Err(region_err("steps of a GDP layer"));
+                                };
+                                let named = |p: &Piece, end: &str| matches!(&p.stage, Stage::Work(w) if w.label.ends_with(end));
+                                if !named(edges, " convolution edges")
+                                    || !named(fold, " convolution pack")
+                                    || !named(state, " state")
+                                    || !named(post, " read-out norm")
+                                {
+                                    return Err(region_err("order of a GDP layer"));
+                                }
+                                let spec =
+                                    tall.ok_or_else(|| region_err("no tall input product"))?;
+                                let live = o.pdense_live;
+                                pieces.extend(super::gdplag::pieces(
+                                    rows,
+                                    cut,
+                                    |at| {
+                                        super::f16::wide::stretch(
+                                            gpu, kernels, spec, live, whole, at,
+                                        )
+                                    },
+                                    [edges, fold, state],
+                                )?);
+                                pieces.push(post.clone());
                             }
                             // The input of projections is dead. Keep GDP norm output
                             // there so no writer can race an unconsumed raw value.
@@ -4201,8 +4262,8 @@ impl Prefill {
                     let ms = &model.moe;
                     let es = ms.experts_shape();
                     let rt = self.route_now(gpu);
-                    pieces.push(ff_read(gpu, kernels, mb.read, &label)?);
-                    pieces.extend(self.prod(
+                    let read = ff_read(gpu, kernels, mb.read, &label)?;
+                    let shared_w1 = self.prod(
                         gpu,
                         kernels,
                         cx,
@@ -4214,7 +4275,18 @@ impl Prefill {
                         (work_, r.read.0, r.read.1),
                         (work_, r.hidden.0, r.hidden.1),
                         [0; 5],
-                    )?);
+                    )?;
+                    let shared_w2 = self.prod(
+                        gpu,
+                        kernels,
+                        cx,
+                        format!("{label} shared w2"),
+                        mats.shared_w2,
+                        PfEpilogue::Store,
+                        (work_, r.hidden.0, r.hidden.1),
+                        (work_, r.shared.0, r.shared.1),
+                        [0; 5],
+                    )?;
                     let p = cx.arena.plan().placement(mats.experts)?;
                     let [seg] = p.segments.as_slice() else {
                         return Err(region_err(
@@ -4372,6 +4444,7 @@ impl Prefill {
                     } else {
                         None
                     };
+                    let mut packs = Vec::new();
                     let mut ups = Vec::new();
                     let mut actives = Vec::new();
                     let mut downs = Vec::new();
@@ -4404,7 +4477,7 @@ impl Prefill {
                             pc[8] = ms.experts;
                         }
                         if let Some(pipe) = pack {
-                            pieces.push(Piece::plain(
+                            packs.push(Piece::plain(
                                 Stage::Indirect {
                                     work: Work {
                                         label: format!("{label} experts pack part {k}"),
@@ -4517,9 +4590,23 @@ impl Prefill {
                             Live::Fixed(part_tiles),
                         ));
                     }
-                    pieces.extend(ups);
-                    pieces.extend(actives);
-                    pieces.extend(downs);
+                    // The routed experts wait for memory, the shared one computes; they touch
+                    // no buffer of each other but the weights. The checks read in between.
+                    let together = o.moe_beside && self.audit.is_none() && actives.is_empty();
+                    let after = if together && !packs.is_empty() {
+                        pieces.extend(super::ops::beside(packs, vec![read]));
+                        pieces.extend(super::ops::beside(shared_w1, ups));
+                        pieces.extend(super::ops::beside(shared_w2, downs));
+                        Vec::new()
+                    } else {
+                        pieces.push(read);
+                        pieces.extend(shared_w1);
+                        pieces.extend(packs);
+                        pieces.extend(ups);
+                        pieces.extend(actives);
+                        pieces.extend(downs);
+                        shared_w2
+                    };
                     if f16 && let Some(a) = &self.audit {
                         pieces.extend(a.experts(
                             &label,
@@ -4627,17 +4714,7 @@ impl Prefill {
                             )?);
                         }
                     }
-                    pieces.extend(self.prod(
-                        gpu,
-                        kernels,
-                        cx,
-                        format!("{label} shared w2"),
-                        mats.shared_w2,
-                        PfEpilogue::Store,
-                        (work_, r.hidden.0, r.hidden.1),
-                        (work_, r.shared.0, r.shared.1),
-                        [0; 5],
-                    )?);
+                    pieces.extend(after);
                     pieces.extend(self.prod(
                         gpu,
                         kernels,

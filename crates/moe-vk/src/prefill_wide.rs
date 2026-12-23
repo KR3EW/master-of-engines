@@ -164,14 +164,111 @@ pub fn source(
     ))
 }
 
+/// Whether a chunk of `rows` rows leaves enough of its last token tile empty for
+/// [`live_source`]: a thirty-second of its rows or more.
+pub fn mostly_live(form: Form, rows: u32) -> bool {
+    let tile = form.variant().tn();
+    form == Form::Flat || rows.next_multiple_of(tile) - rows < rows.div_ceil(32).max(32)
+}
+
+/// [`source`] of a form whose subgroups load their own activations: those past the last row
+/// leave out loads and products and only take part in the barriers. The others are unchanged.
+pub fn live_source(
+    form: Form,
+    format: WeightFormat,
+    cols: u32,
+    epilogue: &PfEpilogue,
+) -> Result<(String, String)> {
+    if form == Form::Flat {
+        return Err(Error::Plan("live rows: activations are staged".into()));
+    }
+    let (id, mut s) = source(form, format, cols, epilogue)?;
+    for (from, to) in [
+        (
+            "    CM_A fa[AH * FN];\n",
+            "    CM_A fa[AH * FN];\n    bool rows_ = sgn * FN * 16u < nrows;\n",
+        ),
+        (
+            "    [[unroll]] for (uint t = 0u; t + 1u < AH; t++) FETCH(t, t)\n",
+            "    if (rows_) { [[unroll]] for (uint t = 0u; t + 1u < AH; t++) FETCH(t, t) }\n",
+        ),
+        (
+            "        [[unroll]] for (uint kk = 0u; kk < KSTEPS; kk++) {\n            uint t =",
+            "        if (rows_) [[unroll]] for (uint kk = 0u; kk < KSTEPS; kk++) {\n            uint t =",
+        ),
+    ] {
+        s = replace_once(&s, from, to, "live rows")?;
+    }
+    Ok((format!("{id}/live"), s))
+}
+
+/// [`source`] (or [`live_source`]) for the rows from push constant 14 up to push constant 3:
+/// the same tiles as in the product of the whole chunk, if the first row starts one.
+pub fn from_source(
+    form: Form,
+    format: WeightFormat,
+    cols: u32,
+    epilogue: &PfEpilogue,
+    live: bool,
+) -> Result<(String, String)> {
+    let (id, mut s) = if live {
+        live_source(form, format, cols, epilogue)?
+    } else {
+        source(form, format, cols, epilogue)?
+    };
+    for (from, to) in [
+        (
+            "uint n0 = (band_ * BAND + inb_ % gsz_) * TN;",
+            "uint n0 = (band_ * BAND + inb_ % gsz_) * TN + pc.p[14];",
+        ),
+        ("uint live = LIVE;", "uint live = min(LIVE, pc.p[3]);"),
+    ] {
+        s = replace_once(&s, from, to, "rows from")?;
+    }
+    Ok((format!("{id}/from"), s))
+}
+
+/// The part of a finished product of [`apply`] for the rows `[first, end)` of its chunk.
+pub(crate) fn stretch(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    spec: (Form, WeightFormat, u32),
+    live: bool,
+    whole: &Piece,
+    (first, end): (u32, u32),
+) -> Result<Piece> {
+    let (form, format, cols) = spec;
+    let v = form.variant();
+    let mut piece = whole.clone();
+    let Stage::Work(w) = &mut piece.stage else {
+        return Err(Error::Plan("stretch of a product: no work".into()));
+    };
+    if !first.is_multiple_of(v.tn()) || first >= end || w.pc[3] != 0 || w.pc[14] != 0 {
+        return Err(Error::Plan(format!("{}: rows {first} to {end}", w.label)));
+    }
+    let live = live && !mostly_live(form, end - first);
+    let epilogue = PfEpilogue::Store;
+    let parts = format_args!("wide from {form:?} {format:?} {cols} {live}");
+    w.pipeline = made(gpu, kernels, parts, v.subgroup, || {
+        from_source(form, format, cols, &epilogue, live)
+    })?;
+    let tiles = (end - first).div_ceil(v.tn());
+    w.seconds_per_unit *= f64::from(tiles) / f64::from(w.x_groups.max(1));
+    w.x_groups = tiles;
+    (w.pc[3], w.pc[14]) = (end, first);
+    Ok(piece)
+}
+
 /// Replaces the kernel of a finished resident product whose activations are
 /// already bound as FP16. Buffers, offsets and tail parameters stay; only
-/// the packed hidden rows change their stride, on both sides of the pair.
+/// the packed hidden rows change their stride, on both sides of the pair. `rows`: those of the
+/// chunk, to leave out the empty ones ([`live_source`]).
 pub(crate) fn apply(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
     cost: &PfCost,
     spec: &ProdSpec,
+    rows: Option<u32>,
     pieces: &mut [Piece],
 ) -> Result<()> {
     let m = spec.matrix;
@@ -243,9 +340,14 @@ pub(crate) fn apply(
         max_rows: spec.max_rows,
     };
     let (format, cols, epilogue) = (m.format, m.cols, &spec.epilogue);
-    let parts = format_args!("wide {form:?} {format:?} {cols} {epilogue:?}");
+    let live = rows.is_some_and(|rows| !mostly_live(form, rows));
+    let parts = format_args!("wide {form:?} {format:?} {cols} {epilogue:?} {live}");
     let pipe = made(gpu, kernels, parts, v.subgroup, || {
-        source(form, format, cols, epilogue)
+        if live {
+            live_source(form, format, cols, epilogue)
+        } else {
+            source(form, format, cols, epilogue)
+        }
     })?;
     piece.stage = dense_stage(
         w.label,
@@ -330,6 +432,56 @@ mod tests {
             if let Some(kernels) = &kernels {
                 spirv(kernels, &g).unwrap();
             }
+            if form == Form::Flat {
+                assert!(live_source(form, fmt, k, &epi).is_err());
+                continue;
+            }
+            // The products keep their text; only who computes them changes.
+            let (id, l) = live_source(form, fmt, k, &epi).unwrap();
+            assert!(id.ends_with("/live"));
+            assert_eq!(l.matches("if (rows_)").count(), 2);
+            let back = l
+                .replace("    bool rows_ = sgn * FN * 16u < nrows;\n", "")
+                .replace("if (rows_) { [[unroll]]", "[[unroll]]")
+                .replace("FETCH(t, t) }", "FETCH(t, t)")
+                .replace("if (rows_) [[unroll]]", "[[unroll]]");
+            assert_eq!(back, g);
+            for live in [false, true] {
+                let (id, f) = from_source(form, fmt, k, &epi, live).unwrap();
+                assert!(id.ends_with("/from"));
+                let back = f
+                    .replace("* TN + pc.p[14];", "* TN;")
+                    .replace("min(LIVE, pc.p[3])", "LIVE");
+                assert_eq!(back, if live { l.clone() } else { g.clone() });
+                // Free words: nothing else of this kernel reads them (the grouped experts,
+                // left out of the text by its mode, do).
+                let own = f.replace("pc.p[2] + e * pc.p[3];", "");
+                assert_eq!(own.matches("pc.p[14]").count(), 1);
+                assert_eq!(own.matches("pc.p[3]").count(), 1);
+                if let Some(kernels) = &kernels {
+                    spirv(kernels, &f).unwrap();
+                }
+            }
+            if let Some(kernels) = &kernels {
+                spirv(kernels, &l).unwrap();
+            }
         }
+    }
+
+    #[test]
+    fn only_chunks_with_many_empty_rows_take_the_live_kernel() {
+        for (rows, live) in [
+            (2, true),
+            (100, true),
+            (240, false),
+            (533, true),
+            (1058, true),
+        ] {
+            assert_eq!(!mostly_live(Form::Rows256, rows), live, "{rows}");
+        }
+        for rows in [256, 2048, 8386, 10240] {
+            assert!(mostly_live(Form::Rows256, rows), "{rows}");
+        }
+        assert!(mostly_live(Form::Flat, 2));
     }
 }

@@ -123,6 +123,14 @@ taller tiles for the resident dense products and spaces the rows between paired 
 `attn_merged` joins the weight sums of the attention with its products and spaces their
 rows, and `gdp_fold` prepares the GDP convolution in one pass. All are on by default.
 
+Three switches change who computes what and when, not the products, and are off by default.
+`pdense_live` leaves out the rows past the end of a prompt in the last tile of the dense products
+when they are many, which concerns short prompts. `moe_beside` runs the shared expert of a layer
+beside its routed experts instead of before and after them: one computes while the others wait for
+memory.
+`gdp_beside` runs convolution and state of a GDP layer beside its input product, a stretch
+of rows behind it; prompts of at least 768 tokens use it.
+
 The planner learns the rates of the device from what ran. Copies and fills alone teach
 nothing, and a slow submission with a short estimate counts only when a second one
 confirms it. Otherwise one late fence would cut every later chunk into tiny pieces.

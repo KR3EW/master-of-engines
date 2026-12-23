@@ -10,6 +10,69 @@ use crate::trunk::MatrixRef;
 
 use super::kern::{PC_UNIT_OFFSET, PfEpilogue, PfKey, PfProdKey, RowSource, Tiling};
 
+/// `first` and `second` without a barrier between them: one waits for memory while the other
+/// computes. The caller answers for it that neither reads or overwrites what the other writes.
+///
+/// A device starts the groups of a queue in order, so two long pieces one after the other only
+/// meet at their ends. A single product that may be cut along its units is therefore dealt out
+/// between the pieces of the other side. The barrier of the first piece stays, and only that.
+pub(crate) fn beside(first: Vec<Piece>, second: Vec<Piece>) -> Vec<Piece> {
+    let work = |p: &Piece| matches!(p.stage, Stage::Work(_) | Stage::Indirect { .. });
+    let inner = |v: &[Piece]| {
+        v.iter().skip(1).any(|p| match &p.stage {
+            Stage::Work(w) | Stage::Indirect { work: w, .. } => w.barrier_before,
+            _ => true,
+        })
+    };
+    if !first.iter().chain(&second).all(work) || inner(&first) || inner(&second) {
+        // Steps that build on each other: one side after the other, as they are.
+        return first.into_iter().chain(second).collect();
+    }
+    let first = match <[Piece; 1]>::try_from(first) {
+        Ok([one]) => deal(one, second.len() as u32 + 1),
+        Err(several) => several,
+    };
+    let (a, b) = (first.len(), second.len());
+    let mut second = second.into_iter();
+    let mut out = Vec::with_capacity(a + b);
+    for (i, piece) in first.into_iter().enumerate() {
+        out.push(piece);
+        // After part `i` of `a`, the same share of the other side.
+        let share = ((i + 1) * b).div_ceil(a) - (i * b).div_ceil(a);
+        out.extend(second.by_ref().take(share));
+    }
+    for piece in out.iter_mut().skip(1) {
+        if let Stage::Work(w) | Stage::Indirect { work: w, .. } = &mut piece.stage {
+            w.barrier_before = false;
+        }
+    }
+    out
+}
+
+/// Cuts a piece along its units into at most `parts` of about the same size.
+fn deal(piece: Piece, parts: u32) -> Vec<Piece> {
+    let (Stage::Work(w), Cut::Units, Live::Fixed(units)) = (&piece.stage, piece.cut, piece.live)
+    else {
+        return vec![piece];
+    };
+    let parts = parts.min(units).max(1);
+    let mut out = Vec::new();
+    for i in 0..parts {
+        let (from, to) = (i * units / parts, (i + 1) * units / parts);
+        let mut part = w.clone();
+        part.pc[PC_UNIT_OFFSET] += from;
+        part.max_units = to - from;
+        out.push(Piece {
+            stage: Stage::Work(part),
+            live: Live::Fixed(to - from),
+            weight_bytes: piece.weight_bytes / u64::from(parts),
+            macs_per_row: piece.macs_per_row / u64::from(parts),
+            ..piece.clone()
+        });
+    }
+    out
+}
+
 /// Builds (or fetches) the pipeline of a prefill kernel.
 pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &PfKey) -> Result<PipelineId> {
     let id = key.id();
@@ -68,6 +131,8 @@ pub enum Cut {
     /// Along the rows of the chunk (GDP state and convolution): push
     /// constants 10 (first row) and 11 (rows).
     Rows,
+    /// As [`Cut::Rows`], for a stretch of the chunk: first row and number of rows.
+    Span(u32, u32),
 }
 
 /// Where the live unit count of a piece comes from.
@@ -247,4 +312,74 @@ pub fn prod_pieces(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn product(units: u32, pipeline: u32, barrier: bool) -> Piece {
+        let mut w = Work {
+            label: format!("p{pipeline}"),
+            pipeline: PipelineId(pipeline),
+            buffers: [BufferId(0); BINDINGS - 1],
+            pc: [0; PC_WORDS],
+            x_groups: 3,
+            max_units: units,
+            seconds_per_unit: 1e-3,
+            weight_bytes_per_unit: 0,
+            barrier_before: barrier,
+            count_source: 0,
+        };
+        w.pc[PC_UNIT_OFFSET] = 7;
+        Piece {
+            cut: Cut::Units,
+            ..Piece::plain(Stage::Work(w), Live::Fixed(units))
+        }
+    }
+
+    #[test]
+    fn pieces_beside_each_other_keep_every_unit_and_one_barrier() {
+        for units in [1, 3, 16, 32] {
+            for others in [1, 2, 9, 40] {
+                let second: Vec<_> = (0..others).map(|k| product(5, 100 + k, k == 0)).collect();
+                let out = beside(vec![product(units, 0, true)], second);
+                let works: Vec<&Work> = out
+                    .iter()
+                    .map(|p| match &p.stage {
+                        Stage::Work(w) => w,
+                        _ => panic!("a product"),
+                    })
+                    .collect();
+                let barriers: Vec<bool> = works.iter().map(|w| w.barrier_before).collect();
+                assert!(barriers[0] && !barriers[1..].contains(&true));
+                // Every unit of the cut product once and in order, the others complete.
+                let mut next = 7;
+                for (w, p) in works.iter().zip(&out).filter(|(w, _)| w.pipeline.0 == 0) {
+                    assert_eq!(w.pc[PC_UNIT_OFFSET], next);
+                    assert_eq!(p.live, Live::Fixed(w.max_units));
+                    assert!(w.max_units > 0);
+                    next += w.max_units;
+                }
+                assert_eq!(next, 7 + units);
+                let rest: Vec<u32> = works
+                    .iter()
+                    .map(|w| w.pipeline.0)
+                    .filter(|p| *p > 0)
+                    .collect();
+                assert_eq!(rest, (100..100 + others).collect::<Vec<_>>());
+                // Not one after the other if both sides have several parts.
+                let last = works.iter().rposition(|w| w.pipeline.0 == 0).unwrap();
+                assert!(units == 1 || last > 1, "{units} {others}");
+            }
+        }
+    }
+
+    #[test]
+    fn steps_that_build_on_each_other_stay_in_line() {
+        let first = vec![product(4, 0, true), product(4, 1, true)];
+        let second = vec![product(4, 2, true)];
+        let all: Vec<_> = first.iter().chain(&second).cloned().collect();
+        assert_eq!(beside(first, second), all);
+    }
 }
