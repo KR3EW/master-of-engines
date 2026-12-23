@@ -258,6 +258,11 @@ every `every_us` while the GPU computes. With an idle processor the
 clocks of memory and fabric fall on this machine, and long prompts depend on them. The thread rests as soon as no request is computed, and no output bit depends on it.
 Leave the entry out to switch it off.
 
+`final_stretch_us` (0, the default, to 5000) is for the thread that waits for a pass. It sleeps
+until that long before the expected end and then asks for the rest of the time, so that it does
+not start the next pass on a core that just woke up. It costs that much time of one core per
+pass. Deadlines stay the same, and no output bit depends on it.
+
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
 workspace and resident panels. At 24576 it requires at least 71.4 GB plus 4 GB of

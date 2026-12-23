@@ -354,6 +354,10 @@ functions! {
             }
         }
     }
+    fence_status(_d: vk::Device, _f: vk::Fence) -> vk::Result {
+        // Not yet: whoever only asks has to wait in the end, and gets the answer there.
+        vk::Result::NOT_READY
+    }
     reset_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence) -> vk::Result {
         vk::Result::SUCCESS
     }
@@ -545,6 +549,7 @@ fn function(name: &CStr) -> vk::PFN_vkVoidFunction {
         b"vkWaitForFences" => wait_fences,
         b"vkQueueSubmit" => submit,
         b"vkResetFences" => reset_fences,
+        b"vkGetFenceStatus" => fence_status,
         b"vkGetPhysicalDeviceQueueFamilyProperties" => queue_families,
         b"vkGetPhysicalDeviceMemoryProperties" => get_memory,
         b"vkGetPhysicalDeviceMemoryProperties2" => get_memory2,

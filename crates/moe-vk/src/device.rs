@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// Number of storage-buffer bindings every kernel sees (set 0, bindings 0..6).
@@ -108,6 +109,9 @@ pub struct DeviceConfig {
     pub max_abort_s: Option<f64>,
     /// Keep the processor awake while the device computes ([`crate::stir`]). `None`: no.
     pub stir: Option<crate::stir::Stir>,
+    /// Microseconds before the expected end of a repeated submission from which on the waiting
+    /// thread asks instead of sleeping; 0: it sleeps until the end.
+    pub final_stretch_us: u32,
 }
 
 impl Default for DeviceConfig {
@@ -132,6 +136,7 @@ impl Default for DeviceConfig {
             cache_walk: None,
             max_abort_s: None,
             stir: None,
+            final_stretch_us: 0,
         }
     }
 }
@@ -1197,6 +1202,8 @@ pub struct Recorded {
     used: Vec<u32>,
     cbs: Vec<vk::CommandBuffer>,
     fences: Vec<vk::Fence>,
+    /// Nanoseconds to expect of each submission; 0: it never ran.
+    expected: Vec<std::sync::atomic::AtomicU64>,
     dispatches: Vec<u32>,
     buffers: Vec<BufferId>,
     /// Ranges of sparse buffers its copies and fills use.
@@ -1215,6 +1222,7 @@ impl Recorded {
             used: Vec::new(),
             cbs: Vec::new(),
             fences: Vec::new(),
+            expected: Vec::new(),
             dispatches: Vec::new(),
             buffers: Vec::new(),
             ranges: Vec::new(),
@@ -1225,6 +1233,12 @@ impl Recorded {
     /// Number of submissions one replay makes.
     pub fn submissions(&self) -> usize {
         self.cbs.len()
+    }
+
+    /// Submission `s` took `ns` nanoseconds.
+    fn took(&self, s: usize, ns: u64) {
+        let before = self.expected[s].load(Ordering::Relaxed);
+        self.expected[s].store(crate::stretch::expect(before, ns), Ordering::Relaxed);
     }
 
     /// Number of dispatch commands recorded over all submissions.
@@ -1885,15 +1899,58 @@ impl Gpu {
     /// # Safety
     /// The fences belong to this device and to submissions made before.
     unsafe fn await_fences(&self, fences: &[vk::Fence], ns: u64) -> ash::prelude::VkResult<()> {
+        // SAFETY: passed on from the caller.
+        unsafe { self.await_expected(fences, ns, 0) }
+    }
+
+    /// [`Gpu::await_fences`] for what took `expected` nanoseconds before
+    /// ([`DeviceConfig::final_stretch_us`]).
+    ///
+    /// # Safety
+    /// As there.
+    unsafe fn await_expected(
+        &self,
+        fences: &[vk::Fence],
+        ns: u64,
+        expected: u64,
+    ) -> ash::prelude::VkResult<()> {
         if let Some(s) = &self.stirrer {
             s.work(true);
         }
-        // SAFETY: passed on from the caller.
-        let r = unsafe { self.device.wait_for_fences(fences, true, ns) };
+        let start = Instant::now();
+        let lead = u64::from(self.cfg.final_stretch_us) * 1000;
+        let r = crate::stretch::wait(
+            (expected, lead, ns),
+            || start.elapsed().as_nanos() as u64,
+            // SAFETY: passed on from the caller.
+            |ns| match unsafe { self.device.wait_for_fences(fences, true, ns) } {
+                Ok(()) => Ok(true),
+                Err(vk::Result::TIMEOUT) => Ok(false),
+                Err(e) => Err(e),
+            },
+            || {
+                for f in fences {
+                    // SAFETY: as above.
+                    if !unsafe { self.device.get_fence_status(*f) }? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        );
         if let Some(s) = &self.stirrer {
             s.work(false);
         }
-        r
+        match r {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(vk::Result::TIMEOUT),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Changes [`DeviceConfig::final_stretch_us`]. No result depends on it.
+    pub fn set_final_stretch(&mut self, us: u32) {
+        self.cfg.final_stretch_us = us;
     }
 
     /// Waits until `need` more bytes fit into the memory of the machine, at most
@@ -2470,6 +2527,7 @@ impl Gpu {
         };
         let mut rec = Recorded {
             measured_decode: false,
+            expected: submissions.iter().map(|_| Default::default()).collect(),
             details: submissions.iter().map(|v| audit::info(v)).collect(),
             ranges: submissions
                 .iter()
@@ -3074,7 +3132,8 @@ impl Gpu {
                         .queue_submit(self.queue, &si, *fence)
                         .and_then(|()| {
                             let left = u128::from(limit).saturating_sub(t.elapsed().as_nanos());
-                            self.await_fences(&[*fence], left as u64)
+                            let expected = rec.expected[s].load(Ordering::Relaxed);
+                            self.await_expected(&[*fence], left as u64, expected)
                         });
                     (t, t.elapsed().as_nanos(), result)
                 };
@@ -3107,6 +3166,7 @@ impl Gpu {
                 {
                     *self.admitted.entry(id).or_default() |= phase;
                 }
+                rec.took(s, ns as u64);
                 stats.seconds.push(ns as f64 * 1e-9);
             }
             stats.finish(start.elapsed().as_secs_f64(), self.cfg.budget_s);
@@ -3126,10 +3186,12 @@ impl Gpu {
                         if let Err(e) = self.device.queue_submit(self.queue, &si, *fence) {
                             return Err(self.device_err("queue submit", e));
                         }
-                        if let Err(e) = self.await_fences(&[*fence], wait_ns) {
+                        let expected = rec.expected[s].load(Ordering::Relaxed);
+                        if let Err(e) = self.await_expected(&[*fence], wait_ns, expected) {
                             return Err(self.unfinished("wait for fence", e));
                         }
                         let secs = t.elapsed().as_secs_f64();
+                        rec.took(s, (secs * 1e9) as u64);
                         self.device
                             .reset_fences(&[*fence])
                             .map_err(vk_err("reset fence"))?;
@@ -3256,7 +3318,7 @@ impl Gpu {
             self.counters.add_pass(&stats);
             return Ok(stats);
         }
-        let [first, _, last] = parts;
+        let [first, link, last] = parts;
         let guard = first.guard.map(|(g, _)| g);
         if guard != last.guard.map(|(g, _)| g) {
             return Err(Error::Plan("joined sequences with different guards".into()));
@@ -3303,8 +3365,10 @@ impl Gpu {
             return Err(self.device_err("queue submit", e));
         }
         let left = u128::from(limit).saturating_sub(start.elapsed().as_nanos()) as u64;
+        // The link never runs alone: its expected time is that of the whole.
+        let expected = link.expected[0].load(Ordering::Relaxed);
         // SAFETY: the fence belongs to the submission above.
-        let waited = unsafe { self.await_fences(&[fence], left) };
+        let waited = unsafe { self.await_expected(&[fence], left, expected) };
         let ns = start.elapsed().as_nanos();
         if let Err(e) = waited {
             if auditing {
@@ -3319,6 +3383,7 @@ impl Gpu {
             Some(g) => self.check_joined(g, tokens[0]),
             None => Ok(()),
         };
+        link.took(0, ns as u64);
         let expired = ns >= u128::from(limit) || ns >= 99_000_000;
         if auditing {
             audit::note(

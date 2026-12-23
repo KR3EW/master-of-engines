@@ -22,8 +22,9 @@ fn open(guard: bool) -> Gpu {
 
 /// Runs two submissions and tidies everything up. Whether the run failed, whether the device
 /// counts as lost, and what went back too early.
-fn run(answer: Answer, mode: RunMode) -> (bool, bool, u64) {
+fn run(answer: Answer, mode: RunMode, stretch: u32) -> (bool, bool, u64) {
     let mut gpu = open(false);
+    gpu.set_final_stretch(stretch);
     let a = gpu.create_buffer(4096).unwrap();
     let b = gpu.create_buffer(4096).unwrap();
     let copy = vec![Cmd::Copy {
@@ -34,6 +35,10 @@ fn run(answer: Answer, mode: RunMode) -> (bool, bool, u64) {
         bytes: 4096,
     }];
     let work = gpu.record(&[copy.clone(), copy]).unwrap();
+    if stretch > 0 {
+        // Only what ran before has an expected end.
+        gpu.run(&work, mode).unwrap();
+    }
     let before = null_driver::given_back_too_early();
     null_driver::take_submissions(answer);
     let failed = gpu.run(&work, mode).is_err();
@@ -64,16 +69,22 @@ fn run(answer: Answer, mode: RunMode) -> (bool, bool, u64) {
 #[test]
 fn nothing_goes_back_while_work_may_be_under_way() {
     let mut wrong = Vec::new();
-    for mode in [RunMode::Measured, RunMode::Batched] {
-        let done = run(Answer::Done, mode);
+    // Asking for the end instead of sleeping changes none of it.
+    let modes = [
+        (RunMode::Measured, 0),
+        (RunMode::Measured, 5000),
+        (RunMode::Batched, 0),
+    ];
+    for (mode, stretch) in modes {
+        let done = run(Answer::Done, mode, stretch);
         assert_eq!(done, (false, false, 0), "{mode:?}");
         for answer in [Answer::RunsOut, Answer::WaitFails, Answer::Refused] {
             // One at a time, nothing is under way when the next is refused.
             if answer == Answer::Refused && mode == RunMode::Measured {
                 continue;
             }
-            let got = run(answer, mode);
-            println!("{answer:?}, {mode:?}: failed, lost, too early {got:?}");
+            let got = run(answer, mode, stretch);
+            println!("{answer:?}, {mode:?}, {stretch}: failed, lost, too early {got:?}");
             if got != (true, true, 0) {
                 wrong.push((answer, mode, got));
             }

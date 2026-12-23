@@ -54,7 +54,7 @@ pub struct Args {
     #[arg(long)]
     model: PathBuf,
     /// The runs: a JSON file `{"runs": [{"name", "prompt" | "prompt_file", "max_tokens",
-    /// "seed", "temperature", "draft", "draft_sources", "copy_rows", "copy_edits", "copy_blocks", "sure_source", "keep_shortlist",
+    /// "seed", "temperature", "draft", "draft_sources", "copy_rows", "copy_edits", "copy_blocks", "sure_source", "keep_shortlist", "final_stretch_us",
     /// "draft_shortlist",
     /// "draft_shortlist_in_step", "kernel_tuning", "time_limit_s"}, ...]}` (all but `name` and
     /// the prompt optional).
@@ -311,6 +311,8 @@ struct Run {
     sure_source: Option<bool>,
     /// `--keep-shortlist` for this run.
     keep_shortlist: Option<bool>,
+    /// `final_stretch_us` of the device profile for this run.
+    final_stretch_us: Option<u32>,
     chain: bool,
     /// `join_draft`: a draft of one step goes in one submission with its pass (default: the
     /// profile's; only with a profile that has it, the start proves its kernel).
@@ -402,6 +404,15 @@ fn parse_runs(v: &Value, base: &std::path::Path) -> Result<Vec<Run>, String> {
             copy_blocks: r["copy_blocks"].as_bool(),
             sure_source: r["sure_source"].as_bool(),
             keep_shortlist: r["keep_shortlist"].as_bool(),
+            final_stretch_us: match &r["final_stretch_us"] {
+                Value::Null => None,
+                v => Some(
+                    v.as_u64()
+                        .and_then(|us| u32::try_from(us).ok())
+                        .filter(|us| *us <= crate::profile::MAX_STRETCH_US)
+                        .ok_or("final_stretch_us: 0 to 5000")?,
+                ),
+            },
             chain: false,
             join: r.get("join_draft").and_then(Value::as_bool),
             shortlist: r["draft_shortlist"].as_bool().unwrap_or(false),
@@ -434,6 +445,10 @@ pub fn run(args: &Args) -> Result<String, String> {
         return Err("--users: batch runs write one conversation at a time".into());
     }
     let mut runs = runs_of(&args.runs, backend_args.profile.as_ref())?;
+    let stretch = backend_args.profile.as_ref().map(|p| p.final_stretch());
+    for r in &mut runs {
+        r.final_stretch_us = r.final_stretch_us.or(stretch);
+    }
     let t_load = Instant::now();
     if let Some(device) = &args.kernel_cache_for {
         backend_args.cache_walk =
@@ -573,6 +588,7 @@ fn one(
         let mut b = shared.lock();
         b.set_draft_chain(r.chain);
         b.set_join(r.join.unwrap_or(false));
+        b.set_final_stretch(r.final_stretch_us.unwrap_or(0));
         b.set_draft_shortlist_enabled(r.shortlist);
         b.set_draft_shortlist_in_step(r.shortlist_in_step);
         let tuning = match &r.tuning {
@@ -697,6 +713,7 @@ fn one(
         "copy_blocks": r.copy_blocks,
         "sure_source": r.sure_source,
         "keep_shortlist": r.keep_shortlist,
+        "final_stretch_us": r.final_stretch_us,
         "draft_chain":r.chain,"chain_steps":after-before,
         "joined_passes":pairs-joined.0,"joined_missed":missed-joined.1,
         "draft_shortlist": r.shortlist,

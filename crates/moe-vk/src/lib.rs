@@ -71,6 +71,7 @@ pub mod selftest;
 pub mod seq;
 /// Keeps the processor from falling asleep while the device computes.
 pub mod stir;
+mod stretch;
 pub mod synth;
 pub mod trunk;
 pub mod trunk_run;

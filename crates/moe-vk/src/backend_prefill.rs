@@ -1228,6 +1228,11 @@ impl VkBackend {
         (found, owners.into_iter().collect())
     }
 
+    /// See [`crate::DeviceConfig::final_stretch_us`].
+    pub fn set_final_stretch(&mut self, us: u32) {
+        self.gpu.set_final_stretch(us);
+    }
+
     /// Changes the threshold of the prefill path (`0`: every pass takes the
     /// write path, as before the prefill path existed).
     pub fn set_prefill_threshold(&mut self, rows: u32) {

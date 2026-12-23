@@ -305,6 +305,10 @@ pub struct Profile {
     /// Wake one core for a moment every few milliseconds while the GPU computes.
     #[serde(default)]
     awake: Option<Awake>,
+    /// Microseconds before the expected end of a pass from which on the waiting thread asks
+    /// instead of sleeping; 0: never.
+    #[serde(default)]
+    final_stretch_us: u32,
     /// Threads that read the weight files in order ahead of their use; 0: none.
     #[serde(default)]
     load_readers: usize,
@@ -347,7 +351,15 @@ struct Awake {
     every_us: u32,
 }
 
+/// Most of `final_stretch_us`: asking keeps a core busy.
+pub const MAX_STRETCH_US: u32 = 5000;
+
 impl Profile {
+    /// The final stretch of the profile, in microseconds.
+    pub fn final_stretch(&self) -> u32 {
+        self.final_stretch_us
+    }
+
     /// The draft policy of the profile, by its name.
     pub fn policy(&self) -> String {
         if self.one_or_two {
@@ -363,6 +375,7 @@ impl Profile {
             || (v.one_or_two && v.draft != 2)
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
             || ((v.copy_edits || v.copy_blocks) && v.copy_rows == 0)
+            || v.final_stretch_us > MAX_STRETCH_US
             || (v.keep_shortlist && v.write["fast"].get("draft_panel").is_none())
             || !CHUNKS.contains(&p.chunk)
             || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
@@ -474,6 +487,7 @@ impl Profile {
             awake_us: a.awake_us,
             every_us: a.every_us,
         });
+        o.device.final_stretch_us = self.final_stretch_us;
         o.load.readers = self.load_readers.min(MAX_LOAD_READERS);
         o.max_conversations = HELD as u32 + 1;
         // All their pages in one buffer, as large as the memory plan counts them: the write
