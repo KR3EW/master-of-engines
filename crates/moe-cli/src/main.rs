@@ -1,6 +1,7 @@
 //! The `moe` command line tool.
 
 mod batch;
+mod begin;
 mod calibrate;
 mod check;
 mod generate;
@@ -49,7 +50,7 @@ enum Command {
     /// takes no new requests and lets running answers finish for MOE_SHUTDOWN_GRACE_S seconds
     /// (default 30); a second signal stops at once. Refuses to start, naming the missing files,
     /// if the model directory is incomplete.
-    Serve(serve::Args),
+    Serve(Box<serve::Args>),
     /// Load a model once and answer a list of prompts with different draft settings, one JSON
     /// line per run (Vulkan backend; for measurements).
     Batch(batch::Args),

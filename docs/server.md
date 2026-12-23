@@ -185,6 +185,24 @@ run after the answer is out, in submissions of at most 32 MiB. Host memory holds
 wrote; it is never logged, it is gone when the server stops, and it is written to disk only if
 you name a directory for that (`--disk-dir`, below).
 
+### Beginnings that are read first
+
+Every chat of a client starts with the same system prompt and the same tools. After a start of the
+server the first chat waits until they are read. `moe serve --read-first FILE` reads them before the
+server opens:
+
+- A text file is a system prompt. A `.json` file is the body of a chat request; `messages`, `tools`
+  and `reasoning_effort` count, everything else in it is ignored.
+- **It only helps where the file and the prompt of the client begin with the same words, to the
+  letter.** The tokens are compared from the start, and the first difference ends the match: a date
+  or a time in the system prompt makes everything after it be read again, for every chat. Clients
+  often put one there. The log of the first request says how many tokens were reused
+  (`cached_tokens`); if it is a small number, look for what changes near the top.
+- The option can be given up to eight times. The start takes as long as reading the files, and each one
+  takes the place of a finished conversation until that place is needed.
+- The answers are the same as without it. A file that cannot be read as a prompt is named in the
+  log, and the server starts without it. The log never has the text.
+
 ### Long conversations
 
 With `--grow-context` a conversation takes memory as it grows, up to `--max-context` tokens, and

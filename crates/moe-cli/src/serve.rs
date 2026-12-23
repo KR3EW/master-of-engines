@@ -138,6 +138,13 @@ pub struct Args {
     /// prompt, so that a later turn finds it read. A very large number: never.
     #[arg(long, default_value_t = 300)]
     reread_after_ms: u64,
+    /// Read the beginning of chats before the server opens, so that the first chat with it
+    /// does not wait: a text file is a system prompt, a `.json` file the body of a chat
+    /// request with `messages`, `tools` and `reasoning_effort`. It must be what the client
+    /// sends, to the letter. The start takes as long as reading it; the answers are the same.
+    /// May be given up to eight times. Needs room for finished conversations.
+    #[arg(long, value_name = "FILE")]
+    read_first: Vec<PathBuf>,
     /// Print the memory plan of the Vulkan backend for these settings (weights and the
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
     #[arg(long)]
@@ -382,6 +389,18 @@ pub fn run(args: &Args) -> Result<String, String> {
         let plan = model::plan_only(&args.model, &backend)?;
         return Ok(plan.to_string());
     }
+    // Before the model is loaded, like everything that can be wrong with the arguments.
+    if args.read_first.len() > crate::begin::MOST {
+        return Err(format!(
+            "--read-first: at most {} files",
+            crate::begin::MOST
+        ));
+    }
+    let beginnings = args
+        .read_first
+        .iter()
+        .map(|file| crate::begin::Beginning::open(file))
+        .collect::<Result<Vec<_>, _>>()?;
     model::first_use_limit(args.backend.abort_after, args.backend.first_use_abort_after)?;
     if !(args.backend.fence_timeout > 0. && args.backend.fence_timeout <= 0.3) {
         return Err("invalid fence timeout".into());
@@ -547,6 +566,12 @@ pub fn run(args: &Args) -> Result<String, String> {
     );
     if with_pictures && engine.picture_shape().is_none() {
         return Err("--vision: this model has no image encoder".into());
+    }
+    if engine.config().max_held < beginnings.len() {
+        log(&json!({"event": "read_first_failed",
+            "reason": format!("room for {} finished conversations", engine.config().max_held)}));
+    } else {
+        crate::begin::read(&engine, codec.as_ref(), &beginnings, log);
     }
     let (host, port) = (config.host, config.port);
     let grace = config.shutdown_grace;
