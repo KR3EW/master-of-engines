@@ -7,30 +7,33 @@ MoE, is ours, so please check us: the steps to repeat this are at the bottom.
 the lead or behind nobody in 8, and clearly behind at least one other engine in 13. It holds up when one user writes.
 It is clearly behind when reading prompts, with four or more users, and at the first start.
 
-**MoE 0.2.0 has its own column, but no rank.** It did not run in this comparison. Its values (†) are our own measurement
-of the same day on the same machine, with other texts. The section on 0.2.0 below says what they mean.
+**MoE 0.2.0 is faster than 0.1.2 in every task we measured with one user,** by 8 to 17 % in the rows below. It has its
+own column, but no rank yet: it did not run in this comparison. Its values (†) are our own measurement of the same day on
+the same machine, with other texts. The section on 0.2.0 below says what they mean.
 
 ## Speed
 
-Tokens per second, higher is better, unless the row says otherwise. Bold is the best value of a row, without the first
-column. Treat differences below 3 % as a tie; runs of the same engine vary by that much and sometimes more.
+Tokens per second, higher is better, unless the row says otherwise. **Bold** is the best value of a row and every value
+level with it: less than 3 % apart, or the runs of both overlap. An engine whose runs vary a lot can therefore be level
+with the best although its median is lower. In the first column bold marks a gain over 0.1.2.
 
 | | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Writing, one user (mean of five tasks) | – | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
-| Writing a long answer | 85.3 (+8 %) | 75.9 | **80.9** | 73.4 ‡ | 74.8 | 68.8 | 56.2 | 78.8 |
-| Copying a text | – | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
-| Editing a file | 118.2 (+10 %) | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
+| Writing, one user (mean of five tasks) | – | **77.6** | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
+| Writing a short answer | – | **91.0** | **83.1** | 108.8 ‡ | **80.7** | **73.4** | 59.5 | 83.8 |
+| Writing a long answer | **85.3 (+8 %)** | **75.9** | **80.9** | 73.4 ‡ | **74.8** | 68.8 | 56.2 | 78.8 |
+| Copying a text | – | **111.0** | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
+| Editing a file | **118.2 (+10 %)** | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
 | Reading 512 tokens | – | 831 | 816 | 863 | **1,586** | 1,150 | 915 | 1,010 |
 | Reading 2k tokens | – | 1,343 | 1,539 | 1,279 | **2,247** | 1,628 | 1,523 | 1,471 |
-| Reading 8k tokens | 1,701 (+17 %) | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
-| Reading 18k tokens | 1,653 (+17 %) | 1,424 | 1,958 | 1,645 | **2,396** | 1,776 | 1,780 | 2,130 |
-| 2 users, together | – | 106.7 | **119.1** | 109.0 ‡ | 112.7 | 101.3 | 82.0 | 84.6 |
+| Reading 8k tokens | **1,701 (+17 %)** | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
+| Reading 18k tokens | **1,653 (+17 %)** | 1,424 | 1,958 | 1,645 | **2,396** | 1,776 | 1,780 | 2,130 |
+| 2 users, together | – | **106.7** | **119.1** | 109.0 ‡ | 112.7 | **101.3** | 82.0 | 84.6 |
 | 4 users, together | – | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
 | 8 users, together | – | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
 | First word of a chat, ms (lower is better) | – | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
 | First word, 4 users, ms, 95th percentile (lower is better) | – | 2,092 | 2,065 | 2,158 | **584** | 1,457 | 1,632 | 1,495 |
-| First word, 8 users, ms, 95th percentile (lower is better) | – | 4,450 | 4,169 | 4,828 | – | **2,818** | 3,020 | 3,291 |
+| First word, 8 users, ms, 95th percentile (lower is better) | – | 4,450 | 4,169 | 4,828 | – | **2,818** | **3,020** | 3,291 |
 | Start until the first token, s, all starts (lower is better) | – | 187 to 426 | **95 to 107** | 123 to 178 | 126 to 137 | 127 to 140 | 133 to 135 | 90 to 177 |
 
 † Not from this comparison: other texts, another run. In brackets the gain over the defaults of 0.1.2 on exactly these
@@ -88,7 +91,9 @@ with one user. All 24 answers of each run had the same tokens.
   (1,450) and of 17,928 tokens 1,653 (1,414).
 - **Why it carries no rank.** The texts are others. For reading that matters little: the old defaults reached nearly
   the values of 0.1.2 in the comparison (1,454 and 1,424). For writing and editing it matters: there they reached 79.3
-  instead of 75.9 and 107.1 instead of 126.7. Compare the gains, not the values.
+  instead of 75.9 and 107.1 instead of 126.7. Compare the gains, not the values. Scaled with its gain, the long answer
+  would be about 82 tokens per second on the texts of the comparison, level with Crucible; that is a calculation, not a
+  measurement.
 - **The release build itself has not run on the device yet.** The measured build is the one before the last fixes. No
   machine for tests is available to us at the moment. The [changelog](../CHANGELOG.md) lists what was added since.
 - The new defaults were not measured with several users.
