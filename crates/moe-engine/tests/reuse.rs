@@ -1179,11 +1179,11 @@ fn busy_users_stay_exact() {
                 join_wait: std::time::Duration::from_micros(500),
                 conversations_per_pass: [4, 8][run as usize / 2 % 2],
                 draft_conversations: 4,
-                pass_rule: if run % 3 == 0 {
-                    moe_engine::PassRule::Count
-                } else {
-                    moe_engine::PassRule::Limits
-                },
+                pass_rule: [
+                    moe_engine::PassRule::Count,
+                    moe_engine::PassRule::Limits,
+                    moe_engine::PassRule::Cost,
+                ][run as usize % 3],
                 copy: moe_engine::CopyConfig::rows([4, 8, 6][run as usize % 3]),
                 read_pause: std::time::Duration::from_micros(300),
                 read_pause_long: std::time::Duration::from_micros(150),

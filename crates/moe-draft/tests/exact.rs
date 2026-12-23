@@ -199,6 +199,7 @@ fn random_case(rng: &mut TestRng) -> Case {
         conversations_per_pass: [usize::MAX, 1, 2][seed_pick],
         draft_conversations: [1, 2, usize::MAX][seed_pick],
         drafts_per_pass: [usize::MAX, 2, 1][seed_pick],
+        by_cost: (picker.seed / 9).is_multiple_of(3),
         max_draft_len: 1 + rng.below(20) as usize,
         tree: rng.below(2) == 0,
         measure_pass_time: rng.below(8) == 0,

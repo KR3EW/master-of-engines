@@ -16,6 +16,10 @@ pub enum PassRule {
     /// from four on without drafts, up to six with four per pass in turn, from seven on all in
     /// one pass.
     Count,
+    /// By the pass times measured so far: as many conversations in one pass as write the most
+    /// tokens per second together, and a draft only where its row and its step are worth their
+    /// time. What pays follows the device and the text instead of a table.
+    Cost,
 }
 
 impl PassRule {
@@ -24,12 +28,13 @@ impl PassRule {
         match self {
             PassRule::Limits => "limits",
             PassRule::Count => "count",
+            PassRule::Cost => "cost",
         }
     }
 
     /// The rule of a name.
     pub fn from_name(name: &str) -> Option<PassRule> {
-        [PassRule::Limits, PassRule::Count]
+        [PassRule::Limits, PassRule::Count, PassRule::Cost]
             .into_iter()
             .find(|rule| rule.name() == name)
     }

@@ -1052,6 +1052,7 @@ impl VkBackend {
         )?;
         let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
         kernels.fast = tuning.fast_choice()?;
+        kernels.compiler.set_fuse(kernels.fast.mul_add)?;
         let prefill_blocked = prefill_block(&generations, model.expert_layout);
         if prefill_blocked.is_some() {
             opts.prefill_threshold = 0;
@@ -1687,10 +1688,12 @@ impl VkBackend {
                     .into(),
             ));
         }
+        let fast = tuning.fast_choice()?;
+        self.kernels.compiler.set_fuse(fast.mul_add)?;
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu);
         }
-        self.kernels.fast = tuning.fast_choice()?;
+        self.kernels.fast = fast;
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);

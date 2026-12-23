@@ -346,6 +346,11 @@ Every write pass holds at most one row per user, plus one draft row each if draf
   1, at most 4) is the largest number of writing users with whom drafts are computed. All
   drafting users get the same depth, and only if eight rows hold them all. Either option
   alone selects this rule.
+- `cost`: by the pass times measured so far. As many users write in one pass as give the most
+  tokens per second together; if fewer than all do so by more than 3 %, they take turns. A user
+  drafts only while the drafted row and the draft step have lately brought more than their time,
+  and the surest rows get the places, up to eight rows in all. Where drafts do not pay, all
+  users draft once in 64 passes to notice when they do. Tokens are the same under every rule.
 
 An answer that takes longer than `--long-answer-after` seconds (off by default, counted from
 the start of its request) gets a token in every pass, one answer at a time, the oldest first.
@@ -371,6 +376,7 @@ that work. Prompts with at most 1,024 tokens left to read take part, up to 4,096
 and only if they have at most 512 tokens in common that nobody holds yet: a longer common
 beginning is read once, by the first, and the others go on from there. All of them get their
 first tokens together, later than the first of them would alone and much earlier than the last.
+While prompts are read together the others write twice as often as `--read-pause-ms` says.
 When nothing runs, a request waits 4 ms for others. A request that is stopped while its prompt
 is read with others ends when they are read. The answers are the same.
 

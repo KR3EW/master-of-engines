@@ -65,6 +65,10 @@ pub struct Compiler {
     /// The sources asked for, instead of translating them. Behind a lock because the
     /// kernels of the prefill path are translated through a shared reference.
     recorded: Option<std::sync::Mutex<Vec<KernelSource>>>,
+    /// Products of the write path with one rounding per weight ([`crate::fuse`]).
+    fuse: bool,
+    /// Whether such a kernel was asked for already.
+    products: bool,
 }
 
 fn fnv1a64(text: &str) -> u64 {
@@ -101,6 +105,8 @@ impl Compiler {
             misses: Vec::new(),
             walk: false,
             recorded: None,
+            fuse: false,
+            products: false,
         }
     }
 
@@ -203,8 +209,26 @@ impl Compiler {
                 .ok_or_else(|| Error::Compile(format!("unplanned replay module: {name}"))),
         )
     }
+    /// Switches [`crate::fuse`] on or off, before the first product is asked for: pipelines are
+    /// kept by name, so a later change would leave old ones beside new ones.
+    pub fn set_fuse(&mut self, on: bool) -> Result<()> {
+        if on != self.fuse && self.products {
+            return Err(Error::Plan(
+                "kernel tuning: `mul_add` is chosen when the model is opened".into(),
+            ));
+        }
+        self.fuse = on;
+        Ok(())
+    }
     /// Returns SPIR-V for a compute shader source.
     pub fn spirv(&mut self, glsl: &str) -> Result<Vec<u32>> {
+        let covered = crate::fuse::covers(glsl);
+        self.products |= covered;
+        let fused = match self.fuse && covered {
+            true => crate::fuse::fused(glsl)?,
+            false => None,
+        };
+        let glsl = fused.as_deref().unwrap_or(glsl);
         let hash = fnv1a64(glsl);
         if let Some(words) = self.record(hash, false, glsl) {
             return Ok(words);

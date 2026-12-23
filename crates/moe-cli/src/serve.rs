@@ -156,8 +156,9 @@ pub struct Args {
     /// How several writing users share a pass: `count` (default) by their number: up to two
     /// with a draft each, three with one draft in turn, from four on without drafts, up to six
     /// with at most four per pass in turn, from seven on all in one pass. `limits`: by
-    /// `--pass-users` and `--draft-users`. `pass_rule` in all requests at once overrides it.
-    #[arg(long, value_parser = ["count", "limits"])]
+    /// `--pass-users` and `--draft-users`. `cost`: by the pass times measured so far, a draft
+    /// only where it pays. `pass_rule` in all requests at once overrides it.
+    #[arg(long, value_parser = ["count", "limits", "cost"])]
     pass_rule: Option<String>,
     /// Rule `limits`: most writing users with whom drafts are computed (default 1); with
     /// more, every user gets one row per pass. All drafting users get the same depth, as far
@@ -279,7 +280,7 @@ fn share_passes(
     use moe_engine::PassRule;
     let limited = args.pass_users.is_some() || args.draft_users.is_some();
     config.pass_rule = match args.pass_rule.as_deref().map(PassRule::from_name) {
-        Some(Some(PassRule::Count)) if limited => {
+        Some(Some(PassRule::Count | PassRule::Cost)) if limited => {
             return Err("--pass-users and --draft-users belong to --pass-rule limits".into());
         }
         Some(rule) => rule.ok_or("unknown --pass-rule")?,
@@ -302,11 +303,11 @@ fn share_passes(
         )
     {
         // By number no pass with drafts has more than four rows; with limits every user can
-        // have two rows, for up to four users.
-        config.max_draft_rows = Some(if config.pass_rule == PassRule::Count {
-            4
-        } else {
+        // have two rows, for up to four users. By cost the engine sets its own limit.
+        config.max_draft_rows = Some(if config.pass_rule == PassRule::Limits {
             8
+        } else {
+            4
         });
     }
     config.read_pause = std::time::Duration::from_millis(args.read_pause_ms.unwrap_or(200).into());
@@ -584,7 +585,7 @@ mod tests {
 
     #[test]
     fn users_share_passes_by_their_number() {
-        use moe_engine::PassRule::{Count, Limits};
+        use moe_engine::PassRule::{Cost, Count, Limits};
         let shared = |more: &[&str]| {
             let line = [&["serve", "--model", "m"], more].concat();
             let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
@@ -612,8 +613,10 @@ mod tests {
             (Limits, 4, 2, 0, 0)
         );
         assert_eq!(shared(&["--pass-rule", "limits"]).unwrap().0, Limits);
+        assert_eq!(shared(&["--pass-rule", "cost"]).unwrap().0, Cost);
         for bad in [
             &["--pass-rule", "count", "--pass-users", "3"][..],
+            &["--pass-rule", "cost", "--draft-users", "2"],
             &["--pass-rule", "wide"],
             &["--read-pause-ms", "2001"],
         ] {

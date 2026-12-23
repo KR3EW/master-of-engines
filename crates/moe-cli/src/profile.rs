@@ -143,6 +143,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["join"] = true.into();
     add("switches-join".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The products of the write path with one rounding per weight.
+    let mut v = preset.clone();
+    v["write"]["fast"]["mul_add"] = "fma".into();
+    add("switches-fma".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // Prompt path: pair, packed operands, then ppair, resident, next, pmix. The attention kernels
     // depend on the context and on the packed operands, not on the other choices.
     for (pair, x, [ppair, resident, next, pmix], contexts) in [
@@ -473,6 +477,10 @@ impl Profile {
                     }
                 }
             }
+        }
+        // Other bits, the same at every number of rows.
+        if fast.get("mul_add").is_some_and(|o| o == "fma") {
+            allowed["fast"]["mul_add"] = "fma".into();
         }
         if fast.get("host_read").is_some_and(|o| o == "lean") {
             allowed["fast"]["host_read"] = "lean".into();

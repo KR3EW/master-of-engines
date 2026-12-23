@@ -40,6 +40,7 @@ fn a_pass_never_exceeds_its_rows_when_users_come_and_go() {
             max_rows_per_pass: max,
             conversations_per_pass: places,
             draft_conversations: 1 + rng.below(4) as usize,
+            by_cost: run % 3 == 1,
             // Every other run with the chain that only grows for one conversation alone.
             copy: if run % 2 == 0 {
                 CopyConfig::rows(rows)

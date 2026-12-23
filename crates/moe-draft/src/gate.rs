@@ -235,6 +235,37 @@ impl SecondStep {
     }
 }
 
+/// Weight of one pass in the running mean of [`DraftPays`].
+const PAYS_WINDOW: f64 = 8.0;
+
+/// Whether a draft step of one conversation pays while others write in the same pass
+/// ([`crate::DriverConfig::by_cost`]): the running mean of what its row brought beyond the time
+/// it took, minus the price of the step. All in tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DraftPays {
+    surplus: f64,
+}
+
+impl DraftPays {
+    /// Draft for the next pass?
+    pub fn yes(&self) -> bool {
+        self.surplus >= 0.0
+    }
+
+    /// A step was drafted: `gain` of its row beyond its price, 0 if it got none, and the
+    /// price of the step. What was lost counts for no more than a part of a step, so that a
+    /// few passes that pay bring the drafts back.
+    pub fn learn(&mut self, gain: f64, step: f64) {
+        if gain.is_finite() && step.is_finite() {
+            self.surplus += (gain - step - self.surplus) / PAYS_WINDOW;
+            self.surplus = self.surplus.max(-step / 4.0);
+        }
+    }
+}
+
+/// How much faster a narrower pass must be before conversations take turns.
+const WIDTH_GAIN: f64 = 1.03;
+
 /// A candidate row offered to [`Gate::select`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateCandidate {
@@ -522,6 +553,28 @@ impl Gate {
         let step = (2.0 * self.depth_step(0, 2) - first).max(0.0);
         let rate = (m as f64 + self.typical_in(conversation, 0, 1)) / (one + first);
         (rate * row, rate * step)
+    }
+
+    /// Prices, in tokens, of each of `drafted` rows beside `mandatory` ones and of one step of
+    /// the model's draft head: the time each adds, times the rate of a pass without drafts.
+    pub fn shared_prices(&self, mandatory: usize, drafted: usize) -> (f64, f64) {
+        let m = mandatory.max(1);
+        let plain = self.expected_pass_seconds(m);
+        let rate = m as f64 / plain;
+        let more = (self.expected_pass_seconds(m + drafted) - plain).max(0.0);
+        let step = rate * self.depth_step(0, 1);
+        (rate * more / drafted.max(1) as f64, step)
+    }
+
+    /// How many of `running` conversations write together for the most tokens per second:
+    /// all of them unless a narrower pass is clearly better, since with fewer they take turns.
+    pub fn best_width(&self, running: usize, most: usize) -> usize {
+        let all = running.min(most).max(1);
+        let rate = |n: usize| n as f64 / self.expected_pass_seconds(n);
+        let clear = (1..all).filter(|&n| rate(n) > rate(all) * WIDTH_GAIN);
+        clear
+            .max_by(|&a, &b| rate(a).total_cmp(&rate(b)))
+            .unwrap_or(all)
     }
 
     /// Records that `source` reported `seconds` for a proposal of `steps`

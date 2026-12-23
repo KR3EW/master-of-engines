@@ -790,8 +790,12 @@ impl RawBody {
             pass_rule: self
                 .value("pass_rule")?
                 .map(|value| match as_str("pass_rule", &value)? {
-                    rule @ ("limits" | "count") => Ok(rule.to_owned()),
-                    _ => Err(expected("pass_rule", "\"limits\" or \"count\"", &value)),
+                    rule @ ("limits" | "count" | "cost") => Ok(rule.to_owned()),
+                    _ => Err(expected(
+                        "pass_rule",
+                        "\"limits\", \"count\" or \"cost\"",
+                        &value,
+                    )),
                 })
                 .transpose()?,
             background,

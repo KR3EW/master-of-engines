@@ -44,6 +44,7 @@ pub mod device;
 pub mod error;
 pub mod expert;
 pub mod ffn;
+pub mod fuse;
 pub mod gdp;
 pub mod guard;
 pub mod hazard;

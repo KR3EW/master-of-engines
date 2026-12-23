@@ -71,6 +71,9 @@ pub struct FastChoice {
     pub dattn_wide: bool,
     /// Whole logit rows of four and eight rows with kept activations.
     pub head_keep: bool,
+    /// One rounding per weight in the products of the write path ([`crate::fuse`]): other bits,
+    /// the same at every row count.
+    pub mul_add: bool,
     /// Four heads per workgroup quarter at more than two rows.
     pub dattn_wide_quad: bool,
 }
@@ -120,6 +123,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
             vec!["std".into(), "tile".into(), "wave".into()],
         ),
         ("head_rows", vec!["std".into(), "keep".into()]),
+        ("mul_add", vec!["std".into(), "fma".into()]),
         (
             "dattn_wide",
             vec!["std".into(), "rows".into(), "quad".into()],
@@ -153,6 +157,7 @@ impl FastChoice {
                     c.dattn_tile_wave = n == "wave";
                 }
                 ("head_rows", n) => c.head_keep = n == "keep",
+                ("mul_add", n) => c.mul_add = n == "fma",
                 ("dattn_wide", n) => {
                     c.dattn_wide = n != "std";
                     c.dattn_wide_quad = n == "quad";
@@ -203,6 +208,7 @@ impl FastChoice {
             (self.dattn_tile, "dattn_tile", "tile"),
             (self.dattn_tile_wave, "dattn_tile", "wave"),
             (self.head_keep, "head_rows", "keep"),
+            (self.mul_add, "mul_add", "fma"),
             (self.router_free, "router_next", "free"),
             (self.host_lean, "host_read", "lean"),
             (self.no_update, "update_copy", "none"),

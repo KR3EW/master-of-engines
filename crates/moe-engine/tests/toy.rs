@@ -1726,6 +1726,10 @@ fn users_share_passes_and_keep_their_tokens() {
         (3, None, Some(PassRule::Count), 5),
         (5, None, Some(PassRule::Count), 0),
         (8, None, Some(PassRule::Count), 200),
+        (2, None, Some(PassRule::Cost), 0),
+        (4, None, Some(PassRule::Cost), 5),
+        (6, Some(true), Some(PassRule::Cost), 0),
+        (8, None, Some(PassRule::Cost), 200),
     ] {
         let settings = EngineConfig {
             read_pause: Duration::from_millis(pause),

@@ -57,13 +57,18 @@ struct Run {
 }
 
 fn run(b: &mut VkBackend, tokens: &[u32]) -> Run {
+    run_in(b, tokens, &PARTS)
+}
+
+/// The same in passes of these numbers of rows.
+fn run_in(b: &mut VkBackend, tokens: &[u32], parts: &[usize]) -> Run {
     let mtp = b.desc().mtp.is_some();
     let options = PassOptions { mtp_context: mtp };
     b.set_trace(true);
     b.open(1).unwrap();
     let mut at = 0;
     let (mut hidden, mut logits, mut mtp_hidden) = (Vec::new(), Vec::new(), Vec::new());
-    for size in PARTS {
+    for &size in parts {
         let rows = chain(at, &tokens[at..at + size]);
         let out = b.forward(&rows, &options).unwrap();
         for r in 0..out.rows() {
@@ -241,8 +246,15 @@ fn against_golden(checkpoint: Checkpoint, base: &Run) {
     );
 }
 
-fn check_checkpoint(checkpoint: Checkpoint) {
+/// The tuning with one rounding per weight in its products ([`moe_vk::fuse`]).
+fn with_fma(mut t: KernelTuning) -> KernelTuning {
+    t.fast.insert("mul_add".into(), "fma".into());
+    t
+}
+
+fn check_checkpoint(checkpoint: Checkpoint, fma: bool) {
     let test = "variants_of_the_standard_order_give_its_bits";
+    let choice = |t: KernelTuning| if fma { with_fma(t) } else { t };
     let opts = VkOptions {
         load: LoadOptions {
             precision: Precision::exact(),
@@ -252,16 +264,44 @@ fn check_checkpoint(checkpoint: Checkpoint) {
         kernels: Some(KernelTuning::standard()),
         ..VkOptions::default()
     };
+    let tokens = Golden::open(checkpoint).tokens("s64");
+    assert_eq!(tokens.len(), 64);
+    let mut plain = None;
+    if fma {
+        let Some(mut b) = backend_support::backend(checkpoint, test, opts.clone()) else {
+            return;
+        };
+        plain = Some(run(&mut b, &tokens));
+        // Pipelines are kept by name: no change once there are some.
+        let e = b.set_kernel_tuning(with_fma(KernelTuning::standard()));
+        assert!(e.unwrap_err().to_string().contains("mul_add"));
+    }
+    let opts = VkOptions {
+        kernels: Some(choice(KernelTuning::standard())),
+        ..opts
+    };
     let Some(mut b) = backend_support::backend(checkpoint, test, opts) else {
         return;
     };
-    let tokens = Golden::open(checkpoint).tokens("s64");
-    assert_eq!(tokens.len(), 64);
     let base = run(&mut b, &tokens);
     against_golden(checkpoint, &base);
+    if let Some(plain) = plain {
+        // Another rounding, so other bits: the switch is on.
+        let n = differing(&plain.hidden, &base.hidden);
+        let single = run_in(&mut b, &tokens, &[1; 64]);
+        assert_eq!(differing(&single.hidden, &base.hidden), 0, "row by row");
+        let logits = (single.logits.concat(), base.logits.concat());
+        assert_eq!(differing(&logits.0, &logits.1), 0);
+        println!(
+            "{}: fma changes {n} of {} values",
+            checkpoint.name(),
+            base.hidden.len()
+        );
+        assert!(n > 0);
+    }
     let mut failures = Vec::new();
     let limits = b.gpu().caps().limits();
-    for t in tunings() {
+    for t in tunings().into_iter().map(choice) {
         if let Some(unmet) = t.unmet(&limits) {
             // The device lacks what the choice needs: refused, never run.
             let e = b.set_kernel_tuning(t.clone()).unwrap_err();
@@ -298,12 +338,19 @@ fn check_checkpoint(checkpoint: Checkpoint) {
 
 #[test]
 fn variants_of_the_standard_order_give_its_bits_on_tiny() {
-    check_checkpoint(Checkpoint::Tiny);
+    check_checkpoint(Checkpoint::Tiny, false);
+}
+
+/// One rounding per weight: other bits than the standard, the same in every kernel, at every
+/// number of rows, and as near to the golden values.
+#[test]
+fn fused_products_give_the_same_bits_in_every_kernel_on_tiny() {
+    check_checkpoint(Checkpoint::Tiny, true);
 }
 
 #[test]
 fn variants_of_the_standard_order_give_its_bits_on_tiny_x32() {
-    check_checkpoint(Checkpoint::TinyX32);
+    check_checkpoint(Checkpoint::TinyX32, false);
 }
 
 /// The generation with slices of 32 columns, its ingredients varied over the

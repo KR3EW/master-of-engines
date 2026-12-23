@@ -896,6 +896,9 @@ enum Turn<'a, C> {
     Given { step: PrefillStep<C>, seconds: f64 },
 }
 
+/// Most rows of a pass under [`PassRule::Cost`]: the widest the kernels compute at once.
+const COST_ROWS: usize = 8;
+
 /// Tokens left to read up to which a prompt is read together with others, and of all of them.
 /// A chunk costs about as much as 700 more rows before its first one, so longer prompts gain
 /// little and would keep the short ones waiting.
@@ -1056,6 +1059,8 @@ struct Worker<B: Backend> {
     /// Share of generated tokens missing from a short list above which the list is switched
     /// off for its conversation.
     shortlist_max_miss: f64,
+    /// Most rows of a pass with drafts, unless they are weighed by their cost.
+    max_draft_rows: usize,
     /// Passes still due before reading goes on, so that every writing conversation gets a row.
     owed_passes: usize,
 }
@@ -1610,6 +1615,7 @@ impl<B: Backend> Worker<B> {
         };
         Worker {
             shortlist_max_miss,
+            max_draft_rows: max_rows,
             owed_passes: 0,
             cost_profile_name: device_cost.map(|c| c.name).unwrap_or_default(),
             config,
@@ -3411,6 +3417,12 @@ impl<B: Backend> Worker<B> {
             };
             let step = Instant::now();
             self.prefill_one();
+            // Read together the prompts are done so much sooner that the others can write twice
+            // as often meanwhile.
+            let pause = match self.joint.is_empty() {
+                true => pause,
+                false => pause.min(self.config.read_pause_long),
+            };
             // Without a writing conversation nobody waits: back to the queue.
             if self.driver.active() == 0 || begun.elapsed() + step.elapsed() > pause {
                 break;
@@ -3427,17 +3439,7 @@ impl<B: Backend> Worker<B> {
 
     /// Conversations per pass, the most writing ones with drafts, and drafts per pass.
     fn shares(&self) -> (usize, usize, usize) {
-        let mut asked = self
-            .jobs
-            .iter()
-            .filter(|j| j.writing_since.is_some() && !self.driver.is_paused(j.conv))
-            .map(|j| j.request.pass_rule);
-        let rule = asked
-            .next()
-            .flatten()
-            .filter(|rule| asked.all(|other| other == Some(*rule)))
-            .unwrap_or(self.config.pass_rule);
-        match (rule, self.driver.active()) {
+        match (self.pass_rule(), self.driver.active()) {
             (PassRule::Limits, _) => (
                 self.config.conversations_per_pass,
                 self.config.draft_conversations,
@@ -3447,7 +3449,26 @@ impl<B: Backend> Worker<B> {
             (PassRule::Count, 3) => (3, 3, 1),
             (PassRule::Count, 4..=6) => (4, 1, usize::MAX),
             (PassRule::Count, _) => (8, 1, usize::MAX),
+            (PassRule::Cost, running) => {
+                let most = self.config.max_rows_per_pass.min(COST_ROWS);
+                let width = self.driver.gate().best_width(running, most);
+                (width, usize::MAX, usize::MAX)
+            }
         }
+    }
+
+    /// The rule all writing requests ask for, or that of the engine.
+    fn pass_rule(&self) -> PassRule {
+        let mut asked = self
+            .jobs
+            .iter()
+            .filter(|j| j.writing_since.is_some() && !self.driver.is_paused(j.conv))
+            .map(|j| j.request.pass_rule);
+        asked
+            .next()
+            .flatten()
+            .filter(|rule| asked.all(|other| other == Some(*rule)))
+            .unwrap_or(self.config.pass_rule)
     }
 
     /// Whether a prompt is being read or waits to be.
@@ -3598,6 +3619,12 @@ impl<B: Backend> Worker<B> {
         self.driver.set_blocks(blocks);
         self.driver.set_first(long);
         self.driver.set_shares(conversations, drafting, drafts);
+        let by_cost = self.pass_rule() == PassRule::Cost;
+        let rows = match by_cost {
+            true => self.config.max_rows_per_pass.min(COST_ROWS),
+            false => self.max_draft_rows,
+        };
+        self.driver.set_by_cost(by_cost, rows);
         let result = self
             .driver
             .step()
