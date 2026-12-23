@@ -2056,7 +2056,12 @@ impl VkBackend {
                         } else {
                             let tile = (ctx.strict && !kernels.plain_trunk)
                                 .then(|| {
-                                    crate::variant3::mixer_input::pick(kernels.fast, stage, false)
+                                    crate::variant3::mixer_input::pick(
+                                        kernels.fast,
+                                        stage,
+                                        false,
+                                        crate::trunk::quads(gpu, kernels, stage),
+                                    )
                                 })
                                 .flatten()
                                 .filter(|_| crate::variant3::mixer_input::fits(m));
@@ -2286,7 +2291,12 @@ impl VkBackend {
                                 &mut counts,
                                 &pre,
                                 &mix,
-                                crate::variant3::mixer_input::pick(kernels.fast, stage, true),
+                                crate::variant3::mixer_input::pick(
+                                    kernels.fast,
+                                    stage,
+                                    true,
+                                    crate::trunk::quads(gpu, kernels, stage),
+                                ),
                             )? {
                                 joined_tail = Some(joined.split_off(2));
                                 stages.extend(joined);

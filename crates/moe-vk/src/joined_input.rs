@@ -242,7 +242,10 @@ pub(crate) fn join(
         None => (kernel(ctx.stage, ctx.strict)?, WIDTH),
     };
     let mut joint = p.clone();
-    joint.pipeline = gpu.pipeline(&src.id, &kernels.compiler.spirv(&src.glsl)?)?;
+    joint.pipeline = match tile {
+        Some(t) => super::mixer_input::pipeline(gpu, kernels, &src, t)?,
+        None => gpu.pipeline(&src.id, &kernels.compiler.spirv(&src.glsl)?)?,
+    };
     joint.label.push_str(" + shortcut products");
     joint.pc[3] = g.pc[2];
     joint.pc[12..16].copy_from_slice(&[d.pc[2], g.pc[4], g.pc[6], g.pc[7]]);

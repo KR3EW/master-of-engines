@@ -69,6 +69,10 @@ Three more switches with the same output either way; the preset has the second:
 - `write.fast.mtp_context` = `rows` computes the context rows of the draft block with kernels for
   the rows of the pass. Without it they are always those for eight rows, and the product of the
   block's input loads its activations again for every matrix row. The bits are the same.
+- `write.fast.eight_rows` = `quad8` or `quad4` in a profile computes the dense products of passes
+  with five to eight rows by waves in which four lanes share a block of the matrix: every code
+  is decoded once for all rows, not once for every four. The number is that of matrix rows per
+  wave. Needs waves of 64 lanes; elsewhere the usual kernels run. The bits are the same.
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a

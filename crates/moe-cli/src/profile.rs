@@ -140,6 +140,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["copy_blocks"] = true.into();
     add("switches-blocks".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    for name in ["quad4", "quad8"] {
+        let mut v = preset.clone();
+        v["write"]["fast"]["eight_rows"] = name.into();
+        add(format!("eight-{name}"), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    }
     let mut v = preset.clone();
     v["write"]["fast"]["head_scan"] = "copy".into();
     v["write"]["fast"]["attn_uniform"] = "cast".into();
@@ -156,6 +161,12 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["write"]["fast"]["mul_add"] = "fma".into();
     add("switches-fma".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    v["write"]["fast"]["mtp_context"] = "rows".into();
+    add("fma-context".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    for name in ["quad4", "quad8"] {
+        v["write"]["fast"]["eight_rows"] = name.into();
+        add(format!("fma-{name}"), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    }
     // Prompt path: pair, packed operands, then ppair, resident, next, pmix. The attention kernels
     // depend on the context and on the packed operands, not on the other choices.
     for (pair, x, [ppair, resident, next, pmix], contexts) in [
@@ -494,15 +505,20 @@ impl Profile {
         if fast.get("mul_add").is_some_and(|o| o == "fma") {
             allowed["fast"]["mul_add"] = "fma".into();
         }
-        // Two kernels that load what a wave shares once, and the draft context by kernels for
-        // the rows of the pass; same bits, each on its own.
-        for (key, name) in [
-            ("head_scan", "copy"),
-            ("attn_uniform", "cast"),
-            ("mtp_context", "rows"),
+        // Eight rows by waves that share their blocks, two kernels that load what a wave shares
+        // once, and the draft context by kernels for the rows of the pass; same bits, each on
+        // its own.
+        for (key, names) in [
+            ("eight_rows", &["quad4", "quad8"][..]),
+            ("head_scan", &["copy"]),
+            ("attn_uniform", &["cast"]),
+            ("mtp_context", &["rows"]),
         ] {
-            if fast.get(key).is_some_and(|o| o == name) {
-                allowed["fast"][key] = name.into();
+            if let Some(name) = names
+                .iter()
+                .find(|n| fast.get(key).is_some_and(|o| o == **n))
+            {
+                allowed["fast"][key] = (*name).into();
             }
         }
         if fast.get("host_read").is_some_and(|o| o == "lean") {

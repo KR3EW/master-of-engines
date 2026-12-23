@@ -771,6 +771,8 @@ fn tile_tag(v: DenseVariant, rows: u32) -> String {
 pub mod compact_up;
 #[path = "narrow_out.rs"]
 pub mod narrow_out;
+#[path = "quad_tile.rs"]
+pub mod quad_tile;
 #[path = "wave_tile.rs"]
 pub mod wave_tile;
 

@@ -112,6 +112,19 @@ pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &TrunkKey) -> Result<
     gpu.pipeline(&key.id(), &spirv)
 }
 
+/// Whether products of a pass of `rows` rows run by [`crate::trunkgen::quad_tile`]: where a
+/// tuning chose it and the device takes its waves.
+pub(crate) fn quads(gpu: &Gpu, kernels: &Kernels, rows: u32) -> bool {
+    use crate::trunkgen::quad_tile::{NEEDS, ROWS, WAVE};
+    rows == ROWS
+        && kernels.fast.eight_quad != 0
+        && !kernels.plain_trunk
+        && NEEDS.unmet(&gpu.caps().limits()).is_none()
+        && gpu
+            .subgroup_size_range()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&WAVE))
+}
+
 /// What the faster kernel of a key needs (`fast_trunk_kernel`); on a
 /// device without it the standard kernel of the same bits runs. The
 /// subgroup steps of these kernels test `gl_SubgroupSize`, so they compute
@@ -608,7 +621,28 @@ pub fn prod_stages_from(
         None => crate::trunkgen::narrow_out::select(pk, m.rows, ctx.forms)?,
         some => some,
     };
-    let (pk, pipeline) = if let Some((compact, id, glsl)) = special {
+    let chosen = special.as_ref().map_or(pk.variant, |(k, ..)| k.variant);
+    let (pk, pipeline) = if crate::trunkgen::wave_tile::is_wave(chosen)
+        && ctx.strict
+        && quads(gpu, kernels, ctx.stage)
+    {
+        use crate::trunkgen::quad_tile;
+        // Eight matrix rows per wave share the activations it loads.
+        let (mut k, lanes, suffix) = match special {
+            Some((k, id, _)) => {
+                let suffix = id.rsplit('/').next().unwrap_or_default().to_string();
+                (k, 32, format!("/{suffix}"))
+            }
+            None => (pk, 64, String::new()),
+        };
+        k.variant = quad_tile::variant(kernels.fast.eight_quad);
+        let id = format!("{}{suffix}/quad@w64", TrunkKey::Prod(k).id());
+        let words = kernels
+            .compiler
+            .spirv(&quad_tile::source(&k, &id, lanes)?)?;
+        let pipeline = gpu.pipeline_with_subgroup_size(&id, &words, quad_tile::WAVE)?;
+        (k, pipeline)
+    } else if let Some((compact, id, glsl)) = special {
         let words = kernels.compiler.spirv(&glsl)?;
         (compact, gpu.pipeline(&id, &words)?)
     } else {

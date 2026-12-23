@@ -71,6 +71,9 @@ pub struct FastChoice {
     pub dattn_wide: bool,
     /// Whole logit rows of four and eight rows with kept activations.
     pub head_keep: bool,
+    /// The wave tiles at eight rows by waves whose lanes share a block in fours
+    /// ([`crate::trunkgen::quad_tile`]): matrix rows per wave, 0 for none.
+    pub eight_quad: u32,
     /// The draft context of a pass by kernels for the rows of that pass
     /// ([`crate::mtp::MtpOp::context_stages`]).
     pub context_rows: bool,
@@ -130,6 +133,10 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
             vec!["std".into(), "tile".into(), "wave".into()],
         ),
         ("head_rows", vec!["std".into(), "keep".into()]),
+        (
+            "eight_rows",
+            vec!["std".into(), "quad4".into(), "quad8".into()],
+        ),
         ("mtp_context", vec!["std".into(), "rows".into()]),
         ("mul_add", vec!["std".into(), "fma".into()]),
         ("head_scan", vec!["std".into(), "copy".into()]),
@@ -167,6 +174,13 @@ impl FastChoice {
                     c.dattn_tile_wave = n == "wave";
                 }
                 ("head_rows", n) => c.head_keep = n == "keep",
+                ("eight_rows", n) => {
+                    c.eight_quad = match n {
+                        "quad4" => 4,
+                        "quad8" => 8,
+                        _ => 0,
+                    }
+                }
                 ("mtp_context", n) => c.context_rows = n == "rows",
                 ("mul_add", n) => c.mul_add = n == "fma",
                 ("head_scan", n) => c.head_copy = n == "copy",
@@ -221,6 +235,8 @@ impl FastChoice {
             (self.dattn_tile, "dattn_tile", "tile"),
             (self.dattn_tile_wave, "dattn_tile", "wave"),
             (self.head_keep, "head_rows", "keep"),
+            (self.eight_quad == 4, "eight_rows", "quad4"),
+            (self.eight_quad == 8, "eight_rows", "quad8"),
             (self.context_rows, "mtp_context", "rows"),
             (self.mul_add, "mul_add", "fma"),
             (self.head_copy, "head_scan", "copy"),

@@ -8,6 +8,7 @@
 //! past them. Lanes, blocks, the order of every sum and the tree are those of
 //! the joined kernel; the epilogue runs on `tile` lanes side by side.
 use super::joined_input;
+use crate::trunkgen::quad_tile;
 use crate::{
     Error, Gpu, Kernels, Result,
     kernelgen::{RowPlan, WeightFormat},
@@ -25,6 +26,8 @@ pub struct Tile {
     pub part: u32,
     /// The gate and latent rows of the MoE shortcut in the same launch.
     pub shortcut: bool,
+    /// Lanes share a block in fours ([`crate::trunkgen::quad_tile`]).
+    pub quad: bool,
 }
 
 /// Rows of the matrix.
@@ -43,8 +46,15 @@ impl Tile {
 
 /// The measured tile of a row stage, if the choice asks for it: four and more
 /// rows of the pass, or two and three as well.
-pub(crate) fn pick(fast: crate::variant8::FastChoice, rows: u32, shortcut: bool) -> Option<Tile> {
+pub(crate) fn pick(
+    fast: crate::variant8::FastChoice,
+    rows: u32,
+    shortcut: bool,
+    quad: bool,
+) -> Option<Tile> {
     let (tile, part) = match rows {
+        // One wave takes a tile, not each half of a wave one.
+        quad_tile::ROWS if quad => (fast.eight_quad / 2, rows),
         // One row reads too little per code to gain; it keeps its kernel.
         2 | 3 if fast.gdp_tile_any => (8, rows),
         4 | 8 => (8, 4),
@@ -54,7 +64,22 @@ pub(crate) fn pick(fast: crate::variant8::FastChoice, rows: u32, shortcut: bool)
         tile,
         part,
         shortcut,
+        quad,
     })
+}
+
+/// The pipeline of [`kernel`], with the waves it needs.
+pub(crate) fn pipeline(
+    gpu: &mut Gpu,
+    kernels: &mut Kernels,
+    src: &KernelSrc,
+    t: Tile,
+) -> Result<crate::device::PipelineId> {
+    let words = kernels.compiler.spirv(&src.glsl)?;
+    if t.quad {
+        return gpu.pipeline_with_subgroup_size(&src.id, &words, quad_tile::WAVE);
+    }
+    gpu.pipeline(&src.id, &words)
 }
 
 /// Whether the projections of a mixer have the form [`kernel`] reads.
@@ -89,7 +114,7 @@ pub(crate) fn replace(
         return Ok(None);
     }
     let src = kernel(ctx.stage, ctx.strict, t)?;
-    p.pipeline = gpu.pipeline(&src.id, &kernels.compiler.spirv(&src.glsl)?)?;
+    p.pipeline = pipeline(gpu, kernels, &src, t)?;
     p.seconds_per_unit *= f64::from(p.max_units) / f64::from(joined_input::STRIPS);
     p.max_units = joined_input::STRIPS;
     p.x_groups = t.width();
@@ -113,10 +138,11 @@ pub fn kernel(rows: u32, strict: bool, t: Tile) -> Result<KernelSrc> {
     }
     let base = joined_input::kernel(rows, strict)?;
     let id = format!(
-        "mixer-input/r{rows}/g{}-p{}{}/strict{strict}",
+        "mixer-input/r{rows}/g{}-p{}{}/strict{strict}{}",
         t.tile,
         t.part,
-        if t.shortcut { "-joined" } else { "" }
+        if t.shortcut { "-joined" } else { "" },
+        if t.quad { "/quad@w64" } else { "" }
     );
     let changed = || Error::Plan("joined input source changed".into());
     let (head, _) = base
@@ -135,7 +161,20 @@ pub fn kernel(rows: u32, strict: bool, t: Tile) -> Result<KernelSrc> {
     if t.shortcut {
         s.push_str("    if(x<16u){shortcutG(strip*16u+x);return;}\n    if(x<40u){shortcutD(strip*24u+x-16u);return;}\n    x-=40u;\n");
     }
-    s.push_str(BODY);
+    if t.quad {
+        let g = 2 * t.tile;
+        s.push_str(&format!(
+            "    uint unit=strip*PER+x;\n    if(x>=PER || unit>=TILES) return;\n    uint nrows={MATRIX}u;\n    uint r0=unit*{g}u;\n#undef G\n#undef NBLK\n#undef BITS\n#define G {g}\n#define NBLK 96u\n#define BITS 4u\n"
+        ));
+        s = s.replacen(
+            "#version 450\n",
+            &format!("#version 450\n{}", quad_tile::EXTENSIONS),
+            1,
+        );
+        s.push_str(quad_tile::BODY);
+    } else {
+        s.push_str(BODY);
+    }
     s.push_str(crate::trunkgen::PROD_EPILOGUE);
     s.push_str("}\n");
     Ok(KernelSrc { id, glsl: s })
@@ -210,16 +249,28 @@ mod tests {
     #[test]
     fn tiles_cover_the_matrix_once() -> Result<()> {
         let mut kernels = crate::kernels::for_test("tiles_cover_the_matrix_once");
-        for (tile, part, shortcut) in [(4, 4, true), (8, 4, true), (8, 4, false), (8, 2, true)] {
+        for (tile, part, shortcut, quad) in [
+            (4, 4, true, false),
+            (8, 4, true, false),
+            (8, 4, false, false),
+            (8, 2, true, false),
+            (4, 8, true, true),
+            (2, 8, true, true),
+            (4, 8, false, true),
+        ] {
             let t = Tile {
                 tile,
                 part,
                 shortcut,
+                quad,
             };
             let tiles = MATRIX / (2 * tile);
             assert!(t.mixer() * joined_input::STRIPS >= tiles);
             assert!((t.mixer() - 1) * joined_input::STRIPS < tiles);
             for rows in [1, 2, 3, 4, 8] {
+                if quad && rows != 8 {
+                    continue;
+                }
                 let t = Tile {
                     part: t.part.min(rows),
                     ..t
@@ -228,7 +279,12 @@ mod tests {
                     continue;
                 }
                 let k = kernel(rows, true, t)?;
-                assert!(crate::requires::scan_glsl(&k.glsl).within(joined_input::NEEDS));
+                let needs = if quad {
+                    quad_tile::NEEDS.and(joined_input::NEEDS)
+                } else {
+                    joined_input::NEEDS
+                };
+                assert!(crate::requires::scan_glsl(&k.glsl).within(needs));
                 if let Some(kernels) = &mut kernels {
                     kernels.compiler.spirv(&k.glsl)?;
                 }
@@ -238,6 +294,7 @@ mod tests {
             tile: 8,
             part: 3,
             shortcut: true,
+            quad: false,
         };
         assert!(kernel(8, true, odd).is_err());
         Ok(())
