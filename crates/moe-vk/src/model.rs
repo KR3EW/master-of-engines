@@ -821,10 +821,21 @@ pub fn open_pack_cache(
             }
             return Ok(Some((cache, false)));
         }
+        // Feedback needs the inputs of the matrices: whoever asks for it makes the file first.
+        Ok(None) if recipe.scale_search == moe_pack::ScaleSearch::Feedback => {
+            return Err(Error::Range(format!(
+                "pack cache {}: the calibrated weights are not there",
+                dir.display()
+            )));
+        }
         Ok(None) if !write => return Ok(None),
         Ok(None) => {}
         // The file of another checkpoint under this name is no damage: somebody put it there.
-        Err(e) if !write || foreign(&e) => return Err(err(e)),
+        Err(e)
+            if !write || foreign(&e) || recipe.scale_search == moe_pack::ScaleSearch::Feedback =>
+        {
+            return Err(err(e));
+        }
         Err(e) => eprintln!("pack cache {}: {e}; packed anew", dir.display()),
     }
     let options = moe_pack::PackOptions {

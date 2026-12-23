@@ -1,0 +1,136 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "kalender_suchen",
+    "description": "Sucht Termine in einem Zeitraum.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "von": {
+       "type": "string",
+       "description": "Beginn, ISO 8601"
+      },
+      "bis": {
+       "type": "string",
+       "description": "Ende, ISO 8601"
+      },
+      "text": {
+       "type": "string",
+       "description": "Suchwort"
+      }
+     },
+     "required": [
+      "von",
+      "bis"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "termin_anlegen",
+    "description": "Legt einen Termin an.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "titel": {
+       "type": "string",
+       "description": "Titel"
+      },
+      "beginn": {
+       "type": "string",
+       "description": "ISO 8601"
+      },
+      "dauer_min": {
+       "type": "integer",
+       "minimum": 5
+      },
+      "ort": {
+       "type": "string",
+       "description": "Ort"
+      }
+     },
+     "required": [
+      "titel",
+      "beginn",
+      "dauer_min"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Trag mir für nächsten Dienstag eine Stunde Zahnarzt ein, möglichst vormittags. Heute ist Donnerstag, der 6. März 2031."
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "k9l8m7n6o",
+     "type": "function",
+     "function": {
+      "name": "kalender_suchen",
+      "arguments": "{\"von\": \"2031-03-11T07:00\", \"bis\": \"2031-03-11T13:00\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "k9l8m7n6o",
+   "content": "[{\"titel\":\"Teamrunde\",\"beginn\":\"2031-03-11T09:00\",\"dauer_min\":45},{\"titel\":\"Anruf Steuerberatung\",\"beginn\":\"2031-03-11T11:30\",\"dauer_min\":30}]"
+  },
+  {
+   "role": "assistant",
+   "content": "Zwischen 10 und 11 Uhr ist frei, das passt mit etwas Luft auf beiden Seiten.",
+   "tool_calls": [
+    {
+     "id": "p5q4r3s2t",
+     "type": "function",
+     "function": {
+      "name": "termin_anlegen",
+      "arguments": "{\"titel\": \"Zahnarzt\", \"beginn\": \"2031-03-11T10:00\", \"dauer_min\": 60}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "p5q4r3s2t",
+   "content": "{\"ok\":true,\"id\":4711}"
+  },
+  {
+   "role": "assistant",
+   "content": "Der Termin steht: **Dienstag, 11. März, 10:00 bis 11:00 Uhr, Zahnarzt.** Davor liegt die Teamrunde bis 9:45 Uhr, danach um 11:30 Uhr der Anruf der Steuerberatung.\n\nDen Termin in der Praxis musst du noch selbst vereinbaren, ich habe nur die Zeit in deinem Kalender freigehalten. Soll ich eine Erinnerung für Montagabend setzen?"
+  },
+  {
+   "role": "user",
+   "content": "Ja, 19 Uhr reicht. Und schreib die Nummer der Praxis dazu, die müsste in einem alten Termin stehen."
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "u1v2w3x4y",
+     "type": "function",
+     "function": {
+      "name": "kalender_suchen",
+      "arguments": "{\"von\": \"2030-01-01\", \"bis\": \"2031-03-06\", \"text\": \"Zahnarzt\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "u1v2w3x4y",
+   "content": "[{\"titel\":\"Zahnarzt Dr. Remmers\",\"beginn\":\"2030-08-22T14:30\",\"dauer_min\":30,\"notiz\":\"Tel. 0000 55 12 34, Hinterhaus\"}]"
+  }
+ ]
+}

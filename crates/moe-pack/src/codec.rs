@@ -28,9 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blocks;
 use crate::error::{Error, Result};
-#[cfg(test)]
-use crate::format::exponent_of;
-use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE};
+use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE, exponent_of};
 
 /// Revision of the encoders. Part of every cache key: bump it whenever an encoder may produce
 /// different bytes for the same input.
@@ -51,8 +49,7 @@ pub fn int_scale(code: u8, scale_exp: i32) -> f32 {
 
 /// The scale code whose scale is nearest to `scale` (`up = false`) or the smallest one that is
 /// not below it (`up = true`), saturating at both ends of the grid.
-#[cfg(test)]
-fn scale_code(scale: f64, scale_exp: i32, up: bool) -> u8 {
+pub(crate) fn scale_code(scale: f64, scale_exp: i32, up: bool) -> u8 {
     // In units of 2^scale_exp the grid runs from 16 to 31 * 2^15.
     let units = scale / 2f64.powi(scale_exp);
     if units.is_nan() || units <= 16.0 {
@@ -81,6 +78,11 @@ pub enum ScaleSearch {
     /// The scale that maps the largest magnitude of the block to the largest code.
     #[serde(rename = "max")]
     Max,
+    /// Rounding with error feedback ([`crate::feedback`]) for the matrices whose inputs are
+    /// known, [`ScaleSearch::MinSquaredError`] for the others. The number is the revision of
+    /// the method and of the texts the inputs come from: another one is another file.
+    #[serde(rename = "feedback-1")]
+    Feedback,
 }
 
 impl ScaleSearch {
@@ -89,6 +91,7 @@ impl ScaleSearch {
         match self {
             ScaleSearch::MinSquaredError => "mse",
             ScaleSearch::Max => "max",
+            ScaleSearch::Feedback => "feedback-1",
         }
     }
 }
@@ -275,7 +278,7 @@ fn encode_fp8_rows(
 
 /// Candidate factors on the max scale, per bit width. Smaller factors clip the largest values of
 /// a block in exchange for a finer grid for the rest.
-fn clip_factors(bits: u32) -> &'static [f32] {
+pub(crate) fn clip_factors(bits: u32) -> &'static [f32] {
     match bits {
         8 => &[1.0, 0.98, 0.96],
         6 => &[1.0, 0.95, 0.9, 0.85, 0.8],
@@ -373,8 +376,7 @@ fn encode_int_block(
 }
 
 /// Writes 32 two's complement integers of `bits` bits into `4 * bits` bytes.
-#[cfg(test)]
-fn pack_bits(q: &[i8; BLOCK], bits: u32, out: &mut [u8]) {
+pub(crate) fn pack_int_block(q: &[i8; BLOCK], bits: u32, out: &mut [u8]) {
     let mask = (1u64 << bits) - 1;
     let mut acc = 0u64;
     let mut filled = 0u32;
@@ -392,8 +394,8 @@ fn pack_bits(q: &[i8; BLOCK], bits: u32, out: &mut [u8]) {
     }
 }
 
-/// Inverse of [`pack_bits`].
-fn unpack_bits(bytes: &[u8], bits: u32) -> [i8; BLOCK] {
+/// Inverse of [`pack_int_block`].
+fn unpack_int_block(bytes: &[u8], bits: u32) -> [i8; BLOCK] {
     let mask = (1u64 << bits) - 1;
     let mut acc = 0u64;
     let mut filled = 0u32;
@@ -420,7 +422,7 @@ fn encode_mxfp4_block(block: &[f32; BLOCK], search: ScaleSearch) -> Result<([u8;
         .ok_or_else(|| Error::Codec("mxfp4 block with a non-finite value".to_string()))?;
     let candidates: &[i16] = match search {
         ScaleSearch::Max => &[0],
-        ScaleSearch::MinSquaredError => &[0, 1, -1],
+        ScaleSearch::MinSquaredError | ScaleSearch::Feedback => &[0, 1, -1],
     };
     let mut best: Option<(f64, [u8; BLOCK], u8)> = None;
     for &offset in candidates {
@@ -527,7 +529,7 @@ pub fn decode_rows(layout: &Layout, codes: &[u8], scales: &[u8], out: &mut [f32]
                 }
                 PackFormat::Int8 | PackFormat::Int6 | PackFormat::Int5 | PackFormat::Int4 => {
                     let factor = int_scale(scale[0], layout.scale_exp);
-                    let q = unpack_bits(code, format.code_bits());
+                    let q = unpack_int_block(code, format.code_bits());
                     for (value, &q) in values.iter_mut().zip(&q) {
                         *value = q as f32 * factor;
                     }
@@ -635,8 +637,8 @@ mod tests {
                     *value = (low + (rng.next_u64() % span) as i32) as i8;
                 }
                 let mut bytes = vec![0u8; bits as usize * 4];
-                pack_bits(&q, bits, &mut bytes);
-                assert_eq!(unpack_bits(&bytes, bits), q, "bits {bits}");
+                pack_int_block(&q, bits, &mut bytes);
+                assert_eq!(unpack_int_block(&bytes, bits), q, "bits {bits}");
             }
         }
     }
@@ -652,7 +654,7 @@ mod tests {
                 *value = ((rng.next_u64() % (1 << bits)) as i32 - (1 << (bits - 1))) as i8;
             }
             let mut bytes = vec![0u8; bits as usize * 4];
-            pack_bits(&q, bits, &mut bytes);
+            pack_int_block(&q, bits, &mut bytes);
             let words: Vec<u32> = bytes
                 .as_chunks::<4>()
                 .0
@@ -736,7 +738,7 @@ mod tests {
         }
         // First byte: elements 0 and 1 are -7 (0b1001) and -6 (0b1010), low nibble first.
         let mut bytes = [0u8; 16];
-        pack_bits(&q, 4, &mut bytes);
+        pack_int_block(&q, 4, &mut bytes);
         assert_eq!(bytes[0], 0b1010_1001);
     }
 
@@ -1043,7 +1045,11 @@ mod tests {
             PackFormat::Int6,
             PackFormat::Int8,
         ] {
-            for search in [ScaleSearch::MinSquaredError, ScaleSearch::Max] {
+            for search in [
+                ScaleSearch::MinSquaredError,
+                ScaleSearch::Max,
+                ScaleSearch::Feedback,
+            ] {
                 for (round, cols) in [768, 768, 768, 256, 300, 31, 1].into_iter().enumerate() {
                     let rows = 24;
                     let mut values = random_matrix(&mut rng, rows, cols);
@@ -1076,7 +1082,7 @@ mod tests {
                             |block, code, scale| {
                                 let (q, c) =
                                     encode_int_block(block, bits, search, layout.scale_exp);
-                                pack_bits(&q, bits, code);
+                                pack_int_block(&q, bits, code);
                                 scale[0] = c;
                                 Ok(())
                             },
@@ -1152,7 +1158,7 @@ mod tests {
             let plain = least(&mut || {
                 for_each_block(&layout, &values, &mut c, &mut s, |block, code, scale| {
                     let (q, at) = encode_int_block(block, bits, search, layout.scale_exp);
-                    pack_bits(&q, bits, code);
+                    pack_int_block(&q, bits, code);
                     scale[0] = at;
                     Ok(())
                 })

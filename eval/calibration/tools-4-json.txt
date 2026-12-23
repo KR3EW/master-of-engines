@@ -1,0 +1,36 @@
+{"event":"build.started","id":"b-20417","branch":"release/4.2","commit":"9f1c0de","requested_by":"ci","time":"2031-05-19T06:12:04Z"}
+{"event":"step.finished","id":"b-20417","step":"compile","ok":true,"seconds":184.2,"warnings":0}
+{"event":"step.finished","id":"b-20417","step":"unit-tests","ok":false,"seconds":61.7,"failed":["cart::rounds_half_up","cart::empty_discount"],"passed":1289}
+{"event":"build.finished","id":"b-20417","ok":false,"seconds":251.9}
+
+$ git log --oneline -4 -- src/cart.rs
+9f1c0de Apply discounts before tax
+51ab3c7 Use integer cents everywhere
+e02d9b1 Add bulk prices
+77c4410 Import carts from the old shop
+
+$ cargo test cart:: 2>&1 | tail -n 9
+---- cart::rounds_half_up stdout ----
+thread 'cart::rounds_half_up' panicked at src/cart.rs:211:9:
+assertion `left == right` failed
+  left: 1049
+ right: 1050
+
+failures:
+    cart::empty_discount
+    cart::rounds_half_up
+
+## Summary
+
+| Check | Result | Time |
+|---|---|---:|
+| compile | passed | 3 min 4 s |
+| unit tests | **2 failed**, 1,289 passed | 1 min 2 s |
+| package | skipped | - |
+
+Both failures come from commit `9f1c0de`. The discount is now applied to the net price, and the result is cut off instead of rounded: `price * 85 / 100` drops the half cent. A fix that keeps integers is `(price * 85 + 50) / 100`. The second test passes `None` as a discount, which the new code unwraps.
+
+```diff
+-    let net = price * (100 - discount.unwrap()) / 100;
++    let net = (price * (100 - discount.unwrap_or(0)) + 50) / 100;
+```

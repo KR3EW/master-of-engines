@@ -559,6 +559,24 @@ fn pack_chunk(
     Ok(stats)
 }
 
+impl PlannedTensor {
+    /// The report without error measures.
+    fn report(&self) -> TensorReport {
+        TensorReport {
+            name: self.name.clone(),
+            class: self.class,
+            group: self.group,
+            format: self.format,
+            shape: self.shape.clone(),
+            elements: self.elements,
+            source_bytes: self.source_bytes,
+            packed_bytes: self.layout.packed_len(),
+            vs_stored: ErrorStats::default(),
+            vs_normative: ErrorStats::default(),
+        }
+    }
+}
+
 /// Packs one tensor into freshly allocated planes. Also returns the layout with the exponent
 /// offset that was chosen for the tensor.
 fn pack_tensor(
@@ -569,16 +587,9 @@ fn pack_tensor(
 ) -> Result<(Vec<u8>, Vec<u8>, Layout, TensorReport)> {
     let (codes, scales, layout, totals) = pack_planes(weight, planned.layout, search, options)?;
     let report = TensorReport {
-        name: planned.name.clone(),
-        class: planned.class,
-        group: planned.group,
-        format: planned.format,
-        shape: planned.shape.clone(),
-        elements: planned.elements,
-        source_bytes: planned.source_bytes,
-        packed_bytes: layout.packed_len(),
         vs_stored: totals.0,
         vs_normative: totals.1,
+        ..planned.report()
     };
     Ok((codes, scales, layout, report))
 }
@@ -795,6 +806,7 @@ fn write_part(
     path: &Path,
     options: &PackOptions,
     reports: &mut Vec<TensorReport>,
+    planes: &PlanesFor<'_>,
 ) -> Result<()> {
     let geometry = plan.parts[part];
     let file = OpenOptions::new()
@@ -812,14 +824,31 @@ fn write_part(
     let mut digests = Vec::with_capacity(geometry.count);
     for planned in &plan.tensors[geometry.first..geometry.first + geometry.count] {
         let weight = checkpoint.weight_by_name(&planned.name)?;
-        let (codes, scales, layout, report) =
-            pack_tensor(&weight, planned, plan.recipe.scale_search, options)?;
+        let ready = planes(&planned.name);
+        if ready.is_some_and(|p| {
+            p.layout.with_scale_exp(0) != planned.layout.with_scale_exp(0)
+                || p.codes.len() != planned.layout.code_len()
+                || p.scales.len() != planned.layout.scale_len()
+        }) {
+            return Err(Error::Codec(format!(
+                "`{}`: packed in another layout than planned",
+                planned.name
+            )));
+        }
+        let made;
+        let (codes, scales, layout, report) = match ready {
+            Some(p) => (&p.codes, &p.scales, p.layout, planned.report()),
+            None => {
+                made = pack_tensor(&weight, planned, plan.recipe.scale_search, options)?;
+                (&made.0, &made.1, made.2, made.3.clone())
+            }
+        };
         writer.pad_to(geometry.data_offset + planned.code_offset)?;
-        writer.write(&codes)?;
+        writer.write(codes)?;
         writer.pad_to(geometry.data_offset + planned.scale_offset)?;
-        writer.write(&scales)?;
+        writer.write(scales)?;
         digests.push(PackedInfo {
-            sha256: plane_digest(&codes, &scales),
+            sha256: plane_digest(codes, scales),
             scale_exp: layout.scale_exp,
         });
         reports.push(report);
@@ -854,6 +883,32 @@ pub fn pack_checkpoint(
     out_dir: impl AsRef<Path>,
     options: &PackOptions,
 ) -> Result<PackOutcome> {
+    pack_checkpoint_with(checkpoint, recipe, out_dir, options, &|_| None)
+}
+
+/// A tensor that is packed already, in the layout its format has in a cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planes {
+    /// Code plane.
+    pub codes: Vec<u8>,
+    /// Scale plane.
+    pub scales: Vec<u8>,
+    /// Layout with the exponent offset.
+    pub layout: Layout,
+}
+
+/// The planes of a tensor by name, or `None` for the ones that are to be packed here.
+pub type PlanesFor<'a> = dyn Fn(&str) -> Option<&'a Planes> + 'a;
+
+/// As [`pack_checkpoint`], with the tensors `planes` knows taken as they are. The error
+/// measures of those stay empty.
+pub fn pack_checkpoint_with(
+    checkpoint: &MistralCheckpoint,
+    recipe: &Recipe,
+    out_dir: impl AsRef<Path>,
+    options: &PackOptions,
+    planes: &PlanesFor<'_>,
+) -> Result<PackOutcome> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let out_dir = out_dir.as_ref();
     let key = CacheKey::for_checkpoint(checkpoint, recipe, options.fingerprint)?;
@@ -876,7 +931,7 @@ pub fn pack_checkpoint(
     let mut reports = Vec::with_capacity(plan.tensors.len());
     let mut result = Ok(());
     for (part, temp) in temps.iter().enumerate() {
-        result = write_part(checkpoint, &plan, part, temp, options, &mut reports);
+        result = write_part(checkpoint, &plan, part, temp, options, &mut reports, planes);
         if result.is_err() {
             break;
         }

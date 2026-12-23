@@ -1,6 +1,7 @@
 //! The `moe` command line tool.
 
 mod batch;
+mod calibrate;
 mod generate;
 mod inspect;
 mod kernels;

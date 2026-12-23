@@ -326,6 +326,22 @@ without it. Rows whose list becomes too long use the full matrix.
 - **Not used** in a pass where a row asks for `logprobs`, `top_k`, `logit_bias` or `top_p` below
   1: these need every logit.
 
+## Packing for the real inputs
+
+`--calibrate` packs the weights of the trunk so that rounding hurts less: same size, same
+kernels, same speed. Off by default. It changes the answers, as another recipe would.
+
+- **First start.** Built-in texts (English, German, code, tool calls) go through the exact model
+  on the processor before the device is opened; every matrix is rounded for the inputs it gets.
+  This happens once per checkpoint and recipe. Nothing is downloaded, and no weights are part
+  of a release.
+- **Later starts** read the file from the directory of `--pack-cache`, or from
+  `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. A damaged file is made again.
+- **If it fails,** the start goes on with the usual packing and prints `calibration_failed`
+  with the reason.
+- **Repeatable.** The same checkpoint, recipe and revision give the same bytes; the number of
+  processor threads does not matter.
+
 ## Several users
 
 Start lines, memory for each number of users and what is reused between requests:

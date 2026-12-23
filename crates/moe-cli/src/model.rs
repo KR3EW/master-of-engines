@@ -119,6 +119,17 @@ pub struct BackendArgs {
     /// instead of packing them while loading; without one, pack the checkpoint into it first.
     #[arg(long)]
     pub pack_cache: Option<PathBuf>,
+    /// Pack the weights for the inputs they really get: same size, same speed, closer to the
+    /// original model. The first start computes some texts exactly on the processor, which
+    /// takes a few minutes, and keeps the result (about 3 GB) in the directory of
+    /// `--pack-cache`, or in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`; later starts read it. If
+    /// this fails, the start goes on with the usual packing and says so. Needs a packed tier.
+    /// Changes the answers; off without this option.
+    #[arg(long)]
+    pub calibrate: bool,
+    /// The recipe after `calibrate`, in place of the one of the tier.
+    #[arg(skip)]
+    pub packed: Option<moe_pack::Recipe>,
     /// Vulkan backend: kernel variants per kernel kind and row stage: `device` (the built-in
     /// choice for the device), `standard`, `radeon-8060s`, `radeon-8060s-g128`, or a tuning file (.json). The
     /// kernel generations in use are part of the backend name.
@@ -410,6 +421,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     positive(args.prefill_gbps, "--prefill-gbps")?;
     positive(args.prefill_gdp_us, "--prefill-gdp-us")?;
     let (recipe, as_stored) = tier(&args.tier)?;
+    let recipe = args.packed.clone().or(recipe);
     let precision = if as_stored {
         Precision::as_stored()
     } else {
@@ -1610,6 +1622,7 @@ pub fn check_dir(dir: &Path) -> Result<(), String> {
 /// the path.
 pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Loaded, String> {
     check_dir(dir)?;
+    let model = dir;
     let mut args = args.clone();
     if args.head_screen.is_some() && args.screen.is_none() {
         match crate::prepare::Screen::of(dir, &args).and_then(|s| s.open()) {
@@ -1623,6 +1636,19 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
                 args.head_screen = None;
             }
             Err(e) => return Err(e),
+        }
+    }
+    if args.calibrate && args.packed.is_none() && args.cache_walk.is_none() {
+        let own = recipe(&args.tier)?.ok_or("--calibrate needs a packed tier")?;
+        let env = |name| std::env::var_os(name).map(PathBuf::from);
+        let dir = match &args.pack_cache {
+            Some(dir) => dir.clone(),
+            None => crate::prepare::default_dir(env("XDG_CACHE_HOME"), env("HOME"))?,
+        };
+        // On the processor and before the device is opened.
+        if let Some(packed) = crate::calibrate::recipe(model, &own, &dir) {
+            args.packed = Some(packed);
+            args.pack_cache = Some(dir);
         }
     }
     let args = &args;

@@ -1,0 +1,109 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "web_search",
+    "description": "Search the web.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Search words"
+      },
+      "count": {
+       "type": "integer",
+       "default": 5
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "convert",
+    "description": "Convert between units.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "value": {
+       "type": "number"
+      },
+      "from": {
+       "type": "string",
+       "description": "Unit"
+      },
+      "to": {
+       "type": "string",
+       "description": "Unit"
+      }
+     },
+     "required": [
+      "value",
+      "from",
+      "to"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "system",
+   "content": "Answer briefly. Use the tools when a fact may have changed. Name your source."
+  },
+  {
+   "role": "user",
+   "content": "My recipe says to bake at gas mark 6 and to use 12 oz of flour. What is that in Celsius and grams? And is strong bread flour a good idea for scones?"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "c1d2e3f4g",
+     "type": "function",
+     "function": {
+      "name": "convert",
+      "arguments": "{\"value\": 12, \"from\": \"oz\", \"to\": \"g\"}"
+     }
+    },
+    {
+     "id": "h5i6j7k8l",
+     "type": "function",
+     "function": {
+      "name": "web_search",
+      "arguments": "{\"query\": \"gas mark 6 celsius oven conversion\", \"count\": 3}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c1d2e3f4g",
+   "content": "{\"value\": 340.19, \"unit\": \"g\"}"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "h5i6j7k8l",
+   "content": "1. Oven temperature chart - gas mark 6 = 200 °C (180 °C fan) = 400 °F\n2. Kitchen conversions - mark 6: 200 °C"
+  },
+  {
+   "role": "assistant",
+   "content": "- **Oven:** gas mark 6 is 200 °C, or 180 °C with a fan (oven temperature chart).\n- **Flour:** 12 oz is 340 g.\n- **Bread flour:** better not. It has more protein, usually 12 to 14 percent, which forms more gluten and makes scones chewy. Plain flour with about 10 percent, plus baking powder, gives a soft crumb.\n\nTwo things help more than the flour: keep the butter cold, and stop mixing as soon as the dough holds together."
+  },
+  {
+   "role": "user",
+   "content": "Great. I only have self-raising flour at home."
+  },
+  {
+   "role": "assistant",
+   "content": "That works well. Self-raising flour already contains baking powder, so leave out what the recipe adds, or use at most half a teaspoon for 340 g. If your recipe uses buttermilk, a pinch of baking soda is still useful to balance the acid."
+  }
+ ]
+}

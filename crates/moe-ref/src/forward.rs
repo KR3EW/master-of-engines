@@ -16,7 +16,7 @@ use crate::math::{
 use crate::model::{Attn, Conn, ExpertMat, Ffn, Gdp, Mixer, Moe, RefModel};
 
 /// Epsilon of the key and query normalisation of the GDP mixer.
-const GDP_KEY_EPS: f32 = 1e-6;
+pub(crate) const GDP_KEY_EPS: f32 = 1e-6;
 
 /// Intermediate values of the rows computed while tracing was on, keyed by the names of the
 /// golden files (`read.3`, `router_topk.4`, `mtp.x0`, ...). Values of consecutive rows are

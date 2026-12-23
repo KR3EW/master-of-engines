@@ -30,6 +30,8 @@
 //! the results do not depend on the number of threads, bit for bit.
 
 mod backend;
+pub mod blocks;
+pub mod calibrate;
 mod error;
 mod forward;
 pub mod math;

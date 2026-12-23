@@ -19,6 +19,10 @@ from texts that are not included. Among them are messages of OpenAssistant OASST
 under Commission Decision 2011/833/EU, with the markup removed. The list of all sources is in
 crates/moe-vk/data/draft-words-sources.json.
 
+Calibration texts: eval/calibration/ was written for this project and is dedicated to the
+public domain under CC0 1.0 Universal (see eval/calibration/README.md). The program contains
+these texts.
+
 Third-party data included for testing:
 
 - crates/moe-format/tests/data/*.json are unmodified configuration files of the models

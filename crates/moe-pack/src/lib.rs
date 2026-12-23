@@ -36,8 +36,10 @@ pub mod cache;
 pub mod codec;
 pub mod digest;
 pub mod error;
+pub mod feedback;
 pub mod format;
 pub mod key;
+pub mod lanes;
 pub mod pack;
 pub mod recipe;
 pub mod report;
@@ -47,11 +49,12 @@ pub use cache::{PackCache, PackedTensor};
 pub use codec::{CODEC_REVISION, ScaleSearch};
 pub use digest::{Digest, FingerprintMode, SourceFingerprint};
 pub use error::{CacheError, Error, Result};
+pub use feedback::Feedback;
 pub use format::{Layout, PackFormat};
 pub use key::{CacheKey, FORMAT_VERSION};
 pub use pack::{
-    PackOptions, PackOutcome, PackPlan, effective_weights, pack_checkpoint, pack_tensor_planes,
-    recipe_format,
+    PackOptions, PackOutcome, PackPlan, Planes, PlanesFor, effective_weights, pack_checkpoint,
+    pack_checkpoint_with, pack_tensor_planes, recipe_format,
 };
 pub use recipe::{Recipe, Rule, Selector, TensorClass};
 pub use report::{ErrorStats, RecipeReport, TensorReport};

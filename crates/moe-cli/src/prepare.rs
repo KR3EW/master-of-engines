@@ -153,12 +153,12 @@ fn open_checkpoint(dir: &Path) -> Result<moe_format::MistralCheckpoint, String> 
 }
 
 /// The directory for `auto`.
-fn default_dir(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf, String> {
+pub fn default_dir(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf, String> {
     // Relative values are to be ignored (XDG Base Directory Specification).
     xdg.filter(|d| d.is_absolute())
         .or_else(|| home.filter(|d| d.is_absolute()).map(|d| d.join(".cache")))
         .map(|d| d.join("moe"))
-        .ok_or_else(|| "--head-screen: no home directory; name a directory".into())
+        .ok_or_else(|| "no home directory; name a directory".into())
 }
 
 /// The file of a checkpoint and a recipe.
