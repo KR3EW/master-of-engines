@@ -70,6 +70,12 @@ Without a switch:
 - Reading long prompts and serving many users are not the strengths of this version. See the comparison.
 - Text only: the image part of the model is not used.
 - The deviation of the generating kernels from the exact mode is not measured yet.
+- 53 of the 654 kernel modules, those that read prompts with matrix instructions, load matrices from shared memory with
+  a row distance of 72, 136 or 264 bytes. Vulkan asks for multiples of 16 (VUID 08986). With RADV of Mesa 26.3.2 they
+  compute the right values: that driver loads at most 8 bytes at once, and the kernels were compared bit for bit on the
+  device. The profile `radeon-8060s` is safe, because it refuses every other driver. **Without the profile, stay with this
+  driver:** another one could compute wrong values without an error. Earlier versions are built the same way. A
+  corrected form is planned for the next version.
 
 ## 0.1.2
 
