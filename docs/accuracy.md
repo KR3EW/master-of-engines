@@ -18,8 +18,8 @@ Every measurement compares a **candidate** with a **reference**.
   everywhere. The GPU routines of that code were replaced by PyTorch equivalents, the loop over
   the experts and the cache of the attention are our own. Not checked: longer texts, above all
   those over 2048 tokens, where the model starts to select positions; the draft head; pictures;
-  the vendor's server with its FP8 activations. It is slow, so its result can be stored once and reused (a *reference pack*,
-  see below).
+  the vendor's server with its FP8 activations. The tier is slow, so its result can be stored once
+  and reused (a *reference pack*, see below).
 - The candidate is whatever is being judged: a faster tier, another backend, a build with an
   approximation switched on. Every switch that can change the output is listed by name and value
   in the result (`candidate.approximations`). A result with an unlisted switch is wrong, however
