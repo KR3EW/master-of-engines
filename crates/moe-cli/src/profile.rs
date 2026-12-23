@@ -139,6 +139,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["copy_blocks"] = true.into();
     add("switches-blocks".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    let mut v = preset.clone();
+    v["write"]["fast"]["head_scan"] = "copy".into();
+    v["write"]["fast"]["attn_uniform"] = "cast".into();
+    add("load-once".into(), &v, &CONTEXTS, &CHUNKS[..1])?;
     // The kernel between a draft and the pass behind it.
     let mut v = preset.clone();
     v["join"] = true.into();
@@ -481,6 +485,12 @@ impl Profile {
         // Other bits, the same at every number of rows.
         if fast.get("mul_add").is_some_and(|o| o == "fma") {
             allowed["fast"]["mul_add"] = "fma".into();
+        }
+        // Two kernels that load what a wave shares once; same bits, each on its own.
+        for (key, name) in [("head_scan", "copy"), ("attn_uniform", "cast")] {
+            if fast.get(key).is_some_and(|o| o == name) {
+                allowed["fast"][key] = name.into();
+            }
         }
         if fast.get("host_read").is_some_and(|o| o == "lean") {
             allowed["fast"]["host_read"] = "lean".into();

@@ -1277,7 +1277,16 @@ impl AttnOp {
 
         let (gather_groups, gather_src, chunk_src) = if direct {
             let (map, chunk) = direct::sources(&l, strict)?;
-            (l.nb(), map, if quad { direct::quad(chunk)? } else { chunk })
+            {
+                let chunk = if quad && fast.attn_cast && direct::cast_fits(gpu.caps()) {
+                    direct::cast(chunk)?
+                } else if quad {
+                    direct::quad(chunk)?
+                } else {
+                    chunk
+                };
+                (l.nb(), map, chunk)
+            }
         } else {
             let (n, g) = crate::variant8::attn::gather_source(&l, strict, fast);
             (n, g, crate::variant8::attn::chunk_source(&l, strict, fast))

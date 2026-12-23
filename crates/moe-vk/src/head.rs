@@ -196,6 +196,23 @@ impl HeadKernel {
         }
     }
 
+    /// The two scans with their logits copied into shared memory first; the
+    /// other kernels have no such form.
+    pub fn copied_source(&self, l: &HeadLayout, strict: bool) -> Result<(String, String)> {
+        let body = match self {
+            HeadKernel::Floor => FLOOR_BODY,
+            HeadKernel::Cand => CAND_BODY,
+            _ => return Err(Error::Plan("head: only a scan has a copied form".into())),
+        };
+        let id = format!("{}/copy", self.id(l, strict));
+        let mut s = header(HEAD_LS, strict, &id);
+        s.push_str(&l.defines());
+        s.push_str(&mathfn::glsl());
+        s.push_str(&glsl_noise());
+        s.push_str(&copied(SCAN_COMMON, body)?);
+        Ok((id, s))
+    }
+
     /// GLSL source.
     pub fn glsl(&self, l: &HeadLayout, strict: bool) -> Result<String> {
         let mut s = header(HEAD_LS, strict, &self.id(l, strict));
@@ -398,6 +415,51 @@ const HNORM: &str = r#"
 /// largest upper bound, the best lower score with the lower bound of its
 /// token, the number of infinite bounds; per lane (64 tokens) the largest
 /// lower bound.
+/// Copies the logits of the group into shared memory, so that a load
+/// instruction covers neighbouring words; the 65-word stride spreads the lanes
+/// over the banks when each reads its own 64 tokens in the old order.
+const SCAN_COPY: &str = r#"
+    for (uint i = 0u; i < 64u; i += 8u) {
+        float got[8];
+        for (uint j = 0u; j < 8u; j++) {
+            uint t = g * 4096u + (i + j) * 64u + lane;
+            got[j] = t < VOCAB ? LOG.l[r * VOCAB + t] : 0.0;
+        }
+        for (uint j = 0u; j < 8u; j++) near[(i + j) * 65u + lane] = got[j];
+    }
+    barrier();
+"#;
+
+/// A scan reading its logits from [`SCAN_COPY`].
+fn copied(common: &str, body: &str) -> Result<String> {
+    let edit = |s: &str, old: &str, new: &str| -> Result<String> {
+        if s.matches(old).count() != 1 {
+            return Err(Error::Plan(format!("head scan: missing anchor {old}")));
+        }
+        Ok(s.replacen(old, new, 1))
+    };
+    let common = edit(
+        common,
+        "shared float shf[LS];",
+        "shared float near[65 * 64];\nshared float shf[LS];",
+    )?;
+    let common = edit(
+        &common,
+        "float l = LOG.l[r * VOCAB + t];",
+        "float l = near[((t >> 6u) & 63u) * 65u + (t & 63u)];",
+    )?;
+    let mut body = edit(
+        body,
+        "\n__HNORM__\n",
+        &format!("\n{SCAN_COPY}\n__HNORM__\n"),
+    )?;
+    let again = "LOG.l[r * VOCAB + t] - F";
+    if body.contains(again) {
+        body = edit(&body, again, "near[lane * 65u + i] - F")?;
+    }
+    Ok(common + &body.replace("__HNORM__", HNORM))
+}
+
 const FLOOR_BODY: &str = r#"
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -1217,10 +1279,19 @@ impl Head {
                     list: true,
                 },
             )?;
-            let p_floor = pipe(gpu, HeadKernel::Floor)?;
             let p_kth = pipe(gpu, HeadKernel::Kth)?;
-            let p_cand = pipe(gpu, HeadKernel::Cand)?;
             let p_resolve = pipe(gpu, HeadKernel::Resolve)?;
+            let near = kernels.fast.head_copy && gpu.caps().max_shared_memory_size >= 18_432;
+            let mut scan_pipe = |gpu: &mut Gpu, k: HeadKernel| -> Result<PipelineId> {
+                let (id, glsl) = if near {
+                    k.copied_source(&layout, strict)?
+                } else {
+                    (k.id(&layout, strict), k.glsl(&layout, strict)?)
+                };
+                build(gpu, kernels, &id, &glsl)
+            };
+            let p_floor = scan_pipe(gpu, HeadKernel::Floor)?;
+            let p_cand = scan_pipe(gpu, HeadKernel::Cand)?;
 
             let p = arena.plan().placement(spec.exact.placement)?;
             let row_bytes = u64::from(format.row_words(layout.dim)) * 4;
@@ -2144,6 +2215,14 @@ mod tests {
             assert!(src.starts_with("#version 450"), "{}", k.id(&l, true));
             assert!(!src.contains("__HNORM__"));
         }
+        for k in [HeadKernel::Floor, HeadKernel::Cand] {
+            let (id, src) = k.copied_source(&l, true).unwrap();
+            assert!(id.ends_with("/copy"));
+            assert_eq!(src.matches("LOG.l[").count(), 1);
+            assert!(crate::requires::scan_shared_bytes(&src).unwrap() <= 18_432);
+            crate::Kernels::new(None).compiler.spirv(&src).unwrap();
+        }
+        assert!(HeadKernel::Kth.copied_source(&l, true).is_err());
     }
 
     #[test]

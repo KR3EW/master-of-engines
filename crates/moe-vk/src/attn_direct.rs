@@ -6,6 +6,7 @@ use crate::{
     variant::rig::KernelSrc,
     variant8::attn::chunk_kloop,
 };
+use std::fmt::Write;
 
 /// The two high address bits tag a pool or the pending records in P1.
 /// A storage buffer has at most 2^32 bytes, so a vec4 index fits in 28 bits.
@@ -187,6 +188,91 @@ pub fn quad(mut k: KernelSrc) -> Result<KernelSrc> {
     k.id = id;
     Ok(k)
 }
+/// [`quad`] with the values all lanes of a wave share taken from a register of
+/// one lane: a query column and the weight of a record are the same for all 64
+/// lanes, which loaded each of them on their own. The products, their order and
+/// the trees stay. Runs on waves of 32 and 64 lanes ([`cast_fits`]).
+pub fn cast(k: KernelSrc) -> Result<KernelSrc> {
+    let mut k = quad(k)?;
+    let id = format!("{}/cast", k.id);
+    k.glsl = k.glsl.replace(&k.id, &id);
+    k.id = id;
+    let mut dots = String::new();
+    for h in 0..4 {
+        for i in 0..16 {
+            let at = 16 * h + i;
+            let from = if at < 32 { "qa" } else { "qb_" };
+            writeln!(
+                dots,
+                "  {{precise vec4 p=cache[lane*17u+{i}u]*subgroupBroadcast({from},{}u);dotp[{h}]+=p;}}",
+                at % 32
+            )
+            .unwrap();
+        }
+    }
+    let mut sums = String::new();
+    for q in 0..64 {
+        if q % 16 == 0 {
+            if q > 0 {
+                sums.push_str("  barrier();\n");
+            }
+            writeln!(
+                sums,
+                "  for(uint i=group;i<16u;i+=4u)cache[i*64u+lane]={q}u+i<cnt?fetchKV(MAP.t[pos+{q}u+i],64u+lane):vec4(0.);\n  barrier();"
+            )
+            .unwrap();
+        }
+        let from = if q < 32 { "wa" } else { "wb" };
+        writeln!(sums, "  {{vec4 v=cache[{}u+lane];", (q % 16) * 64).unwrap();
+        for h in 0..4 {
+            writeln!(
+                sums,
+                "   {{precise vec4 p=v*subgroupBroadcast({from}[{h}],{}u);sum[{h}]+=p;}}",
+                q % 32
+            )
+            .unwrap();
+        }
+        sums.push_str("  }\n");
+    }
+    for (old, new) in [
+        (
+            "#version 450",
+            "#version 450\n#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_ballot : require",
+        ),
+        (
+            "uint lid=gl_LocalInvocationID.x,",
+            "uint lid=gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID,",
+        ),
+        (
+            "  barrier();\n  for(uint i=0u;i<16u;i++){\n   vec4 k=cache[lane*17u+i];\n   for(uint h=0u;h<4u;h++){\n    precise vec4 p=k*A.a[qb+64u*h+c+i];dotp[h]+=p;\n   }\n  }\n",
+            &format!(
+                "  uint own=lane&31u;\n  vec4 qa=A.a[qb+64u*(own>>4u)+c+(own&15u)];\n  vec4 qb_=A.a[qb+64u*(2u+(own>>4u))+c+(own&15u)];\n  barrier();\n{dots}"
+            ),
+        ),
+        (
+            " for(uint q=0u;q<cnt;q+=16u){\n  for(uint i=group;i<16u;i+=4u)if(q+i<cnt)cache[i*64u+lane]=fetchKV(MAP.t[pos+q+i],64u+lane);\n  barrier();\n  for(uint i=0u;i<min(16u,cnt-q);i++){\n   vec4 v=cache[i*64u+lane];\n   for(uint h=0u;h<4u;h++){\n    precise vec4 p=v*wt[(hh+h)*64u+q+i];sum[h]+=p;\n   }\n  }\n  barrier();\n }\n",
+            &format!(
+                " float wa[4],wb[4];\n for(uint h=0u;h<4u;h++){{uint a=(hh+h)*64u+(lane&31u);wa[h]=wt[a];wb[h]=wt[a+32u];}}\n{{\n{sums} }}\n"
+            ),
+        ),
+    ] {
+        if k.glsl.matches(old).count() != 1 {
+            return Err(Error::Plan(format!("missing cast anchor {old}")));
+        }
+        k.glsl = k.glsl.replacen(old, new, 1);
+    }
+    Ok(k)
+}
+
+/// Whether the waves of the device can run [`cast`].
+pub fn cast_fits(c: &crate::device::Capabilities) -> bool {
+    matches!(c.subgroup_size, 32 | 64) && CAST_NEEDS.unmet(&c.limits()).is_none()
+}
+const CAST_NEEDS: crate::requires::Requires = crate::requires::Requires {
+    min_subgroup: 32,
+    subgroup_ops: crate::requires::ops::BASIC | crate::requires::ops::BALLOT,
+    shared_bytes: 29_696,
+};
 const QUAD: &str = r#"
 shared vec4 cache[64*17];
 shared float peak[16*64];
@@ -273,6 +359,21 @@ mod tests {
         let four = quad(k.clone()).unwrap();
         assert!(four.glsl.contains("local_size_x = 256"));
         assert!(four.glsl.contains("shared vec4 cache[64*17]"));
+        let c = cast(k.clone()).unwrap();
+        assert!(!c.glsl.contains("*A.a[") && !c.glsl.contains("v*wt["));
+        assert!(crate::requires::scan_glsl(&c.glsl).within(CAST_NEEDS));
+        assert_eq!(crate::requires::scan_shared_bytes(&c.glsl), Some(29_696));
+        crate::Kernels::new(None).compiler.spirv(&c.glsl).unwrap();
+        // The records of a packed store come through the same function.
+        for store in [
+            crate::kvstore::StorePrecision::F16,
+            crate::kvstore::StorePrecision::Fp8,
+        ] {
+            let (_, k) = sources(&AttnLayout { store, ..l }, true).unwrap();
+            let c = cast(k).unwrap();
+            assert_eq!(c.glsl.matches("fetchKV(MAP.t[").count(), 5);
+            crate::Kernels::new(None).compiler.spirv(&c.glsl).unwrap();
+        }
         let p = pair(k).unwrap();
         assert!(p.glsl.contains("local_size_x = 128"));
         assert!(p.glsl.contains("[2 * AH * LS]"));
