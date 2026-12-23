@@ -1283,6 +1283,7 @@ impl VkBackend {
                 .map(|r| u64::from(r.rows) * u64::from(r.format.row_words(r.cols)) * 4)
                 .sum();
                 let mut store = new_store(&mut gpu, store_shape(&md.attn))?;
+                store.set_window(grow.as_ref().and_then(|g| g.draft_window));
                 if grow.is_none() {
                     store.reserve(&mut gpu, reserved)?;
                 }
@@ -4003,7 +4004,7 @@ impl VkBackend {
             .and_then(|p| p.sampling(conversation))
             .filter(|(params, _)| device_drawable(params));
         if (picker.is_none() || device_draw.is_some())
-            && self.can_chain(conversation, steps, before)
+            && self.can_chain(conversation, steps)
             && self.chain_fits(conversation, steps)?
         {
             let draws: Vec<_> = (0..steps)

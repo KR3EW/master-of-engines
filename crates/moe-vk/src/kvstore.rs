@@ -240,8 +240,19 @@ pub struct StoreStats {
 
 #[derive(Debug, Clone, Default)]
 struct Conv {
+    /// Tokens, with those whose rows were dropped.
     len: u64,
+    /// Tokens at the beginning whose rows were dropped ([`KvStore::set_window`]); the first
+    /// page begins with the row after them.
+    first: u64,
     pages: Vec<PageId>,
+}
+
+impl Conv {
+    /// Rows the store holds.
+    fn rows(&self) -> u64 {
+        self.len - self.first
+    }
 }
 
 /// The store of one attention layer.
@@ -256,6 +267,8 @@ pub struct KvStore {
     /// The pools have their full size from the start and get memory in
     /// segments from outside ([`KvStore::new_virtual`]).
     virtual_pools: bool,
+    /// Pages a conversation keeps at most ([`KvStore::set_window`]).
+    window: Option<usize>,
     pend_kv: BufferId,
     pend_idx: BufferId,
     stage_kv: BufferId,
@@ -282,6 +295,7 @@ impl KvStore {
             refs: Vec::new(),
             free: Default::default(),
             virtual_pools: false,
+            window: None,
             pend_kv,
             pend_idx,
             stage_kv,
@@ -375,6 +389,51 @@ impl KvStore {
         }
         self.pass = PassLayout::default();
         Ok(moves)
+    }
+
+    /// Keeps only the last rows of every conversation from now on: at least `tokens`, and less
+    /// than a page more. The attention has no positions, so the kernels see a shorter context
+    /// and nothing else. Only for the block that proposes drafts: every draft is checked, so
+    /// what it no longer sees changes how many are accepted and never a token.
+    pub fn set_window(&mut self, tokens: Option<u32>) {
+        let pt = self.shape.page_tokens;
+        self.window = tokens.map(|t| t.div_ceil(pt).max(1) as usize + 1);
+    }
+
+    /// Pages a conversation keeps at most, if only its last rows are kept.
+    pub fn window_pages(&self) -> Option<usize> {
+        self.window
+    }
+
+    /// Rows held of a conversation: its length without what was dropped.
+    pub fn rows(&self, conversation: u64) -> Option<u64> {
+        self.convs.get(&conversation).map(Conv::rows)
+    }
+
+    /// The first position whose row is held.
+    pub fn first(&self, conversation: u64) -> Option<u64> {
+        self.convs.get(&conversation).map(|c| c.first)
+    }
+
+    /// Drops pages at the beginning until `more` new ones fit into the window.
+    fn slide(&mut self, conversation: u64, more: usize) -> Result<()> {
+        let Some(window) = self.window else {
+            return Ok(());
+        };
+        let pt = u64::from(self.shape.page_tokens);
+        let c = self
+            .convs
+            .get_mut(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        let drop = (c.pages.len() + more)
+            .saturating_sub(window)
+            .min((c.rows() / pt) as usize);
+        c.first += drop as u64 * pt;
+        let dropped: Vec<PageId> = c.pages.drain(..drop).collect();
+        for p in dropped {
+            self.release(p);
+        }
+        Ok(())
     }
 
     /// Pages that can be handed out without new memory.
@@ -497,7 +556,9 @@ impl KvStore {
             )));
         }
         conv.len = len;
-        let keep = len.div_ceil(pt) as usize;
+        // Before what is held: nothing is left, and the next row begins a page.
+        conv.first = conv.first.min(len);
+        let keep = conv.rows().div_ceil(pt) as usize;
         let dropped: Vec<PageId> = conv.pages.drain(keep..).collect();
         for p in dropped {
             self.release(p);
@@ -639,7 +700,7 @@ impl KvStore {
                 .convs
                 .get(&row.conversation)
                 .ok_or_else(|| no_conv(row.conversation))?;
-            let committed = u32::try_from(conv.len)
+            let committed = u32::try_from(conv.rows())
                 .map_err(|_| Error::Range("store: conversation too long".into()))?;
             let group = match layout
                 .groups
@@ -755,12 +816,13 @@ impl KvStore {
         for a in accepted {
             let row = &pass.rows[*a as usize];
             let id = pass.groups[row.group as usize].conversation;
-            let (len, tail) = {
+            let (len, rows, tail) = {
                 let c = self.convs.get(&id).ok_or_else(|| no_conv(id))?;
-                (c.len, c.pages.last().copied())
+                (c.len, c.rows(), c.pages.last().copied())
             };
-            let within = len % pt;
+            let within = rows % pt;
             let page = if within == 0 {
+                self.slide(id, 1)?;
                 let p = self.alloc_page(gpu)?;
                 self.convs
                     .get_mut(&id)
@@ -815,6 +877,11 @@ impl KvStore {
             len: conv.len,
             ..StoreExport::default()
         };
+        if conv.first > 0 {
+            return Err(Error::Range(
+                "store: only the last rows of the conversation are held".into(),
+            ));
+        }
         let mut left = conv.len;
         for page in &conv.pages {
             let n = left.min(u64::from(s.page_tokens)) as usize;

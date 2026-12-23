@@ -25,6 +25,7 @@ fn growing(tokens: u32) -> GrowOptions {
             .collect(),
         segment_pages: 4,
         idle_release: None,
+        draft_window: None,
         machine: None,
     }
 }
@@ -352,4 +353,61 @@ fn union_lists_over_several_windows() {
             }
         }
     }
+}
+
+/// The block that proposes drafts sees only the last rows: hidden states and logits of the
+/// model stay the same bits, through a rollback before what is held and through pages that were
+/// read back; its drafts are those of a block that never saw the earlier rows.
+#[test]
+fn a_draft_window_changes_no_bit_of_the_model() {
+    let name = "a_draft_window_changes_no_bit_of_the_model";
+    let steps = |b: &mut VkBackend| {
+        let mut out = Vec::new();
+        b.open(1).unwrap();
+        out.push(feed(b, 1, 1, 3000));
+        let point = b.checkpoint(1).unwrap();
+        for seed in 2..5 {
+            out.push(feed(b, 1, seed, 2100));
+            out.push(feed(b, 1, seed + 20, 3));
+            b.mtp_draft(1, 77, 2).unwrap();
+        }
+        b.fork(1, 2, None).unwrap();
+        out.push(feed(b, 2, 9, 700));
+        b.rollback(1, &point).unwrap();
+        out.push(feed(b, 1, 10, 5));
+        b.mtp_draft(1, 77, 2).unwrap();
+        out.push(feed(b, 1, 11, 1800));
+        out
+    };
+    let Some(mut all) = open(name, Some(growing(24_576))) else {
+        return;
+    };
+    if !all.gpu().has_sparse_buffers() {
+        eprintln!("SKIP {name}: no sparse buffers");
+        return;
+    }
+    let want = steps(&mut all);
+    let whole = all.memory_state().unwrap();
+    drop(all);
+    let window = GrowOptions {
+        draft_window: Some(2304),
+        ..growing(24_576)
+    };
+    let mut b = open(name, Some(window)).expect("backend");
+    let got = steps(&mut b);
+    for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+        assert!(w == g, "step {i} differs");
+    }
+    let state = b.memory_state().unwrap();
+    println!("bytes: {} of {}", state.segment_bytes, whole.segment_bytes);
+    assert!(state.segment_bytes < whole.segment_bytes);
+    // A page whose draft rows are gone goes to disk and back.
+    let page = b.read_page(2, 0).unwrap().expect("a page");
+    let last = b.read_page(2, 30).unwrap().expect("a page");
+    b.fill_begin(3, &tokens(1, 31 * 256)).unwrap();
+    b.fill_page(3, 0, &page).unwrap();
+    b.fill_page(3, 30, &last).unwrap();
+    assert!(b.read_page(3, 0).unwrap() == Some(page));
+    assert!(b.read_page(3, 30).unwrap() == Some(last));
+    b.close(3).unwrap();
 }

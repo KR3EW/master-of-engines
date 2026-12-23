@@ -168,6 +168,12 @@ pub struct BackendArgs {
     /// prompts go back; the next prompt builds them again. Conversations stay. 0: never.
     #[arg(long, value_name = "SECONDS", default_value_t = 45)]
     pub idle_release: u64,
+    /// With `--grow-context`: the block that proposes drafts keeps only about this many of the
+    /// last tokens of a conversation (at least 4096). A ninth less memory for a long one, and
+    /// less to read per draft. Every draft is checked, so the tokens are the same; how often
+    /// drafts are right may change. 0: all of them.
+    #[arg(long, value_name = "TOKENS", default_value_t = 0, value_parser = parse_window, requires = "grow_context")]
+    pub draft_window: u32,
     /// Vulkan backend: the most device memory the process may hold, weights plus the estimated
     /// state, stores and work buffers (bytes, or with a suffix K, M, G, T). The load stops
     /// before allocating anything when the memory plan is larger.
@@ -351,12 +357,21 @@ const KEEP_FREE_FLOOR: u64 = 8 << 30;
 /// than fit beside the model in 128 GB.
 const GROW_TOTAL: u32 = 1_572_864;
 
+/// `--draft-window`: nothing, or enough for the longest selection and a chunk of rows.
+fn parse_window(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(n) if n == 0 || (4096..=1 << 20).contains(&n) => Ok(n),
+        _ => Err("0, or 4096 to 1048576 tokens".into()),
+    }
+}
+
 /// Growing conversation memory up to `context` tokens, shared by all conversations.
 fn grow_options(
     context: u32,
     total: Option<u32>,
     keep_free: u64,
     idle_release: u64,
+    draft_window: u32,
 ) -> moe_vk::backend::memory::GrowOptions {
     // Each class has prefill kernels of its own, which every start uses once.
     const CLASSES: [u32; 2] = [24_576, 131_072];
@@ -368,6 +383,7 @@ fn grow_options(
         host_floor: keep_free.min(KEEP_FREE_FLOOR),
         classes,
         segment_pages: 64,
+        draft_window: (draft_window > 0).then_some(draft_window),
         idle_release: (idle_release > 0).then(|| std::time::Duration::from_secs(idle_release)),
         machine: None,
     }
@@ -503,6 +519,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             args.total_context,
             args.keep_free,
             args.idle_release,
+            args.draft_window,
         ));
         options.max_conversations = GROW_OPEN;
         // Follow-ups continue at a checkpoint, with the tokens of a cold read.

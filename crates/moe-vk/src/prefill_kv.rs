@@ -36,18 +36,19 @@ impl KvStore {
             .convs
             .get(&conversation)
             .ok_or_else(|| no_conv(conversation))?;
-        if to > conv.len || from > to {
+        if to > conv.len || from > to || from < conv.first {
             return Err(Error::Range(format!(
-                "store: positions {from}..{to} of a conversation with {} tokens",
-                conv.len
+                "store: positions {from}..{to} of a conversation with {} tokens, {} without rows",
+                conv.len, conv.first
             )));
         }
         let pt = u64::from(self.shape.page_tokens);
         let mut out = Vec::new();
         let mut pos = from;
         while pos < to {
-            let page = conv.pages[(pos / pt) as usize];
-            let within = pos % pt;
+            let at = pos - conv.first;
+            let page = conv.pages[(at / pt) as usize];
+            let within = at % pt;
             let mut count = (pt - within).min(to - pos);
             // In one buffer with addresses for everything, pages that follow
             // each other are one run.
@@ -55,7 +56,7 @@ impl KvStore {
             while self.virtual_pools
                 && pos + count < to
                 && count < MAX_RUN
-                && conv.pages[((pos + count) / pt) as usize] == last + 1
+                && conv.pages[((at + count) / pt) as usize] == last + 1
             {
                 last += 1;
                 count += pt.min(to - pos - count);
@@ -75,7 +76,9 @@ impl KvStore {
     /// are allocated (a shared, partly filled last page is copied first) and
     /// the length grows. Returns the runs of the new positions; the caller
     /// fills them before anything reads them. [`KvStore::truncate`] takes
-    /// them back. On an error the conversation has the tokens and pages it had.
+    /// them back. On an error the conversation has the tokens it had. With a window
+    /// ([`KvStore::set_window`]) old rows go first, and of more rows than it holds only the
+    /// last ones get a place and a run.
     pub fn append_rows(
         &mut self,
         gpu: &mut Gpu,
@@ -84,17 +87,23 @@ impl KvStore {
     ) -> Result<Vec<PageRun>> {
         let s = self.shape;
         let pt = u64::from(s.page_tokens);
-        let (len, tail) = {
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        self.slide_for(conversation, rows)?;
+        let (len, first, tail) = {
             let c = self
                 .convs
                 .get(&conversation)
                 .ok_or_else(|| no_conv(conversation))?;
-            (c.len, c.pages.last().copied())
+            (c.len, c.first, c.pages.last().copied())
         };
-        if rows == 0 {
-            return Ok(Vec::new());
+        let end = len + rows;
+        if first >= len {
+            // Nothing held: the rows begin a page.
+            return self.append_after(gpu, conversation, end);
         }
-        let within = len % pt;
+        let within = (len - first) % pt;
         if within != 0 {
             let old: PageId =
                 tail.ok_or_else(|| Error::Plan("store: page table is short".into()))?;
@@ -121,22 +130,56 @@ impl KvStore {
                     .convs
                     .get_mut(&conversation)
                     .ok_or_else(|| no_conv(conversation))?;
-                let end = c.pages.len() - 1;
-                c.pages[end] = new;
+                let last = c.pages.len() - 1;
+                c.pages[last] = new;
                 self.stats.pages_copied += 1;
             }
         }
-        let need = (len + rows).div_ceil(pt) as usize;
-        loop {
-            let have = self
-                .convs
-                .get(&conversation)
-                .ok_or_else(|| no_conv(conversation))?
-                .pages
-                .len();
-            if have >= need {
-                break;
-            }
+        self.append_after(gpu, conversation, end)
+    }
+
+    /// Makes room in the window for `rows` more. If they are more than it holds, the
+    /// conversation is left without rows, and its first one will be the first that is kept.
+    fn slide_for(&mut self, conversation: u64, rows: u64) -> Result<()> {
+        let Some(window) = self.window_pages() else {
+            return Ok(());
+        };
+        let pt = u64::from(self.shape.page_tokens);
+        let c = self
+            .convs
+            .get(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        let (held, pages, len) = (c.rows(), c.pages.len(), c.len);
+        let more = (held + rows).div_ceil(pt) as usize - pages;
+        if more < window {
+            return self.slide(conversation, more);
+        }
+        self.truncate(conversation, len)?;
+        let c = self
+            .convs
+            .get_mut(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        let gone = std::mem::take(&mut c.pages);
+        // Whole pages of positions, as when the rows had come one by one.
+        c.first = ((len + rows).div_ceil(pt) - window as u64) * pt;
+        c.first = c.first.max(len);
+        for p in gone {
+            self.release(p);
+        }
+        Ok(())
+    }
+
+    /// Pages up to the length `end`; the runs of the new rows that have a place.
+    fn append_after(&mut self, gpu: &mut Gpu, conversation: u64, end: u64) -> Result<Vec<PageRun>> {
+        let s = self.shape;
+        let pt = u64::from(s.page_tokens);
+        let c = self
+            .convs
+            .get(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        let (len, first) = (c.len, c.first);
+        let need = (end - first).div_ceil(pt) as usize;
+        while self.pages(conversation).map_or(0, <[PageId]>::len) < need {
             let p = match self.alloc_page(gpu) {
                 Ok(p) => p,
                 Err(e) => {
@@ -155,9 +198,10 @@ impl KvStore {
             .convs
             .get_mut(&conversation)
             .ok_or_else(|| no_conv(conversation))?;
-        c.len = len + rows;
-        self.stats.rows_committed += rows;
-        self.stats.commit_bytes += rows * s.bytes_per_token();
-        self.page_runs(conversation, len, len + rows)
+        c.len = end;
+        let new = len.max(first);
+        self.stats.rows_committed += end - new;
+        self.stats.commit_bytes += (end - new) * s.bytes_per_token();
+        self.page_runs(conversation, new, end)
     }
 }

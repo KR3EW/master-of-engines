@@ -106,7 +106,7 @@ impl VkBackend {
     pub fn chain_steps(&self) -> u64 {
         self.chain_steps
     }
-    pub(super) fn can_chain(&self, id: u64, steps: usize, before: u64) -> bool {
+    pub(super) fn can_chain(&self, id: u64, steps: usize) -> bool {
         let Some(m) = self.mtp.as_ref() else {
             return false;
         };
@@ -119,7 +119,7 @@ impl VkBackend {
             return false;
         }
         let page = u64::from(m.store.shape().page_tokens);
-        let used = before % page;
+        let used = m.store.rows(id).unwrap_or(0) % page;
         fits_chain(
             page,
             used,

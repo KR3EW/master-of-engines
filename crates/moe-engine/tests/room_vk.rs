@@ -52,6 +52,7 @@ fn open(test: &str, scarce: Scarce) -> Option<VkBackend> {
                 classes: vec![4096, 16_384],
                 segment_pages: 4,
                 idle_release: Some(Duration::from_secs(1)),
+                draft_window: None,
                 machine,
             }),
             ..VkOptions::default()

@@ -18,6 +18,8 @@ struct Span {
     buffer: BufferId,
     offset: u64,
     bytes: u64,
+    /// Rows a store no longer holds ([`KvStore::set_window`]): read as zeros, never written.
+    gone: bool,
 }
 
 /// A copy between a span's piece and the stage: (span, offset in the span, offset in the
@@ -95,6 +97,7 @@ impl VkBackend {
         for round in rounds(&sizes, STAGE_BYTES) {
             let cmds = round
                 .iter()
+                .filter(|p| !spans[p.0].gone)
                 .map(|&(i, at, staged, bytes)| Cmd::Copy {
                     src: spans[i].buffer,
                     src_offset: spans[i].offset + at,
@@ -105,6 +108,9 @@ impl VkBackend {
                 .collect();
             self.copy_round(cmds)?;
             for (i, at, staged, bytes) in round {
+                if spans[i].gone {
+                    continue;
+                }
                 let to = &mut as_bytes_mut(&mut out[i])[at as usize..(at + bytes) as usize];
                 self.gpu.read_bytes(stage, staged, to)?;
             }
@@ -121,6 +127,9 @@ impl VkBackend {
         for round in rounds(&sizes, STAGE_BYTES) {
             let mut cmds = Vec::with_capacity(round.len());
             for (i, at, staged, bytes) in round {
+                if parts[i].0.gone {
+                    continue;
+                }
                 let from = &as_bytes(parts[i].1)[at as usize..(at + bytes) as usize];
                 self.gpu.write_bytes(stage, staged, from)?;
                 cmds.push(Cmd::Copy {
@@ -141,6 +150,7 @@ impl VkBackend {
             buffer: self.pool.buffer,
             offset: u64::from(self.pool.slot_base(slot)) * 4,
             bytes: self.pool.slot_bytes(),
+            gone: false,
         }
     }
 
@@ -170,6 +180,7 @@ impl VkBackend {
                     buffer,
                     offset: word * 4,
                     bytes: count * u64::from(words) * 4,
+                    gone: false,
                 };
                 // Page by page: a store may join pages that lie next to each other into one run,
                 // and blocks are shared by the page.
@@ -201,6 +212,13 @@ impl VkBackend {
         let Some(last) = points.last() else {
             return Ok(None);
         };
+        if self
+            .image_stores()
+            .any(|s| s.first(conversation).is_some_and(|n| n > 0))
+        {
+            // An image has all rows of every store.
+            return Ok(None);
+        }
         let c = self.conv(conversation)?;
         if last.len > c.tokens.len() || points.windows(2).any(|w| w[0].len >= w[1].len) {
             return Err(Error::Range("image: points out of order".into()));
@@ -382,23 +400,38 @@ impl VkBackend {
         // Page by page: neighbours may be joined to one run, and the order of the words must not
         // depend on where the pages lie.
         let page = self.opts.page_tokens as usize;
-        let mut runs = Vec::new();
+        let first = store.first(c).unwrap_or(0) as usize;
         let mut from = rows.start;
         while from < rows.end {
             let to = ((from / page + 1) * page).min(rows.end);
-            runs.extend(store.page_runs(c, from as u64, to as u64)?);
-            from = to;
-        }
-        for r in runs {
-            for ((buffer, word), words) in
-                [(r.kv, shape.kv_row_words()), (r.idx, shape.idx_row_words())]
-            {
-                out.push(Span {
-                    buffer,
-                    offset: word * 4,
-                    bytes: r.count * u64::from(words) * 4,
-                });
+            // Rows the store dropped keep their place among the words.
+            let held = first.clamp(from, to);
+            let runs = if held < to {
+                store.page_runs(c, held as u64, to as u64)?
+            } else {
+                Vec::new()
+            };
+            for (idx, words) in [(false, shape.kv_row_words()), (true, shape.idx_row_words())] {
+                let words = u64::from(words);
+                if held > from {
+                    out.push(Span {
+                        buffer: self.pool.buffer,
+                        offset: 0,
+                        bytes: (held - from) as u64 * words * 4,
+                        gone: true,
+                    });
+                }
+                out.extend(runs.iter().map(|r| {
+                    let (buffer, word) = if idx { r.idx } else { r.kv };
+                    Span {
+                        buffer,
+                        offset: word * 4,
+                        bytes: r.count * words * 4,
+                        gone: false,
+                    }
+                }));
             }
+            from = to;
         }
         Ok(out)
     }

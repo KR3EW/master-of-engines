@@ -41,6 +41,9 @@ pub struct GrowOptions {
     /// Give all buffers for reading prompts back after this time without
     /// work; the next prompt builds them again. `None`: they stay.
     pub idle_release: Option<Duration>,
+    /// The block that proposes drafts keeps the rows of about this many last tokens of a
+    /// conversation ([`KvStore::set_window`]) and has segments of its own. `None`: all.
+    pub draft_window: Option<u32>,
     /// For tests: bytes the machine has for segments and the reserve, instead of asking it.
     /// Recurrent states do not count.
     pub machine: Option<u64>,
@@ -73,6 +76,7 @@ impl GrowOptions {
             && !self.classes.is_empty()
             && self.classes.windows(2).all(|w| w[0] < w[1])
             && self.classes[0] > 0
+            && self.draft_window.is_none_or(|w| w > 0)
             && self.classes.last().is_some_and(|c| *c <= self.tokens);
         if ok {
             Ok(())
@@ -112,6 +116,8 @@ pub(super) struct Memory {
     dipped: bool,
     /// Memory of the recurrent states, one per group of slots.
     states: Vec<SegmentId>,
+    /// Memory of the store of the block that proposes drafts, if it keeps a window.
+    draft: Vec<SegmentId>,
     job: Option<SegmentJob>,
     /// Context class of the programs of the write path.
     pub(super) reach: u32,
@@ -143,6 +149,7 @@ impl Memory {
             segments: Vec::new(),
             dipped: false,
             states: Vec::new(),
+            draft: Vec::new(),
             job: None,
             reach: first,
             prefill: first,
@@ -188,11 +195,92 @@ const MOVE_BYTES: u64 = 256 << 20;
 const AHEAD_PAGES: usize = 40;
 
 impl VkBackend {
+    /// The stores that share segments: one page of each for the same tokens. The store of the
+    /// block that proposes drafts is apart when it keeps a window.
     fn stores(&self) -> impl Iterator<Item = &KvStore> {
+        let mtp = self.mtp.as_ref().map(|m| &m.store);
         self.attn
             .iter()
             .map(|a| &a.store)
-            .chain(self.mtp.as_ref().map(|m| &m.store))
+            .chain(mtp.filter(|s| s.window_pages().is_none()))
+    }
+
+    /// The store that keeps a window, and its pages per conversation.
+    fn draft_store(&self) -> Option<(&KvStore, usize)> {
+        let s = &self.mtp.as_ref()?.store;
+        Some((s, s.window_pages()?))
+    }
+
+    /// Bytes of a segment of the store that keeps a window.
+    fn draft_segment_bytes(&self) -> u64 {
+        self.draft_store().map_or(0, |(s, _)| {
+            let parts = s.page_parts(0, self.segment_pages() as u32);
+            parts.iter().map(|p| p.bytes).sum()
+        })
+    }
+
+    /// Makes sure the store that keeps a window has `pages` free pages, or what one
+    /// conversation can use of them.
+    fn have_draft_pages(&mut self, pages: usize) -> Result<bool> {
+        let n = self.segment_pages() as u32;
+        loop {
+            let (Some((store, window)), Some(m)) = (self.draft_store(), &self.memory) else {
+                return Ok(true);
+            };
+            // Rows of a pass go to several conversations, each with a page begun.
+            if store.free_pages() >= pages.min(window + self.spare_pages(0)) {
+                return Ok(true);
+            }
+            let first = m.draft.len() as u32 * n;
+            if first + n > m.opts.pages(self.opts.page_tokens) {
+                return Ok(false);
+            }
+            let parts = store.page_parts(first, n);
+            let bytes = parts.iter().map(|p| p.bytes).sum();
+            if !self.machine_has(bytes) {
+                return Ok(false);
+            }
+            // One segment at a time.
+            self.take_growth(true)?;
+            let t = self.gpu.growth_memory_type(bytes);
+            self.gpu.set_segment_memory_type(t);
+            let job = self.gpu.start_segment(&parts)?;
+            let id = match self.gpu.finish_segment(job) {
+                Ok((id, _)) => id,
+                Err(Error::Vk { code, .. }) if code.contains("OUT_OF") => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if let Some(m) = &mut self.memory {
+                m.draft.push(id);
+            }
+            if let Some(m) = &mut self.mtp {
+                m.store.add_pages(first, n);
+            }
+        }
+    }
+
+    /// Gives segments of the store that keeps a window back while more than two are free.
+    fn give_back_draft(&mut self, keep: usize) -> Result<()> {
+        let n = self.segment_pages();
+        while self
+            .draft_store()
+            .is_some_and(|(s, _)| s.free_pages() >= keep.min(n) + n)
+        {
+            let VkBackend {
+                gpu, mtp, memory, ..
+            } = self;
+            let (Some(m), Some(memory)) = (mtp, memory) else {
+                return Ok(());
+            };
+            let Some(last) = memory.draft.len().checked_sub(1) else {
+                return Ok(());
+            };
+            empty_end(gpu, &mut m.store, (last * n) as u32, n as u32)?;
+            if let Some(id) = memory.draft.pop() {
+                gpu.drop_segment(id)?;
+            }
+        }
+        Ok(())
     }
 
     fn free_pages(&self) -> usize {
@@ -204,7 +292,8 @@ impl VkBackend {
         let m = self.memory.as_ref()?;
         let page = u64::from(self.opts.page_tokens);
         Some(MemoryState {
-            segment_bytes: m.segments.len() as u64 * m.segment_bytes,
+            segment_bytes: m.segments.len() as u64 * m.segment_bytes
+                + m.draft.len() as u64 * self.draft_segment_bytes(),
             states: m.states.len() as u32 * self.pool.group(),
             tokens: m.segments.len() as u64 * u64::from(m.opts.segment_pages) * page,
             free_tokens: self.free_pages() as u64 * page,
@@ -255,7 +344,15 @@ impl VkBackend {
         let more = u64::from(total).saturating_sub(m.segments.len() as u64);
         let spare = self.available().map_or(u64::MAX, |a| {
             let taken = if reading { self.released_bytes() } else { 0 };
-            a.saturating_sub(m.reserve()).saturating_sub(taken)
+            // The window of one more conversation.
+            let window = self.draft_store().map_or(0, |(s, pages)| {
+                let pages = pages.saturating_sub(s.free_pages()) as u64;
+                let segments = pages.div_ceil(u64::from(m.opts.segment_pages));
+                segments * self.draft_segment_bytes()
+            });
+            a.saturating_sub(m.reserve())
+                .saturating_sub(taken)
+                .saturating_sub(window)
         });
         let more = more.min(spare.checked_div(m.segment_bytes).unwrap_or(more));
         // What a pass asks for besides its tokens ([`VkBackend::pages_for`]) is no room for
@@ -320,7 +417,9 @@ impl VkBackend {
         for a in &mut self.attn {
             a.store.add_pages(first, n);
         }
-        if let Some(m) = &mut self.mtp {
+        if let Some(m) = &mut self.mtp
+            && m.store.window_pages().is_none()
+        {
             m.store.add_pages(first, n);
         }
         self.report("grown");
@@ -338,7 +437,7 @@ impl VkBackend {
                 return Ok(false);
             }
         }
-        Ok(true)
+        self.have_draft_pages(pages)
     }
 
     /// See [`moe_core::Backend::dip_into_reserve`].
@@ -371,7 +470,8 @@ impl VkBackend {
         let Some(all) = m.opts.machine else {
             return host_available();
         };
-        Some(all.saturating_sub(m.segments.len() as u64 * m.segment_bytes))
+        let draft = m.draft.len() as u64 * self.draft_segment_bytes();
+        Some(all.saturating_sub(m.segments.len() as u64 * m.segment_bytes + draft))
     }
 
     /// Makes sure `n` recurrent states are free. `false`: the addresses are
@@ -613,7 +713,8 @@ impl VkBackend {
             let stores = attn
                 .iter_mut()
                 .map(|a| &mut a.store)
-                .chain(mtp.as_mut().map(|m| &mut m.store));
+                .chain(mtp.as_mut().map(|m| &mut m.store))
+                .filter(|s| s.window_pages().is_none());
             for s in stores {
                 empty_end(gpu, s, first, n as u32)?;
             }
@@ -625,6 +726,7 @@ impl VkBackend {
                 self.report("returned");
             }
         }
+        self.give_back_draft(keep)?;
         // Recurrent states at the end, but for one group.
         let group = self.pool.group();
         while let Some(m) = &self.memory
@@ -857,6 +959,7 @@ mod tests {
             classes: vec![24_576, 65_536, 1 << 20],
             segment_pages: 64,
             idle_release: None,
+            draft_window: None,
             machine: None,
         };
         assert!(g.check().is_ok());
