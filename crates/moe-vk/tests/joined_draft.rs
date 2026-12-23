@@ -28,6 +28,8 @@ impl DraftPicker for Coupled {
 fn open(join: bool) -> Option<VkBackend> {
     let options = VkOptions {
         max_context: 4096,
+        // Without the short list there is no chain, and nothing to join.
+        draft_shortlist: true,
         ..VkOptions::default()
     };
     let mut b = backend_support::backend(Checkpoint::TinyX32, "joined_draft", options)?;
