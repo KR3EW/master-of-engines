@@ -233,6 +233,15 @@ each thread takes 16 MiB of memory while the model is loaded. The profile has 8,
 memory plan event has `read_wait_s`, the time the load waited for the readers, and `read_bytes`,
 what they had to read.
 
+`--pack-cache DIR` keeps the packed dense weights in a file of about 2.8 GB. They are packed on the
+first start, which takes as long as any start without the file; later starts read them instead.
+The routed experts are not in it. The file belongs to one checkpoint, one recipe and one version of
+the codec, and its checksums are compared at every start: a damaged file is made anew, and where
+none can be written the model loads as without the option. Files of other checkpoints or versions
+are removed, the one used longest ago first, while all together take more than 6 GB. Nothing else
+in the directory is touched. In `startup`, `pack_s` is the time for this file, and `expert_wait_s`
+the time the upload waited for the next experts.
+
 With `awake`, as in the profile, one core of the processor wakes for `awake_us` microseconds
 every `every_us` while the GPU computes. With an idle processor the
 clocks of memory and fabric fall on this machine, and long prompts depend on them. The thread rests as soon as no request is computed, and no output bit depends on it.

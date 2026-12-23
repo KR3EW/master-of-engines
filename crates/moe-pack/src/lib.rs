@@ -41,6 +41,7 @@ pub mod key;
 pub mod pack;
 pub mod recipe;
 pub mod report;
+pub mod tidy;
 
 pub use cache::{PackCache, PackedTensor};
 pub use codec::{CODEC_REVISION, ScaleSearch};

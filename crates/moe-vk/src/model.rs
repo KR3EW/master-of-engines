@@ -783,34 +783,62 @@ pub fn pack_view_from_cache(
 
 /// Opens the `moe-pack` cache of `recipe` for the checkpoint in `dir`, or
 /// with `write` packs the checkpoint into one there first. `Ok(None)` if
-/// there is none and none is to be written. The cache is checked against
+/// there is none and none is to be written, or if it cannot be written; the
+/// load then packs as without a cache. The cache is checked against
 /// the checkpoint through the key in its file name and header (recipe hash,
 /// format and codec revision, quick fingerprints of `params.json` and the
-/// weight files); the checksums of the planes are not read again, which
-/// would cost about as long as packing (`moe_pack::PackCache::verify`).
+/// weight files), and its data against the checksums in its header. With
+/// `write` a damaged cache is packed anew, and other caches in `dir` give way
+/// while all take more than [`moe_pack::tidy::KEEP_BYTES`].
 pub fn open_pack_cache(
     checkpoint: &MistralCheckpoint,
     recipe: &moe_pack::Recipe,
     dir: &Path,
     write: bool,
 ) -> Result<Option<(moe_pack::PackCache, bool)>> {
-    let err = |e: moe_pack::Error| Error::Range(format!("pack cache {}: {e}", dir.display()));
+    use moe_pack::{CacheError, Error as PackError, PackCache};
+    let foreign = |e: &PackError| {
+        let PackError::Cache { kind, .. } = e else {
+            return false;
+        };
+        matches!(kind, CacheError::KeyMismatch { .. })
+    };
+    let err = |e: PackError| Error::Range(format!("pack cache {}: {e}", dir.display()));
     let key =
         moe_pack::CacheKey::for_checkpoint(checkpoint, recipe, moe_pack::FingerprintMode::Quick)
             .map_err(err)?;
-    if let Some(cache) = moe_pack::PackCache::find(dir, recipe, &key).map_err(err)? {
-        return Ok(Some((cache, false)));
-    }
-    if !write {
-        return Ok(None);
+    let found = PackCache::find(dir, recipe, &key).and_then(|cache| {
+        cache.as_ref().map_or(Ok(()), PackCache::read_and_verify)?;
+        Ok(cache)
+    });
+    match found {
+        Ok(Some(cache)) => {
+            if write {
+                cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
+            }
+            return Ok(Some((cache, false)));
+        }
+        Ok(None) if !write => return Ok(None),
+        Ok(None) => {}
+        // The file of another checkpoint under this name is no damage: somebody put it there.
+        Err(e) if !write || foreign(&e) => return Err(err(e)),
+        Err(e) => eprintln!("pack cache {}: {e}; packed anew", dir.display()),
     }
     let options = moe_pack::PackOptions {
         measure: false,
         fingerprint: moe_pack::FingerprintMode::Quick,
         ..moe_pack::PackOptions::default()
     };
-    moe_pack::pack_checkpoint(checkpoint, recipe, dir, &options).map_err(err)?;
-    let cache = moe_pack::PackCache::open(dir, recipe, &key).map_err(err)?;
+    match moe_pack::pack_checkpoint(checkpoint, recipe, dir, &options) {
+        Ok(_) => {}
+        Err(e @ PackError::Io { .. }) => {
+            eprintln!("pack cache {}: {e}; loading without it", dir.display());
+            return Ok(None);
+        }
+        Err(e) => return Err(err(e)),
+    }
+    let cache = PackCache::open(dir, recipe, &key).map_err(err)?;
+    cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
     Ok(Some((cache, true)))
 }
 

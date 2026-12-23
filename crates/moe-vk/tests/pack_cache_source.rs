@@ -124,6 +124,92 @@ fn a_cache_of_another_checkpoint_is_rejected() {
     let _ = std::fs::remove_dir_all(&cdir);
 }
 
+/// Damaged data is noticed. A load that may write packs the cache anew, with the same bytes; one
+/// that may not says so. Where nothing can be written the load goes on without a cache.
+#[test]
+fn a_damaged_cache_is_packed_anew_and_none_is_needed() {
+    let Some(dir) = Checkpoint::Tiny.dir() else {
+        return;
+    };
+    let checkpoint = MistralCheckpoint::open(&dir).unwrap();
+    let recipe = moe_pack::Recipe::builtin("fast-v0").unwrap();
+    let cdir = scratch("damaged");
+    let open = |write| open_pack_cache(&checkpoint, &recipe, &cdir, write);
+    let path = open(true)
+        .unwrap()
+        .unwrap()
+        .0
+        .paths()
+        .next()
+        .unwrap()
+        .to_owned();
+    let good = std::fs::read(&path).unwrap();
+    let mut flipped = good.clone();
+    // The last byte that is not padding belongs to the data of a tensor.
+    let at = good.iter().rposition(|b| *b != 0).unwrap();
+    flipped[at] ^= 1;
+    for bad in [flipped, good[..good.len() - 1].to_vec()] {
+        // As a new file: a mapping of the old one may still be open.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, bad).unwrap();
+        assert!(open(false).is_err());
+        let (_, written) = open(true).unwrap().unwrap();
+        assert!(written);
+        assert!(std::fs::read(&path).unwrap() == good);
+    }
+    let (_, written) = open(true).unwrap().unwrap();
+    assert!(!written);
+
+    // A file where the directory should be.
+    let blocked = cdir.join("file");
+    std::fs::write(&blocked, b"x").unwrap();
+    let none = open_pack_cache(&checkpoint, &recipe, &blocked.join("cache"), true).unwrap();
+    assert!(none.is_none());
+    let _ = std::fs::remove_dir_all(&cdir);
+}
+
+/// Old caches give way, the one used longest ago first; everything else in the directory stays.
+#[test]
+fn old_caches_give_way() {
+    let Some(dir) = Checkpoint::Tiny.dir() else {
+        return;
+    };
+    let checkpoint = MistralCheckpoint::open(&dir).unwrap();
+    let recipe = moe_pack::Recipe::builtin("fast-v0").unwrap();
+    let cdir = scratch("tidy");
+    let (cache, _) = open_pack_cache(&checkpoint, &recipe, &cdir, true)
+        .unwrap()
+        .unwrap();
+    let put = |name: &str, hours: u64| {
+        let path = cdir.join(name);
+        std::fs::write(&path, [0; 1000]).unwrap();
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+        let file = std::fs::File::options().append(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        path
+    };
+    let oldest = [
+        put("fast-v0-00000000000000aa.p00.moepack", 50),
+        put("fast-v0-00000000000000aa.p01.moepack", 50),
+    ];
+    let newer = put("dense8-v0-00000000000000bb.p00.moepack", 9);
+    let left = put(".fast-v0-00000000000000cc.p00.moepack.tmp-7-0", 2);
+    let kept = [
+        put("model.safetensors", 90),
+        put("notes.moepack", 90),
+        // Somebody may be writing this one.
+        put(".fast-v0-00000000000000dd.p00.moepack.tmp-8-0", 0),
+    ];
+    cache.tidy_others(cache.file_bytes() + 1500);
+    assert!(oldest.iter().all(|f| !f.exists()) && !left.exists());
+    assert!(newer.exists() && kept.iter().all(|f| f.exists()));
+    // Never itself, however little is allowed.
+    cache.tidy_others(0);
+    assert!(!newer.exists() && kept.iter().all(|f| f.exists()));
+    assert!(cache.paths().all(|f| f.exists()));
+    let _ = std::fs::remove_dir_all(&cdir);
+}
+
 fn logits(vk: &mut VkBackend, prompt: &[u32]) -> Vec<f32> {
     vk.open(1).unwrap();
     let rows: Vec<RowRequest> = prompt

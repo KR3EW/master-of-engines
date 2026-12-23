@@ -1,0 +1,137 @@
+//! Keeps a directory of caches small and its contents right.
+//!
+//! A cache is made for one checkpoint, recipe and codec. After an update of any of them its
+//! file is never opened again, so whoever opens a cache also clears up behind the others.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::cache::PackCache;
+use crate::error::Result;
+
+/// Bytes all caches of a directory may take together.
+pub const KEEP_BYTES: u64 = 6_000_000_000;
+
+/// Age from which a file under a temporary name belongs to a writer that was interrupted.
+const ABANDONED: Duration = Duration::from_secs(3600);
+
+/// `<recipe>-<16 hex digits>` of the file name of a cache part; `None` for any other name.
+fn stem(name: &str) -> Option<&str> {
+    let (stem, part) = name.strip_suffix(".moepack")?.rsplit_once(".p")?;
+    let (recipe, id) = stem.rsplit_once('-')?;
+    let known = !recipe.is_empty()
+        && part.len() >= 2
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && id.len() == 16
+        && id.bytes().all(|b| b.is_ascii_hexdigit());
+    known.then_some(stem)
+}
+
+/// Another cache in the directory.
+struct Other {
+    used: SystemTime,
+    bytes: u64,
+    parts: Vec<PathBuf>,
+}
+
+impl PackCache {
+    /// [`PackCache::verify`] after reading the files once from front to back, so that a disk
+    /// reads in order when they are not in memory yet.
+    pub fn read_and_verify(&self) -> Result<()> {
+        let mut piece = vec![0u8; 16 << 20];
+        for path in self.paths() {
+            // This only saves time: the checksums are taken from the mapping.
+            if let Ok(mut file) = File::open(path) {
+                while file.read(&mut piece).is_ok_and(|n| n > 0) {}
+            }
+        }
+        self.verify()
+    }
+
+    /// Removes other caches from the directory of this one, the one used longest ago first,
+    /// until all of them together take at most `keep_bytes`; and what an interrupted writer
+    /// left behind. Touches only files with the names of cache parts and never this cache.
+    /// What cannot be removed stays.
+    pub fn tidy_others(&self, keep_bytes: u64) {
+        let Some(first) = self.paths().next() else {
+            return;
+        };
+        let dir = match first.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        let now = SystemTime::now();
+        // The time of the file is the time of its last use.
+        if let Ok(file) = File::options().append(true).open(first) {
+            let _ = file.set_modified(now);
+        }
+        let own: Vec<&OsStr> = self.paths().filter_map(Path::file_name).collect();
+        let mut others: BTreeMap<String, Other> = BTreeMap::new();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let file_name = entry.file_name();
+            let (Some(name), Ok(meta)) = (file_name.to_str(), entry.metadata()) else {
+                continue;
+            };
+            if !meta.is_file() || own.contains(&file_name.as_os_str()) {
+                continue;
+            }
+            let used = meta.modified().unwrap_or(now);
+            if let Some((name, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".tmp-")) {
+                if stem(name).is_some() && now.duration_since(used).is_ok_and(|d| d > ABANDONED) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            } else if let Some(stem) = stem(name) {
+                let other = others.entry(stem.to_string()).or_insert(Other {
+                    used,
+                    bytes: 0,
+                    parts: Vec::new(),
+                });
+                other.used = other.used.max(used);
+                other.bytes += meta.len();
+                other.parts.push(entry.path());
+            }
+        }
+        let mut others: Vec<Other> = others.into_values().collect();
+        others.sort_by_key(|o| o.used);
+        let mut total = self.file_bytes() + others.iter().map(|o| o.bytes).sum::<u64>();
+        for mut other in others {
+            if total <= keep_bytes {
+                break;
+            }
+            // The first part first: without it the rest is no cache any more.
+            other.parts.sort();
+            for part in other.parts {
+                let _ = fs::remove_file(part);
+            }
+            total -= other.bytes;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_names_of_parts_are_known() {
+        let id = "aab0fcb713ad90d7";
+        assert_eq!(
+            stem(&format!("fast-v0-{id}.p00.moepack")),
+            Some(&*format!("fast-v0-{id}"))
+        );
+        for name in [
+            "model.safetensors".to_string(),
+            format!("fast-v0-{id}.moepack"),
+            format!("fast-v0-{id}.p0x.moepack"),
+            format!("fast-v0-{id}.p00.moepack.old"),
+            format!("-{id}.p00.moepack"),
+            "fast-v0-notes.p00.moepack".to_string(),
+        ] {
+            assert_eq!(stem(&name), None, "{name}");
+        }
+    }
+}
