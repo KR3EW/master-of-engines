@@ -328,6 +328,8 @@ pub struct LoadReport {
     pub read_wait_seconds: f64,
     /// Bytes the readers read; the rest was in the page cache.
     pub read_bytes: u64,
+    /// Kernels the driver translated during the load.
+    pub kernels_ahead: crate::ahead::AheadReport,
     /// Experts reordered.
     pub experts: u64,
     /// Seconds spent uploading.

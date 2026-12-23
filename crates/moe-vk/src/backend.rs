@@ -997,6 +997,9 @@ impl VkBackend {
         if opts.prefill.pair == Some(crate::prefill::f16::pair::Choice::H128v) {
             crate::prefill::f16::pair::vector::check_device(&gpu)?;
         }
+        if replay.is_some() {
+            gpu.make_ahead(kernels.compiler.pinned_modules());
+        }
         if replay.is_some() && opts.prefill.pair.is_some() {
             // The load below keeps its distance to what the heaps report.
             if gpu.memory_heaps().iter().any(|h| h.budget.is_none()) {
@@ -1004,6 +1007,8 @@ impl VkBackend {
             }
         }
         let mut model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
+        // Before the first use of a kernel, so that nothing else runs beside its proof.
+        model.report.kernels_ahead = gpu.finish_ahead(true);
         let mut opts = opts;
         let mut vision = None;
         if let Some(how) = &opts.vision {

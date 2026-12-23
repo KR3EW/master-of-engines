@@ -194,6 +194,11 @@ impl Compiler {
         self.pinned = Some(pinned);
         Ok(n)
     }
+    /// The verified words of all kernels of the list ([`Compiler::pin_replay`]).
+    pub fn pinned_modules(&self) -> Vec<Vec<u32>> {
+        let entries = self.pinned.iter().flatten();
+        entries.map(|(_, words)| words.clone()).collect()
+    }
     pub(crate) fn pinned(&self, hash: u64, coop: bool) -> Option<Result<Vec<u32>>> {
         let entries = self.pinned.as_ref()?;
         let suffix = if coop { ".coop.spv" } else { ".spv" };

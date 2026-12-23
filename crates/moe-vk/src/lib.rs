@@ -27,6 +27,7 @@
 //! time, kernels need `glslc` (or a filled cache directory) and a device.
 
 pub mod acceptance;
+mod ahead;
 pub mod arena;
 pub mod attn;
 pub mod attn_selftest;

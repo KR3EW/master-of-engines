@@ -262,6 +262,11 @@ are removed, the one used longest ago first, while all together take more than 6
 in the directory is touched. In `startup`, `pack_s` is the time for this file, and `expert_wait_s`
 the time the upload waited for the next experts.
 
+While the weights load, up to eight threads have the driver translate the kernels of the cache,
+so that the first start after an update of program or driver does not do it one kernel after the
+other. `kernels_ahead` in `startup` is their number, `kernels_wait_s` the time the load waited
+for the last ones. No kernel runs before the warm-up, which stays the same.
+
 `moe serve --open-at N` opens the server before the whole warm-up is over: as soon as
 conversations of up to N tokens are proven (at least 4096, fewer than `--max-context`). Off by
 default.

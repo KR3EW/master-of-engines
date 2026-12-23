@@ -4,6 +4,7 @@
 //! Only core Vulkan 1.2 is used (SPIR-V is built for Vulkan 1.1), so the same
 //! code runs on RADV, on software Vulkan (lavapipe) and on MoltenVK.
 
+use crate::ahead::AheadReport;
 use crate::audit;
 use crate::counters::{Counters, PassStats};
 use crate::error::{Error, Result, vk_err};
@@ -1304,6 +1305,8 @@ pub struct Gpu {
     /// The walk over a kernel cache this device was opened for, if any.
     cache_walk: Option<CacheWalk>,
     stirrer: Option<crate::stir::Stirrer>,
+    /// Threads that have the driver translate kernels ahead of their use.
+    ahead: Option<crate::ahead::Ahead>,
     /// Upper bound of the abort limit, for every change of it.
     abort_bound: AbortBound,
     /// Counters over everything this device ran.
@@ -1409,6 +1412,7 @@ impl Gpu {
                     sets: HashMap::new(),
                     ts_pool: None,
                     stirrer,
+                    ahead: None,
                     cache_walk: cfg.cache_walk.clone().map(|device| CacheWalk {
                         device,
                         begun: false,
@@ -2301,6 +2305,31 @@ impl Gpu {
         if let (Some(walk), Some(number)) = (&mut self.cache_walk, spirv.get(2)) {
             walk.pipelines.push((*number, key.to_string()));
         }
+    }
+
+    /// Has the driver translate these modules on threads of their own, until
+    /// [`Gpu::finish_ahead`]: a pipeline made from one of them later finds the code in the
+    /// pipeline cache. Modules this device was not opened for are left out.
+    pub fn make_ahead(&mut self, mut modules: Vec<Vec<u32>>) {
+        self.finish_ahead(false);
+        modules.retain(|m| {
+            audit::supported_module(m, self.cfg.cooperative)
+                || (self.cfg.integer_dot && audit::supported_dot_module(m))
+        });
+        let (device, layout) = (&self.device, self.layout);
+        self.ahead = Some(crate::ahead::Ahead::start(
+            device,
+            layout,
+            self.pcache,
+            modules,
+        ));
+    }
+
+    /// Ends [`Gpu::make_ahead`], after `all` modules or as soon as possible.
+    pub fn finish_ahead(&mut self, all: bool) -> AheadReport {
+        self.ahead
+            .take()
+            .map_or_else(AheadReport::default, |a| a.finish(all))
     }
 
     fn create_pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
@@ -3474,6 +3503,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        self.finish_ahead(false);
         if self.lost {
             // A device that stopped answering may still be running work that
             // uses these objects: leave them to the process exit, and the
