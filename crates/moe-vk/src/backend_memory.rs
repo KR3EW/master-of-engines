@@ -68,8 +68,8 @@ pub struct GrowOptions {
     /// The block that proposes drafts keeps the rows of about this many last tokens of a
     /// conversation ([`KvStore::set_window`]) and has segments of its own. `None`: all.
     pub draft_window: Option<u32>,
-    /// For tests: bytes the machine has for segments and the reserve, instead of asking it.
-    /// Recurrent states do not count.
+    /// For tests, and where nothing is allocated ([`UNLIMITED`]): bytes the machine has for
+    /// segments and the reserve, instead of asking it. Recurrent states do not count.
     pub machine: Option<u64>,
 }
 
@@ -186,11 +186,18 @@ impl Memory {
     }
 }
 
+/// [`GrowOptions::machine`] of a device that computes and holds nothing: what it is asked for
+/// must not depend on the memory of the machine it happens to run on.
+pub const UNLIMITED: u64 = 1 << 60;
+
 /// Bytes the machine can still give without swapping (Linux); `None` where
 /// the system does not say.
 pub fn host_available() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    parse_available(&text)
+    let file = "/proc/meminfo".into();
+    // Tests put a small machine here; a released program does not look.
+    #[cfg(debug_assertions)]
+    let file = std::env::var_os("MOE_TEST_MEMINFO").map_or(file, std::path::PathBuf::from);
+    parse_available(&std::fs::read_to_string::<std::path::PathBuf>(file).ok()?)
 }
 
 /// `MemAvailable`, and what the kernel keeps of freed graphics memory: it

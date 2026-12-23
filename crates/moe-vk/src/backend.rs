@@ -128,6 +128,8 @@ pub struct VkOptions {
     /// sources of all kernels and translate none
     /// ([`VkBackend::recorded_kernels`]). Without effect on other devices.
     pub record_sources: bool,
+    /// With `record_sources`: what the modules read and write, for the check of barriers.
+    pub record_access: Arc<crate::compile::AccessTable>,
     /// Largest context of a conversation (tokens).
     pub max_context: u32,
     /// Largest number of rows of one call of `forward`.
@@ -256,6 +258,7 @@ impl Default for VkOptions {
             device: DeviceConfig::default(),
             cache_dir: None,
             record_sources: false,
+            record_access: Default::default(),
             max_context: 8192,
             // Every conversation, every row of a pass and every checkpoint holds one slot of
             // GDP state, and all slots lie in one buffer (at most 4 GiB). With the full model
@@ -986,6 +989,7 @@ impl VkBackend {
             kernels.compiler.set_walk(true);
             if opts.record_sources {
                 kernels.compiler.record_sources();
+                kernels.compiler.set_access(opts.record_access.clone());
             }
         }
         // The expert records in the layout the chosen kernels read.

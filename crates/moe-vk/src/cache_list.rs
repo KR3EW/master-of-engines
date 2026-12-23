@@ -2,7 +2,9 @@
 //! cache against it. The check happens before a device is opened; afterwards
 //! only the words read here are used, never the files.
 
+use crate::device::BINDINGS;
 use crate::error::{Error, Result};
+use crate::hazard::Access;
 use moe_pack::Digest;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -60,6 +62,57 @@ fn parse(list: &str) -> Result<Vec<Entry<'_>>> {
     }
     if out.is_empty() {
         return Err(bad("no modules".into()));
+    }
+    Ok(out)
+}
+
+/// First line of a table of accesses.
+const ACCESS_HEADER: &str = "moe-kernel-access v1";
+
+/// What each module of a verified directory reads and writes: a line per module with two
+/// hexadecimal masks of its bindings ([`crate::hazard::spirv_access`]).
+pub fn access_table(dir: &Path, list: &str) -> Result<String> {
+    let mut lines: Vec<String> = verify(dir, list)?
+        .iter()
+        .map(|(name, words)| {
+            let access = crate::hazard::spirv_access(words);
+            let mask = |f: fn(&Access) -> bool| -> u32 {
+                (0..).zip(&access).map(|(i, a)| u32::from(f(a)) << i).sum()
+            };
+            format!("{name} {:x} {:x}", mask(|a| a.read), mask(|a| a.write))
+        })
+        .collect();
+    lines.sort();
+    Ok(format!("{ACCESS_HEADER}\n{}\n", lines.join("\n")))
+}
+
+/// Reads an [`access_table`].
+pub fn parse_access(table: &str) -> Result<HashMap<String, [Access; BINDINGS]>> {
+    let bad =
+        |i: usize| Error::KernelCache(format!("table of accesses: line {} is invalid", i + 1));
+    let mut lines = table.lines().enumerate();
+    if lines.next().map(|l| l.1) != Some(ACCESS_HEADER) {
+        return Err(bad(0));
+    }
+    let mask = |text: &str| {
+        let m = u32::from_str_radix(text, 16).ok()?;
+        (m >> BINDINGS == 0).then_some(m)
+    };
+    let mut out = HashMap::new();
+    for (i, line) in lines {
+        let fields: Vec<_> = line.split(' ').collect();
+        let entry = match fields.as_slice() {
+            [name, r, w] if module_name(name) => mask(r).zip(mask(w)).map(|m| (*name, m)),
+            _ => None,
+        };
+        let (name, (r, w)) = entry.ok_or_else(|| bad(i))?;
+        let access = std::array::from_fn(|b| Access {
+            read: r >> b & 1 == 1,
+            write: w >> b & 1 == 1,
+        });
+        if out.insert(name.to_owned(), access).is_some() {
+            return Err(bad(i));
+        }
     }
     Ok(out)
 }

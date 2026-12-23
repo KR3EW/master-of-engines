@@ -255,6 +255,9 @@ pub struct BackendArgs {
     /// (`moe batch --kernel-cache-for`); not an option of the command line of its own.
     #[arg(skip)]
     pub cache_walk: Option<moe_vk::device::WalkDevice>,
+    /// `moe kernels`: what the modules read and write.
+    #[arg(skip)]
+    pub kernel_access: std::sync::Arc<moe_vk::compile::AccessTable>,
     /// All rounds of the warm-up also where nothing computes (`moe kernels --rounds`).
     #[arg(skip)]
     pub all_rounds: bool,
@@ -575,6 +578,9 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             args.idle_release,
             args.draft_window,
         ));
+        if let (Some(grow), Some(_)) = (&mut options.grow, &args.cache_walk) {
+            grow.machine = Some(moe_vk::backend::memory::UNLIMITED);
+        }
         options.max_conversations = GROW_OPEN;
         // Follow-ups continue at a checkpoint, with the tokens of a cold read.
         options.reuse = true;
@@ -793,6 +799,7 @@ fn load_vulkan(
         return Err("device profile exceeds the memory limit".into());
     }
     opts.record_sources = moe_vk::null_driver::enabled();
+    opts.record_access = args.kernel_access.clone();
     let shortlist = opts.draft_shortlist;
     let start = std::time::Instant::now();
     let mut backend = VkBackend::open_replay(

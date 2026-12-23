@@ -14,6 +14,7 @@ use serde_json::Value;
 
 const LIST: &str = include_str!("../src/radeon-8060s.keys");
 const ORIGIN: &str = include_str!("../src/radeon-8060s.origin.json");
+const ACCESS: &str = include_str!("../src/radeon-8060s.access");
 
 /// SHA-256 of the source, and the generator keys.
 type Source = (String, Vec<String>);
@@ -71,13 +72,28 @@ fn faults(list: &str, origin: &str, generated: &BTreeMap<String, Source>) -> Vec
     out
 }
 
-/// Runs `moe kernels` and returns what it says.
+/// Runs `moe kernels` and returns what it says. On a machine with next to no free memory:
+/// nothing here is allocated, so that must not matter.
 fn moe_kernels(out: &Path, more: &[&str]) -> String {
+    let (ok, text) = moe_kernels_without(None, out, more);
+    assert!(ok, "{text}");
+    assert!(text.contains("barriers: checked with what all"), "{text}");
+    text
+}
+
+/// The same for a check that does not see barrier `omitted` of each sequence.
+fn moe_kernels_without(omitted: Option<usize>, out: &Path, more: &[&str]) -> (bool, String) {
+    let small = out.with_extension("meminfo");
+    std::fs::write(&small, "MemAvailable:   1000 kB\n").unwrap();
+    let omitted = omitted.map_or(String::new(), |n| n.to_string());
     let done = Command::new(env!("CARGO_BIN_EXE_moe"))
+        .env("MOE_TEST_OMIT_BARRIER", omitted)
         .args(["kernels", "--out"])
         .arg(out)
         .args(more)
         .env("GLSLC", "/nonexistent/glslc")
+        .env("MOE_TEST_MEMINFO", &small)
+        .env("MOE_VK_CHECK_BARRIERS", "1")
         .env("MOE_VULKAN_LIB", "/nonexistent/vulkan")
         // Every walk asks for tens of gigabytes of zero memory and writes little of it. The
         // allocator of macOS keeps large blocks that were freed and clears them by hand when it
@@ -88,12 +104,8 @@ fn moe_kernels(out: &Path, more: &[&str]) -> String {
         .unwrap();
     let text = String::from_utf8_lossy(&done.stderr);
     // The status names a signal: a command ended from outside leaves no message of its own.
-    assert!(
-        done.status.success(),
-        "moe kernels ended with {}\n{text}",
-        done.status
-    );
-    text.into_owned()
+    let text = format!("moe kernels ended with {}\n{text}", done.status);
+    (done.status.success(), text)
 }
 
 fn generate(out: &Path) -> BTreeMap<String, Source> {
@@ -111,6 +123,37 @@ fn generate(out: &Path) -> BTreeMap<String, Source> {
             (name, (digest, keys(&k["generator_keys"])))
         })
         .collect()
+}
+
+/// The walks of this file check the barriers with what the listed modules read and write. A
+/// module without a line would count as one that does nothing.
+#[test]
+fn every_module_says_what_it_reads_and_writes() {
+    let names = |text: &'static str| -> Vec<&str> {
+        let lines = text.lines().skip(1);
+        lines.filter_map(|l| l.split(' ').next()).collect()
+    };
+    assert_eq!(
+        names(ACCESS),
+        names(LIST),
+        "run `moe kernels --modules DIR` and take its access.txt"
+    );
+    let writes = |l: &&str| !l.ends_with(" 0");
+    assert!(ACCESS.lines().skip(1).filter(writes).count() > LIST.lines().count() * 9 / 10);
+}
+
+/// The check of barriers is worth nothing if it finds nothing: with one barrier less in every
+/// sequence, whichever it is, the walk has to stop at it.
+#[test]
+fn a_barrier_left_out_is_noticed() {
+    for omitted in [1, 4, 9] {
+        let dir = TempDir::new("one-barrier-less").unwrap();
+        let out = dir.path().join("sources");
+        let only = ["--only", "preset/c24576/p10240"];
+        let (ok, text) = moe_kernels_without(Some(omitted), &out, &only);
+        assert!(!ok, "barrier {omitted} was not missed");
+        assert!(text.contains("missing barrier"), "{text}");
+    }
 }
 
 #[test]

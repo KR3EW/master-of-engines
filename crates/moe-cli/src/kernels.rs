@@ -39,6 +39,12 @@ pub struct Args {
     /// in between.
     #[arg(long, value_name = "TOKENS", requires = "rounds")]
     open_at: Option<u32>,
+    /// The translated modules of this version: reads from them what every kernel reads and
+    /// writes, checks the barriers of all settings with it and writes it to `access.txt`,
+    /// from which `radeon-8060s.access` comes. Without it that table is used. The check runs
+    /// in builds with debug assertions, or with `MOE_VK_CHECK_BARRIERS=1`.
+    #[arg(long, value_name = "DIR")]
+    modules: Option<PathBuf>,
 }
 
 #[derive(clap::Parser)]
@@ -65,6 +71,18 @@ impl Drop for Scratch {
 
 pub fn run(args: &Args) -> Result<String, String> {
     std::fs::create_dir(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    let table = match &args.modules {
+        None => profile::ACCESS.to_owned(),
+        Some(dir) => {
+            let table =
+                moe_vk::cache_list::access_table(dir, profile::KEYS).map_err(|e| e.to_string())?;
+            let file = args.out.join("access.txt");
+            std::fs::write(&file, &table).map_err(|e| format!("{}: {e}", file.display()))?;
+            table
+        }
+    };
+    let access = moe_vk::cache_list::parse_access(&table).map_err(|e| e.to_string())?;
+    let access = std::sync::Arc::new(access);
     moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
     let dir = Scratch(std::env::temp_dir().join(format!("moe-kernels-{}", std::process::id())));
     write_headers(&dir.0)?;
@@ -94,6 +112,7 @@ pub fn run(args: &Args) -> Result<String, String> {
                                 *chunk,
                                 screened,
                                 (args.rounds, args.open_at),
+                                &access,
                             )
                         })
                         .map_err(|e| format!("settings {name}: {e}"));
@@ -123,6 +142,28 @@ pub fn run(args: &Args) -> Result<String, String> {
                 }
             }
         }
+    }
+    // A stand-in without its accesses looks like a kernel that touches nothing.
+    let blind: Vec<&String> = all.keys().filter(|m| !access.contains_key(*m)).collect();
+    if !moe_vk::hazard::enabled() {
+        eprintln!("barriers: not checked");
+    } else if blind.is_empty() {
+        eprintln!(
+            "barriers: checked with what all {} kernels read and write",
+            all.len()
+        );
+    } else {
+        let text = format!(
+            "barriers: NOT checked, nothing says what {} of {} kernels read and write, such as {}",
+            blind.len(),
+            all.len(),
+            blind[0]
+        );
+        // Asked for by name, this is an error. New kernels get their lines when they are listed.
+        if std::env::var_os(moe_vk::hazard::CHECK_ENV).is_some() {
+            return Err(text);
+        }
+        eprintln!("{text}");
     }
     let mut list = Vec::new();
     for (module, k) in &mut all {
@@ -160,6 +201,7 @@ fn walk(
     chunk: usize,
     screened: bool,
     (rounds, open_at): (Option<u32>, Option<u32>),
+    access: &std::sync::Arc<moe_vk::compile::AccessTable>,
 ) -> Result<Recorded, String> {
     use clap::Parser as _;
     let grow = profile::GROWN
@@ -184,6 +226,7 @@ fn walk(
         .backend;
     args.resolve_profile()?;
     args.kernel_cache = None;
+    args.kernel_access = access.clone();
     // Not the file of this machine: settings with the screen get a blank one below.
     args.head_screen = None;
     args.all_rounds = rounds.is_some();

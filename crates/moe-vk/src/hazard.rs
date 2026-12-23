@@ -87,6 +87,8 @@ const OP_ATOMIC_LAST_RMW: u32 = 242; // OpAtomicXor
 const OP_ATOMIC_FADD: u32 = 6035;
 const OP_ATOMIC_FMIN: u32 = 5614;
 const OP_ATOMIC_FMAX: u32 = 5615;
+const OP_COOPERATIVE_MATRIX_LOAD: u32 = 4457;
+const OP_COOPERATIVE_MATRIX_STORE: u32 = 4458;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_SET: u32 = 34;
 const STORAGE_UNIFORM: u32 = 2;
@@ -148,6 +150,8 @@ pub fn spirv_access(spirv: &[u32]) -> [Access; BINDINGS] {
             }
             OP_LOAD if a.len() >= 3 => touch(a[2], true, false),
             OP_ATOMIC_LOAD if a.len() >= 3 => touch(a[2], true, false),
+            OP_COOPERATIVE_MATRIX_LOAD if a.len() >= 3 => touch(a[2], true, false),
+            OP_COOPERATIVE_MATRIX_STORE if a.len() >= 2 => touch(a[0], false, true),
             OP_STORE if !a.is_empty() => touch(a[0], false, true),
             OP_ATOMIC_STORE if !a.is_empty() => touch(a[0], false, true),
             OP_COPY_MEMORY if a.len() >= 2 => {
@@ -185,6 +189,27 @@ pub fn spirv_access(spirv: &[u32]) -> [Access; BINDINGS] {
     out
 }
 
+/// Adds to a module words from which [`spirv_access`] reads `access`. For the stand-ins of a
+/// walk, which no device runs: the check then sees what the kernels themselves do.
+pub(crate) fn declare(spirv: &mut Vec<u32>, access: &[Access; BINDINGS]) {
+    // Ids no module here has; the words are not valid SPIR-V.
+    const FIRST: u32 = 1 << 20;
+    for (id, (binding, a)) in (FIRST..).step_by(2).zip(access.iter().enumerate()) {
+        let mut word = |op: u32, args: &[u32]| {
+            spirv.push(((args.len() as u32 + 1) << 16) | op);
+            spirv.extend_from_slice(args);
+        };
+        word(OP_DECORATE, &[id, DECORATION_BINDING, binding as u32]);
+        word(OP_VARIABLE, &[0, id, STORAGE_BUFFER]);
+        if a.read {
+            word(OP_LOAD, &[0, id + 1, id]);
+        }
+        if a.write {
+            word(OP_STORE, &[id, 0]);
+        }
+    }
+}
+
 /// A range of a buffer touched since the last barrier, with the command
 /// that touched it.
 #[derive(Debug, Clone)]
@@ -192,8 +217,41 @@ struct Touch {
     buffer: BufferId,
     lo: u64,
     hi: u64,
-    by: String,
+    by: By,
     cmd: Option<DispatchKey>,
+}
+
+/// A command for reports. Its text is made when something is found.
+#[derive(Debug, Clone)]
+struct By {
+    submission: usize,
+    command: usize,
+    what: What,
+}
+
+#[derive(Debug, Clone)]
+enum What {
+    Dispatch(PipelineId),
+    Other(std::rc::Rc<str>),
+}
+
+impl What {
+    fn text(&self, name: &dyn Fn(PipelineId) -> String) -> String {
+        match self {
+            What::Dispatch(p) => format!("dispatch `{}`", name(*p)),
+            What::Other(text) => text.to_string(),
+        }
+    }
+}
+
+impl By {
+    fn text(&self, name: &dyn Fn(PipelineId) -> String) -> String {
+        let what = self.what.text(name);
+        format!(
+            "{what} (submission {}, command {})",
+            self.submission, self.command
+        )
+    }
 }
 
 /// Kernel, buffers and push constants of a dispatch.
@@ -279,16 +337,26 @@ fn score_parts(a: &DispatchKey, b: &DispatchKey, name: &str) -> bool {
         && (3..PC_WORDS).all(|i| a.2[i] == b.2[i])
 }
 
+/// [`SameStage::Pieces`].
+fn pieces(a: &DispatchKey, b: &DispatchKey) -> bool {
+    let words = |k: &DispatchKey| {
+        let mut w = k.2;
+        (w[0], w[UNIT_OFFSET_WORD]) = (0, 0);
+        w
+    };
+    a.0 == b.0 && a.1 == b.1 && words(a) == words(b)
+}
+
 /// Whether `a` and `b` (same kernel `name`) are parts of one stage.
 pub fn same_stage(a: &DispatchKey, b: &DispatchKey, name: &str) -> Option<SameStage> {
     if a.0 != b.0 {
         return None;
     }
-    let pcs: Vec<usize> = (1..PC_WORDS).filter(|i| a.2[*i] != b.2[*i]).collect();
-    let bufs: Vec<usize> = (0..BINDINGS).filter(|i| a.1[*i] != b.1[*i]).collect();
-    if bufs.is_empty() && pcs.iter().all(|w| *w == UNIT_OFFSET_WORD) {
+    if pieces(a, b) {
         return Some(SameStage::Pieces);
     }
+    let pcs: Vec<usize> = (1..PC_WORDS).filter(|i| a.2[*i] != b.2[*i]).collect();
+    let bufs: Vec<usize> = (0..BINDINGS).filter(|i| a.1[*i] != b.1[*i]).collect();
     if score_parts(a, b, name) {
         return Some(SameStage::Disjoint);
     }
@@ -316,6 +384,9 @@ pub struct Checker {
     /// Reads of what an earlier dispatch of the same stage wrote, excused by
     /// [`same_stage`] (listed for reports).
     pub excused: Vec<String>,
+    /// Looks for `found` only. The other two lists stay empty; they have millions of entries
+    /// over all settings, and refusing does not need them.
+    pub quiet: bool,
 }
 
 fn key_of(cmd: &Cmd) -> Option<DispatchKey> {
@@ -335,6 +406,14 @@ fn overlaps(t: &Touch, buffer: BufferId, lo: u64, hi: u64) -> bool {
 }
 
 impl Checker {
+    /// A check from the start of a sequence; `quiet` as the field.
+    pub fn new(quiet: bool) -> Checker {
+        Checker {
+            quiet,
+            ..Checker::default()
+        }
+    }
+
     /// Marks the end of a submission the caller waits for before it submits
     /// the next one: everything before it is complete.
     pub fn submission_waited(&mut self) {
@@ -381,7 +460,7 @@ impl Checker {
                 if let GridSrc::Indirect { buffer, offset } = grid {
                     reads.push((*buffer, *offset, offset + 12));
                 }
-                format!("dispatch `{}`", name(*pipeline))
+                What::Dispatch(*pipeline)
             }
             Cmd::Fill {
                 buffer,
@@ -390,7 +469,7 @@ impl Checker {
                 ..
             } => {
                 writes.push((*buffer, *offset, offset + bytes));
-                format!("fill of buffer {} [{offset}+{bytes}]", buffer.0)
+                What::Other(format!("fill of buffer {} [{offset}+{bytes}]", buffer.0).into())
             }
             Cmd::Copy {
                 src,
@@ -401,13 +480,18 @@ impl Checker {
             } => {
                 reads.push((*src, *src_offset, src_offset + bytes));
                 writes.push((*dst, *dst_offset, dst_offset + bytes));
-                format!(
-                    "copy of buffer {} [{src_offset}+{bytes}] to buffer {} [{dst_offset}]",
-                    src.0, dst.0
+                What::Other(
+                    format!(
+                        "copy of buffer {} [{src_offset}+{bytes}] to buffer {} [{dst_offset}]",
+                        src.0, dst.0
+                    )
+                    .into(),
                 )
             }
         };
         let excuse = |t: &Touch| match (&mine, &t.cmd) {
+            // The most frequent case by far, and the one that needs no names.
+            (Some(a), Some(b)) if pieces(a, b) => Some(SameStage::Pieces),
             (Some(a), Some(b)) => same_stage(a, b, &name(a.0)).or_else(|| {
                 let names = [&*name(a.0), &*name(b.0)];
                 (disjoint_products(a, b, names) || crate::prefill::gdplag::apart(a, b, names))
@@ -420,19 +504,24 @@ impl Checker {
                 match excuse(t) {
                     None => {
                         self.found.push(format!(
-                            "submission {sub}, command {idx}: {what} reads buffer {} written by {} without a barrier in between",
-                            b.0, t.by
+                            "submission {sub}, command {idx}: {} reads buffer {} written by {} without a barrier in between",
+                            what.text(name),
+                            b.0,
+                            t.by.text(name)
                         ));
                         break;
                     }
+                    Some(_) if self.quiet => {}
                     Some(kind) => self.excused.push(format!(
-                        "{what} reads buffer {} written by {} ({kind:?})",
-                        b.0, t.by
+                        "{} reads buffer {} written by {} ({kind:?})",
+                        what.text(name),
+                        b.0,
+                        t.by.text(name)
                     )),
                 }
             }
         }
-        for (b, lo, hi) in &writes {
+        for (b, lo, hi) in writes.iter().filter(|_| !self.quiet) {
             let earlier = self
                 .read
                 .iter()
@@ -441,12 +530,18 @@ impl Checker {
                 .find(|(t, _)| overlaps(t, *b, *lo, *hi) && excuse(t).is_none());
             if let Some((t, how)) = earlier {
                 self.overwrites.push(format!(
-                    "submission {sub}, command {idx}: {what} writes buffer {} {how} by {} without a barrier in between",
-                    b.0, t.by
+                    "submission {sub}, command {idx}: {} writes buffer {} {how} by {} without a barrier in between",
+                    what.text(name),
+                    b.0,
+                    t.by.text(name)
                 ));
             }
         }
-        let by = format!("{what} (submission {sub}, command {idx})");
+        let by = By {
+            submission: sub,
+            command: idx,
+            what,
+        };
         for (buffer, lo, hi) in reads {
             self.read.push(Touch {
                 buffer,
@@ -515,6 +610,20 @@ mod tests {
         );
         assert_eq!(a[3], Access::default());
         assert_eq!(a[0], Access::default());
+        // The matrix instructions load and store too.
+        let mut m = module();
+        m.extend([(5 << 16) | OP_COOPERATIVE_MATRIX_LOAD, 3, 30, 22, 0]);
+        m.extend([(4 << 16) | OP_COOPERATIVE_MATRIX_STORE, 20, 30, 0]);
+        let both = Access {
+            read: true,
+            write: true,
+        };
+        assert_eq!(spirv_access(&m)[1..3], [both, both]);
+        // What a stand-in declares is what is read from it.
+        let mut stand_in = crate::device::EMPTY_KERNEL.to_vec();
+        assert_eq!(spirv_access(&stand_in), [Access::default(); BINDINGS]);
+        declare(&mut stand_in, &a);
+        assert_eq!(spirv_access(&stand_in), a);
         // Not SPIR-V: everything counts.
         assert!(spirv_access(&[1, 2, 3]).iter().all(|a| a.read && a.write));
     }
@@ -653,6 +762,11 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
         k.command(1, 0, &dispatch(2, c), &acc, &name);
         assert_eq!(k.found.len(), 1, "{:?}", k.found);
         assert!(k.found[0].contains("`k2` reads buffer 8 written by dispatch `k1`"));
+        // The short way finds the same.
+        let mut q = Checker::new(true);
+        q.command(0, 0, &dispatch(1, b), &acc, &name);
+        q.command(1, 0, &dispatch(2, c), &acc, &name);
+        assert_eq!(q.found, k.found);
         // With a barrier: nothing.
         let mut k = Checker::default();
         k.command(0, 0, &dispatch(1, b), &acc, &name);

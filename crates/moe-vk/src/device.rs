@@ -2647,15 +2647,32 @@ impl Gpu {
             write: true,
         }; BINDINGS];
         let access = |p: PipelineId| self.pipe_access.get(p.0 as usize).copied().unwrap_or(all);
-        let name = |p: PipelineId| {
-            self.pipe_keys
-                .iter()
-                .find(|(_, id)| **id == p)
-                .map_or_else(|| format!("pipeline {}", p.0), |(k, _)| k.clone())
+        let mut names = vec![""; self.pipes.len()];
+        for (key, id) in &self.pipe_keys {
+            if let Some(n) = names.get_mut(id.0 as usize) {
+                *n = key;
+            }
+        }
+        let name = |p: PipelineId| match names.get(p.0 as usize) {
+            Some(n) if !n.is_empty() => (*n).to_owned(),
+            _ => format!("pipeline {}", p.0),
         };
-        let mut checker = crate::hazard::Checker::default();
+        let mut checker = crate::hazard::Checker::new(!crate::hazard::report_only());
+        // For tests of the check: it looks at each sequence as if this barrier were not there.
+        #[cfg(debug_assertions)]
+        let omit = std::env::var("MOE_TEST_OMIT_BARRIER").ok();
+        #[cfg(not(debug_assertions))]
+        let omit: Option<String> = None;
+        let omit = omit.and_then(|v| v.parse::<usize>().ok());
+        let mut barriers = 0;
         for (s, cmds) in submissions.iter().enumerate() {
             for (i, c) in cmds.iter().enumerate() {
+                if matches!(c, Cmd::Barrier) {
+                    barriers += 1;
+                    if omit == Some(barriers - 1) {
+                        continue;
+                    }
+                }
                 checker.command(s, i, c, &access, &name);
             }
             if waited {

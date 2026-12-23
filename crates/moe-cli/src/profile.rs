@@ -14,6 +14,8 @@ use serde_json::Value;
 const MAX_DEVICE_BYTES: u64 = 85_000_000_000;
 
 pub const KEYS: &str = include_str!("radeon-8060s.keys");
+/// What each of these modules reads and writes, for the check of barriers in `moe kernels`.
+pub const ACCESS: &str = include_str!("radeon-8060s.access");
 /// Where archives with the listed modules are published, if a version has one.
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 

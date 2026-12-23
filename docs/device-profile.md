@@ -209,6 +209,12 @@ module the SHA-256 of its source, its generator keys and the release of
 release holds the sources too, and `ORIGIN.json` names for each module its source, generator
 keys, commit and release of shaderc.
 
+A third table, [radeon-8060s.access](../crates/moe-cli/src/radeon-8060s.access), has what each
+module reads and writes, taken from its SPIR-V. With it `moe kernels` also checks, on any
+machine, that no command of any setting reads what another one wrote without a barrier in
+between. A module without a line there is an error once the check is asked for
+(`MOE_VK_CHECK_BARRIERS=1`), and a test takes single barriers away and expects to be told.
+
 CI generates the sources again and fails if a module has no origin, if its source has
 changed, or if the list and the generated kernels are not the same. CI checks the sources,
 not yet the translated bytes.
@@ -233,8 +239,9 @@ The command gave all listed bytes on macOS (arm64) and on Linux (x86-64), and so
 packages of Homebrew (2026.5) and Fedora 44 (2026.1). The workflow
 [kernel-rebuild](../.github/workflows/kernel-rebuild.yml) repeats it once a month.
 
-For maintainers: after a change of the kernels `kernel_cache.py record` writes both tables,
-and `kernel_cache.py pack` makes the archive. `pack` translates every module again and stops
+For maintainers: after a change of the kernels `kernel_cache.py record` writes the first two
+tables, `moe kernels --modules DIR` the third (`access.txt` in its output), and
+`kernel_cache.py pack` makes the archive. `pack` translates every module again and stops
 at the first difference.
 
 ## Admission and memory

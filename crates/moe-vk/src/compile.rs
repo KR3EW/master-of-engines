@@ -49,6 +49,9 @@ pub struct KernelSource {
     pub glsl: String,
 }
 
+/// What modules read and write, by name ([`crate::cache_list::parse_access`]).
+pub type AccessTable = HashMap<String, [crate::hazard::Access; crate::device::BINDINGS]>;
+
 /// Translates and caches kernels.
 #[derive(Debug)]
 pub struct Compiler {
@@ -65,6 +68,8 @@ pub struct Compiler {
     /// The sources asked for, instead of translating them. Behind a lock because the
     /// kernels of the prefill path are translated through a shared reference.
     recorded: Option<std::sync::Mutex<Vec<KernelSource>>>,
+    /// What the modules of the recorded sources read and write, where known.
+    access: std::sync::Arc<AccessTable>,
     /// Products of the write path with one rounding per weight ([`crate::fuse`]).
     fuse: bool,
     /// Whether such a kernel was asked for already.
@@ -105,6 +110,7 @@ impl Compiler {
             misses: Vec::new(),
             walk: false,
             recorded: None,
+            access: Default::default(),
             fuse: false,
             products: false,
         }
@@ -115,6 +121,12 @@ impl Compiler {
     /// writes down the sources; never on a device that computes.
     pub fn record_sources(&mut self) {
         self.recorded = Some(Default::default());
+    }
+
+    /// For [`Compiler::record_sources`]: what the modules read and write. The stand-ins say so
+    /// too, so that the check for missing barriers sees the real accesses in a walk.
+    pub fn set_access(&mut self, access: std::sync::Arc<AccessTable>) {
+        self.access = access;
     }
 
     /// What [`Compiler::record_sources`] kept, once per source.
@@ -135,6 +147,7 @@ impl Compiler {
             .unwrap_or_else(|e| e.into_inner());
         let suffix = if coop { ".coop.spv" } else { ".spv" };
         let module = format!("{hash:016x}{suffix}");
+        let access = self.access.get(&module).copied();
         let at = list
             .iter()
             .position(|s| s.module == module)
@@ -147,6 +160,9 @@ impl Compiler {
             });
         let mut words = crate::device::EMPTY_KERNEL.to_vec();
         words[2] = at as u32 + 1;
+        if let Some(a) = access {
+            crate::hazard::declare(&mut words, &a);
+        }
         Some(words)
     }
 
