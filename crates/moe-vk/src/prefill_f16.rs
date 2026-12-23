@@ -30,6 +30,9 @@
 pub mod pair;
 #[path = "prefill_f16_record.rs"]
 pub mod record;
+/// Expert tiles of few rows with the arithmetic of the write path.
+#[path = "prefill_small.rs"]
+pub mod small;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};

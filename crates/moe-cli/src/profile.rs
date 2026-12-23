@@ -117,6 +117,12 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     live["prefill"]["moe_beside"] = true.into();
     live["prefill"]["gdp_beside"] = true.into();
     add("live".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // Small expert tiles alone and beside what the other switches move.
+    live["prefill"]["small_experts"] = true.into();
+    add("live-small".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    let mut small = preset.clone();
+    small["prefill"]["small_experts"] = true.into();
+    add("small".into(), &small, &CONTEXTS, &CHUNKS[..1])?;
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -387,6 +393,9 @@ struct Prompt {
     /// The shared expert of a layer beside its routed experts.
     #[serde(default)]
     moe_beside: bool,
+    /// Expert tiles of few rows with the arithmetic of the write path.
+    #[serde(default)]
+    small_experts: bool,
     /// Attention with merged weight sums and spaced rows (`p64m` instead of `p64`).
     #[serde(default)]
     attn_merged: bool,
@@ -441,6 +450,7 @@ impl Profile {
             || (p.pdense_live && !p.pdense_wide)
             || (p.moe_beside && !p.pdense_x)
             || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
+            || (p.small_experts && !p.pdense_x)
         {
             return Err("unsupported device profile".into());
         }
@@ -595,6 +605,7 @@ impl Profile {
         p.pdense_live = self.prefill.pdense_live;
         p.moe_beside = self.prefill.moe_beside;
         p.gdp_beside = self.prefill.gdp_beside;
+        p.small_experts = self.prefill.small_experts;
         p.pgdp_fold = self.prefill.gdp_fold;
         p.index_coop = self.prefill.sieve;
         p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };

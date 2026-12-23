@@ -139,6 +139,13 @@ memory.
 `gdp_beside` runs convolution and state of a GDP layer beside its input product, a stretch
 of rows behind it; prompts of at least 768 tokens use it.
 
+`small_experts`, off by default too, computes expert tiles of at most eight rows as a generation
+pass does, without the matrix instructions. A tile costs almost the same however few rows it has,
+and in a short prompt most experts serve only a few tokens. The sums of these tiles are rounded in
+another order, so the last bits of a prompt can differ from those without the switch. On the
+processor, over 3,240 positions, the divergence from the exact weights did not grow. No speed is
+measured.
+
 The planner learns the rates of the device from what ran. Copies and fills alone teach
 nothing, and a slow submission with a short estimate counts only when a second one
 confirms it. Otherwise one late fence would cut every later chunk into tiny pieces.

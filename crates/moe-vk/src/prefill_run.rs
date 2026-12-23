@@ -185,6 +185,9 @@ pub struct PrefillOptions {
     /// The shared expert beside the routed ones, without a barrier between them
     /// ([`super::ops::beside`]).
     pub moe_beside: bool,
+    /// Expert tiles of at most [`super::f16::small::ROWS`] rows with the arithmetic of the write
+    /// path. Needs a packed pair with a direct read. Rounds those tiles differently.
+    pub small_experts: bool,
     pub pgdp8: bool,
     /// Convolution and preparation of the GDP projections in one pass
     /// ([`super::gdpseq::fold`]), then the state kernel with eight state
@@ -250,6 +253,7 @@ impl Default for PrefillOptions {
             pdense_wide: false,
             pdense_live: false,
             moe_beside: false,
+            small_experts: false,
             gdp_beside: false,
             pgdp8: false,
             pgdp_fold: false,
@@ -4364,6 +4368,17 @@ impl Prefill {
                         Some((up, down, dk.tm))
                     };
                     let direct = self.opts.pair.is_some_and(super::f16::pair::Choice::direct);
+                    // The checks compare every tile with the sums of the pair.
+                    let small = if o.small_experts && self.audit.is_none() {
+                        if generation.is_standard() || self.pair != Some(true) || !direct || !f16 {
+                            return Err(region_err("small expert tiles need the packed pair"));
+                        }
+                        super::f16::ensure_deterministic(gpu, kernels)?;
+                        let vector = o.pair == Some(super::f16::pair::Choice::H128v);
+                        Some(super::f16::small::pipelines(gpu, kernels, es, vector)?)
+                    } else {
+                        None
+                    };
                     let (up, down, up_x, down_x, spu) = match f32_pipes {
                         None => {
                             let v = super::f16::expert_choice(
@@ -4374,7 +4389,9 @@ impl Prefill {
                             let (u, d) = if let Some(packed) = self.pair {
                                 super::f16::ensure_deterministic(gpu, kernels)?;
                                 let vector = o.pair == Some(super::f16::pair::Choice::H128v);
-                                if generation.is_standard() && vector {
+                                if let Some([up, down, ..]) = small {
+                                    (up, down)
+                                } else if generation.is_standard() && vector {
                                     super::f16::pair::vector::products(gpu, kernels, es)?
                                 } else if generation.is_standard() {
                                     super::f16::pair::products_variant(
@@ -4594,6 +4611,23 @@ impl Prefill {
                             },
                             Live::Fixed(part_tiles),
                         ));
+                    }
+                    if let Some([.., up, down]) = small {
+                        // After the pair, over the same tiles and without a barrier: a tile
+                        // belongs to one of the two, and they write the rows of their tiles.
+                        for (pieces, pipe) in [(&mut ups, up), (&mut downs, down)] {
+                            for i in 0..pieces.len() {
+                                let mut piece = pieces[i].clone();
+                                if let Stage::Indirect { work: w, .. } = &mut piece.stage {
+                                    w.pipeline = pipe;
+                                    w.label = w.label.replace("experts ", "experts small ");
+                                    w.barrier_before = false;
+                                    // A bound: at most eight of 128 rows, every weight read.
+                                    w.seconds_per_unit *= 0.5;
+                                }
+                                pieces.push(piece);
+                            }
+                        }
                     }
                     // The routed experts wait for memory, the shared one computes; they touch
                     // no buffer of each other but the weights. The checks read in between.
