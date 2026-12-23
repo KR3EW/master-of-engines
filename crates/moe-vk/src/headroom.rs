@@ -75,16 +75,24 @@ impl Source {
 
     /// All numbers now.
     pub fn room(&self) -> Room {
-        let host = std::fs::read_to_string(&self.meminfo).ok().and_then(|t| {
-            let line = t.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-            line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
-        });
+        let host = std::fs::read_to_string(&self.meminfo).ok();
         Room {
-            host: host.map(|kib| kib * 1024),
+            host: host.and_then(|text| for_buffers(&text)),
             mapped: self.free("gtt"),
             fixed: self.fixed(),
         }
     }
+}
+
+/// Bytes of system memory new buffers of the device can take, from the text of `/proc/meminfo`.
+/// Freed graphics memory the kernel keeps for the next buffer (`GPUReclaim`, where it has that
+/// line) is not in `MemAvailable`, but new buffers are made from it first.
+pub fn for_buffers(meminfo: &str) -> Option<u64> {
+    let kib = |name: &str| -> Option<u64> {
+        let line = meminfo.lines().find_map(|l| l.strip_prefix(name))?;
+        line.trim().strip_suffix("kB")?.trim().parse().ok()
+    };
+    Some((kib("MemAvailable:")? + kib("GPUReclaim:").unwrap_or(0)) * 1024)
 }
 
 fn gb(bytes: u64) -> f64 {
@@ -202,6 +210,14 @@ mod tests {
                 .starts_with("not started: the GPU can take 43.0 GB more")
         );
         assert!(!e.is_device_lost());
+    }
+
+    #[test]
+    fn memory_kept_for_the_next_buffer_counts() {
+        let text = "MemAvailable:   90 kB\nGPUActive: 7 kB\nGPUReclaim:   27 kB\n";
+        assert_eq!(for_buffers(text), Some(117 * 1024));
+        assert_eq!(for_buffers("MemAvailable: 90 kB\n"), Some(90 * 1024));
+        assert_eq!(for_buffers("GPUReclaim: 27 kB\n"), None);
     }
 
     #[test]

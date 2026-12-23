@@ -548,7 +548,8 @@ const SPARE: u64 = 1_000_000_000;
 
 /// System memory that is available now, where the device takes its buffers from it.
 pub fn free_for_a_load() -> Option<u64> {
-    cfg!(target_os = "linux").then(host_available).flatten()
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    moe_vk::headroom::for_buffers(&text)
 }
 
 /// The memory plan `moe serve --plan-only` prints: what the Vulkan backend would load for
