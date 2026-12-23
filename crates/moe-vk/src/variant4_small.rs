@@ -136,6 +136,7 @@ pub fn kernel(kind: Small, generated: bool, shape: &SmallShape) -> Result<Kernel
         Small::Embed => Some(TrunkKey::Embed {
             d: shape.d,
             streams: shape.streams,
+            pictures: false,
         }),
         Small::Empty => None,
     };

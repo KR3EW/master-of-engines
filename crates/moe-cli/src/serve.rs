@@ -185,6 +185,9 @@ pub struct Args {
     port: Option<u16>,
 }
 
+/// Largest request body with `--vision`: a chat sends all its pictures with every turn.
+const PICTURE_BODY_BYTES: usize = 64 << 20;
+
 /// Leaves out the draft sources `--draft-sources` does not name.
 fn choose_sources(config: &mut moe_engine::EngineConfig, sources: &str) {
     config.mtp = config.mtp && sources != "lookup";
@@ -429,6 +432,10 @@ pub fn run(args: &Args) -> Result<String, String> {
         );
     }
     choose_sources(&mut engine_config, &args.draft_sources);
+    engine_config.pictures = backend.vision.is_some();
+    if engine_config.pictures && std::env::var_os("MOE_MAX_BODY_BYTES").is_none() {
+        config.max_body_bytes = PICTURE_BODY_BYTES;
+    }
     log(&json!({"event": "memory", "max_held_bytes": held_limit, "source": held_source}));
     let model::Loaded {
         backend, tokenizer, ..
@@ -440,11 +447,15 @@ pub fn run(args: &Args) -> Result<String, String> {
     if std::env::var_os("MOE_MAX_CONCURRENT").is_none() {
         config.max_concurrent = engine_config.max_active;
     }
+    let with_pictures = engine_config.pictures;
     let engine = Arc::new(
         backend
             .start(engine_config)
             .map_err(|e| format!("cannot start the engine: {e}"))?,
     );
+    if with_pictures && engine.picture_shape().is_none() {
+        return Err("--vision: this model has no image encoder".into());
+    }
     let (host, port) = (config.host, config.port);
     let grace = config.shutdown_grace;
     let runtime = tokio::runtime::Builder::new_multi_thread()

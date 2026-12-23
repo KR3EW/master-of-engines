@@ -128,6 +128,12 @@ pub struct EngineStats {
     pub settled_tokens: u64,
     /// Seconds of that.
     pub settle_seconds: f64,
+    /// Pictures the image encoder has computed.
+    pub pictures_encoded: u64,
+    /// Seconds of that.
+    pub picture_seconds: f64,
+    /// Pictures whose vectors are kept.
+    pub pictures_held: u64,
     /// Generated tokens that were on the draft short list of their conversation before they
     /// appeared, and those that were not.
     pub shortlist_coverage: (u64, u64),
@@ -377,6 +383,11 @@ impl EngineStats {
             ),
         });
         value["fruitless_passes"] = json!(self.fruitless_passes);
+        value["pictures"] = json!({
+            "encoded": self.pictures_encoded,
+            "encode_seconds": self.picture_seconds,
+            "held": self.pictures_held,
+        });
         value["copied_chains"] = json!({
             "passes": self.copied.passes,
             "rows": self.copied.rows,

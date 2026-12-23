@@ -9,6 +9,7 @@
 //!   weight readings ([`WeightMode`]; `Fp8` is normative) or as a precision recipe or pack
 //!   cache of `moe-pack` defines them ([`WeightSource`]).
 //! - [`RefBackend`]: implements [`moe_core::Backend`] on host memory.
+//! - [`VisionTower`]: the image branch.
 //! - [`Trace`]: every intermediate value, keyed like the golden files.
 //! - [`ActivationStats`], [`RowStats`]: how many inner feed-forward activations are exactly
 //!   zero, in total and per row with the chosen experts.
@@ -33,8 +34,10 @@ mod error;
 mod forward;
 pub mod math;
 mod model;
+mod vision;
 
 pub use backend::{DEFAULT_MAX_PENDING_BYTES, RefBackend};
 pub use error::{Error, Result};
 pub use forward::{ActivationRecord, ActivationSite, ActivationStats, RowStats, Trace, ZeroCount};
 pub use model::{RefModel, WeightMode, WeightSource};
+pub use vision::VisionTower;

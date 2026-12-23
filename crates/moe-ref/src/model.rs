@@ -1,9 +1,12 @@
 //! The weights of a checkpoint decoded to `f32`, in the reading chosen by [`WeightMode`].
 
+use std::collections::BTreeMap;
+
 use moe_core::desc::{AttnDesc, ModelDesc};
 use moe_core::weights::{
     AttnWeights, Connection, FfnWeights, GdpWeights, MixerWeights, ModelWeights, MoeWeights,
 };
+use moe_core::{PICTURE_TOKENS, TokenId};
 use moe_format::mistral::{ExpertProj, Stack};
 use moe_format::numeric::fp8;
 use moe_format::{MistralCheckpoint, TensorKey, WeightFormat, WeightView};
@@ -359,6 +362,8 @@ pub struct RefModel {
     pub(crate) readout: Vec<f32>,
     pub(crate) blocks: Vec<Block>,
     pub(crate) mtp: Option<Mtp>,
+    /// Input vectors of pictures by the number of their first place.
+    pub(crate) pictures: BTreeMap<TokenId, Vec<f32>>,
 }
 
 impl RefModel {
@@ -468,6 +473,7 @@ impl RefModel {
             readout,
             blocks,
             mtp,
+            pictures: BTreeMap::new(),
             checkpoint,
         })
     }
@@ -548,9 +554,25 @@ impl RefModel {
         total
     }
 
-    /// The embedding of a token.
-    pub(crate) fn embedding_row(&self, token: moe_core::TokenId) -> Result<Vec<f32>> {
+    /// The checkpoint the model was loaded from.
+    pub fn checkpoint(&self) -> &MistralCheckpoint {
+        &self.checkpoint
+    }
+
+    /// The input vector of a token: its embedding, or for a place in a picture the vector kept
+    /// for it.
+    pub(crate) fn embedding_row(&self, token: TokenId) -> Result<Vec<f32>> {
         let vocab = self.embedding.rows();
+        if token >= PICTURE_TOKENS {
+            let d = self.desc.dim;
+            return self
+                .pictures
+                .range(..=token)
+                .next_back()
+                .and_then(|(first, rows)| rows.chunks_exact(d).nth((token - first) as usize))
+                .map(<[f32]>::to_vec)
+                .ok_or(Error::TokenOutOfRange { token, vocab });
+        }
         if token as usize >= vocab {
             return Err(Error::TokenOutOfRange { token, vocab });
         }

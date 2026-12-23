@@ -1,0 +1,45 @@
+
+layout(std430, set = 0, binding = 4) buffer B4 { uint u[]; } OUT;
+// p1 base of q, p2 stride, p3 base of k, p4 base of v, p5 base of the output: queries, keys,
+// values, each by head, then patch; p11 patches
+void main() {
+    uint n = FIRST + gl_WorkGroupID.y;
+    if (n >= LIVE) return;
+    uint all = pc.p[11];
+    for (uint t = gl_LocalInvocationID.x; t < uint(HEADS) * uint(DH) / 2u; t += uint(LS)) {
+        uint h = t / (uint(DH) / 2u);
+        uint u = t % (uint(DH) / 2u);
+        uint at = n * pc.p[2] + h * uint(DH);
+        vec2 q = turned(pc.p[1] + at, n, u);
+        vec2 k = turned(pc.p[3] + at, n, u);
+        vec2 v = vec2(X.f[pc.p[4] + at + 2u * u], X.f[pc.p[4] + at + 2u * u + 1u]);
+        uint slot = h * all + n;
+        uint oq = pc.p[5] + slot * uint(WQK);
+        uint ok = pc.p[5] + (uint(HEADS) * all + slot) * uint(WQK);
+        uint ov = pc.p[5] + 2u * uint(HEADS) * all * uint(WQK) + slot * uint(WV);
+#if HALVES == 0
+        for (uint i = 0u; i < 2u; i++) {
+            OUT.u[oq + 2u * u + i] = floatBitsToUint(q[i]);
+            OUT.u[ok + 2u * u + i] = floatBitsToUint(k[i]);
+            OUT.u[ov + 2u * u + i] = floatBitsToUint(v[i]);
+        }
+#else
+        uint qh = pair_bits(q.x, q.y);
+        uint kh = pair_bits(k.x, k.y);
+        OUT.u[oq + u] = qh;
+        OUT.u[ok + u] = kh;
+        OUT.u[ov + u] = pair_bits(v.x, v.y);
+#if PARTS == 3
+        // Scores: [high low high] times [high high low]. Values: high, then low.
+        uint w = uint(DH) / 2u;
+        OUT.u[oq + w + u] = low_bits(q.x) | (low_bits(q.y) << 16u);
+        OUT.u[ok + w + u] = kh;
+        OUT.u[oq + 2u * w + u] = qh;
+        OUT.u[ok + 2u * w + u] = low_bits(k.x) | (low_bits(k.y) << 16u);
+#endif
+#if SPLIT == 1
+        OUT.u[ov + uint(DH) / 2u + u] = low_bits(v.x) | (low_bits(v.y) << 16u);
+#endif
+#endif
+    }
+}

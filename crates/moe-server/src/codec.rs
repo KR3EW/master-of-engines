@@ -212,6 +212,8 @@ impl ToyCodec {
     pub const SETTINGS: u32 = 15;
     /// End of the model settings.
     pub const END_SETTINGS: u32 = 16;
+    /// First place of a picture without a number.
+    pub const IMAGE: u32 = 1 << 20;
     /// Token id of byte 0; byte `b` is `BYTE_BASE + b`.
     pub const BYTE_BASE: u32 = 256;
 
@@ -253,10 +255,9 @@ impl ToyCodec {
                         open_thinking = true;
                     }
                 }
-                ContentPart::Image => {
-                    return Err(CodecError::Unsupported(
-                        "image input is not supported yet".to_owned(),
-                    ));
+                ContentPart::Image(image) => {
+                    let first = image.first.unwrap_or(Self::IMAGE);
+                    tokens.extend(first..first + image.cols * image.rows);
                 }
                 _ => {
                     return Err(CodecError::Unsupported(
@@ -354,7 +355,7 @@ impl ChatCodec for ToyCodec {
                 }
                 Message::Tool { content, .. } => {
                     tokens.push(Self::RESULTS);
-                    Self::push_text(&mut tokens, content);
+                    Self::push_parts(&mut tokens, content)?;
                     tokens.push(Self::END_RESULTS);
                 }
             }

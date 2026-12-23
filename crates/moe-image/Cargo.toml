@@ -1,0 +1,23 @@
+[package]
+name = "moe-image"
+description = "Image input for MoE: bounded decoding of PNG, JPEG and WebP, resizing and normalisation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Decoders in Rust. No SIMD features: the same scalar code runs on every machine.
+image-webp = "0.2"
+png = "0.18"
+sha2 = "0.11"
+zune-core = { version = "0.5", default-features = false, features = ["std"] }
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

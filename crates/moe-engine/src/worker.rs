@@ -19,6 +19,7 @@ use moe_draft::{
 use moe_sample::{LogprobSpace, SamplerParams};
 
 use crate::disk::{Answer, Disk, DiskCounters, Fetching, OnDisk, Order, Saving};
+use crate::pictures::PictureShelf;
 use crate::reuse::{Lot, Parked, worth_parking};
 use crate::stats::{EngineStats, SourceCounters};
 use crate::types::{
@@ -36,7 +37,7 @@ pub(crate) trait Sink: Send {
 /// What the handle sends to the worker.
 pub(crate) enum Command {
     /// A request, its event sink and when it was submitted.
-    Generate(Request, Box<dyn Sink>, Instant),
+    Generate(Box<Request>, Box<dyn Sink>, Instant),
     Shutdown,
 }
 
@@ -889,6 +890,8 @@ struct Job {
     /// Answer tokens the machine has promised room for; extended in pieces of
     /// [`ANSWER_ROOM`] while there is room.
     promised: u32,
+    /// Pictures still to compute before the prompt can be read; `None`: not looked at yet.
+    due: Option<VecDeque<usize>>,
     /// The prefill of the prompt, while it runs.
     prefill: Option<PrefillTask>,
     /// Ends of chunks where a long prompt can be resumed if it is broken off. Only the latest
@@ -1003,6 +1006,7 @@ struct Worker<B: Backend> {
     /// The conversation that finished last, while its answer may still be read again.
     to_settle: Option<u64>,
     settling: Option<Settling>,
+    pictures: PictureShelf,
     totals: Totals,
     stats: Arc<Mutex<EngineStats>>,
     queued: Arc<AtomicUsize>,
@@ -1268,6 +1272,7 @@ fn free_one<B: Backend>(
     if can_wait
         && let Some(disk) = &mut core.on_disk
         && disk.wants(victim, end)
+        && !crate::pictures::any(&core.convs[&victim].tokens)
     {
         disk.urgent = Some(victim);
         return false;
@@ -1585,6 +1590,7 @@ impl<B: Backend> Worker<B> {
             lot,
             to_settle: None,
             settling: None,
+            pictures: PictureShelf::default(),
             totals: Totals::default(),
             stats,
             queued,
@@ -2056,6 +2062,7 @@ impl<B: Backend> Worker<B> {
         core.convs
             .iter()
             .filter(|(id, rec)| quiet && !rec.busy && on_disk.wants(**id, end(rec)))
+            .filter(|(_, rec)| !crate::pictures::any(&rec.tokens))
             .min_by_key(|(id, rec)| (rec.last_used, **id))
             .map(|(&id, rec)| (id, end(rec)))
     }
@@ -2467,6 +2474,7 @@ impl<B: Backend> Worker<B> {
                         prompt_time: Duration::ZERO,
                         writing_since: None,
                         sent: 0,
+                        due: None,
                         prefill: None,
                         resume: Vec::new(),
                         read: reuse,
@@ -2667,7 +2675,8 @@ impl<B: Backend> Worker<B> {
         let ends = |rec: &ConvRec<B::Checkpoint>| {
             let from = rec.checkpoints.last()?.0;
             let end = exact.floor(rec.tokens.len());
-            (!rec.busy && end >= from + SETTLE_MIN).then_some((from, end))
+            let text = || !crate::pictures::any(&rec.tokens[from..end]);
+            (!rec.busy && end >= from + SETTLE_MIN && text()).then_some((from, end))
         };
         let Some((from, end)) = core.convs.get(&conv).and_then(ends) else {
             return Ok(None);
@@ -2827,7 +2836,46 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// Computes a part of a picture the prompt at `index` needs before it can be read on.
+    /// `false`: nothing is missing. A picture whose places a held conversation has read is
+    /// not needed.
+    fn picture_step(&mut self, index: usize) -> Result<bool, String> {
+        let job = &self.jobs[index];
+        if job.request.pictures.is_empty() || job.prefill.is_some() {
+            return Ok(false);
+        }
+        let mut core = self.core.borrow_mut();
+        let mut due = match job.due.clone() {
+            Some(due) => due,
+            None => {
+                let read = core.convs.get(&job.conv).map_or(0, |rec| rec.tokens.len());
+                let rest = job.request.prompt.get(read..).unwrap_or_default();
+                PictureShelf::due(rest, &job.request.pictures)
+            }
+        };
+        let jobs = &self.jobs;
+        let in_use = |first| {
+            let mut all = jobs.iter().flat_map(|j| &j.request.pictures);
+            all.any(|p| p.first == first)
+        };
+        let worked = self.pictures.step(
+            &mut core.backend,
+            &job.request.pictures,
+            &mut due,
+            self.config.max_picture_bytes,
+            in_use,
+        );
+        drop(core);
+        let worked = worked.map_err(checked)?;
+        // Looked at afresh when reading begins again: it may do so further ahead.
+        self.jobs[index].due = worked.then_some(due);
+        Ok(worked)
+    }
+
     fn prefill_step(&mut self, index: usize) -> Result<Option<FinishReason>, String> {
+        if self.picture_step(index)? {
+            return Ok(None);
+        }
         let Worker {
             jobs,
             core,
@@ -3027,7 +3075,13 @@ impl<B: Backend> Worker<B> {
                 Prediction::new(prompt.len(), job.request.prediction.clone()),
             );
         }
-        shared.shortlist.borrow_mut().observe(job.conv, prompt);
+        if job.request.pictures.is_empty() {
+            shared.shortlist.borrow_mut().observe(job.conv, prompt);
+        } else {
+            let mut words = prompt.clone();
+            words.retain(|&t| t < moe_core::PICTURE_TOKENS);
+            shared.shortlist.borrow_mut().observe(job.conv, &words);
+        }
         let rules = StopRules {
             eos: config.eos.clone(),
             max_new_tokens: u64::from(job.request.max_tokens),
@@ -3419,6 +3473,9 @@ impl<B: Backend> Worker<B> {
             loads: core.counters.loads,
             reuse_seconds: core.counters.reuse_seconds,
             settled_tokens: core.counters.settled_tokens,
+            pictures_encoded: self.pictures.encoded,
+            picture_seconds: self.pictures.seconds,
+            pictures_held: self.pictures.len() as u64,
             settle_seconds: core.counters.settle_seconds,
             shortlist_coverage: self.shared.shortlist.borrow().coverage(),
             shortlists_sent: core.counters.shortlists_sent,
@@ -3584,6 +3641,7 @@ pub(crate) fn run<B: Backend>(
             };
             match command {
                 Some(Command::Generate(request, sink, at)) => {
+                    let request = *request;
                     worker.settle_for(Some(&request.prompt));
                     worker.enqueue(request, sink, at);
                 }
@@ -3596,7 +3654,7 @@ pub(crate) fn run<B: Backend>(
         loop {
             match rx.try_recv() {
                 Ok(Command::Generate(request, sink, at)) => {
-                    worker.enqueue(request, sink, at);
+                    worker.enqueue(*request, sink, at);
                 }
                 Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break 'serve,
                 Err(TryRecvError::Empty) => break,

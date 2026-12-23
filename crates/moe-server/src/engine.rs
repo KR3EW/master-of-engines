@@ -25,6 +25,35 @@ pub struct Capabilities {
     pub logprobs: bool,
     /// Largest number of alternatives per token the engine can report.
     pub max_top_logprobs: u32,
+    /// How the engine cuts pictures into tokens; `None`: requests with pictures are rejected.
+    pub pictures: Option<PictureShape>,
+}
+
+/// How an image encoder cuts pictures into tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureShape {
+    /// Side of a patch in pixels.
+    pub patch: u32,
+    /// Patches along each side of a token.
+    pub merge: u32,
+    /// Longest side in pixels; larger pictures are scaled down to it.
+    pub max_side: u32,
+}
+
+/// A preprocessed picture of a prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    /// The number that stands for its first place in the prompt; the others count up from it
+    /// ([`Engine::picture_numbers`]).
+    pub first: u32,
+    /// Its places in the prompt.
+    pub places: u32,
+    /// Width in pixels.
+    pub width: usize,
+    /// Height in pixels.
+    pub height: usize,
+    /// Normalised values `[channel, row, column]`.
+    pub pixels: Arc<Vec<f32>>,
 }
 
 /// A model the engine serves.
@@ -120,6 +149,8 @@ pub struct GenerateRequest {
     /// ([`crate::Config::background`]): nobody waits for this answer, so the engine lets every
     /// other request go first. It must not change the output.
     pub background: bool,
+    /// The pictures of the prompt, in its order.
+    pub pictures: Vec<Picture>,
 }
 
 /// Log probability of a generated token and of its alternatives, in the
@@ -292,6 +323,15 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// The number of the first place of a picture whose preprocessed pixels have this SHA-256
+    /// digest. Two pictures must never share a number: the numbers are what tells them apart
+    /// when a prompt is compared with what the engine holds. The default is `None` (the engine
+    /// takes no pictures).
+    fn picture_numbers(&self, digest: [u8; 32], places: u32) -> Option<u32> {
+        let _ = (digest, places);
+        None
+    }
+
     /// Counters of the engine as a JSON object, shown under `engine` in
     /// `/v1/moe/stats`. Called for every request of that route, so it should
     /// be cheap. The default is `None` (no `engine` field).
@@ -360,6 +400,7 @@ pub struct ToyEngine {
     recommended: Mutex<Option<RecommendedSampling>>,
     stats: Mutex<Option<serde_json::Value>>,
     counters: Arc<ToyCounters>,
+    pictures: Mutex<Vec<[u8; 32]>>,
 }
 
 impl ToyEngine {
@@ -372,6 +413,7 @@ impl ToyEngine {
             recommended: Mutex::new(None),
             stats: Mutex::new(None),
             counters: Arc::new(ToyCounters::default()),
+            pictures: Mutex::default(),
         }
     }
 
@@ -443,6 +485,16 @@ impl Engine for ToyEngine {
 
     fn stats(&self) -> Option<serde_json::Value> {
         lock(&self.stats).clone()
+    }
+
+    fn picture_numbers(&self, digest: [u8; 32], _places: u32) -> Option<u32> {
+        self.model.capabilities.pictures?;
+        let mut known = lock(&self.pictures);
+        let index = known.iter().position(|d| *d == digest).unwrap_or_else(|| {
+            known.push(digest);
+            known.len() - 1
+        });
+        Some((1 << 31) + ((index as u32) << 16))
     }
 
     fn describe(&self) -> Option<serde_json::Value> {

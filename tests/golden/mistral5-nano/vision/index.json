@@ -1,0 +1,745 @@
+{
+ "byte_order": "little",
+ "torch": "2.16.0",
+ "files": [
+  {
+   "name": "grid",
+   "file": "grid.i32",
+   "dtype": "i32",
+   "shape": [
+    464,
+    4
+   ],
+   "sha256": "3622ac1f0477448c7954bbd86a68f20fccf5bb34bc795d83515628228b729da0",
+   "what": "source width, height -> image tokens per row, rows"
+  },
+  {
+   "name": "pixels.640x480.row",
+   "file": "pixels.640x480.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    644
+   ],
+   "sha256": "79205330c2dc2c7c27976d6beaa1f4d17214671fc1477d1d48322cb7ee42f678",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.640x480.col",
+   "file": "pixels.640x480.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    504
+   ],
+   "sha256": "45ed737164263820c4010ef53ac8fd0e50cb2b18f9dbebb5752e7b4ead15e593",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.640x480.mean",
+   "file": "pixels.640x480.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "13b4d990df56f9c424828bdd01d3325e96d759d4ecbdb94db04d197fadbfbbfa",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.1024x768.row",
+   "file": "pixels.1024x768.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1036
+   ],
+   "sha256": "d234f5015d3fe02f4c16d93e6aa4e8365c55983a2f531ee2dc157bf05d98f6aa",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.1024x768.col",
+   "file": "pixels.1024x768.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    784
+   ],
+   "sha256": "dc7f69b5d0f6cb879893554b107f6a3bde657c72ea7ab4190840c0429db73900",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.1024x768.mean",
+   "file": "pixels.1024x768.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "2b2843a765d5e3da0a9bf61e1642f6eff71347e176b52ff62e3e2f6e8af22318",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.1920x1080.row",
+   "file": "pixels.1920x1080.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1540
+   ],
+   "sha256": "7a6567d9d49cf5d620ad9aa460c1e352b78035d349c17b1d86f53c0b8f60e117",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.1920x1080.col",
+   "file": "pixels.1920x1080.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    868
+   ],
+   "sha256": "7887c3a5f24d8dc2c23f2f52c664d1766c4684d7f0785a643c886ccd9fbd3517",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.1920x1080.mean",
+   "file": "pixels.1920x1080.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "0c24e2ceaf9290b3636a1856d8642046641b7c1a064338855a52f0e6691f7c13",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.3000x2000.row",
+   "file": "pixels.3000x2000.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1540
+   ],
+   "sha256": "e1e715642ca5d07709c136a3e83ade86af72786a6fc2a4d0413872599720698b",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.3000x2000.col",
+   "file": "pixels.3000x2000.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1036
+   ],
+   "sha256": "8d9b5f05f9214fea25fad5859e7743c21522959b794a441670cf9207edbd4a21",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.3000x2000.mean",
+   "file": "pixels.3000x2000.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "fffa6b06cc2ccafbb14b3686e1dde4a3f0cfd0e76f2fcb69d24b218c2c6ac9a4",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.57x30.row",
+   "file": "pixels.57x30.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    84
+   ],
+   "sha256": "883dc895f3ba4278dd79a0ec4f4226815775cc1019348583b2eb20c0208c624a",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.57x30.col",
+   "file": "pixels.57x30.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    56
+   ],
+   "sha256": "6e69051a90b19027ec32a371cedc7b440b3b879f8ba84ac5ca149faa7b6651aa",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.57x30.mean",
+   "file": "pixels.57x30.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "ef00a0ba4831f6fd7e2415d45ddb43ccfe9fcb78a86d60e42b3a5741e2dd138c",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.1541x20.row",
+   "file": "pixels.1541x20.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1540
+   ],
+   "sha256": "c78bd36a47fb31ee8f09b4f5b40464f93f4ab460c4327941c6cf4d8cbdc9c69d",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.1541x20.col",
+   "file": "pixels.1541x20.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    28
+   ],
+   "sha256": "2f2f5366c31af42f9be577f60ea1760fd94d53d27c84a68440515bfd40ad535c",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.1541x20.mean",
+   "file": "pixels.1541x20.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "cb5bdd2a888f216f9e44c7e6d87277bfc132c4bfb7791402f31a88dec9b61a99",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.20x1700.row",
+   "file": "pixels.20x1700.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    28
+   ],
+   "sha256": "29bfdaeccfc95ef6c7b001c558709f981362433d0b2345eafe3ee4783efac8b7",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.20x1700.col",
+   "file": "pixels.20x1700.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1540
+   ],
+   "sha256": "56119aab942bf00e339a5962f3b9cea044960880c00077db78cd18b17b8c1230",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.20x1700.mean",
+   "file": "pixels.20x1700.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "3dfb57ce04b6644cab7f5bc81c0f1745c4b7b5fe180adf3b0d85ac176b798972",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.1x1.row",
+   "file": "pixels.1x1.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    28
+   ],
+   "sha256": "01cb1009965d0d7a5a987167b3385eccf0625b0242dd5f272fcd106f531016ae",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.1x1.col",
+   "file": "pixels.1x1.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    28
+   ],
+   "sha256": "01cb1009965d0d7a5a987167b3385eccf0625b0242dd5f272fcd106f531016ae",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.1x1.mean",
+   "file": "pixels.1x1.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "0f0713dc08c91a3db4e56e9186473d72e62c9b9e4f290e65cf67a53475a24fbc",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.100x28.row",
+   "file": "pixels.100x28.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    112
+   ],
+   "sha256": "f127c15d27bc76188895af266e6b150087048376a297d098c202d7cf1ca34c38",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.100x28.col",
+   "file": "pixels.100x28.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    28
+   ],
+   "sha256": "a0f2b8f44c029b1c93889377efac02cc0442c90b40ecb27378d03bfdf9044775",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.100x28.mean",
+   "file": "pixels.100x28.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "cb0d475286504f293c2f226fd8df7ef628eb906fa80bde8836fe268b08ccf316",
+   "what": "mean per channel"
+  },
+  {
+   "name": "pixels.1540x1540.row",
+   "file": "pixels.1540x1540.row.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1540
+   ],
+   "sha256": "5625d4488a1eaa30cc2134ed03c64b048908ef1974a893b23cb5aa9b2429e9f9",
+   "what": "normalised middle row [3, width]"
+  },
+  {
+   "name": "pixels.1540x1540.col",
+   "file": "pixels.1540x1540.col.f32",
+   "dtype": "f32",
+   "shape": [
+    3,
+    1540
+   ],
+   "sha256": "3aa33a3d394944c8a4b7f0134baaca0d19d19eaeb80bc77389f0897cfeff94cd",
+   "what": "normalised middle column [3, height]"
+  },
+  {
+   "name": "pixels.1540x1540.mean",
+   "file": "pixels.1540x1540.mean.f32",
+   "dtype": "f32",
+   "shape": [
+    3
+   ],
+   "sha256": "3e6ff9c3919eba0e80d4c64519d830504f7db8448e12906ef175f6abbbcf2de0",
+   "what": "mean per channel"
+  },
+  {
+   "name": "tiny.84x56.patch",
+   "file": "tiny.84x56.patch.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "ededd2d35134a7c994ea48df80f2aa3dc2fd48d36cbbbe61ac83aeb30a5f1a1c",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny.84x56.ln_pre",
+   "file": "tiny.84x56.ln_pre.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "238f7a27823a34e315c16c5530a9e52ad8005b7cdb7f54a793d08a5cfc1b6077",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny.84x56.after_ffn.0",
+   "file": "tiny.84x56.after_ffn.0.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "2f3b774e80f7a42547123d0abdcf8c619a48e9d453b7f9b16e204b0d3db3b040",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny.84x56.after_ffn.1",
+   "file": "tiny.84x56.after_ffn.1.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "db3466908b52da83e02f373d715630a2b4de2527a766ecbcd474a7a55a84e9ab",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny.84x56.pre_norm",
+   "file": "tiny.84x56.pre_norm.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "05ce0e35cb76240e1b08cec7baab1c00849fa0c439398797ee2d06f6b64e3f84",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny.84x56.merged",
+   "file": "tiny.84x56.merged.f32",
+   "dtype": "f32",
+   "shape": [
+    6,
+    32
+   ],
+   "sha256": "a0e5f72ba3a775bec12fb8743836cf336b90023246c42ccb0d124e29ef43cd3a",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny.84x56.out",
+   "file": "tiny.84x56.out.f32",
+   "dtype": "f32",
+   "shape": [
+    6,
+    32
+   ],
+   "sha256": "577c29a7580db66aa7ce0c8b409208b4a308caf8182928225c03caef8b6637fb",
+   "what": "image vectors"
+  },
+  {
+   "name": "tiny.640x480.rows",
+   "file": "tiny.640x480.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    53
+   ],
+   "sha256": "e4ded81a3d21f218852a815cd9f35ee3a52b990a3fea5b876e756d5cfde803ae",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny.640x480.out",
+   "file": "tiny.640x480.out.f32",
+   "dtype": "f32",
+   "shape": [
+    53,
+    32
+   ],
+   "sha256": "62462cde9e66d25eb4726b1088017aa480f349efccf9f8fcf208890c2f6abe5e",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny.1024x768.rows",
+   "file": "tiny.1024x768.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    51
+   ],
+   "sha256": "65750cefe242deab000067adcfda03d182c66fff9e2fc81b6a6cc6a9c6eefd95",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny.1024x768.out",
+   "file": "tiny.1024x768.out.f32",
+   "dtype": "f32",
+   "shape": [
+    51,
+    32
+   ],
+   "sha256": "d99fe9cef33600dc19fa7b6c2e81284f80e25221bae209297577c016e6f49c82",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny.1920x1080.rows",
+   "file": "tiny.1920x1080.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    50
+   ],
+   "sha256": "36708b766998ad137a7bc990f13c64c92d3fd80134486c6ac592ccdc97107aca",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny.1920x1080.out",
+   "file": "tiny.1920x1080.out.f32",
+   "dtype": "f32",
+   "shape": [
+    50,
+    32
+   ],
+   "sha256": "504907f02d6311bab90d64ab2c3b160a883f50aa044a2b5a4ca9d11c16f539e0",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny.1540x1540.rows",
+   "file": "tiny.1540x1540.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    49
+   ],
+   "sha256": "a271af9a5082ca806f01d8c5935f0f03ac6ff4241434b8a359c065c91f982fff",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny.1540x1540.out",
+   "file": "tiny.1540x1540.out.f32",
+   "dtype": "f32",
+   "shape": [
+    49,
+    32
+   ],
+   "sha256": "34c3ab899319cd42992848ae73bae0521ef35d153913fe22a039bcdaabe03edf",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny.two.out",
+   "file": "tiny.two.out.f32",
+   "dtype": "f32",
+   "shape": [
+    12,
+    32
+   ],
+   "sha256": "e7ea4eca2aae968f143be57ac570b705fd96333aaebf11c9f191ef7964aaa3dd",
+   "what": "84x56 then 30x57, every image alone"
+  },
+  {
+   "name": "tiny-x32.84x56.patch",
+   "file": "tiny-x32.84x56.patch.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "7d5ed12548c7871c0d8e72c06ab2fe497486a8d760fe2eea5168c9b51dd8a398",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny-x32.84x56.ln_pre",
+   "file": "tiny-x32.84x56.ln_pre.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "a031dbf822f358ab5ebd5bf73e38f8419c856b47a0cce841577c3a6ccfaf3e84",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny-x32.84x56.after_ffn.0",
+   "file": "tiny-x32.84x56.after_ffn.0.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "0eb247e8d776a01f369cd2f360d03342a60e537132f18ac6ea430d119f5f557a",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny-x32.84x56.after_ffn.1",
+   "file": "tiny-x32.84x56.after_ffn.1.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "bc7692175301e1bc38b4442bec72e0ad4a560aac4d314f38d50e21290895aa90",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny-x32.84x56.pre_norm",
+   "file": "tiny-x32.84x56.pre_norm.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "6237288cd589ed8646a881d18c9b12781be11d52de32f269c5ce9fff8581b56c",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny-x32.84x56.merged",
+   "file": "tiny-x32.84x56.merged.f32",
+   "dtype": "f32",
+   "shape": [
+    6,
+    32
+   ],
+   "sha256": "e2a7d52bd5fd50e2ac565218bb1602ee80601822382d1a241395a63ac3fd3be0",
+   "what": "stage of the tower, rows = patches or merged cells"
+  },
+  {
+   "name": "tiny-x32.84x56.out",
+   "file": "tiny-x32.84x56.out.f32",
+   "dtype": "f32",
+   "shape": [
+    6,
+    32
+   ],
+   "sha256": "b5183e3c265d443208d497dd6394f9d2baacfe0a50d403085f7842385ef83a5e",
+   "what": "image vectors"
+  },
+  {
+   "name": "tiny-x32.640x480.rows",
+   "file": "tiny-x32.640x480.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    53
+   ],
+   "sha256": "e4ded81a3d21f218852a815cd9f35ee3a52b990a3fea5b876e756d5cfde803ae",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny-x32.640x480.out",
+   "file": "tiny-x32.640x480.out.f32",
+   "dtype": "f32",
+   "shape": [
+    53,
+    32
+   ],
+   "sha256": "911073be3b0a116efeb7f88e7ec6b88252a8038bf1ae5c376fa49f06ca71ca78",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny-x32.1024x768.rows",
+   "file": "tiny-x32.1024x768.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    51
+   ],
+   "sha256": "65750cefe242deab000067adcfda03d182c66fff9e2fc81b6a6cc6a9c6eefd95",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny-x32.1024x768.out",
+   "file": "tiny-x32.1024x768.out.f32",
+   "dtype": "f32",
+   "shape": [
+    51,
+    32
+   ],
+   "sha256": "49aae87118baa27953c2a253761efb59d4a4e5f65eb1e7e97f8d98a1ae6e1476",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny-x32.1920x1080.rows",
+   "file": "tiny-x32.1920x1080.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    50
+   ],
+   "sha256": "36708b766998ad137a7bc990f13c64c92d3fd80134486c6ac592ccdc97107aca",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny-x32.1920x1080.out",
+   "file": "tiny-x32.1920x1080.out.f32",
+   "dtype": "f32",
+   "shape": [
+    50,
+    32
+   ],
+   "sha256": "b3d372b49116c52a58a12b8882a317a795f0d279e1e37805f3f90aab62722276",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny-x32.1540x1540.rows",
+   "file": "tiny-x32.1540x1540.rows.i32",
+   "dtype": "i32",
+   "shape": [
+    49
+   ],
+   "sha256": "a271af9a5082ca806f01d8c5935f0f03ac6ff4241434b8a359c065c91f982fff",
+   "what": "image tokens kept"
+  },
+  {
+   "name": "tiny-x32.1540x1540.out",
+   "file": "tiny-x32.1540x1540.out.f32",
+   "dtype": "f32",
+   "shape": [
+    49,
+    32
+   ],
+   "sha256": "910df0e4be73551a5f86da1a48e1a62808bcc3e54abe9edcafa1ffa9f67b6919",
+   "what": "image vectors of the kept rows"
+  },
+  {
+   "name": "tiny-x32.two.out",
+   "file": "tiny-x32.two.out.f32",
+   "dtype": "f32",
+   "shape": [
+    12,
+    32
+   ],
+   "sha256": "31f2d965abbabdf8391a6413b18943034083a1292a52da96448e4b1c616d7b2e",
+   "what": "84x56 then 30x57, every image alone"
+  },
+  {
+   "name": "tiny.prompt.tokens",
+   "file": "tiny.prompt.tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    25
+   ],
+   "sha256": "8b296b56344527c20d0b76907d504e6d0454525e561b96af826015ee7633e0c8",
+   "what": "prompt with the images 84x56 and 30x57"
+  },
+  {
+   "name": "tiny.prompt.hidden",
+   "file": "tiny.prompt.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    25,
+    32
+   ],
+   "sha256": "b983259195fa151c420a1724be44ce6c680b491a28a46275c9b7e345b1c8edf3",
+   "what": "final hidden state of every position"
+  },
+  {
+   "name": "tiny.prompt.mtp_hidden",
+   "file": "tiny.prompt.mtp_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "bf79f8d8fb894b5b15b9f61e7e2eb641a5bd240676ccf850fcd3ff4b8534e6aa",
+   "what": "MTP context rows (image vector at i + 1, hidden at i); derived"
+  },
+  {
+   "name": "tiny-x32.prompt.tokens",
+   "file": "tiny-x32.prompt.tokens.i32",
+   "dtype": "i32",
+   "shape": [
+    25
+   ],
+   "sha256": "8b296b56344527c20d0b76907d504e6d0454525e561b96af826015ee7633e0c8",
+   "what": "prompt with the images 84x56 and 30x57"
+  },
+  {
+   "name": "tiny-x32.prompt.hidden",
+   "file": "tiny-x32.prompt.hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    25,
+    32
+   ],
+   "sha256": "1c3eee59c4f4637f3579c77c81efe89d5672df74f3b28f75b516fbca8743883f",
+   "what": "final hidden state of every position"
+  },
+  {
+   "name": "tiny-x32.prompt.mtp_hidden",
+   "file": "tiny-x32.prompt.mtp_hidden.f32",
+   "dtype": "f32",
+   "shape": [
+    24,
+    32
+   ],
+   "sha256": "7c12e22b5daba24ff3d2c46274fdd58a65ef60c72dd6ec50081d335d50cda6ac",
+   "what": "MTP context rows (image vector at i + 1, hidden at i); derived"
+  }
+ ]
+}

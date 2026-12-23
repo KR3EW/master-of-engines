@@ -18,6 +18,7 @@ moe-twin = { path = "../moe-twin" }
 serde_json = "1"
 
 [dev-dependencies]
+moe-image = { path = "../moe-image" }
 moe-ref = { path = "../moe-ref" }
 moe-tokenizer = { path = "../moe-tokenizer" }
 

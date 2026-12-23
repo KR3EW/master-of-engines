@@ -1,7 +1,7 @@
 //! Reusing what was read with the tokens of a cold read: where a prompt leaves checkpoints, and
 //! the finished conversations that wait in host memory.
 
-use moe_core::StateImage;
+use moe_core::{PICTURE_TOKENS, StateImage};
 
 /// Checkpoints a conversation takes along into host memory.
 const PARKED_POINTS: usize = 4;
@@ -40,7 +40,8 @@ impl ExactReuse {
     }
 
     /// Where reading `prompt` from `done` leaves checkpoints, most useful first: its end, where
-    /// it is known to part from others (`shared`), its first and last message, a grid.
+    /// it is known to part from others (`shared`), its first and last message, the end of its
+    /// first picture, a grid.
     pub(crate) fn points(&self, prompt: &[u32], done: usize, shared: &[usize]) -> Vec<usize> {
         let target = prompt.len().saturating_sub(1);
         let after = |i: usize| i + 1;
@@ -54,11 +55,15 @@ impl ExactReuse {
             .max(target.div_ceil(5))
             .max(1)
             .next_multiple_of(step);
+        // A client that shortens a chat keeps its beginning. Without this point a picture there
+        // would be read again: the one before it stands at the start of its message.
+        let picture = first_picture_end(prompt).map(|end| end.next_multiple_of(step));
         let mut out = Vec::new();
         for at in std::iter::once(target.saturating_sub(self.slack))
             .chain(shared.iter().copied())
             .chain(first)
             .chain(last)
+            .chain(picture)
             .chain((grid..target).step_by(grid).rev())
         {
             let at = self.floor(at.min(target));
@@ -68,6 +73,16 @@ impl ExactReuse {
         }
         out
     }
+}
+
+/// The end of the first picture in a prompt. One other token ends each of its rows.
+fn first_picture_end(prompt: &[u32]) -> Option<usize> {
+    let place = |i: &usize| prompt.get(*i).is_some_and(|&t| t >= PICTURE_TOKENS);
+    let mut last = prompt.iter().position(|&t| t >= PICTURE_TOKENS)?;
+    while let Some(next) = [last + 1, last + 2].into_iter().find(place) {
+        last = next;
+    }
+    Some(last + 1)
 }
 
 /// A finished conversation in host memory.
@@ -201,6 +216,31 @@ mod tests {
             grid: 100,
             slack: 0,
         }
+    }
+
+    #[test]
+    fn a_prompt_leaves_a_point_behind_its_first_picture() {
+        let rule = ExactReuse {
+            step: 4,
+            min: 4,
+            native: false,
+            parts: vec![3],
+            grid: 4096,
+            slack: 0,
+        };
+        // Two rows of two places from position 5 on, text, a second picture, text.
+        let place = |n: u32| PICTURE_TOKENS + n;
+        let picture = [place(0), place(1), 12, place(2), place(3), 13];
+        let mut prompt = vec![1, 1, 1, 3, 9];
+        prompt.extend(picture);
+        prompt.extend([8; 20]);
+        let text: Vec<u32> = prompt.iter().map(|t| (*t).min(99)).collect();
+        prompt.extend(picture);
+        prompt.extend([8; 9]);
+        assert_eq!(first_picture_end(&prompt), Some(10));
+        assert_eq!(rule.points(&prompt, 0, &[]), [44, 4, 12]);
+        assert_eq!(first_picture_end(&text), None);
+        assert_eq!(rule.points(&text, 0, &[]), [28, 4]);
     }
 
     #[test]

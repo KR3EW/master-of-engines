@@ -21,6 +21,7 @@
 //!   mixture-of-experts sublayer.
 //! * [`attn`]: sparse attention with indexer.
 //! * [`head`]: the logits of the output head.
+//! * [`vision`]: the image encoder.
 
 pub mod attn;
 pub mod error;
@@ -36,5 +37,6 @@ pub mod pvariant;
 pub mod trunk;
 pub mod variant;
 pub mod variant2;
+pub mod vision;
 
 pub use error::{Error, Result};

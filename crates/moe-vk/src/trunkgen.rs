@@ -194,6 +194,9 @@ pub enum TrunkKey {
         d: u32,
         /// Streams.
         streams: u32,
+        /// Rows may be places in a picture: a token with the top bit set takes row `token -
+        /// 2^31` of the vectors in binding 5 (`f32`) instead of a row of the table.
+        pictures: bool,
     },
     /// Router of a mixture-of-experts sublayer: keys, the best experts of
     /// every row, their weights, and the item table and dispatch counts of
@@ -374,7 +377,14 @@ impl TrunkKey {
                 "gdp-state/h{}-k{}-v{}-j{}-e{:08x}/r{}",
                 g.heads, g.key_dim, g.value_dim, g.steps, g.eps_bits, g.rows
             ),
-            TrunkKey::Embed { d, streams } => format!("embed/d{d}-s{streams}"),
+            TrunkKey::Embed {
+                d,
+                streams,
+                pictures,
+            } => {
+                let pictures = if *pictures { "-pictures" } else { "" };
+                format!("embed/d{d}-s{streams}{pictures}")
+            }
             TrunkKey::Router(r) => format!(
                 "router/e{}-k{}/ls{ROUTER_LS}{}",
                 r.experts,
@@ -533,7 +543,11 @@ impl TrunkKey {
                 s.push_str(GDP_STATE_BODY);
                 Ok(s)
             }
-            TrunkKey::Embed { d, streams } => {
+            TrunkKey::Embed {
+                d,
+                streams,
+                pictures,
+            } => {
                 if *d == 0 || !d.is_multiple_of(2) || !(1..=8).contains(streams) {
                     return Err(Error::Plan(format!(
                         "embed: width {d} must be even and streams {streams} in 1..=8"
@@ -542,7 +556,12 @@ impl TrunkKey {
                 let mut s = header(64, true, &self.id());
                 def(&mut s, "DMODEL", *d);
                 def(&mut s, "NSTREAMS", *streams);
-                s.push_str(EMBED_BODY);
+                if *pictures {
+                    s.push_str(PICTURES);
+                    s.push_str(&embed_with_pictures());
+                } else {
+                    s.push_str(EMBED_BODY);
+                }
                 Ok(s)
             }
             TrunkKey::Router(r) => {
@@ -1382,6 +1401,23 @@ void main() {
 }
 "#;
 
+/// The vectors of pictures, one row of the model's width per place.
+pub(crate) const PICTURES: &str =
+    "layout(std430, set = 0, binding = 5) readonly buffer B5 { float v[]; } PIC;\n";
+
+/// [`EMBED_BODY`] with places in pictures.
+fn embed_with_pictures() -> String {
+    let table = "    uint wb = pc.p[4] + tok * pc.p[5];\n";
+    let row = "    bool pic = tok >= 0x80000000u;\n    \
+        uint pb = (tok & 0x7fffffffu) * DMODEL;\n    \
+        uint wb = pc.p[4] + (pic ? 0u : tok) * pc.p[5];\n";
+    let value = "& 0xFFFFu) << 16u);\n";
+    let either = "& 0xFFFFu) << 16u);\n        if (pic) v = PIC.v[pb + i];\n";
+    EMBED_BODY
+        .replacen(table, row, 1)
+        .replacen(value, either, 1)
+}
+
 /// Router. One workgroup for the whole pass (unit count 1).
 ///
 /// Binding 1 the work buffer (logits), 2 the table buffer, 3 the parameters.
@@ -1900,6 +1936,12 @@ mod tests {
             TrunkKey::Embed {
                 d: 3072,
                 streams: 3,
+                pictures: false,
+            },
+            TrunkKey::Embed {
+                d: 3072,
+                streams: 3,
+                pictures: true,
             },
             TrunkKey::Router(RouterKey {
                 experts: 512,
@@ -2013,6 +2055,12 @@ mod tests {
             }));
         }
         keys
+    }
+
+    #[test]
+    fn the_embedding_reads_pictures_where_it_should() {
+        let s = embed_with_pictures();
+        assert!(s.contains("(pic ? 0u : tok) * pc.p[5]") && s.contains("if (pic) v = PIC.v"));
     }
 
     #[test]

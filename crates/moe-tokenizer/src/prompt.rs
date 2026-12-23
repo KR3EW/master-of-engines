@@ -104,6 +104,21 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// The tokens a picture takes in the prompt.
+///
+/// Written as `rows` rows of `cols` places, each row ended by `[IMG_BREAK]`, the last one by
+/// `[IMG_END]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageTokens {
+    /// Number of the first place; the others count up from it, row by row. The numbers tell
+    /// pictures apart and lie outside the vocabulary. `None` writes `[IMG]` at every place.
+    pub first: Option<u32>,
+    /// Places per row.
+    pub cols: u32,
+    /// Rows.
+    pub rows: u32,
+}
+
 /// One part of a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -117,9 +132,8 @@ pub enum ContentPart {
         /// `false` leaves the block open, to let the model continue it.
         closed: bool,
     },
-    /// Placeholder for image input, which is not implemented yet; encoding a
-    /// request that contains it fails with [`Error::Unsupported`].
-    Image,
+    /// A picture, in user messages and tool results.
+    Image(ImageTokens),
 }
 
 /// One message of a conversation.
@@ -132,7 +146,7 @@ pub enum Message {
     },
     /// Input of the user.
     User {
-        /// Text (and later image) parts, encoded one after the other.
+        /// Text and image parts, encoded one after the other.
         content: Vec<ContentPart>,
     },
     /// Output of the model, either from an earlier turn or as the start of
@@ -150,8 +164,8 @@ pub enum Message {
     Tool {
         /// [`ToolCall::id`] of the call this answers.
         tool_call_id: String,
-        /// The result as text.
-        content: String,
+        /// The result: text and image parts, encoded one after the other.
+        content: Vec<ContentPart>,
     },
 }
 
@@ -188,11 +202,11 @@ impl Message {
         }
     }
 
-    /// A tool result.
+    /// A tool result with a single text part.
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Message::Tool {
             tool_call_id: tool_call_id.into(),
-            content: content.into(),
+            content: vec![ContentPart::Text(content.into())],
         }
     }
 
@@ -301,6 +315,8 @@ pub struct ControlTokens {
     pub end_think: Option<u32>,
     /// `[CALL_ID]` of older formats; only recognised when parsing output.
     pub call_id: Option<u32>,
+    /// `[IMG]`, `[IMG_BREAK]` and `[IMG_END]`, if the tokenizer has them.
+    pub image: Option<[u32; 3]>,
 }
 
 /// Tokens of an encoded request.
@@ -328,7 +344,7 @@ enum Normalized {
     },
     Tool {
         tool_call_id: String,
-        content: String,
+        content: Vec<ContentPart>,
     },
 }
 
@@ -395,6 +411,10 @@ impl<'a> PromptFormat<'a> {
             begin_think: tokenizer.special_id("[THINK]"),
             end_think: tokenizer.special_id("[/THINK]"),
             call_id: tokenizer.special_id("[CALL_ID]"),
+            image: match ["[IMG]", "[IMG_BREAK]", "[IMG_END]"].map(|n| tokenizer.special_id(n)) {
+                [Some(place), Some(end_of_row), Some(end)] => Some([place, end_of_row, end]),
+                _ => None,
+            },
         };
         let settings = tokenizer.model_settings().ok_or_else(|| {
             Error::UnsupportedTokenizer("the file has no model_settings_builder section".to_owned())
@@ -485,7 +505,7 @@ impl<'a> PromptFormat<'a> {
                         }
                     }
                     tokens.push(self.control.begin_inst);
-                    self.encode_parts(content, &mut tokens)?;
+                    self.encode_with_images(content, &mut tokens)?;
                     tokens.push(self.control.end_inst);
                 }
                 Normalized::Assistant {
@@ -522,7 +542,7 @@ impl<'a> PromptFormat<'a> {
                 }
                 Normalized::Tool { content, .. } => {
                     tokens.push(self.control.begin_tool_results);
-                    self.tokenizer.encode_into(content, &mut tokens)?;
+                    self.encode_with_images(content, &mut tokens)?;
                     tokens.push(self.control.end_tool_results);
                 }
             }
@@ -532,6 +552,43 @@ impl<'a> PromptFormat<'a> {
             continues_assistant,
             ends_in_thinking,
         })
+    }
+
+    /// The parts of a user message or tool result. A single picture after nothing but text is
+    /// written before the text, as the model was trained; any other order stays.
+    fn encode_with_images(&self, parts: &[ContentPart], tokens: &mut Vec<u32>) -> Result<()> {
+        match parts {
+            [text @ .., image @ ContentPart::Image(_)]
+                if text.iter().all(|p| matches!(p, ContentPart::Text(_))) =>
+            {
+                self.encode_parts(std::slice::from_ref(image), tokens)?;
+                self.encode_parts(text, tokens)
+            }
+            parts => self.encode_parts(parts, tokens),
+        }
+    }
+
+    fn encode_image(&self, image: &ImageTokens, tokens: &mut Vec<u32>) -> Result<()> {
+        let Some([place, end_of_row, end]) = self.control.image else {
+            return Err(Error::UnsupportedTokenizer(
+                "the tokenizer has no [IMG] tokens".to_owned(),
+            ));
+        };
+        let count = image.cols.checked_mul(image.rows).filter(|&n| n > 0);
+        let last = count.and_then(|n| image.first.unwrap_or(0).checked_add(n - 1));
+        if last.is_none() {
+            return Err(invalid("an image without tokens, or with too many"));
+        }
+        for row in 0..image.rows {
+            let from = row * image.cols;
+            tokens.extend((from..from + image.cols).map(|i| image.first.map_or(place, |f| f + i)));
+            tokens.push(if row + 1 == image.rows {
+                end
+            } else {
+                end_of_row
+            });
+        }
+        Ok(())
     }
 
     fn encode_parts(&self, parts: &[ContentPart], tokens: &mut Vec<u32>) -> Result<()> {
@@ -552,7 +609,7 @@ impl<'a> PromptFormat<'a> {
                         tokens.push(end);
                     }
                 }
-                ContentPart::Image => return Err(Error::Unsupported("image input")),
+                ContentPart::Image(image) => self.encode_image(image, tokens)?,
             }
         }
         Ok(())
@@ -622,13 +679,13 @@ impl<'a> PromptFormat<'a> {
                     });
                 }
                 Role::Tool => {
-                    let mut results: Vec<(&str, &str)> = run
+                    let mut results: Vec<(&str, &[ContentPart])> = run
                         .iter()
                         .filter_map(|message| match message {
                             Message::Tool {
                                 tool_call_id,
                                 content,
-                            } => Some((tool_call_id.as_str(), content.as_str())),
+                            } => Some((tool_call_id.as_str(), content.as_slice())),
                             _ => None,
                         })
                         .collect();
@@ -659,7 +716,7 @@ impl<'a> PromptFormat<'a> {
                     for (tool_call_id, content) in results {
                         normalized.push(Normalized::Tool {
                             tool_call_id: tool_call_id.to_owned(),
-                            content: content.to_owned(),
+                            content: merge_contents(std::iter::once(content))?,
                         });
                     }
                     call_ids.clear();
@@ -745,6 +802,9 @@ impl<'a> PromptFormat<'a> {
                     tool_calls,
                     prefix,
                 } => {
+                    if content.iter().any(|p| matches!(p, ContentPart::Image(_))) {
+                        return Err(invalid("assistant messages cannot contain images"));
+                    }
                     if content.is_empty() && tool_calls.is_empty() {
                         return Err(invalid("assistant message must have content or tool calls"));
                     }

@@ -85,7 +85,7 @@ pub fn chat_request(request: &Value) -> ChatRequest {
                 },
                 "tool" => Message::Tool {
                     tool_call_id: text(&message["tool_call_id"]),
-                    content: text(&message["content"]),
+                    content: vec![ContentPart::Text(text(&message["content"]))],
                 },
                 role => panic!("unknown role {role}"),
             },

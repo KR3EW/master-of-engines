@@ -31,6 +31,7 @@ pub mod cost;
 mod disk;
 mod engine;
 pub mod frequent;
+mod pictures;
 mod reuse;
 #[cfg(feature = "server")]
 mod serve;

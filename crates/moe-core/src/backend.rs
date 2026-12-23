@@ -329,6 +329,11 @@ pub trait Backend {
     /// The model this backend computes.
     fn desc(&self) -> &ModelDesc;
 
+    /// The image encoder, if the backend has one and it is loaded.
+    fn pictures(&mut self) -> Option<&mut dyn crate::picture::Pictures<Self::Error>> {
+        None
+    }
+
     /// Creates an empty conversation. Fails if the ID is in use.
     fn open(&mut self, conversation: ConversationId) -> Result<(), Self::Error>;
 

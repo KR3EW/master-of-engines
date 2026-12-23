@@ -129,6 +129,7 @@ pub fn run(args: &Args) -> Result<String, String> {
             draft: None,
             pass_rule: None,
             background: false,
+            pictures: Vec::new(),
         })
         .map_err(|e| e.to_string())?;
 

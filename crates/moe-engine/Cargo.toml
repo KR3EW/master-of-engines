@@ -27,6 +27,7 @@ default = ["server"]
 server = ["dep:moe-server"]
 
 [dev-dependencies]
+moe-image = { path = "../moe-image" }
 moe-pack = { path = "../moe-pack" }
 moe-ref = { path = "../moe-ref" }
 moe-tokenizer = { path = "../moe-tokenizer" }

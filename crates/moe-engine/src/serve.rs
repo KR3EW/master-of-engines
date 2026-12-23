@@ -75,6 +75,11 @@ impl moe_server::Engine for Engine {
                 grammar: false,
                 logprobs: true,
                 max_top_logprobs: MAX_TOP_LOGPROBS,
+                pictures: self.picture_shape().map(|s| moe_server::PictureShape {
+                    patch: s.patch,
+                    merge: s.merge,
+                    max_side: s.max_side,
+                }),
             },
         }]
     }
@@ -97,6 +102,10 @@ impl moe_server::Engine for Engine {
             return None;
         }
         self.recommended_sampling_source().map(str::to_owned)
+    }
+
+    fn picture_numbers(&self, digest: [u8; 32], places: u32) -> Option<u32> {
+        Engine::picture_numbers(self, digest, places)
     }
 
     fn stats(&self) -> Option<serde_json::Value> {
@@ -177,6 +186,17 @@ impl moe_server::Engine for Engine {
             draft: request.draft,
             pass_rule: request.pass_rule.as_deref().and_then(PassRule::from_name),
             background: request.background,
+            pictures: request
+                .pictures
+                .into_iter()
+                .map(|p| moe_core::Picture {
+                    first: p.first,
+                    places: p.places,
+                    width: p.width,
+                    height: p.height,
+                    pixels: p.pixels,
+                })
+                .collect(),
         };
         let (tx, stream) = EventStream::channel(capacity);
         self.submit(engine_request, Box::new(ServerSink(tx)))

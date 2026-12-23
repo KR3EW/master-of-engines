@@ -8,8 +8,9 @@ use moe_core::backend::{
 use moe_core::desc::SublayerKind;
 use moe_core::row::{validate_commit, validate_rows};
 use moe_core::{
-    Backend, ConversationId, ConversationState, ModelDesc, PassOptions, PassOutput, Position, Row,
-    RowError, RowRequest, StateCheckpoint, StateSize, TokenId,
+    Backend, ConversationId, ConversationState, ModelDesc, PICTURE_TOKENS, PassOptions, PassOutput,
+    PictureShape, Pictures, Position, Row, RowError, RowRequest, StateCheckpoint, StateSize,
+    TokenId,
 };
 
 use crate::error::{Error, Result};
@@ -38,6 +39,8 @@ pub struct RefBackend {
     stats: ActivationStats,
     row_stats: Option<Vec<RowStats>>,
     max_pending_bytes: u64,
+    /// The picture computed last, until it is taken.
+    encoded: Option<Vec<f32>>,
 }
 
 /// Default of [`RefBackend::set_max_pending_bytes`]: 4 GiB.
@@ -54,6 +57,7 @@ impl RefBackend {
             stats: ActivationStats::default(),
             row_stats: None,
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
+            encoded: None,
         }
     }
 
@@ -384,9 +388,69 @@ fn mtp_context_complete(state: &ConversationState) -> bool {
     state.mtp_len() as u64 == state.len().saturating_sub(1)
 }
 
+impl Pictures<Error> for RefBackend {
+    fn shape(&self) -> PictureShape {
+        let v = self.model.checkpoint().params().vision_encoder.as_ref();
+        PictureShape {
+            patch: v.map_or(0, |v| v.patch_size as u32),
+            merge: v.map_or(0, |v| v.spatial_merge_size as u32),
+            max_side: v.map_or(0, |v| v.max_image_size as u32),
+        }
+    }
+
+    /// The reference computes the whole picture here.
+    fn begin_picture(&mut self, pixels: &[f32], width: usize, height: usize) -> Result<()> {
+        self.encoded = None;
+        let tower = crate::VisionTower::new(self.model.checkpoint())?;
+        self.encoded = Some(tower.encode(pixels, width, height)?);
+        Ok(())
+    }
+
+    fn picture_step(&mut self) -> Result<Option<Vec<f32>>> {
+        let none = || Error::Limit("no picture was begun".to_owned());
+        self.encoded.take().map(Some).ok_or_else(none)
+    }
+
+    fn hold_picture(&mut self, first: TokenId, vectors: Vec<f32>) -> Result<()> {
+        let d = self.model.desc().dim;
+        let end = u32::try_from(vectors.len() / d)
+            .ok()
+            .filter(|_| !vectors.is_empty() && vectors.len().is_multiple_of(d))
+            .and_then(|n| first.checked_add(n))
+            .filter(|_| first >= PICTURE_TOKENS)
+            .ok_or_else(|| {
+                Error::Limit(format!(
+                    "a picture of {} values from {first}",
+                    vectors.len()
+                ))
+            })?;
+        let before = self.model.pictures.range(..end).next_back();
+        if before.is_some_and(|(at, rows)| at + (rows.len() / d) as u32 > first) {
+            return Err(Error::Limit(format!(
+                "picture numbers from {first} are in use"
+            )));
+        }
+        self.model.pictures.insert(first, vectors);
+        Ok(())
+    }
+
+    fn release_picture(&mut self, first: TokenId) {
+        self.model.pictures.remove(&first);
+    }
+}
+
 impl Backend for RefBackend {
     type Error = Error;
     type Checkpoint = StateCheckpoint;
+
+    fn pictures(&mut self) -> Option<&mut dyn Pictures<Error>> {
+        self.model
+            .checkpoint()
+            .params()
+            .vision_encoder
+            .is_some()
+            .then_some(self as &mut dyn Pictures<Error>)
+    }
 
     fn desc(&self) -> &ModelDesc {
         self.model.desc()

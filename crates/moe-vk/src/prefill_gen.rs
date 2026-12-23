@@ -333,6 +333,8 @@ pub enum PfKey {
         dim: u32,
         /// RMSNorm epsilon bits.
         eps_bits: u32,
+        /// Rows may be places in a picture ([`crate::trunkgen::TrunkKey::Embed`]).
+        pictures: bool,
     },
     /// Stable placement of the rows per expert (one workgroup per expert).
     RoutePlace {
@@ -490,7 +492,14 @@ impl PfKey {
                 down_x,
             } => format!("pf-route-scan/e{experts}-t{tile_rows}-x{up_x}-{down_x}"),
             PfKey::RoutePlace { experts, top_k } => format!("pf-route-place/e{experts}-k{top_k}"),
-            PfKey::MtpVec { dim, eps_bits } => format!("pf-mtp-vec/d{dim}-e{eps_bits:08x}"),
+            PfKey::MtpVec {
+                dim,
+                eps_bits,
+                pictures,
+            } => {
+                let pictures = if *pictures { "-pictures" } else { "" };
+                format!("pf-mtp-vec/d{dim}-e{eps_bits:08x}{pictures}")
+            }
         }
     }
 
@@ -639,7 +648,11 @@ impl PfKey {
                 s.push_str(GDP_POST_BODY);
                 Ok(s)
             }
-            PfKey::MtpVec { dim, eps_bits } => {
+            PfKey::MtpVec {
+                dim,
+                eps_bits,
+                pictures,
+            } => {
                 if *dim == 0 || !dim.is_multiple_of(2) {
                     return Err(Error::Plan(format!("prefill MTP: width {dim}")));
                 }
@@ -648,7 +661,12 @@ impl PfKey {
                 hexdef(&mut s, "EPS", f32::from_bits(*eps_bits));
                 hexdef(&mut s, "INV_D", 1.0 / *dim as f32);
                 s.push_str(&mathfn::glsl());
-                s.push_str(MTP_VEC_BODY);
+                if *pictures {
+                    s.push_str(crate::trunkgen::PICTURES);
+                    s.push_str(&mtp_vec_with_pictures());
+                } else {
+                    s.push_str(MTP_VEC_BODY);
+                }
                 Ok(s)
             }
             PfKey::RoutePlace { experts, top_k } => {
@@ -1651,6 +1669,20 @@ void main() {
 }
 "#;
 
+/// [`MTP_VEC_BODY`] with places in pictures: kind 4 reads their vectors.
+fn mtp_vec_with_pictures() -> String {
+    let val = "    uint w = EMB.w[b1 + (i >> 1u)];\n";
+    let either = "    if (kind == 4u) return PIC.v[b1 + i];\n    uint w = EMB.w[b1 + (i >> 1u)];\n";
+    let row = "        uint eb = pc.p[2] + TOK.t[pc.p[8] + row] * (D / 2u);\n        RMS(3u, eb,";
+    let picked = "        uint tok = TOK.t[pc.p[8] + row];\n        \
+        uint from = tok >= 0x80000000u ? 4u : 3u;\n        \
+        uint eb = from == 4u ? (tok & 0x7fffffffu) * D : pc.p[2] + tok * (D / 2u);\n        \
+        RMS(from, eb,";
+    MTP_VEC_BODY
+        .replacen(val, either, 1)
+        .replacen(row, picked, 1)
+}
+
 /// Stable placement: one workgroup per expert walks the rows in ascending
 /// order and gives each row that chose the expert the next pair index, so
 /// the rows of an expert are in ascending row order (the documented order).
@@ -1767,6 +1799,12 @@ pub fn lanes_per_row(plan: &RowPlan) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mtp_block_reads_pictures_where_it_should() {
+        let s = mtp_vec_with_pictures();
+        assert!(s.contains("return PIC.v[b1 + i]") && s.contains("RMS(from, eb,"));
+    }
 
     #[test]
     fn counter_tree_is_the_pairwise_tree() {
@@ -1907,10 +1945,13 @@ mod tests {
             experts: 512,
             top_k: 10,
         });
-        v.push(PfKey::MtpVec {
-            dim: 3072,
-            eps_bits: 1e-5f32.to_bits(),
-        });
+        for pictures in [false, true] {
+            v.push(PfKey::MtpVec {
+                dim: 3072,
+                eps_bits: 1e-5f32.to_bits(),
+                pictures,
+            });
+        }
         v
     }
 

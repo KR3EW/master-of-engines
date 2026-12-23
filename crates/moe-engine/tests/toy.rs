@@ -35,6 +35,7 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         draft: None,
         pass_rule: None,
         background: false,
+        pictures: Vec::new(),
     }
 }
 

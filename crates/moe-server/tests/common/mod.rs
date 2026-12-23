@@ -37,6 +37,7 @@ pub fn capabilities() -> Capabilities {
         grammar: false,
         logprobs: true,
         max_top_logprobs: 5,
+        pictures: None,
     }
 }
 

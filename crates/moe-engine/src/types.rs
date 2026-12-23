@@ -182,6 +182,12 @@ pub struct EngineConfig {
     /// With [`EngineConfig::exact_reuse`]: host bytes for conversations that leave the backend;
     /// a later prompt takes them back ([`moe_core::Backend::load_image`]). `0`: they are gone.
     pub max_parked_bytes: u64,
+    /// Host bytes for the computed vectors of pictures. A picture that is here is not
+    /// computed again when it is read at another place, for example after the client has
+    /// shortened the conversation. Pictures of running requests stay in any case.
+    pub max_picture_bytes: u64,
+    /// Take prompts with pictures, if the backend has an image encoder. Off by default.
+    pub pictures: bool,
     /// Sampler settings to recommend for the model; the HTTP server uses them for fields a
     /// request leaves out. `None`: take the vendor's recommendation from the model description
     /// of the backend ([`moe_core::ModelFamily::recommended_sampling`]).
@@ -233,6 +239,8 @@ impl Default for EngineConfig {
             min_reuse: 4,
             exact_reuse: None,
             max_parked_bytes: 0,
+            max_picture_bytes: 512 << 20,
+            pictures: false,
             recommended_sampling: None,
         }
     }
@@ -272,6 +280,10 @@ pub struct Request {
     /// Nobody waits for the answer: with [`EngineConfig::background`] it gives way to every
     /// other request. The output is the same either way.
     pub background: bool,
+    /// The pictures of the prompt, with their places numbered by
+    /// [`crate::Engine::picture_numbers`]. All of them, also those a held conversation has
+    /// read: only what is missing is computed.
+    pub pictures: Vec<moe_core::Picture>,
 }
 
 impl Request {
@@ -289,6 +301,7 @@ impl Request {
             draft: None,
             pass_rule: None,
             background: false,
+            pictures: Vec::new(),
         }
     }
 }

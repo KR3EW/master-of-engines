@@ -23,6 +23,7 @@ pub mod desc;
 pub mod error;
 pub mod family;
 pub mod image;
+pub mod picture;
 pub mod prefill;
 pub mod row;
 pub mod state;
@@ -36,6 +37,7 @@ pub use desc::{ModelDesc, Sublayer, SublayerKind};
 pub use error::{Error, Result};
 pub use family::{ModelFamily, VendorSampling};
 pub use image::{ImagePoint, StateImage};
+pub use picture::{PICTURE_TOKENS, Picture, PictureDigest, PictureIds, PictureShape, Pictures};
 pub use prefill::{
     DEFAULT_PREFILL_CHUNK, PrefillOutput, PrefillRequest, PrefillRowOutput, PrefillStep,
     PrefillTask,

@@ -1,0 +1,190 @@
+{
+ "rgb.png": [
+  37,
+  29
+ ],
+ "rgba.png": [
+  37,
+  29
+ ],
+ "gray.png": [
+  37,
+  29
+ ],
+ "gray_alpha.png": [
+  37,
+  29
+ ],
+ "bits1.png": [
+  37,
+  29
+ ],
+ "palette.png": [
+  37,
+  29
+ ],
+ "palette_clear.png": [
+  37,
+  29
+ ],
+ "rgb_key.png": [
+  37,
+  29
+ ],
+ "gray_key.png": [
+  37,
+  29
+ ],
+ "rgb16.png": [
+  37,
+  29
+ ],
+ "q90_444.jpg": [
+  37,
+  29
+ ],
+ "q75_420.jpg": [
+  37,
+  29
+ ],
+ "noisy_420.jpg": [
+  37,
+  29
+ ],
+ "noisy_444.jpg": [
+  37,
+  29
+ ],
+ "progressive.jpg": [
+  37,
+  29
+ ],
+ "gray.jpg": [
+  37,
+  29
+ ],
+ "turned1.jpg": [
+  37,
+  29
+ ],
+ "turned1.png": [
+  37,
+  29
+ ],
+ "turned1.webp": [
+  37,
+  29
+ ],
+ "turned2.jpg": [
+  37,
+  29
+ ],
+ "turned2.png": [
+  37,
+  29
+ ],
+ "turned2.webp": [
+  37,
+  29
+ ],
+ "turned3.jpg": [
+  37,
+  29
+ ],
+ "turned3.png": [
+  37,
+  29
+ ],
+ "turned3.webp": [
+  37,
+  29
+ ],
+ "turned4.jpg": [
+  37,
+  29
+ ],
+ "turned4.png": [
+  37,
+  29
+ ],
+ "turned4.webp": [
+  37,
+  29
+ ],
+ "turned5.jpg": [
+  29,
+  37
+ ],
+ "turned5.png": [
+  29,
+  37
+ ],
+ "turned5.webp": [
+  29,
+  37
+ ],
+ "turned6.jpg": [
+  29,
+  37
+ ],
+ "turned6.png": [
+  29,
+  37
+ ],
+ "turned6.webp": [
+  29,
+  37
+ ],
+ "turned7.jpg": [
+  29,
+  37
+ ],
+ "turned7.png": [
+  29,
+  37
+ ],
+ "turned7.webp": [
+  29,
+  37
+ ],
+ "turned8.jpg": [
+  29,
+  37
+ ],
+ "turned8.png": [
+  29,
+  37
+ ],
+ "turned8.webp": [
+  29,
+  37
+ ],
+ "cmyk.jpg": [
+  37,
+  29
+ ],
+ "lossless.webp": [
+  37,
+  29
+ ],
+ "lossless_alpha.webp": [
+  37,
+  29
+ ],
+ "lossy.webp": [
+  37,
+  29
+ ],
+ "lossy_smooth.webp": [
+  37,
+  29
+ ],
+ "lossy_alpha.webp": [
+  37,
+  29
+ ],
+ "animated.webp": [
+  37,
+  29
+ ]
+}

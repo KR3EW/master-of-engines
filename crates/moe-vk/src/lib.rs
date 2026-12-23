@@ -19,6 +19,8 @@
 //!   expert stages of a variant.
 //! * [`selftest`], [`synth`]: self test against the references, short
 //!   measurements, synthetic data.
+//! * [`pictures`]: vectors of pictures on the way into the text model.
+//! * [`vision`]: the image encoder.
 //! * [`counters`]: weight bytes, dispatches, submissions and durations.
 //!
 //! Building needs neither a Vulkan device nor a shader compiler. At run
@@ -58,6 +60,7 @@ pub mod mtp;
 pub mod norm;
 pub mod null_driver;
 pub mod pack;
+pub mod pictures;
 #[path = "prefill_mod.rs"]
 pub mod prefill;
 pub mod pvariant;
@@ -87,6 +90,7 @@ pub mod variant5;
 pub mod variant7;
 #[path = "variant8_mod.rs"]
 pub mod variant8;
+pub mod vision;
 
 /// Scalar twin of the expert block (see [`moe_twin::expert`]).
 pub use moe_twin::expert as expert_ref;

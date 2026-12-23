@@ -60,6 +60,7 @@ struct Inner {
     background: Arc<Semaphore>,
     queued: AtomicUsize,
     counter: AtomicU64,
+    pictures: crate::pictures::Shelf,
     /// Starts and ends of chat requests, to tell whether a request ran alone.
     chat_events: AtomicU64,
     started: Instant,
@@ -145,6 +146,7 @@ impl Server {
                 background: Arc::new(Semaphore::new(1)),
                 queued: AtomicUsize::new(0),
                 counter: AtomicU64::new(0),
+                pictures: crate::pictures::Shelf::default(),
                 chat_events: AtomicU64::new(0),
                 started: Instant::now(),
                 started_unix: unix_now().as_secs(),
@@ -571,6 +573,7 @@ fn model_json(inner: &Inner, model: &ModelInfo) -> Value {
             "grammar": model.capabilities.grammar,
             "logprobs": model.capabilities.logprobs,
             "max_top_logprobs": model.capabilities.max_top_logprobs,
+            "pictures": model.capabilities.pictures.is_some(),
             "tools": true,
             "reasoning": true,
             "images": false,
@@ -1701,6 +1704,27 @@ async fn chat_inner(
         .clone()
         .or_else(|| inner.codec.default_reasoning_effort());
 
+    let mut pictures = Vec::new();
+    if let (Some(shape), false) = (model.capabilities.pictures, params.pictures.is_empty()) {
+        let files = std::mem::take(&mut params.pictures);
+        let mut chat = std::mem::take(&mut params.chat);
+        let shared = Arc::clone(inner);
+        let work = move || {
+            let numbered = shared
+                .pictures
+                .number(&mut chat, &files, shape, &*shared.engine);
+            numbered.map(|pictures| (chat, pictures))
+        };
+        (params.chat, pictures) = tokio::task::spawn_blocking(work).await.map_err(|_| {
+            ApiError::new(
+                500,
+                "server_error",
+                "internal_error",
+                "Reading a picture failed.",
+            )
+        })??;
+    }
+
     let prompt = inner.codec.encode_chat(&params.chat).map_err(|error| {
         let (status, kind, code) = match &error {
             CodecError::Invalid(_) => (400, "invalid_request_error", "invalid_conversation"),
@@ -1782,6 +1806,7 @@ async fn chat_inner(
             draft: params.draft,
             pass_rule: params.pass_rule.clone(),
             background: params.background,
+            pictures,
         })
         .map_err(engine_error)?;
 

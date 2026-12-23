@@ -140,6 +140,13 @@ pub struct BackendArgs {
     /// since the start, go to this JSON file after every pass.
     #[arg(long)]
     pub gpu_timestamps: Option<PathBuf>,
+    /// Read pictures in user and tool messages. Loads the image encoder of the checkpoint beside
+    /// the text model, which takes about 4 GB more; without this option it takes nothing.
+    /// `exact` computes the encoder as close to 32-bit numbers as the device can, `fast` splits
+    /// only the numbers of the first ten layers, in about two thirds of the time.
+    #[arg(long, value_name = "FORM", num_args = 0..=1, default_missing_value = VISION_DEFAULT,
+          value_parser = ["exact", "fast"])]
+    pub vision: Option<String>,
     /// Vulkan backend: give conversations memory as they grow, up to `--max-context` tokens,
     /// instead of planning for the longest context at the start. Needs sparse buffers.
     #[arg(long)]
@@ -306,6 +313,22 @@ fn vulkan_unusable(cache: &Option<PathBuf>) -> Option<String> {
     None
 }
 
+/// The form of the image encoder with `--vision` alone.
+const VISION_DEFAULT: &str = "exact";
+
+/// The image encoder of a `--vision` form.
+fn vision_options(form: &str) -> moe_vk::vision::VisionOptions {
+    let careful = moe_vk::vision::VisionOptions::default();
+    if form == "fast" {
+        return moe_vk::vision::VisionOptions {
+            extra: moe_vk::vision::early_layers(10),
+            attention: moe_vk::vision::kern::Operands::Scores,
+            ..careful
+        };
+    }
+    careful
+}
+
 /// Conversations open at once with `--grow-context`; what they take decides, not their number.
 const GROW_OPEN: u32 = 1024;
 
@@ -450,6 +473,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             };
             p
         },
+        vision: args.vision.as_deref().map(vision_options),
         ..VkOptions::default()
     };
     if let Some(profile) = &args.profile {
@@ -499,7 +523,12 @@ fn vulkan_plan(
     {
         return Err("device profile: unsupported model shape".into());
     }
-    let runtime = moe_vk::backend::runtime_estimate(&desc, opts);
+    let mut runtime = moe_vk::backend::runtime_estimate(&desc, opts);
+    if let Some(vision) = &opts.vision {
+        let bytes = moe_vk::vision::planned_bytes(checkpoint.params(), vision)
+            .map_err(|e| format!("--vision: {e}"))?;
+        runtime.push(("image_encoder", bytes));
+    }
     let reserve: u64 = runtime.iter().map(|(_, b)| b).sum();
     opts.load.reserve_bytes = reserve;
     let limit = moe_vk::device::BUFFER_LIMIT & !0xFFFF;

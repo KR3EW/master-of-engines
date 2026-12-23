@@ -233,6 +233,9 @@ pub struct VkOptions {
     /// planned for the longest context ([`memory`]); `None`: as planned.
     /// Needs a device with sparse buffers and `F32` stores.
     pub grow: Option<memory::GrowOptions>,
+    /// Read pictures: loads the image encoder of the checkpoint beside the text model
+    /// ([`crate::vision`]). `None`: neither its weights nor its buffers exist.
+    pub vision: Option<crate::vision::VisionOptions>,
 }
 
 impl Default for VkOptions {
@@ -276,6 +279,7 @@ impl Default for VkOptions {
             mtp_context_output: false,
             prefill_trace: None,
             grow: None,
+            vision: None,
         }
     }
 }
@@ -794,6 +798,11 @@ pub struct VkBackend {
     /// Hidden states of a short pass, copied where the host reads fast
     /// (`host_read` = `lean`; made on first use).
     hidden_io: Option<BufferId>,
+    /// Vectors of the places in pictures among the rows of a write pass.
+    picture_rows: Option<BufferId>,
+    /// The image encoder ([`VkOptions::vision`]) and the picture it computes.
+    vision: Option<crate::vision::VisionEncoder>,
+    encoding: Option<crate::vision::Encoding>,
     params: Params,
     tokens_base: u32,
     final_base: u32,
@@ -958,8 +967,30 @@ impl VkBackend {
                 return Err(Error::Plan("heap budget unavailable".into()));
             }
         }
-        let model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
-        Self::with_model(gpu, kernels, model, opts)
+        let mut model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
+        let mut opts = opts;
+        let mut vision = None;
+        if let Some(how) = &opts.vision {
+            let checkpoint = moe_format::MistralCheckpoint::open(dir)
+                .map_err(|e| Error::Plan(format!("image encoder: {e}")))?;
+            let mut encoder = crate::vision::VisionEncoder::load(
+                &mut gpu,
+                &mut kernels,
+                &checkpoint,
+                how.clone(),
+            )?;
+            // For the largest picture now, not when somebody sends it.
+            encoder.reserve(&mut gpu)?;
+            encoder.warm(&mut gpu, &mut kernels)?;
+            let (weights, buffers) = encoder.bytes();
+            let left = opts.load.reserve_bytes.saturating_sub(weights + buffers);
+            opts.load.reserve_bytes = left;
+            model.pictures = Some(crate::pictures::Held::new(model.desc.dim));
+            vision = Some(encoder);
+        }
+        let mut backend = Self::with_model(gpu, kernels, model, opts)?;
+        backend.vision = vision;
+        Ok(backend)
     }
 
     /// Builds the backend around a loaded model.
@@ -1295,6 +1326,7 @@ impl VkBackend {
                 Some(s.upload(&mut gpu)?)
             }
         };
+        let picture_rows = crate::pictures::buffer(&mut gpu, model.pictures.as_ref(), MAX_STAGE)?;
         let mut backend = VkBackend {
             resident,
             gpu,
@@ -1304,6 +1336,9 @@ impl VkBackend {
             regions,
             work,
             hidden_io: None,
+            picture_rows,
+            vision: None,
+            encoding: None,
             params,
             tokens_base,
             final_base,
@@ -1790,6 +1825,7 @@ impl VkBackend {
             model,
             regions,
             work,
+            picture_rows,
             params,
             tokens_base,
             final_base,
@@ -1892,7 +1928,12 @@ impl VkBackend {
                                 "the embedding table must lie in one arena buffer".into(),
                             ));
                         };
-                        let pipe = pipeline(gpu, kernels, &TrunkKey::Embed { d, streams })?;
+                        let key = TrunkKey::Embed {
+                            d,
+                            streams,
+                            pictures: picture_rows.is_some(),
+                        };
+                        let pipe = pipeline(gpu, kernels, &key)?;
                         let mut pc = [0u32; PC_WORDS];
                         pc[1] = w.streams_base;
                         pc[2] = w.streams_stride;
@@ -1904,7 +1945,7 @@ impl VkBackend {
                             *work,
                             *work,
                             params.buffer,
-                            params.buffer,
+                            picture_rows.unwrap_or(params.buffer),
                         ];
                         stages.push(Stage::Work(Work {
                             label: "embedding".into(),
@@ -2572,7 +2613,10 @@ impl VkBackend {
         self.ensure_program(stage, trace)?;
         let d = self.model.desc.dim;
         // Tokens and the GDP row table.
-        let tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
+        let mut tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
+        if let (Some(buffer), Some(held)) = (self.picture_rows, &self.model.pictures) {
+            tokens = held.upload(&mut self.gpu, buffer, &tokens)?;
+        }
         self.gpu
             .write_u32(self.params.buffer, u64::from(self.tokens_base), &tokens)?;
         let mut table = Vec::with_capacity(rows.len() * RT_WORDS as usize);
@@ -2963,7 +3007,7 @@ impl VkBackend {
             self.pending = Some(Pending::default());
             return Ok((PassOutput::new(desc.dim, desc.vocab), Vec::new()));
         }
-        if requests.iter().any(|r| r.token as usize >= desc.vocab) {
+        if !requests.iter().all(|r| self.takes(r.token)) {
             return Err(Error::Range("token outside the vocabulary".into()));
         }
         for r in &rows {
@@ -4095,9 +4139,75 @@ fn to_layer_state(l: GdpLayerData) -> GdpLayerState {
     }
 }
 
+impl VkBackend {
+    /// Whether `token` can be the input of a row: of the vocabulary, or a place in a picture
+    /// whose vectors are here.
+    fn takes(&self, token: TokenId) -> bool {
+        let vocab = self.model.desc.vocab;
+        match &self.model.pictures {
+            Some(held) => held.knows(token, vocab),
+            None => (token as usize) < vocab,
+        }
+    }
+}
+
+impl moe_core::Pictures<Error> for VkBackend {
+    fn shape(&self) -> moe_core::PictureShape {
+        self.vision.as_ref().map_or(
+            moe_core::PictureShape {
+                patch: 0,
+                merge: 0,
+                max_side: 0,
+            },
+            crate::vision::VisionEncoder::picture_shape,
+        )
+    }
+
+    fn begin_picture(&mut self, pixels: &[f32], width: usize, height: usize) -> Result<()> {
+        self.encoding = None;
+        let encoder = self
+            .vision
+            .as_mut()
+            .ok_or_else(|| Error::Missing("the image encoder is not loaded".into()))?;
+        self.encoding = Some(encoder.begin(&mut self.gpu, pixels, width, height)?);
+        Ok(())
+    }
+
+    fn picture_step(&mut self) -> Result<Option<Vec<f32>>> {
+        let (Some(encoder), Some(mut running)) = (&self.vision, self.encoding.take()) else {
+            return Err(Error::Range("no picture was begun".into()));
+        };
+        if running.step(&mut self.gpu, &mut self.kernels, encoder)? {
+            return encoder.vectors(&self.gpu, &running).map(Some);
+        }
+        self.encoding = Some(running);
+        Ok(None)
+    }
+
+    fn hold_picture(&mut self, first: TokenId, vectors: Vec<f32>) -> Result<()> {
+        self.model
+            .pictures
+            .as_mut()
+            .ok_or_else(|| Error::Missing("the image encoder is not loaded".into()))?
+            .hold(first, vectors)
+    }
+
+    fn release_picture(&mut self, first: TokenId) {
+        if let Some(held) = &mut self.model.pictures {
+            held.release(first);
+        }
+    }
+}
+
 impl Backend for VkBackend {
     type Error = Error;
     type Checkpoint = VkCheckpoint;
+
+    fn pictures(&mut self) -> Option<&mut dyn moe_core::Pictures<Error>> {
+        self.vision
+            .is_some()
+            .then_some(self as &mut dyn moe_core::Pictures<Error>)
+    }
 
     fn desc(&self) -> &ModelDesc {
         &self.model.desc

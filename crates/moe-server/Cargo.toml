@@ -13,13 +13,16 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 futures-core = "0.3"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+moe-image = { path = "../moe-image" }
 moe-tokenizer = { path = "../moe-tokenizer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
 tower-service = "0.3"
 
 [dev-dependencies]
+png = "0.18"
 tokio = { version = "1", features = ["io-util"] }
 
 [lints]

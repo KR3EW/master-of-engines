@@ -1,0 +1,222 @@
+
+layout(std430, set = 0, binding = 2) readonly buffer B2 { uint u[]; } IN;
+layout(std430, set = 0, binding = 4) buffer B4 { float f[]; } OUT;
+#if COOP == 1
+layout(std430, set = 0, binding = 2) readonly buffer B2h { f16vec4 h[]; } INH;
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared f16vec4 high[QN * SLAB / 4];
+#if SPLIT == 1
+shared f16vec4 low[QN * SLAB / 4];
+#endif
+#else
+// FP16: high part, low part in the upper half. F32: the bits of the weight.
+shared uint weight[QN * SLAB];
+#endif
+shared float score[QN * SLAB];
+shared float sums[QN * DP];
+shared float part[LS];
+shared float top[QN];
+shared float shrink[QN];
+shared float total[QN];
+// Unit: QN queries of a head. p1 base of the queries, p3 of the keys, p4 of the values (each
+// by head, then patch), p5 output base, p6 output stride, p11 patches, p12 units per head.
+// LS is four lanes per query.
+#define KWORDS uint(WQK)
+#define VWORDS uint(WV)
+#if HALVES == 1
+vec4 four(uint word) { return vec4(unpackHalf2x16(IN.u[word]), unpackHalf2x16(IN.u[word + 1u])); }
+#define FOUR(base, c) four((base) + (c) / 2u)
+#else
+vec4 four(uint word) { return uintBitsToFloat(uvec4(IN.u[word], IN.u[word + 1u], IN.u[word + 2u], IN.u[word + 3u])); }
+#define FOUR(base, c) four((base) + (c))
+#endif
+#if COOP == 1
+// Adds the weights `w` of the slab times the values `at` words into their row.
+#define PASS(w, at) \
+    [[unroll]] for (uint k = 0u; k < uint(SLAB); k += 16u) { \
+        CM_A a; \
+        CM_B b; \
+        coopMatLoad(a, w, (fq * 16u * uint(SLAB) + k) / 4u, uint(SLAB) / 4u, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatLoad(b, INH.h, (bv + (k0 + k) * VWORDS + (at) + d0 / 2u) / 2u + fd * 4u, VWORDS / 2u, gl_CooperativeMatrixLayoutRowMajor); \
+        acc = coopMatMulAdd(a, b, acc); \
+    }
+#else
+#if HALVES == 1
+#define HIGH(i) half_value(weight[i] & 0xffffu)
+#define LOW(i) half_value(weight[i] >> 16u)
+#else
+#define HIGH(i) uintBitsToFloat(weight[i])
+#endif
+#define PASS(W, at) \
+    for (uint k = 0u; k < keys; k++) { \
+        vec4 v = FOUR(bv + (k0 + k) * VWORDS + (at), d0 + d); \
+        s = s + vec4(W(q_ * uint(SLAB) + k)) * v; \
+    }
+#endif
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint unit = FIRST + gl_WorkGroupID.y;
+    uint h = unit / pc.p[12];
+    uint q0 = (unit % pc.p[12]) * uint(QN);
+    uint all = pc.p[11];
+    uint bq = pc.p[1] + (h * all + q0) * KWORDS;
+    uint bk = pc.p[3] + h * all * KWORDS;
+    uint bv = pc.p[4] + h * all * VWORDS;
+    uint queries = min(uint(QN), all - q0);
+    // Sums of this lane: MINE of each half of the head.
+    const uint MINE = uint(DP) / 4u;
+    float kept[2 * DP / 4];
+    for (uint j = 0u; j < 2u * MINE; j++) kept[j] = 0.0;
+    if (lane < uint(QN)) {
+        top[lane] = LOWEST;
+        total[lane] = 0.0;
+    }
+    uint q = lane % uint(QN);
+    uint quarter = lane / uint(QN) * (uint(SLAB) / 4u);
+    for (uint k0 = 0u; k0 < all; k0 += uint(SLAB)) {
+        uint keys = min(uint(SLAB), all - k0);
+        barrier();
+        // Scores of the slab.
+#if COOP == 1
+        // A fragment is 16 x 16; every subgroup of 32 lanes takes two of the sixteen. Rows
+        // past the end read rows of the next head or of the next region: the host leaves room
+        // behind the last one, and their scores are replaced below.
+        [[unroll]] for (uint f = 0u; f < 2u; f++) {
+            uint frag = gl_SubgroupID * 2u + f;
+            uint fq = frag / 4u;
+            uint fk = frag % 4u;
+            CM_C acc = CM_C(0.0);
+            [[unroll]] for (uint c = 0u; c < uint(KW); c += 16u) {
+                CM_A a;
+                CM_B b;
+                coopMatLoad(a, INH.h, (bq + fq * 16u * KWORDS) / 2u + c / 4u, uint(KW) / 4u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, INH.h, (bk + (k0 + fk * 16u) * KWORDS) / 2u + c / 4u, uint(KW) / 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            coopMatStore(acc, score, fq * 16u * uint(SLAB) + fk * 16u, uint(SLAB), gl_CooperativeMatrixLayoutRowMajor);
+        }
+#else
+        for (uint t = lane; t < uint(QN * SLAB); t += uint(LS)) {
+            uint q_ = t / uint(SLAB);
+            uint k = t % uint(SLAB);
+            PREC vec4 s = vec4(0.0);
+            if (q_ < queries && k < keys) {
+                for (uint c = 0u; c < uint(KW); c += 4u) {
+                    vec4 a = FOUR(bq + q_ * KWORDS, c);
+                    vec4 b = FOUR(bk + (k0 + k) * KWORDS, c);
+                    s = s + a * b;
+                }
+            }
+            PREC float dot_ = (s.x + s.y) + (s.z + s.w);
+            score[t] = dot_;
+        }
+#endif
+        barrier();
+        // Largest score per query.
+        float peak = LOWEST;
+        for (uint i = 0u; i < uint(SLAB) / 4u; i++) {
+            if (quarter + i < keys) peak = max(peak, score[q * uint(SLAB) + quarter + i]);
+        }
+        part[lane] = peak;
+        barrier();
+        if (lane < uint(QN)) {
+            float before = top[lane];
+            float now = max(max(before, max(part[lane], part[lane + uint(QN)])), max(part[lane + 2u * uint(QN)], part[lane + 3u * uint(QN)]));
+            PREC float d = (before - now) * INV;
+            shrink[lane] = det_exp(d);
+            top[lane] = now;
+        }
+        barrier();
+        PREC float sum = 0.0;
+        for (uint i = 0u; i < uint(SLAB) / 4u; i += 4u) {
+            vec4 wh = vec4(0.0);
+            vec4 wl = vec4(0.0);
+            for (uint j = 0u; j < 4u; j++) {
+                uint k = quarter + i + j;
+                float s = k < keys ? score[q * uint(SLAB) + k] : LOWEST;
+                PREC float d = (s - top[q]) * INV;
+                float a = det_exp(d);
+#if HALVES == 1
+                uint bits = half_bits(a);
+#if SPLIT == 1
+                bits |= low_bits(a) << 16u;
+#endif
+                wh[j] = half_value(bits & 0xffffu);
+                wl[j] = half_value(bits >> 16u);
+                PREC float whole = wh[j] + wl[j];
+                sum = sum + whole;
+#if COOP == 0
+                weight[q * uint(SLAB) + k] = bits;
+#endif
+#else
+                sum = sum + a;
+                weight[q * uint(SLAB) + k] = floatBitsToUint(a);
+#endif
+            }
+#if COOP == 1
+            high[(q * uint(SLAB) + quarter + i) / 4u] = f16vec4(wh);
+#if SPLIT == 1
+            low[(q * uint(SLAB) + quarter + i) / 4u] = f16vec4(wl);
+#endif
+#endif
+        }
+        part[lane] = sum;
+        barrier();
+        if (lane < uint(QN)) {
+            PREC float new_ = (part[lane] + part[lane + uint(QN)]) + (part[lane + 2u * uint(QN)] + part[lane + 3u * uint(QN)]);
+            PREC float t = total[lane] * shrink[lane] + new_;
+            total[lane] = t;
+        }
+        // Weights times values, one half of the head after the other.
+        for (uint side = 0u; side < 2u; side++) {
+            uint d0 = side * uint(DP);
+            if (side == 1u) barrier();
+#if COOP == 1
+            const uint FD = uint(DP) / 16u;
+            const uint EACH = max(4u * FD / 8u, 1u);
+            [[unroll]] for (uint f = 0u; f < EACH; f++) {
+                uint frag = gl_SubgroupID * EACH + f;
+                if (frag >= 4u * FD) break;
+                uint fq = frag / FD;
+                uint fd = frag % FD;
+                CM_C acc = CM_C(0.0);
+                PASS(high, 0u)
+#if SPLIT == 1
+                PASS(low, 0u)
+                PASS(high, uint(DH) / 2u)
+#endif
+                coopMatStore(acc, sums, fq * 16u * uint(DP) + fd * 16u, uint(DP), gl_CooperativeMatrixLayoutRowMajor);
+            }
+#else
+            for (uint t = lane; t < uint(QN * DP) / 4u; t += uint(LS)) {
+                uint q_ = 4u * t / uint(DP);
+                uint d = 4u * t % uint(DP);
+                PREC vec4 s = vec4(0.0);
+                PASS(HIGH, 0u)
+#if SPLIT == 1
+                PASS(LOW, 0u)
+                PASS(HIGH, uint(DH) / 2u)
+#endif
+                for (uint i = 0u; i < 4u; i++) sums[4u * t + i] = s[i];
+            }
+#endif
+            barrier();
+            for (uint j = 0u; j < MINE; j++) {
+                uint t = lane + j * uint(LS);
+                PREC float o = kept[side * MINE + j] * shrink[t / uint(DP)] + sums[t];
+                kept[side * MINE + j] = o;
+            }
+        }
+    }
+    barrier();
+    for (uint j = 0u; j < 2u * MINE; j++) {
+        uint t = lane + (j % MINE) * uint(LS);
+        uint q_ = t / uint(DP);
+        uint d = t % uint(DP) + (j / MINE) * uint(DP);
+        if (q_ >= queries) continue;
+        PREC float o = kept[j] * det_recip(total[q_]);
+        OUT.f[pc.p[5] + (q0 + q_) * pc.p[6] + h * uint(DH) + d] = o;
+    }
+}

@@ -663,6 +663,8 @@ pub struct Prefill {
     routeb: BufferId,
     stats: BufferId,
     capture: Option<BufferId>,
+    /// Vectors of the places in pictures among the rows of a chunk.
+    pictures: Option<BufferId>,
     params: BufferId,
     tokens_base: u32,
     snap_base: u32,
@@ -1149,6 +1151,8 @@ impl Prefill {
             } else {
                 None
             };
+            let pictures = crate::pictures::buffer(gpu, model.pictures.as_ref(), rows)?;
+            made.extend(pictures);
             let capture = if opts.capture_streams {
                 let words = u64::from(regions.streams.1) * r * captures.len() as u64;
                 Some(make(gpu, &mut made, words.max(4) * 4)?)
@@ -1174,6 +1178,7 @@ impl Prefill {
                 routeb,
                 stats,
                 capture,
+                pictures,
                 params,
                 tokens_base,
                 snap_base,
@@ -1330,6 +1335,7 @@ impl Prefill {
         ]
         .into_iter()
         .chain(self.capture)
+        .chain(self.pictures)
         .chain(self.f16_scratch)
         .chain(self.f16_xscratch.map(|x| x.0))
         .chain(self.f16_lists)
@@ -2140,7 +2146,13 @@ impl Prefill {
         {
             return Err(region_err("snapshot row or slot out of range"));
         }
-        gpu.write_u32(self.params, u64::from(self.tokens_base), tokens)?;
+        match (self.pictures, &model.pictures) {
+            (Some(buffer), Some(held)) => {
+                let tokens = held.upload(gpu, buffer, tokens)?;
+                gpu.write_u32(self.params, u64::from(self.tokens_base), &tokens)?;
+            }
+            _ => gpu.write_u32(self.params, u64::from(self.tokens_base), tokens)?,
+        }
         let mut table = vec![state.snapshots.len() as u32];
         for (n, slot) in state.snapshots {
             table.push(*n);
@@ -2915,8 +2927,12 @@ impl Prefill {
                             "the embedding table must lie in one arena buffer",
                         ));
                     };
-                    let pipe =
-                        crate::trunk::pipeline(gpu, kernels, &TrunkKey::Embed { d, streams: ns })?;
+                    let key = TrunkKey::Embed {
+                        d,
+                        streams: ns,
+                        pictures: self.pictures.is_some(),
+                    };
+                    let pipe = crate::trunk::pipeline(gpu, kernels, &key)?;
                     let mut pc = [0u32; PC_WORDS];
                     pc[1] = r.streams.0;
                     pc[2] = r.streams.1;
@@ -2932,7 +2948,7 @@ impl Prefill {
                                 work_,
                                 work_,
                                 self.params,
-                                self.params,
+                                self.pictures.unwrap_or(self.params),
                             ],
                             pc,
                             1,
@@ -4511,6 +4527,7 @@ impl Prefill {
             &PfKey::MtpVec {
                 dim: d,
                 eps_bits: desc.norm_eps.to_bits(),
+                pictures: self.pictures.is_some(),
             },
         )?;
         let pair = r.proj.0;
@@ -4530,7 +4547,7 @@ impl Prefill {
             self.params,
             cx.arena.buffer(seg.chunk),
             self.params,
-            self.params,
+            self.pictures.unwrap_or(self.params),
         ];
         let row_s = o.cost.bytes(f64::from(4 * d) * 4.0);
         pieces.push(units_piece(

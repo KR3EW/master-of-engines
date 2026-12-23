@@ -53,8 +53,8 @@ pub use decode::StreamDecoder;
 pub use error::{Error, Result};
 pub use parser::{OutputEvent, OutputParser, ParsedOutput, ParsedToolCall};
 pub use prompt::{
-    ChatRequest, ContentPart, ControlTokens, EncodedPrompt, Message, PromptFormat, ReasoningEffort,
-    ResponseFormat, Tool, ToolCall,
+    ChatRequest, ContentPart, ControlTokens, EncodedPrompt, ImageTokens, Message, PromptFormat,
+    ReasoningEffort, ResponseFormat, Tool, ToolCall,
 };
 pub use tekken::{
     ImageConfig, ModelSettingsSpec, ReasoningEffortSpec, SpecialToken, SpecialTokenPolicy, Tekken,

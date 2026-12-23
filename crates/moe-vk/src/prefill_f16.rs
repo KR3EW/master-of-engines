@@ -1193,7 +1193,7 @@ pub mod attn;
 #[path = "prefill_f16_check.rs"]
 pub mod check;
 #[path = "prefill_f16_det.rs"]
-mod det;
+pub(crate) mod det;
 #[path = "prefill_direct_x.rs"]
 pub mod direct_x;
 #[path = "prefill_pdense.rs"]

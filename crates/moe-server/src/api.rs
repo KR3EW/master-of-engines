@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use moe_tokenizer::{
-    ChatRequest, ContentPart, Message, ReasoningEffort, ResponseFormat, Tool, ToolCall,
+    ChatRequest, ContentPart, ImageTokens, Message, ReasoningEffort, ResponseFormat, Tool, ToolCall,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,6 +14,7 @@ use serde_json::value::RawValue;
 
 use crate::config::Defaults;
 use crate::engine::{Capabilities, Grammar};
+use crate::pictures::{self, PictureFile};
 
 /// An error in the OpenAI format with its HTTP status.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +136,7 @@ pub const IGNORED: &[&str] = &[
     "messages[].annotations",
     "messages[].audio",
     "messages[].reasoning_details",
+    "messages[].content[].detail",
 ];
 
 /// Request fields that are accepted only with the value that changes
@@ -155,6 +157,9 @@ pub const NEUTRAL_ONLY: &[&str] = &[
 pub struct ChatParams {
     /// The conversation for the tokenizer.
     pub chat: ChatRequest,
+    /// The files of the pictures in `chat`, in its order; their places there are not known
+    /// yet.
+    pub pictures: Vec<PictureFile>,
     /// `stream`
     pub stream: bool,
     /// `stream_options.include_usage`
@@ -393,8 +398,9 @@ impl RawBody {
             .value("messages")?
             .ok_or_else(|| ApiError::invalid("messages", "the field is required"))?;
         let mut adjusted = Vec::new();
+        let mut files = context.capabilities.pictures.map(|_| Vec::new());
         let mut chat = ChatRequest {
-            messages: parse_messages(&messages, &mut ignored, &mut adjusted)?,
+            messages: parse_messages(&messages, &mut ignored, &mut adjusted, &mut files)?,
             ..ChatRequest::default()
         };
 
@@ -760,6 +766,7 @@ impl RawBody {
 
         Ok(ChatParams {
             chat,
+            pictures: files.unwrap_or_default(),
             stream,
             include_usage,
             return_progress: self.flag("return_progress")?,
@@ -959,10 +966,14 @@ struct RawJsonSchema {
     strict: Option<bool>,
 }
 
-/// Text of a `content` field that may be a string, `null` or a list of text
-/// parts. `images` says whether image parts become [`ContentPart::Image`]
-/// (and are then rejected by name) or are an error right away.
-fn parse_content(param: &str, value: Option<&Value>) -> Result<Vec<ContentPart>, ApiError> {
+/// The parts of a `content` field that may be a string, `null` or a list of parts. The files of
+/// pictures go to `files`; `None`: the engine takes no pictures.
+fn parse_content(
+    param: &str,
+    value: Option<&Value>,
+    ignored: &mut Vec<String>,
+    files: &mut Option<Vec<PictureFile>>,
+) -> Result<Vec<ContentPart>, ApiError> {
     let mut parts = Vec::new();
     match value {
         None | Some(Value::Null) => {}
@@ -988,12 +999,15 @@ fn parse_content(param: &str, value: Option<&Value>) -> Result<Vec<ContentPart>,
                             return Err(ApiError::unsupported(format!("{param}.{key}"), ""));
                         }
                     }
-                    "image_url" | "input_image" | "image" => {
-                        return Err(ApiError::unsupported(
-                            param,
-                            "Image input is not supported yet.",
-                        )
-                        .with_code("unsupported_content"));
+                    "image_url" | "input_image" => {
+                        let file = pictures::from_part(&param, object, files.is_some(), ignored)?;
+                        files.get_or_insert_default().push(file);
+                        // Its size is known once the file is decoded.
+                        parts.push(ContentPart::Image(ImageTokens {
+                            first: None,
+                            cols: 0,
+                            rows: 0,
+                        }));
                     }
                     other => {
                         return Err(ApiError::unsupported(
@@ -1030,6 +1044,7 @@ fn parse_messages(
     value: &Value,
     ignored: &mut Vec<String>,
     adjusted: &mut Vec<String>,
+    files: &mut Option<Vec<PictureFile>>,
 ) -> Result<Vec<Message>, ApiError> {
     let items = value
         .as_array()
@@ -1077,7 +1092,15 @@ fn parse_messages(
             }
         }
         let content_param = format!("{at}.content");
-        let content = parse_content(&content_param, object.get("content"))?;
+        let content = parse_content(&content_param, object.get("content"), ignored, files)?;
+        let has_picture = content.iter().any(|p| matches!(p, ContentPart::Image(_)));
+        if has_picture && !matches!(role, "user" | "tool") {
+            return Err(ApiError::unsupported(
+                content_param,
+                "Pictures can only stand in user and tool messages.",
+            )
+            .with_code("unsupported_content"));
+        }
         let message = match role {
             "system" | "developer" => Message::System {
                 content: joined_text(content),
@@ -1087,7 +1110,7 @@ fn parse_messages(
                 let id = object.get("tool_call_id").unwrap_or(&Value::Null);
                 Message::Tool {
                     tool_call_id: as_str(&format!("{at}.tool_call_id"), id)?.to_owned(),
-                    content: joined_text(content),
+                    content,
                 }
             }
             _ => {

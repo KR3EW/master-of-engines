@@ -269,9 +269,9 @@ A client marks such a request itself, with one more field in the body:
 ## Messages
 
 - Roles: `system`, `developer` (treated as `system`), `user`, `assistant`, `tool`.
-- `content`: a string, `null`, or a list of `{"type": "text", "text": …}` parts.
-- **Images and other part types are rejected** (400 `unsupported_content`, `error.param` names the
-  part, for example `messages[3].content[1]`).
+- `content`: a string, `null`, or a list of `{"type": "text", "text": …}` parts, with `--vision`
+  also pictures ([Pictures](#pictures)). Other part types are rejected (400 `unsupported_content`,
+  `error.param` names the part, for example `messages[3].content[1]`).
 - Assistant messages may carry `tool_calls` (OpenAI shape; `arguments` is JSON text),
   `reasoning_content` or `reasoning` (earlier reasoning; it is written back into the prompt as a
   closed reasoning block, so the prompt matches what the model generated and the cache can be
@@ -285,6 +285,42 @@ A client marks such a request itself, with one more field in the body:
 - What the prompt format itself refuses (a tool result without a call, an assistant message at the
   end without `prefix`, …) comes back as 400 `invalid_conversation` with the reason.
 - A prompt that fills the whole context is refused with 400 `context_length_exceeded`.
+
+## Pictures
+
+Off by default: without `--vision` a request with a picture gets 400 `unsupported_content` with a
+message that names the option, and the image encoder takes no memory. With it, `moe serve` loads
+the encoder from the checkpoint of the model, which takes about 4 GB more.
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "What does this receipt add up to?"},
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,…"}}
+]}
+```
+
+- **As a data URL only.** The server never fetches an address from a request: it could be made to
+  reach into the network it stands in.
+- PNG, JPEG and WebP without animation, up to 20 MiB and 40 million pixels per file. The first
+  bytes decide what a file is, not the type in the URL. All pictures of a request together may take
+  512 MiB after scaling, about 50 of 1024 x 768. With `--vision` the limit of the request body is
+  64 MiB unless `MOE_MAX_BODY_BYTES` is set.
+- In `user` and `tool` messages. `detail` is accepted and ignored: a picture is always read in full,
+  scaled down only if a side is longer than 1540 pixels.
+- A picture takes one token per 28 x 28 pixels, one more per row: 1064 tokens for 1024 x 768.
+- **Photos are turned upright** by the orientation mark phones write (Exif). The vendor's
+  preprocessing ignores that mark and shows the model such a photo lying on its side. Files without
+  the mark, or marked upright, give the same pixels as there. Nothing else is read from the
+  metadata, and nothing of it is logged. In a PNG the mark counts if it stands before the pixels.
+- **A picture is computed once.** The next turn finds it in the held conversation. If the place
+  before it has changed, for example after a client shortened the chat, the text is read again but
+  the picture is not computed again while its result is kept (512 MiB for all). `/v1/moe/stats`
+  counts under `engine.pictures`.
+- Pictures are compared by the SHA-256 of their pixels and size. Two users whose prompts differ
+  only in the picture never share anything from the picture on.
+- A conversation with a picture is never written to disk (`--disk-dir`).
+- `--vision exact` computes the encoder as close to 32-bit arithmetic as the device can,
+  `--vision fast` splits numbers only in the first ten layers. `--vision` alone means `exact`.
 
 ## Answers
 

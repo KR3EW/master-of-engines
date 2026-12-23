@@ -5,8 +5,9 @@ mod common;
 
 use common::{MERGES, PATTERN, Rng, SPECIALS, byte_id, fixture, merge_id, synthetic_tekken};
 use moe_tokenizer::{
-    ChatRequest, ContentPart, Error, Message, OutputEvent, ParsedToolCall, PromptFormat,
-    ReasoningEffort, ResponseFormat, SpecialTokenPolicy, StreamDecoder, Tekken, Tool, ToolCall,
+    ChatRequest, ContentPart, Error, ImageTokens, Message, OutputEvent, ParsedToolCall,
+    PromptFormat, ReasoningEffort, ResponseFormat, SpecialTokenPolicy, StreamDecoder, Tekken, Tool,
+    ToolCall,
 };
 use serde_json::{Value, json};
 
@@ -906,16 +907,26 @@ fn invalid_requests_are_rejected() {
         ..Default::default()
     });
 
-    let image = with(vec![Message::User {
-        content: vec![
-            ContentPart::Text("Was ist das?".to_owned()),
-            ContentPart::Image,
-        ],
-    }]);
-    assert!(matches!(
-        format.encode_chat(&image),
-        Err(Error::Unsupported(_))
-    ));
+    let image = |first, cols, rows| ContentPart::Image(ImageTokens { first, cols, rows });
+    for (first, cols, rows) in [
+        (None, 0, 3),
+        (None, 3, 0),
+        (None, u32::MAX, 2),
+        (Some(u32::MAX - 4), 3, 2),
+    ] {
+        reject(with(vec![Message::User {
+            content: vec![image(first, cols, rows)],
+        }]));
+    }
+    reject(with(vec![
+        Message::user("U"),
+        Message::Assistant {
+            content: vec![image(None, 1, 1)],
+            tool_calls: Vec::new(),
+            prefix: false,
+        },
+        Message::user("U"),
+    ]));
 }
 
 #[test]

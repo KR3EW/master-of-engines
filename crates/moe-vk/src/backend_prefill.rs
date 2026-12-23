@@ -594,9 +594,8 @@ impl VkBackend {
                 "the prefill path reads and writes F32 stores only".into(),
             ));
         }
-        let vocab = self.model.desc.vocab;
         let tokens = &request.tokens;
-        if tokens.is_empty() || tokens.iter().any(|t| *t as usize >= vocab) {
+        if tokens.is_empty() || !tokens.iter().all(|t| self.takes(*t)) {
             return Err(Error::Range(
                 "prefill: tokens empty or outside the vocabulary".into(),
             ));

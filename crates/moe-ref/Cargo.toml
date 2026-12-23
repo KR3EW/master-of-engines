@@ -16,6 +16,7 @@ moe-sample = { path = "../moe-sample" }
 rayon = "1"
 
 [dev-dependencies]
+moe-image = { path = "../moe-image" }
 serde_json = "1"
 
 [lints]

@@ -383,6 +383,9 @@ pub struct DeviceModel {
     pub memory: MemoryPlan,
     /// Layout of the expert records ([`LoadOptions::expert_layout`]).
     pub expert_layout: moe_twin::variant2::Layout,
+    /// Vectors of pictures that stand for rows of the embedding table; `None`: the model takes
+    /// no pictures, and the kernels know nothing of them.
+    pub pictures: Option<crate::pictures::Held>,
 }
 
 fn floats(view: &WeightView<'_>) -> Result<Vec<f32>> {
@@ -1860,6 +1863,7 @@ impl DeviceModel {
             report,
             memory,
             expert_layout: opts.expert_layout,
+            pictures: None,
         })
     }
 

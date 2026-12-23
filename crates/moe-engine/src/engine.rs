@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use moe_core::Backend;
+use moe_core::{Backend, PictureDigest, PictureIds, PictureShape, TokenId};
 use moe_sample::SamplerParams;
 
 use crate::stats::EngineStats;
@@ -96,6 +96,9 @@ pub struct Engine {
     prefill_chunk: usize,
     vocab: usize,
     recommended: Option<(SamplerParams, String)>,
+    /// How pictures are cut into tokens; `None`: the backend takes none.
+    picture_shape: Option<PictureShape>,
+    picture_ids: Mutex<PictureIds>,
     tx: mpsc::Sender<Command>,
     queued: Arc<AtomicUsize>,
     stats: Arc<Mutex<EngineStats>>,
@@ -130,7 +133,7 @@ impl Engine {
     /// # Errors
     /// If the thread cannot be started.
     pub fn start_with_clock<B>(
-        backend: B,
+        mut backend: B,
         config: EngineConfig,
         clock: moe_draft::SharedClock,
     ) -> std::io::Result<Engine>
@@ -138,6 +141,10 @@ impl Engine {
         B: Backend + Send + 'static,
     {
         let vocab = backend.desc().vocab;
+        let picture_shape = match backend.pictures() {
+            Some(encoder) if config.pictures => Some(encoder.shape()),
+            _ => None,
+        };
         let prefill_chunk = worker::effective_prefill_chunk(&config, &backend);
         let recommended = match &config.recommended_sampling {
             Some(params) => Some((params.clone(), "engine configuration".to_owned())),
@@ -173,6 +180,8 @@ impl Engine {
             prefill_chunk,
             vocab,
             recommended,
+            picture_shape,
+            picture_ids: Mutex::default(),
             tx,
             queued,
             stats,
@@ -199,6 +208,20 @@ impl Engine {
     /// Vocabulary size of the model.
     pub fn vocab_size(&self) -> usize {
         self.vocab
+    }
+
+    /// How pictures are cut into tokens; `None`: the backend takes none.
+    pub fn picture_shape(&self) -> Option<PictureShape> {
+        self.picture_shape
+    }
+
+    /// The number of the first place of a picture, by the digest of its preprocessed pixels:
+    /// the same for the same picture, never the same for two. `None` if the backend takes no
+    /// pictures or the numbers are used up.
+    pub fn picture_numbers(&self, digest: PictureDigest, places: u32) -> Option<TokenId> {
+        self.picture_shape?;
+        let mut ids = self.picture_ids.lock().unwrap_or_else(|e| e.into_inner());
+        ids.of(digest, places).map(|numbers| numbers.start)
     }
 
     /// The sampler settings recommended for the model: those of the configuration, or the
@@ -245,7 +268,15 @@ impl Engine {
         if request.prompt.is_empty() {
             return Err(SubmitError::Invalid("the prompt is empty".to_owned()));
         }
-        if let Some(&token) = request.prompt.iter().find(|&&t| t as usize >= self.vocab) {
+        if !request.pictures.is_empty() && self.picture_shape.is_none() {
+            return Err(SubmitError::Invalid(
+                "this engine takes no pictures".to_owned(),
+            ));
+        }
+        let known = |t: TokenId| {
+            (t as usize) < self.vocab || request.pictures.iter().any(|p| p.numbers().contains(&t))
+        };
+        if let Some(&token) = request.prompt.iter().find(|&&t| !known(t)) {
             return Err(SubmitError::Invalid(format!(
                 "token {token} is outside the vocabulary of {}",
                 self.vocab
@@ -281,7 +312,11 @@ impl Engine {
         self.queued.fetch_add(1, Ordering::Relaxed);
         if self
             .tx
-            .send(Command::Generate(request, sink, std::time::Instant::now()))
+            .send(Command::Generate(
+                Box::new(request),
+                sink,
+                std::time::Instant::now(),
+            ))
             .is_err()
         {
             self.queued.fetch_sub(1, Ordering::Relaxed);

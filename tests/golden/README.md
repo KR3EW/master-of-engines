@@ -89,6 +89,23 @@ they come from a harness around the reference implementation's modules):
 the tokens in those parts with the state carried over must reproduce the same
 golden values as one pass.
 
+### Pictures (`vision/`)
+
+Values of the image branch on both checkpoints. The input is always the picture
+of `moe_image::testing::picture`, computed in whole numbers; sizes in the names
+are those of the picture before it is resized.
+
+| Name | Shape | Meaning |
+|---|---|---|
+| `grid` | [n, 4] | width and height of a picture, image tokens per row, rows |
+| `pixels.<size>.row`, `.col` | [3, width], [3, height] | middle row and column after resizing and normalisation, from the vendor's preprocessing library |
+| `pixels.<size>.mean` | (3) | mean per channel |
+| `prompts.json` | | conversations with the pictures `A` (56 x 28) and `B` (30 x 57) and their tokens, from the same library |
+| `<checkpoint>.84x56.<stage>` | [patches or tokens, width] | every stage of the encoder for a small picture; `out` are the input vectors of the text model |
+| `<checkpoint>.<size>.out` | [rows, d] | vectors of the image tokens listed in `<checkpoint>.<size>.rows` |
+| `<checkpoint>.two.out` | [tokens, d] | the pictures 84 x 56 and 30 x 57, each computed alone |
+| `<checkpoint>.prompt.*` | | a prompt with these two pictures: tokens, final hidden states, output of the MTP block |
+
 ### Checking an implementation
 
 `crates/moe-ref/tests/golden.rs` shows how every quantity is compared and with
