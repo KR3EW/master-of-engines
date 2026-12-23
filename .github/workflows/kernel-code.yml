@@ -1,0 +1,143 @@
+# Machine code of the kernels for the Radeon 8060S, without the device.
+#
+# RADV compiles for a graphics chip that is not there: drm-shim, a part of Mesa for its own CI,
+# answers the questions of the driver and runs nothing. The job takes the finished modules of two
+# releases, has the driver translate them and keeps the machine code and its statistics.
+# It tells what a kernel consists of, not how long it takes.
+#
+# It runs on its own branch only.
+name: kernel-code
+
+on:
+  push:
+    branches:
+      - pre/isa-probe
+
+permissions: {}
+
+concurrency:
+  group: kernel-code
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MESA: "26.3.2"
+  MESA_SHA256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+
+jobs:
+  machine-code:
+    name: machine code
+    runs-on: ubuntu-latest
+    # The distribution of the measured driver: the same compiler and disassembler libraries.
+    container: registry.fedoraproject.org/fedora:44@sha256:b8670ec4ae7a81d1494fc7e40e1aa8a4fc6b26646441ec48a162857456b90d86
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Install the tools
+        run: |
+          dnf -y -q install --setopt=install_weak_deps=False \
+            git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang \
+            python3-mako python3-packaging python3-pyyaml python3-ply llvm-devel \
+            vulkan-headers vulkan-loader-devel spirv-tools-devel \
+            libdrm-devel elfutils-libelf-devel expat-devel zlib-devel libzstd-devel systemd-devel
+          rpm -q gcc llvm-libs libdrm vulkan-loader
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the driver
+        id: driver
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/mesa
+          key: mesa-shim-${{ env.MESA }}-${{ hashFiles('.github/kernel-code/*.patch') }}
+
+      - name: Build RADV and the device that does nothing
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          patches="$PWD/.github/kernel-code"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -sSfLO --retry 3 "https://archive.mesa3d.org/mesa-$MESA.tar.xz"
+          echo "$MESA_SHA256  mesa-$MESA.tar.xz" | sha256sum --check
+          tar -xf "mesa-$MESA.tar.xz"
+          cd "mesa-$MESA"
+          for p in "$patches"/*.patch; do patch -p1 < "$p"; done
+          meson setup build --prefix=/opt/mesa --libdir=lib --buildtype=release \
+            -Dvulkan-drivers=amd -Dgallium-drivers= -Dtools=drm-shim -Dplatforms= \
+            -Dllvm=enabled -Dshared-llvm=enabled -Dopengl=false -Dglx=disabled -Degl=disabled \
+            -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dvideo-codecs= -Dvalgrind=disabled
+          ninja -C build install > build.log 2>&1 || { tail -n 80 build.log; exit 1; }
+          find /opt/mesa -name '*.so' -o -name '*icd*.json'
+
+      # The archives attached to two releases. The older one also has the kernels of the searches
+      # that ran on the device, whose machine code can be compared.
+      - name: Fetch the modules of two releases
+        env:
+          RELEASES: https://github.com/KR3EW/master-of-engines/releases/download
+        run: |
+          mkdir -p "$RUNNER_TEMP/v0.2.0" "$RUNNER_TEMP/v0.1.0"
+          cd "$RUNNER_TEMP"
+          fetch() {
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$1.tar.xz" "$RELEASES/$1/$2"
+            echo "$3  $1.tar.xz" | sha256sum --check
+            tar -xf "$1.tar.xz" -C "$1" --strip-components=1 --no-same-owner
+          }
+          fetch v0.2.0 moe-kernel-cache-radeon-8060s-ab0ccb85a273.tar.xz ea27719b0b15b28c22341b55b71f343b3030f729c1d78f5d5a5df1f64118c708
+          fetch v0.1.0 moe-kernel-cache-radeon-8060s-ee2d9f2db502.tar.xz f9fb433af722045c59bab3167e1548dbaf6e855d3ccd9041df7a459c7d48e6f6
+          find v0.2.0 -name '*.spv' | wc -l
+          find v0.1.0 -name '*.spv' | wc -l
+
+      - name: Translate every module
+        run: |
+          cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_code" .github/kernel-code/kernel_code.c -lvulkan
+          cd "$RUNNER_TEMP"
+          shim="$(find /opt/mesa -name 'libamdgpu_noop_drm_shim.so')"
+          icd="$(find /opt/mesa -name 'radeon_icd*.json')"
+          translate() { # release, subgroup size
+            local out="result/$1/$2" part
+            mkdir -p "$out"
+            find "$PWD/$1" -name '*.spv' | sort | sed "s/\$/ $2/" > "$1-$2.list"
+            split -n "r/$(nproc)" "$1-$2.list" "$1-$2.part."
+            for part in "$1-$2".part.*; do
+              env AMDGPU_GPU_ID=strix_halo LD_PRELOAD="$shim" VK_DRIVER_FILES="$icd" \
+                MESA_SHADER_CACHE_DISABLE=true ./kernel_code "$out" < "$part" > "$part.jsonl" 2> "$part.err" &
+            done
+            local failed=0 job
+            for job in $(jobs -p); do wait "$job" || failed=1; done
+            cat "$1-$2".part.*.jsonl > "$out/statistics.jsonl"
+            cat "$1-$2".part.*.err > "$out/messages.txt"
+            sort "$out/messages.txt" | uniq -c | sort -rn | head -n 12
+            echo "$1, subgroups of $2: $(wc -l < "$out/statistics.jsonl") of $(wc -l < "$1-$2.list") modules, failed: $failed"
+          }
+          for size in 32 64; do
+            translate v0.2.0 "$size"
+            translate v0.1.0 "$size"
+          done
+          grep -q 'device .*STRIX_HALO.*Mesa 26.3.2' result/v0.2.0/64/messages.txt
+
+      - name: Count
+        run: |
+          python3 .github/kernel-code/kernel_code.py count "$RUNNER_TEMP/result/v0.2.0" "$RUNNER_TEMP/v0.2.0/sources" --out "$RUNNER_TEMP/result/table"
+          head -n 3 "$RUNNER_TEMP/result/table/kernels.csv"
+
+      - name: Pack
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p result
+          tar -cJf "$GITHUB_WORKSPACE/result.tar.xz" result
+          ls -l "$GITHUB_WORKSPACE/result.tar.xz"
+
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-code
+          path: result.tar.xz
+          retention-days: 14

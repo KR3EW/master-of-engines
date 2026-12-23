@@ -15,6 +15,7 @@ on:
     branches:
       - main
       - "pre/**"
+      - "!pre/isa-probe" # only kernel-code.yml runs there
   pull_request:
   schedule:
     # Mondays 04:23 UTC: catches new advisories without a push. The Rust toolchain is
