@@ -31,6 +31,7 @@ use moe_core::weights::{
 use moe_format::readahead::{Gate, read_ahead};
 use moe_format::{MistralCheckpoint, WeightFormat as Stored, WeightView};
 
+use self::expert_load::{ExpertPacker, as_bytes};
 use crate::arena::{Arena, ArenaPlan, UploadMode};
 use crate::attn::{AttnPlacement, AttnShape, MatRef, matrix_from_view};
 use crate::device::Gpu;
@@ -43,6 +44,9 @@ use crate::moe_block::{MoeMatrices, MoeParams, MoeShape};
 use crate::pack::{PackedMatrix, ScaleData};
 use crate::trunk::MatrixRef;
 use crate::trunk_run::TrunkPlans;
+
+#[path = "expert_load.rs"]
+mod expert_load;
 
 /// Classes of dense tensors that can get their own storage format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -315,7 +319,10 @@ pub struct LoadReport {
     /// Whole load in seconds.
     pub seconds: f64,
     /// Seconds spent reordering experts (wall clock, all threads).
+    /// The next batch is written while the last one is uploaded, so this overlaps the upload.
     pub expert_reorder_seconds: f64,
+    /// Seconds the upload waited for the next experts, their reading included.
+    pub expert_wait_seconds: f64,
     /// Seconds the load waited for the readers of the weight files
     /// ([`moe_format::readahead`]); not part of the reordering.
     pub read_wait_seconds: f64,
@@ -1076,64 +1083,6 @@ fn moe_params(w: &MoeWeights<'_>, shortcut: Option<Vec<f32>>, c: &ConnParams) ->
     })
 }
 
-/// Reorders experts `first..first + n` of one sublayer on `threads` threads
-/// into records.
-fn expert_records(
-    w: &MoeWeights<'_>,
-    shape: ExpertShape,
-    threads: usize,
-    first: usize,
-    n: usize,
-    layout: moe_twin::variant2::Layout,
-) -> Result<Vec<u32>> {
-    let words = shape.record_words() as usize;
-    let mut out = vec![0u32; n * words];
-    // The permutation into the layout, once for all records.
-    let map = (layout != moe_twin::variant2::Layout::STD).then(|| layout_map(shape, layout));
-    let map = map.as_deref();
-    let per = n.div_ceil(threads.max(1)).max(1);
-    let result: Result<()> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (chunk_index, chunk) in out.chunks_mut(per * words).enumerate() {
-            let start = first + chunk_index * per;
-            handles.push(scope.spawn(move || -> Result<()> {
-                for (i, rec) in chunk.chunks_mut(words).enumerate() {
-                    let e = start + i;
-                    let (w1, w2) = (&w.expert_w1[e], &w.expert_w2[e]);
-                    let s1 = w1
-                        .scales()
-                        .ok_or_else(|| Error::Range(format!("`{}`: no scales", w1.name())))?;
-                    let s2 = w2
-                        .scales()
-                        .ok_or_else(|| Error::Range(format!("`{}`: no scales", w2.name())))?;
-                    moe_twin::expert::record_from_shipped(
-                        shape,
-                        w1.raw(),
-                        s1.raw(),
-                        w2.raw(),
-                        s2.raw(),
-                        rec,
-                    )?;
-                    if let Some(map) = map {
-                        let std = rec.to_vec();
-                        for (from, to) in map.iter().enumerate() {
-                            rec[*to as usize] = std[from];
-                        }
-                    }
-                }
-                Ok(())
-            }));
-        }
-        for h in handles {
-            h.join()
-                .map_err(|_| Error::Check("expert reordering thread panicked".into()))??;
-        }
-        Ok(())
-    });
-    result?;
-    Ok(out)
-}
-
 /// Where every word of a standard expert record goes in `layout`: the
 /// permutation `std word -> layout word` ([`moe_twin::variant2`]).
 fn layout_map(shape: ExpertShape, layout: moe_twin::variant2::Layout) -> Vec<u32> {
@@ -1519,18 +1468,15 @@ fn upload_words(
     words: &[u32],
     row_words: usize,
     mode: UploadMode,
-    buf: &mut Vec<u8>,
 ) -> Result<()> {
     let rows_per = ((PIECE_BYTES as usize / 4) / row_words.max(1)).max(1);
     for (i, piece) in words.chunks(rows_per * row_words).enumerate() {
-        buf.clear();
-        buf.extend(piece.iter().flat_map(|w| w.to_le_bytes()));
         arena.upload_units(
             gpu,
             kernels,
             placement,
             first_unit + (i * rows_per) as u64,
-            buf,
+            &as_bytes(piece),
             mode,
         )?;
     }
@@ -1545,10 +1491,7 @@ fn run_job(
     kernels: &mut Kernels,
     job: &Job<'_>,
     mode: UploadMode,
-    threads: usize,
-    shape: ExpertShape,
-    layout: moe_twin::variant2::Layout,
-    buf: &mut Vec<u8>,
+    experts: &ExpertPacker,
     report: &mut LoadReport,
     cache: Option<&moe_pack::PackCache>,
     gate: &Gate<'_>,
@@ -1610,7 +1553,6 @@ fn run_job(
                             &m.words,
                             row_words,
                             mode,
-                            buf,
                         )?;
                         r += n;
                     }
@@ -1636,7 +1578,7 @@ fn run_job(
                         )));
                     }
                     upload_words(
-                        arena, gpu, kernels, *placement, first, &m.words, row_words, mode, buf,
+                        arena, gpu, kernels, *placement, first, &m.words, row_words, mode,
                     )?;
                 }
                 report.dense_bytes += (rows * row_bytes) as u64;
@@ -1644,22 +1586,14 @@ fn run_job(
         }
         Job::Experts { placement, moe } => {
             let n = moe.expert_w1.len();
-            let mut first = 0;
-            while first < n {
-                let k = EXPERT_BATCH.min(n - first);
-                let t = Instant::now();
-                gate.wait(expert_spans(moe, first..first + k));
-                report.read_wait_seconds += t.elapsed().as_secs_f64();
-                let t = Instant::now();
-                let words = expert_records(moe, shape, threads, first, k, layout)?;
-                report.expert_reorder_seconds += t.elapsed().as_secs_f64();
-                buf.clear();
-                buf.extend(words.iter().flat_map(|w| w.to_le_bytes()));
-                drop(words);
-                arena.upload_units(gpu, kernels, *placement, first as u64, buf, mode)?;
-                report.expert_bytes += buf.len() as u64;
-                first += k;
-            }
+            let mut bytes = 0;
+            experts.batches(moe, gate, report, |first, words| {
+                let data = as_bytes(words);
+                bytes += data.len() as u64;
+                arena.upload_units(gpu, kernels, *placement, first as u64, &data, mode)?;
+                Ok(())
+            })?;
+            report.expert_bytes += bytes;
             report.experts += n as u64;
         }
     }
@@ -1824,7 +1758,7 @@ impl DeviceModel {
             ..LoadReport::default()
         };
         let total = memory.weight_bytes;
-        let mut buf = Vec::new();
+        let experts = ExpertPacker::new(es, opts.expert_layout, threads);
         let mut jobs = std::mem::take(&mut lay.planner.jobs);
         if crate::null_driver::enabled() {
             // Nothing computes with the weights: the checkpoint may be headers alone.
@@ -1856,10 +1790,7 @@ impl DeviceModel {
                     kernels,
                     job,
                     opts.upload,
-                    threads,
-                    es,
-                    opts.expert_layout,
-                    &mut buf,
+                    &experts,
                     &mut report,
                     cache.as_ref().map(|(c, _)| c),
                     gate,
