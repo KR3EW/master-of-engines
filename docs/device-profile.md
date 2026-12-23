@@ -27,8 +27,9 @@ the [profile JSON](../crates/moe-cli/src/radeon-8060s.json):
 
 With all of them on and all of them off, in two starts each, one user got 85 instead of 79 tokens
 per second for prose, 125 to 130 instead of 114 while changing given text, and prompts were read at
-1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same tokens. With
-several users they are not measured.
+1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same tokens. The
+measured program is the one before the last changes of 0.2.0; the released one has not run on the device yet. With
+several users the switches are not measured.
 
 While the output repeats the conversation (edited files, corrected or quoted text), up to
 eight rows per pass verify the copied tokens. A chain starts after eight repeated tokens and

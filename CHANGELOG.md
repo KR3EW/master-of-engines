@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.2.0
+
+**Read this before you update from 0.1.2:**
+
+- **The kernel cache of 0.1.2 does not fit.** Download the archive attached to this release together with the program.
+  It has 654 modules; the 567 of 0.1.2 are among them, unchanged.
+- **The attached program has not run on the device yet.** The measurement below was made with the build before the
+  last changes. We have no machine for tests at the moment. Added since, and not measured on the device: the faster
+  packer in a whole start, the count of free memory, going on without the file of the screened output matrix, `moe
+  batch` without that file, and the new defaults inside the program (they were given from outside, with the same
+  values).
+- **The new defaults are not measured with several users.** If something is slower with `--users 2`, `4` or `8`, please
+  tell us; each default can be switched off.
+- **The very first start takes longer, once.** It makes a file of 0.5 GB in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`,
+  with which writing is faster. In the one start we measured that took about four minutes. `--head-screen off` does
+  without.
+- **The smallest memory plan of the profile grows by 0.9 GB.** Every combination of users and context that fitted
+  before still does. At 32768 tokens one finished conversation less is kept.
+
+**Measured** on the full model over HTTP, one user, the same program with the old and the new defaults in the order old,
+new, new, old: writing prose 79.2 and 79.3 against 84.7 and 85.6 tokens per second, changing given text 113.7 and 113.6
+against 130.3 and 124.6, reading prompts of 8k and 18k tokens 1,390 and 1,474 against 1,683 and 1,671. All 24 answers of
+every start had the same tokens. The server was ready after 210 and 198 seconds with the old defaults and after 178 with
+the new ones once the file was there; one start says little. A [comparison](docs/comparison.md) with six other engines
+shows where 0.1.2 stood: clearly behind at least one of them in 13 of 21 tasks.
+
+### Changed
+
+New defaults of the profile `radeon-8060s`. None of them changes a token. In a copy of the profile each can be
+switched off:
+
+- `head_screen`: the output matrix is stored a second time in two and four bits. A proven upper bound rules out the
+  tokens that cannot win, the rest is computed as before. Command line: `--head-screen [DIR]`, `--head-screen off`.
+- `prefill.sieve`: for long prompts a coarse estimate with a bound leaves out most of the exact scores; the chosen
+  lists are the exact ones. A rest of at most 512 rows is read with the chunk before it.
+- `copy_rows` 8 instead of 4: one conversation that writes alone copies up to eight rows per pass where that pays.
+- `copy_edits`: a change that was made once while copying is proposed again where the source has the same tokens.
+- `awake`: one processor core wakes now and then while the GPU computes, which keeps the memory clock up.
+- `load_readers` 8: threads read the weight files in the order of their use.
+
+Without a switch:
+
+- Packing the dense weights at the start takes 11 to 12 seconds instead of 46, measured twice on the processor of the
+  same machine, with the same bytes. The whole start with it is not measured.
+- Recording a chunk of a prompt writes the source of each kernel once instead of once per product and layer.
+- A prompt of several chunks that was broken off is read on from its last chunk when it is asked again, not from the
+  start. Tested with small models, not measured on the full one.
+
+### Fixed
+
+- A start counts the graphics memory that Linux keeps for the next buffer (`GPUReclaim`). After another program had
+  used the GPU, up to 27 GB were missing: the start was refused or kept fewer finished conversations. Not yet
+  confirmed on the device.
+- With `--users` above 1, without a device profile and without `--hold`: a client that stops an answer and asks again
+  at once goes on where it was; its whole prompt was read again.
+- `--copy-rows` 5 to 8 with several users no longer puts nine rows into a pass.
+- After a wait for the GPU that failed or ran out, nothing the GPU may still use is given back before the process ends.
+  `moe serve` and `moe batch` were not affected.
+- A conversation that runs out of memory while it grows gives its pages back. Not reachable with the profile, which
+  sets all memory aside at the start.
+
+### Known limitations
+
+- Every answer compared on the full model had the same tokens: for reuse in 0.1.2, the profile at 24576 tokens of
+  context, greedy, one to eight users; for the new defaults the 24 answers above, one user. Other settings were not
+  compared.
+- Finished conversations take their memory at the start, and a short one takes as much as a long one.
+- Reading long prompts and serving many users are not the strengths of this version. See the comparison.
+- Text only: the image part of the model is not used.
+- The deviation of the generating kernels from the exact mode is not measured yet.
+
 ## 0.1.2
 
 **Read this before you update from 0.1.1:**

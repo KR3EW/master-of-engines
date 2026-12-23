@@ -216,14 +216,16 @@ Prompts of 411, 640, 1,024 and 2,048 tokens on the device of the profile.
 
 ### Both series
 
-**Which versions.** 0.1.0, 0.1.1 and 0.1.2 use the same recipe. Their prompt kernels are the ones of series 2 or
-gave the same bits on the full model in every prompt compared.
+**Which versions.** 0.1.0, 0.1.1, 0.1.2 and 0.2.0 use the same recipe. Their prompt kernels are the ones of series 2 or
+gave the same bits on the full model in every prompt compared; for the new prompt path of 0.2.0 (`sieve`) the tokens of
+all 24 answers were compared, not the logits.
 
 **What the profile approximates.** The recipe `fast-v0` stores every weight matrix except the routed experts and the
 token embedding in 4 to 8 bits; those two keep the published format. Reading a prompt uses FP16 operands, so its results are not bit-identical to generating the same
 tokens; that rounding is part of the numbers of series 2. The experts of the generating kernels add in another fixed order.
 Every expert the model selects is computed, in every layer, for prompts, written tokens and drafts alike. The output head
-finds the token that all logits would give; shortcuts exist only in the draft head, whose proposals the model verifies.
+finds the token that all logits would give; since 0.2.0 it leaves out tokens whose upper bound
+proves that they cannot win. Shortcuts without a proof exist only in the draft head, whose proposals the model verifies.
 
 **Not covered:** the kernels of the profile that generate. They read the same weights but add in another order than the
 kernels measured here. Generating German text was not measured, and prompts beyond 2,048 tokens were only sampled with

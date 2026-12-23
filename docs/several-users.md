@@ -109,10 +109,12 @@ Prompts are read one after the other. While others write, reading stops at least
 for one token of each (`--read-pause-ms`; half of that for prompts above 2048 tokens). A longer
 pause shortens the wait for a first token and makes the gaps of the others longer.
 
-## Measured
+## Measured with 0.1.2
 
-`moe-bench` over HTTP on December 23, 2026, with the `moe` and the kernel cache attached to the release, on a Ryzen AI Max+
-395 with Radeon 8060S and 128 GB, started with `--users 8 --max-context 24576`:
+The defaults that are new in 0.2.0 are not measured with several users. The tables show 0.1.2.
+
+`moe-bench` over HTTP on December 23, 2026, with the `moe` and the kernel cache attached to release 0.1.2, on a Ryzen
+AI Max+ 395 with Radeon 8060S and 128 GB, started with `--users 8 --max-context 24576`:
 
 | Users at once, English | All together while all of them write | All together over the whole round | Slowest user while writing | First token, 95th percentile |
 |---:|---:|---:|---:|---:|

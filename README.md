@@ -2,7 +2,7 @@
 
 An inference engine built for one thing: running Mixture-of-Experts language models as fast as the hardware allows.
 
-> **Status: 0.1.2, an early version.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
+> **Status: 0.2.0, an early version.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one to eight users at the same time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
 ## Why MoE
@@ -30,12 +30,13 @@ published, with numbers you can check yourself.**
   format.
 - **Drafting never decides.** The engine guesses tokens ahead to be faster, but the model itself verifies every single
   one before you see it. A wrong guess costs a little time, not a wrong word.
-- **Numbers you can repeat.** The figures below come from the `moe` and the kernel cache attached to the release, with the
-  benchmark tool and the rules in this repository. We publish medians, not best runs, and we name what is not measured yet. On the
-  [leaderboard](leaderboard/README.md) a result counts as confirmed only after two other people have reproduced it.
-  The GPU kernels can be repeated too: every kernel source comes from the generator in this repository, CI checks the
-  sources (not yet the translated bytes), and [one command](docs/device-profile.md#building-the-modules-yourself) builds
-  all modules from source code and compares them with the list, byte by byte.
+- **Numbers you can repeat.** The figures below come from the benchmark tool and the rules in this repository. Each
+  table says which program it was measured with; the program attached to 0.2.0 has not run on the device yet. We
+  publish medians, not best runs, and we name what is not measured yet. On the [leaderboard](leaderboard/README.md) a
+  result counts as confirmed only after two other people have reproduced it. The GPU kernels can be repeated too:
+  every kernel source comes from the generator in this repository, CI checks the sources (not yet the translated
+  bytes), and [one command](docs/device-profile.md#building-the-modules-yourself) builds all modules from source code
+  and compares them with the list, byte by byte.
 - **Careful with your machine.** The memory plan is checked before any weights are uploaded. With the device profile
   every kernel is checked by SHA-256 before the GPU is opened. Work is cut into submissions planned far below 0.3
   seconds, and one that takes longer stops the engine. If something does not fit, the engine says so and stops instead
@@ -44,13 +45,15 @@ published, with numbers you can check yourself.**
   new. The device profile keeps finished conversations until their place is needed.
 - **Open and written from scratch.** Apache-2.0, no code taken from other engines.
 
-What we do not claim: that MoE is the fastest engine today. That is the goal, and the leaderboard is where it has to be
-shown, under the same rules for everyone.
+What we do not claim: that MoE is the fastest engine today. It is not: see the [comparison](docs/comparison.md). That is
+the goal, and the leaderboard is where it has to be shown, under the same rules for everyone.
 
-**Known limits of this version.** Reading long prompts and serving many users are not its strengths: a prompt of 18k
-tokens is read at about 1,424 tokens per second, and eight users together get hardly more than four
-(122.1 against 119.0 tokens per second while writing). The first start is long: with the model files not in memory
-the server was ready after 3.1 and 5.0 minutes in the two starts we measured. It reads text only, no images.
+**Known limits of this version.** Reading long prompts and serving many users are not its strengths: prompts of 8k and
+18k tokens are read at about 1,680 tokens per second with one user, and in 0.1.2 eight users together got hardly more
+than four (122.1 against 119.0 tokens per second while writing); 0.2.0 is not measured with several users. The first
+start is long: with the model files not in memory the server of 0.1.2 was ready after 3.1 and 5.0 minutes in the two
+starts we measured, and 0.2.0 makes a file in its very first one, which took about four minutes more. It reads text
+only, no images.
 
 ## Install and run
 
@@ -58,7 +61,7 @@ You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the 
 about 75 GB of memory the GPU can use, and the published checkpoint
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (63 GB).
 
-Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.1.2` into one
+Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.2.0` into one
 directory (the kernel cache of an earlier version does not fit), then:
 
 ```sh
@@ -87,8 +90,31 @@ faster and took about four minutes longer; `--head-screen off` does without. Det
 
 ## Measurements
 
-Measured over HTTP with `moe-bench` on December 23, 2026, with the `moe` and the kernel cache attached to the release. Tasks:
-[methodology](docs/methodology.md).
+In our [comparison of seven engines](docs/comparison.md) on this machine MoE 0.1.2 was clearly behind at least one other
+engine in 13 of 21 tasks and never alone in front.
+
+### 0.2.0: old and new defaults
+
+One program with the defaults of 0.1.2 and with those of 0.2.0, on December 23, 2026, one user, one start after the
+other in the order old, new, new, old. The two values of a cell are the two starts.
+
+| One user, tokens per second | Old defaults | New defaults | Change |
+|---|---:|---:|---:|
+| Writing prose (2 tasks) | 79.2 and 79.3 | 84.7 and 85.6 | +7 to 8 % |
+| Changing given text (8 tasks) | 113.7 and 113.6 | 130.3 and 124.6 | +10 to 14 % |
+| Reading prompts of 8k and 18k tokens (4 prompts) | 1,390 and 1,474 | 1,683 and 1,671 | +13 to 21 % |
+
+All 24 answers of every start had the same tokens. English and German tasks, greedy, about 90 W, same device as below.
+These are texts of their own, so the values cannot be set against the tables of 0.1.2.
+
+- **The program attached to 0.2.0 has not run on the device yet.** The measured one is the build before the last
+  changes; the [changelog](CHANGELOG.md) lists them. We have no machine for tests at the moment.
+- **The new defaults are not measured with several users.**
+
+### 0.1.2: all tasks
+
+Measured over HTTP with `moe-bench` on December 23, 2026, with the `moe` and the kernel cache attached to release 0.1.2.
+Tasks: [methodology](docs/methodology.md).
 
 | | Value |
 |---|---|
@@ -127,9 +153,11 @@ The server was started with `--users 8` for every row, also for one user, and ev
 Prompt lengths were not fitted to the tokenizer. Because of these differences the values cannot be set against the tables
 of earlier versions.
 
-The release was tagged after the measurement. Since then only documents and one test
-changed: `moe` and the kernel cache are the measured bytes. Reading speed varies from start to start with the memory
-clock the system chooses: see the [device profile](docs/device-profile.md).
+Release 0.1.2 was tagged after the measurement. Between the two only documents and one test changed: `moe` and the
+kernel cache of 0.1.2 are the measured bytes. Reading speed varies from start to start with the memory clock the
+system chooses: see the [device profile](docs/device-profile.md).
+
+### Accuracy
 
 Deviation of the fast mode from our own exact mode, mean `KL(exact ‖ fast)` in nats with 95 % intervals, all from our
 own measurements:
