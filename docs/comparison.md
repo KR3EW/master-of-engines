@@ -8,32 +8,32 @@ the lead or behind nobody in 8, and clearly behind at least one other engine in 
 It is clearly behind when reading prompts, with four or more users, and at the first start.
 
 **MoE 0.2.0 is faster than 0.1.2 in every task we measured with one user,** by 8 to 17 % in the rows below. It has its
-own column, but no rank yet: it did not run in this comparison. Its values (†) are calculated from the gain we measured.
+own column, but it did not run in this comparison: its values (†) are calculated from the gain we measured.
 The section on 0.2.0 below shows how.
 
 ## Speed
 
-Tokens per second, higher is better, unless the row says otherwise. **Bold** is the best value of a row and every value
-level with it: less than 3 % apart, or the runs of both overlap. An engine whose runs vary a lot can therefore be level
-with the best although its median is lower. In the first column bold marks a gain over 0.1.2.
+Tokens per second, higher is better, unless the row says otherwise. **Bold** is the best ranked value of a row.
+Differences below 3 %, or runs that overlap, are a tie all the same: the bold value is then the highest, not a clear
+winner.
 
 | | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Writing, one user (mean of five tasks) | – | **77.6** | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
-| Writing a short answer | – | **91.0** | **83.1** | 108.8 ‡ | **80.7** | **73.4** | 59.5 | 83.8 |
-| Writing a long answer | **≈ 82 (+8 %)** | **75.9** | **80.9** | 73.4 ‡ | **74.8** | 68.8 | 56.2 | 78.8 |
-| Copying a text | – | **111.0** | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
-| Editing a file | **≈ 140 (+10 %)** | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
+| Writing, one user (mean of five tasks) | – | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
+| Writing a short answer | – | **91.0** | 83.1 | 108.8 ‡ | 80.7 | 73.4 | 59.5 | 83.8 |
+| Writing a long answer | **≈ 82 (+8 %)** | 75.9 | 80.9 | 73.4 ‡ | 74.8 | 68.8 | 56.2 | 78.8 |
+| Copying a text | – | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
+| Editing a file | ≈ 140 (+10 %) | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
 | Reading 512 tokens | – | 831 | 816 | 863 | **1,586** | 1,150 | 915 | 1,010 |
 | Reading 2k tokens | – | 1,343 | 1,539 | 1,279 | **2,247** | 1,628 | 1,523 | 1,471 |
-| Reading 8k tokens | **≈ 1,710 (+17 %)** | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
-| Reading 18k tokens | **≈ 1,660 (+17 %)** | 1,424 | 1,958 | 1,645 | **2,396** | 1,776 | 1,780 | 2,130 |
-| 2 users, together | – | **106.7** | **119.1** | 109.0 ‡ | 112.7 | **101.3** | 82.0 | 84.6 |
+| Reading 8k tokens | ≈ 1,710 (+17 %) | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
+| Reading 18k tokens | ≈ 1,660 (+17 %) | 1,424 | 1,958 | 1,645 | **2,396** | 1,776 | 1,780 | 2,130 |
+| 2 users, together | – | 106.7 | **119.1** | 109.0 ‡ | 112.7 | 101.3 | 82.0 | 84.6 |
 | 4 users, together | – | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
 | 8 users, together | – | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
 | First word of a chat, ms (lower is better) | – | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
 | First word, 4 users, ms, 95th percentile (lower is better) | – | 2,092 | 2,065 | 2,158 | **584** | 1,457 | 1,632 | 1,495 |
-| First word, 8 users, ms, 95th percentile (lower is better) | – | 4,450 | 4,169 | 4,828 | – | **2,818** | **3,020** | 3,291 |
+| First word, 8 users, ms, 95th percentile (lower is better) | – | 4,450 | 4,169 | 4,828 | – | **2,818** | 3,020 | 3,291 |
 | Start until the first token, s, all starts (lower is better) | – | 187 to 426 | **95 to 107** | 123 to 178 | 126 to 137 | 127 to 140 | 133 to 135 | 90 to 177 |
 
 † Calculated, not measured in this comparison: the value of 0.1.2 in this table times the gain in brackets, which we
@@ -110,7 +110,8 @@ with one user. All 24 answers of each run had the same tokens.
 - **Machine:** Minisforum N5 MAX, AMD Ryzen AI Max+ 395, 128 GB, about 90 W. Loom's published numbers were measured at
   123 W; most other projects do not state the power. Do not expect published numbers to match ours.
 - **Versions:** Crucible 0.52.0, faf 2.1.1, Gufo 0.44.0, libosmos 0.35.4, Loom 0.3.0, MoE 0.1.2 (commit `ef76140`),
-  Super Roc 0.26.9. Crucible 0.54.0 and libosmos 0.35.5 have come out since and are not measured.
+  Super Roc 0.26.9. Newer versions of several engines have come out since and are not measured. Crucible reports
+  13 to 27 % faster writing since 0.53.0 (its own values, on another machine).
 - **Settings:** chosen by us from each project's documentation for this model and machine, with speculative decoding
   on. The authors have not checked them.
 - **Method:** one engine at a time, memory cleared and the machine cooled down in between, medians, English prompts,
