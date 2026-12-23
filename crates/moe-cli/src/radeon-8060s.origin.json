@@ -700,6 +700,7 @@
 "e29f7b1791a30bd5.coop.spv": {"source_sha256":"d60ac222fcb54f78f443cf9d9bf3ef0967a452d4e892404704d7fabc851d1ad9","glslc":0,"generator_keys":["pf16/attn-qk/pf16/pv-f16/dense-bf16-c256/pf16-dense-t64x64-sg8-wh/sg32-2x4-f2x1-k64-g8-b1-pf-wh-xf-single/store/p64/16x256/peaks-a16x256-k2048-t4-b256-l20480-p192"]},
 "e2a91bd8311caca7.spv": {"source_sha256":"53d5390ada540d8a063ad2cffafafacf00c4d2e14a1d3da5d90a8dcbb816e249","glslc":0,"generator_keys":["index-exact/pick-m24576-c16384-k2048-l524288"]},
 "e2d5098a850a882a.spv": {"source_sha256":"fc12e7cc6fbe9036b2535eda8d319c5ba6122e4fc11d9e644ae09701e1db38d4","glslc":0,"generator_keys":["idx-compact/d3072-a16x256-i4x128-k2048-e358637bd-p256x96/strict/block1024"]},
+"e31a43200c5d1efc.spv": {"source_sha256":"4833fa763639f74aeaf36e7fee2f3f4ea88c369b3ce12a4d992015c618d09738","glslc":0,"generator_keys":["draft-link/262144"]},
 "e39b13078dd9a9a6.spv": {"source_sha256":"02d695f483c17281dbfa094f249e1d1709d850a3b66120d9fc0e591a4dae17b5","glslc":0,"generator_keys":["trunk-prod/i5-e4m4/c4096/r2/ls64-gr1-gw16-st0-ah1/strict/store/tile-g4-shuffle-bfe"]},
 "e3a6341f374551df.spv": {"source_sha256":"d11e4edd9296700dc27d89c45d5a25655702d42a332d8b82acefadf066cab18c","glslc":0,"generator_keys":["trunk-prod/i5-e4m4/c3072/r2/ls64-gr1-gw16-st0-ah1/strict/store/tile-g4-shuffle-bfe"]},
 "e3b69eb051c9e3e1.spv": {"source_sha256":"7d80860d5bb6eb5f260afe7573c00dfabc2f8e1b9ff3dd1eb62c816d7c11c0c3","glslc":0,"generator_keys":["attn-prep/d3072-a16x256-i4x128-k2048-e358637bd-p256x515/strict"]},
