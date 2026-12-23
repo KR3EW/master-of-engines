@@ -171,10 +171,11 @@ impl F16Variant {
     }
     /// Bytes of workgroup memory.
     pub fn shared_bytes(&self, kind: &F16Kind) -> u32 {
-        let kp = self.k_depth + 4;
+        // Rows of an operand are at most 16 bytes longer than what they hold.
+        let kp = self.k_depth + 8;
         let a = self.tn() * kp * 2 * if self.split == ActSplit::Split { 2 } else { 1 };
         let b = match kind {
-            F16Kind::Down { .. } => self.k_depth * (self.tm() + 4) * 2,
+            F16Kind::Down { .. } => self.k_depth * (self.tm() + 8) * 2,
             _ => self.tm() * kp * 2,
         };
         (a + b) * self.bufs

@@ -335,9 +335,7 @@ impl UnionKey {
         Requirements {
             shared_bytes: union.max(soft).max(match products {
                 Products::Packed(v) | Products::Peaks(v) => {
-                    4 * 128
-                        + 8 * 4 * 256
-                        + 8 * (v.tn() * (v.k_depth / 4 + 1) + v.tm() * (v.k_depth / 4 + 1))
+                    4 * 128 + 8 * 4 * 256 + 8 * (v.tn() + v.tm()) * (v.k_depth / 4 + 2)
                 }
                 _ => 0,
             }),

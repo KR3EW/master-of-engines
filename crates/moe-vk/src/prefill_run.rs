@@ -198,6 +198,11 @@ pub struct PrefillOptions {
     pub ppair: bool,
     /// Keep only the final hidden row when a committed prompt needs no other outputs.
     pub last_only: bool,
+    /// With `pair` = `H128v` and the record of the profile: spare values between the packed inner
+    /// rows of the experts ([`super::f16::record::spaced`]).
+    pub expert_space: bool,
+    /// Rows of the staged matrix operands a multiple of 16 bytes apart ([`crate::even_rows`]).
+    pub even_rows: bool,
 }
 
 impl Default for PrefillOptions {
@@ -261,6 +266,8 @@ impl Default for PrefillOptions {
             pmix: false,
             ppair: false,
             last_only: false,
+            expert_space: false,
+            even_rows: false,
             expert_slice: None,
         }
     }
@@ -4379,6 +4386,19 @@ impl Prefill {
                     } else {
                         None
                     };
+                    let space = o.expert_space;
+                    if space
+                        && (generation.is_standard()
+                            || o.small_experts
+                            || self.pair != Some(true)
+                            || o.pair != Some(super::f16::pair::Choice::H128v)
+                            || o.max_rows * es.top_k < super::f16::record::SPACED_PAIRS)
+                    {
+                        return Err(region_err(
+                            "spaced inner rows need the pair h128v, its record and packed operands, \
+                             without small expert tiles",
+                        ));
+                    }
                     let (up, down, up_x, down_x, spu) = match f32_pipes {
                         None => {
                             let v = super::f16::expert_choice(
@@ -4399,7 +4419,7 @@ impl Prefill {
                                     )?
                                 } else {
                                     super::f16::record::pair_pipelines(
-                                        gpu, kernels, es, packed, direct, vector,
+                                        gpu, kernels, es, packed, direct, vector, space,
                                     )?
                                 }
                             } else if !generation.is_standard() {
@@ -4560,7 +4580,11 @@ impl Prefill {
                             pc[7] = o.max_rows * es.top_k;
                             pc[8] = ms.experts;
                             if pack.is_some() {
-                                pc[4] = pc[7] * es.hidden;
+                                pc[4] = if space {
+                                    super::f16::record::spaced_base(pc[7])
+                                } else {
+                                    pc[7] * es.hidden
+                                };
                             }
                         }
                         if let Some((lb, ap, _)) = listed {

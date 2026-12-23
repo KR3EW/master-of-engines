@@ -74,6 +74,8 @@ pub struct Compiler {
     fuse: bool,
     /// Whether such a kernel was asked for already.
     products: bool,
+    /// Even row distances for kernels with matrix instructions ([`crate::even_rows`]).
+    even_rows: bool,
 }
 
 fn fnv1a64(text: &str) -> u64 {
@@ -113,6 +115,7 @@ impl Compiler {
             access: Default::default(),
             fuse: false,
             products: false,
+            even_rows: false,
         }
     }
 
@@ -241,6 +244,20 @@ impl Compiler {
         self.fuse = on;
         Ok(())
     }
+    /// Switches [`crate::even_rows`] on or off. No output bit depends on it, but pipelines are kept
+    /// by name: it is chosen when the model is opened.
+    pub fn set_even_rows(&mut self, on: bool) {
+        self.even_rows = on;
+    }
+
+    /// The source of a kernel with matrix instructions as the switches want it; `None`: as it is.
+    pub(crate) fn matrix_source(&self, glsl: &str) -> Result<Option<String>> {
+        match self.even_rows {
+            true => crate::even_rows::even(glsl),
+            false => Ok(None),
+        }
+    }
+
     /// Returns SPIR-V for a compute shader source.
     pub fn spirv(&mut self, glsl: &str) -> Result<Vec<u32>> {
         self.products |= crate::fuse::covers(glsl);

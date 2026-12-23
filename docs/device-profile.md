@@ -152,6 +152,16 @@ another order, so the last bits of a prompt can differ from those without the sw
 processor, over 3,240 positions, the divergence from the exact weights did not grow. No speed is
 measured.
 
+`prefill.expert_space` leaves 384 spare values between the packed inner rows of the experts, which
+otherwise lie 8 KiB apart and compete for the same places of the cache. It needs `h128v`, takes no
+more memory and keeps every output bit. It is off by default and does not go together with
+`small_experts`.
+
+`prefill.even_rows` puts 16 spare bytes instead of 8 between the rows of the operands that the
+products of the prompt path stage in workgroup memory. Vulkan asks for a multiple of 16 bytes there
+(VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). No output bit depends on it. It is off by
+default because its speed is not measured yet: more rows start in the same bank of that memory.
+
 The planner learns the rates of the device from what ran. Copies and fills alone teach
 nothing, and a slow submission with a short estimate counts only when a second one
 confirms it. Otherwise one late fence would cut every later chunk into tiny pieces.

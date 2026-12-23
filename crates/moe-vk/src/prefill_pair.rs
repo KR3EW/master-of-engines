@@ -14,7 +14,7 @@ const ZERO_SCALE: u8 = 99;
 pub fn check_device(gpu: &Gpu, packed: bool) -> Result<()> {
     let c = gpu.caps();
     let lds =
-        256 * 4 + 8 * 256 * 4 + TM * 36 * 2 + if packed { 128 * 68 * 2 } else { 96 * 132 * 2 };
+        256 * 4 + 8 * 256 * 4 + TM * 40 * 2 + if packed { 128 * 72 * 2 } else { 96 * 136 * 2 };
     if !compile_only()
         && (c.max_shared_memory_size < lds
             || c.max_work_group_invocations < 256

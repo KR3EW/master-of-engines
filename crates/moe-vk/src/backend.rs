@@ -1064,6 +1064,7 @@ impl VkBackend {
         let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
         kernels.fast = tuning.fast_choice()?;
         kernels.compiler.set_fuse(kernels.fast.mul_add)?;
+        kernels.compiler.set_even_rows(opts.prefill.even_rows);
         let prefill_blocked = prefill_block(&generations, model.expert_layout);
         if prefill_blocked.is_some() {
             opts.prefill_threshold = 0;

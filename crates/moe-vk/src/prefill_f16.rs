@@ -646,6 +646,8 @@ void main() {}
 /// SPIR-V of a kernel of the class (Vulkan 1.3), through the kernel cache
 /// directory of `kernels` (a cached module is used without a compiler).
 pub fn spirv(kernels: &Kernels, glsl: &str) -> Result<Vec<u32>> {
+    let even = kernels.compiler.matrix_source(glsl)?;
+    let glsl = even.as_deref().unwrap_or(glsl);
     let dir = kernels.compiler.cache_dir().map(|d| d.to_path_buf());
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in "moe-vk-coop-spv-1".bytes().chain([0u8]).chain(glsl.bytes()) {

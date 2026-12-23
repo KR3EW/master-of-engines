@@ -99,6 +99,43 @@ pub fn vector_source(shape: ExpertShape, up: bool) -> Result<(String, String)> {
     grouped(pair::vector::source(shape, up)?)
 }
 
+/// FP16 values from one packed inner row of a pair to the next with [`spaced`]. Rows of 4096 are
+/// 8 KiB apart, so that all rows of a tile fall into the same few places of the cache.
+pub const SPACED_ROW: u32 = 4096 + 384;
+
+/// Fewest pairs a buffer has with [`spaced`].
+pub const SPACED_PAIRS: u32 = 570;
+
+/// First value of the packed inner rows with [`spaced`] for a buffer of `pairs` rows. The buffer
+/// has two values per element and the rows end with it; before them is still the place of the
+/// unpacked rows a check asks for (at most 256).
+pub fn spaced_base(pairs: u32) -> u32 {
+    pairs * (2 * 4096 - SPACED_ROW)
+}
+
+/// The kernels of [`vector_source`] with [`SPACED_ROW`] between the packed inner rows: written by
+/// the up-projection, read by the down-projection. The same values, elsewhere.
+pub fn spaced((id, src): (String, String), up: bool) -> Result<(String, String)> {
+    let (from, to) = if up {
+        (
+            "YU.u[(pc.p[7]*MROWS + dst) >> 1u]",
+            format!(
+                "YU.u[(pc.p[7]*{}u + (p0 + tok + t)*{SPACED_ROW}u + row + z%16u) >> 1u]",
+                spaced_base(1)
+            ),
+        )
+    } else {
+        (
+            "(p0 + (n)) * COLS + (k0)",
+            format!("(p0 + (n)) * {SPACED_ROW}u + (k0)"),
+        )
+    };
+    if src.matches(from).count() != 1 {
+        return Err(Error::Plan(format!("expected one inner row: {from}")));
+    }
+    Ok((format!("{id}/spaced"), src.replacen(from, &to, 1)))
+}
+
 fn grouped((id, mut src): (String, String)) -> Result<(String, String)> {
     let at = src
         .find("void main()")
@@ -138,16 +175,22 @@ pub(crate) fn pair_pipelines(
     packed: bool,
     fast: bool,
     vector: bool,
+    space: bool,
 ) -> Result<(PipelineId, PipelineId)> {
+    if space && !vector {
+        return Err(Error::Plan("spaced inner rows need the pair h128v".into()));
+    }
     if vector {
         pair::vector::check_device(gpu)?;
     } else {
         pair::check_device(gpu, packed)?;
     }
     let mut make = |up| {
-        let parts = format_args!("record pair {up} {shape:?} {packed} {fast} {vector}");
+        let parts = format_args!("record pair {up} {shape:?} {packed} {fast} {vector} {space}");
         made(gpu, kernels, parts, 32, || {
-            if vector {
+            if space {
+                spaced(vector_source(shape, up)?, up)
+            } else if vector {
                 vector_source(shape, up)
             } else {
                 pair_source(shape, up, packed, fast)
@@ -185,6 +228,14 @@ mod tests {
             let (id, s) = vector_source(shape, up).unwrap();
             assert!(id.starts_with("pf16/pair/h128v/") && id.ends_with("/t64-dg2"));
             assert!(s.contains("up_code(row_") && s.contains("down_code(col_"));
+            // Written and read at the same distance, up to the end of the buffer and not beyond.
+            let (id, s) = spaced((id, s), up).unwrap();
+            assert!(id.ends_with("/spaced") && s.contains("*4480u") | s.contains("* 4480u"));
+            for pairs in [SPACED_PAIRS, 10 * 12_800] {
+                assert_eq!(spaced_base(pairs) + pairs * SPACED_ROW, pairs * 2 * 4096);
+                assert!(256 * 2 * 4096 <= spaced_base(pairs));
+                assert!(spaced_base(pairs).is_multiple_of(8) && SPACED_ROW.is_multiple_of(8));
+            }
         }
         for (packed, fast) in [(false, false), (true, false), (true, true)] {
             for up in [false, true] {

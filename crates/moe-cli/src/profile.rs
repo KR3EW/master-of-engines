@@ -120,9 +120,20 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     // Small expert tiles alone and beside what the other switches move.
     live["prefill"]["small_experts"] = true.into();
     add("live-small".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    live["prefill"]["even_rows"] = true.into();
+    add("even-live".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
     let mut small = preset.clone();
     small["prefill"]["small_experts"] = true.into();
     add("small".into(), &small, &CONTEXTS, &CHUNKS[..1])?;
+    // Other sources for all products of the prompt path; the attention kernels depend on the context.
+    let mut even = preset.clone();
+    even["prefill"]["even_rows"] = true.into();
+    add("even-rows".into(), &even, &CONTEXTS, &CHUNKS[..1])?;
+    even["prefill"]["expert_space"] = true.into();
+    add("even-space".into(), &even, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    let mut space = preset.clone();
+    space["prefill"]["expert_space"] = true.into();
+    add("expert-space".into(), &space, &CONTEXTS[3..4], &CHUNKS)?;
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -436,6 +447,12 @@ struct Prompt {
     /// lists, and a short rest read with the chunk before it. No output bit depends on it.
     #[serde(default)]
     sieve: bool,
+    /// Spare values between the packed inner rows of the experts. No output bit depends on it.
+    #[serde(default)]
+    expert_space: bool,
+    /// Rows of the staged matrix operands a multiple of 16 bytes apart. No output bit depends on it.
+    #[serde(default)]
+    even_rows: bool,
 }
 /// See [`moe_vk::stir::Stir`].
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -479,6 +496,7 @@ impl Profile {
             || ((p.pdense_wide || p.attn_merged || p.gdp_fold) && !p.pdense_x)
             || (p.pdense_live && !p.pdense_wide)
             || (p.moe_beside && !p.pdense_x)
+            || (p.expert_space && (p.pair != "h128v" || p.small_experts))
             || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
             || (p.small_experts && !p.pdense_x)
         {
@@ -640,6 +658,8 @@ impl Profile {
         p.small_experts = self.prefill.small_experts;
         p.pgdp_fold = self.prefill.gdp_fold;
         p.index_coop = self.prefill.sieve;
+        p.expert_space = self.prefill.expert_space;
+        p.even_rows = self.prefill.even_rows;
         p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };
         p.pdense_x = self.prefill.pdense_x;
         p.pair = Some(match self.prefill.pair.as_str() {
