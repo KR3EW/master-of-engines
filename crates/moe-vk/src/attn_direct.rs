@@ -363,7 +363,9 @@ mod tests {
         assert!(!c.glsl.contains("*A.a[") && !c.glsl.contains("v*wt["));
         assert!(crate::requires::scan_glsl(&c.glsl).within(CAST_NEEDS));
         assert_eq!(crate::requires::scan_shared_bytes(&c.glsl), Some(29_696));
-        crate::Kernels::new(None).compiler.spirv(&c.glsl).unwrap();
+        if let Some(mut kernels) = crate::kernels::for_test("cast attention kernel") {
+            kernels.compiler.spirv(&c.glsl).unwrap();
+        }
         // The records of a packed store come through the same function.
         for store in [
             crate::kvstore::StorePrecision::F16,
@@ -372,7 +374,9 @@ mod tests {
             let (_, k) = sources(&AttnLayout { store, ..l }, true).unwrap();
             let c = cast(k).unwrap();
             assert_eq!(c.glsl.matches("fetchKV(MAP.t[").count(), 5);
-            crate::Kernels::new(None).compiler.spirv(&c.glsl).unwrap();
+            if let Some(mut kernels) = crate::kernels::for_test("cast attention kernel") {
+                kernels.compiler.spirv(&c.glsl).unwrap();
+            }
         }
         let p = pair(k).unwrap();
         assert!(p.glsl.contains("local_size_x = 128"));

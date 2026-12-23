@@ -2220,7 +2220,9 @@ mod tests {
             assert!(id.ends_with("/copy"));
             assert_eq!(src.matches("LOG.l[").count(), 1);
             assert!(crate::requires::scan_shared_bytes(&src).unwrap() <= 18_432);
-            crate::Kernels::new(None).compiler.spirv(&src).unwrap();
+            if let Some(mut kernels) = crate::kernels::for_test("copied head kernels") {
+                kernels.compiler.spirv(&src).unwrap();
+            }
         }
         assert!(HeadKernel::Kth.copied_source(&l, true).is_err());
     }
