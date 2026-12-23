@@ -1204,6 +1204,21 @@ pub struct Recorded {
 }
 
 impl Recorded {
+    /// Nothing recorded; only asks for the guard buffer.
+    fn default_guard() -> Recorded {
+        Recorded {
+            measured_decode: false,
+            details: Vec::new(),
+            used: Vec::new(),
+            cbs: Vec::new(),
+            fences: Vec::new(),
+            dispatches: Vec::new(),
+            buffers: Vec::new(),
+            ranges: Vec::new(),
+            guard: None,
+        }
+    }
+
     /// Number of submissions one replay makes.
     pub fn submissions(&self) -> usize {
         self.cbs.len()
@@ -3145,6 +3160,178 @@ impl Gpu {
             });
         }
         Ok(stats)
+    }
+
+    /// Records the commands between two programs of [`Gpu::run_joined`]. In front of them the
+    /// end word of the program before is kept for the check and then cleared, so that the
+    /// program behind them has to write it itself.
+    pub(crate) fn record_link(&mut self, cmds: Vec<Cmd>) -> Result<Recorded> {
+        let mut all = Vec::new();
+        let mut shared = Recorded::default_guard();
+        self.guard_for(2, &mut shared)?;
+        if let Some((g, _)) = shared.guard {
+            all.push(Cmd::Copy {
+                src: g,
+                src_offset: guard_word(0, GUARD_END) * 4,
+                dst: g,
+                dst_offset: guard_word(1, GUARD_END) * 4,
+                bytes: 4,
+            });
+            all.push(Cmd::Barrier);
+            all.push(Cmd::Fill {
+                buffer: g,
+                offset: guard_word(0, GUARD_END) * 4,
+                bytes: 4,
+                value: 0,
+            });
+        }
+        all.extend(cmds);
+        let guarded = std::mem::replace(&mut self.cfg.submission_guard, false);
+        let rec = self.record_checked(&[all], false, &[1e-4]);
+        self.cfg.submission_guard = guarded;
+        let rec = rec?;
+        if rec.cbs.len() != 1 {
+            self.free_recorded(rec);
+            return Err(Error::Plan("the link needs one submission".into()));
+        }
+        Ok(rec)
+    }
+
+    /// Hands three recorded sequences over in one submission with one fence, and waits for it
+    /// ([`Gpu::record_link`] made the middle one). All limits of [`Gpu::run`] hold for the whole.
+    pub(crate) fn run_joined(&mut self, parts: [&Recorded; 3]) -> Result<PassStats> {
+        for part in parts {
+            for b in &part.buffers {
+                self.buf(*b)?;
+            }
+            if part.cbs.len() != 1 {
+                return Err(Error::Plan("only single submissions are joined".into()));
+            }
+        }
+        let mut stats = PassStats {
+            submissions: 1,
+            dispatches: parts.iter().map(|p| p.dispatches()).sum(),
+            ..PassStats::default()
+        };
+        if self.lost {
+            return Err(Error::Vk {
+                what: "run",
+                code: "the device was lost before".into(),
+            });
+        }
+        if let Some(walk) = &mut self.cache_walk
+            && !crate::null_driver::takes_submissions()
+        {
+            walk.skipped_submissions += 1;
+            stats.seconds = vec![0.0];
+            stats.finish(0.0, self.cfg.budget_s);
+            self.counters.add_pass(&stats);
+            return Ok(stats);
+        }
+        let [first, _, last] = parts;
+        let guard = first.guard.map(|(g, _)| g);
+        if guard != last.guard.map(|(g, _)| g) {
+            return Err(Error::Plan("joined sequences with different guards".into()));
+        }
+        let tokens = match guard {
+            Some(g) => {
+                let tokens = self.arm_guard(g, 2)?;
+                // The link clears the end word to this value.
+                if tokens[0] == 0 {
+                    self.arm_guard(g, 2)?
+                } else {
+                    tokens
+                }
+            }
+            None => Vec::new(),
+        };
+        let auditing = audit::active();
+        if auditing {
+            for id in parts.iter().flat_map(|p| &p.used) {
+                if self.admitted.get(id) != Some(&3) {
+                    audit::stop(format_args!("pipeline {id} missing isolated evidence"));
+                }
+            }
+            if guard.is_none() {
+                audit::stop("missing guard")
+            }
+        }
+        let limit = if auditing {
+            audit::budget(self.cfg.abort_s, self.cfg.fence_timeout_s)
+        } else {
+            (self.cfg.fence_timeout_s.max(0.001) * 1e9) as u64
+        };
+        let cbs = parts.map(|p| p.cbs[0]);
+        let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        let fence = last.fences[0];
+        let start = Instant::now();
+        // SAFETY: recorded command buffers, none pending: every earlier run waited for its
+        // fence. The fence is unsignalled.
+        let sent = unsafe { self.device.queue_submit(self.queue, &si, fence) };
+        if let Err(e) = sent {
+            if auditing {
+                audit::stop(e)
+            }
+            return Err(self.device_err("queue submit", e));
+        }
+        let left = u128::from(limit).saturating_sub(start.elapsed().as_nanos()) as u64;
+        // SAFETY: the fence belongs to the submission above.
+        let waited = unsafe { self.await_fences(&[fence], left) };
+        let ns = start.elapsed().as_nanos();
+        if let Err(e) = waited {
+            if auditing {
+                audit::note(start, ns, limit, last.details[0], false);
+                audit::stop(e)
+            }
+            return Err(self.unfinished("wait for fence", e));
+        }
+        // SAFETY: the wait above confirmed completion.
+        unsafe { self.device.reset_fences(&[fence]) }.map_err(vk_err("reset fence"))?;
+        let checked = match guard {
+            Some(g) => self.check_joined(g, tokens[0]),
+            None => Ok(()),
+        };
+        let expired = ns >= u128::from(limit) || ns >= 99_000_000;
+        if auditing {
+            audit::note(
+                start,
+                ns,
+                limit,
+                last.details[0],
+                !expired && checked.is_ok(),
+            );
+            if expired || checked.is_err() {
+                audit::stop("deadline or guard")
+            }
+        }
+        checked?;
+        let seconds = ns as f64 * 1e-9;
+        stats.seconds.push(seconds);
+        stats.finish(seconds, self.cfg.budget_s);
+        self.counters.add_pass(&stats);
+        if seconds > self.cfg.abort_s {
+            return Err(Error::SafetyStop {
+                seconds,
+                limit: self.cfg.abort_s,
+            });
+        }
+        Ok(stats)
+    }
+
+    /// Both ends of a joined submission: the one the link kept and the last one.
+    fn check_joined(&mut self, g: BufferId, token: u32) -> Result<()> {
+        let kept = self.read_u32(g, guard_word(1, GUARD_END), 1)?[0];
+        let end = self.read_u32(g, guard_word(0, GUARD_END), 1)?[0];
+        if kept == token && end == token {
+            return Ok(());
+        }
+        self.guard_faults += 1;
+        Err(Error::Vk {
+            what: "submission guard",
+            code: format!(
+                "joined submission: end words {kept:08x} and {end:08x}, expected {token:08x}: the driver reported it complete, but not all of its commands ran"
+            ),
+        })
     }
 
     /// Records, runs once (measured) and frees a command list.

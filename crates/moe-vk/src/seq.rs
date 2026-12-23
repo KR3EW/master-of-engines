@@ -594,6 +594,36 @@ impl Program {
         Ok(stats)
     }
 
+    /// Two programs of one submission each and the commands `link` between them, handed over
+    /// in one submission: the first for one live row, the second for `rows`.
+    pub(crate) fn run_joined(
+        gpu: &mut Gpu,
+        (first, first_counts): (&Program, &[u32]),
+        link: &Recorded,
+        (second, counts, rows): (&Program, &[u32], u32),
+    ) -> Result<PassStats> {
+        let mut weights = 0;
+        let mut dispatches = 0;
+        for (p, counts, rows) in [(first, first_counts, 1), (second, counts, rows)] {
+            let most = |i: usize| p.capacity.get(i).copied().unwrap_or(0);
+            if counts.iter().enumerate().any(|(i, &c)| c > most(i)) {
+                return Err(Error::Range("more live units than recorded".into()));
+            }
+            let control = p.plan.control(counts, rows)?;
+            gpu.write_u32(p.ctl, 0, &control.words)?;
+            weights += control.weight_bytes;
+            dispatches += control.live_dispatches;
+        }
+        let mut stats = gpu.run_joined([&first.rec, link, &second.rec])?;
+        let recorded = stats.dispatches;
+        stats.weight_bytes = weights;
+        stats.dispatches = dispatches;
+        gpu.counters.add_weight_bytes(weights);
+        gpu.counters.dispatches -= u64::from(recorded - dispatches);
+        gpu.counters.last.dispatches = dispatches;
+        Ok(stats)
+    }
+
     /// Releases the recording and the control buffer.
     pub fn free(self, gpu: &mut Gpu) {
         gpu.free_recorded(self.rec);

@@ -697,6 +697,7 @@ fn load_vulkan(
     backend.set_draft_shortlist_enabled(true);
     if let Some(p) = &args.profile {
         backend.set_draft_chain(p.chain);
+        backend.set_join(p.join);
         backend.set_draft_shortlist_in_step(true);
     }
     // The first two rounds prove every kernel by itself; to ask for the kernels one is enough.

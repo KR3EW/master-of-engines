@@ -125,6 +125,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["copy_blocks"] = true.into();
     add("switches-blocks".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The kernel between a draft and the pass behind it.
+    let mut v = preset.clone();
+    v["join"] = true.into();
+    add("switches-join".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // Prompt path: pair, packed operands, then ppair, resident, next, pmix. The attention kernels
     // depend on the context and on the packed operands, not on the other choices.
     for (pair, x, [ppair, resident, next, pmix], contexts) in [
@@ -285,6 +289,9 @@ pub struct Profile {
     #[serde(default)]
     pub keep_shortlist: bool,
     pub chain: bool,
+    /// Hand a draft of one step over together with the pass behind it.
+    #[serde(default)]
+    pub join: bool,
     pub direct: bool,
     /// Fold write passes into the fewest submissions the admission proves.
     #[serde(default)]

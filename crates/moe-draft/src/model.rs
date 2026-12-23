@@ -60,6 +60,8 @@ pub struct DraftRequest {
     pub row: u32,
     /// Number of draft steps wanted.
     pub depth: u32,
+    /// The next pass will have this row's token and the one drafted token, nothing else.
+    pub pair: bool,
 }
 
 /// Draft tokens produced by the model for one [`DraftRequest`].
@@ -122,6 +124,11 @@ pub trait RowModel {
 
     /// Cost of one draft step of the model in seconds.
     fn draft_step_cost_s(&self) -> f64 {
+        0.0
+    }
+
+    /// Seconds of the last pass that were spent with the draft before it.
+    fn ahead_seconds(&mut self) -> f64 {
         0.0
     }
 

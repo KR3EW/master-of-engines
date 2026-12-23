@@ -595,6 +595,8 @@ pub(crate) struct Adapter<B: Backend> {
     pub(crate) backend_picks: bool,
     /// The clock passes and draft steps are timed with (the driver's clock).
     pub(crate) clock: moe_draft::SharedClock,
+    /// Seconds of the last draft that belong to the pass behind it.
+    pub(crate) ahead_s: f64,
 }
 
 impl<B: Backend> RowModel for Adapter<B> {
@@ -729,7 +731,8 @@ impl<B: Backend> RowModel for Adapter<B> {
                 return Err(ModelError::Sample(message));
             }
         }
-        let seconds = self.clock.seconds() - started;
+        // With what was computed together with the draft before.
+        let seconds = self.clock.seconds() - started + self.ahead_s;
         core.counters.pass_seconds += seconds;
         let n = rows.len().clamp(1, 64);
         if core.counters.passes_by_rows.len() < n {
@@ -799,6 +802,7 @@ impl<B: Backend> RowModel for Adapter<B> {
             }
             let steps = request.depth.min(self.mtp_depth) as usize;
             let started = self.clock.seconds();
+            core.backend.expect_pair(request.pair);
             let result = if self.mtp_coupled {
                 let mut picker = MtpPicker(&self.shared);
                 core.backend
@@ -811,7 +815,8 @@ impl<B: Backend> RowModel for Adapter<B> {
             };
             match result {
                 Ok((probabilities, tokens)) => {
-                    let seconds = self.clock.seconds() - started;
+                    self.ahead_s = core.backend.ahead_seconds();
+                    let seconds = (self.clock.seconds() - started - self.ahead_s).max(0.0);
                     core.counters.mtp_calls += 1;
                     core.counters.mtp_steps += tokens.len() as u64;
                     core.counters.mtp_seconds += seconds;
@@ -850,6 +855,10 @@ impl<B: Backend> RowModel for Adapter<B> {
 
     fn max_draft_depth(&self) -> u32 {
         self.mtp_depth
+    }
+
+    fn ahead_seconds(&mut self) -> f64 {
+        std::mem::take(&mut self.ahead_s)
     }
 
     fn draft_step_cost_s(&self) -> f64 {
@@ -1502,6 +1511,7 @@ impl<B: Backend> Worker<B> {
             mtp_coupled: config.mtp_coupled,
             backend_picks: config.backend_picks,
             clock: Arc::clone(&clock),
+            ahead_s: 0.0,
         };
         let device_cost = crate::cost::resolve(&config.cost, &config.backend_name);
         // The profile's limit of rows per pass with drafts (passes of more

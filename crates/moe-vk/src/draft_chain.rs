@@ -2,6 +2,7 @@
 //! the final fence. Target and draft commits use distinct tables per depth. Page
 //! allocation, copy-on-write and draws requiring host filtering use the scalar path.
 use super::*;
+use crate::device::{Cmd, Recorded};
 
 #[derive(Debug)]
 struct Step {
@@ -19,13 +20,69 @@ pub(super) struct Chain {
     steps: Vec<Step>,
     io: BufferId,
     owned: Vec<BufferId>,
+    /// Between a chain of one step and the pass behind it ([`VkBackend::run_joined`]).
+    link: Option<Recorded>,
 }
 impl Chain {
     pub(super) fn free(self, gpu: &mut Gpu) {
         self.program.free(gpu);
+        if let Some(link) = self.link {
+            gpu.free_recorded(link);
+        }
         for b in self.owned {
             gpu.destroy_buffer(b);
         }
+    }
+}
+/// A pass computed together with the draft before it, until it is asked for.
+#[derive(Debug)]
+pub(super) struct Ahead {
+    rows: Vec<RowRequest>,
+    specs: Vec<Option<SampleSpec>>,
+    options: PassOptions,
+    pub(super) pending: Pending,
+    pass: (PassOutput, Vec<Option<HeadChoice>>),
+    counters: PassCounters,
+}
+
+/// Both have run by themselves, and twice their sum stays below the limit every submission in
+/// use has to keep.
+fn fits_joined(chain: Option<f64>, pass: Option<f64>) -> bool {
+    let (Some(c), Some(p)) = (chain, pass) else {
+        return false;
+    };
+    c >= 0.0 && p >= 0.0 && !decode_one::retires(c + p)
+}
+
+/// After so many joined passes one draft runs by itself, to know its time.
+const JOINED_IN_ROW: u32 = 64;
+
+const LINK_BODY: &str = "
+layout(std430, set = 0, binding = 1) readonly buffer Drawn { uint w[]; } IO;
+layout(std430, set = 0, binding = 3) buffer Params { uint p[]; } P;
+layout(std430, set = 0, binding = 4) buffer Tokens { uint t[]; } TOK;
+void main() {
+    uint t = min(IO.w[pc.p[1]], pc.p[4]);
+    P.p[pc.p[2]] = t;
+    TOK.t[1] = t;
+    P.p[pc.p[3]] = 2u;
+}
+";
+impl Chain {
+    /// The chain, the link and a pass, in one submission.
+    pub(super) fn run_before(
+        &self,
+        gpu: &mut Gpu,
+        first: &[u32],
+        pass: &Program,
+        counts: &[u32],
+        rows: u32,
+    ) -> Result<PassStats> {
+        let link = self
+            .link
+            .as_ref()
+            .ok_or_else(|| Error::Plan("no link behind the chain".into()))?;
+        Program::run_joined(gpu, (&self.program, first), link, (pass, counts, rows))
     }
 }
 // Separate draw inputs and output snapshots: [all params | all results | all hidden].
@@ -277,12 +334,246 @@ impl VkBackend {
                 steps,
                 io,
                 owned: std::mem::take(&mut owned),
+                link: None,
             })
         })();
         for b in owned {
             gpu.destroy_buffer(b);
         }
         result
+    }
+
+    /// Lets a draft of one step and the pass behind it run in one submission. The commands of
+    /// both stay as they are; between them the drafted token goes into the pass on the device.
+    pub fn set_join(&mut self, enabled: bool) {
+        self.join = enabled;
+    }
+
+    /// The commands between a chain of one step and a pass of two rows: the drafted token
+    /// becomes the token of the second row, for the trunk and for the draft block. A draw that
+    /// failed left a sentinel; it must not address the embedding table, and the pass is
+    /// dropped later ([`VkBackend::draft_and_pass`]).
+    fn link_commands(&mut self) -> Result<Vec<Cmd>> {
+        let vocab = self.model.desc.vocab as u32;
+        let Self {
+            gpu,
+            kernels,
+            mtp,
+            params,
+            tokens_base,
+            mtp_params,
+            opts,
+            ..
+        } = self;
+        let m = mtp
+            .as_ref()
+            .ok_or_else(|| Error::Plan("no draft block".into()))?;
+        let io = m
+            .chains
+            .get(&1)
+            .ok_or_else(|| Error::Plan("no chain to join".into()))?
+            .io;
+        let id = format!("draft-link/{vocab}");
+        let mut src = crate::kernelgen::header(1, opts.strict, &id);
+        src.push_str(LINK_BODY);
+        let pipeline = crate::attn::build(gpu, kernels, &id, &src)?;
+        let tok = m.op.token_buffer();
+        let mut pc = [0; PC_WORDS];
+        pc[1] = PARAM as u32;
+        pc[2] = *tokens_base + 1;
+        pc[3] = mtp_params.1;
+        pc[4] = vocab - 1;
+        Ok(vec![
+            Cmd::Barrier,
+            Cmd::Dispatch {
+                pipeline,
+                buffers: [io, io, io, params.buffer, tok, tok],
+                pc,
+                grid: crate::device::GridSrc::Fixed([1, 1, 1]),
+            },
+            Cmd::Barrier,
+        ])
+    }
+
+    /// Runs the link by itself, for the evidence every kernel needs before it is used. What it
+    /// writes the host writes again before every pass.
+    fn probe_link(&mut self) -> Result<()> {
+        let cmds = self.link_commands()?;
+        let stats = self.gpu.run_once(&[cmds])?;
+        self.last.add(&stats);
+        Ok(())
+    }
+
+    /// Whether the pass of two rows behind a draft of one step can go with it.
+    fn can_join(&self, options: &PassOptions) -> bool {
+        self.join
+            && self.pair_expected
+            && options.mtp_context
+            && self.trace.is_none()
+            && !self.opts.gpu_timestamps
+            && self.pool.free_slots() >= 2
+            && (!crate::audit::active() || crate::audit::phase() >= 4)
+            && self.joined_in_row < JOINED_IN_ROW
+            && fits_joined(self.chain_alone_s, self.pair_alone_s)
+            && self
+                .programs
+                .get(&(2, false))
+                .is_some_and(|p| p.program.plan.submissions.len() == 1)
+    }
+
+    /// Drafts one token and computes the pass that takes it as its second row in the same
+    /// submission. The pass waits here until the next call of `forward_picked` asks for exactly
+    /// it; for any other request it is dropped, and that one is computed as ever.
+    pub(super) fn draft_and_pass(
+        &mut self,
+        id: u64,
+        token: u32,
+        hidden: &[f32],
+        draws: &[SampleSpec],
+        picked: bool,
+        before: u64,
+    ) -> Result<PickedDraft> {
+        let options = PassOptions { mtp_context: true };
+        let start = Instant::now();
+        self.ensure_program(2, false)?;
+        if draws.len() != 1 || !self.can_join(&options) {
+            let out = self.run_chain(id, token, hidden, draws, picked);
+            self.chain_alone_s = Some(start.elapsed().as_secs_f64());
+            self.joined_in_row = 0;
+            return out;
+        }
+        let counts = self.prepare_chain(id, token, hidden, draws)?;
+        if let Some(m) = &mut self.mtp {
+            // The step's own row is dropped again, as after a chain by itself.
+            m.store.truncate(id, before)?;
+        }
+        if self
+            .mtp
+            .as_ref()
+            .is_some_and(|m| m.chains[&1].link.is_none())
+        {
+            let link = self
+                .link_commands()
+                .and_then(|cmds| self.gpu.record_link(cmds));
+            let link = match link {
+                Ok(link) => link,
+                Err(e) => return self.apart(&e, id, token, hidden, draws, picked),
+            };
+            if let Some(m) = &mut self.mtp {
+                m.chains.get_mut(&1).expect("prepared above").link = Some(link);
+            }
+        }
+        // The commits that waited run with the chain.
+        let waiting: Vec<_> = self
+            .attn
+            .iter_mut()
+            .map(|a| std::mem::take(&mut a.deferred))
+            .collect();
+        let waiting_mtp = self.mtp.as_mut().map(|m| std::mem::take(&mut m.deferred));
+        let len = self.conv(id)?.tokens.len() as u64;
+        let row = |i: u64, token: u32| RowRequest {
+            row: Row {
+                conversation: id,
+                position: len + i,
+                parent: (i > 0).then_some(0),
+            },
+            token,
+            logits: false,
+        };
+        // The second token is on the device only.
+        let mut rows = vec![row(0, token), row(1, 0)];
+        let next = |at: u64| {
+            Some(SampleSpec {
+                position: at,
+                ..draws[0]
+            })
+        };
+        let specs = vec![next(len + 1), next(len + 2)];
+        self.joint = Some(counts);
+        let pass = self.forward_impl(&rows, &options, &specs);
+        if self.joint.take().is_some() {
+            // Not submitted: the commits still wait.
+            for (a, w) in self.attn.iter_mut().zip(waiting) {
+                a.deferred = w;
+            }
+            if let (Some(m), Some(w)) = (&mut self.mtp, waiting_mtp) {
+                m.deferred = w;
+            }
+            let e = pass
+                .err()
+                .unwrap_or_else(|| Error::Plan("the joined pass did not run".into()));
+            return self.apart(&e, id, token, hidden, draws, picked);
+        }
+        let pass = pass?;
+        let counters = std::mem::take(&mut self.last);
+        let out = self.read_chain(id, 1, picked);
+        let pending = self.pending.take();
+        let total = start.elapsed().as_secs_f64();
+        self.joined_in_row += 1;
+        let good = out.as_ref().ok().and_then(|d| d.tokens.first().copied());
+        match (good, pending) {
+            (Some(t), Some(mut pending)) => {
+                rows[1].token = t;
+                pending.tokens[1] = t;
+                self.ahead_s = (total - self.chain_alone_s.unwrap_or(0.0)).max(0.0);
+                self.ahead = Some(Ahead {
+                    rows,
+                    specs,
+                    options,
+                    pending,
+                    pass,
+                    counters,
+                });
+            }
+            (_, pending) => {
+                self.pending = pending;
+                self.discard()?;
+            }
+        }
+        out
+    }
+
+    /// Nothing was handed over: from now on drafts run by themselves, this one first.
+    fn apart(
+        &mut self,
+        why: &Error,
+        id: u64,
+        token: u32,
+        hidden: &[f32],
+        draws: &[SampleSpec],
+        picked: bool,
+    ) -> Result<PickedDraft> {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "joined drafts are off: {why}");
+        self.join = false;
+        self.run_chain(id, token, hidden, draws, picked)
+    }
+
+    /// The pass that ran ahead, if it is the one asked for; else it is dropped.
+    pub(super) fn take_ahead(
+        &mut self,
+        rows: &[RowRequest],
+        options: &PassOptions,
+        draws: &[Option<SampleSpec>],
+    ) -> Result<Option<(PassOutput, Vec<Option<HeadChoice>>)>> {
+        let Some(a) = self.ahead.take() else {
+            return Ok(None);
+        };
+        let same = a.rows == rows && a.options == *options && a.specs == draws;
+        self.pending = Some(a.pending);
+        if !same {
+            self.joined_missed += 1;
+            self.discard()?;
+            return Ok(None);
+        }
+        self.joined_passes += 1;
+        self.last = a.counters;
+        Ok(Some(a.pass))
+    }
+
+    /// Passes that ran in one submission with their draft, and those computed for nothing.
+    pub fn joined_passes(&self) -> (u64, u64) {
+        (self.joined_passes, self.joined_missed)
     }
 
     pub(super) fn run_chain(
@@ -293,6 +584,38 @@ impl VkBackend {
         draws: &[SampleSpec],
         picked: bool,
     ) -> Result<PickedDraft> {
+        let depth = draws.len();
+        let counts = self.prepare_chain(id, token, hidden, draws)?;
+        let m = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| Error::Plan("missing draft".into()))?;
+        let stats = m.chains[&depth]
+            .program
+            .run(&mut self.gpu, &counts, 1, self.opts.mode)?;
+        for a in &mut self.attn {
+            a.deferred.clear();
+        }
+        if let Some(m) = &mut self.mtp {
+            m.deferred.clear();
+        }
+        self.last.add(&stats);
+        let out = self.read_chain(id, depth, picked)?;
+        // The proof at the start, and the walk that lists the kernels.
+        let proving = crate::audit::active() && crate::audit::phase() < 4;
+        if self.join && depth == 1 && (proving || self.gpu.config().cache_walk.is_some()) {
+            self.probe_link()?;
+        }
+        Ok(out)
+    }
+
+    fn prepare_chain(
+        &mut self,
+        id: u64,
+        token: u32,
+        hidden: &[f32],
+        draws: &[SampleSpec],
+    ) -> Result<Vec<u32>> {
         let depth = draws.len();
         if token as usize >= self.model.desc.vocab || hidden.len() != self.model.desc.dim {
             return Err(Error::Range("draft input".into()));
@@ -360,12 +683,23 @@ impl VkBackend {
             counts[step.base..step.base + step.src.sources].copy_from_slice(&prep.counts);
             copies = m.store.commit_deferred(gpu, &[0])?;
         }
-        let stats = p.program.run(gpu, &counts, 1, self.opts.mode)?;
-        for a in &mut self.attn {
-            a.deferred.clear();
-        }
-        m.deferred.clear();
-        self.last.add(&stats);
+        Ok(counts)
+    }
+
+    /// What the last chain of `depth` steps left behind.
+    fn read_chain(&mut self, id: u64, depth: usize, picked: bool) -> Result<PickedDraft> {
+        let m = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| Error::Plan("missing draft".into()))?;
+        let p = &m.chains[&depth];
+        let head = m
+            .head
+            .as_ref()
+            .ok_or_else(|| Error::Plan("missing list head".into()))?;
+        let list = &self.draft_lists[&id];
+        let gpu = &self.gpu;
+        let dim = self.model.desc.dim;
         self.chain_steps += depth as u64;
         if self.opts.gpu_timestamps {
             let ticks = gpu.read_timestamps(5 * TS_PER_PROGRAM, 2)?;
@@ -387,11 +721,7 @@ impl VkBackend {
         self.last.head_bytes = self.last.draft_head_bytes;
         self.last.draft_shortlist_steps = depth as u32;
         self.last.draft_steps = depth as u32;
-        let raw = gpu.read_u32(
-            p.io,
-            depth as u64 * PARAM,
-            depth * (RESULT as usize + hidden.len()),
-        )?;
+        let raw = gpu.read_u32(p.io, depth as u64 * PARAM, depth * (RESULT as usize + dim))?;
         let (choices, h) = raw.split_at(depth * RESULT as usize);
         let mut out = PickedDraft::default();
         for w in choices.as_chunks::<{ RESULT as usize }>().0 {
@@ -411,6 +741,16 @@ impl VkBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_draft_and_its_pass_join_only_once_both_were_timed() {
+        assert!(!fits_joined(None, None));
+        assert!(!fits_joined(Some(0.002), None));
+        assert!(!fits_joined(None, Some(0.021)));
+        assert!(fits_joined(Some(0.002), Some(0.021)));
+        assert!(fits_joined(Some(0.002), Some(0.047)));
+        assert!(!fits_joined(Some(0.003), Some(0.047)));
+        assert!(!fits_joined(Some(f64::NAN), Some(0.021)));
+    }
     #[test]
     fn private_page_only() {
         assert!(fits_chain(256, 1, 1, true));

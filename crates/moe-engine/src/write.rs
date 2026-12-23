@@ -210,6 +210,7 @@ impl<B: Backend, C: Choose> ConversationWriter<B, C> {
             mtp_coupled: false,
             backend_picks: false,
             clock: moe_draft::MonotonicClock::shared(),
+            ahead_s: 0.0,
         };
         let measure = config.cost.is_none();
         let mut driver = Driver::new(

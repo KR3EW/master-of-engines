@@ -454,6 +454,18 @@ pub trait Backend {
         let _ = (conversation, tokens);
     }
 
+    /// Whether the next pass will be exactly the last token of the conversation the next draft
+    /// is for, and the one token of that draft: a backend may then compute it together with
+    /// the draft. Only a hint: any other pass is answered as ever.
+    fn expect_pair(&mut self, next: bool) {
+        let _ = next;
+    }
+
+    /// Seconds of the last draft that went into the pass behind it ([`Backend::expect_pair`]).
+    fn ahead_seconds(&self) -> f64 {
+        0.0
+    }
+
     /// Like [`Backend::mtp_draft`], but every step's token is chosen by `picker` instead of
     /// greedily, and the next step continues from that token. Step `k` (from 0) picks the token
     /// for position `L + 1 + k`, where `L` is the committed length (`first_token` sits at

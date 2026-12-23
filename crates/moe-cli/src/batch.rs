@@ -210,6 +210,12 @@ impl<B: Backend> Backend for Shared<B> {
     ) -> Result<PickedPass, Self::Error> {
         self.lock().forward_picked(rows, specs, options)
     }
+    fn expect_pair(&mut self, next: bool) {
+        self.lock().expect_pair(next);
+    }
+    fn ahead_seconds(&self) -> f64 {
+        self.lock().ahead_seconds()
+    }
     fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
         self.lock().set_draft_shortlist(conversation, tokens);
     }
@@ -306,6 +312,9 @@ struct Run {
     /// `--keep-shortlist` for this run.
     keep_shortlist: Option<bool>,
     chain: bool,
+    /// `join_draft`: a draft of one step goes in one submission with its pass (default: the
+    /// profile's; only with a profile that has it, the start proves its kernel).
+    join: Option<bool>,
     shortlist: bool,
     /// Draw from the short list inside the submission of the draft step (the default).
     shortlist_in_step: bool,
@@ -394,6 +403,7 @@ fn parse_runs(v: &Value, base: &std::path::Path) -> Result<Vec<Run>, String> {
             sure_source: r["sure_source"].as_bool(),
             keep_shortlist: r["keep_shortlist"].as_bool(),
             chain: false,
+            join: r.get("join_draft").and_then(Value::as_bool),
             shortlist: r["draft_shortlist"].as_bool().unwrap_or(false),
             shortlist_in_step: r["draft_shortlist_in_step"].as_bool().unwrap_or(true),
             // A tuning file relative to the run file, like the prompt files
@@ -435,6 +445,10 @@ pub fn run(args: &Args) -> Result<String, String> {
     if let Some(p) = &backend_args.profile {
         for r in &mut runs {
             r.chain = p.chain;
+            if r.join == Some(true) && !p.join {
+                return Err(format!("{}: join_draft needs a profile with join", r.name));
+            }
+            r.join = Some(r.join.unwrap_or(p.join));
         }
     }
     if !walking {
@@ -558,6 +572,7 @@ fn one(
     {
         let mut b = shared.lock();
         b.set_draft_chain(r.chain);
+        b.set_join(r.join.unwrap_or(false));
         b.set_draft_shortlist_enabled(r.shortlist);
         b.set_draft_shortlist_in_step(r.shortlist_in_step);
         let tuning = match &r.tuning {
@@ -599,6 +614,7 @@ fn one(
     }
 
     let before = shared.lock().chain_steps();
+    let joined = shared.lock().joined_passes();
     let gpu_before = shared.lock().gpu_totals().clone();
     let engine = moe_engine::Engine::start(shared.clone(), config)
         .map_err(|e| format!("cannot start the engine: {e}"))?;
@@ -662,6 +678,7 @@ fn one(
     drop(engine);
 
     let after = shared.lock().chain_steps();
+    let (pairs, missed) = shared.lock().joined_passes();
     let gpu_after = shared.lock().gpu_totals().clone();
     let gpu: BTreeMap<String, f64> = gpu_after
         .iter()
@@ -681,6 +698,7 @@ fn one(
         "sure_source": r.sure_source,
         "keep_shortlist": r.keep_shortlist,
         "draft_chain":r.chain,"chain_steps":after-before,
+        "joined_passes":pairs-joined.0,"joined_missed":missed-joined.1,
         "draft_shortlist": r.shortlist,
         "draft_shortlist_in_step": r.shortlist_in_step,
         "kernels": shared.lock().kernel_tuning().name,

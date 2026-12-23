@@ -823,7 +823,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             .run_pass(&s.rows, picker, &mut s.picked)
             .map_err(Error::Model)?;
         if let Some(t) = started {
-            gate.observe_pass(s.rows.len(), clock.seconds() - t);
+            gate.observe_pass(s.rows.len(), clock.seconds() - t + model.ahead_seconds());
         }
         if s.picked.len() != s.rows.len() {
             return Err(Error::ModelOutput {
@@ -965,9 +965,20 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 });
             stats.sure_passes += u64::from(sure);
             if depth > 0 && !sure {
+                // Nothing but the draft head has a proposal: then the rows are known already.
+                let pair = depth == 1
+                    && running == 1
+                    && cfg.max_rows_per_pass > 1
+                    && matches!(policy, Policy::FixedDepth(_) | Policy::OneOrTwo)
+                    && sources.iter_mut().all(|source| {
+                        s.proposal.clear();
+                        source.propose(conv.id, &conv.tokens, 2, &mut s.proposal);
+                        s.proposal.nodes.is_empty()
+                    });
                 s.requests.push(DraftRequest {
                     row,
                     depth: depth as u32,
+                    pair,
                 });
                 s.request_slots.push(ci);
             }

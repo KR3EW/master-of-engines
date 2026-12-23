@@ -810,6 +810,22 @@ pub struct VkBackend {
     /// The image encoder ([`VkOptions::vision`]) and the picture it computes.
     vision: Option<crate::vision::VisionEncoder>,
     encoding: Option<crate::vision::Encoding>,
+    /// Drafts of one step run in one submission with the pass behind them
+    /// ([`VkBackend::set_join`]).
+    join: bool,
+    /// The caller will ask for the last token and the one drafted token next.
+    pair_expected: bool,
+    /// Live counts of the chain that goes before the pass being prepared.
+    joint: Option<Vec<u32>>,
+    ahead: Option<draft_chain::Ahead>,
+    ahead_s: f64,
+    /// Time of the last draft of one step by itself, and joined passes since then.
+    chain_alone_s: Option<f64>,
+    /// Time of the last pass of two rows by itself, in one submission.
+    pair_alone_s: Option<f64>,
+    joined_in_row: u32,
+    joined_passes: u64,
+    joined_missed: u64,
     params: Params,
     tokens_base: u32,
     final_base: u32,
@@ -1348,6 +1364,16 @@ impl VkBackend {
             picture_rows,
             vision: None,
             encoding: None,
+            join: false,
+            pair_expected: false,
+            joint: None,
+            ahead: None,
+            ahead_s: 0.0,
+            chain_alone_s: None,
+            pair_alone_s: None,
+            joined_in_row: 0,
+            joined_passes: 0,
+            joined_missed: 0,
             params,
             tokens_base,
             final_base,
@@ -2692,11 +2718,14 @@ impl VkBackend {
                         u64::from(self.mtp_params.2),
                         &mr.gather,
                     )?;
-                    self.gpu.write_u32(
-                        self.params.buffer,
-                        u64::from(self.mtp_params.1),
-                        &[k as u32],
-                    )?;
+                    if self.joint.is_none() {
+                        // Else the chain before it has one row, and the link writes the two.
+                        self.gpu.write_u32(
+                            self.params.buffer,
+                            u64::from(self.mtp_params.1),
+                            &[k as u32],
+                        )?;
+                    }
                     counts[sec.rows_source] = k as u32;
                     let prep = m.op.attention().prepare(
                         &mut self.gpu,
@@ -2744,9 +2773,25 @@ impl VkBackend {
                 _ => head.matrix_bytes(),
             };
         }
-        let stats = prog
-            .program
-            .run(&mut self.gpu, &counts, live, self.opts.mode)?;
+        let chain = self.mtp.as_ref().and_then(|m| m.chains.get(&1));
+        let joined = self.joint.is_some();
+        let stats = match (self.joint.take(), chain) {
+            (Some(first), Some(chain)) => {
+                chain.run_before(&mut self.gpu, &first, &prog.program, &counts, live)?
+            }
+            _ => prog
+                .program
+                .run(&mut self.gpu, &counts, live, self.opts.mode)?,
+        };
+        if stage == 2 {
+            match stats.seconds.as_slice() {
+                [one] if !joined => self.pair_alone_s = Some(*one),
+                // Slower than the two by themselves were: apart again.
+                [one] if decode_one::retires(*one) => self.join = false,
+                [_] => {}
+                _ => self.pair_alone_s = None,
+            }
+        }
         let retire = prog.program.measured_decode()
             && !crate::audit::in_bundled_warmup()
             && stats.seconds.iter().any(|&s| decode_one::retires(s));
@@ -2955,6 +3000,11 @@ impl VkBackend {
     /// Discards the rows of the last call: provisional store rows are taken
     /// back, private GDP slots return to the pool.
     fn discard(&mut self) -> Result<()> {
+        if let Some(a) = self.ahead.take() {
+            // Nobody asked for it.
+            self.joined_missed += 1;
+            self.pending = Some(a.pending);
+        }
         self.reclaim();
         let waiting = self.attn.iter().any(|a| !a.deferred.is_empty())
             || self.mtp.as_ref().is_some_and(|m| !m.deferred.is_empty());
@@ -3011,6 +3061,9 @@ impl VkBackend {
         draws: &[Option<SampleSpec>],
     ) -> Result<(PassOutput, Vec<Option<HeadChoice>>)> {
         let started = Instant::now();
+        if let Some(pass) = self.take_ahead(requests, options, draws)? {
+            return Ok(pass);
+        }
         self.discard()?;
         let rows: Vec<Row> = requests.iter().map(|r| r.row).collect();
         validate_rows(&rows, |c| self.convs.get(&c).map(|s| s.tokens.len() as u64))
@@ -3904,6 +3957,7 @@ impl VkBackend {
         steps: usize,
         mut picker: Option<&mut dyn DraftPicker>,
     ) -> Result<PickedDraft> {
+        self.ahead_s = 0.0;
         self.check_idle(conversation)?;
         self.discard()?;
         let (len, last_hidden, ok) = {
@@ -3951,13 +4005,28 @@ impl VkBackend {
                         })
                 })
                 .collect();
-            let result = self.run_chain(
-                conversation,
-                first_token,
-                &last_hidden,
-                &draws,
-                picker.is_some(),
-            );
+            let result = if self.join && steps == 1 && picker.is_some() {
+                self.draft_and_pass(
+                    conversation,
+                    first_token,
+                    &last_hidden,
+                    &draws,
+                    true,
+                    before,
+                )
+            } else {
+                self.run_chain(
+                    conversation,
+                    first_token,
+                    &last_hidden,
+                    &draws,
+                    picker.is_some(),
+                )
+            };
+            if self.ahead.is_some() {
+                // The store is where the pass left it.
+                return result;
+            }
             if let Some(m) = &mut self.mtp {
                 m.store.truncate(conversation, before)?;
             }
@@ -4702,6 +4771,14 @@ impl Backend for VkBackend {
     /// it draws on the device. A list longer than the head's capacity (4,096
     /// tokens) or an empty one switches the short list off. The verification
     /// is unchanged, so the output is the same either way.
+    fn expect_pair(&mut self, next: bool) {
+        self.pair_expected = next;
+    }
+
+    fn ahead_seconds(&self) -> f64 {
+        self.ahead_s
+    }
+
     fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
         let vocab = self.model.desc.vocab;
         if !self.opts.draft_shortlist
