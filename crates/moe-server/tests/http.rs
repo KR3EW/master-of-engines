@@ -1053,6 +1053,10 @@ async fn models_health_stats_and_unknown_routes() {
     assert_eq!(health.status, 200);
     let health = health.json();
     assert_eq!(health["status"], "ok");
+    assert_eq!(
+        health["ready_up_to_tokens"],
+        health["models"][0]["context_length"]
+    );
     assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(health["model"], MODEL);
     assert_eq!(health["requests"]["active"], 0);

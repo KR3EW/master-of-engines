@@ -253,6 +253,26 @@ are removed, the one used longest ago first, while all together take more than 6
 in the directory is touched. In `startup`, `pack_s` is the time for this file, and `expert_wait_s`
 the time the upload waited for the next experts.
 
+`moe serve --open-at N` opens the server before the whole warm-up is over: as soon as
+conversations of up to N tokens are proven (at least 4096, fewer than `--max-context`). Off by
+default.
+
+- **The proof stays the same.** Every kernel runs alone twice and then as in use, at N tokens
+  before the server opens and once more at the full context. The backend refuses every row
+  beyond the proven length, and kernels count as proven for the full context only by the later
+  rounds.
+- **Rounds and requests never overlap.** The three later rounds run when no request has come for
+  three seconds. A request that arrives during a round waits for its end. A longer prompt, or an
+  answer that grows beyond N, starts the rounds that are left at once, and all requests wait for
+  them.
+- **If a later round fails, the server ends** with the message of a failed start, also in the
+  middle of an answer.
+- `GET /health` has `status: ok` from the start and says in `ready_up_to_tokens` how long
+  conversations may be without waiting. The log has `ready` and `proof` events.
+- Until the last round is over, one place more than there are users is kept free among the
+  finished conversations. Without that room the server opens after the whole warm-up, and the
+  log says so. Not with `--grow-context`.
+
 With `awake`, as in the profile, one core of the processor wakes for `awake_us` microseconds
 every `every_us` while the GPU computes. With an idle processor the
 clocks of memory and fabric fall on this machine, and long prompts depend on them. The thread rests as soon as no request is computed, and no output bit depends on it.

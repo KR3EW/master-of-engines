@@ -166,7 +166,10 @@ impl Engine {
         };
         let (tx, rx) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        let stats = Arc::new(Mutex::new(EngineStats::default()));
+        let stats = Arc::new(Mutex::new(EngineStats {
+            ready_up_to_tokens: backend.proven_len(),
+            ..EngineStats::default()
+        }));
         let thread = {
             let config = config.clone();
             let queued = Arc::clone(&queued);

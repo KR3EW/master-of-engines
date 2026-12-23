@@ -62,6 +62,9 @@ pub struct EngineStats {
     pub queued: u64,
     /// Idle conversations kept for prefix reuse.
     pub held: u64,
+    /// Tokens up to which conversations may grow while longer ones are still being proven
+    /// ([`moe_core::Backend::proven_len`]). `None`: the whole context.
+    pub ready_up_to_tokens: Option<u64>,
     /// Committed tokens in those conversations.
     pub held_tokens: u64,
     /// Bytes the backend holds for them and their checkpoints (as far as it can tell).
@@ -362,6 +365,7 @@ impl EngineStats {
             "last_seed": self.last_seed,
             "draft_sources": sources,
         });
+        value["ready_up_to_tokens"] = json!(self.ready_up_to_tokens);
         value["passes_by_rows"] = Value::Array(passes_by_rows);
         value["draft_shortlist"]["switched_off"] = json!(self.shortlists_off);
         value["parked"] = json!({

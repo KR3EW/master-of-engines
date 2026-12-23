@@ -400,6 +400,11 @@ impl VkBackend {
         }
         Ok(())
     }
+    /// Forgets every folded plan, so that a further proof can prove them at a longer context.
+    pub fn forget_folds(&mut self) {
+        self.decode_pack.entries.clear();
+        self.decode_pack.open.clear();
+    }
     /// Records the write passes of one to four rows, and of eight with several users
     /// ([`super::VkOptions::for_users`]). Per count of rows: the submissions of
     /// a pass, and whether they are a folded plan proved by the rehearsal.

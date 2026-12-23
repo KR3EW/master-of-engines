@@ -1652,6 +1652,67 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// The longest a conversation may be before a pass while longer ones are still to be
+    /// proven ([`Backend::proven_len`]): the pass and a draft behind it stay within that.
+    fn proven_limit(&self) -> Option<usize> {
+        let proven = self.core.borrow().backend.proven_len()?;
+        let copy = &self.config.copy;
+        let rows = (self.config.max_rows_per_pass)
+            .max(copy.max_rows)
+            .max(copy.wide_rows)
+            .max(copy.blocks);
+        Some(usize::try_from(proven).map_or(usize::MAX, |n| n.saturating_sub(rows + 8)))
+    }
+
+    /// Whether the next request, or an answer being written, needs a length not yet proven.
+    fn wants_longer(&self) -> bool {
+        let Some(limit) = self.proven_limit() else {
+            return false;
+        };
+        let core = self.core.borrow();
+        self.waiting
+            .front()
+            .is_some_and(|w| w.0.prompt.len() > limit)
+            || self.jobs.iter().any(|j| {
+                core.backend
+                    .committed_len(j.conv)
+                    .is_some_and(|n| n > limit as u64)
+            })
+    }
+
+    /// One round of the proof of longer conversations. Prompts under way must be read.
+    fn prove_round(&mut self) -> Result<(), String> {
+        // Finished conversations beyond the places that are left go first.
+        self.park_rest();
+        let proven = self.core.borrow_mut().backend.prove_longer();
+        self.publish();
+        proven.map_err(|e| format!("proof of longer conversations: {e}"))
+    }
+
+    /// Proves longer conversations as soon as one is wanted. Everybody waits meanwhile, which
+    /// is bounded; behind others the one that needs it would have no such bound.
+    fn prove_wanted(&mut self) -> Result<(), String> {
+        if !self.wants_longer() {
+            return Ok(());
+        }
+        self.settle_for(None);
+        // These are short enough. Nothing new is let in.
+        while self.jobs.iter().any(|j| j.writing_since.is_none()) {
+            self.prefill_one();
+        }
+        while self.proven_limit().is_some() {
+            self.prove_round()?;
+        }
+        Ok(())
+    }
+
+    /// The device refused a longer conversation: everything ends, as with any other fault.
+    fn proof_failed(&mut self, message: &str) {
+        self.abort_all(message);
+        self.publish();
+        audit_failure(message);
+    }
+
     /// The request in the background, if one is let in.
     fn background_job(&self) -> Option<usize> {
         self.jobs.iter().position(|j| j.background)
@@ -1660,7 +1721,10 @@ impl<B: Backend> Worker<B> {
     /// Finished conversations that may stay: a request in the background takes a place of theirs.
     fn held_limit(&self) -> usize {
         let open = self.background_job().is_some() || self.broken_off.is_some();
-        self.config.max_held - usize::from(open).min(self.config.max_held)
+        let proof = self.core.borrow().backend.proof_places();
+        self.config
+            .max_held
+            .saturating_sub(usize::from(open) + proof)
     }
 
     /// Lets the request in the background stop for others, and go on or begin without them.
@@ -2392,6 +2456,10 @@ impl<B: Backend> Worker<B> {
                 break;
             }
             self.blocked = None;
+            // Behind the first one the next may need a length that is not proven yet.
+            if self.wants_longer() {
+                break;
+            }
             // With exact reuse one prompt after the other: the backend's prompt path holds
             // one, and the next request may begin with what this one is reading.
             if self.config.exact_reuse.is_some()
@@ -3663,6 +3731,7 @@ impl<B: Backend> Worker<B> {
             .as_ref()
             .map_or_else(DiskCounters::default, |d| d.counters);
         let snapshot = EngineStats {
+            ready_up_to_tokens: core.backend.proven_len(),
             requests: self.totals.requests,
             completed: self.totals.completed,
             cancelled: self.totals.cancelled,
@@ -3838,11 +3907,26 @@ pub(crate) fn run<B: Backend>(
                 None => None,
             };
             let tends = worker.core.borrow().backend.tends_memory() || worker.disk.is_some();
+            // Who waited for the server asks at once and should not meet a round of the proof.
+            let mut quiet = worker.config.prove_after;
             let command = loop {
                 if let Some(command) = early {
                     break command;
                 }
                 if !worker.settle_step() {
+                    if worker.proven_limit().is_some() {
+                        match rx.recv_timeout(quiet) {
+                            Ok(command) => break Some(command),
+                            Err(RecvTimeoutError::Disconnected) => break None,
+                            Err(RecvTimeoutError::Timeout) => {}
+                        }
+                        quiet = Duration::ZERO;
+                        if let Err(message) = worker.prove_round() {
+                            worker.proof_failed(&message);
+                            break 'serve;
+                        }
+                        continue;
+                    }
                     if !tends {
                         break rx.recv().ok();
                     }
@@ -3903,6 +3987,10 @@ pub(crate) fn run<B: Backend>(
         // conversation free.
         worker.drop_cancelled();
         worker.give_way();
+        if let Err(message) = worker.prove_wanted() {
+            worker.proof_failed(&message);
+            break 'serve;
+        }
         worker.admit();
         worker.read();
         worker.write();

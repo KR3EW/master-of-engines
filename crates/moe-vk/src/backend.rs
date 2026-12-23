@@ -85,6 +85,9 @@ use crate::trunkgen::{Epilogue, RT_NONE, RT_WORDS, TrunkKey};
 mod draft_chain;
 #[path = "backend_image.rs"]
 mod image;
+#[path = "later_proof.rs"]
+mod later_proof;
+pub use later_proof::LaterProof;
 #[path = "backend_prefill.rs"]
 mod prefill_glue;
 #[path = "backend_joint.rs"]
@@ -883,6 +886,8 @@ pub struct VkBackend {
     gpu_totals: BTreeMap<String, f64>,
     /// Staging buffer of the conversations in host memory, from their first use on.
     image_stage: Option<BufferId>,
+    /// The proof that goes on while the server is open ([`VkBackend::prove_later`]).
+    later: Option<later_proof::Later>,
 }
 
 /// Result of a walk over a kernel cache ([`VkBackend::kernel_cache_walk`]).
@@ -1390,6 +1395,7 @@ impl VkBackend {
             eb,
             programs: HashMap::new(),
             decode_pack: decode_one::Book::default(),
+            later: None,
             heads: HashMap::new(),
             block_head: None,
             screen,
@@ -3077,6 +3083,8 @@ impl VkBackend {
         draws: &[Option<SampleSpec>],
     ) -> Result<(PassOutput, Vec<Option<HeadChoice>>)> {
         let started = Instant::now();
+        let end = requests.iter().map(|r| r.row.position + 1).max();
+        self.within_proof(end.unwrap_or(0))?;
         if let Some(pass) = self.take_ahead(requests, options, draws)? {
             return Ok(pass);
         }
@@ -3975,6 +3983,8 @@ impl VkBackend {
     ) -> Result<PickedDraft> {
         self.ahead_s = 0.0;
         self.check_idle(conversation)?;
+        let end = self.conv(conversation)?.tokens.len() + steps;
+        self.within_proof(end as u64)?;
         self.discard()?;
         let (len, last_hidden, ok) = {
             let c = self.conv(conversation)?;
@@ -4835,6 +4845,7 @@ impl Backend for VkBackend {
         let _prompt = crate::audit::Prompt::enter();
         self.check_idle(request.conversation)?;
         let base = self.conv(request.conversation)?.tokens.len() as u64;
+        self.within_proof(base + request.tokens.len() as u64)?;
         // The rows of a short rest get the bits of a cold read only on the path of the rest.
         let before = if self.opts.reuse { base as usize } else { 0 };
         let native = self.prefill_usable(&request.options)
@@ -4934,7 +4945,8 @@ impl Backend for VkBackend {
             return Some(self.checkpoints_by_address());
         }
         // See `VkOptions::hold`.
-        Some((self.opts.max_checkpoints - u32::from(self.opts.reuse)) as usize)
+        let all = (self.opts.max_checkpoints - u32::from(self.opts.reuse)) as usize;
+        Some(all.saturating_sub(self.proof_checkpoints()))
     }
 
     fn tokens_left(&self) -> u64 {
@@ -4962,6 +4974,18 @@ impl Backend for VkBackend {
 
     fn tend_memory(&mut self, idle: bool) -> Result<bool> {
         self.tend(idle)
+    }
+
+    fn proven_len(&self) -> Option<u64> {
+        self.proven()
+    }
+
+    fn proof_places(&self) -> usize {
+        self.proof_room()
+    }
+
+    fn prove_longer(&mut self) -> Result<()> {
+        self.proof_round()
     }
 
     fn tends_memory(&self) -> bool {

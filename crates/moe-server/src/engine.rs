@@ -339,6 +339,12 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// Tokens up to which conversations are answered at once, while the engine still
+    /// prepares for longer ones; a longer request waits. `None`: it is ready for all.
+    fn ready_up_to(&self) -> Option<u64> {
+        None
+    }
+
     /// A short self-description of the engine as a JSON object (backend,
     /// draft settings, ...), shown under `engine` in the start-up log line and
     /// in `/health`. The default is `None`.

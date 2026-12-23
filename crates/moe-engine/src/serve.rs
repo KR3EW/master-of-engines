@@ -112,6 +112,10 @@ impl moe_server::Engine for Engine {
         Some(Engine::stats(self).to_json())
     }
 
+    fn ready_up_to(&self) -> Option<u64> {
+        Engine::stats(self).ready_up_to_tokens
+    }
+
     fn describe(&self) -> Option<serde_json::Value> {
         let config = self.config();
         Some(serde_json::json!({

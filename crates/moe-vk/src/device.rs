@@ -1285,6 +1285,9 @@ pub struct Gpu {
     pipe_keys: HashMap<String, PipelineId>,
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
     admitted: std::collections::BTreeMap<u32, u8>,
+    /// The same for a further proof at longer contexts, which starts from nothing: what ran
+    /// alone with little work is no evidence for much ([`Gpu::begin_proof`]).
+    proving: Option<std::collections::BTreeMap<u32, u8>>,
     check_barriers: bool,
     /// Shared buffer of the guard words (created with the first guarded
     /// sequence), the number of guarded submissions so far, and the start
@@ -1393,6 +1396,7 @@ impl Gpu {
                     pipe_keys: HashMap::new(),
                     pipe_access: Vec::new(),
                     admitted: Default::default(),
+                    proving: None,
                     check_barriers: crate::hazard::enabled(),
                     guard: None,
                     guard_count: 0,
@@ -2229,6 +2233,29 @@ impl Gpu {
         self.cache_walk.as_ref()
     }
 
+    /// The kernels that ran alone in both rounds, as counted for the submission at hand.
+    fn evidence(&self) -> &std::collections::BTreeMap<u32, u8> {
+        match &self.proving {
+            Some(book) if audit::phase() < 4 => book,
+            _ => &self.admitted,
+        }
+    }
+
+    /// Begins a further proof: its bundled round takes only kernels that ran alone in both of
+    /// its own rounds. Requests in between keep the evidence they had.
+    pub fn begin_proof(&mut self) {
+        self.proving = Some(Default::default());
+    }
+
+    /// Ends it: what it proved counts for requests.
+    pub fn end_proof(&mut self) {
+        for (id, rounds) in self.proving.take().into_iter().flatten() {
+            if rounds == 3 {
+                self.admitted.insert(id, 3);
+            }
+        }
+    }
+
     /// The round of the warm-up that follows, for [`Gpu::unproven`].
     pub fn note_walk_round(&mut self, round: u8) {
         if let Some(walk) = &mut self.cache_walk {
@@ -2236,13 +2263,18 @@ impl Gpu {
         }
     }
 
-    /// In a walk that went through all rounds: how many pipelines the last one used, and the
-    /// keys of those the first two did not both run. A device would stop at these.
-    pub fn unproven(&self) -> (usize, Vec<&str>) {
+    /// In a walk: how many pipelines round `used_in` used, and the keys of those that neither
+    /// pair of rounds in `alone` ran both times (`r`: rounds `r` and `r + 1`). A device would
+    /// stop at these.
+    pub fn unproven(&self, used_in: u8, alone: &[u8]) -> (usize, Vec<&str>) {
         let rounds = self.cache_walk.as_ref().map(|w| &w.rounds);
-        let last = rounds.into_iter().flatten().filter(|(_, r)| **r & 4 != 0);
+        let last = rounds
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| **r >> used_in & 1 != 0);
+        let proven = |r: u8| alone.iter().any(|first| r >> first & 3 == 3);
         let (mut used, mut missing) = (0, Vec::new());
-        for (id, _) in last.inspect(|_| used += 1).filter(|(_, r)| **r & 3 != 3) {
+        for (id, _) in last.inspect(|_| used += 1).filter(|(_, r)| !proven(**r)) {
             let key = self.pipe_keys.iter().find(|(_, p)| p.0 == *id);
             missing.push(key.map_or("?", |(k, _)| k.as_str()));
         }
@@ -3109,7 +3141,10 @@ impl Gpu {
         if audit::active() {
             let phase = audit::phase();
             if phase >= 3
-                && let Some(id) = rec.used.iter().find(|id| self.admitted.get(id) != Some(&3))
+                && let Some(id) = rec
+                    .used
+                    .iter()
+                    .find(|id| self.evidence().get(id) != Some(&3))
             {
                 audit::stop(format_args!("pipeline {id} missing isolated evidence"));
             }
@@ -3164,7 +3199,8 @@ impl Gpu {
                 if matches!(phase, 1 | 2)
                     && let Ok(id) = u32::try_from(rec.details[s].2)
                 {
-                    *self.admitted.entry(id).or_default() |= phase;
+                    let book = self.proving.as_mut().unwrap_or(&mut self.admitted);
+                    *book.entry(id).or_default() |= phase;
                 }
                 rec.took(s, ns as u64);
                 stats.seconds.push(ns as f64 * 1e-9);
@@ -3338,7 +3374,7 @@ impl Gpu {
         let auditing = audit::active();
         if auditing {
             for id in parts.iter().flat_map(|p| &p.used) {
-                if self.admitted.get(id) != Some(&3) {
+                if self.evidence().get(id) != Some(&3) {
                     audit::stop(format_args!("pipeline {id} missing isolated evidence"));
                 }
             }

@@ -1,0 +1,117 @@
+//! A proof of the kernels that goes on while the server is open: conversations up to a length
+//! are served, longer ones wait until the work of their length has run alone twice.
+//!
+//! Everything here is called by the one thread that owns the backend, so the rounds of the
+//! proof and the passes of requests never submit at the same time. The backend itself refuses
+//! every row beyond the proven length, whatever its caller does.
+
+use super::VkBackend;
+use crate::error::{Error, Result};
+
+/// Checkpoints kept free for the rounds.
+const CHECKPOINTS: usize = 4;
+
+/// What proves the longer conversations. One value goes through all rounds.
+pub trait LaterProof: Send {
+    /// The next round. `true`: it was the last one.
+    fn round(&mut self, vk: &mut VkBackend) -> Result<bool>;
+    /// Puts the backend back to serving, after any round.
+    fn serve(&mut self, vk: &mut VkBackend) -> Result<()>;
+}
+
+pub(super) struct Later {
+    /// `None` while a round runs.
+    proof: Option<Box<dyn LaterProof>>,
+    proven: u64,
+    /// Conversations the rounds open.
+    places: usize,
+    /// A round has run since the last request.
+    away: bool,
+}
+
+impl VkBackend {
+    /// Serves conversations of up to `proven` tokens from now on; `proof` proves the rest,
+    /// one round per call of [`moe_core::Backend::prove_longer`], and opens at most `places`
+    /// conversations.
+    pub fn prove_later(&mut self, proven: u64, places: usize, proof: Box<dyn LaterProof>) {
+        self.later = Some(Later {
+            proof: Some(proof),
+            proven,
+            places,
+            away: false,
+        });
+    }
+
+    /// [`crate::device::Gpu::begin_proof`].
+    pub fn begin_proof(&mut self) {
+        self.gpu.begin_proof();
+    }
+
+    /// [`crate::device::Gpu::end_proof`].
+    pub fn end_proof(&mut self) {
+        self.gpu.end_proof();
+    }
+
+    pub(super) fn proven(&self) -> Option<u64> {
+        self.later.as_ref().map(|l| l.proven)
+    }
+
+    pub(super) fn proof_room(&self) -> usize {
+        self.later.as_ref().map_or(0, |l| l.places)
+    }
+
+    pub(super) fn proof_checkpoints(&self) -> usize {
+        self.later.as_ref().map_or(0, |_| CHECKPOINTS)
+    }
+
+    /// Before every pass, draft and prompt that reaches `end` tokens: refuses what is not
+    /// proven yet, and ends the state a round left.
+    pub(super) fn within_proof(&mut self, end: u64) -> Result<()> {
+        let Some(later) = &mut self.later else {
+            return Ok(());
+        };
+        if later.proof.is_none() {
+            return Ok(());
+        }
+        if end > later.proven {
+            return Err(Error::Plan(format!(
+                "{end} tokens, but only {} are proven yet",
+                later.proven
+            )));
+        }
+        if !later.away {
+            return Ok(());
+        }
+        later.away = false;
+        let Some(mut proof) = later.proof.take() else {
+            return Ok(());
+        };
+        let served = proof.serve(self);
+        if let Some(later) = &mut self.later {
+            later.proof = Some(proof);
+        }
+        served
+    }
+
+    pub(super) fn proof_round(&mut self) -> Result<()> {
+        if self.later.is_none() {
+            return Ok(());
+        }
+        if self.reads_prompt() {
+            return Err(Error::Plan("a proof while a prompt is read".into()));
+        }
+        self.discard()?;
+        let Some(mut proof) = self.later.as_mut().and_then(|l| l.proof.take()) else {
+            return Err(Error::Plan("a proof inside a proof".into()));
+        };
+        if proof.round(self)? {
+            self.later = None;
+            return proof.serve(self);
+        }
+        if let Some(later) = &mut self.later {
+            later.away = true;
+            later.proof = Some(proof);
+        }
+        Ok(())
+    }
+}

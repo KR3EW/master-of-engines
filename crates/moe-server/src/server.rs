@@ -600,6 +600,11 @@ async fn health(State(inner): State<Arc<Inner>>) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "model": models.first().map(|model| model.id.clone()),
         "models": models.iter().map(|model| model_json(&inner, model)).collect::<Vec<_>>(),
+        // Longer requests are taken too: they wait. So `status` is `ok` from the start.
+        "ready_up_to_tokens": inner
+            .engine
+            .ready_up_to()
+            .or(models.first().map(|model| u64::from(model.context_length))),
         "requests": {
             "active": inner.active(),
             "queued": inner.queued.load(Ordering::Relaxed),

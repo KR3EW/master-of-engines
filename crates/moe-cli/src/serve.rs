@@ -123,6 +123,13 @@ pub struct Args {
     /// memory plan and the free memory of the machine; without a profile: off.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(model::MAX_HELD)))]
     hold: Option<u32>,
+    /// Open the server as soon as conversations of up to this many tokens are proven on the
+    /// device. Longer ones are proven when no request is there; a request that needs one
+    /// waits for it, and so do the others meanwhile. `/health` says how far the server is
+    /// (`ready_up_to_tokens`). Needs --device-profile; not with --grow-context. Default:
+    /// everything is proven before the server opens.
+    #[arg(long, value_name = "TOKENS")]
+    open_at: Option<u32>,
     /// With --hold: host memory for conversations that leave the device (bytes, or with a
     /// suffix K, M, G, T; 0: none). A later prompt takes them back without reading.
     #[arg(long, value_parser = model::parse_bytes, default_value = "0")]
@@ -323,6 +330,20 @@ pub fn run(args: &Args) -> Result<String, String> {
             args.hold,
             free,
         )?);
+        backend.open_at = args.open_at;
+        model::check_open_at(&backend)?;
+        // The later rounds take places of finished conversations, and two must be left.
+        let needed = model::proof_places(backend.users.unwrap_or(1)) as u32 + 2;
+        if let (Some(_), Some(held)) = (backend.open_at, backend.hold)
+            && held < needed
+        {
+            log(
+                &json!({"event": "open_at", "off": format!("room for {held} finished conversations, {needed} needed")}),
+            );
+            backend.open_at = None;
+        }
+    } else if args.open_at.is_some() {
+        return Err("--open-at needs --device-profile".into());
     } else if args.park_bytes > 0 {
         return Err("--park-bytes needs --hold or --device-profile".into());
     }

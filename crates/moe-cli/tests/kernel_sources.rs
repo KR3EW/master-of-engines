@@ -182,3 +182,34 @@ fn every_kernel_runs_alone_in_two_rounds() {
         assert!(!proven.is_empty());
     }
 }
+
+/// `--open-at`: requests before and between the later rounds use only kernels of the first
+/// proof, the later rounds run every kernel alone twice again at the full context, and a prompt
+/// beyond the proven length is refused until then.
+#[test]
+fn an_early_server_uses_no_kernel_before_its_two_rounds() {
+    for users in ["1", "8"] {
+        let dir = TempDir::new("open-at").unwrap();
+        let text = moe_kernels(
+            &dir.path().join("sources"),
+            &[
+                "--only",
+                "preset/c24576/p10240",
+                "--rounds",
+                users,
+                "--open-at",
+                "4096",
+            ],
+        );
+        for step in [
+            "rounds: ",
+            "requests before: ",
+            "later rounds: ",
+            "requests after: ",
+        ] {
+            let proven = text.lines().find(|l| l.starts_with(step));
+            println!("{users}: {proven:?}");
+            assert!(proven.is_some(), "{step}");
+        }
+    }
+}

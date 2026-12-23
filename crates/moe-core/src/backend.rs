@@ -597,6 +597,23 @@ pub trait Backend {
         Ok(true)
     }
 
+    /// Tokens up to which conversations may grow so far, while longer ones still have to be
+    /// proven ([`Backend::prove_longer`]). `None`: nothing is left to prove.
+    fn proven_len(&self) -> Option<u64> {
+        None
+    }
+
+    /// Conversations the proof opens: the caller keeps as many places free until it is over.
+    fn proof_places(&self) -> usize {
+        0
+    }
+
+    /// One round of the proof. The caller calls it between passes, with no prompt under way;
+    /// conversations keep their state. An error means the device must not go on.
+    fn prove_longer(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Upkeep of the conversation memory between passes; `idle`: nothing is being read or
     /// written. `true`: the machine is short of memory and idle conversations should go.
     fn tend_memory(&mut self, idle: bool) -> Result<bool, Self::Error> {

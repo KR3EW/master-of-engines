@@ -14,6 +14,9 @@ struct Trace {
     row: Vec<u8>,
     epoch: Option<std::time::Instant>,
     n: u64,
+    /// Submissions outside requests, the slow ones among them and the longest: what an
+    /// admission is judged by.
+    tried: u64,
     slow: u64,
     max: u64,
     uploads: u64,
@@ -49,6 +52,7 @@ pub fn start_guarded(path: Option<&std::path::Path>, direct: bool) -> Result<(),
             row: Vec::with_capacity(256),
             epoch: Some(std::time::Instant::now()),
             n: 0,
+            tried: 0,
             slow: 0,
             max: 0,
             uploads: 0,
@@ -111,7 +115,7 @@ pub fn advance() {
     let Some(lock) = TRACE.get() else { return };
     let t = lock.lock().unwrap_or_else(|_| stop("trace lock"));
     let old = PHASE.fetch_add(1, Ordering::SeqCst);
-    if old >= 4 || (old >= 2 && (t.uploads == 0 || !ready(t.n, t.slow, t.max))) {
+    if old >= 4 || (old >= 2 && (t.uploads == 0 || !ready(t.tried, t.slow, t.max))) {
         stop("first use rejected")
     }
     if old == 3 {
@@ -119,6 +123,38 @@ pub fn advance() {
             "{{\"event\":\"admitted\",\"n\":{},\"max_ns\":{},\"slow\":{},\"uploads\":{},\"upload_bytes\":{}}}",
             t.n, t.max, t.slow, t.uploads, t.bytes
         );
+    }
+}
+/// Between requests: the submissions that follow belong to round 1, 2 or 3 of a further proof
+/// (alone, alone, bundled). Only one thread submits, so no request can run meanwhile.
+pub fn enter_round(round: u8) {
+    if !active() {
+        return;
+    }
+    if !(1..=3).contains(&round) || phase() != 4 {
+        stop("round of a further proof outside serving")
+    }
+    if round == 3 {
+        judge()
+    }
+    PHASE.store(round, Ordering::SeqCst);
+}
+/// Ends a round of [`enter_round`]: requests may follow.
+pub fn leave_round() {
+    if !active() {
+        return;
+    }
+    if !matches!(phase(), 1..=3) {
+        stop("no round of a further proof")
+    }
+    judge();
+    PHASE.store(4, Ordering::SeqCst);
+}
+fn judge() {
+    let Some(lock) = TRACE.get() else { return };
+    let t = lock.lock().unwrap_or_else(|_| stop("trace lock"));
+    if !ready(t.tried, t.slow, t.max) {
+        stop("first use rejected")
     }
 }
 pub(crate) fn note(
@@ -137,8 +173,11 @@ pub(crate) fn note(
     t.n += 1;
     let id = t.n;
     let path = path();
-    t.max = t.max.max(ns as u64);
-    t.slow += u64::from(ns >= 200_000_000);
+    if phase != "request" {
+        t.tried += 1;
+        t.max = t.max.max(ns as u64);
+        t.slow += u64::from(ns >= 200_000_000);
+    }
     if phase == "upload" && kind == "copy" {
         t.uploads += 1;
         t.bytes += bytes;
@@ -423,6 +462,13 @@ fn file_is_optional_not_admission() {
         if i < 4 {
             advance();
         }
+    }
+    // A further proof between requests goes through the same three rounds.
+    for round in 1..=3 {
+        enter_round(round);
+        assert_eq!((phase(), single(), half()), (round, round < 3, round == 3));
+        leave_round();
+        assert_eq!(phase(), 4);
     }
     complete();
 }

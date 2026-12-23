@@ -35,7 +35,7 @@ makes it use the real tokenizer and prompt format, `MOE_TOY_DELAY_MS` sets the p
 |---|---|
 | `POST /v1/chat/completions` | Chat completion, with or without `stream` |
 | `GET /v1/models` | The models of the engine with context length and capabilities |
-| `GET /health` | Self-description: status, version, model, active and waiting requests, default sampling and where it comes from, limits, the parameter lists below, and the engine's description of itself (`engine`). Always open, also when a key is set. HTTP 503 with `"status": "no_model"` if the engine serves no model |
+| `GET /health` | Self-description: status, version, model, active and waiting requests, default sampling and where it comes from, limits, how many tokens a conversation may have without waiting for the warm-up (`ready_up_to_tokens`, see `--open-at`), the parameter lists below, and the engine's description of itself (`engine`). Always open, also when a key is set. HTTP 503 with `"status": "no_model"` if the engine serves no model |
 | `GET /v1/moe/stats` | Counters as JSON: requests, completed, cancelled, rejected, busy, errors, token totals, active, queued; and under `engine` the counters the engine reports (see "Engine counters") |
 
 Any other path answers 404 (`unknown_route`), a wrong method 405 (`method_not_allowed`), both in

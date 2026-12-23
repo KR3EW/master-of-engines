@@ -231,6 +231,10 @@ pub struct BackendArgs {
     /// All rounds of the warm-up also where nothing computes (`moe kernels --rounds`).
     #[arg(skip)]
     pub all_rounds: bool,
+    /// Open the server once conversations of up to this many tokens are proven, and prove
+    /// longer ones when it is idle or as soon as one is asked for (`moe serve --open-at`).
+    #[arg(skip)]
+    pub open_at: Option<u32>,
 }
 
 /// A loaded backend of either kind.
@@ -680,6 +684,48 @@ pub fn plan_only(dir: &Path, args: &BackendArgs) -> Result<serde_json::Value, St
     vulkan_plan(dir, &mut opts, args.hold)
 }
 
+/// Conversations the rounds of [`LaterRounds`] have open at the same time: the long one and a
+/// copy, or one for every user.
+pub fn proof_places(users: u32) -> usize {
+    users as usize + 1
+}
+
+/// What `--open-at` needs that can be told before anything is loaded.
+pub fn check_open_at(args: &BackendArgs) -> Result<(), String> {
+    let Some(tokens) = args.open_at else {
+        return Ok(());
+    };
+    if args.profile.is_none() {
+        return Err("--open-at needs --device-profile".into());
+    }
+    if args.grow_context {
+        return Err("--open-at does not go with --grow-context".into());
+    }
+    if tokens < OPEN_AT_LEAST || tokens >= args.max_context {
+        return Err(format!(
+            "--open-at: expected at least {OPEN_AT_LEAST} tokens and fewer than --max-context"
+        ));
+    }
+    Ok(())
+}
+
+/// Shortest `--open-at`: the attention has to select in the first proof too.
+const OPEN_AT_LEAST: u32 = 4096;
+
+/// In a walk: fails if round `used_in` used a kernel that no pair of rounds in `alone` proved.
+fn proven_alone(vk: &VkBackend, what: &str, used_in: u8, alone: &[u8]) -> Result<(), String> {
+    let (used, missing) = vk.gpu().unproven(used_in, alone);
+    if used == 0 || !missing.is_empty() {
+        return Err(format!(
+            "{what}: {} of {used} kernels not proven alone in both rounds: {}",
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
+    eprintln!("{what}: {used} kernels, each alone in both");
+    Ok(())
+}
+
 fn load_vulkan(
     dir: &Path,
     args: &BackendArgs,
@@ -726,7 +772,20 @@ fn load_vulkan(
     } else {
         0
     };
-    let mut handed_on = WarmRounds::default();
+    let how = WarmUse {
+        max_rows: args.max_pass_rows as usize,
+        chain: args.profile.as_ref().is_some_and(|p| p.chain),
+        one: args.profile.as_ref().is_some_and(|p| p.one),
+        users: args.users.unwrap_or(1),
+        wide: copy_rows(args) > 4,
+    };
+    let all = backend.warm_context() as usize;
+    let mut handed_on = WarmRounds {
+        long: None,
+        keep: true,
+        context: args.open_at.map_or(all, |n| n as usize),
+        beside: false,
+    };
     for (round, isolated) in [true, true, false].into_iter().enumerate().skip(first) {
         moe_vk::audit::advance();
         backend.note_walk_round(round as u8);
@@ -735,16 +794,8 @@ fn load_vulkan(
             backend.set_submission_limits(args.budget * 0.5, args.abort_after);
         }
         handed_on.keep = isolated;
-        let (elapsed, two_rows) = warm_up(
-            &mut backend,
-            &mut handed_on,
-            args.max_pass_rows as usize,
-            args.profile.as_ref().is_some_and(|p| p.chain),
-            args.profile.as_ref().is_some_and(|p| p.one),
-            args.users.unwrap_or(1),
-            copy_rows(args) > 4,
-        )
-        .map_err(|e| format!("first use: {e}"))?;
+        let (elapsed, two_rows) =
+            warm_up(&mut backend, &mut handed_on, how).map_err(|e| format!("first use: {e}"))?;
         if !isolated {
             plan["startup"]["two_row_submissions"] = serde_json::json!(two_rows);
         }
@@ -753,15 +804,7 @@ fn load_vulkan(
         backend.reset_prefill_learning();
     }
     if args.all_rounds {
-        let (used, missing) = backend.gpu().unproven();
-        if used == 0 || !missing.is_empty() {
-            return Err(format!(
-                "{} of {used} kernels not proven alone in both rounds: {}",
-                missing.len(),
-                missing.join(", ")
-            ));
-        }
-        eprintln!("rounds: {used} kernels, each alone in both");
+        proven_alone(&backend, "rounds", 2, &[0])?;
     }
     backend.set_submission_limits(args.budget, args.abort_after);
     // Folding changes the submissions, not the kernels, and needs measured rehearsals.
@@ -784,6 +827,29 @@ fn load_vulkan(
     }
     plan["first_use_seconds"] = serde_json::json!(seconds);
     plan["first_use_abort_after_s"] = serde_json::json!(first_use);
+    if let Some(open_at) = args.open_at {
+        plan["open_at"] = serde_json::json!(open_at);
+        let later = LaterRounds {
+            rounds: WarmRounds {
+                long: None,
+                keep: true,
+                context: all,
+                beside: true,
+            },
+            how,
+            next: 1,
+            budget: args.budget,
+            abort_after: args.abort_after,
+            shortlist,
+            fold: how.one && !moe_vk::null_driver::enabled(),
+            seconds: 0.0,
+        };
+        backend.prove_later(u64::from(open_at), proof_places(how.users), Box::new(later));
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"ready","up_to_tokens":open_at,"complete":false})
+        );
+    }
     Ok((backend, plan))
 }
 
@@ -798,6 +864,10 @@ pub fn record_kernels(
     use moe_core::Backend as _;
     let (mut vk, _) = load_vulkan(dir, args, context)?;
     let chunk = args.prefill_chunk.unwrap_or(4096);
+    if let Some(open_at) = args.open_at {
+        open_early(&mut vk, open_at as usize, chunk)?;
+        return Ok(vk.recorded_kernels());
+    }
     let longest = context as usize - 32;
     let mut lengths = vec![1, 21, 31, 32, 33, 516, 1005, 1899, 2047, 2048, 2049, 3000];
     lengths.extend(
@@ -821,6 +891,54 @@ pub fn record_kernels(
             .map_err(|e| format!("conversations: {e}"))?;
     }
     Ok(vk.recorded_kernels())
+}
+
+/// What a server with `--open-at` does, in a walk: short prompts and answers before the later
+/// rounds and between them, the rounds, and a long prompt. A kernel without its own two rounds
+/// alone is an error at every step, and so is a long prompt that comes too early.
+fn open_early(vk: &mut VkBackend, open_at: usize, chunk: usize) -> Result<(), String> {
+    use moe_core::{Backend as _, PassOptions};
+    let short = |vk: &mut VkBackend, conversation: u64| -> Result<(), moe_vk::Error> {
+        vk.note_walk_round(WALK_BEFORE);
+        for n in [1, 31, 33, 516, 1899, 2047, 2049, 3000, open_at - 136] {
+            vk.open(conversation)?;
+            read_prompt(vk, conversation, n, chunk)?;
+            vk.close(conversation)?;
+        }
+        vk.open(conversation)?;
+        for n in [2300, 70, 900] {
+            read_prompt(vk, conversation, n, chunk)?;
+        }
+        for n in [1, 2, 3, 4, 8] {
+            let at = vk.committed_len(conversation).unwrap_or(0) as usize;
+            let rows = warm_chain(conversation, at, &warm_tokens(3, n, vk.desc().vocab), true);
+            vk.forward(&rows, &PassOptions { mtp_context: true })?;
+            vk.commit(&[0])?;
+        }
+        vk.mtp_draft(conversation, toks_first(vk.desc().vocab), 3)?;
+        if read_prompt(vk, conversation, open_at, chunk).is_ok() {
+            return Err(moe_vk::Error::Plan("a long prompt came too early".into()));
+        }
+        vk.close(conversation)
+    };
+    let mut conversation = 1;
+    while vk.proven_len().is_some() {
+        short(vk, conversation).map_err(|e| format!("before round {conversation}: {e}"))?;
+        vk.prove_longer().map_err(|e| format!("later: {e}"))?;
+        conversation += 1;
+    }
+    if conversation != 4 {
+        return Err(format!("{} later rounds", conversation - 1));
+    }
+    proven_alone(vk, "requests before", WALK_BEFORE, &[0])?;
+    proven_alone(vk, "later rounds", LATER_ROUND + 2, &[LATER_ROUND])?;
+    vk.note_walk_round(WALK_BEFORE + 1);
+    let longest = vk.max_context() as usize - 136;
+    vk.open(conversation)
+        .and_then(|()| read_prompt(vk, conversation, longest, chunk))
+        .and_then(|()| vk.close(conversation))
+        .map_err(|e| format!("long prompt: {e}"))?;
+    proven_alone(vk, "requests after", WALK_BEFORE + 1, &[LATER_ROUND])
 }
 
 fn read_prompt(
@@ -953,11 +1071,97 @@ struct WarmPrompt {
 }
 
 /// What the rounds of the warm-up hand on.
-#[derive(Default)]
 struct WarmRounds {
     long: Option<WarmPrompt>,
     /// Another round follows, which goes on from the long prompt.
     keep: bool,
+    /// The context the long prompt nearly fills.
+    context: usize,
+    /// Only the long prompt, in conversations beside those of requests.
+    beside: bool,
+}
+
+/// How the rounds use the backend; the same in all of them.
+#[derive(Clone, Copy)]
+struct WarmUse {
+    max_rows: usize,
+    chain: bool,
+    one: bool,
+    users: u32,
+    wide: bool,
+}
+
+/// First conversation of the rounds that run beside requests; the engine counts from 1.
+const BESIDE: u64 = 1 << 40;
+/// First round of the further proof as a walk counts them, and the marks of the prompts that
+/// a walk reads before and after it.
+const LATER_ROUND: u8 = 3;
+const WALK_BEFORE: u8 = 6;
+
+/// The warm-up at the full context, after the server has opened (`--open-at`): the same three
+/// rounds, limits and checks, one per call.
+struct LaterRounds {
+    rounds: WarmRounds,
+    how: WarmUse,
+    next: u8,
+    budget: f64,
+    abort_after: f64,
+    shortlist: bool,
+    fold: bool,
+    seconds: f64,
+}
+
+impl moe_vk::backend::LaterProof for LaterRounds {
+    fn round(&mut self, vk: &mut VkBackend) -> Result<bool, moe_vk::Error> {
+        let round = self.next;
+        self.next += 1;
+        let isolated = round < 3;
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"proof","round":round,"of":3,"up_to_tokens":self.rounds.context})
+        );
+        if round == 1 {
+            vk.begin_proof();
+        }
+        if self.fold {
+            vk.set_decode_one(false)?;
+        }
+        vk.set_draft_shortlist_enabled(true);
+        vk.note_walk_round(LATER_ROUND + round - 1);
+        moe_vk::audit::enter_round(round);
+        vk.warm_mode(isolated);
+        if !isolated {
+            vk.forget_folds();
+        }
+        let budget = if isolated { 1.0 } else { 0.5 } * self.budget;
+        vk.set_submission_limits(budget, self.abort_after);
+        self.rounds.keep = isolated;
+        let (elapsed, _) = warm_up(vk, &mut self.rounds, self.how)?;
+        self.seconds += elapsed;
+        vk.reset_prefill_learning();
+        moe_vk::audit::leave_round();
+        if !isolated {
+            vk.end_proof();
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"ready","up_to_tokens":self.rounds.context,"complete":true,"proof_s":self.seconds})
+            );
+        }
+        Ok(!isolated)
+    }
+
+    fn serve(&mut self, vk: &mut VkBackend) -> Result<(), moe_vk::Error> {
+        if self.next <= 3 {
+            // The programs of a round alone are of no use to a request.
+            vk.warm_mode(false);
+        }
+        vk.set_submission_limits(self.budget, self.abort_after);
+        vk.set_draft_shortlist_enabled(self.shortlist);
+        if self.fold {
+            vk.set_decode_one(true)?;
+        }
+        vk.record_decode().map(|_| ())
+    }
 }
 
 /// One round of the warm-up. The first reads a prompt near the longest context as a whole and
@@ -966,12 +1170,15 @@ struct WarmRounds {
 fn warm_up(
     vk: &mut VkBackend,
     rounds: &mut WarmRounds,
-    max_rows: usize,
-    chain: bool,
-    one: bool,
-    users: u32,
-    wide: bool,
+    how: WarmUse,
 ) -> Result<(f64, Vec<u32>), moe_vk::Error> {
+    let WarmUse {
+        max_rows,
+        chain,
+        one,
+        users,
+        wide,
+    } = how;
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
 
@@ -1045,7 +1252,7 @@ fn warm_up(
         // limit cover both indexer paths. Fork to exercise both samplers and
         // the non-MTP path without rereading the prefix or changing weights.
         let spare = if vk.has_blocks() { BLOCK_ROWS + 8 } else { 32 };
-        let longest = (vk.warm_context() as usize)
+        let longest = (rounds.context)
             .checked_sub(spare)
             .ok_or_else(|| moe_vk::Error::Plan("warmup needs 32 spare positions".into()))?;
         let short = desc.attn.topk.saturating_sub(24).clamp(32, 516);
@@ -1062,8 +1269,9 @@ fn warm_up(
         }
         // The long conversation stays open next to the short one, a copy or all users.
         let stays = vk.max_conversations() as usize >= (users as usize + 2).max(3);
-        for (i, want) in [short, longest].into_iter().enumerate() {
-            let conversation = i as u64 + 1;
+        let (skip, first) = if rounds.beside { (1, BESIDE) } else { (0, 0) };
+        for (i, want) in [short, longest].into_iter().enumerate().skip(skip) {
+            let conversation = first + i as u64 + 1;
             let chunk = vk.prefill_chunk().unwrap_or(2048).max(1);
             let tokens = warm_tokens(8, want, vocab);
             // Where the last full chunk begins, for a prompt that stays.
@@ -1185,6 +1393,9 @@ fn warm_up(
                 rounds.long = None;
                 vk.close(conversation)?;
             }
+        }
+        if rounds.beside {
+            return Ok(());
         }
         // The prompt kernels of longer contexts, on a prompt of two chunks.
         for class in vk.further_classes() {

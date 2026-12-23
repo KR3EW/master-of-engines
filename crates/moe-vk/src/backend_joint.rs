@@ -59,6 +59,8 @@ impl VkBackend {
             || self.prefill_blocked.is_some()
             // Growing memory moves the buffers of the path with the longest prompt.
             || self.memory.is_some()
+            // Until longer conversations are proven, prompts are read as the proof read them.
+            || self.later.is_some()
             || !self.prefill_usable(options)
         {
             return Ok(false);
