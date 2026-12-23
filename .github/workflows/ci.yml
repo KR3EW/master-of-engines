@@ -63,7 +63,7 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -218,13 +218,16 @@ jobs:
   # the abort limit per submission of the tests is raised for this job only
   # (MOE_VK_TEST_ABORT_S, read by the tests).
   #
-  # Seven parts run side by side, split by the name of the test file: the kernel variants
+  # Eight parts run side by side, split by the name of the test file: the kernel variants
   # of the device searches in two parts (the trunk: tests/variant3*.rs and variant4*.rs;
   # the experts: every other tests/v*.rs), the kernel choice and the walk over a kernel
   # cache (tests/k*.rs), the kernels of the prefill path against their twins
   # (tests/prefill_gdp*.rs, prefill_f16*.rs, pvariant*.rs), the prefill path itself (every
   # other tests/p*.rs), the backend end to end (tests/backend_*.rs) and the kernels (the
-  # unit tests and all other test files). Every test file belongs to exactly one part; a
+  # unit tests and all other test files). The part engine runs the
+  # tests of moe-engine that need a device (tests/*_vk.rs): what several users, kept
+  # conversations and a cold read answer, token by token. It runs one test at a time, because
+  # some of them wait on purpose, and checks the barriers. Every test file belongs to exactly one part; a
   # new one lands in a part by its name. The parts are cut so that none comes near the
   # time limit of the job on a slow runner.
   vulkan:
@@ -234,7 +237,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [backend, choice, kernels, prefill, prefill-kernels, variants-expert, variants-trunk]
+        part: [backend, choice, engine, kernels, prefill, prefill-kernels, variants-expert, variants-trunk]
     permissions:
       contents: read
     steps:
@@ -281,7 +284,7 @@ jobs:
       # with SKIP (followed by the name of the test, or by a colon) and pass. Here both
       # are installed, so such a line is an error, except for the tests that need buffers
       # of a real model.
-      - name: cargo test -p moe-vk
+      - name: cargo test
         env:
           PART: ${{ matrix.part }}
           MOE_VK_TEST_ABORT_S: "120"
@@ -290,18 +293,24 @@ jobs:
           ALLOW_SKIP: "^SKIP ((nano_shape_prefill_equals_the_write_path|nano_shape_g_slice_128_prefill_equals_the_write_path|a_chunk_of_2048_runs_in_a_few_dozen_submissions): no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)|slices_of_128_match_the_twin_in_the_real_widths: MOE_NANO_SYNTH_DIR is not set)$"
         run: |
           targets=()
+          package=moe-vk
           if [ "$PART" = kernels ]; then
             targets+=(--lib)
+          elif [ "$PART" = engine ]; then
+            package=moe-engine
+            export RUST_TEST_THREADS=1 MOE_VK_CHECK_BARRIERS=1
           fi
-          for file in crates/moe-vk/tests/*.rs; do
+          for file in crates/"$package"/tests/*.rs; do
             name="$(basename "$file" .rs)"
-            case "$name" in
-              variant3* | variant4*) part=variants-trunk ;;
-              v*) part=variants-expert ;;
-              k*) part=choice ;;
-              prefill_gdp* | prefill_f16* | pvariant*) part=prefill-kernels ;;
-              p*) part=prefill ;;
-              backend_*) part=backend ;;
+            case "$package/$name" in
+              moe-engine/*_vk) part=engine ;;
+              moe-engine/*) part=none ;;
+              moe-vk/variant3* | moe-vk/variant4*) part=variants-trunk ;;
+              moe-vk/v*) part=variants-expert ;;
+              moe-vk/k*) part=choice ;;
+              moe-vk/prefill_gdp* | moe-vk/prefill_f16* | moe-vk/pvariant*) part=prefill-kernels ;;
+              moe-vk/p*) part=prefill ;;
+              moe-vk/backend_*) part=backend ;;
               *) part=kernels ;;
             esac
             if [ "$part" = "$PART" ]; then
@@ -313,7 +322,7 @@ jobs:
             exit 2
           fi
           echo "part $PART: ${targets[*]}"
-          bash .github/scripts/test-no-skips.sh cargo test --locked --no-fail-fast -p moe-vk "${targets[@]}" -- --show-output
+          bash .github/scripts/test-no-skips.sh cargo test --locked --no-fail-fast -p "$package" "${targets[@]}" -- --show-output
 
   deny:
     name: cargo-deny
