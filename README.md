@@ -8,29 +8,32 @@ An inference engine built for one thing: running Mixture-of-Experts language mod
 ## How it compares
 
 Seven engines on the same machine with the same model and prompts, each with its own packing of the weights, on December
-23, 2026. Tokens per second, higher is better, unless the row says otherwise. Bold is the best value of a row.
+23, 2026. Tokens per second, higher is better, unless the row says otherwise. Bold is the best value of a row,
+without the first column.
 
-| | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Writing, one user | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
-| Copying a text | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
-| Editing a file | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
-| Reading 8k tokens | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
-| 4 users, together | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
-| 8 users, together | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
-| First word of a chat, ms (lower is better) | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
-| Deviation from the original weights, mean KL (lower is better) | 0.0156 | **0.0138** | 0.0183 | – | – | – | – |
+| | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Writing, one user | – | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
+| Writing a long answer | 85.3 (+8 %) | 75.9 | **80.9** | 73.4 ‡ | 74.8 | 68.8 | 56.2 | 78.8 |
+| Copying a text | – | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
+| Editing a file | 118.2 (+10 %) | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
+| Reading 8k tokens | 1,701 (+17 %) | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
+| 4 users, together | – | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
+| 8 users, together | – | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
+| First word of a chat, ms (lower is better) | – | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
+| Deviation from the original weights, mean KL (lower is better) | – | 0.0156 | **0.0138** | 0.0183 | – | – | – | – |
 
 - **MoE is not the fastest engine today.** Of 21 tasks it was clearly behind at least one other engine in 13 and never
   alone in front. When one user writes, it is level with the leaders.
-- **The table shows 0.1.2.** 0.2.0 has not been measured against the others yet. Against the defaults of 0.1.2, with one
-  user, it writes prose 7 to 8 % faster, edits 10 to 14 % faster and reads long prompts 13 to 21 % faster
-  ([values](#measurements)).
+- **† MoE 0.2.0 did not run in this comparison.** Its values are our own measurement of the same day on the same machine,
+  with other texts, so they carry no rank. In brackets: the gain over the defaults of 0.1.2 on exactly these texts. A
+  file that is edited can be easier or harder to predict, so look at the gain there, not at the value. The release
+  build itself has not run on the device yet ([details](#measurements)).
 - \* Super Roc skips part of the model's work by default and is not ranked. ‡ Our short length limits made faf insert a
   fixed sentence, so these values are not ranked. "–": not measured or not measurable. The KL values of Crucible, MoE and
   faf have overlapping 95 % ranges.
 
-All 14 speed rows, accuracy, versions, settings and how to repeat it: **[the full comparison](docs/comparison.md)**.
+All speed rows, accuracy, versions, settings and how to repeat it: **[the full comparison](docs/comparison.md)**.
 
 ## Why MoE
 
