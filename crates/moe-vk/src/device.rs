@@ -658,6 +658,28 @@ impl Capabilities {
     }
 }
 
+/// Whether subgroups of `lanes` lanes are among the sizes `lo..=hi` a device offers.
+fn offers_lanes((lo, hi): (u32, u32), lanes: u32) -> Result<()> {
+    if (lo..=hi).contains(&lanes) {
+        return Ok(());
+    }
+    Err(Error::Missing(format!(
+        "these matrix kernels need subgroups of {lanes} lanes; the device offers {lo} to {hi}"
+    )))
+}
+
+#[test]
+fn matrix_kernels_need_their_number_of_lanes() {
+    for range in [(32, 64), (8, 32), (32, 32)] {
+        assert!(offers_lanes(range, 32).is_ok());
+    }
+    // llvmpipe, and a device of 64 lanes only.
+    for range in [(8, 8), (64, 64)] {
+        let e = offers_lanes(range, 32).unwrap_err().to_string();
+        assert!(e.contains("subgroups of 32 lanes"), "{e}");
+    }
+}
+
 /// Whether compute pipelines may require a subgroup size, and the range.
 fn size_control_support(
     instance: &Instance,
@@ -2363,6 +2385,39 @@ impl Gpu {
         let id = PipelineId(self.pipes.len() as u32 - 1);
         self.pipe_keys.insert(key.to_string(), id);
         Ok(id)
+    }
+
+    /// Whether the matrix instruction does what the kernels of this crate ask of it: FP16
+    /// matrices of 16 x 16 with sums in `f32`, held by a subgroup of `lanes` lanes. A driver may
+    /// take kernels made for another number without a word: llvmpipe has 8 lanes, and with
+    /// kernels for 32 every subgroup works on the wrong tile.
+    ///
+    /// # Errors
+    /// What is missing.
+    pub fn check_matrix_instruction(&self, lanes: u32) -> Result<()> {
+        offers_lanes(
+            self.subgroup_size_range()
+                .unwrap_or((self.caps.subgroup_size, self.caps.subgroup_size)),
+            lanes,
+        )?;
+        let query = ash::khr::cooperative_matrix::Instance::new(&self._entry, &self.instance);
+        // SAFETY: a plain query on the instance and the physical device of this value.
+        let shapes = unsafe { query.get_physical_device_cooperative_matrix_properties(self.pd) }
+            .map_err(vk_err("cooperative matrix properties"))?;
+        let half = vk::ComponentTypeKHR::FLOAT16;
+        let single = vk::ComponentTypeKHR::FLOAT32;
+        let offered = shapes.iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                && (p.a_type, p.b_type) == (half, half)
+                && (p.c_type, p.result_type) == (single, single)
+                && p.scope == vk::ScopeKHR::SUBGROUP
+        });
+        if offered {
+            return Ok(());
+        }
+        Err(Error::Missing(
+            "the matrix kernels need 16 x 16 x 16 products of FP16 with sums in f32".into(),
+        ))
     }
 
     /// The subgroup sizes a pipeline may require (`VK_EXT_subgroup_size_control`

@@ -715,6 +715,11 @@ pub fn pipeline(
             "the rounding class device-f16 needs a device opened with cooperative matrices".into(),
         ));
     }
+    // The kernels that only convert values name the extension too, but hold no matrix.
+    if glsl.contains("coopmat<") {
+        // Made for this number of lanes: any other gives wrong values, not an error.
+        gpu.check_matrix_instruction(subgroup)?;
+    }
     match gpu.subgroup_size_range() {
         Some((lo, hi)) if (lo..=hi).contains(&subgroup) => {
             gpu.pipeline_with_subgroup_size(id, &words, subgroup)

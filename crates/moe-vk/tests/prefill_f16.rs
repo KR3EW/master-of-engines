@@ -94,6 +94,20 @@ fn kernels_of_the_class_translate_and_validate() {
     eprintln!("{} kernels of the class translated", srcs.len());
 }
 
+/// llvmpipe has the matrix instruction, but 8 lanes. It took the kernels for 32 without a word.
+fn refuses_kernels_for_other_lanes(mut gpu: Gpu) {
+    let own = gpu.caps().subgroup_size;
+    let (lo, hi) = gpu.subgroup_size_range().unwrap_or((own, own));
+    if (lo..=hi).contains(&32) || !have(&std::env::var("GLSLC").unwrap_or("glslc".into())) {
+        return;
+    }
+    let mut kernels = moe_vk::Kernels::new(None);
+    let (id, g) = pf16::determinism_glsl(&pf16::DENSE).expect("glsl");
+    let e = pf16::pipeline(&mut gpu, &mut kernels, &id, &g, 32).expect_err("refused");
+    assert!(e.to_string().contains("subgroups of 32 lanes"), "{e}");
+    println!("refused: {e}");
+}
+
 #[test]
 fn a_device_without_cooperative_matrices_refuses_the_class() {
     // This capability check creates no model buffers.
@@ -109,6 +123,7 @@ fn a_device_without_cooperative_matrices_refuses_the_class() {
                 "device {} offers cooperative matrices",
                 gpu.caps().device_name
             );
+            refuses_kernels_for_other_lanes(gpu);
         }
         Err(e) => {
             let s = e.to_string();

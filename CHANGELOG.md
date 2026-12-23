@@ -4,7 +4,7 @@
 
 Work towards 0.2.1. **Nothing in this section has run on the device yet, so it says nothing about speed.** Where bits are
 said to be the same, they were compared on a software Vulkan driver or on the processor, as noted. Everything new is off
-by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1060 modules.
+by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1135 modules.
 
 ### Added
 
@@ -15,6 +15,8 @@ by default unless it stands under "Without a switch". The kernel cache of 0.2.0 
 - `--calibrate` rounds the weights for the inputs they see. On the processor, over the answers of 24 chats, the divergence
   from the exact weights was 0.0082 nats instead of 0.0139. Answers differ from those without it.
 - `--check-weights` compares the weight files with their checksums while they load; `moe check DIR` does it without a device.
+- `--read-first FILE` reads the beginning of chats before the server opens. It helps only where the prompt of the client
+  begins with the same words; a date in the system prompt ends the match there.
 - `--open-at N` opens the server once conversations of N tokens are proven and proves longer ones later.
 - `--join-prompts N` reads short prompts that wait at the same time in one chunk. Same bits on the software driver.
 - `--background auto`: requests with `service_tier: "flex"` give way to all others.
@@ -26,6 +28,13 @@ by default unless it stands under "Without a switch". The kernel cache of 0.2.0 
   `prefill.moe_beside`, `prefill.gdp_beside`, and in `write.fast` `head_scan`, `attn_uniform`, `eight_rows` and
   `mtp_context`. `join`, `pdense_live` and `mtp_context` were compared on the software driver. `mul_add = fma` there gives
   other bits, the same in every form of a kernel.
+- `prefill.even_rows` puts the rows of the matrix operands in workgroup memory a multiple of 16 bytes apart, as Vulkan
+  asks (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). `prefill.expert_space` keeps the inner rows of the experts
+  out of each other's places in the cache. Both gave the same words when the kernels ran on a processor.
+- `prefill.small_experts` computes expert tiles of at most eight rows without the matrix instructions. It rounds in
+  another order; on the processor the divergence from the exact weights did not grow. Not together with `expert_space`.
+- `write.fast.draft_order = chains` and `write.fast.moe_up = first` order the stages of a pass so that there are fewer
+  steps. The sums are the same.
 - `--vision` is in the program but does not work yet: its kernels give wrong values on the software driver.
 
 ### Changed
@@ -44,7 +53,11 @@ Without a switch:
 - The check for missing barriers did not see loads and stores of the matrix instructions, and in the walk over all kernels
   it saw nothing, because stand-ins take the place of the kernels there. It now knows what each listed module reads and
   writes, and the walk checks every setting on any machine, without a GPU.
-- `moe kernels` failed on a machine with little free memory, although it allocates nothing.
+- `moe kernels` failed on a machine with little free memory, although it allocates nothing. On macOS it took more than
+  40 GB of memory itself; over 28 settings the peak is now 3.9 GB.
+- `--prefill-rounding device-f16` without a device profile took devices whose subgroups cannot have 32 lanes, and read
+  prompts wrong there without a word. They are refused now, before the weights are read. The profile was never affected:
+  it checks the device. Nor is the default without a profile, which does not use the matrix instructions.
 
 ## 0.2.0
 

@@ -982,6 +982,12 @@ impl VkBackend {
                 return Err(Error::Compile("replay cache: wrong device profile".into()));
             }
         }
+        if opts.prefill.rounding == crate::prefill::f16::PrefillRounding::DeviceF16
+            && !crate::prefill::f16::compile_only()
+        {
+            // Before gigabytes of weights are read. Each kernel is checked again when it is made.
+            gpu.check_matrix_instruction(32)?;
+        }
         if gpu.cache_walk().is_some() {
             // A backend on a device opened for a walk over a kernel cache is
             // that walk (see `kernel_cache_walk`): loading may record too.
