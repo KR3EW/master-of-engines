@@ -11,6 +11,10 @@ use moe_vk::backend::{VkBackend, VkCheckpoint, VkOptions};
 const MTP: PassOptions = PassOptions { mtp_context: true };
 
 fn open(test: &str) -> Option<VkBackend> {
+    open_with(test, false)
+}
+
+fn open_with(test: &str, blocks: bool) -> Option<VkBackend> {
     let Some(dir) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
         eprintln!("SKIP {test}: MOE_TINY_MODEL_DIR is not set");
         return None;
@@ -19,6 +23,7 @@ fn open(test: &str) -> Option<VkBackend> {
         max_context: 4096,
         max_conversations: 3,
         prefill_chunk: 1024,
+        blocks,
         device: moe_vk::DeviceConfig::for_test(64 << 20),
         ..VkOptions::default()
     };
@@ -135,5 +140,49 @@ fn a_shared_page_that_changes_hands_leaves_the_bits() {
         for c in [1, 2, 3] {
             let _ = vk.close(c);
         }
+    }
+}
+
+/// A block of which a commit keeps the first rows leaves the state of plain writing: the state
+/// inside the block in front of them, and the few rows behind it once more. The prompt path
+/// computes exactly here, so the bits are the same.
+#[test]
+fn a_block_cut_anywhere_leaves_the_state_of_writing() {
+    let Some(mut vk) = open_with("a_block_cut_anywhere_leaves_the_state_of_writing", true) else {
+        return;
+    };
+    let (prompt, copied) = (tokens(3, 300), tokens(4, 64));
+    vk.open(1).unwrap();
+    read(&mut vk, 1, &prompt, &[]);
+    let chain = |c: u64, at: usize, tokens: &[u32]| -> Vec<RowRequest> {
+        (0u32..)
+            .zip(tokens)
+            .map(|(i, &token)| RowRequest {
+                row: Row {
+                    conversation: c,
+                    position: (at + i as usize) as u64,
+                    parent: i.checked_sub(1),
+                },
+                token,
+                logits: false,
+            })
+            .collect()
+    };
+    let all = |n: usize| (0..n as u32).collect::<Vec<_>>();
+    for keep in [1usize, 7, 8, 13, 40, 47, 56, 63, 64] {
+        vk.fork(1, 2, None).unwrap();
+        vk.forward(&chain(2, 300, &copied), &MTP).unwrap();
+        vk.commit(&all(keep)).unwrap();
+        assert_eq!(vk.committed_len(2), Some(300 + keep as u64));
+        assert_eq!(vk.last.prefill_recomputed_rows as usize, keep % 8, "{keep}");
+        let block = vk.export_state(2).unwrap();
+        vk.close(2).unwrap();
+        vk.fork(1, 2, None).unwrap();
+        for (k, part) in copied[..keep].chunks(8).enumerate() {
+            vk.forward(&chain(2, 300 + 8 * k, part), &MTP).unwrap();
+            vk.commit(&all(part.len())).unwrap();
+        }
+        assert_eq!(differ(&block, &vk.export_state(2).unwrap()), 0, "{keep}");
+        vk.close(2).unwrap();
     }
 }

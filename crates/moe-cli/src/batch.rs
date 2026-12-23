@@ -54,7 +54,7 @@ pub struct Args {
     #[arg(long)]
     model: PathBuf,
     /// The runs: a JSON file `{"runs": [{"name", "prompt" | "prompt_file", "max_tokens",
-    /// "seed", "temperature", "draft", "draft_sources", "copy_rows", "copy_edits", "sure_source", "keep_shortlist",
+    /// "seed", "temperature", "draft", "draft_sources", "copy_rows", "copy_edits", "copy_blocks", "sure_source", "keep_shortlist",
     /// "draft_shortlist",
     /// "draft_shortlist_in_step", "kernel_tuning", "time_limit_s"}, ...]}` (all but `name` and
     /// the prompt optional).
@@ -226,6 +226,9 @@ impl<B: Backend> Backend for Shared<B> {
     fn prefill_chunk(&self) -> Option<usize> {
         self.lock().prefill_chunk()
     }
+    fn takes_chain(&mut self, rows: usize) -> Result<bool, Self::Error> {
+        self.lock().takes_chain(rows)
+    }
     fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask, Self::Error> {
         let conversation = request.conversation;
         let task = self.lock().prefill_begin(request)?;
@@ -296,6 +299,8 @@ struct Run {
     copy_rows: Option<usize>,
     /// `--copy-edits` for this run (default: the one of the command line).
     copy_edits: Option<bool>,
+    /// Blocks for this run, where the command line or the profile has them on.
+    copy_blocks: Option<bool>,
     /// `--sure-source` for this run.
     sure_source: Option<bool>,
     /// `--keep-shortlist` for this run.
@@ -385,6 +390,7 @@ fn parse_runs(v: &Value, base: &std::path::Path) -> Result<Vec<Run>, String> {
             sources,
             copy_rows,
             copy_edits: r["copy_edits"].as_bool(),
+            copy_blocks: r["copy_blocks"].as_bool(),
             sure_source: r["sure_source"].as_bool(),
             keep_shortlist: r["keep_shortlist"].as_bool(),
             chain: false,
@@ -575,11 +581,15 @@ fn one(
     if let Some(rows) = r.copy_rows {
         config.copy = moe_engine::CopyConfig {
             edits: config.copy.edits,
+            blocks: if rows > 0 { config.copy.blocks } else { 0 },
             ..moe_engine::CopyConfig::up_to(rows)
         };
     }
     if let Some(on) = r.copy_edits {
         config.copy.edits = on;
+    }
+    if r.copy_blocks == Some(false) {
+        config.copy.blocks = 0;
     }
     if let Some(on) = r.sure_source {
         config.sure_source = if on { model::SURE } else { 0.0 };
@@ -667,6 +677,7 @@ fn one(
         "draft_sources": r.sources,
         "copy_rows": r.copy_rows,
         "copy_edits": r.copy_edits,
+        "copy_blocks": r.copy_blocks,
         "sure_source": r.sure_source,
         "keep_shortlist": r.keep_shortlist,
         "draft_chain":r.chain,"chain_steps":after-before,

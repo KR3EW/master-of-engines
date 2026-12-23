@@ -403,6 +403,12 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         self.cfg.drafts_per_pass = drafts;
     }
 
+    /// Most rows of a block ([`crate::CopyConfig::blocks`]) from the next pass on; 0: none.
+    /// A chain that is planned already is cut to it.
+    pub fn set_blocks(&mut self, rows: usize) {
+        self.cfg.copy.blocks = rows;
+    }
+
     /// Gives one conversation a row in every pass; the others share the places that are left.
     /// `None`: all take turns. The output is the same either way.
     pub fn set_first(&mut self, conversation: Option<ConversationId>) {

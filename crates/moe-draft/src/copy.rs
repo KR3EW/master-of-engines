@@ -40,7 +40,20 @@ pub struct CopyConfig {
     /// Propose a change again where the source comes to the same tokens: a renamed word, a
     /// field added to every entry.
     pub edits: bool,
+    /// Most rows of a block: a chain that the backend computes on its prompt path, for one
+    /// conversation alone; below 32 there are none. **The output can change**: the prompt path
+    /// rounds differently from single rows. Where blocks begin and how long they are depends
+    /// on the tokens only, never on measured times, so the same request repeats itself.
+    pub blocks: usize,
 }
+
+/// Rows a block can have; fewer take the write path.
+const BLOCKS: [usize; 5] = [32, 48, 64, 96, 128];
+
+/// Prices in passes of eight rows: a block, each of its rows, and going on after a wrong token.
+const BLOCK: f64 = 3.0;
+const BLOCK_ROW: f64 = 0.0165;
+const BLOCK_BROKEN: f64 = 0.7;
 
 /// How far from the break of a run its continuation is looked for, in tokens.
 const NEAR: usize = 48;
@@ -57,6 +70,7 @@ impl Default for CopyConfig {
             min_match: 3,
             resume: 3,
             edits: false,
+            blocks: 0,
         }
     }
 }
@@ -82,7 +96,7 @@ impl CopyConfig {
     /// Most rows of a pass with `running` conversations.
     pub(crate) fn most_rows(&self, running: usize) -> usize {
         if running == 1 && self.on() {
-            self.max_rows.max(self.wide_rows)
+            self.max_rows.max(self.wide_rows).max(self.blocks)
         } else {
             self.max_rows
         }
@@ -94,6 +108,26 @@ impl CopyConfig {
     fn wide_pays(&self, hold: f64, price: f64) -> bool {
         let tokens = |n: usize| (0..n as i32).map(|i| hold.powi(i)).sum::<f64>();
         self.wide_rows > self.max_rows && tokens(self.wide_rows) > price * tokens(self.max_rows)
+    }
+
+    /// Rows of the block worth more tokens per time than passes of eight rows, after a run of
+    /// `confirmed` tokens, if a copied token is right with chance `hold`, and with at most
+    /// `most` rows; 0: none.
+    fn block_rows(&self, confirmed: usize, hold: f64, most: usize) -> usize {
+        let holds = |k: usize| hold.powi(k as i32);
+        let tokens = |n: usize| (0..n).map(holds).sum::<f64>();
+        let mut best = (tokens(8), 0);
+        for n in BLOCKS {
+            if n > self.blocks.min(most) || n > 2 * confirmed {
+                break;
+            }
+            let price = BLOCK + BLOCK_ROW * n as f64 + (1.0 - holds(n - 1)) * BLOCK_BROKEN;
+            let rate = tokens(n) / price;
+            if rate > best.0 {
+                best = (rate, n);
+            }
+        }
+        best.1
     }
 
     /// Whether chains are used at all.
@@ -309,6 +343,13 @@ impl CopyState {
         (self.held + 1.0) / (self.held + self.broken + 2.0)
     }
 
+    /// [`CopyState::hold`] once `ahead` more tokens were right.
+    fn hold_after(&self, ahead: usize) -> f64 {
+        let keep = KEEP.powi(ahead as i32);
+        let held = self.held * keep + (1.0 - keep) / (1.0 - KEEP);
+        (held + 1.0) / (held + self.broken * keep + 2.0)
+    }
+
     /// Prepares the chain of the next pass, at most `budget` tokens. `price`: what a pass of
     /// [`CopyConfig::wide_rows`] costs in passes of [`CopyConfig::max_rows`].
     pub(crate) fn plan(&mut self, cfg: &CopyConfig, budget: usize, price: f64) {
@@ -322,7 +363,17 @@ impl CopyState {
         } else {
             rows
         };
-        let len = rows.saturating_sub(1).min(budget);
+        // A block begins at the first token that allows one: a chain in front of it ends there,
+        // however many rows the times of the passes have made it.
+        let block = |ahead: usize| match (budget + 1).checked_sub(ahead) {
+            Some(most) if rows > 0 => {
+                cfg.block_rows(self.confirmed + ahead, self.hold_after(ahead), most)
+            }
+            _ => 0,
+        };
+        let short = (1..rows).find(|&k| block(k) > 0).unwrap_or(rows);
+        let block = block(0);
+        let len = block.max(short).saturating_sub(1).min(budget);
         // Only a chain that comes to an edit differs from the continuation of the source.
         let (mut place, mut edited) = ((at, self.inside), self.inside.is_some());
         while cfg.edits && self.chain.len() < len {
@@ -341,6 +392,10 @@ impl CopyState {
                 len: self.confirmed,
             };
             self.index.continuation(from, len, &mut self.chain);
+        }
+        // The source ended early: too short for a block, too long for a pass.
+        if block > 0 && self.chain.len() + 1 < BLOCKS[0] {
+            self.chain.truncate(short.saturating_sub(1));
         }
     }
 }
@@ -447,6 +502,50 @@ mod tests {
             edited.0 > plain.0 && edited.1 + 10 < plain.1,
             "{plain:?} {edited:?}"
         );
+    }
+
+    /// Where blocks begin and how long they are does not depend on the times of the passes.
+    #[test]
+    fn blocks_depend_on_the_tokens_alone() {
+        let prompt: Vec<Token> = (100..2100).collect();
+        let mut output = prompt.clone();
+        for at in [150, 163, 400, 900, 931] {
+            output[at] = 9;
+        }
+        let blocks = |wide_rows: usize, price: f64, most: usize| {
+            let cfg = CopyConfig {
+                blocks: most,
+                wide_rows,
+                ..CopyConfig::rows(4)
+            };
+            let mut s = CopyState::new(&cfg, &prompt);
+            let (mut at, mut seen) = (0, Vec::new());
+            while at < output.len() {
+                s.plan(&cfg, output.len() - at - 1, price);
+                let rows = s.chain.len() + 1;
+                assert!(rows <= 8 || BLOCKS.contains(&rows) || rows > 32, "{rows}");
+                if rows >= BLOCKS[0] {
+                    seen.push((at, rows));
+                }
+                let right = s
+                    .chain
+                    .iter()
+                    .zip(&output[at..])
+                    .take_while(|(a, b)| a == b);
+                let n = (right.count() + 1).min(output.len() - at);
+                s.observe(&cfg, &output[at..at + n]);
+                at += n;
+            }
+            seen
+        };
+        let first = blocks(8, 1.2, 128);
+        assert!(
+            first.len() > 10 && first.iter().any(|b| b.1 == 128),
+            "{first:?}"
+        );
+        assert_eq!(first, blocks(8, 5.0, 128));
+        assert_eq!(first, blocks(0, 1.0, 128));
+        assert!(blocks(8, 1.2, 0).is_empty());
     }
 
     #[test]

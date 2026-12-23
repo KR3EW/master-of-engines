@@ -58,6 +58,7 @@ mod decode_one;
 pub mod memory;
 use crate::arena::Arena;
 use crate::attn::{AttnOp, AttnSources, AttnSpec, MatRef};
+use crate::block_head::{self, BlockHead};
 use crate::counters::PassStats;
 use crate::device::{BINDINGS, BufferId, DeviceConfig, Gpu, PC_WORDS, RunMode};
 use crate::error::{Error, Result};
@@ -150,6 +151,11 @@ pub struct VkOptions {
     /// pages of all conversations exist from the start, and conversations can go to host
     /// memory and back.
     pub reuse: bool,
+    /// Let one chain of at least [`VkOptions::prefill_threshold`] rows and at most 128 draw its
+    /// tokens from one product over all rows, and keep states inside it, so that a commit of its
+    /// first rows computes at most seven of them again, on the write path. The logits have the
+    /// rounding of the prompt path: a token can differ from the one of single rows.
+    pub blocks: bool,
     /// Precision of the stores (keys, values, indexer keys).
     pub store_precision: StorePrecision,
     /// `precise` arithmetic in the products.
@@ -259,6 +265,7 @@ impl Default for VkOptions {
             patient_rehearsal: false,
             prefill_first: false,
             reuse: false,
+            blocks: false,
             store_precision: StorePrecision::F32,
             strict: true,
             head_screen: None,
@@ -816,6 +823,8 @@ pub struct VkBackend {
     programs: HashMap<(u32, bool), PassProgram>,
     decode_pack: decode_one::Book,
     heads: HashMap<u32, Head>,
+    /// The head for long chains ([`VkOptions::blocks`]), from their first use on.
+    block_head: Option<BlockHead>,
     screen: Option<crate::head::screen::ScreenBuffers>,
     mtp: Option<MtpState>,
     convs: HashMap<ConversationId, Conv>,
@@ -1351,6 +1360,7 @@ impl VkBackend {
             programs: HashMap::new(),
             decode_pack: decode_one::Book::default(),
             heads: HashMap::new(),
+            block_head: None,
             screen,
             mtp,
             convs: HashMap::new(),
@@ -1572,6 +1582,10 @@ impl VkBackend {
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu)
             }
+        }
+        // Its programs draw with a head.
+        if let Some(b) = self.block_head.take() {
+            b.free(&mut self.gpu)
         }
         for (_, head) in self.heads.drain() {
             head.free(&mut self.gpu)
@@ -3073,7 +3087,15 @@ impl VkBackend {
         // state after its last row).
         let mut slots = vec![NO_SLOT; n];
         let mut want_slot: Vec<usize> = write_idx.clone();
-        want_slot.extend(chains.iter().filter_map(|(_, idx)| idx.last().copied()));
+        for (_, idx) in &chains {
+            want_slot.extend(idx.last());
+            if self.keeps_states(idx.len()) {
+                // States inside the chain, for a commit of its first rows.
+                let step = block_head::STATE_STEP as usize;
+                let inner = idx.iter().skip(step - 1).step_by(step);
+                want_slot.extend(inner.filter(|i| Some(*i) != idx.last()));
+            }
+        }
         for &i in &want_slot {
             match self.take_state() {
                 Ok(s) => slots[i] = s,
@@ -3408,6 +3430,7 @@ impl VkBackend {
         }
         // Lengths after the commit; take back provisional rows beyond them.
         let mut keep: Vec<u32> = Vec::new();
+        let mut again: Vec<(ConversationId, Vec<TokenId>, bool)> = Vec::new();
         let mut recompute: Vec<Recompute> = Vec::new();
         for (conv, chain) in &chains {
             let c = self
@@ -3419,6 +3442,21 @@ impl VkBackend {
                 .get(conv)
                 .map_or(c.tokens.len() as u64, |v| v.0);
             let old_mtp = p.provisional.get(conv).map_or(c.mtp_len as u64, |v| v.1);
+            // Of a long chain with states inside, the rows up to the last state; the few
+            // behind it are computed again below.
+            let kept = chain
+                .iter()
+                .rposition(|i| p.slots[*i] != NO_SLOT)
+                .map_or(0, |k| k + 1);
+            let few = self.opts.blocks && chain.len() - kept < block_head::STATE_STEP as usize;
+            let (chain, rest) = chain.split_at(if few { kept } else { chain.len() });
+            if !rest.is_empty() {
+                again.push((
+                    *conv,
+                    rest.iter().map(|i| p.tokens[*i]).collect(),
+                    rest.iter().any(|i| p.has_mtp[*i]),
+                ));
+            }
             let new_len = old_len + chain.len() as u64;
             let new_mtp = old_mtp + chain.iter().filter(|i| p.has_mtp[**i]).count() as u64;
             for a in &mut self.attn {
@@ -3431,9 +3469,9 @@ impl VkBackend {
             {
                 m.store.truncate(*conv, new_mtp)?;
             }
-            let last = *chain
-                .last()
-                .ok_or_else(|| Error::Range("empty chain".into()))?;
+            let Some(&last) = chain.last() else {
+                continue;
+            };
             let slot = if p.slots[last] == NO_SLOT {
                 // Part of a prefill chain: the state after its last committed
                 // row was not kept; read that part again (same bits).
@@ -3479,6 +3517,26 @@ impl VkBackend {
         }
         for r in recompute {
             self.prefill_recompute(r)?;
+        }
+        for (conversation, tokens, mtp_context) in again {
+            let start = self.conv(conversation)?.tokens.len() as u64;
+            let rows: Vec<RowRequest> = (0u32..)
+                .zip(&tokens)
+                .map(|(i, &token)| RowRequest {
+                    row: Row {
+                        conversation,
+                        position: start + u64::from(i),
+                        parent: i.checked_sub(1),
+                    },
+                    token,
+                    logits: false,
+                })
+                .collect();
+            let counters = self.last.clone();
+            self.forward_impl(&rows, &PassOptions { mtp_context }, &[])?;
+            self.last = counters;
+            self.last.prefill_recomputed_rows += rows.len() as u32;
+            self.commit_impl(&(0..rows.len() as u32).collect::<Vec<_>>())?;
         }
         Ok(())
     }
@@ -4774,6 +4832,17 @@ impl Backend for VkBackend {
         self.have_room(tokens)
     }
 
+    /// Not while a prompt is being read, nor where the buffers of the prompt path were given
+    /// back for want of memory: a long chain on the write path would exceed its rows.
+    fn takes_chain(&mut self, rows: usize) -> Result<bool> {
+        let open = self.keeps_states(rows)
+            && self.stepping.is_none()
+            && self.prefill_busy.is_none()
+            && self.prefill_blocked.is_none()
+            && (self.memory.is_none() || self.prefill.is_some());
+        Ok(open && self.have_room(rows as u64)?)
+    }
+
     fn tend_memory(&mut self, idle: bool) -> Result<bool> {
         self.tend(idle)
     }
@@ -4974,7 +5043,8 @@ fn new_prefill(
 /// Recurrent states the pool holds: one per conversation, row of a write pass and checkpoint,
 /// and one for the prompt being read, which has a state of its own until it is committed.
 fn state_slots(opts: &VkOptions) -> u32 {
-    opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints + 1
+    let inside = if opts.blocks { block_head::STATES } else { 0 };
+    opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints + 1 + inside
 }
 /// Most recurrent states of a growing pool.
 const MOST_STATES: u32 = 1024;
@@ -5036,6 +5106,9 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     ];
     if let Some(s) = &opts.head_screen {
         parts.push(("head_screen", s.device_bytes()));
+    }
+    if opts.blocks {
+        parts.push(("block_head", block_head::bytes(desc.vocab as u64, d)));
     }
     parts
 }

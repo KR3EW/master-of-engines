@@ -33,6 +33,7 @@ pub mod attn_selftest;
 /// Strict server submission audit.
 pub mod audit;
 pub mod backend;
+mod block_head;
 pub mod cache_list;
 pub mod choice_expert;
 pub mod compile;

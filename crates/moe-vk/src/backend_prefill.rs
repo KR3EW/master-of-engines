@@ -359,6 +359,11 @@ impl VkBackend {
             .last()
             .ok_or_else(|| Error::Range("prefill: empty chain".into()))?;
         let dst = pending.slots[last];
+        let inside: Vec<(u64, u32)> = (0u64..)
+            .zip(idx)
+            .filter(|(_, i)| **i != last && pending.slots[**i] != super::NO_SLOT)
+            .map(|(k, i)| (base + k, pending.slots[*i]))
+            .collect();
         pending
             .provisional
             .insert(conversation, (base, c.mtp_len as u64));
@@ -369,7 +374,7 @@ impl VkBackend {
             &tokens,
             c.slot,
             dst,
-            &[],
+            &inside,
             true,
             mtp_before,
             None,
@@ -390,12 +395,101 @@ impl VkBackend {
             .copied()
             .filter(|i| requests[*i].logits || draws.get(*i).is_some_and(Option::is_some))
             .collect();
+        let need = self.block_draws(&need, requests, draws, pending, choices, counters)?;
         for batch in need.chunks(MAX_STAGE as usize) {
             self.head_rows(
                 batch, requests, draws, pending, logits_out, choices, counters,
             )?;
         }
         Ok(())
+    }
+
+    /// Whether long chains are blocks ([`VkOptions::blocks`]).
+    pub fn has_blocks(&self) -> bool {
+        self.opts.blocks
+    }
+
+    /// Whether a chain of `rows` rows on the prefill path is a block ([`VkOptions::blocks`]).
+    pub(super) fn keeps_states(&self, rows: usize) -> bool {
+        self.opts.blocks && rows <= block_head::ROWS as usize
+    }
+
+    /// Draws for the rows of a block from one product; returns the rows left for the head of
+    /// the write path: all of them where this way is closed, else those it could not decide.
+    fn block_draws(
+        &mut self,
+        need: &[usize],
+        requests: &[RowRequest],
+        draws: &[Option<SampleSpec>],
+        pending: &Pending,
+        choices: &mut [Option<HeadChoice>],
+        counters: &mut PassCounters,
+    ) -> Result<Vec<usize>> {
+        let coop = crate::prefill::f16::PrefillRounding::DeviceF16;
+        let specs: Vec<SampleSpec> = need
+            .iter()
+            .filter(|i| !requests[**i].logits)
+            .filter_map(|i| draws.get(*i).copied().flatten())
+            .collect();
+        if need.is_empty()
+            || specs.len() != need.len()
+            || !self.keeps_states(need.len())
+            || self.opts.prefill.rounding != coop
+        {
+            return Ok(need.to_vec());
+        }
+        self.ensure_head(MAX_STAGE)?;
+        let matrix = self.model.output;
+        if self.block_head.is_none() {
+            self.block_head = Some(BlockHead::new(&mut self.gpu, matrix.rows, matrix.cols)?);
+        }
+        let cost = match &self.prefill {
+            Some(p) => p.options().cost,
+            None => self.opts.prefill.cost,
+        };
+        // A quarter, as the first submissions of a prompt: the rate is learned elsewhere.
+        let budget = self.gpu.config().budget_s / 4.0;
+        let hidden: Vec<&[f32]> = need.iter().map(|i| pending.hidden[*i].as_slice()).collect();
+        let VkBackend {
+            gpu,
+            kernels,
+            model,
+            heads,
+            block_head: Some(block),
+            cost: write,
+            ..
+        } = self
+        else {
+            return Err(Error::Plan("block head".into()));
+        };
+        let head = heads
+            .get(&MAX_STAGE)
+            .ok_or_else(|| Error::Plan("head".into()))?;
+        let drawn = block.draw(
+            gpu,
+            kernels,
+            &model.arena,
+            matrix,
+            head,
+            (&cost, write),
+            budget,
+            &hidden,
+            &specs,
+        )?;
+        let Some((drawn, submissions)) = drawn else {
+            return Ok(need.to_vec());
+        };
+        counters.submissions += submissions;
+        counters.head_bytes += head.matrix_bytes();
+        let mut left = Vec::new();
+        for (i, c) in need.iter().zip(drawn) {
+            if c.fallback.is_some() || c.token.is_none() {
+                left.push(*i);
+            } else {
+                choices[*i] = Some(c);
+            }
+        }
+        Ok(left)
     }
 
     /// Logits and draws of up to eight rows whose hidden states are known.

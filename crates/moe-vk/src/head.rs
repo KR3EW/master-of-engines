@@ -1776,10 +1776,40 @@ impl Head {
         Ok(words)
     }
 
+    /// What a draw reads and writes besides its scratch: the logits, the parameters of the rows
+    /// and their results (buffer and byte offset).
+    pub(crate) fn draw_buffers(&self) -> (BufferId, (BufferId, u64), (BufferId, u64)) {
+        let (params, results) = self.chain_slots();
+        (self.log, params, results)
+    }
+
+    /// The stages of the full method behind the logits: the draw from whatever they are.
+    pub(crate) fn draw_stages(&self) -> Vec<Stage> {
+        let product = |s: &&Stage| !matches!(s, Stage::Work(w) if w.label == "head-logits");
+        self.full_stages.iter().filter(product).cloned().collect()
+    }
+
+    /// Counts for [`Head::draw_stages`] with all rows live.
+    pub(crate) fn draw_counts(&self, top_k: bool) -> Vec<u32> {
+        let mut counts = self.counts(self.spec.stage, top_k, false);
+        for (source, _) in &self.dense {
+            counts[*source] = 0;
+        }
+        counts
+    }
+
+    /// Results of full draws, eight words each.
+    pub(crate) fn choices(raw: &[u32]) -> Vec<HeadChoice> {
+        Self::parse(raw, HeadMethod::Full)
+    }
+
     fn read_results(&self, gpu: &Gpu, live: u32, method: HeadMethod) -> Result<Vec<HeadChoice>> {
         let raw = gpu.read_u32(self.fl, u64::from(self.layout.res()), live as usize * 8)?;
-        Ok(raw
-            .as_chunks::<8>()
+        Ok(Self::parse(&raw, method))
+    }
+
+    fn parse(raw: &[u32], method: HeadMethod) -> Vec<HeadChoice> {
+        raw.as_chunks::<8>()
             .0
             .iter()
             .map(|w| {
@@ -1805,7 +1835,7 @@ impl Head {
                     max_logit: f32::from_bits(w[7]),
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// Draws one token per row. `shortlist` is used by

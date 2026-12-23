@@ -9,7 +9,7 @@ mod refcommon;
 
 use std::path::{Path, PathBuf};
 
-use moe_core::{Backend as _, ConversationState, PassOptions, Row, RowRequest};
+use moe_core::{Backend, ConversationState, PassOptions, Row, RowRequest};
 use moe_engine::{
     CopyConfig, Engine, EngineConfig, Finish, Policy, Request, SamplerParams, Summary,
 };
@@ -631,6 +631,7 @@ fn copied_chains_give_exactly_the_tokens_of_plain_writing() {
                         min_match,
                         resume: 2,
                         edits: wide_rows > 0,
+                        blocks: if wide_rows > 0 { 128 } else { 0 },
                     },
                     max_rows_per_pass: 128,
                     ..EngineConfig::default()
@@ -712,4 +713,107 @@ fn the_end_of_a_long_chain_is_taken_back() {
             assert!(state(keep, rows) == single, "{keep} of {rows} rows kept");
         }
     }
+}
+
+/// The reference backend with the limit of a write path: long chains only while `takes`.
+struct Blocks {
+    inner: RefBackend,
+    takes: bool,
+    prompt: u64,
+    longest: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Backend for Blocks {
+    type Error = <RefBackend as Backend>::Error;
+    type Checkpoint = <RefBackend as Backend>::Checkpoint;
+
+    fn desc(&self) -> &moe_core::ModelDesc {
+        self.inner.desc()
+    }
+    fn open(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.inner.open(c)
+    }
+    fn close(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.inner.close(c)
+    }
+    fn committed_len(&self, c: u64) -> Option<u64> {
+        self.inner.committed_len(c)
+    }
+    fn forward(
+        &mut self,
+        rows: &[RowRequest],
+        options: &PassOptions,
+    ) -> Result<moe_core::PassOutput, Self::Error> {
+        if rows[0].row.position >= self.prompt {
+            let order = std::sync::atomic::Ordering::Relaxed;
+            self.longest.fetch_max(rows.len(), order);
+        }
+        self.inner.forward(rows, options)
+    }
+    fn commit(&mut self, rows: &[u32]) -> Result<(), Self::Error> {
+        self.inner.commit(rows)
+    }
+    fn checkpoint(&mut self, c: u64) -> Result<Self::Checkpoint, Self::Error> {
+        self.inner.checkpoint(c)
+    }
+    fn rollback(&mut self, c: u64, point: &Self::Checkpoint) -> Result<(), Self::Error> {
+        self.inner.rollback(c, point)
+    }
+    fn export_state(&self, c: u64) -> Result<ConversationState, Self::Error> {
+        self.inner.export_state(c)
+    }
+    fn import_state(&mut self, c: u64, state: ConversationState) -> Result<(), Self::Error> {
+        self.inner.import_state(c, state)
+    }
+    fn mtp_draft(
+        &mut self,
+        c: u64,
+        first: u32,
+        steps: usize,
+    ) -> Result<moe_core::MtpDraft, Self::Error> {
+        self.inner.mtp_draft(c, first, steps)
+    }
+    fn takes_chain(&mut self, _: usize) -> Result<bool, Self::Error> {
+        Ok(self.takes)
+    }
+}
+
+/// Where the backend cannot take a block now, no pass has more rows than the usual chains, and
+/// the tokens stay the same.
+#[test]
+fn a_block_waits_for_a_backend_that_takes_it() {
+    let Some(tiny) = Tiny::open() else { return };
+    let prompt = tiny.user(REPETITIVE);
+    let mut all = Vec::new();
+    for takes in [false, true] {
+        let longest = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let model = RefModel::load(&tiny.dir, WeightMode::Fp8).unwrap();
+        let engine = Engine::start(
+            Blocks {
+                inner: RefBackend::new(model),
+                takes,
+                prompt: prompt.len() as u64,
+                longest: longest.clone(),
+            },
+            EngineConfig {
+                draft: Policy::FixedDepth(1),
+                copy: CopyConfig {
+                    blocks: 128,
+                    ..CopyConfig::up_to(8)
+                },
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (tokens, _) = run(&engine, request(&prompt, 200, SamplerParams::greedy(), 31));
+        let rows = longest.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            if takes { rows >= 32 } else { rows <= 8 },
+            "{takes}: {rows} rows, {:?}, {} tokens",
+            engine.stats().copied,
+            tokens.len()
+        );
+        all.push(tokens);
+    }
+    assert_eq!(all[0], all[1]);
 }

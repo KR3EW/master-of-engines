@@ -74,6 +74,12 @@ pub struct BackendArgs {
     /// profile says, else 0.
     #[arg(long, value_parser = parse_copy_rows)]
     pub copy_rows: Option<usize>,
+    /// Verify long copies in blocks of up to 128 tokens on the prompt path, for one
+    /// conversation that writes alone. Much faster for long unchanged passages. **Can change
+    /// single tokens**: the prompt path rounds differently (see docs/device-profile.md).
+    /// Needs copied rows.
+    #[arg(long)]
+    pub copy_blocks: bool,
     /// While copying, propose a change again where the conversation has the same tokens: a
     /// renamed word, a field added to every entry. The output is the same either way. Needs
     /// copied rows.
@@ -248,6 +254,8 @@ pub struct Loaded {
     pub copy_rows: usize,
     /// `--copy-edits`.
     pub copy_edits: bool,
+    /// `--copy-blocks`.
+    pub copy_blocks: bool,
     /// `--sure-source`.
     pub sure_source: bool,
     /// `--keep-shortlist`.
@@ -479,6 +487,7 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     if let Some(profile) = &args.profile {
         profile.configure(&mut options)?;
     }
+    options.blocks = copy_blocks(args);
     let users = args.users.unwrap_or(1);
     match args.hold {
         Some(held) => options.hold(held, users),
@@ -978,8 +987,9 @@ fn warm_up(
         // A non-selecting short prefix and one near the configured context
         // limit cover both indexer paths. Fork to exercise both samplers and
         // the non-MTP path without rereading the prefix or changing weights.
+        let spare = if vk.has_blocks() { BLOCK_ROWS + 8 } else { 32 };
         let long = (vk.warm_context() as usize)
-            .checked_sub(32)
+            .checked_sub(spare)
             .ok_or_else(|| moe_vk::Error::Plan("warmup needs 32 spare positions".into()))?;
         let short = desc.attn.topk.saturating_sub(24).clamp(32, 516);
         if long <= desc.attn.topk || long < short {
@@ -1057,6 +1067,19 @@ fn warm_up(
                 )?;
                 vk.commit(&[0])?;
                 vk.close(copy)?;
+            }
+            if vk.has_blocks() {
+                // A block kept whole, and one that broke between two of its states.
+                for (vendor, keep) in [(false, 48), (true, 45)] {
+                    vk.fork(conversation, copy, None)?;
+                    let n = if vendor { BLOCK_ROWS } else { keep };
+                    if want + n + 8 <= vk.max_context() as usize {
+                        let rows = warm_chain(copy, want, &warm_tokens(12, n, vocab), false);
+                        vk.forward_draw(&rows, &options, &draws(want, n, vendor))?;
+                        vk.commit(&(0..keep as u32).collect::<Vec<_>>())?;
+                    }
+                    vk.close(copy)?;
+                }
             }
             // What only slow repeats kept from its fold gets one more round here: other work
             // lies between, the longest prefix is still there, and no request waits.
@@ -1374,6 +1397,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         prefill_chunk: args.prefill_chunk,
         copy_rows: copy_rows(args),
         copy_edits: args.copy_edits || args.profile.as_ref().is_some_and(|p| p.copy_edits),
+        copy_blocks: copy_blocks(args),
         sure_source: args.sure_source,
         keep_shortlist: args.keep_shortlist
             || args.profile.as_ref().is_some_and(|p| p.keep_shortlist),
@@ -1501,6 +1525,12 @@ fn copy_rows(args: &BackendArgs) -> usize {
         .unwrap_or(0)
 }
 
+/// `--copy-blocks` or the device profile, where chains are copied at all.
+fn copy_blocks(args: &BackendArgs) -> bool {
+    copy_rows(args) > 0
+        && (args.copy_blocks || args.profile.as_ref().is_some_and(|p| p.copy_blocks))
+}
+
 /// Parses `--copy-rows`: 0 or 2 to 8, the widest pass every backend computes with the bits of
 /// single rows. Longer chains would have to go through the prompt path, which rounds
 /// differently on some devices.
@@ -1510,6 +1540,9 @@ pub fn parse_copy_rows(value: &str) -> Result<usize, String> {
         _ => Err(format!("copy rows: expected 0 or 2 to 8, got {value:?}")),
     }
 }
+
+/// Rows of the longest block of `--copy-blocks`.
+pub const BLOCK_ROWS: usize = 128;
 
 /// Rate from which `--sure-source` leaves out the draft step. A pass is worth 1 + rate
 /// tokens; without the step it is about 8 percent shorter, which pays from here on even
@@ -1533,6 +1566,7 @@ pub fn engine_config(loaded: &Loaded, draft: Policy) -> EngineConfig {
         },
         copy: moe_engine::CopyConfig {
             edits: loaded.copy_edits,
+            blocks: if loaded.copy_blocks { BLOCK_ROWS } else { 0 },
             ..moe_engine::CopyConfig::up_to(loaded.copy_rows)
         },
         sure_source: if loaded.sure_source { SURE } else { 0.0 },

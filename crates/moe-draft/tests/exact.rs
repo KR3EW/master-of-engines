@@ -215,6 +215,7 @@ fn random_case(rng: &mut TestRng) -> Case {
             min_match: 1 + rng.below(4) as usize,
             resume: rng.below(6) as usize,
             edits: (picker.seed / 9).is_multiple_of(2),
+            blocks: [0, 32, 128][(picker.seed / 18 % 3) as usize],
         },
         sure_source: [0.0, 0.3, 0.75][rng.below(3) as usize],
     };
@@ -361,7 +362,7 @@ fn truth(case: &Case, conversation: ConversationId, prompt: &[Token], len: usize
 /// Most rows a copied chain may take a pass to: the wide chain is for one conversation alone.
 fn copy_limit(copy: &CopyConfig, active: usize) -> usize {
     if active == 1 && copy.max_rows >= 2 {
-        copy.max_rows.max(copy.wide_rows)
+        copy.max_rows.max(copy.wide_rows).max(copy.blocks)
     } else {
         copy.max_rows
     }

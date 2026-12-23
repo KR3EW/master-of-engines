@@ -122,6 +122,9 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let flags: String = [wide, merged, fold].map(on).iter().collect();
         add(format!("switches-{flags}"), &v, contexts, &CHUNKS[..1])?;
     }
+    let mut v = preset.clone();
+    v["copy_blocks"] = true.into();
+    add("switches-blocks".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // Prompt path: pair, packed operands, then ppair, resident, next, pmix. The attention kernels
     // depend on the context and on the packed operands, not on the other choices.
     for (pair, x, [ppair, resident, next, pmix], contexts) in [
@@ -275,6 +278,9 @@ pub struct Profile {
     /// Propose a change again where the copied text has the same tokens.
     #[serde(default)]
     pub copy_edits: bool,
+    /// Verify long copies in blocks on the prompt path; can change single tokens.
+    #[serde(default)]
+    pub copy_blocks: bool,
     /// Never switch the draft short list off: the panel of frequent rows backs it up.
     #[serde(default)]
     pub keep_shortlist: bool,
@@ -349,7 +355,7 @@ impl Profile {
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
-            || (v.copy_edits && v.copy_rows == 0)
+            || ((v.copy_edits || v.copy_blocks) && v.copy_rows == 0)
             || (v.keep_shortlist && v.write["fast"].get("draft_panel").is_none())
             || !CHUNKS.contains(&p.chunk)
             || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
@@ -676,7 +682,7 @@ mod tests {
         let mut o = VkOptions::default();
         a.configure(&mut o).unwrap();
         assert_eq!((a.policy().as_str(), a.copy_rows), ("1-2", 8));
-        assert!(a.keep_shortlist && a.copy_edits);
+        assert!(a.keep_shortlist && a.copy_edits && !a.copy_blocks);
         assert!(a.head_screen && a.awake.is_some());
         assert!(o.prefill.index_coop && o.load.readers == 8);
         assert!(a.chain && a.direct);

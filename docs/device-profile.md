@@ -49,6 +49,17 @@ a word was renamed or a field added, the same change is proposed where the sourc
 tokens again. It counts the places that stayed unchanged and stops as soon as more of its
 proposals were wrong than right. The profile has it on.
 
+`--copy-blocks` (`"copy_blocks":true` in a profile) is the one switch here that **can change the
+output**. Where copies hold long enough to pay for it, 32 to 128 tokens are verified at once on
+the path that reads prompts, which makes long unchanged passages much faster. That path rounds
+differently from the one that writes. On 672 positions of ordinary German and English text its
+divergence from the exact weights was 0.01398 nats, that of the writing path 0.01380: 0.00018
+more (95 percent range 0.00003 to 0.00033), and 5 of the 672 most likely tokens differed. A
+single token can therefore come out differently than without the switch, and what follows it
+too. The same request still repeats itself: where blocks begin depends on the text alone, not on
+times. The switch works for one conversation that writes alone and is off by default. While another
+prompt is being read, or where memory is short, chains stay at eight rows.
+
 Three more switches with the same output either way; the preset has the second:
 
 - `--sure-source` (`"sure_source":true` in a run) leaves out the step of the draft head

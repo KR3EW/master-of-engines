@@ -3288,6 +3288,17 @@ impl<B: Backend> Worker<B> {
         if long.is_some() {
             conversations = conversations.min(LONG_PLACES);
         }
+        // A block only where the backend can take it now: not beside a prompt being read.
+        let mut blocks = self.config.copy.blocks;
+        if blocks > 0 {
+            let alone = self.driver.active() == 1 && !reading;
+            let takes = alone && {
+                let backend = &mut self.core.borrow_mut().backend;
+                matches!(backend.takes_chain(blocks), Ok(true))
+            };
+            blocks = if takes { blocks } else { 0 };
+        }
+        self.driver.set_blocks(blocks);
         self.driver.set_first(long);
         self.driver.set_shares(conversations, drafting, drafts);
         let result = self

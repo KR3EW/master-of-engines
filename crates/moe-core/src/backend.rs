@@ -549,6 +549,13 @@ pub trait Backend {
         Ok(true)
     }
 
+    /// Whether a pass may now verify a chain of `rows` rows of one conversation in one go, with
+    /// the memory it needs. `false`: the caller keeps to short chains for this pass.
+    fn takes_chain(&mut self, rows: usize) -> Result<bool, Self::Error> {
+        let _ = rows;
+        Ok(true)
+    }
+
     /// Upkeep of the conversation memory between passes; `idle`: nothing is being read or
     /// written. `true`: the machine is short of memory and idle conversations should go.
     fn tend_memory(&mut self, idle: bool) -> Result<bool, Self::Error> {
