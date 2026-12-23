@@ -95,10 +95,8 @@ fn moe_kernels_without(omitted: Option<usize>, out: &Path, more: &[&str]) -> (bo
         .env("MOE_TEST_MEMINFO", &small)
         .env("MOE_VK_CHECK_BARRIERS", "1")
         .env("MOE_VULKAN_LIB", "/nonexistent/vulkan")
-        // Every walk asks for tens of gigabytes of zero memory and writes little of it. The
-        // allocator of macOS keeps large blocks that were freed and clears them by hand when it
-        // hands them out again, so that every page counts: the system then ends the command on
-        // a small machine. Without that cache each block is new. Other systems ignore this.
+        // On macOS the allocator would keep large freed blocks from one setting to the next.
+        // Other systems ignore this.
         .env("MallocLargeCache", "0")
         .output()
         .unwrap();

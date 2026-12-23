@@ -181,9 +181,10 @@ fn memory() -> vk::PhysicalDeviceMemoryProperties {
 }
 
 /// Zero memory that takes room only where something is written. A walk asks for tens of
-/// gigabytes and writes a few megabytes. On Linux the pages come from the kernel directly:
-/// `calloc` of glibc clears blocks it hands out again by writing to all of them.
-#[cfg(target_os = "linux")]
+/// gigabytes and writes a few megabytes. The pages come from the kernel directly and go back
+/// to it: `calloc` of glibc and of macOS clears blocks it hands out again by writing to all of
+/// them, and macOS keeps the freed ones.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pages {
     use std::alloc::Layout;
     use std::ffi::c_void;
@@ -195,7 +196,10 @@ mod pages {
     }
     const READ_WRITE: i32 = 1 | 2;
     /// Private, anonymous, no swap set aside.
+    #[cfg(target_os = "linux")]
     const FLAGS: i32 = 0x02 | 0x20 | 0x4000;
+    #[cfg(target_os = "macos")]
+    const FLAGS: i32 = 0x02 | 0x1000 | 0x40;
 
     pub unsafe fn zero_pages(layout: Layout) -> *mut u8 {
         // SAFETY: a new anonymous mapping; it touches no existing memory.
@@ -223,7 +227,7 @@ mod pages {
         unsafe { munmap(p.cast(), layout.size()) };
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod pages {
     pub use std::alloc::{alloc_zeroed as zero_pages, dealloc as release};
 }
