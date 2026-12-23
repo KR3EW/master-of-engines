@@ -110,7 +110,7 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     live["prefill"]["gdp_beside"] = true.into();
     add("live".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
     for format in ["f16", "fp8"] {
-        let mut v = sieve.clone();
+        let mut v = preset.clone();
         v["conversation_format"] = format.into();
         add(format!("grow-{format}"), &v, &GROWN, &CHUNKS[..1])?;
     }
@@ -761,7 +761,7 @@ mod tests {
         a.configure(&mut o).unwrap();
         assert_eq!((a.policy().as_str(), a.copy_rows), ("1-2", 8));
         assert!(a.keep_shortlist && a.copy_edits && !a.copy_blocks);
-        assert!(a.head_screen && a.awake.is_some());
+        assert!(a.head_screen && a.awake.is_some() && !a.join);
         assert!(o.prefill.index_coop && o.load.readers == 8);
         assert!(a.chain && a.direct);
         assert_eq!(a.write["fast"]["gdp_state"], "quad-wide");

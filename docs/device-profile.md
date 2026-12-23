@@ -23,13 +23,12 @@ the [profile JSON](../crates/moe-cli/src/radeon-8060s.json):
 | `prefill.sieve` | a quick estimate leaves out most of the exact scores in long prompts |
 | `load_readers`: 8 | reads the weight files in order |
 | `copy_rows`: 8, `copy_edits` | copies longer passages at once and repeats a change |
-| `head_screen` | [screens the output matrix](#screening-the-output-matrix) |
+| `head_screen` | [screens the output matrix](#screening-the-output-matrix), from the second start on |
 
-With all of them on and all of them off, in two starts each, one user got 85 instead of 79 tokens
-per second for prose, 125 to 130 instead of 114 while changing given text, and prompts were read at
-1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same tokens. The
-measured program is the one before the last changes of 0.2.0; the released one has not run on the device yet. With
-several users the switches are not measured.
+With the build before the last changes of 0.2.0, all of them on and all of them off in two starts each, one user
+got 85 instead of 79 tokens per second for prose, 125 to 130 instead of 114 while changing given text, and
+prompts were read at 1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same
+tokens. With several users the switches are not measured, and neither is anything that came after that build.
 
 While the output repeats the conversation (edited files, corrected or quoted text), up to
 eight rows per pass verify the copied tokens. A chain starts after eight repeated tokens and
@@ -302,7 +301,7 @@ The profile runs one active request at a time unless `--users` says otherwise.
 ## Screening the output matrix
 
 `--head-screen [DIR]` reads about half of the bytes of the output matrix in most write passes.
-Off by default. `head_screen` in a profile switches it on, `--head-screen off` off again. The matrix is stored a second time in rotated coordinates with two and four
+On with the profile (`head_screen`), `--head-screen off` switches it off. The matrix is stored a second time in rotated coordinates with two and four
 bits; an upper bound of every logit then rules out the tokens that cannot win. What is left is
 computed with the ordinary weights and drawn as always, so the tokens are the same with and
 without it. Rows whose list becomes too long use the full matrix.

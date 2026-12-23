@@ -88,8 +88,7 @@ the goal, and the leaderboard is where it has to be shown, under the same rules 
 18k tokens are read at about 1,680 tokens per second with one user, and in 0.1.2 eight users together got hardly more
 than four (122.1 against 119.0 tokens per second while writing); 0.2.0 is not measured with several users. The first
 start is long: with the model files not in memory the server of 0.1.2 was ready after 3.1 and 5.0 minutes in the two
-starts we measured, and 0.2.0 makes a file in its very first one, which took about four minutes more. It reads text
-only, no images.
+starts we measured. It reads text only, no images.
 
 ## Install and run
 
@@ -120,8 +119,8 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 
 At the default context of 24576 tokens the profile needs at least 71.4 GB of GPU memory, at 65536 tokens 74.4 GB. It takes
 more where the machine has it, up to 85 GB, to keep finished conversations; `--hold 1` keeps it small. A start leaves
-16 GB of system memory for everything else on the machine. The very first start makes a file with which writing is
-faster and took about four minutes longer; `--head-screen off` does without. Details: [device profile](docs/device-profile.md),
+16 GB of system memory for everything else on the machine. While the server is idle for the first
+time it makes a file with which it writes faster from the next start on; `--head-screen off` does without. Details: [device profile](docs/device-profile.md),
 [server](docs/server.md).
 
 ## Measurements
