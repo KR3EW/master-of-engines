@@ -222,9 +222,8 @@ impl Compiler {
     }
     /// Returns SPIR-V for a compute shader source.
     pub fn spirv(&mut self, glsl: &str) -> Result<Vec<u32>> {
-        let covered = crate::fuse::covers(glsl);
-        self.products |= covered;
-        let fused = match self.fuse && covered {
+        self.products |= crate::fuse::covers(glsl);
+        let fused = match self.fuse {
             true => crate::fuse::fused(glsl)?,
             false => None,
         };

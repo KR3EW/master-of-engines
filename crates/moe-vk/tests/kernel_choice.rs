@@ -252,23 +252,28 @@ fn with_fma(mut t: KernelTuning) -> KernelTuning {
     t
 }
 
-fn check_checkpoint(checkpoint: Checkpoint, fma: bool) {
-    let test = "variants_of_the_standard_order_give_its_bits";
-    let choice = |t: KernelTuning| if fma { with_fma(t) } else { t };
-    let opts = VkOptions {
+/// The set-up of these tests with one tuning.
+fn options(tuning: KernelTuning) -> VkOptions {
+    VkOptions {
         load: LoadOptions {
             precision: Precision::exact(),
             ..LoadOptions::default()
         },
         max_pass_rows: 64,
-        kernels: Some(KernelTuning::standard()),
+        kernels: Some(tuning),
         ..VkOptions::default()
-    };
+    }
+}
+
+fn check_checkpoint(checkpoint: Checkpoint, fma: bool) {
+    let test = "variants_of_the_standard_order_give_its_bits";
+    let choice = |t: KernelTuning| if fma { with_fma(t) } else { t };
     let tokens = Golden::open(checkpoint).tokens("s64");
     assert_eq!(tokens.len(), 64);
     let mut plain = None;
     if fma {
-        let Some(mut b) = backend_support::backend(checkpoint, test, opts.clone()) else {
+        let opts = options(KernelTuning::standard());
+        let Some(mut b) = backend_support::backend(checkpoint, test, opts) else {
             return;
         };
         plain = Some(run(&mut b, &tokens));
@@ -276,22 +281,20 @@ fn check_checkpoint(checkpoint: Checkpoint, fma: bool) {
         let e = b.set_kernel_tuning(with_fma(KernelTuning::standard()));
         assert!(e.unwrap_err().to_string().contains("mul_add"));
     }
-    let opts = VkOptions {
-        kernels: Some(choice(KernelTuning::standard())),
-        ..opts
-    };
+    let opts = options(choice(KernelTuning::standard()));
     let Some(mut b) = backend_support::backend(checkpoint, test, opts) else {
         return;
     };
     let base = run(&mut b, &tokens);
     against_golden(checkpoint, &base);
+    // Row by row, in every layer: what a layer adds can be so small that the sum hides a
+    // difference, so equal hidden states say little.
+    let single = run_in(&mut b, &tokens, &[1; 64]);
+    let bad = compare("row by row", &base, &single);
+    assert!(bad.is_empty(), "{bad:#?}");
     if let Some(plain) = plain {
         // Another rounding, so other bits: the switch is on.
         let n = differing(&plain.hidden, &base.hidden);
-        let single = run_in(&mut b, &tokens, &[1; 64]);
-        assert_eq!(differing(&single.hidden, &base.hidden), 0, "row by row");
-        let logits = (single.logits.concat(), base.logits.concat());
-        assert_eq!(differing(&logits.0, &logits.1), 0);
         println!(
             "{}: fma changes {n} of {} values",
             checkpoint.name(),
@@ -346,6 +349,49 @@ fn variants_of_the_standard_order_give_its_bits_on_tiny() {
 #[test]
 fn fused_products_give_the_same_bits_in_every_kernel_on_tiny() {
     check_checkpoint(Checkpoint::Tiny, true);
+}
+
+/// The comparison above notices a product that keeps its two roundings: in every form the
+/// device can run, the products of the trunk or of the experts are left out on purpose, and the
+/// kernel of two products alone, which was forgotten once.
+#[test]
+fn a_product_that_was_forgotten_is_seen_on_tiny() {
+    let test = "a_product_that_was_forgotten_is_seen";
+    let checkpoint = Checkpoint::Tiny;
+    let tokens = Golden::open(checkpoint).tokens("s64");
+    let standard = with_fma(KernelTuning::standard());
+    let opts = options(standard.clone());
+    let Some(mut b) = backend_support::backend(checkpoint, test, opts) else {
+        return;
+    };
+    let want = run(&mut b, &tokens);
+    let limits = b.gpu().caps().limits();
+    drop(b);
+    let mut cases = vec![
+        (standard.clone(), "trunk-dual/"),
+        (standard.clone(), "trunk-prod/"),
+        (standard, "expert-"),
+    ];
+    for t in tunings().into_iter().map(with_fma) {
+        if t.unmet(&limits).is_none() {
+            let experts = t.expert != KernelTuning::standard().expert;
+            cases.push((t, if experts { "expert-" } else { "trunk-prod/" }));
+        }
+    }
+    for (t, part) in cases {
+        let name = format!("{} without {part}", t.name);
+        moe_vk::fuse::forget(Some(part));
+        let mut b = backend_support::backend(checkpoint, test, options(t)).unwrap();
+        let got = run(&mut b, &tokens);
+        let left = moe_vk::fuse::forget(None);
+        let bad = compare(&name, &want, &got);
+        println!(
+            "tiny: {name}: {left} kernels left out, {} mismatches",
+            bad.len()
+        );
+        assert!(left > 0, "{name}: nothing was left out");
+        assert!(!bad.is_empty(), "{name}: not seen");
+    }
 }
 
 #[test]

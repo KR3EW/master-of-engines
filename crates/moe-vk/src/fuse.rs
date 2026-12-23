@@ -11,12 +11,15 @@
 //! The rewriting works on the source of a kernel, in the one place all of them pass
 //! ([`crate::compile::Compiler::spirv`]), and refuses a kernel of these families in which it does
 //! not find every product: a kernel left behind would write other tokens at its row count.
+//! For the same reason it refuses a kernel that multiplies like them and is in neither of the
+//! two lists below. A new form of a product has to be put into one of them.
 
 use crate::error::{Error, Result};
 
 /// First parts of the names of the kernels it covers.
-const FAMILIES: [&str; 14] = [
+const FAMILIES: [&str; 15] = [
     "trunk-prod/",
+    "trunk-dual/",
     "dense/",
     "mixer-input/",
     "joined-input/",
@@ -31,6 +34,41 @@ const FAMILIES: [&str; 14] = [
     "variant/expert-fused64/",
     "variant3/dense/",
 ];
+
+/// First parts of the names of kernels with sums of products that stay as they are, in every
+/// form and at every number of rows: attention and its indexer, the logits, the recurrent
+/// state, the draft panel, and what reads prompts.
+const APART: [&str; 12] = [
+    "attn-",
+    "variant7/",
+    "idx-",
+    "index-",
+    "head-",
+    "variant5/head-logits/",
+    "gdp-",
+    "variant3/gdp-state/",
+    "draft-panel-",
+    "pf-",
+    "pf16/",
+    "pdense-",
+];
+
+/// Marks of a kernel that takes the codes of a weight matrix apart.
+const DECODERS: [&str; 3] = ["DEC4", "DEC8", "BLOCK_SCALE"];
+
+thread_local! {
+    /// For tests: what this thread forgets, and how many kernels that were so far.
+    static FORGOTTEN: std::cell::Cell<(Option<&'static str>, usize)> =
+        const { std::cell::Cell::new((None, 0)) };
+}
+
+/// For tests of the comparisons: covered kernels with `part` in their names keep their two
+/// operations on this thread, without a word, as if nobody had thought of them. Returns how
+/// many were left out since the last call.
+#[doc(hidden)]
+pub fn forget(part: Option<&'static str>) -> usize {
+    FORGOTTEN.replace((part, 0)).1
+}
 
 /// Name of a generated kernel, from its first lines.
 fn name(glsl: &str) -> Option<&str> {
@@ -149,13 +187,26 @@ fn rewrite(glsl: &str) -> (String, usize) {
 /// The source to translate instead of `glsl`; `None` for a kernel it does not cover.
 ///
 /// # Errors
-/// A kernel of the covered families without a product, or with one that is still apart.
+/// A kernel of the covered families without a product, or with one that is still apart; a
+/// kernel outside of them with products of weights that nobody decided about.
 pub fn fused(glsl: &str) -> Result<Option<String>> {
-    if !covers(glsl) {
+    let id = name(glsl).unwrap_or_default();
+    let (part, left) = FORGOTTEN.get();
+    if part.is_some_and(|p| covers(glsl) && id.contains(p)) {
+        FORGOTTEN.set((part, left + 1));
         return Ok(None);
     }
-    let id = name(glsl).unwrap_or_default();
     let (out, n) = rewrite(glsl);
+    if !covers(glsl) {
+        let weights = n > 0 || DECODERS.iter().any(|d| glsl.contains(d));
+        if weights && !APART.iter().any(|f| id.starts_with(f)) {
+            return Err(Error::Plan(format!(
+                "kernel tuning: `mul_add` does not know `{id}`: a product left as it is would \
+                 round otherwise than its other forms"
+            )));
+        }
+        return Ok(None);
+    }
     // A vector product that is added somewhere else than where it is looked for.
     let apart = out.lines().find(|l| {
         let l = l.trim().trim_end_matches('\\').trim_end();
@@ -228,7 +279,14 @@ mod tests {
         for other in ["head-logits/x", "attn-sum/x", "pf16/x", "gdp-quad/r2"] {
             assert_eq!(fused(&kernel(other, sum)).unwrap(), None);
         }
+        // Nothing to decide about: no name, no product.
         assert_eq!(fused("no name at all").unwrap(), None);
+        assert_eq!(fused(&kernel("router/x", "a = b;\n")).unwrap(), None);
+        // A form nobody thought of: refused, whether its products look like the others or not.
+        for body in [sum, "x += int_at(k) * BLOCK_SCALE(sb, k);\n"] {
+            let e = fused(&kernel("new-form/x", body)).unwrap_err().to_string();
+            assert!(e.contains("new-form/x"), "{e}");
+        }
         // The scale of a block stays apart, for four rows at a time as for one.
         let scale = "PREC vec4 scaled = sc * blocksum;\nacc += scaled;\n";
         let out = fused(&kernel("trunk-prod/x", &format!("{sum}{scale}")));
