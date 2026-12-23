@@ -7,7 +7,11 @@
 
 use super::VkBackend;
 use crate::error::{Error, Result};
+use moe_core::prefill::PrefillRequest;
 
+/// The proof reads at least as many tokens as were asked for less these: it writes behind its
+/// prompt.
+const SPARE: u64 = 160;
 /// Checkpoints kept free for the rounds.
 const CHECKPOINTS: usize = 4;
 
@@ -91,6 +95,22 @@ impl VkBackend {
             later.proof = Some(proof);
         }
         served
+    }
+
+    /// The same for prompts read in one chunk. `false`: together they have more rows than the
+    /// longest chunk that was proven; each alone may be read.
+    pub(super) fn joint_within_proof(&mut self, requests: &[PrefillRequest]) -> Result<bool> {
+        let Some(proven) = self.proven() else {
+            return Ok(true);
+        };
+        let mut end = 0;
+        for r in requests {
+            let from = self.conv(r.conversation)?.tokens.len();
+            end = end.max(from + r.tokens.len());
+        }
+        self.within_proof(end as u64)?;
+        let rows: usize = requests.iter().map(|r| r.tokens.len()).sum();
+        Ok(rows as u64 + SPARE <= proven)
     }
 
     pub(super) fn proof_round(&mut self) -> Result<()> {

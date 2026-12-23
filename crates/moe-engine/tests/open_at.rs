@@ -16,7 +16,7 @@ use moe_core::{
 use moe_engine::{Engine, EngineConfig, Event, Finish, Policy, Request, SamplerParams};
 use moe_ref::{RefBackend, RefModel, WeightMode};
 
-const PROVEN: u64 = 96;
+const PROVEN: u64 = 128;
 const ROUNDS: u32 = 3;
 const USERS: usize = 2;
 const HELD: usize = 5;

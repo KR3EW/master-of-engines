@@ -1653,7 +1653,8 @@ impl<B: Backend> Worker<B> {
     }
 
     /// The longest a conversation may be before a pass while longer ones are still to be
-    /// proven ([`Backend::proven_len`]): the pass and a draft behind it stay within that.
+    /// proven ([`Backend::proven_len`]): no prompt is longer than the one that was proven, and
+    /// the pass and a draft behind it stay within what was written there.
     fn proven_limit(&self) -> Option<usize> {
         let proven = self.core.borrow().backend.proven_len()?;
         let copy = &self.config.copy;
@@ -1661,7 +1662,7 @@ impl<B: Backend> Worker<B> {
             .max(copy.max_rows)
             .max(copy.wide_rows)
             .max(copy.blocks);
-        Some(usize::try_from(proven).map_or(usize::MAX, |n| n.saturating_sub(rows + 8)))
+        Some(usize::try_from(proven).map_or(usize::MAX, |n| n.saturating_sub(rows + 32)))
     }
 
     /// Whether the next request, or an answer being written, needs a length not yet proven.
@@ -3914,7 +3915,8 @@ pub(crate) fn run<B: Backend>(
                     break command;
                 }
                 if !worker.settle_step() {
-                    if worker.proven_limit().is_some() {
+                    // A request whose conversation comes from the disk is not idleness.
+                    if worker.proven_limit().is_some() && !worker.disk_active() {
                         match rx.recv_timeout(quiet) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,

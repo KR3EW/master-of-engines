@@ -127,3 +127,30 @@ fn the_backend_refuses_a_prompt_beyond_the_proof() {
     assert!(refused.contains("proven"), "{refused}");
     read(PROVEN as u32).unwrap();
 }
+
+/// Prompts read in one chunk count together: a chunk of more rows than were proven is refused
+/// even if each prompt is short, and one prompt that is too long is an error.
+#[test]
+fn prompts_read_together_stay_within_the_proof() {
+    let Some(mut vk) = open() else {
+        return;
+    };
+    vk.prove_later(PROVEN, 2, Box::new(Rounds(0)));
+    vk.open(1).unwrap();
+    vk.open(2).unwrap();
+    // A round has run: the first request after it finds the backend serving again.
+    vk.prove_longer().unwrap();
+    let ask = |n: [u32; 2]| {
+        [(1, n[0]), (2, n[1])].map(|(conversation, n)| PrefillRequest {
+            conversation,
+            tokens: tokens(conversation as u32, n),
+            options: moe_core::PassOptions { mtp_context: true },
+            checkpoints_at: Vec::new(),
+            outputs: Vec::new(),
+            chunk: 1024,
+        })
+    };
+    assert!(vk.prefill_begin_joint(&ask([500, 500])).unwrap().is_none());
+    assert!(!vk.prefill_options().is_some_and(|o| o.profile));
+    assert!(vk.prefill_begin_joint(&ask([40, 1025])).is_err());
+}

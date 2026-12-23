@@ -4876,6 +4876,9 @@ impl Backend for VkBackend {
         requests: &[PrefillRequest],
     ) -> Result<Option<Vec<PrefillTask>>> {
         let _prompt = crate::audit::Prompt::enter();
+        if !self.joint_within_proof(requests)? {
+            return Ok(None);
+        }
         self.begin_joint(requests)
     }
 
