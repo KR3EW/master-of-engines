@@ -247,7 +247,7 @@ With `prefill_first`, as in the profile, the buffers of the prompt path are made
 the weights, before the memory of the conversations.
 
 `"load_readers": N` in a profile lets N threads read the weight files in their order, up to
-512 MiB ahead of their use, instead of leaving it to the page faults of many threads. That helps
+4 GiB ahead of their use, instead of leaving it to the page faults of many threads. That helps
 where the files are not in the page cache, most of all on hard disks; 8 is a good number. Parts
 that are in the page cache are not read again. The weights are the same bytes either way, and
 each thread takes 16 MiB of memory while the model is loaded. The profile has 8, 0 is off. `startup` in the

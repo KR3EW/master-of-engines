@@ -28,7 +28,7 @@ use moe_core::desc::{AttnDesc, ModelDesc};
 use moe_core::weights::{
     AttnWeights as CoreAttn, Connection, FfnWeights, MixerWeights, ModelWeights, MoeWeights,
 };
-use moe_format::readahead::{Gate, read_ahead};
+use moe_format::readahead::{Gate, read_ahead_within};
 use moe_format::{MistralCheckpoint, WeightFormat as Stored, WeightView};
 
 use self::expert_load::{ExpertPacker, as_bytes};
@@ -882,6 +882,10 @@ struct Planner<'w> {
 const PIECE_BYTES: u64 = 32 << 20;
 /// Experts reordered and uploaded per batch.
 const EXPERT_BATCH: usize = 32;
+/// Bytes the readers of the weight files may be ahead: enough for the disk to go on while the
+/// buffers are made and a large matrix is packed. A start leaves four times as much free
+/// ([`crate::headroom::HOST_MARGIN`]).
+const AHEAD: usize = 4 << 30;
 
 impl<'w> Planner<'w> {
     fn add_group(&mut self, g: WeightGroup, bytes: u64) {
@@ -1788,8 +1792,6 @@ impl DeviceModel {
             _ => None,
         };
         let cache_seconds = cache_start.elapsed().as_secs_f64();
-        let mut arena = Arena::create(gpu, lay.planner.plan.clone())?;
-        let up_start = Instant::now();
         let mut report = LoadReport {
             embedding_bytes: lay.embedding_bytes,
             pack_cache: cache
@@ -1820,14 +1822,21 @@ impl DeviceModel {
             .flat_map(|job| job_spans(job, cache.is_some()))
             .collect();
         let files = checkpoint.catalog().files();
-        let result = read_ahead(files, &spans, opts.readers, |gate| -> Result<()> {
+        let plan = lay.planner.plan.clone();
+        let mut placed = None;
+        let mut upload_seconds = 0.0;
+        // The readers are at work already while the driver provides the memory, which takes
+        // seconds for a large model.
+        let result = read_ahead_within(files, &spans, opts.readers, AHEAD, |gate| -> Result<()> {
+            let arena = placed.insert(Arena::create(gpu, plan)?);
+            let up_start = Instant::now();
             let mut done = 0u64;
             for job in &jobs {
                 let p = match job {
                     Job::Matrix { placement, .. } | Job::Experts { placement, .. } => *placement,
                 };
                 run_job(
-                    &mut arena,
+                    arena,
                     gpu,
                     kernels,
                     job,
@@ -1847,16 +1856,21 @@ impl DeviceModel {
                 });
             }
             report.read_bytes = gate.read_bytes();
+            upload_seconds = up_start.elapsed().as_secs_f64();
             Ok(())
         });
-        if let Err(e) = result {
-            if !gpu.is_lost() {
-                arena.free(gpu);
+        let arena = match (result, placed) {
+            (Ok(()), Some(arena)) => arena,
+            (result, placed) => {
+                if let Some(arena) = placed.filter(|_| !gpu.is_lost()) {
+                    arena.free(gpu);
+                }
+                result?;
+                return Err(Error::Check("the load made no buffers".into()));
             }
-            return Err(e);
-        }
+        };
         report.dense_bytes = report.dense_bytes.saturating_sub(report.embedding_bytes);
-        report.upload_seconds = up_start.elapsed().as_secs_f64();
+        report.upload_seconds = upload_seconds;
         report.arena_buffers = arena.plan().chunk_bytes().len();
         report.seconds = start.elapsed().as_secs_f64();
         Ok(DeviceModel {

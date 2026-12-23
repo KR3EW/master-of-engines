@@ -20,7 +20,8 @@ use crate::safetensors::SafetensorsFile;
 
 /// Bytes of one read.
 pub const PIECE: usize = 16 << 20;
-/// Bytes the readers are ahead of the use at most.
+/// Bytes the readers are ahead of the use at most, unless the caller allows more
+/// ([`read_ahead_within`]).
 pub const WINDOW: usize = 512 << 20;
 /// Readers to use. An array of disks serves several large reads better than one.
 pub const READERS: usize = 8;
@@ -54,10 +55,12 @@ pub struct Gate<'f> {
     next: AtomicUsize,
     state: Mutex<State>,
     changed: Condvar,
+    /// Pieces the readers are ahead of the use at most.
+    window: usize,
 }
 
 impl<'f> Gate<'f> {
-    fn new(files: &'f [SafetensorsFile], spans: &[&[u8]]) -> Self {
+    fn new(files: &'f [SafetensorsFile], spans: &[&[u8]], window: usize) -> Self {
         let places: Vec<Place> = spans.iter().filter_map(|s| place(files, s)).collect();
         let mut sorted = places.clone();
         sorted.sort_by_key(|(file, r)| (*file, r.start));
@@ -101,6 +104,7 @@ impl<'f> Gate<'f> {
             rank,
             next: AtomicUsize::new(0),
             changed: Condvar::new(),
+            window: (window / PIECE).max(1),
         }
     }
 
@@ -149,7 +153,7 @@ impl<'f> Gate<'f> {
             };
             {
                 let mut state = self.lock();
-                while !state.over && rank >= state.wanted + WINDOW / PIECE {
+                while !state.over && rank >= state.wanted + self.window {
                     state = self
                         .changed
                         .wait(state)
@@ -217,7 +221,19 @@ pub fn read_ahead<R>(
     readers: usize,
     work: impl FnOnce(&Gate<'_>) -> R,
 ) -> R {
-    let gate = Gate::new(files, if readers == 0 { &[] } else { spans });
+    read_ahead_within(files, spans, readers, WINDOW, work)
+}
+
+/// [`read_ahead`] with readers that stay at most `window` bytes ahead. The pages they read are
+/// page cache and give way, so `window` bytes should be free for them to be of use.
+pub fn read_ahead_within<R>(
+    files: &[SafetensorsFile],
+    spans: &[&[u8]],
+    readers: usize,
+    window: usize,
+    work: impl FnOnce(&Gate<'_>) -> R,
+) -> R {
+    let gate = Gate::new(files, if readers == 0 { &[] } else { spans }, window);
     std::thread::scope(|scope| {
         // Also when `work` ends early or panics: the readers then stop after their piece.
         let _over = Over(&gate, true);
