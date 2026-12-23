@@ -84,26 +84,27 @@ jobs:
           cd "$RUNNER_TEMP"
           shim="$(find /opt/mesa -name 'libamdgpu_noop_drm_shim.so')"
           icd="$(find /opt/mesa -name 'radeon_icd*.json')"
+          export AMDGPU_GPU_ID=strix_halo VK_DRIVER_FILES="$icd" MESA_SHADER_CACHE_DISABLE=true SHIM="$shim"
+          missing=0
           translate() { # name, subgroup size, load 16 bytes at once
-            local out="result/$1" part job failed=0
+            local out="result/$1" have want
             mkdir -p "$out"
-            find "$PWD/kernels" -name '*.spv' | sort | sed "s/\$/ $2/" > "$1.list"
-            split -n "r/$(nproc)" "$1.list" "$1.part."
-            for part in "$1".part.*; do
-              env AMDGPU_GPU_ID=strix_halo LD_PRELOAD="$shim" VK_DRIVER_FILES="$icd" \
-                MESA_SHADER_CACHE_DISABLE=true AC_WIDE_LDS_LOADS="$3" \
-                ./kernel_code "$out" < "$part" > "$part.jsonl" 2> "$part.err" &
-            done
-            for job in $(jobs -p); do wait "$job" || failed=1; done
-            cat "$1".part.*.jsonl > "$out/statistics.jsonl"
-            cat "$1".part.*.err > "$out/messages.txt"
-            sort "$out/messages.txt" | uniq -c | sort -rn | head -n 12
-            echo "$1: $(wc -l < "$out/statistics.jsonl") of $(wc -l < "$1.list") modules, failed: $failed"
+            # A process per module: the driver may stop at one it cannot take.
+            find "$PWD/kernels" -name '*.spv' | sort | AC_WIDE_LDS_LOADS="$3" xargs -P "$(nproc)" -I '{}' \
+              bash -c 'n="$(basename "$1")"; echo "$1 $2" | LD_PRELOAD="$SHIM" ./kernel_code "$3" > "$3/$n.json" 2> "$3/$n.err" || { echo "$n: status $?" >> "$3/$n.err"; rm -f "$3/$n.json"; }' _ '{}' "$2" "$out"
+            cat "$out"/*.json > "$out/statistics.jsonl"
+            sort "$out"/*.err | uniq -c | sort -rn > "$out/messages.txt"
+            rm -f "$out"/*.json "$out"/*.err
+            head -n 12 "$out/messages.txt"
+            have="$(wc -l < "$out/statistics.jsonl")" want="$(find kernels -name '*.spv' | wc -l)"
+            echo "$1: $have of $want modules"
+            [ "$have" -eq "$want" ] || missing=1
           }
           translate 32 32 false
           translate 32-wide 32 true
           translate 64 64 false
           grep -q 'device .*STRIX_HALO.*Mesa 26.3.2' result/64/messages.txt
+          exit "$missing"
 
       - name: Pack
         if: ${{ !cancelled() }}
