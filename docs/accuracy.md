@@ -12,8 +12,13 @@ Every measurement compares a **candidate** with a **reference**.
 
 - The reference is the tier `exact`: the model as the vendor describes it, with the published
   weights, computed by the scalar backend of MoE. It was checked against an independent PyTorch
-  implementation on two tiny test models, not on the full model. The code of the vendor was
-  never run for it. It is slow, so its result can be stored once and reused (a *reference pack*,
+  implementation on two tiny test models, and against the model code the vendor published: all 40
+  blocks with the original weights, computed in FP32 on the CPU, on three texts of 40, 40 and 48
+  tokens. Over the 128 positions the mean KL was 4e-11 and the most likely token was the same
+  everywhere. The GPU routines of that code were replaced by PyTorch equivalents, the loop over
+  the experts and the cache of the attention are our own. Not checked: longer texts, above all
+  those over 2048 tokens, where the model starts to select positions; the draft head; pictures;
+  the vendor's server with its FP8 activations. It is slow, so its result can be stored once and reused (a *reference pack*,
   see below).
 - The candidate is whatever is being judged: a faster tier, another backend, a build with an
   approximation switched on. Every switch that can change the output is listed by name and value

@@ -69,9 +69,10 @@ engine picks the reference's top choice while writing (higher is better).
 - **MoE is not the most accurate engine here.** Where two ranges overlap, we cannot say which engine is closer.
 - "Not measurable" means the server does not report usable probabilities. For faf only the tokens before its inserted
   sentence count.
-- **We are player and referee.** The reference is MoE's own exact mode. We checked it against an independent PyTorch
-  implementation on two tiny test models with random weights, not on this model, and never against the code of the
-  vendor.
+- **We are player and referee.** The reference is MoE's own exact mode. On the CPU it matches the model code the
+  vendor published, computed in FP32: all 40 blocks with the original weights, on three short texts with 128 positions,
+  mean KL below 1e-9. In place of the GPU routines of that code we ran equivalents of our own. Texts of more than 48
+  tokens and the vendor's own server were not checked that way.
 - All KL values are lower bounds. The writing test is small, and every engine is judged on its own text. MoE ran with
   a build that adds one interface for this test; weights and kernels are those of 0.1.2.
 

@@ -49,9 +49,9 @@ published, with numbers you can check yourself.**
   memory layout and scheduling are designed around that one fact. There is no code path for dense models that would
   force a compromise.
 - **Accuracy stands next to speed.** We measure how far the fast mode is from our own exact mode, which computes with
-  the published weights, and publish what we find, the worse values too. The exact mode itself was checked against
-  an independent PyTorch implementation of the model on two tiny test models, not on the full model and not
-  against the code of the vendor. Mean `KL(exact ‖ fast)` in nats: 0.013 to 0.020 for reading English, 0.016 for reading
+  the published weights, and publish what we find, the worse values too. The exact mode itself, run on the CPU, matches the model code the
+  vendor published, computed in FP32: all 40 blocks with the original weights, on three short texts with 128 positions,
+  mean KL below 1e-9. Longer texts, drafting and the vendor's own server are not checked that way. Mean `KL(exact ‖ fast)` in nats: 0.013 to 0.020 for reading English, 0.016 for reading
   German, 0.028 for generating English. Answers in the chat format, the most common use, are not measured yet. These
   are our own measurements with small samples, not confirmed by others yet. No expert the model selects is left out and
   no layer is skipped, for drafted tokens either.
