@@ -1,0 +1,112 @@
+# Seven engines on one mini PC: Mistral 5 Nano on Strix Halo
+
+Measured on December 23, 2026, one engine after the other, on the same machine with the same prompts. One of them,
+MoE, is ours, so please check us: the steps to repeat this are at the bottom.
+
+**The short version: MoE 0.1.2 is not the fastest engine.** In 21 English tasks it was never alone in front, tied for
+the lead or behind nobody in 8, and clearly behind at least one other engine in 13. It holds up when one user writes.
+It is clearly behind when reading prompts, with four or more users, and at the first start.
+
+**The table shows MoE 0.1.2, not 0.2.0.** What we know about 0.2.0 has its own section below.
+
+## Speed
+
+Tokens per second, higher is better, unless the row says otherwise. Bold is the best value of a row. Treat differences
+below 3 % as a tie; runs of the same engine vary by that much and sometimes more.
+
+| | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writing, one user (mean of five tasks) | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
+| Copying a text | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
+| Editing a file | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
+| Reading 512 tokens | 831 | 816 | 863 | **1,586** | 1,150 | 915 | 1,010 |
+| Reading 2k tokens | 1,343 | 1,539 | 1,279 | **2,247** | 1,628 | 1,523 | 1,471 |
+| Reading 8k tokens | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
+| Reading 18k tokens | 1,424 | 1,958 | 1,645 | **2,396** | 1,776 | 1,780 | 2,130 |
+| 2 users, together | 106.7 | **119.1** | 109.0 ‡ | 112.7 | 101.3 | 82.0 | 84.6 |
+| 4 users, together | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
+| 8 users, together | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
+| First word of a chat, ms (lower is better) | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
+| First word, 4 users, ms, 95th percentile (lower is better) | 2,092 | 2,065 | 2,158 | **584** | 1,457 | 1,632 | 1,495 |
+| First word, 8 users, ms, 95th percentile (lower is better) | 4,450 | 4,169 | 4,828 | – | **2,818** | 3,020 | 3,291 |
+| Start until the first token, s, all starts (lower is better) | 187 to 426 | **95 to 107** | 123 to 178 | 126 to 137 | 127 to 140 | 133 to 135 | 90 to 177 |
+
+\* Super Roc skips part of the model's work by default to gain speed, as its own documentation says. We show its
+numbers but do not rank them. With eight slots it used up the memory of this machine and we stopped it. Its values for
+8 users come from that run, the others from a run with four slots.
+
+‡ Shown, but not ranked. When an answer gets close to its length limit, faf ends the thinking part and inserts a fixed
+sentence of 24 tokens. The short `max_tokens` of our requests triggered this, so it is a side effect of our test, not
+a trick. Counting only the tokens before that sentence, faf wrote 95.7 / 110.4 / 119.6 tokens per second with 2 / 4 /
+8 users; MoE over the same length 106.4 / 113.0 / 111.7. On the short answer faf reached 100.3 and MoE 95.0.
+
+Loom was measured with up to four users.
+
+## How close are the answers to the original model?
+
+The engines use different model files, some with fewer bits than others. We compared each with a reference that
+computes with the published weights: KL divergence while reading fixed texts (lower is better), and how often the
+engine picks the reference's top choice while writing (higher is better).
+
+| Engine | Mean KL, reading | 95 % range | Reference's top choice, writing |
+|---|---:|---:|---:|
+| Crucible | 0.0138 | 0.0104 to 0.0176 | 94.0 % |
+| MoE 0.1.2 | 0.0156 | 0.0125 to 0.0188 | 94.5 % |
+| faf | 0.0183 | 0.0142 to 0.0225 | 92.9 % |
+| libosmos | not measurable | – | 98.9 % |
+| Gufo | not measurable | – | 96.8 % |
+| Loom | not measurable | – | 96.7 % |
+| Super Roc \* | partial data | – | 85.9 % |
+
+- **MoE is not the most accurate engine here.** Where two ranges overlap, we cannot say which engine is closer.
+- "Not measurable" means the server does not report usable probabilities. For faf only the tokens before its inserted
+  sentence count.
+- **We are player and referee.** The reference is MoE's own exact mode. We checked it against an independent PyTorch
+  implementation on two tiny test models with random weights, not on this model, and never against the code of the
+  vendor.
+- All KL values are lower bounds. The writing test is small, and every engine is judged on its own text. MoE ran with
+  a build that adds one interface for this test; weights and kernels are those of 0.1.2.
+
+## What we know about MoE 0.2.0
+
+We measured the new defaults against the old ones in one session on the same machine, in the order old, new, new, old,
+with one user. All 24 answers of each run had the same tokens.
+
+| One user, tokens per second | Old defaults | New defaults | Change |
+|---|---:|---:|---:|
+| Writing prose | 79.2 and 79.3 | 84.7 and 85.6 | +7 to 8 % |
+| Editing files, mean of eight tasks | 113.7 and 113.6 | 130.3 and 124.6 | +10 to 14 % |
+| Reading 8k and 18k tokens | 1,390 and 1,474 | 1,683 and 1,671 | +13 to 21 % |
+
+- **Do not put these values into the table above.** They come from another set of texts.
+- **The release build itself has not run on the device yet.** The measured build is the one before the last fixes. No
+  machine for tests is available to us at the moment. The [changelog](../CHANGELOG.md) lists what was added since.
+- The new defaults were not measured with several users.
+- Reading is still well behind Loom: these gains do not close a gap of 39 to 41 %.
+
+## What we tested
+
+- **Machine:** Minisforum N5 MAX, AMD Ryzen AI Max+ 395, 128 GB, about 90 W. Loom's published numbers were measured at
+  123 W; most other projects do not state the power. Do not expect published numbers to match ours.
+- **Versions:** Crucible 0.52.0, faf 2.1.1, Gufo 0.44.0, libosmos 0.35.4, Loom 0.3.0, MoE 0.1.2 (commit `ef76140`),
+  Super Roc 0.26.9. Crucible 0.54.0 and libosmos 0.35.5 have come out since and are not measured.
+- **Settings:** chosen by us from each project's documentation for this model and machine, with speculative decoding
+  on. The authors have not checked them.
+- **Method:** one engine at a time, memory cleared and the machine cooled down in between, medians, English prompts,
+  the same sampling settings per task. Every reading prompt is new, so that caches cannot help. The start includes
+  loading the model from hard disks.
+
+## Repeat it
+
+1. Start one engine with its OpenAI-compatible server and wait until it answers.
+2. Run `moe-bench` from this repository against it:
+
+   ```sh
+   moe-bench run --url http://127.0.0.1:8080 --model MODEL_NAME \
+     --scenarios decode-short,decode-long,agent-prose,agent-code,agent-extract,prefill-8k,prefill-18k \
+     --languages en
+   ```
+
+3. Stop it, let the machine cool down, start the next one.
+
+Different numbers, or a better setting for one of the engines? Please open an issue.
