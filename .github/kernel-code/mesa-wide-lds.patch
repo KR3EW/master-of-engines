@@ -1,0 +1,66 @@
+--- a/src/amd/common/nir/ac_nir.c
++++ b/src/amd/common/nir/ac_nir.c
+@@ -9,6 +9,7 @@
+ #include "ac_nir_helpers.h"
+ #include "nir_builder.h"
+ #include "nir_intrinsics.h"
++#include "util/u_debug.h"
+ 
+ #if AMD_LLVM_AVAILABLE
+ #include <llvm/Config/llvm-config.h>
+@@ -601,7 +602,18 @@
+       return util_next_power_of_two(size);
+ }
+ 
++/* Experiment: load up to 16 bytes at once from LDS where the alignment allows it.
++ * Not part of any cache key: disable the shader cache and the pipeline cache to compare.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(wide_lds_loads, "AC_WIDE_LDS_LOADS", false)
++
+ bool
++ac_nir_wide_lds_loads(void)
++{
++   return debug_get_option_wide_lds_loads();
++}
++
++bool
+ ac_nir_mem_vectorize_callback(unsigned align_mul, unsigned align_offset, unsigned bit_size,
+                               unsigned num_components, int64_t hole_size, nir_intrinsic_instr *low,
+                               nir_intrinsic_instr *high, void *data)
+@@ -764,8 +776,8 @@
+       if (!is_store && bit_size == 8 && (low->def.bit_size == 16 || high->def.bit_size == 16))
+          return false;
+ 
+-      /* 96-bit and 128-bit LDS loads are slow. Don't use them. */
+-      if (!is_store && bit_size * num_components > 64)
++      /* 96-bit and 128-bit LDS loads are slow. Don't use them, unless asked to. */
++      if (!is_store && bit_size * num_components > (ac_nir_wide_lds_loads() ? 128 : 64))
+          return false;
+       if (bit_size >= 32 && num_components == 3) {
+          /* AMD hardware can't do 3-component loads except for 96-bit loads. */
+--- a/src/amd/common/nir/ac_nir.h
++++ b/src/amd/common/nir/ac_nir.h
+@@ -492,6 +492,9 @@
+ ac_nir_might_lower_bit_size(const nir_shader *shader);
+ 
+ bool
++ac_nir_wide_lds_loads(void);
++
++bool
+ ac_nir_mem_vectorize_callback(unsigned align_mul, unsigned align_offset, unsigned bit_size,
+                               unsigned num_components, int64_t hole_size,
+                               nir_intrinsic_instr *low, nir_intrinsic_instr *high, void *data);
+--- a/src/amd/common/nir/ac_nir_lower_mem_access_bit_sizes.c
++++ b/src/amd/common/nir/ac_nir_lower_mem_access_bit_sizes.c
+@@ -276,8 +276,9 @@
+    nir_mem_access_size_align res;
+ 
+    if (intrin == nir_intrinsic_load_shared || intrin == nir_intrinsic_store_shared) {
+-      /* Don't use >64-bit LDS loads for performance reasons. */
+-      unsigned max_bytes = intrin == nir_intrinsic_store_shared && cb_data->gfx_level >= GFX7 ? 16 : 8;
++      /* Don't use >64-bit LDS loads for performance reasons, unless asked to. */
++      const bool wide = intrin == nir_intrinsic_store_shared || ac_nir_wide_lds_loads();
++      unsigned max_bytes = wide && cb_data->gfx_level >= GFX7 ? 16 : 8;
+       bytes = MIN3(bytes, combined_align, max_bytes);
+       bytes = bytes == 12 ? bytes : round_down_to_power_of_2(bytes);
+ 

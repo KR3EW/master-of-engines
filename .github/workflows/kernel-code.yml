@@ -1,8 +1,8 @@
 # Machine code of the kernels for the Radeon 8060S, without the device.
 #
 # RADV compiles for a graphics chip that is not there: drm-shim, a part of Mesa for its own CI,
-# answers the questions of the driver and runs nothing. The job takes the finished modules of two
-# releases, has the driver translate them and keeps the machine code and its statistics.
+# answers the questions of the driver and runs nothing. The job takes finished modules, has the
+# driver translate them and keeps the machine code and its statistics.
 # It tells what a kernel consists of, not how long it takes.
 #
 # It runs on its own branch only.
@@ -40,7 +40,7 @@ jobs:
       - name: Install the tools
         run: |
           dnf -y -q install --setopt=install_weak_deps=False \
-            git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang glslc \
+            git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang \
             python3-mako python3-packaging python3-pyyaml python3-ply llvm-devel \
             vulkan-headers vulkan-loader-devel spirv-tools-devel \
             libdrm-devel elfutils-libelf-devel expat-devel zlib-devel libzstd-devel systemd-devel
@@ -75,66 +75,35 @@ jobs:
           ninja -C build install > build.log 2>&1 || { tail -n 80 build.log; exit 1; }
           find /opt/mesa -name '*.so' -o -name '*icd*.json'
 
-      # The archives attached to two releases. The older one also has the kernels of the searches
-      # that ran on the device, whose machine code can be compared.
-      - name: Fetch the modules of two releases
-        env:
-          RELEASES: https://github.com/KR3EW/master-of-engines/releases/download
-        run: |
-          mkdir -p "$RUNNER_TEMP/v0.2.0" "$RUNNER_TEMP/v0.1.0"
-          cd "$RUNNER_TEMP"
-          fetch() {
-            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$1.tar.xz" "$RELEASES/$1/$2"
-            echo "$3  $1.tar.xz" | sha256sum --check
-            tar -xf "$1.tar.xz" -C "$1" --strip-components=1 --no-same-owner
-          }
-          fetch v0.2.0 moe-kernel-cache-radeon-8060s-ab0ccb85a273.tar.xz ea27719b0b15b28c22341b55b71f343b3030f729c1d78f5d5a5df1f64118c708
-          fetch v0.1.0 moe-kernel-cache-radeon-8060s-ee2d9f2db502.tar.xz f9fb433af722045c59bab3167e1548dbaf6e855d3ccd9041df7a459c7d48e6f6
-          find v0.2.0 -name '*.spv' | wc -l
-          find v0.1.0 -name '*.spv' | wc -l
-
-      # The expert kernels in other shapes that compute the same bits.
-      - name: Write the kernels in other shapes
-        run: |
-          python3 .github/kernel-code/variants.py "$RUNNER_TEMP/v0.2.0/sources" "$RUNNER_TEMP/shapes"
-          glslc --version
-          for f in "$RUNNER_TEMP"/shapes/*.glsl; do
-            glslc -fshader-stage=compute --target-env=vulkan1.3 -O -o "${f%.glsl}.spv" "$f"
-          done
-
-      - name: Translate every module
+      # Finished modules without names, from a working tree: kernels.tar.xz next to this script.
+      - name: Translate the modules
         run: |
           cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_code" .github/kernel-code/kernel_code.c -lvulkan
+          mkdir "$RUNNER_TEMP/kernels"
+          tar -xJf .github/kernel-code/kernels.tar.xz -C "$RUNNER_TEMP/kernels" --strip-components=1 --no-same-owner
           cd "$RUNNER_TEMP"
           shim="$(find /opt/mesa -name 'libamdgpu_noop_drm_shim.so')"
           icd="$(find /opt/mesa -name 'radeon_icd*.json')"
-          translate() { # release, subgroup size
-            local out="result/$1/$2" part
+          translate() { # name, subgroup size, load 16 bytes at once
+            local out="result/$1" part job failed=0
             mkdir -p "$out"
-            find "$PWD/$1" -name '*.spv' | sort | sed "s/\$/ $2/" > "$1-$2.list"
-            split -n "r/$(nproc)" "$1-$2.list" "$1-$2.part."
-            for part in "$1-$2".part.*; do
+            find "$PWD/kernels" -name '*.spv' | sort | sed "s/\$/ $2/" > "$1.list"
+            split -n "r/$(nproc)" "$1.list" "$1.part."
+            for part in "$1".part.*; do
               env AMDGPU_GPU_ID=strix_halo LD_PRELOAD="$shim" VK_DRIVER_FILES="$icd" \
-                MESA_SHADER_CACHE_DISABLE=true ./kernel_code "$out" < "$part" > "$part.jsonl" 2> "$part.err" &
+                MESA_SHADER_CACHE_DISABLE=true AC_WIDE_LDS_LOADS="$3" \
+                ./kernel_code "$out" < "$part" > "$part.jsonl" 2> "$part.err" &
             done
-            local failed=0 job
             for job in $(jobs -p); do wait "$job" || failed=1; done
-            cat "$1-$2".part.*.jsonl > "$out/statistics.jsonl"
-            cat "$1-$2".part.*.err > "$out/messages.txt"
+            cat "$1".part.*.jsonl > "$out/statistics.jsonl"
+            cat "$1".part.*.err > "$out/messages.txt"
             sort "$out/messages.txt" | uniq -c | sort -rn | head -n 12
-            echo "$1, subgroups of $2: $(wc -l < "$out/statistics.jsonl") of $(wc -l < "$1-$2.list") modules, failed: $failed"
+            echo "$1: $(wc -l < "$out/statistics.jsonl") of $(wc -l < "$1.list") modules, failed: $failed"
           }
-          for size in 32 64; do
-            translate v0.2.0 "$size"
-            translate v0.1.0 "$size"
-          done
-          translate shapes 32
-          grep -q 'device .*STRIX_HALO.*Mesa 26.3.2' result/v0.2.0/64/messages.txt
-
-      - name: Count
-        run: |
-          python3 .github/kernel-code/kernel_code.py count "$RUNNER_TEMP/result/v0.2.0" "$RUNNER_TEMP/v0.2.0/sources" --out "$RUNNER_TEMP/result/table"
-          head -n 3 "$RUNNER_TEMP/result/table/kernels.csv"
+          translate 32 32 false
+          translate 32-wide 32 true
+          translate 64 64 false
+          grep -q 'device .*STRIX_HALO.*Mesa 26.3.2' result/64/messages.txt
 
       - name: Pack
         if: ${{ !cancelled() }}
