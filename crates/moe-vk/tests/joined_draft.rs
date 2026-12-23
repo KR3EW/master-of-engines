@@ -31,7 +31,7 @@ fn open(join: bool) -> Option<VkBackend> {
         ..VkOptions::default()
     };
     let mut b = backend_support::backend(Checkpoint::TinyX32, "joined_draft", options)?;
-    let one = serde_json::json!({"fast": {"draft_rows": "one"}});
+    let one = serde_json::json!({"moe_kernel_tuning": 1, "fast": {"draft_rows": "one"}});
     b.set_kernel_tuning(KernelTuning::from_json(&one).unwrap())
         .unwrap();
     b.set_draft_chain(true);
