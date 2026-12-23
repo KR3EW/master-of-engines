@@ -181,7 +181,7 @@ pub struct Args {
     read_pause_ms: Option<u32>,
     /// Read up to this many prompts together that wait at the same time and have at most 1,024
     /// tokens left to read (default 1: one after the other). They get their first tokens
-    /// together: a little later than the first of them alone, much earlier than the last. The
+    /// together: later than the first one or two would alone, much earlier than the last. The
     /// tokens are the same. When nothing runs, a request waits 4 ms for others.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
     join_prompts: Option<u32>,

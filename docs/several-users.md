@@ -108,7 +108,8 @@ at a whole group of rows, so a few tokens before the difference are read again.
 Prompts are read one after the other. While others write, reading stops at least every 200 ms
 for one token of each (`--read-pause-ms`; half of that for prompts above 2048 tokens). A longer
 pause shortens the wait for a first token and makes the gaps of the others longer. With
-`--join-prompts 8` short prompts that wait at the same time are read together, see
+`--join-prompts 8` short prompts that wait at the same time are read together: the first one
+or two of them then wait longer for their first token, those behind them less, see
 [Several users](device-profile.md#several-users).
 
 ## Measured with 0.1.2

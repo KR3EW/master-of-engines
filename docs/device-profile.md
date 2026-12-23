@@ -392,8 +392,15 @@ submission of a prompt.
 same time. A chunk reads nearly all experts however few rows it has, so short prompts share
 that work. Prompts with at most 1,024 tokens left to read take part, up to 4,096 tokens in all,
 and only if they have at most 512 tokens in common that nobody holds yet: a longer common
-beginning is read once, by the first, and the others go on from there. All of them get their
-first tokens together, later than the first of them would alone and much earlier than the last.
+beginning is read once, by the first, and the others go on from there.
+
+All of them get their first tokens together. **Whoever would have been read first waits longer.**
+Calculated for eight prompts of 270 tokens that arrive at the same moment, not measured yet:
+everybody after about 1.6 s. One after the other it is 0.5 to 0.7 s for the first, about 1 s for
+the second, about the same as together for the third, and more than 4 s for the last. If only the
+fastest first answer counts, leave the option off. A prompt that arrives alone does not wait for
+others that come while it is read; those are read together after it.
+
 While prompts are read together the others write twice as often as `--read-pause-ms` says.
 When nothing runs, a request waits 4 ms for others. A request that is stopped while its prompt
 is read with others ends when they are read. The answers are the same.
