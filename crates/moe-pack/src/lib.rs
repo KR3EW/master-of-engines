@@ -31,13 +31,13 @@
 //! # }
 //! ```
 
+mod blocks;
 pub mod cache;
 pub mod codec;
 pub mod digest;
 pub mod error;
 pub mod format;
 pub mod key;
-mod lanes;
 pub mod pack;
 pub mod recipe;
 pub mod report;

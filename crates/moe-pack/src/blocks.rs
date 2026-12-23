@@ -153,7 +153,7 @@ fn encode(
         codes[l] = grid.code(top[l] as f64, true);
     }
     consider(&x, n, grid, qmax, &codes, &live, &mut best);
-    if encoder.search == ScaleSearch::MinSquaredError {
+    if encoder.search != ScaleSearch::Max {
         for &factor in encoder.factors {
             let start = top.map(|t| t * factor);
             if factor != 1.0 {

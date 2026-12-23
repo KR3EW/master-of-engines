@@ -26,11 +26,11 @@ use std::sync::OnceLock;
 use moe_format::numeric::{e8m0, fp8, mxfp4};
 use serde::{Deserialize, Serialize};
 
+use crate::blocks;
 use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::format::exponent_of;
 use crate::format::{BLOCK, Layout, PackFormat, SCALE_EXP_RANGE};
-use crate::lanes;
 
 /// Revision of the encoders. Part of every cache key: bump it whenever an encoder may produce
 /// different bytes for the same input.
@@ -177,8 +177,8 @@ pub fn encode_rows(
                     "scale exponent {scale_exp} is outside {SCALE_EXP_RANGE:?}"
                 )));
             }
-            let encoder = lanes::Encoder {
-                grid: lanes::Grid::new(scale_exp),
+            let encoder = blocks::Encoder {
+                grid: blocks::Grid::new(scale_exp),
                 bits: bits as usize,
                 factors: clip_factors(bits),
                 search,
@@ -306,7 +306,7 @@ fn int_error(block: &[f32; BLOCK], q: &[i8; BLOCK], scale: f32) -> f64 {
     sum
 }
 
-/// The plain encoder, which says what [`crate::lanes`] has to give.
+/// The plain encoder, which says what [`crate::blocks`] has to give.
 /// Encodes one block as integers of `bits` bits and returns them with the scale code.
 #[cfg(test)]
 fn encode_int_block(
@@ -336,7 +336,7 @@ fn encode_int_block(
     // The max scale is rounded up on the grid, so that it never clips.
     let max_scale = max_abs / qmax;
     let mut winner = consider(scale_code(max_scale as f64, scale_exp, true));
-    if search == ScaleSearch::MinSquaredError {
+    if search != ScaleSearch::Max {
         for &factor in clip_factors(bits) {
             let start = max_scale * factor;
             if factor != 1.0 {
@@ -1096,7 +1096,7 @@ mod tests {
     fn the_grid_rounds_like_the_plain_function() {
         let mut rng = Rng::new(5);
         for exp in [-180, -31, -18, 0, 7, 108] {
-            let grid = lanes::Grid::new(exp);
+            let grid = blocks::Grid::new(exp);
             for i in 0..40_000 {
                 let units = match i % 4 {
                     // Between and on the points of the grid, and halfway.
