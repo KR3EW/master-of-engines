@@ -40,7 +40,7 @@ jobs:
       - name: Install the tools
         run: |
           dnf -y -q install --setopt=install_weak_deps=False \
-            git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang \
+            git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang glslc \
             python3-mako python3-packaging python3-pyyaml python3-ply llvm-devel \
             vulkan-headers vulkan-loader-devel spirv-tools-devel \
             libdrm-devel elfutils-libelf-devel expat-devel zlib-devel libzstd-devel systemd-devel
@@ -93,6 +93,15 @@ jobs:
           find v0.2.0 -name '*.spv' | wc -l
           find v0.1.0 -name '*.spv' | wc -l
 
+      # The expert kernels in other shapes that compute the same bits.
+      - name: Write the kernels in other shapes
+        run: |
+          python3 .github/kernel-code/variants.py "$RUNNER_TEMP/v0.2.0/sources" "$RUNNER_TEMP/shapes"
+          glslc --version
+          for f in "$RUNNER_TEMP"/shapes/*.glsl; do
+            glslc -fshader-stage=compute --target-env=vulkan1.3 -O -o "${f%.glsl}.spv" "$f"
+          done
+
       - name: Translate every module
         run: |
           cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_code" .github/kernel-code/kernel_code.c -lvulkan
@@ -119,6 +128,7 @@ jobs:
             translate v0.2.0 "$size"
             translate v0.1.0 "$size"
           done
+          translate shapes 32
           grep -q 'device .*STRIX_HALO.*Mesa 26.3.2' result/v0.2.0/64/messages.txt
 
       - name: Count
