@@ -29,6 +29,8 @@ pub enum Error {
         /// Why it was rejected.
         kind: CacheError,
     },
+    /// A weight file is damaged ([`crate::check`]); a sentence for the user.
+    Damaged(String),
 }
 
 /// Why a cache file was rejected. Reading never panics on damaged files; it returns one of these.
@@ -110,6 +112,7 @@ impl fmt::Display for Error {
             Error::Recipe(message) => write!(f, "recipe: {message}"),
             Error::Codec(message) => write!(f, "codec: {message}"),
             Error::Cache { path, kind } => write!(f, "{}: {kind}", path.display()),
+            Error::Damaged(message) => f.write_str(message),
         }
     }
 }

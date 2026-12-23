@@ -26,6 +26,16 @@ pub const WINDOW: usize = 512 << 20;
 /// Readers to use. An array of disks serves several large reads better than one.
 pub const READERS: usize = 8;
 
+/// Sees every piece of the files once: after it was read, before anybody uses it.
+///
+/// With an inspector the pieces lie on a fixed grid: piece `i` of a file is its bytes from
+/// `i * PIECE`, the last one ends with the file.
+pub trait Inspect: Sync {
+    /// The bytes of piece `index` of file `file`, as the mapping has them. `false`: they must
+    /// not be used. Called by several readers at the same time, for different pieces.
+    fn piece(&self, file: usize, index: usize, bytes: &[u8]) -> bool;
+}
+
 /// Where a range of tensor bytes lies: file and range in it.
 type Place = (usize, Range<usize>);
 
@@ -41,6 +51,8 @@ struct State {
     wanted: usize,
     /// Nobody uses tensors any more, or a reader gave up: no waiting on either side.
     over: bool,
+    /// The inspector rejected a piece.
+    refused: bool,
     read_bytes: u64,
 }
 
@@ -57,10 +69,16 @@ pub struct Gate<'f> {
     changed: Condvar,
     /// Pieces the readers are ahead of the use at most.
     window: usize,
+    inspect: Option<&'f dyn Inspect>,
 }
 
 impl<'f> Gate<'f> {
-    fn new(files: &'f [SafetensorsFile], spans: &[&[u8]], window: usize) -> Self {
+    fn new(
+        files: &'f [SafetensorsFile],
+        spans: &[&[u8]],
+        window: usize,
+        inspect: Option<&'f dyn Inspect>,
+    ) -> Self {
         let places: Vec<Place> = spans.iter().filter_map(|s| place(files, s)).collect();
         let mut sorted = places.clone();
         sorted.sort_by_key(|(file, r)| (*file, r.start));
@@ -73,6 +91,22 @@ impl<'f> Gate<'f> {
                 }
                 _ => runs.push((file, r)),
             }
+        }
+        if inspect.is_some() {
+            // Whole pieces of the grid; two runs may share one.
+            let mut whole: Vec<Place> = Vec::new();
+            for (file, r) in runs {
+                let end = r.end.next_multiple_of(PIECE);
+                let end = end.min(files[file].file_bytes().len());
+                let start = r.start / PIECE * PIECE;
+                match whole.last_mut() {
+                    Some((f, last)) if *f == file && start <= last.end => {
+                        last.end = last.end.max(end);
+                    }
+                    _ => whole.push((file, start..end)),
+                }
+            }
+            runs = whole;
         }
         let pieces: Vec<Piece> = runs
             .into_iter()
@@ -105,6 +139,7 @@ impl<'f> Gate<'f> {
             next: AtomicUsize::new(0),
             changed: Condvar::new(),
             window: (window / PIECE).max(1),
+            inspect,
         }
     }
 
@@ -135,6 +170,12 @@ impl<'f> Gate<'f> {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Whether the inspector rejected a piece, or did not see all because a read failed: what
+    /// was waited for since then may be damaged.
+    pub fn refused(&self) -> bool {
+        self.lock().refused
     }
 
     /// Bytes read from the files so far (without those that were in memory).
@@ -168,12 +209,25 @@ impl<'f> Gate<'f> {
                 Ok(read) => read,
                 // The mapping reads on its own, and reports what is wrong with the file.
                 Err(_) => {
-                    self.lock().over = true;
+                    let mut state = self.lock();
+                    state.over = true;
+                    // Nobody has seen the rest.
+                    state.refused |= self.inspect.is_some();
+                    drop(state);
                     self.changed.notify_all();
                     break;
                 }
             };
+            let fine = self.inspect.is_none_or(|inspect| {
+                let bytes = &self.files[piece.file].file_bytes()[piece.range.clone()];
+                inspect.piece(piece.file, piece.range.start / PIECE, bytes)
+            });
             let mut state = self.lock();
+            if !fine {
+                (state.refused, state.over) = (true, true);
+                self.changed.notify_all();
+                break;
+            }
             state.ready[i] = true;
             state.read_bytes += read;
             self.changed.notify_all();
@@ -233,7 +287,23 @@ pub fn read_ahead_within<R>(
     window: usize,
     work: impl FnOnce(&Gate<'_>) -> R,
 ) -> R {
-    let gate = Gate::new(files, if readers == 0 { &[] } else { spans }, window);
+    read_ahead_inspected(files, spans, readers, window, None, work)
+}
+
+/// [`read_ahead_within`] with an inspector: whoever waits for a tensor waits until its pieces
+/// were seen. `work` asks [`Gate::refused`] before it relies on them. What is not announced in
+/// `spans`, and everything after a failed read, is not inspected; the inspector knows which
+/// pieces it has seen.
+pub fn read_ahead_inspected<R>(
+    files: &[SafetensorsFile],
+    spans: &[&[u8]],
+    readers: usize,
+    window: usize,
+    inspect: Option<&dyn Inspect>,
+    work: impl FnOnce(&Gate<'_>) -> R,
+) -> R {
+    let spans = if readers == 0 { &[] } else { spans };
+    let gate = Gate::new(files, spans, window, inspect);
     std::thread::scope(|scope| {
         // Also when `work` ends early or panics: the readers then stop after their piece.
         let _over = Over(&gate, true);

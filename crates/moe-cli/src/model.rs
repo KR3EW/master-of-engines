@@ -119,6 +119,13 @@ pub struct BackendArgs {
     /// instead of packing them while loading; without one, pack the checkpoint into it first.
     #[arg(long)]
     pub pack_cache: Option<PathBuf>,
+    /// Notice damaged weight files: compare what is read of them with checksums before anything
+    /// is computed. The first start also compares whole files with the checksums they were
+    /// published with, if `SHA256SUMS` or the Hugging Face client left them beside the files.
+    /// The sums are kept (about 300 KB) in the directory of `--pack-cache`, or in
+    /// `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. `moe check` does the same without a device.
+    #[arg(long)]
+    pub check_weights: bool,
     /// Pack the weights for the inputs they really get: same size, same speed, closer to the
     /// original model. This needs some texts computed exactly on the processor once, which takes
     /// some minutes; the result (about 3 GB) stays in the directory of `--pack-cache`, or in
@@ -461,6 +468,14 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             recipe,
             pack_cache: args.pack_cache.clone(),
             write_pack_cache: args.pack_cache.is_some(),
+            check_weights: if args.check_weights {
+                Some(match &args.pack_cache {
+                    Some(dir) => dir.clone(),
+                    None => own_cache_dir()?,
+                })
+            } else {
+                None
+            },
             max_device_bytes: args.max_gpu_bytes,
             ..LoadOptions::default()
         },
@@ -788,6 +803,9 @@ fn load_vulkan(
     .map_err(crate::profile::open_error)?;
     let rr = &backend.model().report;
     plan["startup"] = serde_json::json!({"open_s":start.elapsed().as_secs_f64(),"model_s":rr.seconds,"expert_reorder_s":rr.expert_reorder_seconds,"expert_wait_s":rr.expert_wait_seconds,"read_wait_s":rr.read_wait_seconds,"read_bytes":rr.read_bytes,"upload_s":rr.upload_seconds,"pack_s":rr.pack_cache_seconds,"kernels_ahead":rr.kernels_ahead.made,"kernels_wait_s":rr.kernels_ahead.wait_s});
+    if let Some(checked) = &rr.checked {
+        plan["startup"]["weights_checked"] = checked_json(checked);
+    }
     let mut seconds = 0.;
     let mut rounds = Vec::new();
     if moe_vk::audit::enabled()
@@ -1594,6 +1612,25 @@ fn warm_tokens(seed: u64, n: usize, vocab: usize) -> Vec<u32> {
             u32::try_from(first + s % (vocab as u64 - first).max(1)).unwrap_or(0)
         })
         .collect()
+}
+
+/// The directory for files moe keeps for itself.
+pub fn own_cache_dir() -> Result<PathBuf, String> {
+    let env = |name| std::env::var_os(name).map(PathBuf::from);
+    crate::prepare::default_dir(env("XDG_CACHE_HOME"), env("HOME"))
+}
+
+/// A check of the weight files for the log.
+pub fn checked_json(c: &moe_pack::check::Checked) -> serde_json::Value {
+    serde_json::json!({
+        "compared_gb": c.compared_bytes as f64 / 1e9,
+        "files": c.files,
+        "as_published": c.published,
+        "first_seen": c.new_files,
+        "hash_s": c.hash_seconds,
+        "rest_s": c.rest_seconds,
+        "not_kept": c.not_kept,
+    })
 }
 
 /// The context length `params.json` names, or [`DEFAULT_CONTEXT`].

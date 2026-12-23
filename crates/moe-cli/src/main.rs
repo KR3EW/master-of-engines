@@ -2,6 +2,7 @@
 
 mod batch;
 mod calibrate;
+mod check;
 mod generate;
 mod inspect;
 mod kernels;
@@ -57,6 +58,9 @@ enum Command {
     /// Opens no device, starts no compiler and needs no model: for building the kernel cache
     /// of a release and for checking where its modules come from (docs/device-profile.md).
     Kernels(kernels::Args),
+    /// Compare the weight files with their checksums: the published ones if they lie beside the
+    /// files, and those of an earlier check. Reads everything; needs no device.
+    Check(check::Args),
 }
 
 fn main() -> ExitCode {
@@ -67,6 +71,7 @@ fn main() -> ExitCode {
         Command::Serve(args) => serve::run(args),
         Command::Batch(args) => batch::run(args),
         Command::Kernels(args) => kernels::run(args),
+        Command::Check(args) => check::run(args),
     };
     match result {
         Ok(text) => {

@@ -28,7 +28,7 @@ use moe_core::desc::{AttnDesc, ModelDesc};
 use moe_core::weights::{
     AttnWeights as CoreAttn, Connection, FfnWeights, MixerWeights, ModelWeights, MoeWeights,
 };
-use moe_format::readahead::{Gate, read_ahead_within};
+use moe_format::readahead::{Gate, Inspect, READERS, read_ahead_inspected};
 use moe_format::{MistralCheckpoint, WeightFormat as Stored, WeightView};
 
 use self::expert_load::{ExpertPacker, as_bytes};
@@ -201,6 +201,9 @@ pub struct LoadOptions {
     /// With [`LoadOptions::pack_cache`]: if no matching cache file is there,
     /// pack the checkpoint into one first (and load from it).
     pub write_pack_cache: bool,
+    /// Compare what is read of the weight files with their checksums, kept in this directory
+    /// ([`moe_pack::check`]). Takes readers, also where [`LoadOptions::readers`] is 0.
+    pub check_weights: Option<std::path::PathBuf>,
     /// Layout of the expert records ([`moe_twin::variant2::Layout`]; the
     /// standard one by default). Other layouts are permutations of the
     /// standard record's words: the up part in tiles of 64 rows (`T64`), the
@@ -224,6 +227,7 @@ impl Default for LoadOptions {
             recipe: None,
             pack_cache: None,
             write_pack_cache: false,
+            check_weights: None,
             expert_layout: moe_twin::variant2::Layout::STD,
         }
     }
@@ -328,6 +332,8 @@ pub struct LoadReport {
     pub read_wait_seconds: f64,
     /// Bytes the readers read; the rest was in the page cache.
     pub read_bytes: u64,
+    /// What the check of the weight files found ([`LoadOptions::check_weights`]).
+    pub checked: Option<moe_pack::check::Checked>,
     /// Kernels the driver translated during the load.
     pub kernels_ahead: crate::ahead::AheadReport,
     /// Experts reordered.
@@ -1668,6 +1674,13 @@ fn job_spans<'w>(job: &Job<'w>, cached: bool) -> Vec<&'w [u8]> {
     spans
 }
 
+fn damaged(e: moe_pack::Error) -> Error {
+    match e {
+        moe_pack::Error::Damaged(m) => Error::Damaged(m),
+        e => Error::Io(e.to_string()),
+    }
+}
+
 /// The stored tensors of some experts.
 fn expert_spans<'w>(moe: &MoeWeights<'w>, experts: std::ops::Range<usize>) -> Vec<&'w [u8]> {
     experts
@@ -1829,7 +1842,18 @@ impl DeviceModel {
         let mut upload_seconds = 0.0;
         // The readers are at work already while the driver provides the memory, which takes
         // seconds for a large model.
-        let result = read_ahead_within(files, &spans, opts.readers, AHEAD, |gate| -> Result<()> {
+        let check = match &opts.check_weights {
+            Some(keep) if !jobs.is_empty() => {
+                Some(moe_pack::check::WeightCheck::new(files, keep).map_err(damaged)?)
+            }
+            _ => None,
+        };
+        let inspect = check.as_ref().map(|c| c as &dyn Inspect);
+        let readers = match (opts.readers, inspect) {
+            (0, Some(_)) => READERS,
+            (n, _) => n,
+        };
+        let load = |gate: &Gate<'_>| -> Result<()> {
             let arena = placed.insert(Arena::create(gpu, plan)?);
             let up_start = Instant::now();
             let mut done = 0u64;
@@ -1848,6 +1872,12 @@ impl DeviceModel {
                     cache.as_ref().map(|(c, _)| c),
                     gate,
                 )?;
+                if gate.refused() {
+                    let fault = check.as_ref().and_then(|c| c.fault());
+                    return Err(Error::Damaged(fault.unwrap_or_else(|| {
+                        "a weight file could not be read, so its checksum is unknown".into()
+                    })));
+                }
                 let pl = arena.plan().placement(p)?;
                 done += pl.bytes();
                 progress(&LoadProgress {
@@ -1860,7 +1890,15 @@ impl DeviceModel {
             report.read_bytes = gate.read_bytes();
             upload_seconds = up_start.elapsed().as_secs_f64();
             Ok(())
-        });
+        };
+        let mut result = read_ahead_inspected(files, &spans, readers, AHEAD, inspect, load);
+        // Before the first kernel runs.
+        if let (true, Some(check)) = (result.is_ok(), check) {
+            match check.finish() {
+                Ok(checked) => report.checked = Some(checked),
+                Err(e) => result = Err(damaged(e)),
+            }
+        }
         let arena = match (result, placed) {
             (Ok(()), Some(arena)) => arena,
             (result, placed) => {

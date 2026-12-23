@@ -269,6 +269,20 @@ are removed, the one used longest ago first, while all together take more than 6
 in the directory is touched. In `startup`, `pack_s` is the time for this file, and `expert_wait_s`
 the time the upload waited for the next experts.
 
+`--check-weights` notices damaged weight files before anything is computed with them. Every piece
+of 16 MiB that a load reads is compared with its SHA-256; a piece that differs ends the start with
+the name of the file and the tensors in it. Off by default.
+
+- **The first start** takes the checksums and keeps them, about 300 KB, in the directory of
+  `--pack-cache` or in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. It also compares the whole files
+  with the checksums they were published with: from a `SHA256SUMS` beside them, or from what the
+  Hugging Face client leaves there. Without either it can only remember what it saw; then damage
+  from before stays unnoticed, and `as_published` in the log says so.
+- **Later starts** compare what they read. A file with a new date is a new file.
+- `weights_checked` in `startup` has the bytes compared and the seconds all threads together spent.
+  `moe check DIR` does the same without a device and reads all files.
+- It covers the files on their way into memory, not the memory itself.
+
 While the weights load, up to eight threads have the driver translate the kernels of the cache,
 so that the first start after an update of program or driver does not do it one kernel after the
 other. `kernels_ahead` in `startup` is their number, `kernels_wait_s` the time the load waited

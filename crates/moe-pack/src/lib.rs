@@ -33,6 +33,7 @@
 
 mod blocks;
 pub mod cache;
+pub mod check;
 pub mod codec;
 pub mod digest;
 pub mod error;
