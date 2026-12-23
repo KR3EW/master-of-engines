@@ -1645,6 +1645,11 @@ impl Prefill {
         ))
     }
 
+    /// See [`PrefillOptions::budget_s`].
+    pub fn set_budget(&mut self, budget_s: Option<f64>) {
+        self.opts.budget_s = budget_s;
+    }
+
     /// The routing layout with the parts of the grouped expert kernels cut
     /// for the current rates: one part stays well inside the budget.
     fn route_now(&self, gpu: &Gpu) -> RouteLayout {

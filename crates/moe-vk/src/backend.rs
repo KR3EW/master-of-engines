@@ -1767,6 +1767,15 @@ impl VkBackend {
         self.gpu.set_limits(budget_s, abort_s);
     }
 
+    /// The planning target of the submissions of prompts, in seconds, if it differs from that of
+    /// the device ([`VkBackend::set_submission_limits`]). The hard limits stay.
+    pub fn set_prefill_budget(&mut self, budget_s: Option<f64>) {
+        self.opts.prefill.budget_s = budget_s;
+        if let Some(pf) = &mut self.prefill {
+            pf.set_budget(budget_s);
+        }
+    }
+
     /// Switches [`VkOptions::gpu_timestamps_fine`]: the programs are built
     /// again on next use (as on [`VkBackend::set_kernel_tuning`]).
     pub fn set_gpu_timestamps_fine(&mut self, on: bool) -> Result<()> {

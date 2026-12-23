@@ -792,6 +792,9 @@ fn load_vulkan(
         backend.warm_mode(isolated);
         if !isolated {
             backend.set_submission_limits(args.budget * 0.5, args.abort_after);
+            // The first bundles of the prompt path come before anything was learned about
+            // their times, and a bundle of 99 ms ends the start.
+            backend.set_prefill_budget(Some(args.budget * 0.2));
         }
         handed_on.keep = isolated;
         let (elapsed, two_rows) =
@@ -807,6 +810,7 @@ fn load_vulkan(
         proven_alone(&backend, "rounds", 2, &[0])?;
     }
     backend.set_submission_limits(args.budget, args.abort_after);
+    backend.set_prefill_budget(None);
     // Folding changes the submissions, not the kernels, and needs measured rehearsals.
     if args.profile.as_ref().is_some_and(|p| p.one) && !moe_vk::null_driver::enabled() {
         backend.set_decode_one(true).map_err(|e| e.to_string())?;
@@ -1135,6 +1139,7 @@ impl moe_vk::backend::LaterProof for LaterRounds {
         }
         let budget = if isolated { 1.0 } else { 0.5 } * self.budget;
         vk.set_submission_limits(budget, self.abort_after);
+        vk.set_prefill_budget((!isolated).then_some(self.budget * 0.2));
         self.rounds.keep = isolated;
         let (elapsed, _) = warm_up(vk, &mut self.rounds, self.how)?;
         self.seconds += elapsed;
@@ -1156,6 +1161,7 @@ impl moe_vk::backend::LaterProof for LaterRounds {
             vk.warm_mode(false);
         }
         vk.set_submission_limits(self.budget, self.abort_after);
+        vk.set_prefill_budget(None);
         vk.set_draft_shortlist_enabled(self.shortlist);
         if self.fold {
             vk.set_decode_one(true)?;

@@ -1069,6 +1069,9 @@ mod tests {
         assert!((target(0.15, 0.3, 2.0, 40) - 0.15).abs() < 1e-12);
         assert!((target(0.1, 0.3, 3.0, 40) - 0.1).abs() < 1e-12);
         assert!((target(0.05, 0.3, 3.0, 40) - 0.1).abs() < 1e-12);
+        // The first bundles of a start (`--budget 0.2`): never above 24 ms, however long the
+        // chunk is.
+        assert!((target(0.02, 0.04, 7.0, 64) - 0.024).abs() < 1e-12);
         let s = measured_scale(&[0.1, 0.1, 0.001], &[0.04, 0.05, 0.002]).unwrap();
         assert!((s - 0.5625).abs() < 1e-12, "{s}");
         // A small submission of a kind the rates underestimate counts by its
