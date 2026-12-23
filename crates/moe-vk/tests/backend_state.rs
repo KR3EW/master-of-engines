@@ -249,6 +249,35 @@ fn checkpoints_roll_back_and_forks_continue_alike() {
     drop(cp);
 }
 
+/// A conversation with copies of its own answers with the same bits as one that shares its
+/// pages, also after the first one went on and was closed.
+#[test]
+fn own_copies_of_shared_pages_hold_the_same_state() {
+    let Some(mut b) = open("own_copies_of_shared_pages_hold_the_same_state") else {
+        return;
+    };
+    let toks = tokens(21, 700);
+    b.open(1).unwrap();
+    for part in toks.chunks(8) {
+        prefill(&mut b, 1, part);
+    }
+    b.fork(1, 2, None).unwrap();
+    let next = tokens(22, 4);
+    let ask = |b: &mut VkBackend, c: u64| {
+        let out = b
+            .forward(&chain(c, 700, &next), &PassOptions::default())
+            .unwrap();
+        let out = outputs(&out);
+        b.commit(&[]).unwrap();
+        out
+    };
+    let shared = ask(&mut b, 2);
+    b.separate(2).unwrap();
+    prefill(&mut b, 1, &tokens(23, 8));
+    b.close(1).unwrap();
+    assert_eq!(ask(&mut b, 2), shared);
+}
+
 fn max_scaled(a: &[f32], b: &[f32]) -> f64 {
     let rms = (b.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / b.len() as f64).sqrt();
     a.iter()

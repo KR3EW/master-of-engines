@@ -603,26 +603,57 @@ impl KvStore {
             .pages(conversation)
             .ok_or_else(|| no_conv(conversation))?
             .to_vec();
-        let s = self.shape;
+        let mut moved = Vec::new();
+        let mut copies = Vec::new();
+        let mut result = Ok(());
         for (i, old) in pages.into_iter().enumerate() {
             if self.page_refs(old) < 2 {
                 continue;
             }
-            let new = self.alloc_page(gpu)?;
-            self.copy_page(gpu, old, new, u64::from(s.page_tokens))?;
+            match self.alloc_page(gpu) {
+                Ok(new) => {
+                    let all = u64::from(self.shape.page_tokens);
+                    copies.extend(self.page_copies(old, new, all));
+                    moved.push((i, old, new));
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        // One pass over all pages; the conversation changes only when they are there.
+        if result.is_ok() && !copies.is_empty() {
+            result = gpu.run_once(&copy_steps(copies)).map(|_| ());
+        }
+        if let Err(e) = result {
+            for (_, _, new) in moved {
+                self.release(new);
+            }
+            return Err(e);
+        }
+        let conv = self
+            .convs
+            .get_mut(&conversation)
+            .ok_or_else(|| no_conv(conversation))?;
+        for (i, _, new) in &moved {
+            conv.pages[*i] = *new;
+        }
+        for (_, old, _) in moved {
             self.release(old);
-            self.convs
-                .get_mut(&conversation)
-                .ok_or_else(|| no_conv(conversation))?
-                .pages[i] = new;
             self.stats.pages_copied += 1;
         }
         Ok(())
     }
 
-    /// Copies the first `tokens` rows of a page through the staging page, because a copy
-    /// command needs two different buffers.
+    /// Copies the first `tokens` rows of a page.
     fn copy_page(&self, gpu: &mut Gpu, old: PageId, new: PageId, tokens: u64) -> Result<()> {
+        gpu.run_once(&[self.page_copies(old, new, tokens).to_vec()])?;
+        Ok(())
+    }
+
+    /// The same as commands. Two pages never overlap, also inside one buffer.
+    fn page_copies(&self, old: PageId, new: PageId, tokens: u64) -> [Cmd; 2] {
         let s = self.shape;
         let (src_i, off_i) = self.idx_at(old, 0);
         let (dst_i, new_i) = self.idx_at(new, 0);
@@ -630,17 +661,10 @@ impl KvStore {
         let (dst_k, new_k) = self.kv_at(new, 0);
         let ib = tokens * u64::from(s.idx_row_words()) * 4;
         let kb = tokens * u64::from(s.kv_row_words()) * 4;
-        gpu.run_once(&[
-            vec![
-                copy(src_i, off_i, self.stage_idx, 0, ib),
-                copy(src_k, off_k, self.stage_kv, 0, kb),
-            ],
-            vec![
-                copy(self.stage_idx, 0, dst_i, new_i, ib),
-                copy(self.stage_kv, 0, dst_k, new_k, kb),
-            ],
-        ])?;
-        Ok(())
+        [
+            copy(src_i, off_i, dst_i, new_i, ib),
+            copy(src_k, off_k, dst_k, new_k, kb),
+        ]
     }
 
     fn grow(&mut self, gpu: &mut Gpu) -> Result<()> {
@@ -1018,6 +1042,26 @@ impl KvStore {
 
 fn no_conv(id: u64) -> Error {
     Error::Range(format!("store: no conversation {id}"))
+}
+
+/// Copies in submissions of at most [`crate::audit::COPIES`] bytes each.
+fn copy_steps(copies: Vec<Cmd>) -> Vec<Vec<Cmd>> {
+    let mut steps: Vec<Vec<Cmd>> = Vec::new();
+    let mut together = 0;
+    for c in copies {
+        let Cmd::Copy { bytes, .. } = &c else {
+            continue;
+        };
+        together += bytes;
+        match steps.last_mut() {
+            Some(step) if together <= crate::audit::COPIES => step.push(c),
+            _ => {
+                together = *bytes;
+                steps.push(vec![c]);
+            }
+        }
+    }
+    steps
 }
 
 fn copy(src: BufferId, src_word: u64, dst: BufferId, dst_word: u64, bytes: u64) -> Cmd {

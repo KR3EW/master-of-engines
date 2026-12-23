@@ -234,15 +234,33 @@ pub(crate) fn info(v: &[Cmd]) -> (&'static str, u64, i64) {
             Cmd::Fill { .. } => "fill",
             _ => continue,
         };
-        k = if k == "control" { next } else { "bundle" };
+        k = match (k, next) {
+            ("control", _) => next,
+            ("copy", "copy") => k,
+            _ => "bundle",
+        };
     }
     (k, n, if k == "bundle" { -1 } else { pipe })
 }
+/// Most bytes of copies that stay together in [`split`], as of one step of the upload.
+pub(crate) const COPIES: u64 = 4 << 20;
+/// Every command in a submission of its own. Only copies without a barrier between them stay
+/// together, up to [`COPIES`]: they are not kernels, and one by one they mostly wait.
 pub(crate) fn split(v: &[Vec<Cmd>]) -> Vec<Vec<Cmd>> {
     let mut out = Vec::new();
     for sub in v {
         let mut start = 0;
+        let mut together = 0;
         for (i, c) in sub.iter().enumerate() {
+            if let Cmd::Copy { bytes, .. } = c {
+                together += bytes;
+                if let Some(Cmd::Copy { bytes, .. }) = sub.get(i + 1)
+                    && together + bytes <= COPIES
+                {
+                    continue;
+                }
+            }
+            together = 0;
             if !matches!(c, Cmd::Barrier) {
                 out.push(sub[start..=i].to_vec());
                 start = i + 1;
@@ -415,6 +433,51 @@ fn interval_clock() {
     let submit = t + Duration::from_nanos(78_345);
     assert_eq!(offset_ns(None, submit), None);
     assert_eq!(offset_ns(Some(t), submit), Some(78_345));
+}
+#[test]
+fn only_copies_stay_together_and_only_up_to_their_bound() {
+    use crate::device::{BufferId, PipelineId};
+    let copy = |bytes: u64| Cmd::Copy {
+        src: BufferId(1),
+        src_offset: 0,
+        dst: BufferId(2),
+        dst_offset: 0,
+        bytes,
+    };
+    let run = || Cmd::Dispatch {
+        pipeline: PipelineId(7),
+        buffers: [BufferId(1); crate::device::BINDINGS],
+        pc: [0; crate::device::PC_WORDS],
+        grid: crate::device::GridSrc::Fixed([1, 1, 1]),
+    };
+    let steps = split(&[
+        vec![
+            copy(COPIES / 2),
+            copy(COPIES / 2),
+            copy(1),
+            Cmd::Barrier,
+            copy(2),
+            run(),
+            run(),
+        ],
+        vec![copy(COPIES + 1), copy(3), Cmd::Barrier],
+    ]);
+    let seen: Vec<_> = steps.iter().map(|s| info(s)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("copy", COPIES, -1),
+            ("copy", 1, -1),
+            ("copy", 2, -1),
+            ("dispatch", 0, 7),
+            ("dispatch", 0, 7),
+            ("copy", COPIES + 1, -1),
+            ("copy", 3, -1),
+        ]
+    );
+    // Nothing is lost, and a kernel shares a submission with nothing.
+    assert_eq!(steps.iter().flatten().count(), 10);
+    assert_eq!(info(&[copy(1), run()]).0, "bundle");
 }
 #[test]
 fn prompt_mark_ends_with_its_scope() {

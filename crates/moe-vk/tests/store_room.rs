@@ -74,3 +74,31 @@ fn an_append_without_room_leaves_the_conversation_as_it_was() {
         }
     }
 }
+
+/// A copy of its own for every shared page: all of them, or none if there is no room.
+#[test]
+fn a_conversation_gets_all_of_its_own_pages_or_none() {
+    // Five pages, one of them partly filled, of which a second conversation shares all.
+    for (free, fits) in [(5, true), (4, false), (0, false)] {
+        let (mut gpu, mut s) = store(5 + free);
+        s.open(1).unwrap();
+        s.append_rows(&mut gpu, 1, u64::from(PAGE) * 4 + 7).unwrap();
+        s.fork(1, 2).unwrap();
+        let before = s.pages(1).unwrap().to_vec();
+        assert_eq!(s.separate(&mut gpu, 2).is_ok(), fits);
+        assert_eq!(s.pages(1).unwrap(), before);
+        let own = s.pages(2).unwrap().to_vec();
+        assert_eq!(own.len(), 5);
+        if fits {
+            assert!(own.iter().all(|p| !before.contains(p)));
+            // Nothing is shared any more, so a second call has nothing to do.
+            s.separate(&mut gpu, 2).unwrap();
+            assert_eq!(s.pages(2).unwrap(), own);
+        } else {
+            assert_eq!(own, before);
+        }
+        assert_eq!(s.pages_in_use(), if fits { 10 } else { 5 });
+        s.close(2).unwrap();
+        assert_eq!(s.pages_in_use(), 5);
+    }
+}
