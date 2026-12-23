@@ -4,9 +4,11 @@
   variants.py <sources of a release> <directory>
 
 `same` is the source as it is. `group4` and `group8` load four or eight blocks of activations of a
-full tile together and multiply then; a tile that is not full keeps the old way. `turned` puts the
+full tile together and multiply then; a tile that is not full keeps the old way. `groups` decides
+that for every four blocks instead of the whole tile. `turned` puts the
 decoded weights of the down-projection into workgroup memory in the order in which the matrix
-register wants them. Every shape computes the same bits.
+register wants them. `always`, for the wide dense products, loads the next block of activations
+without asking whether there is one: the last one again. Every shape computes the same bits.
 """
 import re
 import sys
@@ -30,6 +32,27 @@ def grouped(source, size):
             }} else {{ \\
 """
     return once(source, STEP, full + STEP + "            } \\\n")
+
+
+def groups(source):
+    """Four blocks at a time where the tile has four more, one by one after that."""
+    return once(source, STEP, """            [[unroll]] for (uint g = 0u; g < FN; g += 4u) { \\
+                if (g + 4u <= units) { \\
+                    [[unroll]] for (uint i = g; i < g + 4u; i++) LOADA(i, (kslab0) + t * 16u, (b) * KDW + t * 16u); \\
+                    [[unroll]] for (uint i = g; i < g + 4u; i++) { [[unroll]] for (uint j = 0u; j < FM; j++) MMA(i, j); } \\
+                } else { \\
+                    [[unroll]] for (uint i = g; i < g + 4u; i++) { \\
+                        if (i < units) { \\
+                            LOADA(i, (kslab0) + t * 16u, (b) * KDW + t * 16u); \\
+                            [[unroll]] for (uint j = 0u; j < FM; j++) MMA(i, j); \\
+                        } \\
+                    } \\
+                } \\
+            } \\
+""")
+
+
+NEXT = "if (t + AH - 1u < COLS / 16u) FETCH((kk + AH - 1u) % AH, t + AH - 1u)"
 
 
 def turned(source):
@@ -63,6 +86,10 @@ def main():
     found = {}
     for f in Path(sys.argv[1]).glob("*.glsl"):
         source = f.read_text()
+        if NEXT in source:
+            always = once(source, NEXT, "FETCH((kk + AH - 1u) % AH, min(t + AH - 1u, COLS / 16u - 1u))")
+            for shape, text in (("same", source), ("always", always)):
+                (out / f"wide-{shape}-{f.name.split('.')[0]}.glsl").write_text(text)
         cols = re.search(r"^#define COLS (\d+)u$", source, re.M)
         if "#define SGM" in source and STEP in source and "#define PACKED 1" in source and cols and "for (uint i = 0u; i < FN * FM; i++)" in source:
             mode = re.search(r"^#define MODE (\d)$", source, re.M)
@@ -70,7 +97,7 @@ def main():
                 found.setdefault("up" if mode[1] == "1" else "down", []).append((f.name, source))
     for side, kernels in found.items():
         for name, source in kernels:
-            shapes = {"same": source, "group4": grouped(source, 4), "group8": grouped(source, 8)}
+            shapes = {"same": source, "group4": grouped(source, 4), "group8": grouped(source, 8), "groups": groups(source)}
             if side == "down" and "gl_CooperativeMatrixLayoutRowMajor)\n#else\n#define LOADB" not in source and "* WP) >> 2u" in source:
                 shapes["turned"] = turned(source)
                 shapes["turned-group4"] = grouped(shapes["turned"], 4)
