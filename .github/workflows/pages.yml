@@ -1,6 +1,6 @@
 # Build the static leaderboard page and publish it with GitHub Pages.
 #
-# - Runs only for changes under leaderboard/ on main (and by hand). Pull requests never
+# - Runs only for changes to the leaderboard or the comparison on main (and by hand). Pull requests never
 #   publish.
 # - The build validates every result file first and fails if one is invalid; it uses the
 #   Python standard library only and installs nothing.
@@ -18,6 +18,7 @@ on:
       - main
     paths:
       - "leaderboard/**"
+      - "docs/comparison.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 

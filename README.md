@@ -5,6 +5,33 @@ An inference engine built for one thing: running Mixture-of-Experts language mod
 > **Status: 0.2.0, an early version.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one to eight users at the same time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
+## How it compares
+
+Seven engines on the same machine with the same model and prompts, each with its own packing of the weights, on December
+23, 2026. Tokens per second, higher is better, unless the row says otherwise. Bold is the best value of a row.
+
+| | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writing, one user | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
+| Copying a text | 111.0 | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
+| Editing a file | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
+| Reading 8k tokens | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
+| 4 users, together | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
+| 8 users, together | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
+| First word of a chat, ms (lower is better) | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
+| Deviation from the original weights, mean KL (lower is better) | 0.0156 | **0.0138** | 0.0183 | – | – | – | – |
+
+- **MoE is not the fastest engine today.** Of 21 tasks it was clearly behind at least one other engine in 13 and never
+  alone in front. When one user writes, it is level with the leaders.
+- **The table shows 0.1.2.** 0.2.0 has not been measured against the others yet. Against the defaults of 0.1.2, with one
+  user, it writes prose 7 to 8 % faster, edits 10 to 14 % faster and reads long prompts 13 to 21 % faster
+  ([values](#measurements)).
+- \* Super Roc skips part of the model's work by default and is not ranked. ‡ Our short length limits made faf insert a
+  fixed sentence, so these values are not ranked. "–": not measured or not measurable. The KL values of Crucible, MoE and
+  faf have overlapping 95 % ranges.
+
+All 14 speed rows, accuracy, versions, settings and how to repeat it: **[the full comparison](docs/comparison.md)**.
+
 ## Why MoE
 
 **Mixture-of-Experts models at full speed on a machine you own, loaded from the files the vendor
@@ -90,8 +117,7 @@ faster and took about four minutes longer; `--head-screen off` does without. Det
 
 ## Measurements
 
-In our [comparison of seven engines](docs/comparison.md) on this machine MoE 0.1.2 was clearly behind at least one other
-engine in 13 of 21 tasks and never alone in front.
+The device for all speed values: Ryzen AI Max+ 395, Radeon 8060S, 128 GB, about 90 W, RADV (Mesa 26.3.2).
 
 ### 0.2.0: old and new defaults
 
@@ -104,58 +130,14 @@ other in the order old, new, new, old. The two values of a cell are the two star
 | Changing given text (8 tasks) | 113.7 and 113.6 | 130.3 and 124.6 | +10 to 14 % |
 | Reading prompts of 8k and 18k tokens (4 prompts) | 1,390 and 1,474 | 1,683 and 1,671 | +13 to 21 % |
 
-All 24 answers of every start had the same tokens. English and German tasks, greedy, about 90 W, same device as below.
-These are texts of their own, so the values cannot be set against the tables of 0.1.2.
+All 24 answers of every start had the same tokens. English and German tasks, greedy, about 90 W.
+These are texts of their own, so the values cannot be set against the comparison above.
 
 - **The program attached to 0.2.0 has not run on the device yet.** The measured one is the build before the last
   changes; the [changelog](CHANGELOG.md) lists them. We have no machine for tests at the moment.
 - **The new defaults are not measured with several users.**
 
-### 0.1.2: all tasks
-
-Measured over HTTP with `moe-bench` on December 23, 2026, with the `moe` and the kernel cache attached to release 0.1.2.
-Tasks: [methodology](docs/methodology.md).
-
-| | Value |
-|---|---|
-| Device | Ryzen AI Max+ 395, Radeon 8060S, 128 GB, RADV (Mesa 26.3.2) |
-| Power limit | about 90 W; 90 W package power while generating, 87 W while reading (medians, driver sensor) |
-| GPU clock | 2,512 MHz while generating, 2,399 MHz while reading (medians) |
-| Program version | 0.1.2, commit `ef761402940c` |
-
-| Generation, tokens per second | English | German (additional series) |
-|---|---:|---:|
-| `decode-short` | 91.0 (75.9 to 96.2) | 91.8 (75.2 to 96.5) |
-| `decode-long` | 75.9 (73.5 to 81.7) | 74.2 (71.4 to 77.0) |
-| `agent-prose` | 67.8 (65.9 to 71.1) | 64.5 (61.5 to 67.5) |
-| `agent-code` | 73.0 (70.5 to 80.1) | 70.8 (68.7 to 81.3) |
-| `agent-extract` | 80.3 (73.2 to 86.9) | 75.1 (74.2 to 82.4) |
-| **Mean of the medians** | **77.6** | **75.3** |
-
-| Reading a prompt, tokens per second | English | German (additional series) |
-|---|---:|---:|
-| `prefill-2k` | 1,343 (1,321 to 1,398) | 1,317 (1,294 to 1,511) |
-| `prefill-8k` | 1,454 (1,398 to 1,498) | 1,439 (1,387 to 1,724) |
-| `prefill-18k` | 1,424 (1,391 to 1,491) | 1,402 (1,375 to 1,488) |
-
-| Users at once, English | All together while all of them write | All together over the whole round | Slowest user while writing | First token, 95th percentile |
-|---:|---:|---:|---:|---:|
-| 2 | **106.7** (103.3 to 117.7) | 90.0 (88.2 to 98.0) | 54.5 | 1.0 s |
-| 4 | **119.0** (118.5 to 120.2) | 107.9 (107.5 to 108.8) | 30.5 | 2.1 s |
-| 8 | **122.1** (120.4 to 123.4) | 116.0 (114.4 to 117.3) | 16.0 | 4.5 s |
-
-Medians, with the slowest and the fastest run in brackets: 10 runs for English `decode-short`,
-`decode-long`, `prefill-8k` and the rounds with several users, 6 for the rest, half of them after a second start of the
-server hours later.
-A round with several users: each sends a prompt of about 256 tokens at the same moment and gets 256 tokens.
-The server was started with `--users 8` for every row, also for one user, and every request asked for
-`reasoning_effort: high`. `moe-bench` was an earlier build than the attached one, with the same version of the task list.
-Prompt lengths were not fitted to the tokenizer. Because of these differences the values cannot be set against the tables
-of earlier versions.
-
-Release 0.1.2 was tagged after the measurement. Between the two only documents and one test changed: `moe` and the
-kernel cache of 0.1.2 are the measured bytes. Reading speed varies from start to start with the memory clock the
-system chooses: see the [device profile](docs/device-profile.md).
+Every task of 0.1.2 with its spread, for one to eight users: [measurements of 0.1.2](docs/measurements-0.1.2.md).
 
 ### Accuracy
 

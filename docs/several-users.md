@@ -125,4 +125,4 @@ AI Max+ 395 with Radeon 8060S and 128 GB, started with `--users 8 --max-context 
 Medians of 10 runs, the slowest and the fastest in brackets. Each user sends a prompt of about 256 tokens at the
 same moment and gets 256 tokens. The first column counts only the time in which all of them write. The second is
 the whole round, with reading the prompts and the end, when some have finished. One user on the same server:
-[README](../README.md#measurements).
+[measurements of 0.1.2](measurements-0.1.2.md).

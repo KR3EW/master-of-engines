@@ -15,6 +15,9 @@ What it does:
    language not recorded), disputed results. Withdrawn results are counted, not shown.
 3. Writes one page, <out>/index.html: plain HTML and CSS, no JavaScript, no external
    resources, light and dark by the reader's system setting.
+   Above the tables stands the comparison of engines from docs/comparison.md, if the
+   repository has that file. The page takes the text from there, so the values exist once.
+   The comparison is our own measurement and never part of the community tables.
 
 Rankings and every speed column use the English series only. Series in other languages
 are shown per row in a collapsed section, never in the order. Next to the long generation
@@ -35,6 +38,7 @@ import argparse
 import datetime
 import html
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -357,6 +361,9 @@ td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-n
 td.nw { white-space: nowrap; }
 td small, th small { display: block; color: var(--muted); font-weight: 400; }
 td small .tag { color: inherit; }
+.comparison td strong { color: var(--ok); }
+.comparison th.own, .comparison td.own { background: var(--head); }
+.comparison li { max-width: 62rem; margin: 0.25rem 0; }
 details summary { cursor: pointer; white-space: nowrap; }
 details ul { margin-top: 0.3rem; }
 ul.switches { margin: 0; padding: 0; list-style: none; }
@@ -802,7 +809,104 @@ the answer.</dd>
 """
 
 
-def render(documents, cards=None):
+# --------------------------------------------------------------------------------------
+# The comparison of engines
+# --------------------------------------------------------------------------------------
+
+COMPARISON_FILE = os.path.join("docs", "comparison.md")
+COMPARISON_URL = REPOSITORY_URL + "/blob/main/docs/comparison.md"
+# The steps to repeat the measurement hold shell commands; the page links to them instead.
+COMPARISON_END = "## Repeat it"
+OWN_ENGINE = "MoE "
+INLINE = re.compile(r"`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(([^)\s]+)\)|\\([*_`|])")
+
+
+def comparison_link(target):
+    """The address of a link in docs/comparison.md, or None if the page must not carry it."""
+    if target.startswith("https://"):
+        return target
+    if ":" in target or target.startswith(("/", "#")):
+        return None
+    path = os.path.normpath(os.path.join("docs", target)).replace(os.sep, "/")
+    return None if path.startswith("..") else "%s/blob/main/%s" % (REPOSITORY_URL, path)
+
+
+def inline(text):
+    """Code, bold, links and escaped characters of one Markdown text; everything else is escaped."""
+    out, position = [], 0
+    for match in INLINE.finditer(text):
+        out.append(esc(text[position : match.start()]))
+        code, bold, label, target, literal = match.groups()
+        if code is not None:
+            out.append("<code>%s</code>" % esc(code))
+        elif bold is not None:
+            out.append("<strong>%s</strong>" % inline(bold))
+        elif label is not None:
+            address = comparison_link(target)
+            out.append(inline(label) if address is None else '<a href="%s">%s</a>' % (esc(address), inline(label)))
+        else:
+            out.append(esc(literal))
+        position = match.end()
+    out.append(esc(text[position:]))
+    return "".join(out)
+
+
+def comparison_table(lines):
+    rows = [[cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))] for line in lines]
+    if len(rows) < 3 or any(len(row) != len(rows[0]) for row in rows):
+        raise validate.UsageError("%s: a table has rows of different length" % COMPARISON_FILE)
+    head, body = rows[0], rows[2:]
+    own = [cell.startswith(OWN_ENGINE) for cell in head]
+    out = ['<div class="scroll"><table>', "<thead><tr>"]
+    out += ['<th scope="col"%s>%s</th>' % (' class="own"' if mine else "", inline(cell)) for cell, mine in zip(head, own)]
+    out.append("</tr></thead><tbody>")
+    for row in body:
+        out.append('<tr><th scope="row">%s</th>' % inline(row[0]))
+        out += ['<td class="num%s">%s</td>' % (" own" if mine else "", inline(cell)) for cell, mine in zip(row[1:], own[1:])]
+        out.append("</tr>")
+    out.append("</tbody></table></div>")
+    return out
+
+
+def comparison_section(text):
+    """docs/comparison.md as one section: headings, paragraphs, lists and tables."""
+    text = text.split("\n" + COMPARISON_END + "\n")[0]
+    out = ['<section class="comparison" id="comparison">']
+    for block in re.split(r"\n\s*\n", text.strip()):
+        lines = block.split("\n")
+        if lines[0].startswith("#"):
+            level = len(lines[0]) - len(lines[0].lstrip("#"))
+            out.append("<h%d>%s</h%d>" % (level + 1, inline(lines[0].lstrip("# ")), level + 1))
+        elif lines[0].startswith("|"):
+            out += comparison_table(lines)
+        elif lines[0].startswith("- "):
+            entries = []
+            for line in lines:
+                if line.startswith("- "):
+                    entries.append(line[2:])
+                else:
+                    entries[-1] += " " + line.strip()
+            out.append("<ul>%s</ul>" % "".join("<li>%s</li>" % inline(entry) for entry in entries))
+        else:
+            out.append("<p>%s</p>" % inline(" ".join(line.strip() for line in lines)))
+    out.append('<p><a href="%s">Steps to repeat this measurement</a></p>' % esc(COMPARISON_URL))
+    out.append("</section>")
+    return out
+
+
+def load_comparison(repo):
+    """The text of docs/comparison.md, or None if the repository has no such file."""
+    path = os.path.join(repo, COMPARISON_FILE)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError) as error:
+        raise validate.UsageError("%s can not be read: %s" % (COMPARISON_FILE, type(error).__name__))
+
+
+def render(documents, cards=None, comparison=None):
     cards = cards or {}
     tree, withdrawn, single_classes, best = arrange(documents)
     shown = sum(len(rows) for by_class in tree.values() for by_cat in by_class.values() for rows in by_cat.values())
@@ -812,12 +916,26 @@ def render(documents, cards=None):
         "<head>",
         '<meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        "<title>MoE leaderboard</title>",
+        "<title>%s</title>" % ("MoE leaderboard" if comparison is None else "MoE - Master of Engines"),
         "<style>%s</style>" % STYLE,
         "</head>",
         "<body>",
-        "<header>",
-        "<h1>MoE leaderboard</h1>",
+    ]
+    if comparison is None:
+        out += ["<header>", "<h1>MoE leaderboard</h1>"]
+    else:
+        out += [
+            "<header>",
+            "<h1>MoE - Master of Engines</h1>",
+            '<p>An inference engine for Mixture-of-Experts models. <a href="%s">Source code</a>, '
+            '<a href="%s/releases/latest">latest release</a>.</p>' % (esc(REPOSITORY_URL), esc(REPOSITORY_URL)),
+            '<nav><p>On this page: <a href="#comparison">seven engines compared</a>, '
+            '<a href="#leaderboard">community leaderboard</a></p></nav>',
+            "</header>",
+        ]
+        out += comparison_section(comparison)
+        out += ["<header>", '<h2 id="leaderboard">Community leaderboard</h2>']
+    out += [
         "<p>Benchmark results for inference engines running Mixture-of-Experts models, measured by the community "
         'under one set of rules. Data and rules are in the <a href="%s">repository</a>.</p>' % esc(REPOSITORY_URL),
         '<p class="note">Rules: <a href="%s/blob/main/docs/methodology.md">how it is measured</a>, '
@@ -915,7 +1033,7 @@ def main(argv=None):
         if report.finish() != 0:
             sys.stderr.write("error: invalid result files or model cards; the page was not built\n")
             return 1
-        page = render(documents, cards)
+        page = render(documents, cards, load_comparison(options.repo))
         try:
             os.makedirs(options.out, exist_ok=True)
             target = os.path.join(options.out, "index.html")

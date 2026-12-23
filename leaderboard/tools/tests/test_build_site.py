@@ -566,6 +566,46 @@ class Bounds(SiteCase):
         self.assertIsNone(build_site.bandwidth_bound(examples.base_document(), None))
 
 
+class Comparison(SiteCase):
+    TEXT = (
+        "# Two engines\n\nMeasured **once** with `tool`,\nsee [notes](../CHANGELOG.md).\n\n"
+        "| | MoE 0.0.1 | Other \\* |\n|---|---:|---:|\n| Reading <b> | 1 | **2** |\n\n"
+        "- first\n  line\n- second\n\n## Repeat it\n\nrm everything\n"
+    )
+
+    def write(self, text):
+        os.makedirs(os.path.join(self.repo, "docs"), exist_ok=True)
+        with open(os.path.join(self.repo, "docs", "comparison.md"), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_the_comparison_stands_above_the_leaderboard(self):
+        self.write(self.TEXT)
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        page = parse(page_text)
+        self.assertEqual(page.errors, [])
+        self.assertEqual(page.stack, [])
+        self.assertLess(page_text.index('id="comparison"'), page_text.index('id="leaderboard"'))
+        self.assertIn("<h2>Two engines</h2>", page_text)
+        self.assertIn("Measured <strong>once</strong> with <code>tool</code>, see", page_text)
+        self.assertIn('href="%s/blob/main/CHANGELOG.md"' % build_site.REPOSITORY_URL, page_text)
+        self.assertIn('<th scope="col" class="own">MoE 0.0.1</th><th scope="col">Other *</th>', page_text.replace("\n", ""))
+        self.assertIn("Reading &lt;b&gt;", page_text)
+        self.assertIn("<li>first line</li><li>second</li>", page_text)
+        self.assertNotIn("rm everything", page_text)
+        self.assertIn("No results yet.", " ".join(page.text))
+
+    def test_a_broken_table_stops_the_build(self):
+        self.write("# T\n\n| a | b |\n|---|---|\n| 1 |\n")
+        status, _, page_text = self.build()
+        self.assertEqual(status, 2)
+        self.assertIsNone(page_text)
+
+    def test_links_that_leave_the_repository_folder_are_dropped(self):
+        for target in ("javascript:x", "/etc/x", "../../x", "#x", "http://example.org"):
+            self.assertIsNone(build_site.comparison_link(target), target)
+
+
 class PlainPage(SiteCase):
     def test_no_script_and_no_external_resource(self):
         self.add(variant(examples.base_document, "account-a"))
