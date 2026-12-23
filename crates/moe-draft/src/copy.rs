@@ -61,6 +61,11 @@ const NEAR: usize = 48;
 /// What an older prediction counts against the next one.
 const KEEP: f64 = 0.99;
 
+/// What the blocks of a text may lose against passes of eight rows, in such passes: this much,
+/// and this share of all passes the text will take.
+const LOSS: f64 = 0.9;
+const LOSS_SHARE: f64 = 0.02;
+
 impl Default for CopyConfig {
     fn default() -> Self {
         Self {
@@ -111,9 +116,10 @@ impl CopyConfig {
     }
 
     /// Rows of the block worth more tokens per time than passes of eight rows, after a run of
-    /// `confirmed` tokens, if a copied token is right with chance `hold`, and with at most
+    /// `confirmed` tokens, if a copied token is right with chance `hold`. None that could lose
+    /// more than `purse` passes, should its first tokens be wrong already, and with at most
     /// `most` rows; 0: none.
-    fn block_rows(&self, confirmed: usize, hold: f64, most: usize) -> usize {
+    fn block_rows(&self, confirmed: usize, hold: f64, purse: f64, most: usize) -> usize {
         let holds = |k: usize| hold.powi(k as i32);
         let tokens = |n: usize| (0..n).map(holds).sum::<f64>();
         let mut best = (tokens(8), 0);
@@ -123,7 +129,7 @@ impl CopyConfig {
             }
             let price = BLOCK + BLOCK_ROW * n as f64 + (1.0 - holds(n - 1)) * BLOCK_BROKEN;
             let rate = tokens(n) / price;
-            if rate > best.0 {
+            if rate > best.0 && purse >= price - 1.0 {
                 best = (rate, n);
             }
         }
@@ -183,6 +189,14 @@ pub(crate) struct CopyState {
     /// Right and wrong predictions within runs that carry chains, older ones counting less.
     held: f64,
     broken: f64,
+    /// Rows of the block that is planned or under way.
+    block: usize,
+    /// What the blocks so far won against passes of eight rows, in such passes.
+    won: f64,
+    /// Passes of eight rows so far, or what blocks were worth in them.
+    passes: f64,
+    /// Tokens of the prompt.
+    prompt: usize,
     edits: Edits,
     /// Inside the new text of an edit: which one, and how many of its tokens are written.
     inside: Option<(usize, usize)>,
@@ -207,6 +221,10 @@ impl CopyState {
             resumed: false,
             held: 0.0,
             broken: 0.0,
+            block: 0,
+            won: 0.0,
+            passes: 0.0,
+            prompt: prompt.len(),
             edits: Edits::default(),
             inside: None,
             from: usize::MAX,
@@ -217,6 +235,7 @@ impl CopyState {
 
     /// Takes the tokens committed by a pass.
     pub(crate) fn observe(&mut self, cfg: &CopyConfig, tokens: &[Token]) {
+        self.settle(tokens.len());
         self.chain.clear();
         for &t in tokens {
             let source = self.index.tokens();
@@ -343,6 +362,27 @@ impl CopyState {
         (self.held + 1.0) / (self.held + self.broken + 2.0)
     }
 
+    /// Books the pass that brought `tokens` tokens: a block against the passes of eight rows
+    /// that would have brought them.
+    fn settle(&mut self, tokens: usize) {
+        let rows = std::mem::take(&mut self.block);
+        if rows == 0 {
+            self.passes += 1.0;
+            return;
+        }
+        let broken = if tokens < rows { BLOCK_BROKEN } else { 0.0 };
+        let instead = tokens.div_ceil(8) as f64;
+        self.passes += instead;
+        self.won += instead - (BLOCK + BLOCK_ROW * rows as f64 + broken);
+    }
+
+    /// Passes the next block may lose: what the blocks won, and a small part of all passes of
+    /// this text. How long it will be is taken from what is left of the source.
+    fn purse(&self, at: usize) -> f64 {
+        let left = self.prompt.saturating_sub(at) as f64 / 8.0;
+        self.won + LOSS + LOSS_SHARE * (self.passes + left)
+    }
+
     /// [`CopyState::hold`] once `ahead` more tokens were right.
     fn hold_after(&self, ahead: usize) -> f64 {
         let keep = KEEP.powi(ahead as i32);
@@ -353,6 +393,7 @@ impl CopyState {
     /// Prepares the chain of the next pass, at most `budget` tokens. `price`: what a pass of
     /// [`CopyConfig::wide_rows`] costs in passes of [`CopyConfig::max_rows`].
     pub(crate) fn plan(&mut self, cfg: &CopyConfig, budget: usize, price: f64) {
+        self.block = 0;
         self.chain.clear();
         let Some(at) = self.at else { return };
         let start = if self.resumed { cfg.resume } else { cfg.start };
@@ -365,9 +406,10 @@ impl CopyState {
         };
         // A block begins at the first token that allows one: a chain in front of it ends there,
         // however many rows the times of the passes have made it.
+        let purse = self.purse(at);
         let block = |ahead: usize| match (budget + 1).checked_sub(ahead) {
             Some(most) if rows > 0 => {
-                cfg.block_rows(self.confirmed + ahead, self.hold_after(ahead), most)
+                cfg.block_rows(self.confirmed + ahead, self.hold_after(ahead), purse, most)
             }
             _ => 0,
         };
@@ -396,6 +438,8 @@ impl CopyState {
         // The source ended early: too short for a block, too long for a pass.
         if block > 0 && self.chain.len() + 1 < BLOCKS[0] {
             self.chain.truncate(short.saturating_sub(1));
+        } else if block > 0 {
+            self.block = self.chain.len() + 1;
         }
     }
 }
@@ -546,6 +590,46 @@ mod tests {
         assert_eq!(first, blocks(8, 5.0, 128));
         assert_eq!(first, blocks(0, 1.0, 128));
         assert!(blocks(8, 1.2, 0).is_empty());
+    }
+
+    /// Blocks that keep breaking stop before they cost more than the text may lose; what blocks
+    /// won before pays for later ones.
+    #[test]
+    fn blocks_that_break_stop() {
+        let cfg = CopyConfig {
+            blocks: 128,
+            ..CopyConfig::up_to(8)
+        };
+        let source: Vec<Token> = (100..4100).collect();
+        // Every block ends at its `right`-th token; between them the copy runs on.
+        let run = |right: usize| {
+            let mut s = CopyState::new(&cfg, &source);
+            let (mut at, mut blocks, mut worst) = (0, 0, 0f64);
+            while at < source.len() - 200 {
+                let rows = s.chain.len() + 1;
+                let mut got: Vec<Token> = source[at..at + rows].to_vec();
+                if rows >= BLOCKS[0] {
+                    blocks += 1;
+                    got.truncate(right.min(rows));
+                    if right < rows {
+                        got[right - 1] = 7;
+                    }
+                }
+                at += got.len();
+                s.observe(&cfg, &got);
+                worst = worst.min(s.won);
+                s.plan(&cfg, source.len() - at, 1.2);
+            }
+            (blocks, worst, s.passes)
+        };
+        let (few, lost, passes) = run(2);
+        let (many, _, _) = run(128);
+        assert!(few >= 1 && few < many, "{few} {many}");
+        assert!(
+            -lost <= LOSS + LOSS_SHARE * (passes + 500.0) + 1.0,
+            "{lost}"
+        );
+        assert!(many > 25, "{many}");
     }
 
     #[test]

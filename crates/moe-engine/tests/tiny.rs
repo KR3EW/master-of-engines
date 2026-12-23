@@ -805,7 +805,9 @@ fn a_block_waits_for_a_backend_that_takes_it() {
             },
         )
         .unwrap();
-        let (tokens, _) = run(&engine, request(&prompt, 200, SamplerParams::greedy(), 31));
+        // Long enough that a block may be lost.
+        let ask = request(&prompt, 1200, SamplerParams::greedy(), 31);
+        let (tokens, _) = run(&engine, ask);
         let rows = longest.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
             if takes { rows >= 32 } else { rows <= 8 },
