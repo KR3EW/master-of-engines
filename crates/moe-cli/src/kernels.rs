@@ -146,19 +146,26 @@ fn walk(
     screened: bool,
 ) -> Result<Recorded, String> {
     use clap::Parser as _;
-    let mut args = Options::try_parse_from([
+    let grow = profile::GROWN
+        .contains(&context)
+        .then(|| "--grow-context".as_ref());
+    let (context_text, chunk_text) = (context.to_string(), chunk.to_string());
+    let line = [
         "kernels".as_ref(),
         "--device-profile".as_ref(),
         file.as_os_str(),
         "--max-context".as_ref(),
-        context.to_string().as_ref(),
+        context_text.as_ref(),
         "--prefill-chunk".as_ref(),
-        chunk.to_string().as_ref(),
+        chunk_text.as_ref(),
         "--max-pass-rows".as_ref(),
         "32".as_ref(),
-    ])
-    .map_err(|e| e.to_string())?
-    .backend;
+    ]
+    .into_iter()
+    .chain(grow);
+    let mut args = Options::try_parse_from(line)
+        .map_err(|e| e.to_string())?
+        .backend;
     args.resolve_profile()?;
     args.kernel_cache = None;
     // Not the file of this machine: settings with the screen get a blank one below.

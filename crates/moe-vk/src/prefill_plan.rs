@@ -78,6 +78,21 @@ pub struct RunStats {
     pub record_s: f64,
 }
 
+/// End of the label of a stage that is planned in full and mostly finds nothing to do. Such
+/// stages share no submission with others: the time of an idle one would teach the planner that
+/// the others are fast, and that a busy one is.
+pub(crate) const RARE: &str = " (rare)";
+
+/// Whether a stage is marked [`RARE`].
+pub(super) fn rare(stage: &Stage) -> bool {
+    matches!(stage, Stage::Work(w) | Stage::Indirect { work: w, .. } if w.label.contains(RARE))
+}
+
+/// Whether `stage` may join a submission that begins with `first`.
+pub(super) fn joins(first: Option<&Stage>, stage: &Stage) -> bool {
+    first.is_none_or(|f| rare(f) == rare(stage))
+}
+
 fn est_of(stage: &Stage, units: u32, dispatch_s: f64) -> f64 {
     match stage {
         Stage::Work(w) => f64::from(units) * w.seconds_per_unit + dispatch_s,
@@ -186,7 +201,9 @@ pub fn plan(groups: &[Group], rows: u32, budget: f64, dispatch_s: f64) -> Result
                     Stage::Copy { .. } => piece.row_seconds,
                     _ => est_of(&stage, live, dispatch_s),
                 };
-                if !cur.stages.is_empty() && cur.est_s + est > budget {
+                if !cur.stages.is_empty()
+                    && (cur.est_s + est > budget || !joins(cur.stages.first(), &stage))
+                {
                     out.push(std::mem::replace(
                         &mut cur,
                         Planned {
@@ -409,6 +426,35 @@ mod tests {
             }
         }
         assert_eq!(next, 100);
+    }
+
+    #[test]
+    fn stages_that_are_mostly_idle_have_their_own_submissions() {
+        let named = |name: &str| {
+            let mut p = piece(2, 0.01, Cut::Units, 0.0);
+            if let Stage::Work(w) = &mut p.stage {
+                w.label = name.into();
+            }
+            p
+        };
+        let idle = format!("b{RARE}");
+        let g = vec![Group {
+            label: "x".into(),
+            pieces: vec![
+                named("a"),
+                named("a"),
+                named(&idle),
+                named(&idle),
+                named("c"),
+            ],
+        }];
+        let p = plan(&g, 64, 0.3, 0.0).unwrap();
+        let sizes: Vec<_> = p.iter().map(|s| s.stages.len()).collect();
+        assert_eq!(sizes, [2, 2, 1]);
+        assert!(
+            p.iter()
+                .all(|s| s.stages.iter().all(|t| rare(t) == rare(&s.stages[0])))
+        );
     }
 
     #[test]

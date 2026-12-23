@@ -58,6 +58,9 @@ const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 /// Contexts the profile accepts.
 const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
 
+/// Contexts the profile accepts with `--grow-context` only.
+pub const GROWN: [u32; 4] = [131_072, 262_144, 524_288, 1_048_576];
+
 /// Name of the settings that [`settings`] lists for `--head-screen`.
 pub const SCREENED: &str = "head-screen";
 
@@ -94,6 +97,9 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     plain["copy_rows"] = 4.into();
     plain["copy_edits"] = false.into();
     add("plain".into(), &plain, &CONTEXTS, &CHUNKS)?;
+    // Growing memory: every start uses the kernels of its shorter classes too.
+    add("grow".into(), &preset, &GROWN, &CHUNKS[..1])?;
+    add("grow-plain".into(), &plain, &GROWN, &CHUNKS[..1])?;
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -515,8 +521,7 @@ impl BackendArgs {
             || self.prefill_profile
             || self.max_pass_rows < 8
             || !(CONTEXTS.contains(&self.max_context)
-                || self.grow_context
-                    && matches!(self.max_context, 131_072 | 262_144 | 524_288 | 1_048_576))
+                || self.grow_context && GROWN.contains(&self.max_context))
             || !self.budget.is_finite()
             || self.max_checkpoints < 8
             || self.gpu_timestamps.is_some()

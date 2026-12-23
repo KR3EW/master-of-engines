@@ -19,7 +19,7 @@ use crate::error::Result;
 use crate::seq::Stage;
 
 use super::super::ops::PfCost;
-use super::super::plan::{Planned, Recorded};
+use super::super::plan::{Planned, Recorded, joins, rare};
 use super::{ChunkRun, Prefill};
 
 /// Submissions of the first window of a chunk.
@@ -181,7 +181,12 @@ impl Scales {
     /// Learns from submissions that ran (planned, measured seconds).
     pub fn learn(&mut self, items: &[Planned], seconds: &[f64]) {
         let n = items.len().min(seconds.len());
-        let top_e = items[..n].iter().map(|p| p.est_s).fold(0.0, f64::max);
+        // What found nothing to do says nothing about the others.
+        let idle = |p: &Planned, g: f64| g < 0.002 && p.stages.first().is_some_and(rare);
+        let top_e = (items[..n].iter().zip(seconds))
+            .filter(|(p, g)| !idle(p, **g))
+            .map(|(p, _)| p.est_s)
+            .fold(0.0, f64::max);
         let top_g = seconds[..n].iter().copied().fold(0.0, f64::max);
         for (p, g) in items[..n].iter().zip(&seconds[..n]) {
             // Weighty: not dominated by fixed costs.
@@ -226,9 +231,10 @@ pub fn pack(planned: Vec<Planned>, scales: &Scales, target: f64, dispatch_s: f64
         let ests = stage_estimates(&p, dispatch_s);
         for ((stage, live), est) in p.stages.into_iter().zip(p.live).zip(ests) {
             let est_scaled = est * scales.of(&stage);
-            let full = cur
-                .as_ref()
-                .is_some_and(|c| !c.stages.is_empty() && cur_scaled + est_scaled > target);
+            let full = cur.as_ref().is_some_and(|c| {
+                !c.stages.is_empty()
+                    && (cur_scaled + est_scaled > target || !joins(c.stages.first(), &stage))
+            });
             if full && let Some(c) = cur.take() {
                 out.push(c);
                 cur_scaled = 0.0;
@@ -381,7 +387,12 @@ impl History {
     /// the two ratios.
     pub fn learn(&mut self, items: &[Planned], estimates: &[f64], seconds: &[f64]) {
         let n = items.len().min(estimates.len()).min(seconds.len());
-        let top_e = estimates[..n].iter().copied().fold(0.0, f64::max);
+        // What found nothing to do says nothing about the others.
+        let idle = |i: usize| seconds[i] < 0.002 && items[i].stages.first().is_some_and(rare);
+        let top_e = (0..n)
+            .filter(|i| !idle(*i))
+            .map(|i| estimates[i])
+            .fold(0.0, f64::max);
         let top_g = seconds[..n].iter().copied().fold(0.0, f64::max);
         for i in 0..n {
             let (e, g) = (estimates[i], seconds[i]);
@@ -471,7 +482,8 @@ pub fn hard_split(
         let mut cur_worst = 0.0;
         for ((stage, live), est) in p.stages.into_iter().zip(p.live).zip(ests) {
             let w = est * hist.worst(&stage);
-            if !cur.stages.is_empty() && cur_worst + w > cap {
+            if !cur.stages.is_empty() && (cur_worst + w > cap || !joins(cur.stages.first(), &stage))
+            {
                 out.push(std::mem::replace(
                     &mut cur,
                     Planned {

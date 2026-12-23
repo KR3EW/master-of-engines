@@ -701,11 +701,18 @@ impl VkBackend {
     pub fn warm_prefill_class(&mut self, class: u32) -> Result<()> {
         self.ensure_prefill()?;
         self.class_has_room(class)?;
-        self.set_prefill_class(class)
+        self.set_prefill_class(class)?;
+        if let Some(pf) = &mut self.prefill {
+            pf.rehearse_long(true);
+        }
+        Ok(())
     }
 
     /// Back to the class the open conversations need.
     pub fn end_warm_classes(&mut self) -> Result<()> {
+        if let Some(pf) = &mut self.prefill {
+            pf.rehearse_long(false);
+        }
         self.give_back(self.segment_pages())
     }
 

@@ -656,6 +656,8 @@ pub struct Prefill {
     /// Buffers for rows beyond [`PrefillOptions::index_long_from`], as in
     /// [`super::index_coop::long_bytes`].
     index_long: Option<[BufferId; 5]>,
+    /// Every second batch takes the way of the long rows ([`Prefill::rehearse_long`]).
+    rehearse_long: bool,
     eh: BufferId,
     ez: BufferId,
     routeb: BufferId,
@@ -1166,6 +1168,7 @@ impl Prefill {
                 scores,
                 index_keys,
                 index_long,
+                rehearse_long: false,
                 eh,
                 ez,
                 routeb,
@@ -1283,6 +1286,12 @@ impl Prefill {
         }
         self.opts.max_context = context;
         Ok(())
+    }
+
+    /// Sends every second batch of rows the way of the long ones, however short they are: a
+    /// warm-up uses the kernels of both ways on a prompt of one chunk. The lists are the same.
+    pub fn rehearse_long(&mut self, on: bool) {
+        self.rehearse_long = on;
     }
 
     /// The options.
@@ -1494,6 +1503,9 @@ fn copy_piece(stage: Stage, cost: &PfCost) -> Piece {
 
 /// A piece of one of the prefill kernels (they honour the unit offset), so
 /// the planner may cut it along its units.
+/// Rows of a tile of the scores that replace a sieve that kept too much.
+const REST_TILE: u32 = 8;
+
 fn units_piece(stage: Stage, live: Live) -> Piece {
     Piece {
         cut: Cut::Units,
@@ -1829,7 +1841,10 @@ impl Prefill {
     /// Rows with too many bits get a better floor, twice at most: each time about one bit in
     /// eight stays, so a million become fewer than the room of one window. These steps are
     /// estimated in full although they mostly end at once: the plan must hold for the rows
-    /// that need them.
+    /// that need them ([`super::plan::RARE`]).
+    ///
+    /// Where that does not help, the rows get their lists from all their scores, in groups that
+    /// fit the buffer of the bits. The device decides which groups run.
     #[allow(clippy::too_many_arguments)]
     fn long_selection(
         &self,
@@ -1882,7 +1897,11 @@ impl Prefill {
             let pipe = gpu.pipeline(&source.0, &words)?;
             out.push(units_piece(
                 work(
-                    format!("{label} {name} {q0}"),
+                    if name.contains("again") || name.contains("thin") {
+                        format!("{label} {name} {q0}{}", super::plan::RARE)
+                    } else {
+                        format!("{label} {name} {q0}")
+                    },
                     pipe,
                     bufs,
                     from,
@@ -1951,13 +1970,13 @@ impl Prefill {
             let (id, g) = coarse::mask_source(key, again)?;
             let pipe = super::f16::pipeline(gpu, kernels, &id, &g, 32)?;
             let name = if again {
-                "index bits again"
+                format!("{label} index bits again {q0}{}", super::plan::RARE)
             } else {
-                "index bits"
+                format!("{label} index bits {q0}")
             };
             let mask = units_piece(
                 work(
-                    format!("{label} {name} {q0}"),
+                    name,
                     pipe,
                     [floors, awb, keys, params, scores],
                     pc,
@@ -1975,11 +1994,73 @@ impl Prefill {
             kernels,
             &mut out,
             "index pick",
-            of(Kind::Pick)?,
-            [scratch, awb, mirror, params, scores],
+            of(Kind::Pick { most: coarse::MOST })?,
+            [scratch, awb, mirror, floors, scores],
             nq,
             bits + exact(coarse::MOST) / 8.0,
         )?;
+        // The rows that still have too many: the kernels without a sieve.
+        let size = coarse::rest_rows(self.opts.query_batch, context, self.opts.index_long_from);
+        if size == 0 {
+            return Err(region_err("no room for the scores of long rows"));
+        }
+        let (id, g) = of(Kind::Rest)?;
+        let words = kernels.compiler.spirv(&g)?;
+        let pipe = gpu.pipeline(&id, &words)?;
+        let tile = REST_TILE;
+        let x = end.div_ceil(super::attn::LS_SCORE_TILED);
+        let mut counts = from;
+        [counts[11], counts[12], counts[13], counts[14]] = [nq, x, tile, size];
+        out.push(units_piece(
+            work(
+                format!("{label} index rest {q0}"),
+                pipe,
+                [scratch, awb, mirror, floors, scores],
+                counts,
+                1,
+                1,
+                cost.bytes(8192.0),
+                true,
+            ),
+            Live::Fixed(1),
+        ));
+        let with = |kernel| PfAttnKey { kernel, ..*key };
+        let score = build_attn(gpu, kernels, &with(PfAttnKernel::ScoreTiled(tile)))?;
+        let select = build_attn(gpu, kernels, &with(PfAttnKernel::SelectScan))?;
+        // Half of what the rates say; measured was a sixth.
+        let per_tile = 0.5
+            * (cost.flops(2.0 * f64::from(end) * f64::from(tile) * row)
+                + cost.bytes(f64::from(end) * f64::from(shape.idx_dim) * 4.0));
+        for g in 0..nq.div_ceil(size) {
+            let n = size.min(nq - g * size);
+            let mut own = pc;
+            own[9] = pc[9] + g * size;
+            own[10] = sel + g * size * shape.topk;
+            for (name, pipeline, max_units, seconds_per_unit, second) in [
+                ("scores", score, n.div_ceil(tile), per_tile, false),
+                ("select", select, n, cost.bytes(f64::from(end) * 24.0), true),
+            ] {
+                out.push(Piece::plain(
+                    Stage::Indirect {
+                        work: Work {
+                            label: format!("{label} rest {name} {}{}", own[9], super::plan::RARE),
+                            pipeline,
+                            buffers: bufs,
+                            pc: own,
+                            x_groups: if second { 1 } else { x },
+                            max_units,
+                            seconds_per_unit,
+                            weight_bytes_per_unit: 0,
+                            barrier_before: true,
+                            count_source: 0,
+                        },
+                        args: floors,
+                        args_offset: pick::rest_offset(g, second),
+                    },
+                    Live::Fixed(max_units),
+                ));
+            }
+        }
         Ok(out)
     }
 
@@ -3646,8 +3727,10 @@ impl Prefill {
                         let end_ctx = cx.base + u64::from(q0 + nq);
                         let mut bpc = pc;
                         bpc[9] = q0;
-                        let long = end_ctx > u64::from(o.index_long_from).max(topk)
-                            && self.index_long.is_some();
+                        let long = self.index_long.is_some()
+                            && end_ctx > topk
+                            && (end_ctx > u64::from(o.index_long_from)
+                                || self.rehearse_long && (q0 / qb) % 2 == 1);
                         if long {
                             pieces.extend(self.long_selection(
                                 gpu,

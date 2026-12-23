@@ -62,9 +62,17 @@ pub fn long_bytes(context: u32, layers: u32, topk: u32) -> [u64; 5] {
         u64::from(GROUP) * u64::from(scratch) * 4,
         u64::from(union_words(LISTS, topk)) * 4,
         u64::from(context.div_ceil(32)) * 4,
-        u64::from(GROUP) * 8,
+        super::index_pick::floor_bytes(),
         u64::from(layers) * u64::from(GROUP) * u64::from(topk) * 4,
     ]
+}
+
+/// Rows at a time whose scores over a whole `context` fit the buffer of the bits.
+pub fn rest_rows(batch: u32, context: u32, long: u32) -> u32 {
+    use super::index_pick::{GROUP, REST_ROWS};
+    let rows = scores_bytes(batch, context, long) / 4 / u64::from(context.max(1));
+    let rows = rows.min(u64::from(GROUP)) as u32;
+    rows / REST_ROWS * REST_ROWS
 }
 
 /// Positions of a row whose coarse scores are kept ([`score_source`], [`select_source`]);

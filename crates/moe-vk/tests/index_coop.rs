@@ -9,7 +9,7 @@ mod common;
 
 use moe_twin::attn::{AttnShape, score_ref, select_reference};
 use moe_vk::device::PC_WORDS;
-use moe_vk::prefill::attn::{PfAttnKernel, PfAttnKey};
+use moe_vk::prefill::attn::{LS_SCORE_TILED, PfAttnKernel, PfAttnKey};
 use moe_vk::prefill::f16::attn::f2h;
 use moe_vk::prefill::index_coop::{self as coarse, twin};
 use moe_vk::prefill::index_pick::{self as pick, GROUP, Kind};
@@ -207,10 +207,10 @@ fn bits_of_long_rows_give_the_exact_lists() {
     pc[5] = base;
     pc[7] = at_om;
     pc[10] = at_sel;
-    let mut stage = |gpu: &mut Gpu, (id, g): (String, String), bufs, units: u32| {
+    let mut stage_with = |gpu: &mut Gpu, (id, g): (String, String), bufs, units, pc, x| {
         let words = kernels.compiler.spirv(&g).expect("translate");
         let pipe = gpu.pipeline(&id, &words).expect("pipeline");
-        let w = work("index".into(), pipe, bufs, pc, 1, units, 1e-9, true);
+        let w = work("index".into(), pipe, bufs, pc, x, units, 1e-9, true);
         submit(
             gpu,
             Piece {
@@ -220,11 +220,16 @@ fn bits_of_long_rows_give_the_exact_lists() {
         );
     };
     let of = |kind| pick::source(kind, shape, LONG).expect("source");
+    macro_rules! stage {
+        ($gpu:expr, $source:expr, $bufs:expr, $units:expr $(,)?) => {
+            stage_with($gpu, $source, $bufs, $units, pc, 1)
+        };
+    }
     let own = [packed, awb, mirror, mirror, floors];
     let source = coarse::pack_source(&key).expect("pack");
-    stage(&mut gpu, source, own, LONG / coarse::BLOCK);
+    stage!(&mut gpu, source, own, LONG / coarse::BLOCK);
     let source = coarse::largest_source(&key).expect("largest");
-    stage(&mut gpu, source, own, 1);
+    stage!(&mut gpu, source, own, 1);
 
     let words = (LONG / 32) as usize;
     for fits in [true, false] {
@@ -241,10 +246,10 @@ fn bits_of_long_rows_give_the_exact_lists() {
             lists: coarse::LISTS,
             stride: coarse::STRIDE,
         };
-        stage(&mut gpu, of(lists), [map, awb, mirror, mirror, union], 1);
+        stage!(&mut gpu, of(lists), [map, awb, mirror, mirror, union], 1);
         let most = coarse::LISTS * shape.topk;
         let source = of(Kind::Floor { most });
-        stage(
+        stage!(
             &mut gpu,
             source,
             [union, awb, mirror, scratch, floors],
@@ -254,13 +259,13 @@ fn bits_of_long_rows_give_the_exact_lists() {
         for again in [false, true, true] {
             if again {
                 let source = of(Kind::Thin { most: coarse::MOST });
-                stage(&mut gpu, source, [scratch, awb, mirror, floors, bits], ROWS);
+                stage!(&mut gpu, source, [scratch, awb, mirror, floors, bits], ROWS);
             }
             let marks = gpu
                 .read_f32(floors, u64::from(GROUP), ROWS as usize)
                 .expect("marks");
             let source = coarse::lower_source(&key, again).expect("lower");
-            stage(&mut gpu, source, own, ROWS);
+            stage!(&mut gpu, source, own, ROWS);
             let floor = gpu.read_f32(floors, 0, ROWS as usize).expect("floors");
             for (r, s) in exact.iter().enumerate() {
                 if again && marks[r] == 0.0 {
@@ -278,8 +283,41 @@ fn bits_of_long_rows_give_the_exact_lists() {
                 gpu.write_u32(bits, (r * words) as u64, &m).expect("bits");
             }
         }
-        let source = of(Kind::Pick);
-        stage(&mut gpu, source, [scratch, awb, mirror, mirror, bits], ROWS);
+        let source = of(Kind::Pick { most: coarse::MOST });
+        stage!(&mut gpu, source, [scratch, awb, mirror, floors, bits], ROWS);
+        let marks = gpu
+            .read_f32(floors, u64::from(GROUP), ROWS as usize)
+            .expect("marks");
+        // The row without scores keeps every position: it goes to the kernels without a sieve.
+        assert!(marks[7] == 1.0, "{marks:?}");
+        let size = coarse::rest_rows(GROUP, LONG, 4096);
+        assert_eq!(size, 32);
+        let x = LONG.div_ceil(LS_SCORE_TILED);
+        let mut with = pc;
+        [with[11], with[12], with[13], with[14]] = [ROWS, x, 8, size];
+        stage_with(
+            &mut gpu,
+            of(Kind::Rest),
+            [scratch, awb, mirror, floors, bits],
+            1,
+            with,
+            1,
+        );
+        let counts = gpu
+            .read_u32(floors, pick::rest_offset(0, false) / 4, 16)
+            .expect("counts");
+        assert_eq!(counts[..3], [x, 1, 1]);
+        assert_eq!(counts[4..7], [1, ROWS, 1]);
+        assert_eq!((counts[8], counts[12]), (0, 0), "a group without rows");
+        for (kernel, x, units) in [
+            (PfAttnKernel::ScoreTiled(8), x, 1),
+            (PfAttnKernel::SelectScan, 1, ROWS),
+        ] {
+            let key = PfAttnKey { kernel, ..key };
+            let source = (key.id(), key.glsl().expect("source"));
+            let bufs = [mirror, awb, mirror, mirror, bits];
+            stage_with(&mut gpu, source, bufs, units, pc, x);
+        }
         let kept: Vec<u32> = (0..ROWS)
             .map(|r| {
                 let at = u64::from(r) * u64::from(pick::pick_words());

@@ -11,10 +11,11 @@
 //! 4. [`Kind::Pick`]: the exact scores of the set bits, and the `topk` best of them, the lower
 //!    position first among equals, written ascending. That is the list over all positions.
 //!
-//! **There is no overflow and no second way.** The pick goes through the bits in windows and
-//! keeps the best `topk` so far whenever its room runs out. A position that is dropped then
-//! has `topk` better ones before it, so it is in no list. With every bit set it is a complete
-//! selection, only slower; that is what a row without a floor gets.
+//! **There is no overflow.** The pick goes through the bits in windows and keeps the best
+//! `topk` so far whenever its room runs out. A position that is dropped then has `topk` better
+//! ones before it, so it is in no list. Its time grows with the bits, though. A row that keeps
+//! too many of them (the same text over and over, scores that are nearly all zero) is marked,
+//! and its list is made from all its scores, as without a sieve ([`Kind::Rest`]).
 //!
 //! Bindings of all three: 1 `io` (see each), 2 the attention work buffer (queries at
 //! `pc[4]`, head weights at `pc[7]`, lists at `pc[10]`), 3 the keys in FP32, 5 `bits` or
@@ -58,9 +59,32 @@ pub enum Kind {
         /// Bits a row may keep.
         most: u32,
     },
-    /// Binding 1: scratch, [`pick_words`] per unit; 5: bits, `context / 32` words per unit.
-    /// A unit is a row; its number of candidates goes to the first word of its scratch.
-    Pick,
+    /// Binding 1: scratch, [`pick_words`] per unit; 4: floors and marks as in [`Kind::Thin`];
+    /// 5: bits, `context / 32` words per unit. A unit is a row; its number of candidates goes
+    /// to the first word of its scratch. A row with more than `most` is marked and left to
+    /// others ([`Kind::Rest`]): scoring a whole context in one workgroup takes long.
+    Pick {
+        /// Bits a row may have.
+        most: u32,
+    },
+    /// After [`Kind::Pick`], one unit: the workgroup counts of the kernels that make the lists
+    /// of the marked rows from all their scores. The rows go in groups of `pc[14]`, `pc[11]`
+    /// rows in all; a group with a mark gets [`rest_offset`]: `pc[12]` by one workgroup per
+    /// `pc[13]` rows, and 1 by one per row. The others get none. Binding 4 as above.
+    Rest,
+}
+
+/// Fewest rows of a group of [`Kind::Rest`].
+pub const REST_ROWS: u32 = 16;
+
+/// Bytes of the floors, the marks and the workgroup counts of [`Kind::Rest`].
+pub fn floor_bytes() -> u64 {
+    u64::from(GROUP) * 8 + u64::from(GROUP / REST_ROWS) * 32
+}
+
+/// Byte offset of the workgroup counts of a group of rows, of the first or the second kernel.
+pub fn rest_offset(group: u32, second: bool) -> u64 {
+    u64::from(GROUP) * 8 + u64::from(group) * 32 + if second { 16 } else { 0 }
 }
 
 /// Words of the output of [`Kind::Union`], and of the scratch of a row of [`Kind::Floor`].
@@ -231,18 +255,35 @@ void main() {
 
 const PICK_MAIN: &str = r#"
 layout(std430, set = 0, binding = 1) buffer B1 { uint w[]; } TMP;
+layout(std430, set = 0, binding = 4) buffer B4 { float t[]; } FL;
 layout(std430, set = 0, binding = 5) readonly buffer B5 { uint m[]; } BITS;
 #define POS(i) TMP.w[at + (i)]
 #define KEY(i) TMP.w[at + CAP + (i)]
+shared uint all;
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint u = UNIT;
     uint row = pc.p[9] + u;
     uint cnt = pc.p[5] + row + 1u;
-    if (row >= LIVE || cnt <= TOPK) return;
+    if (row >= LIVE || cnt <= TOPK) {
+        if (lane == 0u) FL.t[GROUP + u] = 0.0;
+        return;
+    }
     uint words = (cnt + 31u) >> 5u;
     uint at = u * (2u * CAP + 1u) + 1u;
     uint mb = u * (LCAP / 32u);
+    if (lane == 0u) all = 0u;
+    barrier();
+    uint mine = 0u;
+    for (uint i = lane; i < words; i += LS) mine += uint(bitCount(BITS.m[mb + i]));
+    atomicAdd(all, mine);
+    barrier();
+    uint sum = all;
+    if (lane == 0u) {
+        FL.t[GROUP + u] = sum > MOST ? 1.0 : 0.0;
+        TMP.w[at - 1u] = sum;
+    }
+    if (sum > MOST) return;
     LOAD_ROW(row)
     uint n = 0u;
     uint seen = 0u;
@@ -364,6 +405,27 @@ void main() {
 }
 "#;
 
+const REST_MAIN: &str = r#"
+layout(std430, set = 0, binding = 4) buffer B4 { uint t[]; } FL;
+void main() {
+    if (gl_LocalInvocationID.x != 0u) return;
+    uint size = pc.p[14];
+    for (uint g = 0u; g * size < GROUP; g++) {
+        uint first = g * size;
+        uint n = first < pc.p[11] ? min(size, pc.p[11] - first) : 0u;
+        uint any = 0u;
+        for (uint i = 0u; i < n; i++) any |= FL.t[GROUP + first + i];
+        uint at = 2u * GROUP + g * 8u;
+        FL.t[at] = any != 0u ? pc.p[12] : 0u;
+        FL.t[at + 1u] = any != 0u ? (n + pc.p[13] - 1u) / pc.p[13] : 0u;
+        FL.t[at + 2u] = 1u;
+        FL.t[at + 4u] = any != 0u ? 1u : 0u;
+        FL.t[at + 5u] = any != 0u ? n : 0u;
+        FL.t[at + 6u] = 1u;
+    }
+}
+"#;
+
 /// Identifier and GLSL.
 pub fn source(kind: Kind, s: AttnShape, context: u32) -> Result<(String, String)> {
     if !context.is_multiple_of(32)
@@ -377,7 +439,8 @@ pub fn source(kind: Kind, s: AttnShape, context: u32) -> Result<(String, String)
         Kind::Union { lists, stride } => format!("union-n{lists}-s{stride}"),
         Kind::Floor { most } => format!("floor-m{most}"),
         Kind::Thin { most } => format!("thin-m{most}-c{CAP}"),
-        Kind::Pick => format!("pick-c{CAP}"),
+        Kind::Pick { most } => format!("pick-m{most}-c{CAP}"),
+        Kind::Rest => "rest".to_owned(),
     };
     let id = format!("index-exact/{name}-k{}-l{context}", s.topk);
     let mut o = header(256, true, &id).replacen(
@@ -407,7 +470,11 @@ pub fn source(kind: Kind, s: AttnShape, context: u32) -> Result<(String, String)
             def(&mut o, "MOST", most);
             def(&mut o, "GROUP", GROUP);
         }
-        Kind::Pick => {}
+        Kind::Pick { most } => {
+            def(&mut o, "MOST", most);
+            def(&mut o, "GROUP", GROUP);
+        }
+        Kind::Rest => def(&mut o, "GROUP", GROUP),
     }
     o.push_str(COMMON);
     match kind {
@@ -420,10 +487,11 @@ pub fn source(kind: Kind, s: AttnShape, context: u32) -> Result<(String, String)
             o.push_str(SCAN);
             o.push_str(THIN_MAIN);
         }
-        Kind::Pick => {
+        Kind::Pick { .. } => {
             o.push_str(SCAN);
             o.push_str(PICK_MAIN);
         }
+        Kind::Rest => o.push_str(REST_MAIN),
     }
     Ok((id, o))
 }
@@ -441,7 +509,8 @@ mod tests {
             },
             Kind::Floor { most: 32_768 },
             Kind::Thin { most: 24_576 },
-            Kind::Pick,
+            Kind::Pick { most: 24_576 },
+            Kind::Rest,
         ] {
             let (id, g) = source(kind, AttnShape::NANO, 1 << 20).unwrap();
             assert!(g.contains(&id));
