@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+Work towards 0.2.1. **Nothing in this section has run on the device yet, so it says nothing about speed.** Where bits are
+said to be the same, they were compared on a software Vulkan driver or on the processor, as noted. Everything new is off
+by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1060 modules.
+
+### Added
+
+- `moe serve --grow-context`, one user at a time: conversations take memory as they get longer, up to a million tokens of
+  context, instead of a fixed place each. `--conversation-format f16|fp8` keeps them in a half or about a quarter of the
+  memory; both round, so answers can differ. `--draft-window N` shortens what the draft block keeps. `--disk-dir DIR`
+  keeps finished conversations on disk, encrypted and readable by their owner only.
+- `--calibrate` rounds the weights for the inputs they see. On the processor, over the answers of 24 chats, the divergence
+  from the exact weights was 0.0082 nats instead of 0.0139. Answers differ from those without it.
+- `--check-weights` compares the weight files with their checksums while they load; `moe check DIR` does it without a device.
+- `--open-at N` opens the server once conversations of N tokens are proven and proves longer ones later.
+- `--join-prompts N` reads short prompts that wait at the same time in one chunk. Same bits on the software driver.
+- `--background auto`: requests with `service_tier: "flex"` give way to all others.
+- `--long-answer-after SECONDS` gives the oldest long answer a row in every pass.
+- `--pass-rule cost` shares the rows of a pass by the times measured so far.
+- `--copy-blocks` verifies long copies in blocks. It can change single tokens.
+- `--pack-cache` checks, renews and tidies its files.
+- Switches in a device profile that leave the bits as they are: `join`, `final_stretch_us`, `prefill.pdense_live`,
+  `prefill.moe_beside`, `prefill.gdp_beside`, and in `write.fast` `head_scan`, `attn_uniform`, `eight_rows` and
+  `mtp_context`. `join`, `pdense_live` and `mtp_context` were compared on the software driver. `mul_add = fma` there gives
+  other bits, the same in every form of a kernel.
+- `--vision` is in the program but does not work yet: its kernels give wrong values on the software driver.
+
+### Changed
+
+Without a switch:
+
+- The file of the screened output matrix is made while the server is idle, no longer before the first start. The first
+  start is not held up; the file counts from the next one on.
+- The warm-up reads the long prompt as a whole once instead of three times. Every kernel still runs alone twice before it
+  is used. The first bundles of prompt work are planned shorter.
+- While the weights load, threads have the driver translate the kernels, and the readers of the weight files start before
+  the buffers are made. Expert weights are written once instead of three times on their way to the device.
+
+### Fixed
+
+- The check for missing barriers did not see loads and stores of the matrix instructions, and in the walk over all kernels
+  it saw nothing, because stand-ins take the place of the kernels there. It now knows what each listed module reads and
+  writes, and the walk checks every setting on any machine, without a GPU.
+- `moe kernels` failed on a machine with little free memory, although it allocates nothing.
+
 ## 0.2.0
 
 **Read this before you update from 0.1.2:**
