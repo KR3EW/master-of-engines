@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::kernelgen::{def, header};
 use crate::kvstore::StorePrecision;
 use crate::mathfn;
-use crate::store_format::{read_glsl, record_words, write_glsl};
+use crate::store_format::{read_glsl, record_words, rounds_queries, write_glsl};
 use moe_twin::attn::AttnShape;
 use std::fmt::Write as _;
 
@@ -255,6 +255,7 @@ impl PfAttnKey {
                 o.push_str(read_glsl(p));
                 o.push_str(write_glsl(p));
                 o.push_str(match self.kernel {
+                    PfAttnKernel::Round(p) if rounds_queries(p) => ROUND_WITH_QUERIES,
                     PfAttnKernel::Round(_) => ROUND,
                     PfAttnKernel::Load(_) => LOAD,
                     _ => SAVE,
@@ -396,6 +397,29 @@ void main() {
     uint kb = pc.p[6] + row * KVW;
     PACK(DI, IDX_AT, NOTHING, IDX_BACK)
     PACK(KVW, KV_AT, NOTHING, KV_BACK)
+}
+"#;
+
+/// `ROUND`, and the queries of the row if p1 says that there are some.
+const ROUND_WITH_QUERIES: &str = r#"
+#define NOTHING(w, x)
+#define IDX_AT(i) MR.m[ib + (i)]
+#define IDX_BACK(i, x) MR.m[ib + (i)] = (x)
+#define KV_AT(i) MR.m[kb + (i)]
+#define KV_BACK(i, x) MR.m[kb + (i)] = (x)
+#define Q_AT(i) AW.a[qr + (i)]
+#define Q_BACK(i, x) AW.a[qr + (i)] = (x)
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = pc.p[5] + UNIT;
+    uint ib = row * DI;
+    uint kb = pc.p[6] + row * KVW;
+    PACK(DI, IDX_AT, NOTHING, IDX_BACK)
+    PACK(KVW, KV_AT, NOTHING, KV_BACK)
+    if (pc.p[1] != 0u) {
+        uint qr = pc.p[4] + UNIT * IH * DI;
+        PACK(IH * DI, Q_AT, NOTHING, Q_BACK)
+    }
 }
 "#;
 

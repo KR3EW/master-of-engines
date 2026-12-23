@@ -42,7 +42,7 @@ use crate::kvstore::{KvStore, PassLayout, StorePrecision, StoreRow};
 use crate::mathfn;
 use crate::pack::{PackedMatrix, ScaleData};
 use crate::seq::{Program, Stage, Work};
-use crate::store_format::{read_glsl, record_words, write_glsl};
+use crate::store_format::{read_glsl, record_words, rounds_queries, write_glsl};
 use std::collections::BTreeMap;
 
 #[path = "attn_direct.rs"]
@@ -309,7 +309,17 @@ impl AttnKernel {
                 s.push_str(&mathfn::glsl());
                 s.push_str(LN_SHARED);
                 s.push_str(write_glsl(l.store));
-                s.push_str(&POST_PACKED.replace("__LN__", LN_BODY));
+                let (access, queries) = if rounds_queries(l.store) {
+                    ("", ROUND_QUERIES)
+                } else {
+                    ("readonly", "")
+                };
+                s.push_str(
+                    &POST_PACKED
+                        .replace("__ACCESS__", access)
+                        .replace("__QUERIES__", queries)
+                        .replace("__LN__", LN_BODY),
+                );
             }
             AttnKernel::Post => {
                 s.push_str(&mathfn::glsl());
@@ -456,7 +466,7 @@ float kv8_pow2(int k) { return uintBitsToFloat(uint(k + 127) << 23u); }
 
 /// `POST` for packed stores: a pending slot gets the rounded values and the record.
 const POST_PACKED: &str = r#"
-layout(std430, set = 0, binding = 1) readonly buffer B1 { float a[]; } A;
+layout(std430, set = 0, binding = 1) __ACCESS__ buffer B1 { float a[]; } A;
 layout(std430, set = 0, binding = 2) writeonly buffer B2 { uint v[]; } PK;
 layout(std430, set = 0, binding = 3) writeonly buffer B3 { uint v[]; } PI;
 layout(std430, set = 0, binding = 4) readonly buffer B4 { float w[]; } NW;
@@ -485,11 +495,21 @@ __LN__
     uint pi = row * PIS;
     PACK(DI, KI_AT, PI_WORD, PI_BACK)
     PACK(KVW, KV_AT, PK_WORD, PK_BACK)
-    if (lane < IH) {
+__QUERIES__    if (lane < IH) {
         PREC float om = A.a[kb + DI + lane] * OMEGA_SCALE;
         H.h[OMH + row * 8u + lane] = floatBitsToUint(om);
     }
 }
+"#;
+
+/// The queries of a row, rounded in place ([`rounds_queries`]). Without a selection nothing
+/// reads them.
+const ROUND_QUERIES: &str = r#"
+#define NOTHING(w, x)
+#define Q_AT(i) A.a[qr + (i)]
+#define Q_BACK(i, x) A.a[qr + (i)] = (x)
+    uint qr = QI + row * IH * DI;
+    PACK(IH * DI, Q_AT, NOTHING, Q_BACK)
 "#;
 
 /// Like `GATHER` for packed stores: the records of the pages and of the pending slots.

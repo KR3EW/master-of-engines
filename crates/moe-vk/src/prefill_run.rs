@@ -3866,6 +3866,8 @@ impl Prefill {
                                 Live::Rows,
                             ));
                             if o.store.packed() {
+                                let mut pc = pc;
+                                pc[1] = u32::from(selecting);
                                 let key = PfAttnKey {
                                     context: 1,
                                     ..akey(PfAttnKernel::Round(o.store))

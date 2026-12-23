@@ -6,7 +6,8 @@
 //! * `F16`: two values to a word. Below 2^-14 a value is zero, so that nothing depends on how
 //!   a device treats subnormal numbers.
 //! * `Fp8`: four E4M3 codes to a word, then one `f32` power of two per 128 values. That is what
-//!   the vendor's reference keeps and computes with (`dsa.fp8_kv_cache` of the model).
+//!   the vendor's reference keeps and computes with (`dsa.fp8_kv_cache` of the model). It
+//!   rounds the queries of the indexer in the same way ([`rounds_queries`]).
 //!
 //! The kernels take the text of this module, so a further format is a further arm here.
 
@@ -15,6 +16,11 @@ use moe_twin::kvfp8;
 
 /// Values that share a scale in `Fp8` records.
 pub const GROUP: u32 = 128;
+
+/// Whether the queries of the indexer are rounded like its keys before they are compared.
+pub fn rounds_queries(p: StorePrecision) -> bool {
+    p == StorePrecision::Fp8
+}
 
 /// Words of a record of `n` values.
 pub fn record_words(p: StorePrecision, n: u32) -> u32 {
