@@ -302,8 +302,9 @@ pub(crate) fn supported_module(w: &[u32], cooperative: bool) -> bool {
             10 if n > 1 => (), // OpExtension: constrained by the capability list
             11 if n > 2 => (), // OpExtInstImport
             17 if n == 2 => match w[i + 1] {
-                // 67: clustered subgroup operations, checked where such a kernel is chosen.
-                1 | 61 | 63 | 65 | 66 | 67 | 68 => (),
+                // 64 and 67: ballot and clustered subgroup operations, checked where such a
+                // kernel is chosen.
+                1 | 61 | 63..=68 => (),
                 9 => half = true,
                 5345 => memory = true,
                 6022 => matrix = true,
@@ -389,6 +390,10 @@ fn dot_modules_allow_nothing_else() {
     assert!(supported_dot_module(&m));
     // Without the switch neither kind of device takes it.
     assert!(!supported_module(&m, true));
+    // Shuffle, ballot and quad together, as the products for eight rows have them: with matrix
+    // instructions or without.
+    let quads = module(&[1, 61, 64, 65, 68], 1);
+    assert!(supported_module(&quads, true) && supported_module(&quads, false));
     for c in [9, 5345, 6022, 6017] {
         assert!(!supported_dot_module(&module(&[1, c], 1)));
     }
