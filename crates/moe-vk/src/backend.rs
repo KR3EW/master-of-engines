@@ -1799,6 +1799,12 @@ impl VkBackend {
         self.set_kernel_tuning(tuning)
     }
 
+    /// Draft steps recorded in two chains, and blocks recorded with the routed product first
+    /// (`draft_order` and `moe_up` of a tuning).
+    pub fn reordered(&self) -> (u32, u32) {
+        (self.kernels.ordered_drafts, self.kernels.up_first_blocks)
+    }
+
     /// Switches [`crate::DeviceConfig::all_barriers`]: the programs are built
     /// again on next use (as on [`VkBackend::set_kernel_tuning`]).
     pub fn set_all_barriers(&mut self, on: bool) -> Result<()> {
@@ -2330,6 +2336,16 @@ impl VkBackend {
                         let eb = eb
                             .as_ref()
                             .ok_or_else(|| Error::Plan("expert buffers missing".into()))?;
+                        // Where the blocks run in two chains.
+                        let order = kernels.fast.decode_order;
+                        let up_first = kernels.fast.up_first
+                            && order.gdp
+                            && order.attn
+                            && order.at(stage)
+                            && !trace
+                            && !opts.gpu_timestamps_fine
+                            && kernels.skip_update;
+                        kernels.up_first_blocks += u32::from(up_first);
                         stages.extend(moe[*i].post_stages(
                             gpu,
                             kernels,
@@ -2337,6 +2353,7 @@ impl VkBackend {
                             &mr,
                             eb,
                             &mut counts,
+                            up_first,
                         )?);
                         capture(
                             &mut stages,
@@ -3716,7 +3733,7 @@ impl VkBackend {
             } else {
                 HiddenSource::Input
             };
-            let (ms, src, attn_base) = m.op.pass_stages(
+            let (mut ms, src, attn_base) = m.op.pass_stages(
                 gpu,
                 kernels,
                 &model.arena,
@@ -3729,6 +3746,10 @@ impl VkBackend {
                 rows_source,
                 &mut counts,
             )?;
+            if kernels.fast.draft_chains {
+                kernels.ordered_drafts +=
+                    u32::from(crate::decode_order::draft_beside_commits(&mut ms));
+            }
             stages.extend(ms);
             let head = m
                 .head

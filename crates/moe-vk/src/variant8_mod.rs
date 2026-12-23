@@ -71,6 +71,11 @@ pub struct FastChoice {
     pub dattn_wide: bool,
     /// Whole logit rows of four and eight rows with kept activations.
     pub head_keep: bool,
+    /// The draft step with its two chains side by side ([`crate::decode_order::draft`]).
+    pub draft_chains: bool,
+    /// The product of the routed sum beside the first product of the shared
+    /// expert ([`crate::moe_block::MoeSublayer::post_stages`]).
+    pub up_first: bool,
     /// The wave tiles at eight rows by waves whose lanes share a block in fours
     /// ([`crate::trunkgen::quad_tile`]): matrix rows per wave, 0 for none.
     pub eight_quad: u32,
@@ -133,6 +138,8 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
             vec!["std".into(), "tile".into(), "wave".into()],
         ),
         ("head_rows", vec!["std".into(), "keep".into()]),
+        ("draft_order", vec!["std".into(), "chains".into()]),
+        ("moe_up", vec!["std".into(), "first".into()]),
         (
             "eight_rows",
             vec!["std".into(), "quad4".into(), "quad8".into()],
@@ -174,6 +181,8 @@ impl FastChoice {
                     c.dattn_tile_wave = n == "wave";
                 }
                 ("head_rows", n) => c.head_keep = n == "keep",
+                ("draft_order", n) => c.draft_chains = n == "chains",
+                ("moe_up", n) => c.up_first = n == "first",
                 ("eight_rows", n) => {
                     c.eight_quad = match n {
                         "quad4" => 4,
@@ -235,6 +244,8 @@ impl FastChoice {
             (self.dattn_tile, "dattn_tile", "tile"),
             (self.dattn_tile_wave, "dattn_tile", "wave"),
             (self.head_keep, "head_rows", "keep"),
+            (self.draft_chains, "draft_order", "chains"),
+            (self.up_first, "moe_up", "first"),
             (self.eight_quad == 4, "eight_rows", "quad4"),
             (self.eight_quad == 8, "eight_rows", "quad8"),
             (self.context_rows, "mtp_context", "rows"),

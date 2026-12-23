@@ -161,6 +161,36 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["write"]["fast"]["mtp_context"] = "rows".into();
     add("context-rows".into(), &v, &CONTEXTS, &CHUNKS[..1])?;
+    // The draft step in two chains, and the routed product beside the shared expert.
+    for (name, key, value) in [
+        ("draft-chains", "draft_order", "chains"),
+        ("up-first", "moe_up", "first"),
+    ] {
+        let mut v = preset.clone();
+        v["write"]["fast"][key] = value.into();
+        add(name.into(), &v, &CONTEXTS, &CHUNKS[..1])?;
+    }
+    // These with the small expert tiles, then with every other switch that moves stages or
+    // chooses their kernels, with two roundings per weight and with one.
+    let mut v = small.clone();
+    v["write"]["fast"]["draft_order"] = "chains".into();
+    v["write"]["fast"]["moe_up"] = "first".into();
+    add("together".into(), &v, &CONTEXTS[3..4], &CHUNKS)?;
+    for key in ["pdense_live", "moe_beside", "gdp_beside"] {
+        v["prefill"][key] = true.into();
+    }
+    v["join"] = true.into();
+    for (key, name) in [
+        ("mtp_context", "rows"),
+        ("head_scan", "copy"),
+        ("attn_uniform", "cast"),
+        ("eight_rows", "quad8"),
+    ] {
+        v["write"]["fast"][key] = name.into();
+    }
+    add("all-on".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    v["write"]["fast"]["mul_add"] = "fma".into();
+    add("fma-all-on".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The kernel between a draft and the pass behind it.
     let mut v = preset.clone();
     v["join"] = true.into();
@@ -525,6 +555,8 @@ impl Profile {
             ("head_scan", &["copy"]),
             ("attn_uniform", &["cast"]),
             ("mtp_context", &["rows"]),
+            ("draft_order", &["chains"]),
+            ("moe_up", &["first"]),
         ] {
             if let Some(name) = names
                 .iter()

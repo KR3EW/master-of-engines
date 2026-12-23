@@ -73,6 +73,12 @@ Three more switches with the same output either way; the preset has the second:
   with five to eight rows by waves in which four lanes share a block of the matrix: every code
   is decoded once for all rows, not once for every four. The number is that of matrix rows per
   wave. Needs waves of 64 lanes; elsewhere the usual kernels run. The bits are the same.
+- `write.fast.draft_order` = `chains` runs the routed experts of the draft block beside its
+  attention instead of behind it: the same kernels with eleven barriers less per draft step. The
+  bits are the same.
+- `write.fast.moe_up` = `first` lets the product of the routed experts' sum run beside the first
+  product of the shared expert in passes of two and more rows; the second one then writes the
+  layer. One step less in each of the 28 layers with experts. The bits are the same.
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a

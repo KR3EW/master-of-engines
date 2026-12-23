@@ -504,7 +504,10 @@ impl MoeSublayer {
         Ok(stages)
     }
 
-    /// The stages that run after the mixer of the block.
+    /// The stages that run after the mixer of the block. With `up_first` the product of the
+    /// routed sum only stores, and that of the shared expert adds it and writes the streams:
+    /// the same sum, and the first of the two may run as soon as the routed sum is there.
+    #[allow(clippy::too_many_arguments)]
     pub fn post_stages(
         &self,
         gpu: &mut Gpu,
@@ -513,6 +516,7 @@ impl MoeSublayer {
         r: &MoeRegions,
         eb: &ExpertBuffers,
         counts: &mut CountSources,
+        up_first: bool,
     ) -> Result<Vec<Stage>> {
         self.check(ctx, r)?;
         let s = &self.shape;
@@ -638,10 +642,66 @@ impl MoeSublayer {
             barrier_before: true,
             count_source: counts.live_rows(),
         }));
+        if up_first {
+            stages.extend(self.up_first_stages(gpu, kernels, ctx, r, counts)?);
+            return Ok(stages);
+        }
         stages.extend(self.output_stages(gpu, kernels, ctx, r, counts)?);
         if crate::choice_expert::pair::enabled(variant, es, ctx.stage, self.skip_zero) {
             crate::choice_expert::pair::schedule(&mut stages, r, ctx.stage);
         }
+        Ok(stages)
+    }
+
+    /// As [`MoeSublayer::output_stages`] with the products the other way round. The sum of the
+    /// two products is the same number whichever of them is the addend.
+    fn up_first_stages(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        ctx: &TrunkCtx<'_>,
+        r: &MoeRegions,
+        counts: &mut CountSources,
+    ) -> Result<Vec<Stage>> {
+        let s = &self.shape;
+        let mut stages = prod_stages(
+            gpu,
+            kernels,
+            ctx,
+            &ProdSpec {
+                label: format!("{} up product", self.name),
+                matrix: self.mats.up,
+                x_base: r.latent_normed.0,
+                x_stride: r.latent_normed.1,
+                y_base: r.update.0,
+                y_stride: r.update.1,
+                epilogue: Epilogue::Store,
+                epi_pc: [0; 3],
+                epi_pc2: [0; 2],
+            },
+            counts,
+        )?;
+        stages.extend(prod_stages(
+            gpu,
+            kernels,
+            ctx,
+            &ProdSpec {
+                label: format!("{} shared w2 and write", self.name),
+                matrix: self.mats.shared_w2,
+                x_base: r.hidden.0,
+                x_stride: r.hidden.1,
+                y_base: r.shared.0,
+                y_stride: r.shared.1,
+                epilogue: Epilogue::WriteAdd {
+                    streams: s.streams,
+                    d: s.d,
+                    store_update: false,
+                },
+                epi_pc: [self.write_base, r.streams.0, r.streams.1],
+                epi_pc2: [r.update.0, r.update.1],
+            },
+            counts,
+        )?);
         Ok(stages)
     }
 

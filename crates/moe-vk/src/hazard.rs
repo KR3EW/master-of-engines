@@ -329,6 +329,44 @@ fn disjoint_products(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool
         .all(|w| apart(input.0, input.1, w[6], (ROWS - 1) * w[7] + w[1]))
 }
 
+/// Two products that store (or activate and store) their rows, with the ranges they read and
+/// write from their push constants: no range one writes meets a range of the other. For any
+/// inputs and strides; every range counts up to the largest number of rows of a pass.
+fn products_apart(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
+    const ROWS: u64 = crate::trunk::MAX_STAGE as u64;
+    // Input and output of a product, in words of its buffers.
+    let ranges = |k: &DispatchKey, name: &str| -> Option<[(u64, u64); 2]> {
+        let stores = name.starts_with("dense/")
+            || (name.starts_with("trunk-prod/")
+                && (name.contains("/store") || name.contains("/act-")));
+        let cols: u64 = name
+            .split('/')
+            .find_map(|p| p.strip_prefix('c').and_then(|n| n.parse().ok()))?;
+        let p = |i: usize| u64::from(k.2[i]);
+        // The rows of a segment start at word 8.
+        stores.then(|| {
+            [
+                (p(4), p(4) + (ROWS - 1) * p(5) + cols),
+                (p(6), p(6) + (ROWS - 1) * p(7) + p(8) + p(1)),
+            ]
+        })
+    };
+    let (Some([ia, oa]), Some([ib, ob])) = (ranges(a, names[0]), ranges(b, names[1])) else {
+        return false;
+    };
+    let apart = |x: (u64, u64), y: (u64, u64)| x.1 <= y.0 || y.1 <= x.0;
+    apart(oa, ob) && apart(oa, ib) && apart(ob, ia)
+}
+
+/// The activation of the shared expert and the norm of the routed sum in the draft block
+/// ([`crate::mtp`]): modes 3 and 4 of one kernel, each in regions of its own.
+fn draft_vectors_apart(a: &DispatchKey, b: &DispatchKey, name: &str) -> bool {
+    name.starts_with("mtp-vec/") && a.0 == b.0 && a.1 == b.1 && {
+        let modes = (a.2[1].min(b.2[1]), a.2[1].max(b.2[1]));
+        modes == (3, 4)
+    }
+}
+
 /// Scores of the key buffers and of the pending slots: own positions, and
 /// counters that every part only adds to atomically.
 fn score_parts(a: &DispatchKey, b: &DispatchKey, name: &str) -> bool {
@@ -494,8 +532,11 @@ impl Checker {
             (Some(a), Some(b)) if pieces(a, b) => Some(SameStage::Pieces),
             (Some(a), Some(b)) => same_stage(a, b, &name(a.0)).or_else(|| {
                 let names = [&*name(a.0), &*name(b.0)];
-                (disjoint_products(a, b, names) || crate::prefill::gdplag::apart(a, b, names))
-                    .then_some(SameStage::Disjoint)
+                (disjoint_products(a, b, names)
+                    || products_apart(a, b, names)
+                    || draft_vectors_apart(a, b, names[0])
+                    || crate::prefill::gdplag::apart(a, b, names))
+                .then_some(SameStage::Disjoint)
             }),
             _ => None,
         };
@@ -928,6 +969,39 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
             &key(1, 768, 512),
             [names[0], "trunk-prod/i5-e4m4/c3072/r2/x/strict/write/tile2"]
         ));
+    }
+
+    /// Products with inputs and strides of their own, as in the draft block.
+    #[test]
+    fn products_with_ranges_apart_are_excused() {
+        let names = [
+            "dense/i5-e4m4/c768/r1/strict",
+            "trunk-prod/i5-e4m4/c4096/r1/strict/store/tile2",
+        ];
+        let key = |x: (u32, u32), y: (u32, u32), rows: u32| -> DispatchKey {
+            let mut pc = [0u32; PC_WORDS];
+            pc[1] = rows;
+            (pc[4], pc[5], pc[6], pc[7]) = (x.0, x.1, y.0, y.1);
+            (PipelineId(rows), [BufferId(7); BINDINGS], pc)
+        };
+        // [0, 6144) -> [50_000, 74_576) and [6144, 38_912) -> [74_576, 99_152).
+        let up = key((0, 768), (50_000, 3072), 3072);
+        let w2 = |x, y| key((x, 4096), (y, 3072), 3072);
+        assert!(products_apart(&up, &w2(6144, 74_576), names));
+        // Into the output, the input, and out of the output of the other.
+        assert!(!products_apart(&up, &w2(6144, 74_575), names));
+        assert!(!products_apart(&up, &w2(6143, 0), names));
+        assert!(!products_apart(&up, &w2(49_000, 74_576), names));
+        // The epilogue that writes the streams has ranges this rule does not know.
+        let write = "trunk-prod/i5-e4m4/c4096/r1/strict/writeadd-s3/tile2";
+        assert!(!products_apart(&up, &w2(6144, 74_576), [names[0], write]));
+        let mode = |m: u32| {
+            let mut k = up;
+            k.2[1] = m;
+            k
+        };
+        assert!(draft_vectors_apart(&mode(4), &mode(3), "mtp-vec/x"));
+        assert!(!draft_vectors_apart(&mode(2), &mode(3), "mtp-vec/x"));
     }
 
     #[test]

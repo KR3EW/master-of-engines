@@ -262,6 +262,10 @@ impl VkBackend {
                             .ok_or_else(|| Error::Plan("empty draft".into()))?,
                     )?;
                 }
+                if kernels.fast.draft_chains {
+                    kernels.ordered_drafts +=
+                        u32::from(crate::decode_order::draft_beside_commits(&mut body));
+                }
                 stages.extend(body);
                 stages.push(Stage::Copy {
                     src: io,

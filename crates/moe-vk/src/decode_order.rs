@@ -91,6 +91,8 @@ enum Kind {
     W2,
     Mix,
     Up,
+    UpFirst,
+    W2Write,
     AttnPrep,
     Dense,
     AttnPost,
@@ -157,6 +159,8 @@ fn kind(s: &Stage) -> Kind {
         r if r.starts_with("shared w1 rows") => Kind::W1,
         r if r.starts_with("shared w2 rows") => Kind::W2,
         r if r.starts_with("up rows") => Kind::Up,
+        r if r.starts_with("up product rows") => Kind::UpFirst,
+        r if r.starts_with("shared w2 and write rows") => Kind::W2Write,
         r if r.starts_with("wo rows") => Kind::Wo,
         _ => Kind::Other,
     }
@@ -169,14 +173,14 @@ fn block_at(stages: &[Stage], start: usize) -> Option<Vec<(Kind, Range<usize>)>>
         let k = kind(s);
         match runs.last_mut() {
             Some((last, r)) if *last == k => r.end = i + 1,
-            Some((Kind::Up, _)) => break,
+            Some((Kind::Up | Kind::W2Write, _)) => break,
             _ => runs.push((k, i..i + 1)),
         }
         if k == Kind::Other || runs.len() > 40 {
             return None;
         }
     }
-    matches!(runs.last(), Some((Kind::Up, _))).then_some(runs)
+    matches!(runs.last(), Some((Kind::Up | Kind::W2Write, _))).then_some(runs)
 }
 
 const GDP_BLOCK: [Kind; 13] = [
@@ -193,6 +197,23 @@ const GDP_BLOCK: [Kind; 13] = [
     Kind::W2,
     Kind::Mix,
     Kind::Up,
+];
+/// The recurrent block whose last product is that of the shared expert
+/// ([`crate::moe_block::MoeSublayer::post_stages`] with `up_first`).
+const GDP_BLOCK_UP_FIRST: [Kind; 13] = [
+    Kind::PairedRead,
+    Kind::Joined,
+    Kind::Router,
+    Kind::State,
+    Kind::Output,
+    Kind::Read,
+    Kind::W1,
+    Kind::Clear,
+    Kind::Experts,
+    Kind::Stats,
+    Kind::Mix,
+    Kind::UpFirst,
+    Kind::W2Write,
 ];
 const ATTN_BLOCK: [Kind; 23] = [
     Kind::PairedRead,
@@ -220,6 +241,32 @@ const ATTN_BLOCK: [Kind; 23] = [
     Kind::Other, // Never reached: the write ends a block.
 ];
 
+/// The attention block with the same ending.
+const ATTN_BLOCK_UP_FIRST: [Kind; 22] = [
+    Kind::PairedRead,
+    Kind::Gate,
+    Kind::Down,
+    Kind::Router,
+    Kind::AttnPrep,
+    Kind::Dense,
+    Kind::AttnPost,
+    Kind::Clear,
+    Kind::Score,
+    Kind::Select,
+    Kind::Address,
+    Kind::Chunk,
+    Kind::Sum,
+    Kind::Wo,
+    Kind::Read,
+    Kind::W1,
+    Kind::Clear,
+    Kind::Experts,
+    Kind::Stats,
+    Kind::Mix,
+    Kind::UpFirst,
+    Kind::W2Write,
+];
+
 /// One phase: the part it is booked under, and its stages.
 type Phase = (&'static str, Vec<Range<usize>>);
 
@@ -228,6 +275,20 @@ fn one(part: &'static str, r: &Range<usize>) -> Phase {
 }
 
 fn gdp_phases(b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase>> {
+    if b.iter().map(|r| r.0).eq(GDP_BLOCK_UP_FIRST) {
+        let r = |i: usize| b[i].1.clone();
+        return Some(vec![
+            one("moe_other", &r(0)),
+            one("moe_other", &r(1)),
+            ("gdp", vec![r(2), r(3), r(7)]),
+            ("experts", vec![r(8), r(4)]),
+            ("moe_other", vec![r(5), r(9), r(10)]),
+            // The routed sum is there since the last phase, so its product shares one with
+            // the first product of the shared expert.
+            ("moe_other", vec![r(6), r(11)]),
+            one("moe_other", &r(12)),
+        ]);
+    }
     if !b.iter().map(|r| r.0).eq(GDP_BLOCK) {
         return None;
     }
@@ -265,14 +326,22 @@ fn gdp_phases(b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase>> {
 }
 
 fn attn_phases(stages: &[Stage], b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase>> {
-    if !b
-        .iter()
-        .map(|r| r.0)
-        .eq(ATTN_BLOCK[..ATTN_BLOCK.len() - 1].iter().copied())
+    let up_first = b.iter().map(|r| r.0).eq(ATTN_BLOCK_UP_FIRST);
+    if !up_first
+        && !b
+            .iter()
+            .map(|r| r.0)
+            .eq(ATTN_BLOCK[..ATTN_BLOCK.len() - 1].iter().copied())
     {
         return None;
     }
-    let r: Vec<Range<usize>> = b.iter().map(|r| r.1.clone()).collect();
+    let mut r: Vec<Range<usize>> = b.iter().map(|r| r.1.clone()).collect();
+    if up_first {
+        // Into the places of the other list: clear, experts, w1, stats, w2, mix, up, with the
+        // routed product as `w2` and the last product as `up`.
+        r[15..18].rotate_left(1);
+        r[19..21].rotate_right(1);
+    }
     let [
         read,
         gate,
@@ -334,6 +403,19 @@ fn attn_phases(stages: &[Stage], b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase
         one("attention", address),
         one("attention", chunk),
         one("attention", sum),
+    ]);
+    if up_first {
+        // As in a recurrent block: the experts beside the last product of the mixer, the
+        // routed product beside the first one of the shared expert.
+        out.extend([
+            ("experts", vec![experts.clone(), wo.clone()]),
+            ("moe_other", vec![ffn.clone(), stats.clone(), mix.clone()]),
+            ("moe_other", vec![w1.clone(), w2.clone()]),
+            one("moe_other", up),
+        ]);
+        return Some(out);
+    }
+    out.extend([
         one("attention", wo),
         one("moe_other", ffn),
         // The experts stay beside the shared expert: beside the attention
@@ -501,6 +583,116 @@ pub(crate) fn apply(
     done
 }
 
+/// The stages of one draft step with its two chains side by side.
+///
+/// The routed experts of the draft block read the block's input, like those of the trunk, but
+/// the step runs them behind the attention and the shared expert, one kernel after the other:
+///
+/// ```text
+/// chain A   attention .. output projection | sum | shared w1 | activation | shared w2
+/// chain B   gate, down | router, clear | experts .. | mix | latent norm | up
+/// ```
+///
+/// Gate, down and router go beside the first two phases of the attention, the rest of chain B
+/// beside the last phases of chain A, so that both end together before the final norm. Every
+/// chain keeps its own order and its barriers. `stages` is the block alone, without commits
+/// and without the head; a list that is not exactly the expected one stays as it is.
+pub(crate) fn draft(stages: &mut Vec<Stage>) -> bool {
+    match draft_phases(stages) {
+        Some((head, phases)) => {
+            let mut out: Vec<Stage> = stages[..head].to_vec();
+            for runs in phases {
+                let mut first = true;
+                for i in runs.into_iter().flatten() {
+                    let mut s = stages[i].clone();
+                    set_barrier(&mut s, first);
+                    first &= matches!(s, Stage::Fill { .. });
+                    out.push(s);
+                }
+            }
+            out.extend(stages.last().cloned());
+            *stages = out;
+            true
+        }
+        None => false,
+    }
+}
+
+/// [`draft`] for a block recorded behind the commits of the pass before it. They write the
+/// pages of the stores, which the block reads from its index scores on: its first kernel, over
+/// the token and the hidden state, needs no barrier behind them.
+pub(crate) fn draft_beside_commits(stages: &mut Vec<Stage>) -> bool {
+    let done = draft(stages);
+    if done && let Some(first) = stages.first_mut() {
+        set_barrier(first, false);
+    }
+    done
+}
+
+/// How many stages come before the phases, and the phases of [`draft`].
+#[allow(clippy::type_complexity)]
+fn draft_phases(stages: &[Stage]) -> Option<(usize, Vec<Vec<Range<usize>>>)> {
+    let at = |label: &str| {
+        let mut found =
+            (0..stages.len()).filter(|i| work_of(&stages[*i]).is_some_and(|w| w.label == label));
+        found.next().filter(|_| found.next().is_none())
+    };
+    let vec_at = |mode: u32| at(&format!("mtp-vec mode {mode}"));
+    let [v0, v1, v2, v3, v4, v5] = [
+        vec_at(0)?,
+        vec_at(1)?,
+        vec_at(2)?,
+        vec_at(3)?,
+        vec_at(4)?,
+        vec_at(5)?,
+    ];
+    let router = at("mtp router")?;
+    let dense = |i: usize| kind(&stages[i]) == Kind::Dense;
+    let fixed = v0 == 0
+        && v1 == 2
+        && v3 == v2 + 4
+        && router == v3 + 2
+        && v5 == v4 + 2
+        && v5 + 1 == stages.len()
+        && [1, v2 + 1, v2 + 2, v2 + 3, v3 + 1, v4 + 1]
+            .into_iter()
+            .all(dense);
+    if !fixed || v2 <= v1 + 1 || v4 <= router + 1 {
+        return None;
+    }
+    // Runs that start at a barrier.
+    let runs = |range: Range<usize>| {
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for i in range {
+            let w = work_of(&stages[i]);
+            // The pending slots count beside the pages: own scores, atomic counts.
+            let opens = w.is_some_and(|w| w.barrier_before && w.label != "idx-score pending");
+            match out.last_mut() {
+                Some(r) if !opens => r.end = i + 1,
+                _ => out.push(i..i + 1),
+            }
+        }
+        out
+    };
+    let mut a = runs(v1 + 1..v2);
+    a.extend([v2..v2 + 1, v2 + 3..v2 + 4, v3..v3 + 1, v3 + 1..v3 + 2]);
+    let first = (router + 1..v4).find(|i| !matches!(stages[*i], Stage::Fill { .. }))?;
+    let mut b = runs(first..v4);
+    b.extend([v4..v4 + 1, v4 + 1..v4 + 2]);
+    let from = a.len().checked_sub(b.len()).filter(|n| *n >= 2)?;
+    let mut phases: Vec<Vec<Range<usize>>> = a.into_iter().map(|r| vec![r]).collect();
+    // Within a phase the reader of the work buffer goes in front of a writer of another part of
+    // it: the kernels of chain B before those of chain A, but gate and down, and the mix, which
+    // only writes there, behind them.
+    phases[0].push(v2 + 1..v2 + 3);
+    phases[1].insert(0, router..first);
+    for (phase, run) in phases[from..].iter_mut().zip(b) {
+        let mix = work_of(&stages[run.start]).is_some_and(|w| w.label == "mtp experts mix");
+        phase.insert(if mix { phase.len() } else { 0 }, run);
+    }
+    Some((v1 + 1, phases))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +806,158 @@ mod tests {
             .collect();
         l.sort();
         l
+    }
+
+    /// A draft step as recorded: experts in one stage or in two.
+    fn draft_step(two: bool) -> Vec<Stage> {
+        let mut s: Vec<Stage> = [
+            ("mtp-vec mode 0", true),
+            ("dense/linear", true),
+            ("mtp-vec mode 1", true),
+            ("attn-prep", true),
+            ("trunk-prod/qkv", false),
+            ("dense/idx", false),
+            ("dense/query", true),
+            ("attn-post", true),
+        ]
+        .map(|(l, b)| work(l, b))
+        .into();
+        s.extend([fill(), fill()]);
+        let rest = [
+            "idx-score",
+            "idx-score pending",
+            "idx-hist",
+            "idx-hist",
+            "idx-count",
+            "idx-compact",
+            "attn-address",
+            "attn-chunk",
+            "attn-sum",
+            "dense/wo",
+            "mtp-vec mode 2",
+            "dense/gate",
+            "dense/down",
+            "dense/w1",
+            "mtp-vec mode 3",
+            "dense/w2",
+            "mtp router",
+        ];
+        s.extend(rest.map(|l| work(l, true)));
+        s.push(fill());
+        s.push(work("mtp experts up", true));
+        if two {
+            s.push(work("mtp experts down", true));
+        }
+        s.extend(
+            [
+                "mtp experts statistics",
+                "mtp experts mix",
+                "mtp-vec mode 4",
+                "dense/up",
+                "mtp-vec mode 5",
+            ]
+            .map(|l| work(l, true)),
+        );
+        s
+    }
+
+    #[test]
+    fn a_draft_step_runs_its_experts_beside_the_attention() {
+        for two in [false, true] {
+            let list = draft_step(two);
+            let mut s = list.clone();
+            assert!(draft(&mut s));
+            assert_eq!(labels(&s), labels(&list));
+            // Every phase of the experts found a place: what is left is the longer chain.
+            let from = barriers(&list);
+            assert_eq!(barriers(&s), from - if two { 10 } else { 9 });
+            // Each chain keeps its order, and a barrier between any two of its steps.
+            let phase = |l: &str| {
+                let at = s
+                    .iter()
+                    .position(|s| work_of(s).is_some_and(|w| w.label == l));
+                barriers(&s[..=at.unwrap()])
+            };
+            for chain in [
+                &["dense/gate", "mtp router", "mtp experts up"][..],
+                &["mtp experts up", "mtp experts mix", "mtp-vec mode 4"],
+                &["mtp-vec mode 4", "dense/up", "mtp-vec mode 5"],
+                &["mtp-vec mode 1", "attn-prep", "dense/query", "attn-post"],
+                &["idx-score", "idx-compact", "attn-chunk", "attn-sum"],
+                &["attn-sum", "dense/wo", "mtp-vec mode 2", "dense/w1"],
+                &["dense/w1", "mtp-vec mode 3", "dense/w2", "mtp-vec mode 5"],
+            ] {
+                assert!(
+                    chain.windows(2).all(|w| phase(w[0]) < phase(w[1])),
+                    "{chain:?}"
+                );
+            }
+            assert_eq!(phase("dense/gate"), phase("dense/down"));
+            // A second time, or with a stage missing, nothing changes.
+            for mut other in [s, list[1..].to_vec()] {
+                let before = other.len();
+                assert!(!draft(&mut other));
+                assert_eq!(other.len(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn the_routed_product_runs_beside_the_shared_expert() {
+        let l = "layers.8";
+        let mut s = gdp()[..5].to_vec();
+        s.extend([
+            work(&format!("{l} read"), true),
+            work(&format!("{l} shared w1 rows 0.."), true),
+            fill(),
+            work(&format!("{l} experts up"), true),
+            work(&format!("{l} experts statistics"), true),
+            work(&format!("{l} experts mix and norm"), true),
+            work(&format!("{l} up product rows 0.."), true),
+            work(&format!("{l} shared w2 and write rows 0.."), true),
+        ]);
+        let list = s.clone();
+        let done = apply(DecodeOrder::from_name("wide"), &mut s, &mut Vec::new());
+        assert_eq!(done, (1, 0, 0));
+        assert_eq!(labels(&s), labels(&list));
+        // One phase less than the order with the routed product at the end.
+        assert_eq!(barriers(&s), 7);
+        // The attention block ends the same way.
+        let mut a = attention();
+        a.truncate(a.len() - tail(l).len());
+        let end = list[5..].iter().cloned().map(|mut s| {
+            if let Stage::Work(w) = &mut s {
+                w.label = w.label.replace("layers.8", "layers.6");
+            }
+            s
+        });
+        a.extend(end);
+        let list = a.clone();
+        let done = apply(DecodeOrder::from_name("wide"), &mut a, &mut Vec::new());
+        assert_eq!(done, (0, 1, 0));
+        assert_eq!(labels(&a), labels(&list));
+        assert_eq!(barriers(&a), 16);
+        let last: Vec<&str> = a[a.len() - 8..]
+            .iter()
+            .map(|s| work_of(s).unwrap().label.trim_start_matches("layers.6 "))
+            .collect();
+        assert_eq!(
+            last,
+            [
+                "layers.5 wo rows 0..",
+                "read",
+                "experts statistics",
+                "experts mix and norm",
+                "shared w1 rows 0..",
+                "up product rows 0..",
+                "shared w2 and write rows 0..",
+            ]
+            .iter()
+            .fold(vec!["experts up"], |mut v, x| {
+                v.push(x);
+                v
+            })
+        );
     }
 
     #[test]

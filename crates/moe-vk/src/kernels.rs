@@ -26,6 +26,10 @@ pub struct Kernels {
     /// Leave out the copy of every sublayer output, which only a trace reads
     /// (set per recorded pass).
     pub skip_update: bool,
+    /// Draft steps recorded in the order of [`crate::decode_order::draft`].
+    pub ordered_drafts: u32,
+    /// Blocks recorded with the routed product first (`moe_up` of a tuning).
+    pub up_first_blocks: u32,
     ids: HashMap<KernelKey, PipelineId>,
     /// Pipelines by what their source is made from ([`Kernels::made`]).
     made: HashMap<String, PipelineId>,
@@ -39,6 +43,8 @@ impl Kernels {
             plain_trunk: false,
             fast: crate::variant8::FastChoice::default(),
             skip_update: false,
+            ordered_drafts: 0,
+            up_first_blocks: 0,
             ids: HashMap::new(),
             made: HashMap::new(),
         }
