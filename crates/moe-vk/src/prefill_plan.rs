@@ -138,6 +138,11 @@ fn cut_piece(piece: &Piece, rows: u32, budget: f64, dispatch_s: f64) -> Result<V
             Ok(out)
         }
         (Stage::Work(w), Cut::Rows) => {
+            // The rows of the piece: fewer than those of the chunk for a part of it.
+            let rows = match w.pc[11] {
+                0 => rows,
+                n => n.min(rows),
+            };
             if rows == 0 {
                 return Ok(Vec::new());
             }

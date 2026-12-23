@@ -171,6 +171,12 @@ pub struct Args {
     /// half of that. 0: one submission of the prompt, then one pass.
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=2000))]
     read_pause_ms: Option<u32>,
+    /// Read up to this many prompts together that wait at the same time and have at most 1,024
+    /// tokens left to read (default 1: one after the other). They get their first tokens
+    /// together: a little later than the first of them alone, much earlier than the last. The
+    /// tokens are the same. When nothing runs, a request waits 4 ms for others.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
+    join_prompts: Option<u32>,
     /// What a request with `service_tier: "flex"` means: `off` (default): nothing, the field is
     /// ignored. `auto`: nobody waits for its answer, for example the summary a client prepares
     /// while its user goes on; it runs beside the others and gives way to them. The answers
@@ -243,6 +249,7 @@ impl Args {
             || self.pass_users.is_some()
             || self.draft_users.is_some()
             || self.read_pause_ms.is_some()
+            || self.join_prompts.is_some()
             || self.long_answer_after.is_some()
     }
 }
@@ -278,6 +285,8 @@ fn share_passes(
     config.max_active = users;
     config.max_held = crate::profile::HELD;
     config.serial_prompts = true;
+    config.join_prompts = args.join_prompts.unwrap_or(1).min(users as u32) as usize;
+    config.join_wait = std::time::Duration::from_millis(4);
     config.long_answer_after =
         std::time::Duration::from_secs(args.long_answer_after.unwrap_or(0).into());
     config.conversations_per_pass = args.pass_users.unwrap_or(4) as usize;
@@ -388,8 +397,8 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.max_concurrent = users;
     } else if args.shares_passes() {
         return Err(
-            "--pass-rule, --pass-users, --draft-users and --read-pause-ms need --users or \
-             --device-profile"
+            "--pass-rule, --pass-users, --draft-users, --read-pause-ms and --join-prompts need \
+             --users or --device-profile"
                 .into(),
         );
     }
@@ -543,6 +552,21 @@ mod tests {
             let e = check(&["--grow-context", "--users", users]).unwrap_err();
             assert!(e.contains("one user") && e.contains(users), "{e}");
         }
+    }
+
+    /// Reading together is off unless asked for, and never for more prompts than users.
+    #[test]
+    fn prompts_are_read_together_when_asked_for() {
+        let joined = |more: &[&str], users| {
+            let args = Line::try_parse_from([&["serve", "--model", "m"], more].concat());
+            let mut config = moe_engine::EngineConfig::default();
+            share_passes(&mut config, &args.map_err(|e| e.to_string())?.args, users)?;
+            Ok::<_, String>(config.join_prompts)
+        };
+        assert_eq!(joined(&[], 8), Ok(1));
+        assert_eq!(joined(&["--join-prompts", "8"], 8), Ok(8));
+        assert_eq!(joined(&["--join-prompts", "8"], 2), Ok(2));
+        assert!(joined(&["--join-prompts", "9"], 8).is_err());
     }
 
     #[test]

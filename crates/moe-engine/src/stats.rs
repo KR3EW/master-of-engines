@@ -171,6 +171,10 @@ pub struct EngineStats {
     pub prefill_interleaved_passes: u64,
     /// Prefills ended before their prompt was in (the request was cancelled or failed).
     pub prefill_aborts: u64,
+    /// Times several prompts were read together ([`crate::EngineConfig::join_prompts`]).
+    pub joint_reads: u64,
+    /// Prompts read that way.
+    pub joint_prompts: u64,
     /// Times the prompt of a request in the background was broken off for another request.
     pub background_stops: u64,
     /// Prefills running right now.
@@ -276,6 +280,8 @@ impl EngineStats {
             },
             "interleaved_write_passes": self.prefill_interleaved_passes,
             "aborted": self.prefill_aborts,
+            "read_together": self.joint_prompts,
+            "times_together": self.joint_reads,
             "background_stops": self.background_stops,
             "running": self.prefills_running,
         });

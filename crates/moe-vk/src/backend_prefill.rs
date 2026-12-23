@@ -86,7 +86,7 @@ impl PrefillDone {
 impl VkBackend {
     /// Refuses operations on a conversation a stepwise prefill is reading.
     pub(super) fn check_idle(&self, c: ConversationId) -> Result<()> {
-        if self.prefill_busy == Some(c) {
+        if self.prefill_busy.contains(&c) {
             Err(Error::Range(format!(
                 "conversation {c} is being read by the prefill path"
             )))
@@ -95,10 +95,15 @@ impl VkBackend {
         }
     }
 
+    /// Whether the prefill path is reading, one prompt or several.
+    pub(super) fn reads_prompt(&self) -> bool {
+        self.stepping.is_some() || self.shared_chunk.is_some()
+    }
+
     /// Whether the prefill path can serve a pass with these options.
     pub(super) fn prefill_usable(&self, options: &PassOptions) -> bool {
         self.opts.prefill_threshold > 0
-            && self.prefill_busy.is_none()
+            && self.prefill_busy.is_empty()
             && self.trace.is_none()
             && self.opts.store_precision == StorePrecision::F32
             && (!options.mtp_context || self.mtp_fillable())
@@ -106,7 +111,7 @@ impl VkBackend {
 
     /// Whether the prefill path can fill the MTP block's rows (its
     /// attention has the trunk's shape).
-    fn mtp_fillable(&self) -> bool {
+    pub(super) fn mtp_fillable(&self) -> bool {
         let desc = &self.model.desc;
         match (&self.model.mtp, &desc.mtp, &self.mtp) {
             (Some(_), Some(md), Some(_)) => {
@@ -152,7 +157,7 @@ impl VkBackend {
     }
 
     pub(super) fn ensure_prefill(&mut self) -> Result<()> {
-        if self.stepping.is_some() {
+        if self.reads_prompt() {
             return Err(Error::Range(
                 "the prefill path is reading a prompt step by step".into(),
             ));
@@ -299,8 +304,12 @@ impl VkBackend {
 
     /// Adds what a prefill did to the counters of the call.
     fn count_prefill(counters: &mut PassCounters, run: &PromptRun) {
-        counters.prefill_rows += run.len() as u32;
-        for r in &run.reports {
+        Self::count_chunks(counters, run.len() as u32, &run.reports);
+    }
+
+    pub(super) fn count_chunks(counters: &mut PassCounters, rows: u32, reports: &[ChunkReport]) {
+        counters.prefill_rows += rows;
+        for r in reports {
             counters.prefill_chunks += 1;
             counters.prefill_submissions += r.run.submissions;
             counters.submissions += r.run.submissions;
@@ -677,7 +686,7 @@ impl VkBackend {
         self.flush_commits()?;
         self.reclaim();
         self.check_idle(conversation)?;
-        if self.stepping.is_some() {
+        if self.reads_prompt() {
             return Err(Error::Range(
                 "another prompt is being read by the prefill path".into(),
             ));
@@ -740,7 +749,7 @@ impl VkBackend {
             mtp_before,
         );
         let chunk_rows = (chunk as usize).clamp(1, pf.options().max_rows as usize);
-        self.prefill_busy = Some(conversation);
+        self.prefill_busy = vec![conversation];
         self.stepping = Some(Box::new(Stepping {
             pf,
             run,
@@ -934,7 +943,7 @@ impl VkBackend {
             ..
         } = *st;
         self.prefill = Some(pf);
-        self.prefill_busy = None;
+        self.prefill_busy.clear();
         let conversation = request.conversation;
         let d = self.model.desc.dim;
         let cv = self
@@ -1155,7 +1164,7 @@ impl VkBackend {
         let conversation = request.conversation;
         pf.drop_chunk(&mut self.gpu, &mut run);
         self.prefill = Some(pf);
-        self.prefill_busy = None;
+        self.prefill_busy.clear();
         // Snapshot slots no checkpoint owns yet.
         for (_, slot) in &snapshots[handed..] {
             self.pool.release(*slot);
@@ -1426,7 +1435,7 @@ impl VkBackend {
 /// Appends one JSON line for a finished chunk to the trace file, if there is one: rows, base,
 /// the estimated and measured seconds of every submission, the calibration factor and the
 /// rates before and after. A failing write turns the trace off (it never stops a prefill).
-fn trace_chunk(
+pub(super) fn trace_chunk(
     trace: &mut Option<std::fs::File>,
     report: &ChunkReport,
     before: crate::prefill::ops::PfCost,

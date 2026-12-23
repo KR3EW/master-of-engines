@@ -525,6 +525,35 @@ pub trait Backend {
         crate::prefill::prefill_step_default(self, task)
     }
 
+    /// Begins reading several prompts, each into a conversation of its own, in one go: a
+    /// backend whose cost per chunk is dominated by reading weights reads them once for all.
+    /// The bits are those of reading each alone. `None`: it cannot or would not gain, nothing
+    /// has begun and the caller reads one after the other. Then [`Backend::prefill_step_joint`]
+    /// until all are done. None of them can be aborted alone: [`Backend::prefill_abort`] of one
+    /// ends the reading of all, each at its start.
+    ///
+    /// # Errors
+    /// As [`Backend::prefill_begin`]; nothing has begun then.
+    fn prefill_begin_joint(
+        &mut self,
+        requests: &[PrefillRequest],
+    ) -> Result<Option<Vec<PrefillTask>>, Self::Error> {
+        let _ = requests;
+        Ok(None)
+    }
+
+    /// The next step of prompts begun together, with what it did for each, in their order.
+    /// Every step takes all of them that are not finished.
+    ///
+    /// # Errors
+    /// As [`Backend::prefill_step`]; all of them are as before they began then.
+    fn prefill_step_joint(
+        &mut self,
+        tasks: &mut [PrefillTask],
+    ) -> Result<Vec<PrefillStep<Self::Checkpoint>>, Self::Error> {
+        tasks.iter_mut().map(|t| self.prefill_step(t)).collect()
+    }
+
     /// Ends a prefill before it is done (or releases one that is). The conversation keeps the
     /// state of the last checkpoint length of the request the prefill reached (the default
     /// implementation: the end of its last step), or of its start; returns that committed

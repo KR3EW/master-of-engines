@@ -87,6 +87,8 @@ mod draft_chain;
 mod image;
 #[path = "backend_prefill.rs"]
 mod prefill_glue;
+#[path = "backend_joint.rs"]
+mod prefill_joint;
 pub use prefill_glue::{BackendHook, PrefillDone};
 
 /// Most tokens of a draft short list (the capacity of the MTP head's list).
@@ -858,13 +860,15 @@ pub struct VkBackend {
     /// Growing conversation memory ([`VkOptions::grow`]).
     memory: Option<memory::Memory>,
     resident: Option<crate::prefill::f16::resident::Cache>,
-    /// The conversation a stepwise prefill is reading (see
-    /// [`VkBackend::prefill_conversation`]); nothing else may touch it.
-    prefill_busy: Option<ConversationId>,
+    /// The conversations a stepwise prefill is reading (see
+    /// [`VkBackend::prefill_conversation`]); nothing else may touch them.
+    prefill_busy: Vec<ConversationId>,
     /// Where every finished prefill chunk is described ([`VkOptions::prefill_trace`]).
     prefill_trace: Option<std::fs::File>,
     /// The stepwise prefill in progress ([`Backend::prefill_step`]).
     stepping: Option<Box<prefill_glue::Stepping>>,
+    /// Several prompts being read in one chunk ([`Backend::prefill_step_joint`]).
+    shared_chunk: Option<Box<prefill_joint::Joint>>,
     /// Draft short lists by conversation ([`Backend::set_draft_shortlist`]).
     draft_lists: HashMap<ConversationId, Vec<TokenId>>,
     chain_steps: u64,
@@ -1401,9 +1405,10 @@ impl VkBackend {
             last: PassCounters::default(),
             prefill,
             memory: None,
-            prefill_busy: None,
+            prefill_busy: Vec::new(),
             prefill_trace,
             stepping: None,
+            shared_chunk: None,
             draft_lists: HashMap::new(),
             chain_steps: 0,
             tuning,
@@ -4834,7 +4839,7 @@ impl Backend for VkBackend {
         let before = if self.opts.reuse { base as usize } else { 0 };
         let native = self.prefill_usable(&request.options)
             && self.prefill_blocked.is_none()
-            && self.stepping.is_none()
+            && !self.reads_prompt()
             && before + request.tokens.len() >= self.opts.prefill_threshold as usize
             && base + request.tokens.len() as u64 <= u64::from(self.opts.max_context);
         if native {
@@ -4854,9 +4859,33 @@ impl Backend for VkBackend {
         moe_core::prefill::prefill_step_default(self, task)
     }
 
+    /// Prompts that fit one chunk together ([`VkBackend::begin_joint`]).
+    fn prefill_begin_joint(
+        &mut self,
+        requests: &[PrefillRequest],
+    ) -> Result<Option<Vec<PrefillTask>>> {
+        let _prompt = crate::audit::Prompt::enter();
+        self.begin_joint(requests)
+    }
+
+    fn prefill_step_joint(
+        &mut self,
+        tasks: &mut [PrefillTask],
+    ) -> Result<Vec<PrefillStep<VkCheckpoint>>> {
+        let _prompt = crate::audit::Prompt::enter();
+        self.step_joint(tasks)
+    }
+
     /// Keeps the state of the last checkpoint the prefill handed out.
     fn prefill_abort(&mut self, task: PrefillTask) -> Result<Position> {
         let _prompt = crate::audit::Prompt::enter();
+        if self
+            .shared_chunk
+            .as_ref()
+            .is_some_and(|j| j.reads(task.conversation()))
+        {
+            self.abort_joint()?;
+        }
         let running = self
             .stepping
             .as_ref()
@@ -4925,7 +4954,7 @@ impl Backend for VkBackend {
     fn takes_chain(&mut self, rows: usize) -> Result<bool> {
         let open = self.keeps_states(rows)
             && self.stepping.is_none()
-            && self.prefill_busy.is_none()
+            && self.prefill_busy.is_empty()
             && self.prefill_blocked.is_none()
             && (self.memory.is_none() || self.prefill.is_some());
         Ok(open && self.have_room(rows as u64)?)

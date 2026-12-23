@@ -332,6 +332,15 @@ tokens); then each of them gets a token. A longer pause shortens the wait for th
 token and makes the gaps of the writing users longer. 0 writes a pass after every
 submission of a prompt.
 
+`--join-prompts N` (2 to 8, default 1: off) reads up to N prompts together that wait at the
+same time. A chunk reads nearly all experts however few rows it has, so short prompts share
+that work. Prompts with at most 1,024 tokens left to read take part, up to 4,096 tokens in all,
+and only if they have at most 512 tokens in common that nobody holds yet: a longer common
+beginning is read once, by the first, and the others go on from there. All of them get their
+first tokens together, later than the first of them would alone and much earlier than the last.
+When nothing runs, a request waits 4 ms for others. A request that is stopped while its prompt
+is read with others ends when they are read. The answers are the same.
+
 Startup rehearses rows of different conversations that share no page: every count of rows up
 to eight, twice isolated and once at half the budget.
 

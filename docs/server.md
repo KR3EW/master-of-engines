@@ -571,7 +571,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   `byte_evictions` (dropped to stay within `max_held_bytes`);
 - `prefill`: `chunk` (rows per chunk), `steps`, `submissions`, `longest_step_s`, `tokens_per_s`
   (prompt tokens per second of reading), `interleaved_write_passes` (writing passes that ran while
-  a prompt was read), `aborted`, `running`;
+  a prompt was read), `aborted`, `running`, `read_together` (prompts that shared a chunk with
+  others, `--join-prompts`) and `times_together`;
 - `first_token`: time from a request's arrival to its first token (`requests`, `mean_s`, `max_s`,
   `last_s`);
 - times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).

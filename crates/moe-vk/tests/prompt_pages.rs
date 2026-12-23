@@ -48,11 +48,10 @@ fn write(vk: &mut VkBackend, c: u64, token: u32) {
     vk.commit(&[0]).unwrap();
 }
 
-#[test]
-fn a_chunk_reads_no_page_that_another_conversation_can_get() {
+fn open() -> Option<VkBackend> {
     let Some(dir) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
         eprintln!("SKIP: MOE_TINY_MODEL_DIR is not set");
-        return;
+        return None;
     };
     moe_vk::null_driver::enable(WALK_DEVICES[0]);
     let mut options = VkOptions {
@@ -63,7 +62,14 @@ fn a_chunk_reads_no_page_that_another_conversation_can_get() {
         ..VkOptions::default()
     };
     options.device.cache_walk = Some(WalkDevice::from_name(WALK_DEVICES[0].name).unwrap());
-    let mut vk = VkBackend::open(std::path::Path::new(&dir), options).unwrap();
+    Some(VkBackend::open(std::path::Path::new(&dir), options).unwrap())
+}
+
+#[test]
+fn a_chunk_reads_no_page_that_another_conversation_can_get() {
+    let Some(mut vk) = open() else {
+        return;
+    };
     for closed in [true, false] {
         // A held conversation, and somebody who writes and fills a page with the next token.
         vk.open(1).unwrap();
@@ -94,5 +100,74 @@ fn a_chunk_reads_no_page_that_another_conversation_can_get() {
         for c in [1, 2, 3] {
             let _ = vk.close(c);
         }
+    }
+}
+
+/// Several prompts in one chunk: all of them end together, giving up leaves every conversation
+/// as it was, nobody else may touch them meanwhile, and no state slot is lost.
+#[test]
+fn prompts_that_share_a_chunk_end_or_go_back_together() {
+    let Some(mut vk) = open() else {
+        return;
+    };
+    vk.open(1).unwrap();
+    read(&mut vk, 1, text(1, 300));
+    vk.fork(1, 2, None).unwrap();
+    for c in [3, 4, 5] {
+        vk.open(c).unwrap();
+    }
+    read(&mut vk, 5, text(5, 60));
+    let ask = |c: u64, n: u32| PrefillRequest {
+        checkpoints_at: vec![if c == 2 { 304 } else { 32 }],
+        ..request(c, text(10 + c as u32, n))
+    };
+    let requests = [ask(2, 40), ask(3, 270), ask(4, 33)];
+    // Enough rounds to use up every slot if one got lost.
+    for round in 0..60 {
+        let mut tasks = vk
+            .prefill_begin_joint(&requests)
+            .unwrap()
+            .expect("one chunk");
+        assert!(
+            vk.prefill_begin_joint(&requests).unwrap().is_none(),
+            "one at a time"
+        );
+        // Recording is a step of its own.
+        assert!(!vk.prefill_step_joint(&mut tasks).unwrap()[0].done);
+        assert!(vk.close(3).is_err() && vk.fork(2, 9, None).is_err());
+        write(&mut vk, 5, 5000);
+        if round % 2 == 0 {
+            // One gives up: all go back.
+            let lens = tasks.into_iter().map(|t| vk.prefill_abort(t).unwrap());
+            assert_eq!(lens.collect::<Vec<_>>(), [300, 0, 0]);
+            continue;
+        }
+        let steps = loop {
+            let steps = vk.prefill_step_joint(&mut tasks).unwrap();
+            if steps[0].done {
+                break steps;
+            }
+        };
+        let committed: Vec<_> = steps
+            .iter()
+            .map(|s| (s.committed, s.checkpoints.len()))
+            .collect();
+        assert_eq!(committed, [(340, 1), (270, 1), (33, 1)]);
+        assert!(tasks.iter().all(|t| t.is_finished()));
+        drop(steps);
+        for c in [2, 3, 4] {
+            vk.close(c).unwrap();
+        }
+        vk.fork(1, 2, None).unwrap();
+        vk.open(3).unwrap();
+        vk.open(4).unwrap();
+    }
+    // Not for one alone, a long one, or the same conversation twice.
+    for refused in [
+        vec![ask(3, 200)],
+        vec![ask(3, 200), ask(4, 1025)],
+        vec![ask(3, 50), ask(3, 50)],
+    ] {
+        assert!(vk.prefill_begin_joint(&refused).unwrap().is_none());
     }
 }

@@ -549,7 +549,7 @@ impl VkBackend {
     /// Gives the buffers for reading prompts back if nothing is being read.
     /// `true`: there were some. Never touches a conversation.
     pub(super) fn spare_prefill(&mut self) -> Result<bool> {
-        if self.stepping.is_some() || self.pending.is_some() || self.memory.is_none() {
+        if self.reads_prompt() || self.pending.is_some() || self.memory.is_none() {
             return Ok(false);
         }
         let held = self.prefill.is_some() || self.resident.is_some();
@@ -591,7 +591,7 @@ impl VkBackend {
     /// ([`VkBackend::restore_prefill`]). Does nothing while a pass or a
     /// prompt is under way.
     pub fn release_prefill(&mut self) -> Result<()> {
-        if self.pending.is_some() || self.stepping.is_some() || self.memory.is_none() {
+        if self.pending.is_some() || self.reads_prompt() || self.memory.is_none() {
             return Ok(());
         }
         self.flush_commits()?;
@@ -697,7 +697,7 @@ impl VkBackend {
     /// Gives segments back until at most `keep` free pages plus less than a
     /// segment are left, moving pages down where the end is in use.
     pub fn give_back(&mut self, keep: usize) -> Result<()> {
-        if self.pending.is_some() || self.stepping.is_some() {
+        if self.pending.is_some() || self.reads_prompt() {
             return Ok(());
         }
         self.flush_commits()?;

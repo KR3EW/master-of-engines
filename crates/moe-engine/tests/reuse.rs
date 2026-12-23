@@ -95,6 +95,9 @@ struct Rounding {
     room: u64,
     /// Conversations that are being filled, and the tokens they will have.
     filling: HashMap<u64, usize>,
+    /// Prompts read together: their conversations, and the steps left. Their pages are being
+    /// written, so nobody else may touch them.
+    together: (Vec<u64>, usize),
 }
 
 impl Rounding {
@@ -110,7 +113,14 @@ impl Rounding {
             last: None,
             room: u64::MAX,
             filling: HashMap::new(),
+            together: (Vec::new(), 0),
         }
+    }
+    fn untouched(&self, c: u64) {
+        assert!(
+            !self.together.0.contains(&c),
+            "{c} is being read with others"
+        );
     }
     fn conv(&self, c: u64) -> Result<&Conv, ToyError> {
         self.convs.get(&c).ok_or(ToyError::UnknownConversation(c))
@@ -139,6 +149,7 @@ impl Backend for Rounding {
     }
     fn close(&mut self, c: u64) -> Result<(), ToyError> {
         self.filling.remove(&c);
+        self.untouched(c);
         self.convs
             .remove(&c)
             .map(|_| ())
@@ -154,6 +165,7 @@ impl Backend for Rounding {
         let mut convs: HashMap<u64, Conv> = HashMap::new();
         for r in rows {
             let c = r.row.conversation;
+            self.untouched(c);
             if let std::collections::hash_map::Entry::Vacant(e) = convs.entry(c) {
                 e.insert(self.conv(c)?.clone());
             }
@@ -182,10 +194,12 @@ impl Backend for Rounding {
         Ok(())
     }
     fn checkpoint(&mut self, c: u64) -> Result<Point, ToyError> {
+        self.untouched(c);
         let len = self.conv(c)?.tokens.len();
         Ok(self.point(len))
     }
     fn rollback(&mut self, c: u64, p: &Point) -> Result<(), ToyError> {
+        self.untouched(c);
         let conv = self.convs.get_mut(&c).unwrap();
         assert!(p.0 <= conv.tokens.len());
         conv.tokens.truncate(p.0);
@@ -256,7 +270,63 @@ impl Backend for Rounding {
             ..PrefillStep::empty(if done { read } else { base as u64 }, read, done)
         })
     }
+    fn prefill_begin_joint(
+        &mut self,
+        requests: &[PrefillRequest],
+    ) -> Result<Option<Vec<PrefillTask>>, ToyError> {
+        assert!(
+            self.read.is_none() && self.together.0.is_empty(),
+            "one chunk at a time"
+        );
+        let mut tasks = Vec::new();
+        for r in requests {
+            let base = self.conv(r.conversation)?.tokens.len();
+            r.check(base as u64).map_err(ToyError::Rows)?;
+            if base + r.tokens.len() < MIN || r.tokens.len() > r.chunk {
+                return Ok(None);
+            }
+            tasks.push(PrefillTask::native(r.clone(), base as u64, r.chunk));
+        }
+        self.together = (requests.iter().map(|r| r.conversation).collect(), 4);
+        Ok(Some(tasks))
+    }
+    fn prefill_step_joint(
+        &mut self,
+        tasks: &mut [PrefillTask],
+    ) -> Result<Vec<PrefillStep<Point>>, ToyError> {
+        let members: Vec<u64> = tasks.iter().map(PrefillTask::conversation).collect();
+        assert_eq!(members, self.together.0);
+        if self.counters.slow.load(Relaxed) > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.together.1 -= 1;
+        if self.together.1 > 0 {
+            let open = |t: &PrefillTask| PrefillStep::empty(t.base(), t.base(), false);
+            return Ok(tasks.iter().map(open).collect());
+        }
+        self.together.0.clear();
+        let mut steps = Vec::new();
+        for task in tasks {
+            let r = task.request().clone();
+            let conv = self.convs.get_mut(&r.conversation).unwrap();
+            conv.read(&r.tokens);
+            let end = conv.tokens.len() as u64;
+            self.counters
+                .prompt_rows
+                .fetch_add(r.tokens.len() as u64, Relaxed);
+            let point = |&at: &u64| (at, self.point(at as usize));
+            steps.push(PrefillStep {
+                checkpoints: r.checkpoints_at.iter().map(point).collect(),
+                ..PrefillStep::empty(end, end, true)
+            });
+            task.set_finished();
+        }
+        Ok(steps)
+    }
     fn prefill_abort(&mut self, task: PrefillTask) -> Result<u64, ToyError> {
+        if self.together.0.contains(&task.conversation()) {
+            self.together.0.clear();
+        }
         // What was read up to the last checkpoint stays, as on the device.
         let c = task.conversation();
         let running = self.read.take().is_some();
@@ -267,6 +337,7 @@ impl Backend for Rounding {
         Ok(self.committed_len(c).unwrap_or(0))
     }
     fn fork(&mut self, from: u64, to: u64, at: Option<&Point>) -> Result<(), ToyError> {
+        self.untouched(from);
         let copy = self.conv(from)?.clone();
         self.insert(to, copy);
         at.map_or(Ok(()), |p| self.rollback(to, p))
@@ -1082,6 +1153,7 @@ fn busy_users_stay_exact() {
     moe_engine::enable_audit();
     let runs = std::env::var("RUNS").map_or(3, |v| v.parse().unwrap());
     let mut copied = 0;
+    let mut together = 0;
     for run in 0..runs {
         let users = [8usize, 3, 4, 2, 5][run as usize % 5];
         let held = 1 + run as usize % 3;
@@ -1103,6 +1175,8 @@ fn busy_users_stay_exact() {
                 max_rows_per_pass: 8,
                 max_draft_rows: Some([4, 8][run as usize % 2]),
                 serial_prompts: true,
+                join_prompts: [8, 1, 8, 3][run as usize % 4],
+                join_wait: std::time::Duration::from_micros(500),
                 conversations_per_pass: [4, 8][run as usize / 2 % 2],
                 draft_conversations: 4,
                 pass_rule: if run % 3 == 0 {
@@ -1192,10 +1266,111 @@ fn busy_users_stay_exact() {
         let stats = engine.stats();
         assert_eq!((stats.fork_errors, stats.failed), (0, 0));
         copied += stats.copied.accepted;
+        together += stats.joint_prompts;
         drop(engine);
         assert_eq!(counters.live.load(Relaxed), 0, "checkpoints left over");
     }
     assert!(copied > 100, "{copied} copied rows");
+    assert!(together > 20, "{together} prompts read together");
+}
+
+/// The request [`cold`] answers.
+fn plain(prompt: &[u32]) -> Request {
+    Request {
+        seed: Some(5),
+        sampler: SamplerParams::greedy(),
+        ..Request::new(prompt.to_vec(), 24)
+    }
+}
+
+fn joining(users: usize, counters: &Arc<Counters>) -> Engine {
+    Engine::start(
+        Rounding::new(counters.clone(), 2 * users, EACH * 2 * users),
+        EngineConfig {
+            draft: Policy::FixedDepth(1),
+            mtp: false,
+            prefill_chunk: 10_240,
+            context_length: 49_152,
+            max_active: users,
+            max_held: users,
+            serial_prompts: true,
+            join_prompts: 8,
+            join_wait: std::time::Duration::from_millis(200),
+            exact_reuse: Some(exact()),
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+/// Prompts that wait at the same time are read in one go, each with the tokens it gets alone.
+/// A long one does not join, and a long common beginning is read once, by the first.
+#[test]
+fn short_prompts_are_read_together() {
+    let counters = Arc::new(Counters::default());
+    let engine = joining(8, &counters);
+    let ask = |prompts: &[Vec<u32>]| {
+        let running: Vec<_> = prompts
+            .iter()
+            .map(|p| engine.generate(plain(p)).unwrap())
+            .collect();
+        for (p, r) in prompts.iter().zip(running) {
+            assert_eq!(r.collect().unwrap().0, cold(p), "{} tokens", p.len());
+        }
+        let s = engine.stats();
+        (
+            s.joint_reads,
+            s.joint_prompts,
+            counters.prompt_rows.load(Relaxed),
+        )
+    };
+    let short: Vec<_> = (0..8)
+        .map(|u| text(900 + u, 200 + 37 * u as usize))
+        .collect();
+    let rows: usize = short.iter().map(|p| p.len() - 1).sum();
+    assert_eq!(ask(&short), (1, 8, rows as u64));
+    // The second waits for the first, and the others follow together.
+    let system = text(920, 3000);
+    let chats: Vec<_> = (0..8).map(|u| chat(&system, 930 + u, 60)).collect();
+    let (reads, prompts, after) = ask(&chats);
+    assert_eq!((reads, prompts), (2, 15));
+    assert!(after - (rows as u64) < 3000 + 8 * 80, "{after} rows");
+    // Too long to join: read alone, one after the other.
+    let long: Vec<_> = (0..3).map(|u| text(940 + u, 1500)).collect();
+    assert_eq!(ask(&long).0, 2);
+}
+
+/// Who gives up while the prompts are read together leaves when they are read; the others get
+/// their answers, and an engine that stops in between leaves nothing behind.
+#[test]
+fn a_prompt_read_with_others_can_be_given_up() {
+    let counters = Arc::new(Counters::default());
+    counters.slow.store(1, Relaxed);
+    for leaving in 0..4 {
+        let engine = joining(4, &counters);
+        let prompts: Vec<_> = (0..4).map(|u| text(960 + u, 300)).collect();
+        let mut running: Vec<_> = prompts
+            .iter()
+            .map(|p| Some(engine.generate(plain(p)).unwrap()))
+            .collect();
+        while engine.stats().joint_reads == 0 {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        running[leaving] = None;
+        if leaving == 3 {
+            drop(engine);
+            continue;
+        }
+        for (p, r) in prompts.iter().zip(running) {
+            if let Some(r) = r {
+                assert_eq!(r.collect().unwrap().0, cold(p));
+            }
+        }
+        // The one that left can ask again.
+        let again = engine.generate(plain(&prompts[leaving])).unwrap();
+        assert_eq!(again.collect().unwrap().0, cold(&prompts[leaving]));
+    }
+    assert_eq!(counters.live.load(Relaxed), 0, "checkpoints left over");
 }
 
 /// The everyday stop: an answer is stopped while the model thinks, and the client sends the chat

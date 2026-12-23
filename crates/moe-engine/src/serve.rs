@@ -134,6 +134,7 @@ impl moe_server::Engine for Engine {
             "draft_conversations": (config.draft_conversations != usize::MAX)
                 .then_some(config.draft_conversations),
             "serial_prompts": config.serial_prompts,
+            "join_prompts": config.join_prompts,
             "read_pause_ms": [
                 config.read_pause.as_secs_f64() * 1e3,
                 config.read_pause_long.as_secs_f64() * 1e3

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use moe_core::{
     Backend, DraftPick, DraftPicker, HeadMethod, PassOptions, PickSpec, PrefillRequest,
-    PrefillTask, Row, RowRequest,
+    PrefillStep, PrefillTask, Row, RowRequest,
 };
 use moe_draft::{
     CostTable, DraftRequest, DraftSource, DraftToken, Driver, DriverConfig, FinishReason,
@@ -110,6 +110,8 @@ pub(crate) struct Counters {
     prefill_longest_step_s: f64,
     prefill_interleaved_passes: u64,
     prefill_aborts: u64,
+    joint_reads: u64,
+    joint_prompts: u64,
     background_stops: u64,
     first_tokens: u64,
     first_token_sum_s: f64,
@@ -881,6 +883,27 @@ impl<B: Backend> RowModel for Adapter<B> {
 pub const LONG_PLACES: usize = 4;
 
 /// A request that was admitted.
+/// How [`Worker::prefill_step`] takes part in reading a prompt.
+enum Turn<'a, C> {
+    /// Begins and steps it alone.
+    Alone,
+    /// Only says what is to be read; `reserved` checkpoints are asked for by others already.
+    Ask {
+        request: &'a mut Option<PrefillRequest>,
+        reserved: usize,
+    },
+    /// A step over several prompts was run; this is what it did for this one.
+    Given { step: PrefillStep<C>, seconds: f64 },
+}
+
+/// Tokens left to read up to which a prompt is read together with others, and of all of them.
+/// A chunk costs about as much as 700 more rows before its first one, so longer prompts gain
+/// little and would keep the short ones waiting.
+const JOIN_PROMPT: usize = 1024;
+const JOIN_ROWS: usize = 4096;
+/// Tokens two prompts may both begin with and still be read together, each for itself.
+const JOIN_SHARED: usize = 512;
+
 struct Job {
     /// Gives way to every other request ([`EngineConfig::background`]).
     background: bool,
@@ -910,6 +933,13 @@ struct Job {
     read: usize,
     /// Time from submission to the first token.
     first_token: Option<Duration>,
+}
+
+impl Job {
+    /// Its prompt is not read together with others.
+    fn alone(&self) -> bool {
+        self.background || self.prefill.is_some() || !self.request.pictures.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -987,6 +1017,8 @@ struct Worker<B: Backend> {
     core: Rc<RefCell<Core<B>>>,
     shared: Rc<Shared>,
     driver: Driver<Adapter<B>, Picker>,
+    /// Conversations whose prompts are being read together ([`EngineConfig::join_prompts`]).
+    joint: Vec<u64>,
     waiting: VecDeque<Waiting>,
     /// Requests nobody waits for ([`EngineConfig::background`]). One of them moves to
     /// `waiting` when nothing else is there.
@@ -1601,6 +1633,7 @@ impl<B: Backend> Worker<B> {
             to_settle: None,
             settling: None,
             pictures: PictureShelf::default(),
+            joint: Vec::new(),
             totals: Totals::default(),
             stats,
             queued,
@@ -2363,6 +2396,7 @@ impl<B: Backend> Worker<B> {
             // one, and the next request may begin with what this one is reading.
             if self.config.exact_reuse.is_some()
                 && self.jobs.iter().any(|j| j.writing_since.is_none())
+                && !self.may_join()
             {
                 break;
             }
@@ -2809,7 +2843,9 @@ impl<B: Backend> Worker<B> {
     /// Ends every job whose receiver asked to stop or went away.
     fn drop_cancelled(&mut self) {
         for index in (0..self.jobs.len()).rev() {
-            if self.jobs[index].sink.cancelled() {
+            // While its rows are read together with others its pages are still being written: it
+            // ends with them.
+            if self.jobs[index].sink.cancelled() && !self.joint.contains(&self.jobs[index].conv) {
                 self.finish(index, Finish::Cancelled, true);
             }
         }
@@ -2822,6 +2858,10 @@ impl<B: Backend> Worker<B> {
     /// [`EngineConfig::serial_prompts`] the oldest goes first. Between two steps the worker
     /// runs a writing pass of the conversations that write.
     fn prefill_one(&mut self) {
+        if !self.joint.is_empty() || (self.config.join_prompts > 1 && self.begin_joint()) {
+            self.joint_step();
+            return;
+        }
         let left = |job: &Job| (job.request.prompt.len() - 1).saturating_sub(job.read);
         let Some(index) = self
             .jobs
@@ -2839,11 +2879,161 @@ impl<B: Backend> Worker<B> {
         else {
             return;
         };
-        match self.prefill_step(index) {
+        let step = self.prefill_step(index, Turn::Alone);
+        self.after_step(index, step);
+    }
+
+    fn after_step(&mut self, index: usize, step: Result<Option<FinishReason>, String>) {
+        match step {
             Ok(None) => {}
             Ok(Some(reason)) => self.finish(index, finish_of(reason), true),
             Err(message) => self.finish(index, Finish::Error(message), false),
         }
+    }
+
+    /// Nothing ran when a request came: a moment for others that were sent with it, so that
+    /// their prompts are read together. `false`: the engine is to stop.
+    fn gather(&mut self, rx: &Receiver<Command>) -> bool {
+        let until = Instant::now() + self.config.join_wait;
+        while self.config.join_prompts > 1 && self.waiting.len() < self.config.max_active {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Command::Generate(request, sink, at)) => self.enqueue(*request, sink, at),
+                Err(RecvTimeoutError::Timeout) => break,
+                Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether the next request may be let in although prompts wait to be read: all of them
+    /// are short, none has begun, and they share less with each other than reading them
+    /// together costs. Else it waits until they are read, and may find its beginning there.
+    fn may_join(&self) -> bool {
+        let unread: Vec<&Job> = self
+            .jobs
+            .iter()
+            .filter(|j| j.writing_since.is_none())
+            .collect();
+        let Some((request, ..)) = self.waiting.front() else {
+            return false;
+        };
+        if unread.len() >= self.config.join_prompts
+            || request.background
+            || !request.pictures.is_empty()
+            || unread.iter().any(|j| j.alone())
+        {
+            return false;
+        }
+        let left = |prompt: &[u32], read: usize| (prompt.len() - 1).saturating_sub(read);
+        let known = self.longest_common(&request.prompt);
+        let own = left(&request.prompt, known);
+        let others = unread.iter().map(|j| left(&j.request.prompt, j.read));
+        let small = own <= JOIN_PROMPT && others.clone().all(|n| n <= JOIN_PROMPT);
+        let shared = |j: &&Job| {
+            let common = j.request.prompt.iter().zip(&request.prompt);
+            common.take_while(|(a, b)| a == b).count()
+        };
+        small
+            && own + others.sum::<usize>() <= JOIN_ROWS
+            && unread
+                .iter()
+                .all(|j| shared(j).saturating_sub(known) <= JOIN_SHARED)
+    }
+
+    /// Begins reading the waiting prompts together if there are several and the backend can.
+    fn begin_joint(&mut self) -> bool {
+        let unread: Vec<usize> = (0..self.jobs.len())
+            .filter(|&i| self.jobs[i].writing_since.is_none())
+            .take(self.config.join_prompts)
+            .collect();
+        if unread.len() < 2 || unread.iter().any(|&i| self.jobs[i].alone()) {
+            return false;
+        }
+        let mut requests = Vec::with_capacity(unread.len());
+        let mut members = Vec::with_capacity(unread.len());
+        let mut reserved = 0;
+        for index in unread {
+            let mut request = None;
+            let turn = Turn::Ask {
+                request: &mut request,
+                reserved,
+            };
+            // Nothing left to read, or an error: the way of a single prompt takes care of it.
+            if let (Ok(None), Some(request)) = (self.prefill_step(index, turn), request) {
+                reserved += request.checkpoints_at.len();
+                requests.push(request);
+                members.push(index);
+            }
+        }
+        if requests.len() < 2 {
+            return false;
+        }
+        let begun = self
+            .core
+            .borrow_mut()
+            .backend
+            .prefill_begin_joint(&requests);
+        // An error means that nothing has begun: whose prompt it was shows when it is read alone.
+        let Ok(Some(tasks)) = begun else {
+            return false;
+        };
+        self.joint.clear();
+        for (index, task) in members.into_iter().zip(tasks) {
+            self.jobs[index].prefill = Some(task);
+            self.joint.push(self.jobs[index].conv);
+        }
+        let counters = &mut self.core.borrow_mut().counters;
+        counters.joint_reads += 1;
+        counters.joint_prompts += self.joint.len() as u64;
+        true
+    }
+
+    /// One step of the prompts read together.
+    fn joint_step(&mut self) {
+        let place = |jobs: &[Job], conv: u64| jobs.iter().position(|j| j.conv == conv);
+        let mut tasks = Vec::with_capacity(self.joint.len());
+        for &conv in &self.joint {
+            if let Some(index) = place(&self.jobs, conv) {
+                tasks.extend(self.jobs[index].prefill.take());
+            }
+        }
+        let started = Instant::now();
+        let steps = self
+            .core
+            .borrow_mut()
+            .backend
+            .prefill_step_joint(&mut tasks)
+            .map_err(checked);
+        let mut seconds = started.elapsed().as_secs_f64();
+        let steps = match steps {
+            Ok(steps) => steps,
+            Err(message) => {
+                for conv in std::mem::take(&mut self.joint) {
+                    if let Some(index) = place(&self.jobs, conv) {
+                        self.finish(index, Finish::Error(message.clone()), false);
+                    }
+                }
+                return;
+            }
+        };
+        let mut open = Vec::new();
+        for (task, step) in tasks.into_iter().zip(steps) {
+            let Some(index) = place(&self.jobs, task.conversation()) else {
+                continue;
+            };
+            if !step.done {
+                open.push(task.conversation());
+            }
+            self.jobs[index].prefill = Some(task);
+            let turn = Turn::Given {
+                step,
+                // The time of the step counts once.
+                seconds: std::mem::take(&mut seconds),
+            };
+            let step = self.prefill_step(index, turn);
+            self.after_step(index, step);
+        }
+        self.joint = open;
     }
 
     /// Computes a part of a picture the prompt at `index` needs before it can be read on.
@@ -2882,8 +3072,14 @@ impl<B: Backend> Worker<B> {
         Ok(worked)
     }
 
-    fn prefill_step(&mut self, index: usize) -> Result<Option<FinishReason>, String> {
-        if self.picture_step(index)? {
+    /// One step of the prompt of a job alone ([`Turn::Alone`]), or its part of reading several
+    /// together: what it would ask the backend for, and what a common step did for it.
+    fn prefill_step(
+        &mut self,
+        index: usize,
+        mut turn: Turn<'_, B::Checkpoint>,
+    ) -> Result<Option<FinishReason>, String> {
+        if matches!(turn, Turn::Alone) && self.picture_step(index)? {
             return Ok(None);
         }
         let Worker {
@@ -2952,10 +3148,14 @@ impl<B: Backend> Worker<B> {
                     .get(&job.conv)
                     .is_some_and(|rec| target.saturating_sub(rec.tokens.len()) > 2 * chunk);
             let resume = if long { 2 } else { 0 };
-            let most = (wanted.len() + pending).max(2) + resume;
+            let others = match &turn {
+                Turn::Ask { reserved, .. } => *reserved,
+                _ => 0,
+            };
+            let most = (wanted.len() + pending).max(2) + resume + others;
             let room = core
                 .make_checkpoint_room(job.conv, most)
-                .saturating_sub(resume);
+                .saturating_sub(resume + others);
             if exact.is_some() {
                 // The most useful ones come first.
                 wanted.truncate(room);
@@ -2986,8 +3186,15 @@ impl<B: Backend> Worker<B> {
                     options: core.options,
                     chunk,
                 };
+                if let Turn::Ask { request: asked, .. } = &mut turn {
+                    **asked = Some(request);
+                    return Ok(None);
+                }
                 let task = core.backend.prefill_begin(request).map_err(checked)?;
                 job.prefill = Some(task);
+            }
+            if matches!(turn, Turn::Ask { .. }) {
+                return Ok(None);
             }
             if job.prefill.is_some() {
                 let next = (target - job.read.min(target)).min(chunk) as u64;
@@ -3003,9 +3210,14 @@ impl<B: Backend> Worker<B> {
                 .get_mut(&job.conv)
                 .ok_or_else(|| format!("conversation {} is not open", job.conv))?;
             if let Some(task) = job.prefill.as_mut() {
-                let started = Instant::now();
-                let step = core.backend.prefill_step(task).map_err(checked)?;
-                let seconds = started.elapsed().as_secs_f64();
+                let (step, seconds) = match turn {
+                    Turn::Given { step, seconds } => (step, seconds),
+                    _ => {
+                        let started = Instant::now();
+                        let step = core.backend.prefill_step(task).map_err(checked)?;
+                        (step, started.elapsed().as_secs_f64())
+                    }
+                };
                 let counters = &mut core.counters;
                 counters.prefill_seconds += seconds;
                 counters.prefill_steps += 1;
@@ -3515,6 +3727,8 @@ impl<B: Backend> Worker<B> {
             prefill_longest_step_s: core.counters.prefill_longest_step_s,
             prefill_interleaved_passes: core.counters.prefill_interleaved_passes,
             prefill_aborts: core.counters.prefill_aborts,
+            joint_reads: core.counters.joint_reads,
+            joint_prompts: core.counters.joint_prompts,
             background_stops: core.counters.background_stops,
             prefills_running: self.jobs.iter().filter(|j| j.prefill.is_some()).count() as u64,
             first_tokens: core.counters.first_tokens,
@@ -3665,6 +3879,9 @@ pub(crate) fn run<B: Backend>(
                     let request = *request;
                     worker.settle_for(Some(&request.prompt));
                     worker.enqueue(request, sink, at);
+                    if !worker.gather(&rx) {
+                        break;
+                    }
                 }
                 Some(Command::Shutdown) | None => {
                     worker.settle_for(None);

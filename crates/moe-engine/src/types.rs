@@ -136,6 +136,14 @@ pub struct EngineConfig {
     /// path holds one prompt: a second one would be read on the write path, slower and with
     /// other rounding. `false`: the prompt with the fewest tokens left goes first.
     pub serial_prompts: bool,
+    /// Read up to this many short prompts together that wait at the same time, if the backend
+    /// can ([`moe_core::Backend::prefill_begin_joint`]); 0 or 1: one after the other. They get
+    /// their first tokens together: later than the first of them alone, much earlier than the
+    /// last. The tokens are the same.
+    pub join_prompts: usize,
+    /// With [`EngineConfig::join_prompts`]: how long the first request waits for others when
+    /// nothing runs.
+    pub join_wait: Duration,
     /// How long the writing conversations wait at most while prompts are read, before each of
     /// them gets its next row. Several submissions of a prompt, and several short prompts,
     /// then follow each other without a pass between them. A submission is only begun if one
@@ -226,6 +234,8 @@ impl Default for EngineConfig {
             background: false,
             background_pass_after: Duration::from_secs(10),
             serial_prompts: false,
+            join_prompts: 1,
+            join_wait: Duration::ZERO,
             read_pause: Duration::ZERO,
             read_pause_long: Duration::ZERO,
             settle_after: Duration::ZERO,
