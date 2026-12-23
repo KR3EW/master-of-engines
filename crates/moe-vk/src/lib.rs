@@ -72,6 +72,7 @@ pub mod seq;
 pub mod spare;
 /// Keeps the processor from falling asleep while the device computes.
 pub mod stir;
+pub mod store_format;
 mod stretch;
 pub mod synth;
 pub mod trunk;

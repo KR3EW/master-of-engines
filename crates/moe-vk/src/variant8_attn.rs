@@ -113,10 +113,10 @@ void main() {
 "#;
 
 /// `attn-gather` with `records` records per workgroup and the lanes across
-/// a record. `None` where it does not apply: stores of FP8 records (their
+/// a record. `None` where it does not apply: stores of packed records (their
 /// gather decodes), a count that does not divide the selection.
 pub fn gather_wide(l: &AttnLayout, strict: bool, records: u32) -> Option<KernelSrc> {
-    if l.fp8 || records == 0 || !l.shape.topk.is_multiple_of(records) {
+    if l.store.packed() || records == 0 || !l.shape.topk.is_multiple_of(records) {
         return None;
     }
     let id = format!("{}/wide{records}", AttnKernel::Gather.id(l, strict));
@@ -388,7 +388,7 @@ mod tests {
             page: 256,
             max_pages: 80,
             stage: 4,
-            fp8: false,
+            store: StorePrecision::F32,
         }
     }
 
@@ -421,7 +421,17 @@ mod tests {
             assert_eq!(groups * g, l.shape.topk);
         }
         // Stores of FP8 records and the default keep the standard gather.
-        assert!(gather_wide(&AttnLayout { fp8: true, ..l }, true, 8).is_none());
+        assert!(
+            gather_wide(
+                &AttnLayout {
+                    store: StorePrecision::Fp8,
+                    ..l
+                },
+                true,
+                8
+            )
+            .is_none()
+        );
         let (groups, k) = gather_source(&l, true, FastChoice::default());
         assert_eq!(groups, l.shape.topk / ATTN_LS);
         assert_eq!(k.id, AttnKernel::Gather.id(&l, true));

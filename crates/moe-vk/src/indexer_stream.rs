@@ -5,7 +5,7 @@ use super::{AttnLayout, IDX_LS, IdxKernel, SKEY, header};
 pub fn source(l: &AttnLayout, strict: bool, enabled: bool) -> (String, String) {
     let std = IdxKernel::Score;
     if !enabled
-        || l.fp8
+        || l.store.packed()
         || !(1..=4).contains(&l.stage)
         || l.shape.idx_heads != 4
         || l.shape.idx_dim != 128

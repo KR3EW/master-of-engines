@@ -58,6 +58,10 @@ const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 /// Contexts the profile accepts.
 const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
 
+fn f32_store() -> String {
+    "f32".into()
+}
+
 /// Contexts the profile accepts with `--grow-context` only.
 pub const GROWN: [u32; 4] = [131_072, 262_144, 524_288, 1_048_576];
 
@@ -105,6 +109,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     live["prefill"]["moe_beside"] = true.into();
     live["prefill"]["gdp_beside"] = true.into();
     add("live".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    for format in ["f16", "fp8"] {
+        let mut v = sieve.clone();
+        v["conversation_format"] = format.into();
+        add(format!("grow-{format}"), &v, &GROWN, &CHUNKS[..1])?;
+    }
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -320,6 +329,9 @@ pub struct Profile {
     /// `--head-screen` in the default directory.
     #[serde(default)]
     pub head_screen: bool,
+    /// Number format of the keys and values of conversations: `f32`, `f16` or `fp8`.
+    #[serde(default = "f32_store")]
+    conversation_format: String,
     prefill: Prompt,
     write: serde_json::Value,
 }
@@ -488,6 +500,11 @@ impl Profile {
         }
         Ok(v)
     }
+    /// Number format of the conversation stores.
+    pub fn conversation_format(&self) -> &str {
+        &self.conversation_format
+    }
+
     pub fn configure(&self, o: &mut VkOptions) -> Result<(), String> {
         let tuning = moe_vk::kernel_choice::KernelTuning::from_json(&self.write)
             .map_err(|e| e.to_string())?;
@@ -506,6 +523,8 @@ impl Profile {
         });
         o.device.final_stretch_us = self.final_stretch_us;
         o.load.readers = self.load_readers.min(MAX_LOAD_READERS);
+        o.store_precision = moe_vk::kvstore::StorePrecision::from_name(&self.conversation_format)
+            .ok_or("device profile: conversation_format")?;
         o.max_conversations = HELD as u32 + 1;
         // All their pages in one buffer, as large as the memory plan counts them: the write
         // path attends directly to one or two buffers only.

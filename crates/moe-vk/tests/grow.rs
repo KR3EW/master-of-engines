@@ -13,6 +13,7 @@ use moe_core::{Backend, PassOptions, Row, RowRequest};
 use moe_vk::Error;
 use moe_vk::backend::memory::GrowOptions;
 use moe_vk::backend::{VkBackend, VkOptions};
+use moe_vk::kvstore::StorePrecision;
 
 fn growing(tokens: u32) -> GrowOptions {
     GrowOptions {
@@ -31,7 +32,18 @@ fn growing(tokens: u32) -> GrowOptions {
 }
 
 fn open(test: &str, grow: Option<GrowOptions>) -> Option<VkBackend> {
+    open_with(test, grow, StorePrecision::F32, 32)
+}
+
+fn open_with(
+    test: &str,
+    grow: Option<GrowOptions>,
+    store_precision: StorePrecision,
+    prefill_threshold: u32,
+) -> Option<VkBackend> {
     let mut opts = VkOptions {
+        store_precision,
+        prefill_threshold,
         max_context: 16_384,
         grow,
         ..VkOptions::default()
@@ -410,4 +422,94 @@ fn a_draft_window_changes_no_bit_of_the_model() {
     assert!(b.read_page(3, 0).unwrap() == Some(page));
     assert!(b.read_page(3, 30).unwrap() == Some(last));
     b.close(3).unwrap();
+}
+
+/// Packed stores: the rows of the first attention layer, whose inputs do not depend on the
+/// format, are those of `f32` stores rounded as the host rounds them. Reading a prompt stores
+/// and computes the same bits as writing it row by row, and memory that grows, moves and goes
+/// to disk changes none.
+#[test]
+fn packed_stores_round_like_the_host_and_read_as_they_write() {
+    let name = "packed_stores_round_like_the_host_and_read_as_they_write";
+    let Some(mut plain) = open(name, Some(growing(16_384))) else {
+        return;
+    };
+    if !plain.gpu().has_sparse_buffers() {
+        eprintln!("SKIP {name}: no sparse buffers");
+        return;
+    }
+    plain.open(1).unwrap();
+    feed(&mut plain, 1, 1, 2300);
+    let exact = plain.export_state(1).unwrap().attn.swap_remove(0);
+    drop(plain);
+    for format in [StorePrecision::F16, StorePrecision::Fp8] {
+        let mut b = open_with(name, Some(growing(16_384)), format, 32).expect("backend");
+        b.open(1).unwrap();
+        let read = feed(&mut b, 1, 1, 2300);
+        let stored = b.export_state(1).unwrap();
+        for (x, y, w) in [
+            (&exact.k, &stored.attn[0].k, 256),
+            (&exact.v, &stored.attn[0].v, 256),
+            (&exact.ki, &stored.attn[0].ki, 128),
+        ] {
+            assert_eq!(x.len(), 2300 * w);
+            for (t, (x, y)) in x.chunks(w).zip(y.chunks(w)).enumerate() {
+                let want = moe_vk::store_format::round(format, x);
+                let same = want.iter().zip(y).all(|(a, b)| a == b);
+                assert!(same, "{format:?}: row {t} of width {w}");
+            }
+        }
+        // The same tokens through the write path, a few rows at a time.
+        let mut w = open_with(name, Some(growing(16_384)), format, 0).expect("backend");
+        w.open(1).unwrap();
+        let all = tokens(1, 2300);
+        let mut written = Vec::new();
+        for (i, part) in all.chunks(32).enumerate() {
+            let rows: Vec<RowRequest> = part
+                .iter()
+                .enumerate()
+                .map(|(k, token)| RowRequest {
+                    row: Row {
+                        conversation: 1,
+                        position: (i * 32 + k) as u64,
+                        parent: (k > 0).then(|| k as u32 - 1),
+                    },
+                    token: *token,
+                    logits: i * 32 + k == 2299,
+                })
+                .collect();
+            let out = w
+                .forward(&rows, &PassOptions { mtp_context: true })
+                .expect("forward");
+            let last = out.rows() - 1;
+            if rows[last].logits {
+                let logits = out.logits(last).expect("logits");
+                let all = out.hidden(last).iter().chain(logits);
+                written = all.map(|x| x.to_bits()).collect();
+            }
+            w.commit(&(0..rows.len() as u32).collect::<Vec<_>>())
+                .expect("commit");
+        }
+        assert!(read == written, "{format:?}: hidden states or logits");
+        assert!(w.export_state(1).unwrap() == stored, "{format:?}: state");
+        drop(w);
+        // On with single rows, drafts, a copy and pages that move.
+        let on = |b: &mut VkBackend, c: u64| {
+            let mut out = vec![feed(b, c, 5, 1), feed(b, c, 6, 4)];
+            out.push(b.mtp_draft(c, 77, 2).unwrap().tokens);
+            out.push(feed(b, c, 7, 1500));
+            out
+        };
+        b.open(2).unwrap();
+        feed(&mut b, 2, 9, 5000);
+        b.fork(1, 3, None).unwrap();
+        let first = on(&mut b, 1);
+        b.close(2).unwrap();
+        b.give_back(0).unwrap();
+        assert!(first == on(&mut b, 3), "{format:?}: after moving");
+        let page = b.read_page(1, 2).unwrap().expect("a page");
+        b.fill_begin(4, &tokens(1, 1024)).unwrap();
+        b.fill_page(4, 2, &page).unwrap();
+        assert!(b.read_page(4, 2).unwrap() == Some(page), "{format:?}: page");
+    }
 }

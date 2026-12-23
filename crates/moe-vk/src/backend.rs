@@ -1195,11 +1195,9 @@ impl VkBackend {
         let grow = opts.grow.clone();
         if let Some(g) = &grow {
             g.check()?;
-            if opts.store_precision != StorePrecision::F32
-                || !(gpu.has_sparse_buffers() || gpu.cache_walk().is_some())
-            {
+            if !(gpu.has_sparse_buffers() || gpu.cache_walk().is_some()) {
                 return Err(Error::Missing(
-                    "growing conversation memory needs sparse buffers and F32 stores".into(),
+                    "growing conversation memory needs sparse buffers".into(),
                 ));
             }
             opts.max_context = g.classes[g.classes.len() - 1];
@@ -4169,7 +4167,7 @@ fn commit_stages(
     let tab = gpu.create_io_buffer((nbuf.max(1) * COMMIT_CAP * 4 * 4) as u64)?;
     let base = counts.reserve(nbuf);
     let sh = store.shape();
-    let key = if sh.fp8() {
+    let key = if sh.packed() {
         TrunkKey::KvCommitAt {
             kvw: sh.kv_row_words(),
             di: sh.idx_row_words(),
@@ -4828,9 +4826,7 @@ impl Backend for VkBackend {
     /// chunk reads the experts its rows choose once), else
     /// [`VkOptions::max_pass_rows`].
     fn prefill_chunk(&self) -> Option<usize> {
-        let path = self.opts.prefill_threshold > 0
-            && self.prefill_blocked.is_none()
-            && self.opts.store_precision == StorePrecision::F32;
+        let path = self.opts.prefill_threshold > 0 && self.prefill_blocked.is_none();
         Some(if path {
             self.opts.prefill_chunk as usize
         } else {
@@ -5205,6 +5201,7 @@ fn new_prefill(
 ) -> Result<Prefill> {
     let rows = prefill_rows(opts);
     let po = PrefillOptions {
+        store: opts.store_precision,
         max_rows: rows,
         max_context: context.max(rows),
         strict: opts.strict,

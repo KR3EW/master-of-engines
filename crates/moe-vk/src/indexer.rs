@@ -68,11 +68,11 @@ impl IdxKernel {
         let mut s = header(IDX_LS, strict, &self.id(l, strict));
         s.push_str(&l.defines());
         s.push_str(SKEY);
-        let score_fp8;
+        let packed;
         s.push_str(match self {
-            IdxKernel::Score if l.fp8 => {
-                score_fp8 = score_fp8_source();
-                &score_fp8
+            IdxKernel::Score if l.store.packed() => {
+                packed = score_packed_source();
+                &packed
             }
             IdxKernel::Score => SCORE,
             IdxKernel::Hist => HIST,
@@ -121,24 +121,11 @@ shared uint g_above;
     barrier();
 "#;
 
-/// `SCORE` for FP8 stores: page records are decoded, pending slots hold the
-/// rounded keys as `f32` (stride `PIS`). The same scores as from `f32`
-/// keys with the rounded values.
-fn score_fp8_source() -> String {
+/// `SCORE` for packed stores: the records of a page or of the pending slots. The same scores as
+/// from `f32` keys with the rounded values.
+fn score_packed_source() -> String {
     let load_old = "    uint kb = pc.p[2] == 0u ? (T.t[tb] + i * DI) >> 2u : (T.t[RT + unit * 16u + 8u + i] * DI) >> 2u;\n    vec4 key[DI / 4u];\n    for (uint j = 0u; j < DI / 4u; j++) key[j] = KEYS.k[kb + j];\n";
-    let load_new = r#"    vec4 key[DI / 4u];
-    if (pc.p[2] == 0u) {
-        uint kb = T.t[tb] + i * IREC;
-        vec4 ks = vec4(uintBitsToFloat(KEYS.k[kb + DI / 4u]));
-        for (uint j = 0u; j < DI / 4u; j++) key[j] = kv8_dec4(KEYS.k[kb + j]) * ks;
-    } else {
-        uint kb = T.t[RT + unit * 16u + 8u + i] * PIS;
-        for (uint j = 0u; j < DI / 4u; j++) {
-            uint o = kb + 4u * j;
-            key[j] = uintBitsToFloat(uvec4(KEYS.k[o], KEYS.k[o + 1u], KEYS.k[o + 2u], KEYS.k[o + 3u]));
-        }
-    }
-"#;
+    let load_new = "    uint kb = pc.p[2] == 0u ? T.t[tb] + i * IREC : T.t[RT + unit * 16u + 8u + i] * PIS + DI;\n    vec4 key[DI / 4u];\n    for (uint j = 0u; j < DI / 4u; j++) key[j] = REC4(KEYS.k, kb, j, DI);\n";
     SCORE
         .replace(
             "readonly buffer B1 { vec4 k[]; } KEYS;",

@@ -113,7 +113,7 @@ impl KvStore {
                 let (dst_i, new_i) = self.idx_at(new, 0);
                 let (src_k, off_k) = self.kv_at(old, 0);
                 let (dst_k, new_k) = self.kv_at(new, 0);
-                let ib = within * u64::from(s.idx_dim) * 4;
+                let ib = within * u64::from(s.idx_row_words()) * 4;
                 let kb = within * u64::from(s.kv_row_words()) * 4;
                 gpu.run_once(&[
                     vec![

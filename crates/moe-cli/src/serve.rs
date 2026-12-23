@@ -430,7 +430,10 @@ pub fn run(args: &Args) -> Result<String, String> {
         engine_config.exact_reuse = Some(model::exact_reuse(&loaded));
     }
     if args.disk.disk_dir.is_some() {
-        let origin = disk_origin(&args.model, loaded.memory_plan.as_ref())?;
+        let mut origin = disk_origin(&args.model, loaded.memory_plan.as_ref())?;
+        if let Some(p) = &backend.profile {
+            origin.push_str(p.conversation_format());
+        }
         engine_config.disk = args.disk.options(origin)?;
     }
     let (held_limit, held_source) = match args.max_held_bytes {

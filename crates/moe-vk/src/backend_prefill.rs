@@ -105,7 +105,6 @@ impl VkBackend {
         self.opts.prefill_threshold > 0
             && self.prefill_busy.is_empty()
             && self.trace.is_none()
-            && self.opts.store_precision == StorePrecision::F32
             && (!options.mtp_context || self.mtp_fillable())
     }
 
@@ -608,7 +607,7 @@ impl VkBackend {
     /// tokens.len()`) to return checkpoints for, taken from the state at
     /// that point inside the prompt (no extra pass).
     ///
-    /// Needs F32 stores. With `mtp` the rows of the MTP block are filled
+    /// With `mtp` the rows of the MTP block are filled
     /// too, so that drafting can begin right after (the conversation must
     /// have them from its start, as passes with MTP context leave them).
     ///
@@ -692,11 +691,6 @@ impl VkBackend {
             ));
         }
         let c = self.conv(conversation)?.clone();
-        if self.opts.store_precision != StorePrecision::F32 {
-            return Err(Error::Range(
-                "the prefill path reads and writes F32 stores only".into(),
-            ));
-        }
         let tokens = &request.tokens;
         if tokens.is_empty() || !tokens.iter().all(|t| self.takes(*t)) {
             return Err(Error::Range(

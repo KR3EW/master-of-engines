@@ -29,7 +29,9 @@
 
 use crate::error::{Error, Result};
 use crate::kernelgen::{def, header};
+use crate::kvstore::StorePrecision;
 use crate::mathfn;
+use crate::store_format::{read_glsl, record_words, write_glsl};
 use moe_twin::attn::AttnShape;
 use std::fmt::Write as _;
 
@@ -69,6 +71,14 @@ pub enum PfAttnKernel {
     /// [`PfAttnKernel::ChunkKloop`] with its work groups started per tile
     /// of this many consecutive rows, block by block (the same bits).
     ChunkKloopTiled(u32),
+    /// Rounds the rows [`PfAttnKernel::Post`] wrote, in place, to what a store of this format
+    /// gives back.
+    Round(StorePrecision),
+    /// Records of a packed store to rows of the mirror. Unit = one token; p1 word of the first
+    /// record in binding 1, p5 its row, p2 whether they are key/value records.
+    Load(StorePrecision),
+    /// Rows of the mirror to records, as [`PfAttnKernel::Load`].
+    Save(StorePrecision),
 }
 
 /// A kernel with its shape.
@@ -124,9 +134,15 @@ impl PfAttnKey {
             PfAttnKernel::SelectScan => "select-scan",
             PfAttnKernel::ChunkKloop => "chunk-kloop",
             PfAttnKernel::ChunkKloopTiled(_) => "chunk-kloop-t",
+            PfAttnKernel::Round(_) => "round",
+            PfAttnKernel::Load(_) => "load",
+            PfAttnKernel::Save(_) => "save",
         };
         let name = match self.kernel {
             PfAttnKernel::ScoreTiled(q) | PfAttnKernel::ChunkKloopTiled(q) => format!("{name}{q}"),
+            PfAttnKernel::Round(p) | PfAttnKernel::Load(p) | PfAttnKernel::Save(p) => {
+                format!("{name}-{p:?}")
+            }
             _ => name.to_string(),
         };
         format!(
@@ -229,6 +245,20 @@ impl PfAttnKey {
                 o.push_str(&mathfn::glsl());
                 o.push_str(LN_SHARED);
                 o.push_str(&POST.replace("__LN__", LN_BODY));
+            }
+            PfAttnKernel::Round(p) | PfAttnKernel::Load(p) | PfAttnKernel::Save(p) => {
+                def(&mut o, "KREC", record_words(p, 2 * s.head_dim));
+                def(&mut o, "IREC", record_words(p, s.idx_dim));
+                if p == StorePrecision::Fp8 {
+                    o.push_str(crate::attn::KV8_FUNCS);
+                }
+                o.push_str(read_glsl(p));
+                o.push_str(write_glsl(p));
+                o.push_str(match self.kernel {
+                    PfAttnKernel::Round(_) => ROUND,
+                    PfAttnKernel::Load(_) => LOAD,
+                    _ => SAVE,
+                });
             }
             PfAttnKernel::Score => o.push_str(SCORE),
             PfAttnKernel::ScoreTiled(q) => {
@@ -348,6 +378,59 @@ __LN__
     if (lane < IH) {
         PREC float om = AW.a[kb + DI + lane] * OMEGA_SCALE;
         AWU.u[pc.p[7] + row * 8u + lane] = floatBitsToUint(om);
+    }
+}
+"#;
+
+/// Unit = one row of the chunk.
+const ROUND: &str = r#"
+#define NOTHING(w, x)
+#define IDX_AT(i) MR.m[ib + (i)]
+#define IDX_BACK(i, x) MR.m[ib + (i)] = (x)
+#define KV_AT(i) MR.m[kb + (i)]
+#define KV_BACK(i, x) MR.m[kb + (i)] = (x)
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = pc.p[5] + UNIT;
+    uint ib = row * DI;
+    uint kb = pc.p[6] + row * KVW;
+    PACK(DI, IDX_AT, NOTHING, IDX_BACK)
+    PACK(KVW, KV_AT, NOTHING, KV_BACK)
+}
+"#;
+
+const LOAD: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1u { uint u[]; } REC;
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = pc.p[5] + UNIT;
+    if (pc.p[2] == 0u) {
+        uint at = pc.p[1] + UNIT * IREC;
+        for (uint c = lane; c < DI / 4u; c += LS) MRV.v[((row * DI) >> 2u) + c] = REC4(REC.u, at, c, DI);
+    } else {
+        uint at = pc.p[1] + UNIT * KREC;
+        uint to = (pc.p[6] + row * KVW) >> 2u;
+        for (uint c = lane; c < KVW / 4u; c += LS) MRV.v[to + c] = REC4(REC.u, at, c, KVW);
+    }
+}
+"#;
+
+const SAVE: &str = r#"
+layout(std430, set = 0, binding = 1) writeonly buffer B1u { uint u[]; } REC;
+#define NOTHING(i, x)
+#define ROW_AT(i) MR.m[from + (i)]
+#define WORD(w, x) REC.u[at + (w)] = (x)
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = pc.p[5] + UNIT;
+    if (pc.p[2] == 0u) {
+        uint from = row * DI;
+        uint at = pc.p[1] + UNIT * IREC;
+        PACK(DI, ROW_AT, WORD, NOTHING)
+    } else {
+        uint from = pc.p[6] + row * KVW;
+        uint at = pc.p[1] + UNIT * KREC;
+        PACK(KVW, ROW_AT, WORD, NOTHING)
     }
 }
 "#;

@@ -162,6 +162,9 @@ pub struct PrefillOptions {
     /// token fragments (16 rows) of a route tile that hold no route row
     /// ([`super::f16::sparse::skip_empty_units`]); the same values.
     pub expert_units: bool,
+    /// Format of the stores: the rows of a chunk are rounded before anything reads them, and
+    /// records converted on the way from and to the pages.
+    pub store: crate::kvstore::StorePrecision,
     /// Keep a bounded cache of identical full-chunk recordings.
     pub reuse_full: bool,
     pub pair: Option<super::f16::pair::Choice>,
@@ -236,6 +239,7 @@ impl Default for PrefillOptions {
             index_long_from: super::index_coop::LONG,
             expert_tile_rows: 0,
             expert_units: false,
+            store: crate::kvstore::StorePrecision::F32,
             reuse_full: false,
             pair: None,
             pdense: None,
@@ -2273,9 +2277,9 @@ impl Prefill {
                         p.conversation, p.base
                     )));
                 }
-                if st.shape().precision != crate::kvstore::StorePrecision::F32 {
+                if st.shape().precision != self.opts.store {
                     return Err(region_err(
-                        "the prefill path reads and writes F32 stores only",
+                        "the prefill path was built for stores of another format",
                     ));
                 }
             }
@@ -2429,9 +2433,9 @@ impl Prefill {
         if p.base > 0 && p.hidden_before.len() != d {
             return Err(region_err("the hidden state before the chunk is missing"));
         }
-        if m.shape().precision != crate::kvstore::StorePrecision::F32 {
+        if m.shape().precision != self.opts.store {
             return Err(region_err(
-                "the prefill path reads and writes F32 stores only",
+                "the prefill path was built for stores of another format",
             ));
         }
         if p.base > 0 {
@@ -3697,64 +3701,17 @@ impl Prefill {
                     label = format!("layers.{pos}");
                     let ash = a;
                     let (di, kvw) = (ash.idx_dim, 2 * ash.head_dim);
-                    let old = |seg: &Seg| {
-                        let mut pieces = Vec::new();
-                        for run in &seg.old[*index] {
-                            pieces.push(copy_piece(
-                                Stage::Copy {
-                                    src: run.idx.0,
-                                    src_offset: run.idx.1 * 4,
-                                    dst: self.mirror,
-                                    dst_offset: run.first * u64::from(di) * 4,
-                                    bytes: run.count * u64::from(di) * 4,
-                                },
-                                &self.opts.cost,
-                            ));
-                            pieces.push(copy_piece(
-                                Stage::Copy {
-                                    src: run.kv.0,
-                                    src_offset: run.kv.1 * 4,
-                                    dst: self.mirror,
-                                    dst_offset: (u64::from(kv_off) + run.first * u64::from(kvw))
-                                        * 4,
-                                    bytes: run.count * u64::from(kvw) * 4,
-                                },
-                                &self.opts.cost,
-                            ));
-                        }
-                        pieces
-                    };
-                    let new = |seg: &Seg| {
-                        let mut pieces = Vec::new();
-                        for run in &seg.new[*index] {
-                            pieces.push(copy_piece(
-                                Stage::Copy {
-                                    src: self.mirror,
-                                    src_offset: run.first * u64::from(di) * 4,
-                                    dst: run.idx.0,
-                                    dst_offset: run.idx.1 * 4,
-                                    bytes: run.count * u64::from(di) * 4,
-                                },
-                                &self.opts.cost,
-                            ));
-                            pieces.push(copy_piece(
-                                Stage::Copy {
-                                    src: self.mirror,
-                                    src_offset: (u64::from(kv_off) + run.first * u64::from(kvw))
-                                        * 4,
-                                    dst: run.kv.0,
-                                    dst_offset: run.kv.1 * 4,
-                                    bytes: run.count * u64::from(kvw) * 4,
-                                },
-                                &self.opts.cost,
-                            ));
-                        }
-                        pieces
-                    };
                     // With several parts the mirror holds one after the other.
                     let single = segs.len() == 1;
                     if single {
-                        pieces.extend(old(&segs[0]));
+                        pieces.extend(self.move_runs(
+                            gpu,
+                            kernels,
+                            &ash,
+                            &segs[0].old[*index],
+                            0,
+                            false,
+                        )?);
                     }
                     if !i.checked_sub(1).is_some_and(paired_at) {
                         pieces.push(after_up(
@@ -3876,7 +3833,14 @@ impl Prefill {
                     let front = pc;
                     for seg in segs {
                         if !single {
-                            pieces.extend(old(seg));
+                            pieces.extend(self.move_runs(
+                                gpu,
+                                kernels,
+                                &ash,
+                                &seg.old[*index],
+                                0,
+                                false,
+                            )?);
                         }
                         let (rows, selecting) = (seg.rows, ends(seg) > topk);
                         let mut pc = front;
@@ -3901,6 +3865,26 @@ impl Prefill {
                                 ),
                                 Live::Rows,
                             ));
+                            if o.store.packed() {
+                                let key = PfAttnKey {
+                                    context: 1,
+                                    ..akey(PfAttnKernel::Round(o.store))
+                                };
+                                let pipe = build_attn(gpu, kernels, &key)?;
+                                pieces.push(units_piece(
+                                    work(
+                                        format!("{label} round"),
+                                        pipe,
+                                        bufs,
+                                        pc,
+                                        1,
+                                        o.max_rows,
+                                        o.cost.bytes(f64::from(kvw + di) * 8.0),
+                                        true,
+                                    ),
+                                    Live::Rows,
+                                ));
+                            }
                             let qb = o.query_batch.min(o.max_rows);
                             let tile = o.indexer_tile;
                             let score_pipe = build_attn(
@@ -4186,7 +4170,14 @@ impl Prefill {
                         }
                         pieces.extend(of_part(own, rows));
                         if !single {
-                            pieces.extend(new(seg));
+                            pieces.extend(self.move_runs(
+                                gpu,
+                                kernels,
+                                &ash,
+                                &seg.new[*index],
+                                0,
+                                true,
+                            )?);
                         }
                     }
                     pieces.extend(self.prod_at(
@@ -4210,7 +4201,14 @@ impl Prefill {
                         packed_divide.as_ref().map(|_| aw.mixed),
                     )?);
                     if single {
-                        pieces.extend(new(&segs[0]));
+                        pieces.extend(self.move_runs(
+                            gpu,
+                            kernels,
+                            &ash,
+                            &segs[0].new[*index],
+                            0,
+                            true,
+                        )?);
                     }
                     pieces.extend(self.capture_piece(cap_index, rows));
                     cap_index += 1;
@@ -4938,31 +4936,82 @@ impl Prefill {
                 Live::Fixed(seg.rows),
             ));
             // Store index q holds position q + 1.
-            for run in seg.mtp.iter().flatten() {
-                let pos = run.first + 1;
-                pieces.push(copy_piece(
-                    Stage::Copy {
-                        src: self.mirror,
-                        src_offset: pos * u64::from(di) * 4,
-                        dst: run.idx.0,
-                        dst_offset: run.idx.1 * 4,
-                        bytes: run.count * u64::from(di) * 4,
-                    },
-                    &self.opts.cost,
-                ));
-                pieces.push(copy_piece(
-                    Stage::Copy {
-                        src: self.mirror,
-                        src_offset: (u64::from(kv_off) + pos * u64::from(kvw)) * 4,
-                        dst: run.kv.0,
-                        dst_offset: run.kv.1 * 4,
-                        bytes: run.count * u64::from(kvw) * 4,
-                    },
-                    &self.opts.cost,
-                ));
+            if let Some(runs) = &seg.mtp {
+                pieces.extend(self.move_runs(gpu, kernels, &a, runs, 1, true)?);
             }
         }
         Ok(Group { label, pieces })
+    }
+
+    /// The rows of runs from their pages to the mirror, or back (`save`); a row lies there at
+    /// its position in the run plus `shift`. Copies for `F32` stores, otherwise kernels that
+    /// convert the records.
+    fn move_runs(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        shape: &crate::attn::AttnShape,
+        runs: &[PageRun],
+        shift: u64,
+        save: bool,
+    ) -> Result<Vec<Piece>> {
+        let format = self.opts.store;
+        let kv_off = self.opts.max_context * shape.idx_dim;
+        let mut out = Vec::with_capacity(2 * runs.len());
+        for (n, run) in runs.iter().enumerate() {
+            let row = run.first + shift;
+            for (kv, (buffer, word), values, base) in [
+                (false, run.idx, shape.idx_dim, 0),
+                (true, run.kv, 2 * shape.head_dim, u64::from(kv_off)),
+            ] {
+                if !format.packed() {
+                    let mirror = (self.mirror, (base + row * u64::from(values)) * 4);
+                    let page = (buffer, word * 4);
+                    let (src, dst) = if save { (mirror, page) } else { (page, mirror) };
+                    out.push(copy_piece(
+                        Stage::Copy {
+                            src: src.0,
+                            src_offset: src.1,
+                            dst: dst.0,
+                            dst_offset: dst.1,
+                            bytes: run.count * u64::from(values) * 4,
+                        },
+                        &self.opts.cost,
+                    ));
+                    continue;
+                }
+                let kernel = if save {
+                    PfAttnKernel::Save(format)
+                } else {
+                    PfAttnKernel::Load(format)
+                };
+                let key = PfAttnKey {
+                    kernel,
+                    shape: *shape,
+                    context: 1,
+                    strict: self.opts.strict,
+                };
+                let pipe = build_attn(gpu, kernels, &key)?;
+                let mut pc = [0u32; PC_WORDS];
+                [pc[1], pc[2], pc[5], pc[6]] = [word as u32, u32::from(kv), row as u32, kv_off];
+                let count = run.count as u32;
+                let words = values + crate::store_format::record_words(format, values);
+                out.push(units_piece(
+                    work(
+                        format!("{} records", if save { "save" } else { "load" }),
+                        pipe,
+                        [buffer, self.awb, self.mirror, self.params, self.scores],
+                        pc,
+                        1,
+                        count,
+                        self.opts.cost.bytes(f64::from(words) * 4.0),
+                        n == 0 && !kv,
+                    ),
+                    Live::Fixed(count),
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// Whether the prefill path can fill the rows of the model's MTP block.

@@ -235,7 +235,7 @@ fn fp8_stores_stay_close_to_f32_and_round_like_the_twin() {
     let mut checked = 0usize;
     for t in 0..rows {
         for (x, y, w) in [(&a.k, &b.k, da), (&a.v, &b.v, da), (&a.ki, &b.ki, di)] {
-            let want = moe_twin::kvfp8::round_vector(&x[t * w..(t + 1) * w]);
+            let want = moe_vk::store_format::round(StorePrecision::Fp8, &x[t * w..(t + 1) * w]);
             let got = &y[t * w..(t + 1) * w];
             for (g, e) in got.iter().zip(&want) {
                 assert!(
@@ -288,7 +288,7 @@ fn bytes_read_per_token_at_long_contexts() {
     };
     let (f, e) = (shape(StorePrecision::F32), shape(StorePrecision::Fp8));
     assert_eq!(f.bytes_per_token(), 2560);
-    assert_eq!(e.bytes_per_token(), 520 + 132);
+    assert_eq!(e.bytes_per_token(), 528 + 132);
     for context in [18_000u64, 100_000, 262_144] {
         let read = |s: &StoreShape| {
             let layers = 9u64;

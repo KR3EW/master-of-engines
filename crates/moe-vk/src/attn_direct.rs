@@ -10,17 +10,25 @@ use crate::{
 /// The two high address bits tag a pool or the pending records in P1.
 /// A storage buffer has at most 2^32 bytes, so a vec4 index fits in 28 bits.
 pub fn sources(l: &AttnLayout, strict: bool) -> Result<(KernelSrc, KernelSrc)> {
-    if l.fp8 || l.shape != AttnShape::NANO || l.page != 256 {
-        return Err(Error::Plan("direct attention needs F32 nano pages".into()));
+    if l.shape != AttnShape::NANO || l.page != 256 {
+        return Err(Error::Plan("direct attention needs nano pages".into()));
     }
     let mut k = chunk_kloop(l, strict)?;
     let id = format!("{}/direct", k.id);
     k.glsl = k.glsl.replace(&k.id, &id);
     k.id = id;
+    let packed = l.store.packed();
+    if packed {
+        let (old, new) = ("{ vec4 v[]; } KVC;", "{ uint v[]; } KVC;");
+        if k.glsl.matches(old).count() != 1 {
+            return Err(Error::Plan(format!("missing attention anchor {old}")));
+        }
+        k.glsl = k.glsl.replacen(old, new, 1);
+    }
     for (old, new) in [
         (
             "layout(std430, set = 0, binding = 4) readonly buffer B4 { uint t[]; } T;",
-            LOAD,
+            if packed { LOAD_PACKED } else { LOAD },
         ),
         (
             "uint J = T.t[RT + r * 16u + 4u];",
@@ -44,7 +52,28 @@ pub fn sources(l: &AttnLayout, strict: bool) -> Result<(KernelSrc, KernelSrc)> {
     let id = format!("attn-address/{}", l.name());
     let mut glsl = header(ATTN_LS, true, &id);
     glsl.push_str(&l.defines());
-    glsl.push_str(MAP);
+    if packed {
+        // Word addresses of records: those of the pages, or of the pending slots with a tag.
+        let mut map = MAP.to_owned();
+        for (old, new) in [
+            (
+                "addr=(T.t[pe]<<30u)|((T.t[pe+1u]+(s&(PAGE-1u))*KVW)>>2u);",
+                "addr=T.t[pe+1u]+(s&(PAGE-1u))*KREC;",
+            ),
+            (
+                "addr=0x80000000u|((P1+slot*P1S+AH*DA)>>2u);",
+                "addr=0x40000000u|(slot*PKS+KVW);",
+            ),
+        ] {
+            if map.matches(old).count() != 1 {
+                return Err(Error::Plan(format!("missing address anchor {old}")));
+            }
+            map = map.replacen(old, new, 1);
+        }
+        glsl.push_str(&map);
+    } else {
+        glsl.push_str(MAP);
+    }
     Ok((KernelSrc { id, glsl }, k))
 }
 const MAP: &str = r#"
@@ -78,6 +107,16 @@ vec4 fetchKV(uint addr,uint c){
  if(addr>=0x80000000u) return A.a[i];
  if(addr>=0x40000000u) return SECOND.v[i];
  return KVC.v[i];
+}
+"#;
+/// The second pool binding holds the pending slots.
+const LOAD_PACKED: &str = r#"
+layout(std430,set=0,binding=4) readonly buffer B4 {uint t[];} MAP;
+layout(std430,set=0,binding=5) readonly buffer B5 {uint v[];} SECOND;
+vec4 fetchKV(uint addr,uint c){
+ uint i=addr&0x3fffffffu;
+ if(addr>=0x40000000u) return REC4(SECOND.v,i,c,KVW);
+ return REC4(KVC.v,i,c,KVW);
 }
 "#;
 /// Two independent 64-way reductions per group. Sixteen groups now cover
@@ -228,7 +267,7 @@ mod tests {
             page: 256,
             max_pages: 72,
             stage: 3,
-            fp8: false,
+            store: crate::kvstore::StorePrecision::F32,
         };
         let (_, k) = sources(&l, true).unwrap();
         let four = quad(k.clone()).unwrap();

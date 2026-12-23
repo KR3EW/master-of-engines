@@ -38,10 +38,11 @@ use crate::error::{Error, Result};
 use crate::indexer::{IDX_LS, IdxKernel};
 use crate::kernelgen::{DenseKey, KernelKey, RowPlan, WeightFormat, def, header};
 use crate::kernels::{CostModel, Kernels};
-use crate::kvstore::{KvStore, PassLayout, StoreRow};
+use crate::kvstore::{KvStore, PassLayout, StorePrecision, StoreRow};
 use crate::mathfn;
 use crate::pack::{PackedMatrix, ScaleData};
 use crate::seq::{Program, Stage, Work};
+use crate::store_format::{read_glsl, record_words, write_glsl};
 use std::collections::BTreeMap;
 
 #[path = "attn_direct.rs"]
@@ -107,8 +108,8 @@ pub struct AttnLayout {
     pub max_pages: u32,
     /// Rows the large work buffers are sized for.
     pub stage: u32,
-    /// The store keeps FP8 records ([`crate::kvstore::StorePrecision::Fp8`]).
-    pub fp8: bool,
+    /// Format of the records of the store.
+    pub store: StorePrecision,
 }
 
 impl AttnLayout {
@@ -170,21 +171,13 @@ impl AttnLayout {
     fn kvw(&self) -> u32 {
         2 * self.shape.head_dim
     }
-    /// Words of a KV record in a page (FP8: codes of key and value, two scales).
+    /// Words of a KV record in a page.
     fn krec(&self) -> u32 {
-        if self.fp8 {
-            self.shape.head_dim / 2 + 2
-        } else {
-            self.kvw()
-        }
+        record_words(self.store, self.kvw())
     }
     /// Words of an indexer-key record in a page.
     fn irec(&self) -> u32 {
-        if self.fp8 {
-            self.shape.idx_dim / 4 + 1
-        } else {
-            self.shape.idx_dim
-        }
+        record_words(self.store, self.shape.idx_dim)
     }
 
     /// Short name for kernel keys.
@@ -201,7 +194,11 @@ impl AttnLayout {
             s.idx_eps.to_bits(),
             self.page,
             self.max_pages,
-            if self.fp8 { "-kv8" } else { "" }
+            match self.store {
+                StorePrecision::F32 => "",
+                StorePrecision::F16 => "-kv16",
+                StorePrecision::Fp8 => "-kv8g",
+            }
         )
     }
 
@@ -247,7 +244,7 @@ impl AttnLayout {
         o.push_str(&fbits("INV_D", 1.0 / s.dim as f32));
         o.push_str(&fbits("INV_DI", 1.0 / s.idx_dim as f32));
         o.push_str("#define NEG_BIG (-3.0e38)\n");
-        if self.fp8 {
+        if self.store.packed() {
             let (da, di) = (s.head_dim, s.idx_dim);
             for (name, v) in [
                 ("KREC", self.krec()),
@@ -257,7 +254,10 @@ impl AttnLayout {
             ] {
                 def(&mut o, name, v);
             }
-            o.push_str(KV8_FUNCS);
+            if self.store == StorePrecision::Fp8 {
+                o.push_str(KV8_FUNCS);
+            }
+            o.push_str(read_glsl(self.store));
         }
         o
     }
@@ -305,17 +305,18 @@ impl AttnKernel {
                 s.push_str(LN_SHARED);
                 s.push_str(&PREP.replace("__LN__", LN_BODY));
             }
-            AttnKernel::Post if l.fp8 => {
+            AttnKernel::Post if l.store.packed() => {
                 s.push_str(&mathfn::glsl());
                 s.push_str(LN_SHARED);
-                s.push_str(&POST_FP8.replace("__LN__", LN_BODY));
+                s.push_str(write_glsl(l.store));
+                s.push_str(&POST_PACKED.replace("__LN__", LN_BODY));
             }
             AttnKernel::Post => {
                 s.push_str(&mathfn::glsl());
                 s.push_str(LN_SHARED);
                 s.push_str(&POST.replace("__LN__", LN_BODY));
             }
-            AttnKernel::Gather if l.fp8 => s.push_str(GATHER_FP8),
+            AttnKernel::Gather if l.store.packed() => s.push_str(GATHER_PACKED),
             AttnKernel::Gather => s.push_str(GATHER),
             AttnKernel::Chunk => {
                 s.push_str(&mathfn::glsl());
@@ -453,30 +454,26 @@ int kv8_k(float m) {
 float kv8_pow2(int k) { return uintBitsToFloat(uint(k + 127) << 23u); }
 "#;
 
-/// Like `POST` for FP8 stores: the pending slot gets the values rounded to
-/// their FP8 storage (what the rows of the same pass read) and the encoded
-/// record (what the commit copies into the pages).
-const POST_FP8: &str = r#"
+/// `POST` for packed stores: a pending slot gets the rounded values and the record.
+const POST_PACKED: &str = r#"
 layout(std430, set = 0, binding = 1) readonly buffer B1 { float a[]; } A;
 layout(std430, set = 0, binding = 2) writeonly buffer B2 { uint v[]; } PK;
 layout(std430, set = 0, binding = 3) writeonly buffer B3 { uint v[]; } PI;
 layout(std430, set = 0, binding = 4) readonly buffer B4 { float w[]; } NW;
 layout(std430, set = 0, binding = 5) buffer B5 { uint h[]; } H;
 shared float kish[DI];
-shared float mxs[LS];
 #define LN_N DI
 #define LN_INV_N INV_DI
 #define LN_IN(i) A.a[kb + (i)]
 #define LN_OUT(i) kish[(i)]
 #define LN_GAIN(i) NW.w[2u * D + (i)]
 #define LN_BIAS(i) NW.w[2u * D + DI + (i)]
-// Largest magnitude: per lane, then a tree of max (order does not matter).
-#define VMAX(N, GET, OUT) { float m_ = 0.0; for (uint i_ = lane; i_ < (N); i_ += LS) m_ = max(m_, abs(GET(i_))); mxs[lane] = m_; barrier(); for (uint st_ = LS >> 1u; st_ > 0u; st_ >>= 1u) { if (lane < st_) mxs[lane] = max(mxs[lane], mxs[lane + st_]); barrier(); } OUT = mxs[0]; barrier(); }
 #define KI_AT(i) kish[(i)]
-#define K_AT(i) A.a[qb + (i)]
-#define V_AT(i) A.a[qb + DA + (i)]
-// Rounds N values at GET: rounded floats to FOUT, codes (four to a word) to WOUT.
-#define ENC(N, GET, K, FOUT, WOUT) for (uint w_ = lane; w_ < (N) / 4u; w_ += LS) { uint word_ = 0u; for (uint q_ = 0u; q_ < 4u; q_++) { uint c_ = kv8_enc(GET(4u * w_ + q_) * kv8_pow2(-(K))); word_ |= c_ << (8u * q_); FOUT(4u * w_ + q_) = floatBitsToUint(kv8_dec(c_) * kv8_pow2(K)); } WOUT(w_) = word_; }
+#define KV_AT(i) A.a[qb + (i)]
+#define PI_WORD(w, x) PI.v[pi + DI + (w)] = (x)
+#define PI_BACK(i, x) PI.v[pi + (i)] = floatBitsToUint(x)
+#define PK_WORD(w, x) PK.v[pk + KVW + (w)] = (x)
+#define PK_BACK(i, x) PK.v[pk + (i)] = floatBitsToUint(x)
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint row = FIRST + gl_WorkGroupID.y;
@@ -486,29 +483,8 @@ __LN__
     uint qb = P1 + row * P1S + AH * DA;
     uint pk = row * PKS;
     uint pi = row * PIS;
-    float mi;
-    VMAX(DI, KI_AT, mi)
-    float mk;
-    VMAX(DA, K_AT, mk)
-    float mv;
-    VMAX(DA, V_AT, mv)
-    int ki = kv8_k(mi);
-    int kk = kv8_k(mk);
-    int kv = kv8_k(mv);
-#define PI_F(i) PI.v[pi + (i)]
-#define PI_W(w) PI.v[pi + DI + (w)]
-#define PK_F(i) PK.v[pk + (i)]
-#define PK_KW(w) PK.v[pk + 2u * DA + (w)]
-#define PV_F(i) PK.v[pk + DA + (i)]
-#define PK_VW(w) PK.v[pk + 2u * DA + DA / 4u + (w)]
-    ENC(DI, KI_AT, ki, PI_F, PI_W)
-    ENC(DA, K_AT, kk, PK_F, PK_KW)
-    ENC(DA, V_AT, kv, PV_F, PK_VW)
-    if (lane == 0u) {
-        PI.v[pi + DI + DI / 4u] = floatBitsToUint(kv8_pow2(ki));
-        PK.v[pk + 2u * DA + DA / 2u] = floatBitsToUint(kv8_pow2(kk));
-        PK.v[pk + 2u * DA + DA / 2u + 1u] = floatBitsToUint(kv8_pow2(kv));
-    }
+    PACK(DI, KI_AT, PI_WORD, PI_BACK)
+    PACK(KVW, KV_AT, PK_WORD, PK_BACK)
     if (lane < IH) {
         PREC float om = A.a[kb + DI + lane] * OMEGA_SCALE;
         H.h[OMH + row * 8u + lane] = floatBitsToUint(om);
@@ -516,9 +492,8 @@ __LN__
 }
 "#;
 
-/// Like `GATHER` for FP8 stores: records of the pages are decoded, pending
-/// slots hold the rounded values as `f32`.
-const GATHER_FP8: &str = r#"
+/// Like `GATHER` for packed stores: the records of the pages and of the pending slots.
+const GATHER_PACKED: &str = r#"
 layout(std430, set = 0, binding = 1) readonly buffer B1 { uint u[]; } SRC;
 layout(std430, set = 0, binding = 2) readonly buffer B2 { uint s[]; } SEL;
 layout(std430, set = 0, binding = 3) readonly buffer B3 { uint t[]; } T;
@@ -530,23 +505,17 @@ void main() {
     if (j >= T.t[rt + 4u]) return;
     uint s = T.t[rt + 3u] != 0u ? SEL.s[r * TOPK + j] : j;
     uint n0 = T.t[rt + 1u];
-    uint dst = ((r * TOPK + j) * KVW) >> 2u;
+    uint src;
     if (s < n0) {
         uint pe = PG + (T.t[rt] * MAXP + (s >> PSHIFT)) * 2u;
         if (T.t[pe] != pc.p[1]) return;
-        uint src = T.t[pe + 1u] + (s & (PAGE - 1u)) * KREC;
-        vec4 sk = vec4(uintBitsToFloat(SRC.u[src + DA / 2u]));
-        vec4 sv = vec4(uintBitsToFloat(SRC.u[src + DA / 2u + 1u]));
-        for (uint i = 0u; i < DA / 4u; i++) KVC.v[dst + i] = kv8_dec4(SRC.u[src + i]) * sk;
-        for (uint i = 0u; i < DA / 4u; i++) KVC.v[dst + DA / 4u + i] = kv8_dec4(SRC.u[src + DA / 4u + i]) * sv;
+        src = T.t[pe + 1u] + (s & (PAGE - 1u)) * KREC;
     } else {
         if (pc.p[1] != 0xFFFFFFFFu) return;
-        uint src = T.t[rt + 8u + (s - n0)] * PKS;
-        for (uint i = 0u; i < KVW / 4u; i++) {
-            uint o = src + 4u * i;
-            KVC.v[dst + i] = uintBitsToFloat(uvec4(SRC.u[o], SRC.u[o + 1u], SRC.u[o + 2u], SRC.u[o + 3u]));
-        }
+        src = T.t[rt + 8u + (s - n0)] * PKS + KVW;
     }
+    uint dst = ((r * TOPK + j) * KVW) >> 2u;
+    for (uint i = 0u; i < KVW / 4u; i++) KVC.v[dst + i] = REC4(SRC.u, src, i, KVW);
 }
 "#;
 
@@ -1187,7 +1156,7 @@ impl AttnOp {
             page: st.page_tokens,
             max_pages: spec.max_context.div_ceil(st.page_tokens).max(1),
             stage: spec.stage,
-            fp8: st.fp8(),
+            store: st.precision,
         };
         let rows = u64::from(spec.stage);
         let sizes = [
@@ -1275,7 +1244,8 @@ impl AttnOp {
         let wide = fast.dattn_wide;
         let direct = (stage <= 4 || wide)
             && (1..=2).contains(&nbuf)
-            && !l.fp8
+            // Packed: the second pool binding is that of the pending slots.
+            && (!l.store.packed() || nbuf == 1)
             && s == AttnShape::NANO
             && l.page == 256
             && fast.dattn_direct;
@@ -1538,7 +1508,11 @@ impl AttnOp {
                         act,
                         part,
                         kvc,
-                        store.kv_buffer(nbuf - 1),
+                        if l.store.packed() {
+                            store.pending_kv()
+                        } else {
+                            store.kv_buffer(nbuf - 1)
+                        },
                     ]
                 } else {
                     [kvc, act, part, tab, tab]
@@ -1906,7 +1880,7 @@ mod tests {
             page: 256,
             max_pages: 1024,
             stage: 4,
-            fp8: false,
+            store: StorePrecision::F32,
         };
         check_shape(&AttnShape::NANO).unwrap();
         assert_eq!(l.p1() % 4, 0);
