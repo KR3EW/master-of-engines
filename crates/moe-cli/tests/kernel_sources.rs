@@ -71,10 +71,12 @@ fn faults(list: &str, origin: &str, generated: &BTreeMap<String, Source>) -> Vec
     out
 }
 
-fn generate(out: &Path) -> BTreeMap<String, Source> {
+/// Runs `moe kernels` and returns what it says.
+fn moe_kernels(out: &Path, more: &[&str]) -> String {
     let done = Command::new(env!("CARGO_BIN_EXE_moe"))
         .args(["kernels", "--out"])
         .arg(out)
+        .args(more)
         .env("GLSLC", "/nonexistent/glslc")
         .env("MOE_VULKAN_LIB", "/nonexistent/vulkan")
         // Every walk asks for tens of gigabytes of zero memory and writes little of it. The
@@ -91,6 +93,11 @@ fn generate(out: &Path) -> BTreeMap<String, Source> {
         "moe kernels ended with {}\n{text}",
         done.status
     );
+    text.into_owned()
+}
+
+fn generate(out: &Path) -> BTreeMap<String, Source> {
+    moe_kernels(out, &[]);
     let report: Value =
         serde_json::from_slice(&std::fs::read(out.join("kernels.json")).unwrap()).unwrap();
     report["kernels"]
@@ -152,4 +159,26 @@ fn every_module_comes_from_the_generator() {
     let mut other = generated.clone();
     other.insert(name.clone(), ("0".repeat(64), names.clone()));
     one(LIST, ORIGIN, &other, "another source");
+}
+
+/// The warm-up reads the long prompt as a whole only once. Still every kernel that serves later
+/// ran alone in both of the first rounds: for one user and for eight, and
+/// with growing memory. A device stops at the first kernel for which that is not so.
+#[test]
+fn every_kernel_runs_alone_in_two_rounds() {
+    for (setting, users) in [
+        ("preset/c24576/p10240", "1"),
+        ("preset/c24576/p10240", "8"),
+        // Memory that grows with the conversations warms up at its first size.
+        ("grow/c131072/p4096", "1"),
+    ] {
+        let dir = TempDir::new("warm-rounds").unwrap();
+        let text = moe_kernels(
+            &dir.path().join("sources"),
+            &["--only", setting, "--rounds", users],
+        );
+        let proven: Vec<&str> = text.lines().filter(|l| l.starts_with("rounds: ")).collect();
+        println!("{setting}, {users}: {proven:?}");
+        assert!(!proven.is_empty());
+    }
 }

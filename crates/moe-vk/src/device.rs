@@ -857,6 +857,9 @@ pub struct CacheWalk {
     /// Number (word 2 of the SPIR-V) and key of every pipeline: connects the
     /// keys to the sources of [`crate::compile::Compiler::record_sources`].
     pub(crate) pipelines: Vec<(u32, String)>,
+    /// Round of the warm-up, and the rounds each pipeline was used in, as bits.
+    pub(crate) round: u8,
+    pub(crate) rounds: HashMap<u32, u8>,
 }
 
 /// An empty compute kernel (`void main() {}`, 64 lanes): stands in, during a
@@ -1394,6 +1397,8 @@ impl Gpu {
                         skipped_submissions: 0,
                         not_created: Vec::new(),
                         pipelines: Vec::new(),
+                        round: 0,
+                        rounds: HashMap::new(),
                     }),
                     cfg,
                     abort_bound,
@@ -2167,6 +2172,26 @@ impl Gpu {
         self.cache_walk.as_ref()
     }
 
+    /// The round of the warm-up that follows, for [`Gpu::unproven`].
+    pub fn note_walk_round(&mut self, round: u8) {
+        if let Some(walk) = &mut self.cache_walk {
+            walk.round = round;
+        }
+    }
+
+    /// In a walk that went through all rounds: how many pipelines the last one used, and the
+    /// keys of those the first two did not both run. A device would stop at these.
+    pub fn unproven(&self) -> (usize, Vec<&str>) {
+        let rounds = self.cache_walk.as_ref().map(|w| &w.rounds);
+        let last = rounds.into_iter().flatten().filter(|(_, r)| **r & 4 != 0);
+        let (mut used, mut missing) = (0, Vec::new());
+        for (id, _) in last.inspect(|_| used += 1).filter(|(_, r)| **r & 3 != 3) {
+            let key = self.pipe_keys.iter().find(|(_, p)| p.0 == *id);
+            missing.push(key.map_or("?", |(k, _)| k.as_str()));
+        }
+        (used, missing)
+    }
+
     /// Begins the walk: from here on a run is skipped instead of refused
     /// (see [`CacheWalk`]). An error on a device that was not opened for a
     /// walk: a device that computes never skips a run.
@@ -2467,7 +2492,7 @@ impl Gpu {
                 })
                 .filter(|(b, _, _)| self.buf(*b).is_ok_and(|b| b.bound.is_some()))
                 .collect(),
-            used: if audit::active() {
+            used: if audit::active() || self.cache_walk.is_some() {
                 submissions
                     .iter()
                     .flatten()
@@ -3007,6 +3032,9 @@ impl Gpu {
             // The counters follow the plan, as the callers expect of a run;
             // what was skipped is counted in the walk.
             walk.skipped_submissions += rec.cbs.len() as u64;
+            for id in &rec.used {
+                *walk.rounds.entry(*id).or_default() |= 1 << walk.round;
+            }
             if mode == RunMode::Measured {
                 stats.seconds = vec![0.0; rec.cbs.len()];
             }

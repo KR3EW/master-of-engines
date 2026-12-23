@@ -1536,6 +1536,16 @@ impl VkBackend {
         })
     }
 
+    /// Conversations that can be open at the same time.
+    pub fn max_conversations(&self) -> u32 {
+        self.opts.max_conversations
+    }
+
+    /// [`Gpu::note_walk_round`].
+    pub fn note_walk_round(&mut self, round: u8) {
+        self.gpu.note_walk_round(round);
+    }
+
     /// The sources of all kernels a walk asked for and the keys their pipelines
     /// have, if the backend was opened with [`VkOptions::record_sources`].
     pub fn recorded_kernels(&self) -> Vec<(crate::compile::KernelSource, Vec<String>)> {

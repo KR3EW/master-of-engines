@@ -222,6 +222,9 @@ pub struct BackendArgs {
     /// (`moe batch --kernel-cache-for`); not an option of the command line of its own.
     #[arg(skip)]
     pub cache_walk: Option<moe_vk::device::WalkDevice>,
+    /// All rounds of the warm-up also where nothing computes (`moe kernels --rounds`).
+    #[arg(skip)]
+    pub all_rounds: bool,
 }
 
 /// A loaded backend of either kind.
@@ -701,16 +704,23 @@ fn load_vulkan(
         backend.set_draft_shortlist_in_step(true);
     }
     // The first two rounds prove every kernel by itself; to ask for the kernels one is enough.
-    let first = if moe_vk::null_driver::enabled() { 2 } else { 0 };
-    for isolated in &[true, true, false][first..] {
-        let isolated = *isolated;
+    let first = if moe_vk::null_driver::enabled() && !args.all_rounds {
+        2
+    } else {
+        0
+    };
+    let mut handed_on = WarmRounds::default();
+    for (round, isolated) in [true, true, false].into_iter().enumerate().skip(first) {
         moe_vk::audit::advance();
+        backend.note_walk_round(round as u8);
         backend.warm_mode(isolated);
         if !isolated {
             backend.set_submission_limits(args.budget * 0.5, args.abort_after);
         }
+        handed_on.keep = isolated;
         let (elapsed, two_rows) = warm_up(
             &mut backend,
+            &mut handed_on,
             args.max_pass_rows as usize,
             args.profile.as_ref().is_some_and(|p| p.chain),
             args.profile.as_ref().is_some_and(|p| p.one),
@@ -724,6 +734,17 @@ fn load_vulkan(
         rounds.push(elapsed);
         seconds += elapsed;
         backend.reset_prefill_learning();
+    }
+    if args.all_rounds {
+        let (used, missing) = backend.gpu().unproven();
+        if used == 0 || !missing.is_empty() {
+            return Err(format!(
+                "{} of {used} kernels not proven alone in both rounds: {}",
+                missing.len(),
+                missing.join(", ")
+            ));
+        }
+        eprintln!("rounds: {used} kernels, each alone in both");
     }
     backend.set_submission_limits(args.budget, args.abort_after);
     // Folding changes the submissions, not the kernels, and needs measured rehearsals.
@@ -908,8 +929,26 @@ pub fn first_use_limit(abort_after: f64, first_use: Option<f64>) -> Result<f64, 
 /// runs under the abort limit the backend has: this function changes no limit. Returns the
 /// seconds it took. Changes no state the engine sees (its conversations are closed again).
 /// With `wide` one user's passes of eight rows are folded like the smaller ones.
+/// The long prompt of the warm-up between two rounds: read, with the state one chunk before
+/// its end at hand.
+struct WarmPrompt {
+    before_last: <VkBackend as moe_core::Backend>::Checkpoint,
+}
+
+/// What the rounds of the warm-up hand on.
+#[derive(Default)]
+struct WarmRounds {
+    long: Option<WarmPrompt>,
+    /// Another round follows, which goes on from the long prompt.
+    keep: bool,
+}
+
+/// One round of the warm-up. The first reads a prompt near the longest context as a whole and
+/// leaves it open; the others go back by one full chunk and read only that again, which is the
+/// largest work of every prompt kernel.
 fn warm_up(
     vk: &mut VkBackend,
+    rounds: &mut WarmRounds,
     max_rows: usize,
     chain: bool,
     one: bool,
@@ -989,11 +1028,11 @@ fn warm_up(
         // limit cover both indexer paths. Fork to exercise both samplers and
         // the non-MTP path without rereading the prefix or changing weights.
         let spare = if vk.has_blocks() { BLOCK_ROWS + 8 } else { 32 };
-        let long = (vk.warm_context() as usize)
+        let longest = (vk.warm_context() as usize)
             .checked_sub(spare)
             .ok_or_else(|| moe_vk::Error::Plan("warmup needs 32 spare positions".into()))?;
         let short = desc.attn.topk.saturating_sub(24).clamp(32, 516);
-        if long <= desc.attn.topk || long < short {
+        if longest <= desc.attn.topk || longest < short {
             return Err(moe_vk::Error::Plan(
                 "warmup context too small for indexer".into(),
             ));
@@ -1004,26 +1043,49 @@ fn warm_up(
         if vk.releases_prefill() {
             vk.release_prefill()?;
         }
-        for (i, want) in [short, long].into_iter().enumerate() {
+        // The long conversation stays open next to the short one, a copy or all users.
+        let stays = vk.max_conversations() as usize >= (users as usize + 2).max(3);
+        for (i, want) in [short, longest].into_iter().enumerate() {
             let conversation = i as u64 + 1;
-            vk.open(conversation)?;
             let chunk = vk.prefill_chunk().unwrap_or(2048).max(1);
-            let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
-                conversation,
-                tokens: warm_tokens(8, want, vocab),
-                options,
-                checkpoints_at: (chunk..want)
-                    .step_by(chunk)
-                    .chain(std::iter::once(want))
-                    .map(|p| p as u64)
-                    .collect(),
-                outputs: Vec::new(),
-                chunk,
-            })?;
-            if !task.is_native() && want >= vk.prefill_threshold() as usize {
-                return Err(moe_vk::Error::Plan("native prefill required".into()));
+            let tokens = warm_tokens(8, want, vocab);
+            // Where the last full chunk begins, for a prompt that stays.
+            let last = if i == 1 && stays {
+                want.saturating_sub(chunk)
+            } else {
+                0
+            };
+            let mut from = 0;
+            if let (1, Some(read)) = (i, &rounds.long) {
+                vk.rollback(conversation, &read.before_last)?;
+                from = last;
+            } else {
+                vk.open(conversation)?;
             }
-            while !vk.prefill_step(&mut task)?.done {}
+            let ends = [last, want].into_iter().filter(|&end| end > from);
+            for end in ends.collect::<Vec<_>>() {
+                let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
+                    conversation,
+                    tokens: tokens[from..end].to_vec(),
+                    options,
+                    checkpoints_at: (from + chunk..end)
+                        .step_by(chunk)
+                        .chain(std::iter::once(end))
+                        .map(|p| p as u64)
+                        .collect(),
+                    outputs: Vec::new(),
+                    chunk,
+                })?;
+                if !task.is_native() && end - from >= vk.prefill_threshold() as usize {
+                    return Err(moe_vk::Error::Plan("native prefill required".into()));
+                }
+                while !vk.prefill_step(&mut task)?.done {}
+                if end == last {
+                    let before_last = vk.checkpoint(conversation)?;
+                    rounds.long = Some(WarmPrompt { before_last });
+                }
+                from = end;
+            }
             let copy = conversation + 100;
             for vendor in [false, true] {
                 vk.fork(conversation, copy, None)?;
@@ -1100,7 +1162,12 @@ fn warm_up(
                 let fold = one && i == 1 && moe_vk::audit::in_bundled_warmup();
                 warm_users(vk, conversation, want, users as usize, fold, chain, &draws)?;
             }
-            vk.close(conversation)?;
+            if i == 0 {
+                vk.close(conversation)?;
+            } else if !rounds.keep || rounds.long.is_none() {
+                rounds.long = None;
+                vk.close(conversation)?;
+            }
         }
         // The prompt kernels of longer contexts, on a prompt of two chunks.
         for class in vk.further_classes() {

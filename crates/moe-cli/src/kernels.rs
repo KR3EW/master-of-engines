@@ -31,6 +31,10 @@ pub struct Args {
     /// Only the settings whose name contains this text (for a quick look; not the full set).
     #[arg(long)]
     only: Option<String>,
+    /// Goes through all rounds of the warm-up for this many users and fails if the last one uses
+    /// a kernel that the first two did not both run alone.
+    #[arg(long, value_name = "USERS")]
+    rounds: Option<u32>,
 }
 
 #[derive(clap::Parser)]
@@ -79,7 +83,7 @@ pub fn run(args: &Args) -> Result<String, String> {
                         .map_err(|e| format!("{}: {e}", file.display()))
                         .and_then(|()| {
                             let screened = name.starts_with(profile::SCREENED);
-                            walk(&dir.0, &file, *context, *chunk, screened)
+                            walk(&dir.0, &file, *context, *chunk, screened, args.rounds)
                         })
                         .map_err(|e| format!("settings {name}: {e}"));
                     if result.is_err() {
@@ -144,6 +148,7 @@ fn walk(
     context: u32,
     chunk: usize,
     screened: bool,
+    rounds: Option<u32>,
 ) -> Result<Recorded, String> {
     use clap::Parser as _;
     let grow = profile::GROWN
@@ -170,6 +175,8 @@ fn walk(
     args.kernel_cache = None;
     // Not the file of this machine: settings with the screen get a blank one below.
     args.head_screen = None;
+    args.all_rounds = rounds.is_some();
+    args.users = rounds.or(args.users);
     if screened {
         let vocab = crate::prepare::vocab(dir)?;
         args.screen = Some(std::sync::Arc::new(
