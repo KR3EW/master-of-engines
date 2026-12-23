@@ -43,7 +43,17 @@ matching cache. The preset does not silently fall back to another device.
 
 ## Computation
 
-`fast-v0` weights are shared by both paths. Prompt products use the `device-f16`
+Both paths read the same weights. The recipe `fast-v0` converts them in memory while they load:
+
+| Weights | Format |
+|---|---|
+| routed experts, token embedding | as published |
+| inputs of the GDP mixers | 4 bits |
+| dense layers, shared experts, projections around the routed experts | 5 bits |
+| outputs of the GDP mixers, sparse attention, output head | 6 bits |
+| router, indexer, input projection of the draft head | 8 bits |
+
+Norms and other small tensors keep their values. Prompt products use the `device-f16`
 class: FP16 operands on cooperative matrices with FP32 accumulators. The error
 check is a per-product bound, not a promise of bit equality to scalar FP32.
 Paired experts also have a different reduction order from the list path. They
@@ -60,8 +70,7 @@ All chunk limits are multiples of four for this reason. They gave the same
 bits on the full model for every prompt compared. Reading the same tokens after a prefix
 whose length is not a multiple of four can round differently.
 `moe serve` with the profile therefore continues prompts only at multiples of four and reads short
-rests on the same path. This is meant to round as a cold read does; equal tokens
-are not promised.
+rests on the same path. So reuse rounds as a cold read does.
 
 **Reading speed varies on this machine.** The rate follows the memory and fabric clocks, which the
 system chooses itself under the power limit. The same prompt of 18,071 tokens, read nine times in three

@@ -96,7 +96,7 @@ fewer than 32 tokens in any run has no rate. If the endpoint does not count reas
 
 | Tier | Meaning |
 |---|---|
-| `exact` | The engine computes what the reference implementation of the model vendor computes with the published weights. Nothing is pruned, shortened or approximated beyond that, and no approximation switch is set. Differences to the reference come only from floating-point arithmetic. This tier is the yardstick for all deviations. |
+| `exact` | The engine computes what the reference implementation of the model vendor computes with the published weights. Nothing is pruned, shortened or approximated beyond that, and no approximation switch is set. Differences to the reference come only from floating-point arithmetic. This tier is the yardstick for all deviations. That is the definition. MoE's own `exact` was checked against an independent PyTorch implementation on two tiny test models; it was never compared with the code of the vendor. |
 | `fast` | Anything else: weights converted to a smaller or faster representation, approximations, shortcuts. In MoE this is the default tier. Its deviation from `exact` is measured and published with every result. |
 
 The tier is declared in `settings.tier`. The declaration is not taken on trust: the accuracy numbers in the same file

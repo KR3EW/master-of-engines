@@ -10,9 +10,11 @@ numbers do and do not tell you.
 
 Every measurement compares a **candidate** with a **reference**.
 
-- The reference is the tier `exact`: the behaviour of the model vendor's reference, computed by
-  the scalar backend. It is slow, so its result can be stored once and reused (a *reference
-  pack*, see below).
+- The reference is the tier `exact`: the model as the vendor describes it, with the published
+  weights, computed by the scalar backend of MoE. It was checked against an independent PyTorch
+  implementation on two tiny test models, not on the full model. The code of the vendor was
+  never run for it. It is slow, so its result can be stored once and reused (a *reference pack*,
+  see below).
 - The candidate is whatever is being judged: a faster tier, another backend, a build with an
   approximation switched on. Every switch that can change the output is listed by name and value
   in the result (`candidate.approximations`). A result with an unlisted switch is wrong, however
@@ -217,8 +219,8 @@ Prompts of 411, 640, 1,024 and 2,048 tokens on the device of the profile.
 **Which versions.** 0.1.0, 0.1.1 and 0.1.2 use the same recipe. Their prompt kernels are the ones of series 2 or
 gave the same bits on the full model in every prompt compared.
 
-**What the profile approximates.** The recipe `fast-v0` stores part of the weights in 4 to 8 bits; the routed experts keep
-the published format. Reading a prompt uses FP16 operands, so its results are not bit-identical to generating the same
+**What the profile approximates.** The recipe `fast-v0` stores every weight matrix except the routed experts and the
+token embedding in 4 to 8 bits; those two keep the published format. Reading a prompt uses FP16 operands, so its results are not bit-identical to generating the same
 tokens; that rounding is part of the numbers of series 2. The experts of the generating kernels add in another fixed order.
 Every expert the model selects is computed, in every layer, for prompts, written tokens and drafts alike. The output head
 finds the token that all logits would give; shortcuts exist only in the draft head, whose proposals the model verifies.

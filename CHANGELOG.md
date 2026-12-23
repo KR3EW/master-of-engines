@@ -12,8 +12,11 @@
 - **Defaults of the profile `radeon-8060s` changed:** one or two draft rows in every pass, and
   copied text in chains of up to four rows.
 
-> **Placeholder:** speed and power of this version, measured on the full model over HTTP.
-> Until they are here, nothing says how much faster it is.
+**Measured** on the full model over HTTP, medians. One user: generating 77.6 tokens per second in
+English and 75.3 in German, reading English prompts of about 2k, 8k and 18k tokens at 1,343,
+1,454 and 1,424. Two, four and eight users in English: 106.7, 119.0 and 122.1 tokens per second
+together while all of them write, 90.0, 107.9 and 116.0 over the whole round. How it was measured, and why
+the values cannot be set against those of 0.1.1: README.
 
 ### Added
 
@@ -54,18 +57,26 @@
 - A finished answer is read again only after 300 ms without a request
   (`--reread-after-ms`). A turn that follows at once reads the answer and what is new together.
 - The log of a request named rates below zero, and the time per pass of another number of rows.
+- The documents said "straight from the original checkpoint" and "part of the weights in 4 to 8
+  bits". They now say which weights the profile converts while it loads: every matrix except the
+  routed experts and the token embedding. They also say what the exact mode was checked against.
+  The program did not change in this.
 
 ### Known limitations
 
-- An answer after reuse can differ from the answer to the same prompt read from the start.
-  Equal tokens are not promised.
+- Every answer compared after reuse on the full model had the tokens of a cold read: the profile
+  at 24576 tokens of context, greedy, one to eight users. Other settings were not compared.
 - With `--users` above 1, without a device profile and without `--hold`: a client that stops an
   answer and asks again at once has its whole prompt read again. The profile is not affected.
 - `--copy-rows` 5 to 8 with several users can put nine rows into a pass instead of eight. Equal
   bits are not promised then. The default of 4 is not affected.
 - Finished conversations take their memory at the start, and a short one takes as much as a long
   one.
-- The deviation of the generating kernels from the reference model is not measured yet.
+- Reading long prompts and serving many users are not the strengths of this version: eight users
+  together get hardly more tokens per second than four.
+- The first start takes several minutes when the model files are not in memory.
+- Text only: the image part of the model is not used.
+- The deviation of the generating kernels from the exact mode is not measured yet.
 
 ## 0.1.1
 

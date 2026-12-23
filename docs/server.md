@@ -202,9 +202,11 @@ on; its next turn then reads the earlier answer, as it was sent, and the new mes
 came before. This holds while the conversation is held and the earlier messages, the tools and the
 reasoning effort stay the same.
 
-Reuse saves reading, it does not promise the tokens of a cold read. The reuse is built to round
-as a cold read does, but an answer after reuse can differ from the answer to the same prompt
-read from the start, also with greedy sampling.
+Checked on the full model: profile `radeon-8060s`, 24576 tokens of context, greedy sampling, one
+to eight users, prompts of up to about 18,000 tokens. Every answer we compared after reuse had
+the tokens of a cold read. Other settings are built the same way but were not compared.
+
+Without a device profile and without `--hold` reuse does not promise the tokens of a cold read.
 
 `max_tokens` above the room left in the context is lowered and reported, not refused.
 

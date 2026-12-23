@@ -7,26 +7,31 @@ An inference engine built for one thing: running Mixture-of-Experts language mod
 
 ## Why MoE
 
-**Mixture-of-Experts models at full speed on a machine you own, straight from the original checkpoint, with numbers you
-can check yourself.**
+**Mixture-of-Experts models at full speed on a machine you own, loaded from the files the vendor
+published, with numbers you can check yourself.**
 
 - **Built only for Mixture-of-Experts.** Such a model is large, but each token uses only a small part of it. Kernels,
   memory layout and scheduling are designed around that one fact. There is no code path for dense models that would
   force a compromise.
-- **Accuracy stands next to speed.** We measure how far the fast mode is from the original model and publish what we
-  find, the worse values too. Mean `KL(exact ‖ fast)` in nats: 0.013 to 0.020 for reading English, 0.016 for reading
+- **Accuracy stands next to speed.** We measure how far the fast mode is from our own exact mode, which computes with
+  the published weights, and publish what we find, the worse values too. The exact mode itself was checked against
+  an independent PyTorch implementation of the model on two tiny test models, not on the full model and not
+  against the code of the vendor. Mean `KL(exact ‖ fast)` in nats: 0.013 to 0.020 for reading English, 0.016 for reading
   German, 0.028 for generating English. Answers in the chat format, the most common use, are not measured yet. These
   are our own measurements with small samples, not confirmed by others yet. No expert the model selects is left out and
   no layer is skipped, for drafted tokens either.
-  What the fast mode does approximate is named: part of the weights in 4 to 8 bits, FP16 products when reading, and
-  another order of sums in the experts when generating. The faster kernels added since 0.1.0 change no output bit.
+  What the fast mode does approximate is named: every weight matrix except the routed experts and the token embedding
+  in 4 to 8 bits, FP16 products when reading, and another order of sums in the experts when generating. The faster
+  kernels added since 0.1.0 change no output bit.
   [All values, method and limits](docs/accuracy.md#measured-the-fast-mode).
 - **No repacked download.** You load the files the model vendor published. Nobody has to wait for a converted version,
-  trust one, or host one. Weights are prepared in memory while they load.
+  trust one, or host one. The conversion happens on your machine: while loading, the fast profile turns every weight
+  matrix except the routed experts and the token embedding into 4 to 8 bits in memory. Those two keep their published
+  format.
 - **Drafting never decides.** The engine guesses tokens ahead to be faster, but the model itself verifies every single
   one before you see it. A wrong guess costs a little time, not a wrong word.
-- **Numbers you can repeat.** The figures below come from exactly the files attached to the release, with the benchmark
-  tool and the rules in this repository. We publish medians, not best runs, and we name what is not measured yet. On the
+- **Numbers you can repeat.** The figures below come from the `moe` and the kernel cache attached to the release, with the
+  benchmark tool and the rules in this repository. We publish medians, not best runs, and we name what is not measured yet. On the
   [leaderboard](leaderboard/README.md) a result counts as confirmed only after two other people have reproduced it.
   The GPU kernels can be repeated too: every kernel source comes from the generator in this repository, CI checks the
   sources (not yet the translated bytes), and [one command](docs/device-profile.md#building-the-modules-yourself) builds
@@ -41,6 +46,11 @@ can check yourself.**
 
 What we do not claim: that MoE is the fastest engine today. That is the goal, and the leaderboard is where it has to be
 shown, under the same rules for everyone.
+
+**Known limits of this version.** Reading long prompts and serving many users are not its strengths: a prompt of 18k
+tokens is read at about 1,424 tokens per second, and eight users together get hardly more than four
+(122.1 against 119.0 tokens per second while writing). The first start is long: with the model files not in memory
+the server was ready after 3.1 and 5.0 minutes in the two starts we measured. It reads text only, no images.
 
 ## Install and run
 
@@ -76,37 +86,51 @@ more where the machine has it, up to 85 GB, to keep finished conversations; `--h
 
 ## Measurements
 
-> **Placeholder:** the tables of speed below still show 0.1.1. The values of 0.1.2 follow after its measurement.
-
-Measured over HTTP with `moe-bench` under the [methodology](docs/methodology.md), one user, with exactly the files
-attached to the release.
+Measured over HTTP with `moe-bench` on December 23, 2026, with the `moe` and the kernel cache attached to the release. Tasks:
+[methodology](docs/methodology.md).
 
 | | Value |
 |---|---|
 | Device | Ryzen AI Max+ 395, Radeon 8060S, 128 GB, RADV (Mesa 26.3.2) |
-| Power limit | about 90 W; 90 W package power while generating, 87 W while reading (medians; highest reading 90 W, driver sensor) |
-| GPU clock | 2,539 MHz while generating, 2,391 MHz while reading (medians) |
-| Program version | 0.1.1, commit `147a298db029` |
+| Power limit | about 90 W; 90 W package power while generating, 87 W while reading (medians, driver sensor) |
+| GPU clock | 2,512 MHz while generating, 2,399 MHz while reading (medians) |
+| Program version | 0.1.2, commit `ef761402940c` |
 
 | Generation, tokens per second | English | German (additional series) |
 |---|---:|---:|
-| `decode-short` | 73.3 | 74.6 |
-| `decode-long` | 69.4 | 69.1 |
-| `agent-prose` | 63.5 | 61.8 |
-| `agent-code` | 68.2 | 67.8 |
-| `agent-extract` | 68.6 | 68.8 |
-| **Mean** | **68.6** | **68.4** |
+| `decode-short` | 91.0 (75.9 to 96.2) | 91.8 (75.2 to 96.5) |
+| `decode-long` | 75.9 (73.5 to 81.7) | 74.2 (71.4 to 77.0) |
+| `agent-prose` | 67.8 (65.9 to 71.1) | 64.5 (61.5 to 67.5) |
+| `agent-code` | 73.0 (70.5 to 80.1) | 70.8 (68.7 to 81.3) |
+| `agent-extract` | 80.3 (73.2 to 86.9) | 75.1 (74.2 to 82.4) |
+| **Mean of the medians** | **77.6** | **75.3** |
 
-| Reading a prompt, tokens per second | `prefill-2k` | `prefill-8k` | `prefill-18k` |
-|---|---:|---:|---:|
-| English | 1,347 | 1,418 | 1,403 |
+| Reading a prompt, tokens per second | English | German (additional series) |
+|---|---:|---:|
+| `prefill-2k` | 1,343 (1,321 to 1,398) | 1,317 (1,294 to 1,511) |
+| `prefill-8k` | 1,454 (1,398 to 1,498) | 1,439 (1,387 to 1,724) |
+| `prefill-18k` | 1,424 (1,391 to 1,491) | 1,402 (1,375 to 1,488) |
 
-Medians of 5 runs (`decode-short`, `decode-long`, `prefill-8k`) or 3 runs (the others), after one warm-up run each.
-Between the slowest and the fastest run of a task lay at most 13.0 % of its median. The release was tagged after the measurement: `moe` and the
-kernel cache are the measured bytes, `moe-bench` differs only in the commit it names. Reading speed varies more than
-that from start to start, with the memory clock the system chooses: see the [device profile](docs/device-profile.md).
+| Users at once, English | All together while all of them write | All together over the whole round | Slowest user while writing | First token, 95th percentile |
+|---:|---:|---:|---:|---:|
+| 2 | **106.7** (103.3 to 117.7) | 90.0 (88.2 to 98.0) | 54.5 | 1.0 s |
+| 4 | **119.0** (118.5 to 120.2) | 107.9 (107.5 to 108.8) | 30.5 | 2.1 s |
+| 8 | **122.1** (120.4 to 123.4) | 116.0 (114.4 to 117.3) | 16.0 | 4.5 s |
 
-Deviation of the fast mode from the reference model, mean `KL(exact ‖ fast)` in nats with 95 % intervals, all from our
+Medians, with the slowest and the fastest run in brackets: 10 runs for English `decode-short`,
+`decode-long`, `prefill-8k` and the rounds with several users, 6 for the rest, half of them after a second start of the
+server hours later.
+A round with several users: each sends a prompt of about 256 tokens at the same moment and gets 256 tokens.
+The server was started with `--users 8` for every row, also for one user, and every request asked for
+`reasoning_effort: high`. `moe-bench` was an earlier build than the attached one, with the same version of the task list.
+Prompt lengths were not fitted to the tokenizer. Because of these differences the values cannot be set against the tables
+of earlier versions.
+
+The release was tagged after the measurement. Since then only documents and one test
+changed: `moe` and the kernel cache are the measured bytes. Reading speed varies from start to start with the memory
+clock the system chooses: see the [device profile](docs/device-profile.md).
+
+Deviation of the fast mode from our own exact mode, mean `KL(exact ‖ fast)` in nats with 95 % intervals, all from our
 own measurements:
 
 | | Texts | Positions | Mean | Same most likely token |
@@ -124,7 +148,7 @@ result files still say `not-measured`. Method and limits: [accuracy](docs/accura
 
 - **Speed first.** Every design decision is judged by tokens per second on real hardware.
 - **Accuracy next to speed.** The device profile runs the fast mode; without a profile the weights are exact. The
-  deviation of the fast mode from the reference model belongs next to every speed figure. What is measured so far, and
+  deviation of the fast mode from the exact mode belongs next to every speed figure. What is measured so far, and
   what is not, is stated under Measurements.
 - **Start narrow, stay open.** First target: AMD Strix / Strix Halo / Gorgon class machines with unified memory.
   First model: Mistral 5 Nano. The backend and model interfaces are kept open for more hardware and models.

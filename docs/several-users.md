@@ -72,9 +72,9 @@ says. `--hold N` (1 to 64) holds at most N and leaves more memory to the rest of
 never raises the number above what fits. If N do not fit, `moe` starts with fewer. The log of the
 start names the number that counts (`"event":"held_conversations"`, `most`).
 
-Reuse saves reading, it does not promise the tokens of a cold read. The reuse is built to round
-as a cold read does, but an answer after reuse can differ from the answer to the same prompt
-read from the start, also with greedy sampling.
+Checked on the full model: profile `radeon-8060s`, 24576 tokens of context, greedy sampling, one
+to eight users, prompts of up to about 18,000 tokens. Every answer we compared after reuse had
+the tokens of a cold read. Other settings are built the same way but were not compared.
 
 ### Follow-up questions
 
@@ -108,20 +108,18 @@ Prompts are read one after the other. While others write, reading stops at least
 for one token of each (`--read-pause-ms`; half of that for prompts above 2048 tokens). A longer
 pause shortens the wait for a first token and makes the gaps of the others longer.
 
-## Preliminary numbers
+## Measured
 
-> **Preliminary.** One run of a build before the release, over HTTP on a Ryzen AI Max+ 395 with
-> Radeon 8060S and 128 GB, started once with `--users 8 --hold 4 --max-context 24576` for all
-> rows below. These values are replaced by those of the released files.
+`moe-bench` over HTTP on December 23, 2026, with the `moe` and the kernel cache attached to the release, on a Ryzen AI Max+
+395 with Radeon 8060S and 128 GB, started with `--users 8 --max-context 24576`:
 
-| Users | Tokens per second of all together while everybody writes, two rounds |
-|---:|---:|
-| 2 | 90.1 and 111.0 |
-| 4 | 131.7 and 131.6 |
-| 8 | 142.7 and 142.8 |
+| Users at once, English | All together while all of them write | All together over the whole round | Slowest user while writing | First token, 95th percentile |
+|---:|---:|---:|---:|---:|
+| 2 | **106.7** (103.3 to 117.7) | 90.0 (88.2 to 98.0) | 54.5 | 1.0 s |
+| 4 | **119.0** (118.5 to 120.2) | 107.9 (107.5 to 108.8) | 30.5 | 2.1 s |
+| 8 | **122.1** (120.4 to 123.4) | 116.0 (114.4 to 117.3) | 16.0 | 4.5 s |
 
-The table counts only the time in which all of them write. Reading the prompts and the end of a
-round, when some have finished, are not in it, so a whole round is slower.
-
-A single user got between 72 and 128 tokens per second in eight mixed tasks, one run each; the high
-values come from answers that repeat parts of the prompt.
+Medians of 10 runs, the slowest and the fastest in brackets. Each user sends a prompt of about 256 tokens at the
+same moment and gets 256 tokens. The first column counts only the time in which all of them write. The second is
+the whole round, with reading the prompts and the end, when some have finished. One user on the same server:
+[README](../README.md#measurements).
