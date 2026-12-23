@@ -190,9 +190,6 @@ pub struct Args {
     /// are the same either way.
     #[arg(long, default_value = "off", value_parser = ["off", "auto"])]
     background: String,
-    /// Set by the server for the process that prepares the file of `--head-screen`.
-    #[arg(long, hide = true)]
-    prepare_head_screen: bool,
     /// TCP port to bind on the configured host.
     #[arg(long)]
     port: Option<u16>,
@@ -375,39 +372,31 @@ pub fn run(args: &Args) -> Result<String, String> {
             error
         }
     })?;
-    let mut preparing = None;
+    // Without the file the server starts all the same and makes it when it is idle.
+    let mut missing = None;
     if backend.head_screen.is_some() {
-        let screen = crate::prepare::Screen::of(&args.model, &backend);
-        if args.prepare_head_screen {
-            backend.head_screen = None;
-            preparing = Some(screen?);
-        } else {
-            match screen.and_then(|s| s.open_or_make()) {
+        match crate::prepare::Screen::of(&args.model, &backend) {
+            Ok(screen) => match screen.open_and_tidy() {
                 Ok(data) => backend.screen = Some(data),
-                Err(why) => {
-                    crate::prepare::without(&why);
-                    backend.head_screen = None;
-                }
-            }
+                Err(why) => missing = Some((screen, why)),
+            },
+            Err(why) => log(&json!({"event": "preparation", "state": "skipped", "reason": why})),
+        }
+        if backend.screen.is_none() {
+            backend.head_screen = None;
         }
     }
-    // Two processes, two traces.
-    let trace = args.submission_trace.as_ref().map(|file| {
-        if preparing.is_some() {
-            file.with_extension("prepare.jsonl")
-        } else {
-            file.clone()
-        }
-    });
     moe_vk::audit::start_guarded(
-        trace.as_deref(),
+        args.submission_trace.as_deref(),
         backend.profile.as_ref().is_some_and(|p| p.direct),
     )?;
     moe_engine::enable_audit();
-    if let Some(screen) = preparing {
-        return screen.make(&args.model, &backend);
+    let mut loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
+    if let (Some((screen, why)), model::AnyBackend::Vulkan(vk)) = (missing, &mut loaded.backend)
+        && let Some(work) = screen.later(&args.model, &loaded.tokenizer, &why)
+    {
+        vk.set_spare_work(work);
     }
-    let loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));
     }

@@ -686,6 +686,7 @@ name = "moe-cli"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "libc",
  "moe-core",
  "moe-engine",
  "moe-format",

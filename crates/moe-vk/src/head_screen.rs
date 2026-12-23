@@ -95,12 +95,23 @@ fn norm64(v: impl Iterator<Item = f64>) -> f64 {
 
 /// Runs `f(first unit, part)` over the units of `out` on all cores.
 fn parallel<T: Send, F: Fn(usize, &mut [T]) + Sync>(out: &mut [T], unit: usize, f: F) {
-    let n = std::thread::available_parallelism().map_or(1, usize::from);
-    let units = (out.len() / unit).div_ceil(n).max(1);
+    let n = crate::spare::cores();
+    // Small parts, so that the work can stand still in between.
+    let units = (out.len() / unit).div_ceil(n * 16).max(1);
+    let parts = std::sync::Mutex::new(out.chunks_mut(units * unit).enumerate());
     std::thread::scope(|s| {
-        for (i, part) in out.chunks_mut(units * unit).enumerate() {
-            let f = &f;
-            s.spawn(move || f(i * units, part));
+        for _ in 0..n {
+            s.spawn(|| {
+                loop {
+                    crate::spare::turn();
+                    let next = parts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next();
+                    let Some((i, part)) = next else { break };
+                    f(i * units, part);
+                }
+            });
         }
     });
 }

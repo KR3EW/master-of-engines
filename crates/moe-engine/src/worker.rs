@@ -1707,6 +1707,12 @@ impl<B: Backend> Worker<B> {
         Ok(())
     }
 
+    /// [`Backend::rest`].
+    fn rest(&mut self, idle: bool) -> Result<(), String> {
+        let told = self.core.borrow_mut().backend.rest(idle);
+        told.map_err(|e| format!("work in idle time: {e}"))
+    }
+
     /// The device refused a longer conversation: everything ends, as with any other fault.
     fn proof_failed(&mut self, message: &str) {
         self.abort_all(message);
@@ -3898,6 +3904,10 @@ pub(crate) fn run<B: Backend>(
     worker.publish();
     'serve: loop {
         if worker.idle() {
+            if let Err(message) = worker.rest(true) {
+                worker.proof_failed(&message);
+                break;
+            }
             // A request that follows at once finds nothing begun.
             let early = match worker.to_settle {
                 Some(_) => match rx.recv_timeout(worker.config.settle_after) {
@@ -3910,6 +3920,7 @@ pub(crate) fn run<B: Backend>(
             let tends = worker.core.borrow().backend.tends_memory() || worker.disk.is_some();
             // Who waited for the server asks at once and should not meet a round of the proof.
             let mut quiet = worker.config.prove_after;
+            let mut spare_after = worker.config.spare_after;
             let command = loop {
                 if let Some(command) = early {
                     break command;
@@ -3926,6 +3937,26 @@ pub(crate) fn run<B: Backend>(
                         if let Err(message) = worker.prove_round() {
                             worker.proof_failed(&message);
                             break 'serve;
+                        }
+                        continue;
+                    }
+                    if worker.core.borrow().backend.has_spare_work() {
+                        match rx.recv_timeout(spare_after) {
+                            Ok(command) => break Some(command),
+                            Err(RecvTimeoutError::Disconnected) => break None,
+                            Err(RecvTimeoutError::Timeout) => {}
+                        }
+                        spare_after = Duration::ZERO;
+                        let step = worker.core.borrow_mut().backend.spare_step();
+                        if let Err(e) = step {
+                            worker.proof_failed(&format!("work in idle time: {e}"));
+                            break 'serve;
+                        }
+                        if tends {
+                            worker.tend_disk();
+                            if !worker.idle() {
+                                continue 'serve;
+                            }
                         }
                         continue;
                     }
@@ -3974,6 +4005,10 @@ pub(crate) fn run<B: Backend>(
                     break;
                 }
             }
+        }
+        if let Err(message) = worker.rest(false) {
+            worker.proof_failed(&message);
+            break;
         }
         loop {
             match rx.try_recv() {

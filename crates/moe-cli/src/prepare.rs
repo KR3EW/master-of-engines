@@ -1,28 +1,28 @@
-//! The file of `--head-screen`: found, checked, and made on this machine from the checkpoint
-//! alone if it is missing or damaged.
+//! What a server prepares for its next start: files made on this machine from the checkpoint
+//! alone. So far the file of `--head-screen`.
 //!
-//! The screen needs a rotation, and a good rotation needs final states of the model. The server
-//! starts itself once more as a process of its own, which loads the model as usual without the
-//! screen, reads the texts below in ordinary write passes, frees the device, computes the file
-//! and ends. A second process keeps the admission of the device as it is: one load, one warm-up,
-//! one admission per process. The texts are part of the evaluation corpus of this project (CC0).
+//! The screen needs a rotation, and a good rotation needs final states of the model. A server
+//! without the file starts at once and works without it. While nobody asks for anything it reads
+//! the texts below, one writing pass at a time, computes the file on a few cores and stores it
+//! for the next start. A request interrupts all of that. The texts are part of the evaluation
+//! corpus of this project (CC0); nothing a user wrote is ever used.
+//!
+//! Nothing here ends a server: what cannot be done is a line in the log.
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use moe_core::{Backend as _, PassOptions, Row, RowRequest};
 use moe_tokenizer::{ChatRequest, Message, PromptFormat};
+use moe_vk::backend::VkBackend;
 use moe_vk::head::SampleSpec;
 use moe_vk::head::screen::{ScreenBasis, ScreenData};
+use moe_vk::spare::SpareWork;
 use serde_json::json;
 
-use crate::model::{self, AnyBackend, BackendArgs};
-
-/// The hidden option of the second process.
-pub const OPTION: &str = "--prepare-head-screen";
+use crate::model::{self, BackendArgs};
 
 macro_rules! corpus {
     ($($file:literal),* $(,)?) => {
@@ -81,48 +81,42 @@ fn sequences(tokenizer: &moe_tokenizer::Tekken) -> Result<Vec<Vec<u32>>, String>
         .collect()
 }
 
-/// Final states of the model along `tokens`, in the passes the warm-up has admitted.
-fn read(
-    vk: &mut moe_vk::backend::VkBackend,
-    conversation: u64,
+/// The conversation of the steps; the engine counts from 1.
+const CONVERSATION: u64 = 1 << 41;
+
+/// One pass of `ROWS` tokens from `at` on, as the warm-up has admitted it.
+fn pass(
+    vk: &mut VkBackend,
+    at: usize,
     tokens: &[u32],
     states: &mut Vec<f32>,
-) -> Result<(), String> {
+) -> Result<(), moe_vk::Error> {
     let options = PassOptions { mtp_context: true };
-    vk.open(conversation).map_err(|e| e.to_string())?;
-    for (pass, part) in tokens.as_chunks::<ROWS>().0.iter().enumerate() {
-        let at = pass * ROWS;
-        let rows: Vec<RowRequest> = part
-            .iter()
-            .enumerate()
-            .map(|(i, &token)| RowRequest {
-                row: Row {
-                    conversation,
-                    position: (at + i) as u64,
-                    parent: i.checked_sub(1).map(|p| p as u32),
-                },
-                token,
-                logits: true,
+    let rows: Vec<RowRequest> = (0u32..)
+        .zip(tokens)
+        .map(|(i, &token)| RowRequest {
+            row: Row {
+                conversation: CONVERSATION,
+                position: at as u64 + u64::from(i),
+                parent: i.checked_sub(1),
+            },
+            token,
+            logits: true,
+        })
+        .collect();
+    let draws: Vec<_> = (0..tokens.len())
+        .map(|i| {
+            Some(SampleSpec {
+                position: (at + i + 1) as u64,
+                ..SampleSpec::greedy()
             })
-            .collect();
-        let draws: Vec<_> = (0..ROWS)
-            .map(|i| {
-                Some(SampleSpec {
-                    position: (at + i + 1) as u64,
-                    ..SampleSpec::greedy()
-                })
-            })
-            .collect();
-        let (output, _) = vk
-            .forward_draw(&rows, &options, &draws)
-            .map_err(|e| e.to_string())?;
-        for i in 0..ROWS {
-            states.extend_from_slice(output.hidden(i));
-        }
-        vk.commit(&(0..ROWS as u32).collect::<Vec<_>>())
-            .map_err(|e| e.to_string())?;
+        })
+        .collect();
+    let (output, _) = vk.forward_draw(&rows, &options, &draws)?;
+    for i in 0..tokens.len() {
+        states.extend_from_slice(output.hidden(i));
     }
-    vk.close(conversation).map_err(|e| e.to_string())
+    vk.commit(&(0..tokens.len() as u32).collect::<Vec<_>>())
 }
 
 /// Writes the file so that it is complete or absent.
@@ -174,18 +168,6 @@ pub struct Screen {
     recipe: moe_pack::Recipe,
 }
 
-/// Bytes of the file for the first supported model, a little more than it takes.
-const FILE_BYTES: usize = 540_000_000;
-
-/// Says that the program goes on without the screen, and why.
-pub fn without(why: &str) {
-    eprintln!(
-        "{}",
-        json!({"event": "head_screen_off", "reason": why,
-            "message": "Going on without the file: the answers are the same, writing is slower."})
-    );
-}
-
 impl Screen {
     /// Names the file. Reads the headers and samples of the weight files.
     pub fn of(dir: &Path, args: &BackendArgs) -> Result<Screen, String> {
@@ -231,108 +213,26 @@ impl Screen {
         Ok(Arc::new(screen))
     }
 
-    /// The file, made in a second process if it is missing or does not pass the check.
-    pub fn open_or_make(&self) -> Result<Arc<ScreenData>, String> {
+    /// The file if it can be used now. `Err`: why not; the server goes on without it.
+    pub fn open_and_tidy(&self) -> Result<Arc<ScreenData>, String> {
         let clock = Instant::now();
-        let why = if self.file.exists() {
-            match self.open() {
-                Ok(screen) => {
-                    eprintln!(
-                        "{}",
-                        json!({"event": "head_screen", "file": self.file,
-                            "seconds": clock.elapsed().as_secs_f64()})
-                    );
-                    return Ok(screen);
-                }
-                Err(e) => e,
-            }
-        } else {
-            "first start with this checkpoint and recipe".into()
-        };
-        eprintln!(
-            "{}",
-            json!({"event": "head_screen_missing", "file": self.file,
-                "key": self.key.to_string(), "reason": why,
-                "message": "Making a file with which the server writes faster; the answers are the \
-                    same without it. This start takes about four minutes longer, later ones do \
-                    not. --head-screen off does without."})
-        );
-        self.writable()?;
-        self.start()?;
-        // A file that fails right after it was made is not made a second time.
-        self.open()
-    }
-
-    /// Whether the directory takes a file of this size, found out before minutes go into it: a
-    /// disk that stays full must not cost them at every start.
-    fn writable(&self) -> Result<(), String> {
-        let probe = self.file.with_extension("probe");
-        store(&probe, &vec![0u8; FILE_BYTES])
-            .and_then(|()| std::fs::remove_file(&probe))
-            .map_err(|e| format!("{}: {e}", self.file.display()))
-    }
-
-    /// Starts the second process with the arguments of this one and waits for it. A stop of the
-    /// device ends this one too: nothing may open it again. After any other failure the server
-    /// goes on without the file.
-    fn start(&self) -> Result<(), String> {
-        let failed = |why: String| format!("{why}; {} was not made", self.file.display());
-        let program = std::env::current_exe().map_err(|e| failed(e.to_string()))?;
-        let mut child = std::process::Command::new(program)
-            .args(std::env::args_os().skip(1))
-            .arg(OPTION)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| failed(e.to_string()))?;
-        // `wait` would close the standard input, which means the end of the server to the child.
-        let hold = child.stdin.take();
-        let status = child.wait().map_err(|e| failed(e.to_string()))?;
-        drop(hold);
-        if status.success() {
-            Ok(())
-        } else if let Some(code @ (2 | 3)) = status.code() {
-            // A stop of the device or missing kernels: the caller tells them apart by the code.
-            eprintln!(
-                "moe: {}",
-                failed(format!("the second process ended with {code}"))
-            );
-            std::process::exit(code)
-        } else {
-            Err(failed(format!("the second process ended with {status}")))
+        if !self.file.exists() {
+            return Err("there is none yet for this checkpoint and recipe".into());
         }
+        let screen = self.open()?;
+        // The time of the file is the time of its last use.
+        if let Ok(file) = std::fs::File::options().append(true).open(&self.file) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        tidy(&self.file, KEEP_BYTES);
+        log(&json!({"event": "head_screen", "file": self.file,
+            "seconds": clock.elapsed().as_secs_f64()}));
+        Ok(screen)
     }
 
-    /// The second process: `args` without the screen.
-    pub fn make(&self, dir: &Path, args: &BackendArgs) -> Result<String, String> {
-        // The server holds the other end of the standard input. When it is gone, nobody waits.
-        let left = Arc::new(AtomicBool::new(false));
-        let flag = left.clone();
-        std::thread::spawn(move || {
-            let _ = std::io::stdin().read(&mut [0u8]);
-            flag.store(true, Ordering::Relaxed);
-        });
-        let wanted = || {
-            if left.load(Ordering::Relaxed) {
-                Err("the server has ended; nothing was made".to_owned())
-            } else {
-                Ok(())
-            }
-        };
-        let clock = Instant::now();
-        let loaded = model::load(dir, None, args)?;
-        let AnyBackend::Vulkan(mut vk) = loaded.backend else {
-            return Err("--head-screen needs the Vulkan backend".into());
-        };
-        let load_s = clock.elapsed().as_secs_f64();
-        let mut states = Vec::new();
-        for (i, tokens) in sequences(&loaded.tokenizer)?.iter().enumerate() {
-            wanted()?;
-            read(&mut vk, i as u64 + 1, tokens, &mut states)?;
-        }
-        // From here on the device is free for the server.
-        drop(vk);
-        let states_s = clock.elapsed().as_secs_f64() - load_s;
-        wanted()?;
+    /// Computes the file from the final `states` of the texts and stores it. Takes minutes on a
+    /// few cores.
+    fn make(&self, dir: &Path, states: &[f32]) -> Result<u64, String> {
         let checkpoint = open_checkpoint(dir)?;
         let view = checkpoint
             .weight(&moe_format::TensorKey::OutputHead)
@@ -340,26 +240,287 @@ impl Screen {
         let format = moe_pack::recipe_format(&checkpoint, &self.recipe, &view);
         let matrix = moe_vk::model::pack_recipe(&view, format, self.recipe.scale_search)
             .map_err(|e| e.to_string())?;
-        let basis = ScreenBasis::fit(&matrix, &states).map_err(|e| e.to_string())?;
-        let rotation_s = clock.elapsed().as_secs_f64() - load_s - states_s;
-        wanted()?;
+        progress(40, "computing");
+        let basis = ScreenBasis::fit(&matrix, states).map_err(|e| e.to_string())?;
+        progress(60, "computing");
         let mut screen = ScreenData::build(&matrix, &basis).map_err(|e| e.to_string())?;
         screen.key = self.key.0;
-        let wrong = screen.count_wrong_bounds(&matrix, &basis, &states, 3);
+        progress(90, "checking");
+        let wrong = screen.count_wrong_bounds(&matrix, &basis, states, 3);
         if wrong > 0 {
             return Err(format!("{wrong} bounds do not hold; nothing was written"));
         }
-        store(&self.file, &screen.to_bytes())
-            .map_err(|e| format!("{}: {e}", self.file.display()))?;
-        let seconds = clock.elapsed().as_secs_f64();
-        eprintln!(
-            "{}",
-            json!({"event": "head_screen_made", "file": self.file,
-                "states": states.len() / 3072, "load_s": load_s, "states_s": states_s,
-                "rotation_s": rotation_s, "file_s": seconds - load_s - states_s - rotation_s,
-                "seconds": seconds})
-        );
-        Ok(String::new())
+        let bytes = screen.to_bytes();
+        self.writable(bytes.len() as u64)?;
+        store(&self.file, &bytes).map_err(|e| self.named(e))?;
+        tidy(&self.file, KEEP_BYTES);
+        Ok(bytes.len() as u64)
+    }
+
+    fn named(&self, e: impl std::fmt::Display) -> String {
+        format!("{}: {e}", self.file.display())
+    }
+
+    /// Whether `bytes` more can be written, found out before anything is computed for them.
+    fn writable(&self, bytes: u64) -> Result<(), String> {
+        let probe = self.file.with_extension("probe");
+        store(&probe, b"")
+            .and_then(|()| std::fs::remove_file(&probe))
+            .map_err(|e| self.named(e))?;
+        let dir = self.file.parent().unwrap_or(Path::new("."));
+        match free_bytes(dir) {
+            Some(free) if free < bytes + SPARE_BYTES => {
+                Err(self.named(format!("only {} MB are free on the disk", free / 1_000_000)))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The work for idle time that makes the file, or `None` if that is no use; says so.
+    pub fn later(
+        self,
+        dir: &Path,
+        tokenizer: &moe_tokenizer::Tekken,
+        why: &str,
+    ) -> Option<Box<dyn SpareWork>> {
+        let ready = self
+            .writable(FILE_BYTES)
+            .and_then(|()| sequences(tokenizer));
+        match ready {
+            Ok(texts) => {
+                log(
+                    &json!({"event": "preparation", "state": "waiting", "file": self.file,
+                    "reason": why,
+                    "message": "The server is ready. When it is idle it prepares a file with which \
+                        it writes faster (--head-screen): about two minutes of idle time, once for \
+                        this model, 0.5 GB on the disk. It is used from the next start on; the \
+                        answers are the same with and without it."}),
+                );
+                Some(Box::new(Reading {
+                    screen: Some(self),
+                    dir: dir.to_owned(),
+                    texts,
+                    text: 0,
+                    at: 0,
+                    states: Vec::new(),
+                    told: 0,
+                }))
+            }
+            Err(e) => {
+                skipped(&e);
+                None
+            }
+        }
+    }
+}
+
+/// Bytes everything the server keeps in the directory may take together.
+const KEEP_BYTES: u64 = 8_000_000_000;
+/// Bytes of the file, to know in time whether there is room.
+const FILE_BYTES: u64 = 540_000_000;
+/// Bytes left free on the disk.
+const SPARE_BYTES: u64 = 1_000_000_000;
+/// Files used within this time belong to a server that may still run.
+const IN_USE: Duration = Duration::from_secs(24 * 3600);
+/// Age from which a file under a temporary name belongs to a writer that was interrupted.
+const ABANDONED: Duration = Duration::from_secs(3600);
+/// Cores for the part on the processor.
+const CORES: usize = 4;
+
+fn log(event: &serde_json::Value) {
+    eprintln!("{event}");
+}
+
+fn progress(percent: u32, state: &str) {
+    log(&json!({"event": "preparation", "state": state, "percent": percent}));
+}
+
+fn skipped(why: &str) {
+    log(
+        &json!({"event": "preparation", "state": "skipped", "reason": why,
+        "message": "The server goes on without the file; the next start tries again."}),
+    );
+}
+
+/// Free bytes for this user on the file system of a directory that exists.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a zeroed `statvfs` is valid, and the call only writes to it.
+        let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: a terminated path and a valid place for the answer.
+        let ok = unsafe { libc::statvfs(path.as_ptr(), &raw mut fs) } == 0;
+        #[allow(clippy::unnecessary_cast)]
+        ok.then(|| fs.f_bavail as u64 * fs.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Lowers the priority of this thread and of those it starts.
+fn step_back() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: changes the priority of the calling thread only.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+}
+
+/// Whether a file name is one this program gives: `head-screen-<16 hex digits>.bin`, or a part of
+/// a cache of packed weights, `<recipe>-<16 hex digits>.p<number>.moepack`.
+fn made_here(name: &str) -> bool {
+    let id = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(rest) = name.strip_prefix("head-screen-") {
+        return rest.strip_suffix(".bin").is_some_and(id);
+    }
+    name.strip_suffix(".moepack")
+        .and_then(|s| s.rsplit_once(".p"))
+        .filter(|(_, part)| part.len() >= 2 && part.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|(stem, _)| stem.rsplit_once('-'))
+        .is_some_and(|(recipe, key)| !recipe.is_empty() && id(key))
+}
+
+/// Whether it is the unfinished `head-screen` file of a writer.
+fn unfinished(name: &str) -> bool {
+    name.split_once(".bin.tmp").is_some_and(|(stem, pid)| {
+        made_here(&format!("{stem}.bin")) && pid.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Removes files this program made in the directory of `own` until they take at most `keep`
+/// bytes together, the one used longest ago first, and what an interrupted writer left. Touches
+/// only names it gives itself, never `own` and nothing used within a day.
+fn tidy(own: &Path, keep: u64) {
+    let Some(dir) = own.parent() else { return };
+    let age = |t: SystemTime| t.elapsed().unwrap_or_default();
+    let mut files = Vec::new();
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (name, Ok(meta)) = (entry.file_name(), entry.metadata()) else {
+            continue;
+        };
+        let (Some(name), Ok(used)) = (name.to_str(), meta.modified()) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if unfinished(name) && age(used) > ABANDONED {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        if !made_here(name) {
+            continue;
+        }
+        total += meta.len();
+        if entry.path() != own && age(used) > IN_USE {
+            files.push((used, meta.len(), entry.path()));
+        }
+    }
+    files.sort();
+    for (_, bytes, path) in files {
+        if total <= keep {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= bytes;
+            log(&json!({"event": "cache_removed", "file": path, "bytes": bytes}));
+        }
+    }
+}
+
+/// Reads the texts, one pass per step, then hands the states to a thread that makes the file.
+struct Reading {
+    screen: Option<Screen>,
+    dir: PathBuf,
+    texts: Vec<Vec<u32>>,
+    text: usize,
+    /// Tokens of this text that are read.
+    at: usize,
+    states: Vec<f32>,
+    told: u32,
+}
+
+impl Reading {
+    fn next(&mut self, vk: &mut VkBackend) -> Result<bool, moe_vk::Error> {
+        if self.at == 0 {
+            vk.open(CONVERSATION)?;
+        }
+        let tokens = &self.texts[self.text];
+        let end = self.at + ROWS;
+        pass(vk, self.at, &tokens[self.at..end], &mut self.states)?;
+        self.at = end;
+        if self.at < tokens.len() {
+            return Ok(false);
+        }
+        vk.close(CONVERSATION)?;
+        self.at = 0;
+        self.text += 1;
+        let percent = (self.text * 30 / self.texts.len()) as u32;
+        if percent >= self.told + 10 {
+            self.told = percent;
+            progress(percent, "reading");
+        }
+        Ok(self.text == self.texts.len())
+    }
+
+    fn compute(&mut self) {
+        let (Some(screen), states) = (self.screen.take(), std::mem::take(&mut self.states)) else {
+            return;
+        };
+        let dir = std::mem::take(&mut self.dir);
+        moe_vk::spare::set_cores(CORES);
+        let started = std::thread::Builder::new()
+            .name("moe-prepare".into())
+            .spawn(move || {
+                step_back();
+                let clock = Instant::now();
+                match screen.make(&dir, &states) {
+                    Ok(bytes) => log(&json!({"event": "preparation", "state": "done",
+                        "percent": 100, "file": screen.file, "bytes": bytes,
+                        "seconds": clock.elapsed().as_secs_f64(),
+                        "message": "The next start of the server uses it."})),
+                    Err(e) => skipped(&e),
+                }
+            });
+        if let Err(e) = started {
+            skipped(&e.to_string());
+        }
+    }
+}
+
+impl SpareWork for Reading {
+    fn step(&mut self, vk: &mut VkBackend) -> Result<bool, moe_vk::Error> {
+        use moe_vk::Error as E;
+        match self.next(vk) {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                self.compute();
+                Ok(true)
+            }
+            // No room, or something this backend does not do: not worth a server.
+            Err(e @ (E::NoRoom(_) | E::Memory(_) | E::Plan(_) | E::Range(_) | E::Missing(_))) => {
+                let _ = vk.close(CONVERSATION);
+                skipped(&e.to_string());
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn stop(&mut self, vk: &mut VkBackend) -> Result<(), moe_vk::Error> {
+        if self.at == 0 {
+            return Ok(());
+        }
+        // The text begins anew later; that is a second or two.
+        let width = self.states.len() / (self.text * TOKENS + self.at);
+        self.states.truncate(self.text * TOKENS * width);
+        self.at = 0;
+        vk.close(CONVERSATION)
     }
 }
 
@@ -412,23 +573,71 @@ mod tests {
     }
 
     #[test]
-    fn a_place_that_cannot_be_written_is_only_a_reason() {
+    fn old_files_go_first_and_only_own_ones() {
+        let dir = std::env::temp_dir().join(format!("moe-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let days = |n: u64| SystemTime::now() - Duration::from_secs(n * 24 * 3600);
+        for (name, age) in [
+            ("head-screen-0000000000000001.bin", 90),
+            ("head-screen-0000000000000002.bin", 30),
+            ("fast-0123456789abcdef.p00.moepack", 20),
+            ("head-screen-0000000000000003.bin", 0),
+            ("head-screen-0000000000000004.bin.tmp7", 1),
+            ("notes.txt", 400),
+            ("my-own.moepack", 400),
+            ("head-screen-mine.bin", 400),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, [0u8; 100]).unwrap();
+            let file = std::fs::File::options().append(true).open(path).unwrap();
+            file.set_modified(days(age)).unwrap();
+        }
+        let left = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let screen = |n: u32| format!("head-screen-{n:016}.bin");
+        let own = dir.join(screen(1));
+        tidy(&own, 300);
+        let packed = "fast-0123456789abcdef.p00.moepack";
+        let others = ["head-screen-mine.bin", "my-own.moepack", "notes.txt"];
+        let mut want = vec![screen(1), screen(3), packed.to_owned()];
+        want.extend(others.map(str::to_owned));
+        want.sort();
+        assert_eq!(left(), want);
+        // The one in use and the one of today stay, whatever the limit, and so does all that
+        // has another name.
+        tidy(&own, 0);
+        want.retain(|n| n != packed);
+        assert_eq!(left(), want);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_used_is_only_a_reason() {
         let dir = std::env::temp_dir().join(format!("moe-place-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("file"), b"x").unwrap();
+        assert!(free_bytes(&dir).is_some_and(|n| n > 0));
         let screen = |file: PathBuf| Screen {
             file,
             key: moe_pack::Digest([5; 32]),
             recipe: moe_pack::Recipe::fast_v0(),
         };
-        // A file where the directory should be: refused before a second process is started.
-        let why = screen(dir.join("file/head-screen-x.bin")).open_or_make();
-        assert!(why.unwrap_err().contains("head-screen-x.bin"));
-        // The probe leaves nothing behind.
-        screen(dir.join("new/head-screen-x.bin"))
-            .writable()
-            .unwrap();
-        assert_eq!(std::fs::read_dir(dir.join("new")).unwrap().count(), 0);
+        let good = screen(dir.join("new/head-screen-x.bin"));
+        assert!(good.open_and_tidy().unwrap_err().contains("none yet"));
+        good.writable(1).unwrap();
+        assert!(good.writable(u64::MAX / 2).unwrap_err().contains("free"));
+        // A file where the directory should be.
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        assert!(
+            screen(dir.join("file/head-screen-x.bin"))
+                .writable(1)
+                .is_err()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

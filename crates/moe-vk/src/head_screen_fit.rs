@@ -18,12 +18,13 @@ pub const MIN_STATES: usize = 256;
 
 /// Runs `f(unit number, unit)` over the units of `out`; free cores take the next one.
 fn each<T: Send>(out: &mut [T], unit: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = crate::spare::cores();
     let work = Mutex::new(out.chunks_mut(unit).enumerate());
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
                 loop {
+                    crate::spare::turn();
                     let next = work.lock().unwrap_or_else(PoisonError::into_inner).next();
                     let Some((i, part)) = next else { break };
                     f(i, part);

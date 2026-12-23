@@ -888,6 +888,8 @@ pub struct VkBackend {
     image_stage: Option<BufferId>,
     /// The proof that goes on while the server is open ([`VkBackend::prove_later`]).
     later: Option<later_proof::Later>,
+    /// Work for idle time ([`VkBackend::set_spare_work`]); `None` while a step runs.
+    pub(crate) spare: Option<Box<dyn crate::spare::SpareWork>>,
 }
 
 /// Result of a walk over a kernel cache ([`VkBackend::kernel_cache_walk`]).
@@ -1396,6 +1398,7 @@ impl VkBackend {
             programs: HashMap::new(),
             decode_pack: decode_one::Book::default(),
             later: None,
+            spare: None,
             heads: HashMap::new(),
             block_head: None,
             screen,
@@ -4989,6 +4992,36 @@ impl Backend for VkBackend {
 
     fn prove_longer(&mut self) -> Result<()> {
         self.proof_round()
+    }
+
+    fn has_spare_work(&self) -> bool {
+        self.spare.is_some()
+    }
+
+    fn spare_step(&mut self) -> Result<()> {
+        if self.later.is_some() || self.reads_prompt() {
+            return Ok(());
+        }
+        let Some(mut work) = self.spare.take() else {
+            return Ok(());
+        };
+        if !work.step(self)? {
+            self.spare = Some(work);
+        }
+        Ok(())
+    }
+
+    fn rest(&mut self, idle: bool) -> Result<()> {
+        crate::spare::set_busy(!idle);
+        if idle {
+            return Ok(());
+        }
+        let Some(mut work) = self.spare.take() else {
+            return Ok(());
+        };
+        let stopped = work.stop(self);
+        self.spare = Some(work);
+        stopped
     }
 
     fn tends_memory(&self) -> bool {

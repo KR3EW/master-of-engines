@@ -608,6 +608,25 @@ pub trait Backend {
         0
     }
 
+    /// Whether there is work of its own left that only uses the time in which nothing else is
+    /// asked for ([`Backend::spare_step`]).
+    fn has_spare_work(&self) -> bool {
+        false
+    }
+
+    /// A short step of that work, about as long as a writing pass. The caller calls it while no
+    /// request is there. An error means the device must not go on; work that merely cannot be
+    /// done ends without one.
+    fn spare_step(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Told when requests come (`false`) and when none is left (`true`): between the two the
+    /// work of [`Backend::spare_step`] holds no conversation and no processor.
+    fn rest(&mut self, _idle: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// One round of the proof. The caller calls it between passes, with no prompt under way;
     /// conversations keep their state. An error means the device must not go on.
     fn prove_longer(&mut self) -> Result<(), Self::Error> {

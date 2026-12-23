@@ -300,7 +300,7 @@ The profile runs one active request at a time unless `--users` says otherwise.
 ## Screening the output matrix
 
 `--head-screen [DIR]` reads about half of the bytes of the output matrix in most write passes.
-On with the profile (`head_screen`), `--head-screen off` switches it off. The matrix is stored a second time in rotated coordinates with two and four
+Off by default. `head_screen` in a profile switches it on, `--head-screen off` off again. The matrix is stored a second time in rotated coordinates with two and four
 bits; an upper bound of every logit then rules out the tokens that cannot win. What is left is
 computed with the ordinary weights and drawn as always, so the tokens are the same with and
 without it. Rows whose list becomes too long use the full matrix.
@@ -308,13 +308,18 @@ without it. Rows whose list becomes too long use the full matrix.
 - **The file.** It is made on this machine from the checkpoint and is not part of a release:
   `head-screen-<key>.bin`, 535 MB, in `DIR`, or without `DIR` in `$XDG_CACHE_HOME/moe` or
   `~/.cache/moe`. The key names the checkpoint and the recipe.
-- **First start.** `moe serve` starts itself once more, loads the model, reads 16 short built-in
-  texts, writes the file and then starts as usual. This took about four minutes in the one
-  start it was measured in, and takes up to 2.5 GB of host memory beside the model.
+- **First start.** Nothing takes longer: the server starts without the file and is ready as
+  always. When no request has come for 20 seconds it reads 16 short built-in texts, one writing
+  pass at a time, then computes the file on four cores. A request interrupts both. The log says
+  what happens and how far it is (`"event":"preparation"`), and the file is used from the next
+  start on. It takes about two minutes of idle time and up to 2.5 GB of host memory meanwhile.
+  Texts of users are never used.
 - **Later starts** check size, SHA-256, checkpoint and recipe, and compare the file with the
-  matrix on the device. A damaged file is made again.
+  matrix on the device. A damaged file is made again in the same way.
 - **If it cannot be made,** because the directory cannot be written or the disk is full, the log
-  says why (`head_screen_off`) and the server starts without it.
+  says so and the server goes on without it.
+- **Space.** What `moe` keeps in the directory takes at most 8 GB together with the cache of packed
+  weights there; the files used longest ago go first, none that was used within a day.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
 - **Not used** in a pass where a row asks for `logprobs`, `top_k`, `logit_bias` or `top_p` below
   1: these need every logit.

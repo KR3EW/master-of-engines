@@ -127,9 +127,9 @@ pub struct BackendArgs {
     /// Vulkan backend: screen the output matrix. Tokens that provably cannot win are not computed
     /// exactly; the drawn tokens are the same. Needs a file made from this checkpoint and recipe
     /// (0.5 GB) in this directory; without a directory in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`.
-    /// `moe serve` makes it at the first start, which takes some minutes, and again if it is
-    /// damaged; if it cannot be made, the server starts without it. Needs subgroups of 64 lanes.
-    /// `off`: not, also where the device profile has it on.
+    /// If it is missing or damaged, `moe serve` starts without it, makes it while nobody asks for
+    /// anything and uses it from the next start on. Needs subgroups of 64 lanes. `off`: not, also
+    /// where the device profile has it on.
     #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "auto")]
     pub head_screen: Option<PathBuf>,
     /// The checked file of `head_screen`.
@@ -1608,9 +1608,12 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
     if args.head_screen.is_some() && args.screen.is_none() {
         match crate::prepare::Screen::of(dir, &args).and_then(|s| s.open()) {
             Ok(screen) => args.screen = Some(screen),
-            // Nobody named a directory: the file only makes things faster.
-            Err(why) if args.head_screen.as_deref() == Some(Path::new("auto")) => {
-                crate::prepare::without(&why);
+            // Nobody named a file: it only makes things faster.
+            Err(e) if args.head_screen.as_deref() == Some(Path::new("auto")) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event": "head_screen", "used": false, "reason": e})
+                );
                 args.head_screen = None;
             }
             Err(e) => return Err(e),
