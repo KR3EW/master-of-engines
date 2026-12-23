@@ -15,21 +15,21 @@ every value level with it: less than 3 % apart, or the runs overlap. In the firs
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Writing, one user | – | **77.6** | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 | 78.0 |
 | Writing a short answer | – | **91.0** | **83.1** | 108.8 ‡ | **80.7** | **73.4** | 59.5 | 83.8 |
-| Writing a long answer | **85.3 (+8 %)** | **75.9** | **80.9** | 73.4 ‡ | **74.8** | 68.8 | 56.2 | 78.8 |
+| Writing a long answer | **≈ 82 (+8 %)** | **75.9** | **80.9** | 73.4 ‡ | **74.8** | 68.8 | 56.2 | 78.8 |
 | Copying a text | – | **111.0** | 96.5 | 98.6 | **114.9** | 101.6 | 68.4 | 86.6 |
-| Editing a file | **118.2 (+10 %)** | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
-| Reading 8k tokens | **1,701 (+17 %)** | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
+| Editing a file | **≈ 140 (+10 %)** | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 | 95.6 |
+| Reading 8k tokens | **≈ 1,710 (+17 %)** | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 | 1,843 |
 | 4 users, together | – | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
 | 8 users, together | – | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
 | First word of a chat, ms (lower is better) | – | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
 | Deviation from the original weights, mean KL (lower is better) | – | **0.0156** | **0.0138** | **0.0183** | – | – | – | – |
 
 - **0.2.0 is faster than 0.1.2 in every task we measured with one user:** 8 % on a long answer, 10 % on an edited file,
-  17 % on long prompts (in brackets, on the same texts). Its 85.3 tokens per second are the highest value for the long
-  answer.
-- **† 0.2.0 has no rank yet.** It did not run in this comparison: these are our own measurements of the same day on the
-  same machine with other texts. The long answer was easier there (0.1.2 reached 79.3), the edited file harder (107.1),
-  so compare the gains, not the values. The release build itself has not run on the device yet ([details](#measurements)).
+  17 % on long prompts. On the long answer that puts it level with the best.
+- **† The values of 0.2.0 are calculated, not measured here.** It did not run in this comparison. We measured its gain
+  over 0.1.2 on the same day and machine, both on the same texts, and applied it to the value of 0.1.2 in this table.
+  They carry no rank. The measured values are [below](#measurements). The release build itself has not run on the device
+  yet.
 - **Where 0.1.2 stands:** level with the leaders when one or two users write and when it copies, clearly behind when
   reading prompts, editing files and serving four or more users. Of 21 tasks it was behind nobody in 8, clearly behind
   at least one engine in 13, and never alone in front.
