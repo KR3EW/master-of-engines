@@ -66,6 +66,9 @@ Three more switches with the same output either way; the preset has the second:
 - `--keep-shortlist` (`"keep_shortlist":true`, also in a profile) never switches the draft short list off.
   The rule that does it counts the list alone, not the panel of frequent rows the
   preset scores with it.
+- `write.fast.mtp_context` = `rows` computes the context rows of the draft block with kernels for
+  the rows of the pass. Without it they are always those for eight rows, and the product of the
+  block's input loads its activations again for every matrix row. The bits are the same.
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a

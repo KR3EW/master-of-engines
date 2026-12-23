@@ -269,6 +269,35 @@ fn vec_kernel(
     build(gpu, kernels, &id, &s)
 }
 
+/// The product of the block's input (embedding and hidden state side by side) for the context
+/// rows of a pass: whole tiles of four matrix rows. `None` for one row alone, where the
+/// standard kernel stays.
+fn context_input(
+    format: crate::kernelgen::WeightFormat,
+    cols: u32,
+    rows: u32,
+    strict: bool,
+) -> Option<crate::trunkgen::ProdKey> {
+    (rows > 1).then_some(crate::trunkgen::ProdKey {
+        format,
+        cols,
+        rows,
+        plan: RowPlan::WIDE,
+        strict,
+        epilogue: crate::trunkgen::Epilogue::Store,
+        variant: crate::variant::dense::DenseVariant::Tile {
+            g: 4,
+            shuffle: false,
+            rowvec: false,
+            fma: false,
+            word: false,
+            // The decoder of integer codes; other formats keep theirs.
+            bfe: matches!(format.code, crate::kernelgen::Code::Int(_)),
+            w32: rows == 8,
+        },
+    })
+}
+
 /// RMSNorm in the order of the kernel: the stream read of the trunk twin
 /// with one stream and factor 1.
 pub fn rms_norm_ref(x: &[f32], gain: &[f32], eps: f32) -> Vec<f32> {
@@ -811,6 +840,71 @@ impl MtpOp {
         self.pass_stages_for_rows(
             gpu, kernels, arena, store, source, tab, eb, layer, router, rows, counts, false,
         )
+    }
+
+    /// The stages for the context rows of a pass of at most `rows_of` rows, up to the keys,
+    /// values and indexer keys later drafts read ([`MtpOp::keep_keys`]). The block is built for
+    /// eight rows and its kernels compute eight whatever the pass has; these are the ones for
+    /// the rows of the pass, and the product of the input takes four matrix rows past one load
+    /// of its activations. The same sums in the same order, so the same bits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn context_stages(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        arena: &Arena,
+        store: &KvStore,
+        tab: BufferId,
+        rows: usize,
+        rows_of: u32,
+        counts: &mut crate::trunk::CountSources,
+    ) -> Result<(Vec<Stage>, crate::attn::AttnSources, usize)> {
+        let mut stages = Vec::new();
+        for st in &self.lists[0] {
+            let mut st = st.clone();
+            if let Stage::Work(w) = &mut st {
+                w.weight_bytes_per_unit = 0;
+                if w.count_source == 0 {
+                    w.count_source = rows;
+                } else {
+                    let m = self.spec.weights.linear;
+                    if let Some(p) = context_input(m.format, m.cols, rows_of, self.spec.strict) {
+                        let key = crate::trunkgen::TrunkKey::Prod(p);
+                        w.pipeline = crate::trunk::pipeline(gpu, kernels, &key)?;
+                        // By its first letters the order of a pass knows a product.
+                        w.label = format!("dense/context/{}", key.id());
+                        w.x_groups = key.x_groups();
+                        w.max_units = w.pc[1].div_ceil(p.rows_per_unit());
+                    } else {
+                        // The kernel of the draft itself, over the same units.
+                        let key = crate::kernelgen::KernelKey::Dense(crate::kernelgen::DenseKey {
+                            format: m.format,
+                            cols: m.cols,
+                            rows: 1,
+                            plan: RowPlan::WIDE,
+                            strict: self.spec.strict,
+                        });
+                        w.pipeline = kernels.pipeline(gpu, &key)?;
+                        w.label = key.id();
+                    }
+                    w.count_source = counts.fixed(w.max_units);
+                }
+            }
+            stages.push(st);
+        }
+        let (mut local, src) = self
+            .attn
+            .build_stages(gpu, kernels, arena, store, rows_of, tab)?;
+        let base = counts.reserve(src.sources);
+        for st in &mut local {
+            if let Stage::Work(w) = st {
+                w.count_source += base;
+                w.weight_bytes_per_unit = 0;
+            }
+        }
+        stages.extend(local);
+        MtpOp::keep_keys(&mut stages)?;
+        Ok((stages, src, base))
     }
 
     // Only the recorded chain can promise a single live activation per step.

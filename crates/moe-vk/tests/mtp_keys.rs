@@ -9,6 +9,7 @@ mod backend_support;
 use backend_support::{Checkpoint, Golden};
 use moe_core::{Backend, PassOptions, Row, RowRequest};
 use moe_vk::backend::{VkBackend, VkOptions};
+use moe_vk::kernel_choice::KernelTuning;
 use moe_vk::mathfn::same_bits;
 use moe_vk::model::{LoadOptions, Precision};
 
@@ -56,9 +57,18 @@ fn run(b: &mut VkBackend, tokens: &[u32]) -> (Vec<f32>, Vec<Draft>) {
     (values, drafts)
 }
 
-fn check(checkpoint: Checkpoint) {
+fn check(checkpoint: Checkpoint, rows: bool) {
     let test = "the_mtp_keys_of_context_rows_are_those_of_the_full_block";
+    // The context by kernels for the rows of each pass, on top of the tuning of the test.
+    let tuning = |full: bool| {
+        let mut t = KernelTuning::standard();
+        if rows && !full {
+            t.fast.insert("mtp_context".into(), "rows".into());
+        }
+        Some(t)
+    };
     let opts = |full: bool| VkOptions {
+        kernels: tuning(full),
         load: LoadOptions {
             precision: Precision::exact(),
             ..LoadOptions::default()
@@ -109,10 +119,14 @@ fn check(checkpoint: Checkpoint) {
 
 #[test]
 fn the_mtp_keys_of_context_rows_are_those_of_the_full_block_on_tiny() {
-    check(Checkpoint::Tiny);
+    for rows in [false, true] {
+        check(Checkpoint::Tiny, rows);
+    }
 }
 
 #[test]
 fn the_mtp_keys_of_context_rows_are_those_of_the_full_block_on_tiny_x32() {
-    check(Checkpoint::TinyX32);
+    for rows in [false, true] {
+        check(Checkpoint::TinyX32, rows);
+    }
 }

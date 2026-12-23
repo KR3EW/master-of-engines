@@ -2428,23 +2428,37 @@ impl VkBackend {
                                 u64::from(m.op.attention().table_words(&m.store)) * 4,
                             )?;
                             owned_tabs.push(tab);
-                            let (ms, src, attn_base) = m.op.pass_stages(
-                                gpu,
-                                kernels,
-                                &model.arena,
-                                &m.store,
-                                HiddenSource::Input,
-                                tab,
-                                eb,
-                                eb.layers() - 1,
-                                (params.buffer, mtp_params.0, mtp_params.1),
-                                rows_source,
-                                &mut counts,
-                            )?;
-                            let mut ms = ms;
-                            if !(trace || opts.mtp_context_output) {
-                                crate::mtp::MtpOp::keep_keys(&mut ms)?;
-                            }
+                            let whole = trace || opts.mtp_context_output;
+                            let (ms, src, attn_base) = if kernels.fast.context_rows && !whole {
+                                m.op.context_stages(
+                                    gpu,
+                                    kernels,
+                                    &model.arena,
+                                    &m.store,
+                                    tab,
+                                    rows_source,
+                                    stage,
+                                    &mut counts,
+                                )?
+                            } else {
+                                let (mut ms, src, base) = m.op.pass_stages(
+                                    gpu,
+                                    kernels,
+                                    &model.arena,
+                                    &m.store,
+                                    HiddenSource::Input,
+                                    tab,
+                                    eb,
+                                    eb.layers() - 1,
+                                    (params.buffer, mtp_params.0, mtp_params.1),
+                                    rows_source,
+                                    &mut counts,
+                                )?;
+                                if !whole {
+                                    crate::mtp::MtpOp::keep_keys(&mut ms)?;
+                                }
+                                (ms, src, base)
+                            };
                             let used: std::collections::HashSet<usize> = ms
                                 .iter()
                                 .filter_map(|st| match st {
