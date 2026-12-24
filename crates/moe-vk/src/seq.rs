@@ -358,6 +358,21 @@ pub(crate) fn capacity(stages: &[Stage]) -> Vec<u32> {
     out
 }
 
+/// Whether `counts` live units per source stay within what `stages` have room for: what
+/// [`Program::run`] asks before anything runs, for the time of the recording.
+pub(crate) fn check_counts(stages: &[Stage], counts: &[u32]) -> Result<()> {
+    let capacity = capacity(stages);
+    for (i, units) in counts.iter().enumerate() {
+        let most = capacity.get(i).copied().unwrap_or(0);
+        if *units > most {
+            return Err(Error::Plan(format!(
+                "count source {i} has {units} live units, but the stages take {most}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Program {
     /// Plans the stages against the device budget, creates the control buffer
     /// and records one command buffer per submission.

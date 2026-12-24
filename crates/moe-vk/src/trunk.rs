@@ -347,16 +347,11 @@ impl CountSources {
         live: u32,
         idle: &[usize],
     ) -> Result<()> {
-        let capacity = crate::seq::capacity(stages);
-        for (i, units) in self.resolve(live).into_iter().enumerate() {
-            let most = capacity.get(i).copied().unwrap_or(0);
-            if units > most && !idle.contains(&i) {
-                return Err(Error::Plan(format!(
-                    "count source {i} has {units} live units, but the stages take {most}"
-                )));
-            }
+        let mut counts = self.resolve(live);
+        for &i in idle {
+            counts[i] = 0;
         }
-        Ok(())
+        crate::seq::check_counts(stages, &counts)
     }
 
     /// The counts of a pass with `live` rows.
