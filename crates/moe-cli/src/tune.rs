@@ -629,7 +629,11 @@ fn check_device(cache: Option<PathBuf>) -> Result<BTreeMap<String, String>, Stri
 fn chosen(users: u32, quick: bool) -> Vec<&'static Switch> {
     let here = |s: &&Switch| (s.part == Part::Together) == (users > 1) && (s.quick || !quick);
     // Passes of eight rows need eight users.
-    let occurs = |s: &&Switch| users == 8 || !s.name.starts_with("eight_rows");
+    // From four users on the rule of the profile drafts for nobody.
+    let occurs = |s: &&Switch| {
+        (users == 8 || !s.name.starts_with("eight_rows"))
+            && (users < 4 || !s.name.starts_with("draft_group"))
+    };
     let mut list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).filter(occurs).collect();
     // Prompts and writing apart: the time limit then costs the least promising of each, and
     // neighbours share the measurement without.
@@ -1304,6 +1308,8 @@ mod tests {
             ["join_prompts", "pass_rule", "mtp_context"]
         );
         assert_eq!(names(8, true).len(), 3);
+        let drafts = ["draft_group_together", "draft_group_kept"];
+        assert!(drafts.iter().all(|n| names(2, true).contains(n)));
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub struct FastChoice {
     pub gdp_quad_wide: bool,
     /// Use one-row draft kernels inside a requested chain.
     pub draft_one: bool,
+    /// How several conversations draft.
+    pub draft_group: crate::head::DraftGroup,
     /// Packed proposal panel size for a one-row draft chain. Zero keeps the exact list.
     pub draft_panel: u32,
     /// Router with the grouping by all lanes.
@@ -127,6 +129,10 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
                 .collect(),
         ),
         ("draft_rows", vec!["std".into(), "one".into()]),
+        (
+            "draft_group",
+            vec!["std".into(), "kept".into(), "together".into()],
+        ),
         ("router", vec!["std".into(), "group".into()]),
         ("router_next", vec!["std".into(), "free".into()]),
         ("host_read", vec!["std".into(), "lean".into()]),
@@ -221,6 +227,13 @@ impl FastChoice {
                         .map_err(|_| Error::Plan("draft panel size".into()))?
                 }
                 ("draft_rows", n) => c.draft_one = n == "one",
+                ("draft_group", n) => {
+                    c.draft_group = match n {
+                        "kept" => crate::head::DraftGroup::Kept,
+                        "together" => crate::head::DraftGroup::Together,
+                        _ => crate::head::DraftGroup::Apart,
+                    }
+                }
                 ("router", n) => c.router_group = n == "group",
                 ("router_next", n) => c.router_free = n == "free",
                 ("host_read", n) => c.host_lean = n == "lean",
@@ -235,6 +248,9 @@ impl FastChoice {
         }
         if c.draft_panel != 0 && !c.draft_one {
             return Err(Error::Plan("draft_panel requires draft_rows=one".into()));
+        }
+        if c.draft_group != crate::head::DraftGroup::Apart && !c.draft_one {
+            return Err(Error::Plan("draft_group requires draft_rows=one".into()));
         }
         Ok(c)
     }
@@ -302,6 +318,15 @@ impl FastChoice {
         }
         if self.draft_one {
             m.insert("draft_rows".into(), "one".into());
+        }
+        match self.draft_group {
+            crate::head::DraftGroup::Apart => {}
+            crate::head::DraftGroup::Kept => {
+                m.insert("draft_group".into(), "kept".into());
+            }
+            crate::head::DraftGroup::Together => {
+                m.insert("draft_group".into(), "together".into());
+            }
         }
         if self.router_group {
             m.insert("router".to_string(), "group".to_string());
@@ -410,6 +435,7 @@ mod tests {
             ("update_copy", "none"),
             ("draft_rows", "one"),
             ("draft_panel", "32768"),
+            ("draft_group", "together"),
         ] {
             m.insert(k.into(), v.into());
         }

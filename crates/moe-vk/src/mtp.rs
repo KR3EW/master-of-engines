@@ -774,10 +774,16 @@ impl MtpOp {
         Ok(())
     }
 
-    /// Only a recorded draft has exactly one live row. Keep the eight-row
+    /// A recorded draft has at most `rows` live rows. Keep the eight-row
     /// storage, counts and reduction plan; specialize just the matrix loops.
     /// A later context pass still uses the original lists and pipelines.
-    fn narrow_draft(&self, gpu: &mut Gpu, kernels: &mut Kernels, body: &mut [Stage]) -> Result<()> {
+    fn narrow_draft(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        body: &mut [Stage],
+        rows: u32,
+    ) -> Result<()> {
         use crate::kernelgen::{DenseKey, KernelKey};
         let w = self.spec.weights;
         let mut seen = Vec::new();
@@ -796,13 +802,13 @@ impl MtpOp {
                 continue;
             }
             seen.push(wide);
-            let narrow = kernels.pipeline(gpu, &key(1))?;
+            let narrow = kernels.pipeline(gpu, &key(rows))?;
             for st in body.iter_mut() {
                 if let Stage::Work(work) = st
                     && work.pipeline == wide
                 {
                     work.pipeline = narrow;
-                    work.label = key(1).id();
+                    work.label = key(rows).id();
                 }
             }
         }
@@ -838,7 +844,18 @@ impl MtpOp {
         counts: &mut crate::trunk::CountSources,
     ) -> Result<(Vec<Stage>, crate::attn::AttnSources, usize)> {
         self.pass_stages_for_rows(
-            gpu, kernels, arena, store, source, tab, eb, layer, router, rows, counts, false,
+            gpu,
+            kernels,
+            arena,
+            store,
+            source,
+            tab,
+            eb,
+            layer,
+            router,
+            rows,
+            counts,
+            self.spec.stage,
         )
     }
 
@@ -907,7 +924,8 @@ impl MtpOp {
         Ok((stages, src, base))
     }
 
-    // Only the recorded chain can promise a single live activation per step.
+    /// [`MtpOp::pass_stages`] for a caller that promises at most `most` live rows (1, 2, 4, or
+    /// the stage of the block).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pass_stages_for_rows(
         &self,
@@ -922,11 +940,11 @@ impl MtpOp {
         router: (BufferId, u32, u32),
         rows: usize,
         counts: &mut crate::trunk::CountSources,
-        narrow: bool,
+        most: u32,
     ) -> Result<(Vec<Stage>, crate::attn::AttnSources, usize)> {
         let s = self.spec.shape;
         let l = &self.layout;
-        let stage = if narrow { 1 } else { self.spec.stage };
+        let stage = most;
         let remap = |list: &[Stage], counts: &mut crate::trunk::CountSources| -> Vec<Stage> {
             let mut out = list.to_vec();
             let mut map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
@@ -1112,8 +1130,8 @@ impl MtpOp {
                 "mtp: stages without a barrier before them: {missing:?}"
             )));
         }
-        if narrow {
-            self.narrow_draft(gpu, kernels, &mut stages)?;
+        if most < self.spec.stage {
+            self.narrow_draft(gpu, kernels, &mut stages, most)?;
         }
         Ok((stages, src, base))
     }

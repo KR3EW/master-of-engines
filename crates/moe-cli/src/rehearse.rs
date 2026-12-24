@@ -66,6 +66,8 @@ const SWITCHES: &[(&str, Place)] = &[
     ("attn_fetch", Write("attn_fetch", "together")),
     ("mtp_context", Write("mtp_context", "rows")),
     ("draft_order", Write("draft_order", "chains")),
+    ("draft_group=kept", Write("draft_group", "kept")),
+    ("draft_group=together", Write("draft_group", "together")),
     ("moe_up", Write("moe_up", "first")),
     ("mul_add", Write("mul_add", "fma")),
     ("join", Profile("join", || true.into())),

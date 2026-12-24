@@ -47,7 +47,8 @@ use std::collections::BTreeSet;
 
 #[path = "dlist.rs"]
 mod dlist;
-pub(crate) use dlist::{PANEL_SIZES, panel_bytes};
+pub use dlist::DraftGroup;
+pub(crate) use dlist::{PANEL_SIZES, panel_bytes, shared_panel_bytes};
 #[path = "draft_draw.rs"]
 mod draft_draw;
 #[path = "head_keep.rs"]

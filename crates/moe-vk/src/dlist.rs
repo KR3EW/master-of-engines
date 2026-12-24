@@ -1,5 +1,25 @@
 //! Packed, approximate draft proposals. Never used for target logits or verification.
 use super::*;
+use std::collections::HashMap;
+
+#[path = "dlist_shared.rs"]
+mod shared;
+pub(crate) use shared::bytes as shared_panel_bytes;
+
+/// How the drafts of several conversations use the panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DraftGroup {
+    /// One after the other, packing the rows of a list again at every change of conversation.
+    #[default]
+    Apart,
+    /// The same, but the host keeps rows it packed once ([`KEPT`]).
+    Kept,
+    /// The drafts of up to four conversations in one step.
+    Together,
+}
+
+/// Packed rows the host keeps, 1.6 KB each.
+const KEPT: usize = 4096;
 const PITCH: usize = 412;
 const TOP: u32 = 64;
 const TILE: u32 = 1024;
@@ -34,14 +54,39 @@ pub(crate) struct Panel {
     live: Vec<u32>,
     end: usize,
     previous: Vec<u32>,
+    group: DraftGroup,
+    /// Rows by token. To pack one the host reads the output matrix, which lies in memory it
+    /// reads slowly; conversations that draft in turn need the same few rows every time.
+    kept: HashMap<u32, Vec<u32>>,
+    shared: Option<shared::Shared>,
 }
 impl Panel {
     pub(super) fn free(self, gpu: &mut Gpu) {
+        if let Some(s) = self.shared {
+            s.free(gpu);
+        }
         for b in [self.words, self.scores, self.reduced] {
             gpu.destroy_buffer(b);
         }
     }
-    fn row(&self, gpu: &mut Gpu, sources: &[Stage], slot: usize, id: u32) -> Result<()> {
+    fn row(&mut self, gpu: &mut Gpu, sources: &[Stage], slot: usize, id: u32) -> Result<()> {
+        let row = self.packed(gpu, sources, id)?;
+        gpu.write_u32(self.words, (slot * PITCH) as u64, &row)
+    }
+    fn packed(&mut self, gpu: &Gpu, sources: &[Stage], id: u32) -> Result<Vec<u32>> {
+        if let Some(row) = self.kept.get(&id) {
+            return Ok(row.clone());
+        }
+        let row = Self::pack_row(gpu, sources, id)?;
+        if self.group != DraftGroup::Apart {
+            if self.kept.len() >= KEPT {
+                self.kept.clear();
+            }
+            self.kept.insert(id, row.clone());
+        }
+        Ok(row)
+    }
+    fn pack_row(gpu: &Gpu, sources: &[Stage], id: u32) -> Result<Vec<u32>> {
         for stage in sources {
             if let Stage::Work(w) = stage
                 && w.label == "head-logits list"
@@ -50,10 +95,10 @@ impl Panel {
             {
                 let offset = u64::from(w.pc[2]) + u64::from(id - w.pc[8]) * 601;
                 let src = gpu.read_u32(w.buffers[0], offset, 601)?;
-                let mut dst = [0; PITCH];
+                let mut dst = vec![0; PITCH];
                 pack(&src, &mut dst);
                 dst[409] = id;
-                return gpu.write_u32(self.words, (slot * PITCH) as u64, &dst);
+                return Ok(dst);
             }
         }
         Err(Error::Range("draft panel: missing original row".into()))
@@ -168,10 +213,17 @@ pub(crate) fn panel_bytes(n: u32) -> u64 {
     n * PITCH as u64 * 4 + n * 4 + n / u64::from(TILE) * u64::from(TOP) * 8
 }
 impl Head {
-    pub(crate) fn dlist_init(&mut self, gpu: &mut Gpu, n: usize) -> Result<()> {
+    pub(crate) fn dlist_init(&mut self, gpu: &mut Gpu, n: usize, group: DraftGroup) -> Result<()> {
         // Recorded chains are dropped with every change of the tuning, so a panel of
         // another size can go here.
-        if self.panel.as_ref().map_or(0, |p| p.base.len()) == n {
+        if let Some(p) = &mut self.panel
+            && p.base.len() == n
+            && p.shared.is_some() == (group == DraftGroup::Together)
+        {
+            p.group = group;
+            if group == DraftGroup::Apart {
+                p.kept.clear();
+            }
             return Ok(());
         }
         if let Some(old) = self.panel.take() {
@@ -181,9 +233,9 @@ impl Head {
             return Ok(());
         }
         let base = order(n, self.layout.vocab)?;
-        self.dlist_install(gpu, base)
+        self.dlist_install(gpu, base, group)
     }
-    pub(crate) fn dlist_install(&mut self, gpu: &mut Gpu, base: Vec<u32>) -> Result<()> {
+    fn dlist_install(&mut self, gpu: &mut Gpu, base: Vec<u32>, group: DraftGroup) -> Result<()> {
         let n = base.len();
         let l = self.layout;
         let caps = gpu.caps();
@@ -221,6 +273,18 @@ impl Head {
                 }
             }
         }
+        let shared = match group {
+            DraftGroup::Together => match shared::Shared::new(gpu, n) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    for b in buffers {
+                        gpu.destroy_buffer(b);
+                    }
+                    return Err(e);
+                }
+            },
+            _ => None,
+        };
         let panel = Panel {
             words: buffers[0],
             scores: buffers[1],
@@ -230,9 +294,18 @@ impl Head {
             base,
             rank,
             previous: vec![],
+            group,
+            kept: HashMap::new(),
+            shared,
         };
         for (i, &id) in panel.base.iter().enumerate() {
-            if let Err(e) = panel.row(gpu, &self.short_stages, i, id) {
+            let put = Panel::pack_row(gpu, &self.short_stages, id).and_then(|row| {
+                if let Some(s) = &panel.shared {
+                    s.base(gpu, i, &row)?;
+                }
+                gpu.write_u32(panel.words, (i * PITCH) as u64, &row)
+            });
+            if let Err(e) = put {
                 panel.free(gpu);
                 return Err(e);
             }

@@ -1120,6 +1120,15 @@ fn use_conversations(
             for steps in 1..=3 {
                 vk.mtp_draft(a, toks_first(vocab), steps)?;
             }
+            if vk.drafts_together() > 1 {
+                // Three of them run the kernels for four rows.
+                vk.fork(b, 3, None)?;
+                warm_groups(vk, &[(a, 0), (b, 0), (3, 0)], toks_first(vocab))?;
+                for c in [a, b] {
+                    vk.set_draft_shortlist(c, &[]);
+                }
+                vk.close(3)?;
+            }
             let checkpoint = vk.checkpoint(a)?;
             vk.fork(a, 3, Some(&checkpoint))?;
             read_prompt(vk, 3, 100, chunk)?;
@@ -1697,6 +1706,7 @@ fn warm_users(
         for c in [convs[0], convs[1], convs[0], convs[1]] {
             vk.mtp_draft(c.0, tokens[0], if chain { 1 } else { 2 })?;
         }
+        warm_groups(vk, &convs, tokens[0])?;
     }
     for c in convs {
         vk.close(c.0)?;
@@ -1715,6 +1725,61 @@ fn warm_users(
         }
         for c in convs {
             vk.close(c.0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Steps that draft for several of these conversations at once, where the backend has them:
+/// two, three and four of them, greedy and with the noise of the sampler.
+fn warm_groups(
+    vk: &mut VkBackend,
+    conversations: &[(u64, usize)],
+    token: u32,
+) -> Result<(), moe_vk::Error> {
+    use moe_core::{Backend as _, DraftAsk, DraftPick, DraftPicker};
+    struct Known(moe_engine::SamplerParams);
+    impl DraftPicker for Known {
+        fn pick(&mut self, _: u64, _: u64, _: &[f32]) -> Option<DraftPick> {
+            None
+        }
+        fn sampling(&self, _: u64) -> Option<(moe_engine::SamplerParams, u64)> {
+            Some((self.0.clone(), 1))
+        }
+    }
+    let vocab = vk.desc().vocab;
+    for (k, c) in conversations.iter().enumerate() {
+        let first = (k * 1000).min(vocab / 4);
+        let last = (first + 2048).min(vocab);
+        // Rare tokens as well, for the rows a conversation has of its own.
+        let own = (vocab - (k + 1) * 8 - 8..vocab - k * 8 - 8).map(|t| t as u32);
+        // The first token, which a driver that computes nothing draws.
+        let mut list = vec![0];
+        list.extend((first as u32..last as u32).chain(own));
+        list.sort_unstable();
+        list.dedup();
+        vk.set_draft_shortlist(c.0, &list);
+    }
+    for n in 2..=vk.drafts_together().min(conversations.len()) {
+        for sampler in [
+            moe_engine::SamplerParams::greedy(),
+            moe_engine::SamplerParams::default(),
+        ] {
+            let asks: Vec<DraftAsk> = conversations[..n]
+                .iter()
+                .map(|c| DraftAsk {
+                    conversation: c.0,
+                    first_token: token,
+                    steps: 1,
+                })
+                .collect();
+            let steps = vk.grouped_drafts().1;
+            vk.mtp_draft_group(&asks, &mut Known(sampler))?;
+            if vk.grouped_drafts().1 != steps + 1 {
+                return Err(moe_vk::Error::Plan(
+                    "drafts for several conversations were not exercised".into(),
+                ));
+            }
         }
     }
     Ok(())

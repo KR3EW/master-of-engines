@@ -207,6 +207,18 @@ pub const SWITCHES: &[Switch] = &[
         &[Percent(TOGETHER, 2.0)],
     )),
     quick(switch(
+        "draft_group_together",
+        Together,
+        Write("draft_group", "together"),
+        &[Percent(TOGETHER, 3.0)],
+    )),
+    quick(switch(
+        "draft_group_kept",
+        Together,
+        Write("draft_group", "kept"),
+        &[Percent(TOGETHER, 1.5)],
+    )),
+    quick(switch(
         "eight_rows_quad8",
         Together,
         Write("eight_rows", "quad8"),
@@ -227,7 +239,8 @@ pub const SWITCHES: &[Switch] = &[
 ];
 
 /// Switches that exclude each other: the one that gains more stays.
-const EITHER: [[&str; 2]; 2] = [
+const EITHER: [[&str; 2]; 3] = [
+    ["draft_group_kept", "draft_group_together"],
     ["small_experts", "expert_space"],
     ["eight_rows_quad4", "eight_rows_quad8"],
 ];

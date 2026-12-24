@@ -79,6 +79,16 @@ Three more switches with the same output either way; the preset has the second:
 - `write.fast.draft_order` = `chains` runs the routed experts of the draft block beside its
   attention instead of behind it: the same kernels with eleven barriers less per draft step. The
   bits are the same.
+- `write.fast.draft_group` = `kept` or `together` is about two to four conversations that draft
+  after the same pass. The draft head reads packed rows of frequent tokens and puts the rare tokens
+  of a conversation among them, so every change of conversation packs those rows again. `kept`
+  keeps rows it packed once on the host; the bits are the same. `together` computes the drafts of
+  all of them in one step, with a row for each: the weights are read once, and every conversation
+  has a place of its own for its rare tokens. It takes about 80 MB more memory. In rare cases a draft is
+  another token than alone, because no frequent token has to make room; what is written is the
+  same, because every draft is verified. What cannot go together (more than one draft step, a
+  sampler with `top_p`, `--grow-context`) is drafted one after the other. Not measured on a
+  device yet.
 - `write.fast.moe_up` = `first` lets the product of the routed experts' sum run beside the first
   product of the shared expert in passes of two and more rows; the second one then writes the
   layer. One step less in each of the 28 layers with experts. The bits are the same.

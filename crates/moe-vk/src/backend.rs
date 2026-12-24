@@ -83,6 +83,8 @@ use crate::trunkgen::{Epilogue, RT_NONE, RT_WORDS, TrunkKey};
 
 #[path = "draft_chain.rs"]
 mod draft_chain;
+#[path = "draft_group.rs"]
+pub mod draft_group;
 #[path = "backend_image.rs"]
 mod image;
 #[path = "later_proof.rs"]
@@ -762,6 +764,10 @@ struct MtpState {
     chain_refused: Option<(usize, Vec<usize>)>,
     chain_enabled: bool,
     chains: HashMap<usize, draft_chain::Chain>,
+    /// Steps for several conversations by their most rows, and one that does not fit one
+    /// submission.
+    groups: HashMap<u32, draft_group::Group>,
+    group_refused: Option<(u32, Vec<usize>)>,
 }
 
 /// The MTP rows of a sub-pass.
@@ -841,6 +847,8 @@ pub struct VkBackend {
     pair_alone_s: Option<f64>,
     joined_in_row: u32,
     joined_passes: u64,
+    /// Drafts of steps for several conversations, and those steps.
+    grouped: (u64, u64),
     joined_missed: u64,
     params: Params,
     tokens_base: u32,
@@ -1374,6 +1382,8 @@ impl VkBackend {
                     chain_refused: None,
                     chain_enabled: false,
                     chains: HashMap::new(),
+                    groups: HashMap::new(),
+                    group_refused: None,
                 })
             }
             _ => None,
@@ -1429,6 +1439,7 @@ impl VkBackend {
             pair_alone_s: None,
             joined_in_row: 0,
             joined_passes: 0,
+            grouped: (0, 0),
             joined_missed: 0,
             params,
             tokens_base,
@@ -1658,6 +1669,10 @@ impl VkBackend {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
             }
+            for (_, group) in m.groups.drain() {
+                group.free(&mut self.gpu);
+            }
+            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu)
             }
@@ -1727,6 +1742,10 @@ impl VkBackend {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
             }
+            for (_, group) in m.groups.drain() {
+                group.free(&mut self.gpu);
+            }
+            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu);
             }
@@ -4881,6 +4900,23 @@ impl Backend for VkBackend {
         self.draft_impl(conversation, first_token, steps, Some(picker))
     }
 
+    fn drafts_together(&self) -> usize {
+        self.group_size()
+    }
+
+    fn mtp_draft_group(
+        &mut self,
+        asks: &[moe_core::DraftAsk],
+        picker: &mut dyn DraftPicker,
+    ) -> Result<Vec<PickedDraft>> {
+        if let Some(all) = self.draft_together(asks, picker)? {
+            return Ok(all);
+        }
+        asks.iter()
+            .map(|a| self.draft_impl(a.conversation, a.first_token, a.steps, Some(&mut *picker)))
+            .collect()
+    }
+
     /// The MTP head draws draft tokens of the conversation from these tokens
     /// only (reading their rows of the output matrix instead of all), when
     /// it draws on the device. A list longer than the head's capacity (4,096
@@ -5364,7 +5400,17 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
             opts.kernels
                 .as_ref()
                 .and_then(|k| k.fast.get("draft_panel")?.parse().ok())
-                .map_or(0, crate::head::panel_bytes),
+                .map_or(0, |n| {
+                    let fast = opts.kernels.as_ref().map(|k| &k.fast);
+                    let group = fast.and_then(|f| f.get("draft_group"));
+                    let shared = group.is_some_and(|g| g == "together");
+                    crate::head::panel_bytes(n)
+                        + if shared {
+                            crate::head::shared_panel_bytes(n)
+                        } else {
+                            0
+                        }
+                }),
         ),
     ];
     if let Some(s) = &opts.head_screen {
