@@ -4,10 +4,14 @@
 
 Work towards 0.2.1. **Nothing in this section has run on the device yet, so it says nothing about speed.** Where bits are
 said to be the same, they were compared on a software Vulkan driver or on the processor, as noted. Everything new is off
-by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1321 modules.
+by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1323 modules.
 
 ### Added
 
+- `moe tune` measures on your machine which of the switches below make it faster, and `moe serve --tuned` uses the ones
+  that do ([docs/tuning.md](docs/tuning.md)). It loads the model once and changes only kernels in between. A switch wins only
+  with the same tokens, at least 1 % and more than the spread of equal measurements. Nothing is sent, and nothing is
+  used unasked. The command itself has only run on a driver that computes nothing.
 - `moe serve --grow-context`, one user at a time: conversations take memory as they get longer, up to a million tokens of
   context, instead of a fixed place each. `--conversation-format f16|fp8` keeps them in a half or about a quarter of the
   memory; both round, so answers can differ. `--draft-window N` shortens what the draft block keeps. `--disk-dir DIR`

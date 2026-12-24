@@ -121,7 +121,8 @@ At the default context of 24576 tokens the profile needs at least 71.4 GB of GPU
 more where the machine has it, up to 85 GB, to keep finished conversations; `--hold 1` keeps it small. A start leaves
 16 GB of system memory for everything else on the machine. While the server is idle for the first
 time it makes a file with which it writes faster from the next start on; `--head-screen off` does without. Details: [device profile](docs/device-profile.md),
-[server](docs/server.md).
+[server](docs/server.md). From 0.2.1 on, `moe tune` finds out which further switches help on your machine:
+[tuning](docs/tuning.md).
 
 ## Measurements
 

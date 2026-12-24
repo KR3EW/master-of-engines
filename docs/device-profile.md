@@ -30,6 +30,9 @@ got 85 instead of 79 tokens per second for prose, 125 to 130 instead of 114 whil
 prompts were read at 1,670 to 1,680 instead of 1,390 to 1,470 tokens per second. All answers had the same
 tokens. With several users the switches are not measured, and neither is anything that came after that build.
 
+The switches further down that are off by default have never run on a device. [`moe tune`](tuning.md) measures them on
+yours, and `--tuned` switches on the ones that helped.
+
 While the output repeats the conversation (edited files, corrected or quoted text), up to
 eight rows per pass verify the copied tokens. A chain starts after eight repeated tokens and
 ends with the first wrong one; close behind a changed word it starts again after three. The
@@ -528,6 +531,9 @@ nothing about these kernels on a Vulkan driver:**
 | Matrix kernels that read prompts | every prompt with the profile | `tests/live_rows.rs`: with plain loops in place of the instruction. Translation and list of modules | No test of their own. Those of 0.2.0 run there in every start; the forms behind switches that came later never did |
 | Matrix path of the picture encoder | `--vision` | the path without the instruction, and both on the processor | `the_matrix_instruction_multiplies_known_numbers` and `the_matrix_kernels_match_the_reference_and_repeat` in `tests/vision.rs`; not run yet |
 | Products of FP8 by whole waves | `--accuracy close` with two and more rows | the same products on the processor | `waves_of_fp8_match_the_twin` in `tests/close_kernels.rs`; not run yet |
+
+[`moe tune`](tuning.md) checks the matrix instruction and the FP8 products on the device before it measures, with the kernels of the
+release and without `glslc`. The kernels for pictures are not in the kernel cache yet, so only the test covers them.
 
 The three tests named here skip themselves on lavapipe. The CI allows that for exactly these three and these reasons
 (`ALLOW_SKIP` in `.github/workflows/ci.yml`); any other skipped test fails it. On a device with 32 lanes, `glslc` and the
