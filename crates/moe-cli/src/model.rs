@@ -957,7 +957,11 @@ pub fn record_kernels(
             .flat_map(|n| [n * chunk - 1, n * chunk, n * chunk + 1]),
     );
     lengths.extend([4095, 4096, 4097, chunk + 516, chunk + 2049]);
-    lengths.extend([longest - 7, longest]);
+    lengths.push(longest);
+    // A second one of a million tokens takes a minute and asks for nothing new.
+    if longest < 100_000 {
+        lengths.push(longest - 7);
+    }
     lengths.retain(|n| *n <= longest);
     for (i, n) in lengths.into_iter().enumerate() {
         let conversation = 1000 + i as u64;
