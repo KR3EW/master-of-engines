@@ -24,6 +24,9 @@ pub(super) struct Chain {
     link: Option<Recorded>,
 }
 impl Chain {
+    pub(super) fn program(&self) -> &Program {
+        &self.program
+    }
     pub(super) fn free(self, gpu: &mut Gpu) {
         self.program.free(gpu);
         if let Some(link) = self.link {
@@ -135,8 +138,9 @@ impl VkBackend {
     pub(super) fn select_draft_panel(&mut self) -> Result<()> {
         let fast = &self.kernels.fast;
         let n = if fast.draft_one { fast.draft_panel } else { 0 };
+        let group = fast.draft_group;
         if let Some(h) = self.mtp.as_mut().and_then(|m| m.head.as_mut()) {
-            h.dlist_init(&mut self.gpu, n as usize)?;
+            h.dlist_init(&mut self.gpu, n as usize, group)?;
         }
         Ok(())
     }
@@ -252,7 +256,7 @@ impl VkBackend {
                     (params.buffer, mtp_params.0, mtp_params.1),
                     rows,
                     &mut counts,
-                    kernels.fast.draft_one,
+                    if kernels.fast.draft_one { 1 } else { MAX_STAGE },
                 )?;
                 if k > 0 {
                     m.op.guard_feedback(

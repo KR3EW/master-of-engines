@@ -76,6 +76,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("attn_fetch", &["together"]),
     ("mtp_context", &["rows"]),
     ("draft_order", &["chains"]),
+    ("draft_group", &["kept", "together"]),
     ("moe_up", &["first"]),
     ("wave_load", &["ahead"]),
     ("mul_add", &["fma"]),
@@ -331,6 +332,7 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     for (name, key, value) in [
         ("draft-chains", "draft_order", "chains"),
         ("up-first", "moe_up", "first"),
+        ("draft-group", "draft_group", "together"),
     ] {
         let mut v = preset.clone();
         v["write"]["fast"][key] = value.into();
@@ -370,6 +372,30 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     for name in ["quad4", "quad8"] {
         v["write"]["fast"]["eight_rows"] = name.into();
         add(format!("fma-{name}"), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    }
+    // The draft step for several conversations with what shapes its kernels.
+    for bits in 0..8 {
+        let mut v = preset.clone();
+        let fast = &mut v["write"]["fast"];
+        fast["draft_group"] = "together".into();
+        for (i, (key, name)) in [
+            ("mul_add", "fma"),
+            ("attn_uniform", "cast"),
+            ("attn_fetch", "together"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if bits >> i & 1 == 1 {
+                fast[key] = name.into();
+            }
+        }
+        add(
+            format!("group-cross-{bits:03b}"),
+            &v,
+            &CONTEXTS[3..4],
+            &CHUNKS[..1],
+        )?;
     }
     // Prompt path: pair, packed operands, then ppair, resident, next, pmix. The attention kernels
     // depend on the context and on the packed operands, not on the other choices.
