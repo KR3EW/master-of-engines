@@ -269,7 +269,9 @@ impl Recorded {
         let t = Instant::now();
         let mut programs = Vec::with_capacity(planned.len());
         for p in &planned {
-            match build(gpu, p) {
+            let made = crate::seq::check_counts(&p.stages, &p.live)
+                .map_err(|e| Error::Plan(format!("{}: {e}", p.label)));
+            match made.and_then(|()| build(gpu, p)) {
                 Ok(prog) => programs.push(prog),
                 Err(e) => {
                     for prog in programs {
