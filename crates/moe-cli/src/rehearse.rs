@@ -67,8 +67,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("mtp_context", Write("mtp_context", "rows")),
     ("draft_order", Write("draft_order", "chains")),
     ("moe_up", Write("moe_up", "first")),
-    ("wave_load=codes", Write("wave_load", "codes")),
-    ("wave_load=codes-scale", Write("wave_load", "codes-scale")),
+    ("wave_load", Write("wave_load", "ahead")),
     ("mul_add", Write("mul_add", "fma")),
     ("join", Profile("join", || true.into())),
     (
@@ -147,7 +146,6 @@ fn whole_sets() -> Vec<Vec<&'static str>> {
             one(0, "small_experts", "expert_space"),
             one(1, "eight_rows=quad4", "eight_rows=quad8"),
             one(2, "mul_add", "-"),
-            one(0, "wave_load=codes", "wave_load=codes-scale"),
         ];
         out.push(
             SWITCHES
