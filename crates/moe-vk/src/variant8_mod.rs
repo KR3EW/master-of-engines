@@ -38,6 +38,8 @@ pub struct FastChoice {
     pub gdp_tile: bool,
     /// ... at two and three rows too.
     pub gdp_tile_any: bool,
+    /// ... by waves of 32 lanes, at every row count they serve.
+    pub gdp_waves32: bool,
     /// Register-resident state for the small row stages.
     pub gdp_quad: bool,
     /// ... at eight rows too.
@@ -121,6 +123,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
                 "tile-any".into(),
             ],
         ),
+        ("gdp_waves", vec!["std".into(), "w32".into()]),
         (
             "gdp_state",
             vec!["std".into(), "quad".into(), "quad-wide".into()],
@@ -222,6 +225,7 @@ impl FastChoice {
                     c.gdp_tile_any = n == "tile-any";
                     c.gdp_tile = n == "tile" || c.gdp_tile_any;
                 }
+                ("gdp_waves", n) => c.gdp_waves32 = n == "w32",
                 ("gdp_state", n) => {
                     c.gdp_quad = n != "std";
                     c.gdp_quad_wide = n == "quad-wide";
@@ -257,6 +261,11 @@ impl FastChoice {
         if c.draft_group != crate::head::DraftGroup::Apart && !c.draft_one {
             return Err(Error::Plan("draft_group requires draft_rows=one".into()));
         }
+        if c.gdp_waves32 && !c.gdp_tile {
+            return Err(Error::Plan(
+                "gdp_waves requires gdp_input=tile or tile-any".into(),
+            ));
+        }
         Ok(c)
     }
 
@@ -273,6 +282,7 @@ impl FastChoice {
             (self.up_first, "moe_up", "first"),
             (self.eight_quad == 4, "eight_rows", "quad4"),
             (self.eight_quad == 8, "eight_rows", "quad8"),
+            (self.gdp_waves32, "gdp_waves", "w32"),
             (self.context_rows, "mtp_context", "rows"),
             (self.wave_load, "wave_load", "ahead"),
             (self.mul_add, "mul_add", "fma"),
@@ -398,6 +408,20 @@ mod tests {
         let c = FastChoice::from_names(&m).unwrap();
         assert_eq!(c.names(), m);
         assert_eq!(c.requires().len(), 1);
+    }
+
+    #[test]
+    fn waves_of_32_need_the_tile() {
+        let mut m = BTreeMap::from([("gdp_waves".to_string(), "w32".to_string())]);
+        assert!(FastChoice::from_names(&m).is_err());
+        m.insert("gdp_input".into(), "joined-wide".into());
+        assert!(FastChoice::from_names(&m).is_err());
+        for tile in ["tile", "tile-any"] {
+            m.insert("gdp_input".into(), tile.into());
+            let c = FastChoice::from_names(&m).unwrap();
+            assert!(c.gdp_waves32);
+            assert_eq!(c.names(), m);
+        }
     }
 
     #[test]

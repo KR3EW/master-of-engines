@@ -1407,14 +1407,20 @@ mod tests {
         assert_eq!(names(1, false).len(), 16);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
-        assert_eq!(names(8, false).len(), 5);
+        assert_eq!(names(8, false).len(), 6);
         assert_eq!(
             names(4, false),
-            ["join_prompts", "pass_rule", "mtp_context"]
+            [
+                "join_prompts",
+                "pass_rule",
+                "gdp_waves_users",
+                "mtp_context"
+            ]
         );
         assert_eq!(names(8, true).len(), 3);
         let drafts = ["draft_group_together", "draft_group_kept"];
         assert!(drafts.iter().all(|n| names(2, true).contains(n)));
+        assert!(names(2, true).contains(&"pass_rule"));
     }
 
     #[test]

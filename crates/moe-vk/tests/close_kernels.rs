@@ -243,6 +243,7 @@ fn the_joined_input_has_the_bits_of_three_products() {
                 part: rows.min(4),
                 shortcut,
                 quad: false,
+                w32: false,
             };
             let (alone, joint) = (tile(false), tile(true));
             for (k, width, shortcut) in [
