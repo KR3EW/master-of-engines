@@ -79,6 +79,9 @@ pub struct FastChoice {
     /// The wave tiles at eight rows by waves whose lanes share a block in fours
     /// ([`crate::trunkgen::quad_tile`]): matrix rows per wave, 0 for none.
     pub eight_quad: u32,
+    /// The wave tiles of passes of up to four rows load the codes of all their matrix rows at
+    /// once ([`crate::trunkgen::wave_tile::Load`]).
+    pub wave_load: crate::trunkgen::wave_tile::Load,
     /// The draft context of a pass by kernels for the rows of that pass
     /// ([`crate::mtp::MtpOp::context_stages`]).
     pub context_rows: bool,
@@ -146,6 +149,12 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
             "eight_rows",
             vec!["std".into(), "quad4".into(), "quad8".into()],
         ),
+        (
+            "wave_load",
+            crate::trunkgen::wave_tile::Load::NAMES
+                .map(str::to_string)
+                .to_vec(),
+        ),
         ("mtp_context", vec!["std".into(), "rows".into()]),
         ("mul_add", vec!["std".into(), "fma".into()]),
         ("head_scan", vec!["std".into(), "copy".into()]),
@@ -192,6 +201,9 @@ impl FastChoice {
                         "quad8" => 8,
                         _ => 0,
                     }
+                }
+                ("wave_load", n) => {
+                    c.wave_load = crate::trunkgen::wave_tile::Load::from_name(n);
                 }
                 ("mtp_context", n) => c.context_rows = n == "rows",
                 ("mul_add", n) => c.mul_add = n == "fma",
@@ -264,6 +276,9 @@ impl FastChoice {
             if on {
                 m.insert(k.into(), v.into());
             }
+        }
+        if self.wave_load != Default::default() {
+            m.insert("wave_load".into(), self.wave_load.name().into());
         }
         if self.dattn_wide {
             let n = if self.dattn_wide_quad { "quad" } else { "rows" };
@@ -410,6 +425,7 @@ mod tests {
             ("update_copy", "none"),
             ("draft_rows", "one"),
             ("draft_panel", "32768"),
+            ("wave_load", "codes-scale"),
         ] {
             m.insert(k.into(), v.into());
         }
