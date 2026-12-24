@@ -5,9 +5,13 @@
 ### Fixed
 
 - A request that offers no tools, or has `tool_choice: "none"`, never gets `tool_calls` any more. If the model writes a
-  call all the same, it is text in `content` and `finish_reason` is `stop`. Before, a
-  client could take it for a call to one of its tools. A call without arguments has `"{}"` instead of an empty string, which is not JSON. Versions 0.1.0
-  to 0.2.1-rc.1 are affected.
+  call all the same, it is text in `content` and `finish_reason` is `stop`. Before, a client could take it for a call to
+  one of its tools. A call without arguments has `"{}"` instead of an empty string, which is not JSON. Versions 0.1.0 to
+  0.2.1-rc.1 are affected.
+- In 15 kernels that read prompts through the experts, a barrier was missing: the lanes of a subgroup could overwrite
+  weights in workgroup memory that others of the same subgroup had not read yet. No wrong result is known; on the
+  processor the outputs have the same bits with and without the barrier. Version 0.2.0 has four of these kernels. The
+  kernel list changes, so a kernel cache of an earlier version does not fit.
 
 ## 0.2.1-rc.1
 

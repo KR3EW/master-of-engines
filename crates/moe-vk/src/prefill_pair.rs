@@ -266,7 +266,7 @@ shared float scr_s[SGM * 256u];
 // Stores and loads of one subgroup's slot: the lanes of a subgroup run
 // together, the barrier orders their accesses.
 #define WAVE_SYNC subgroupMemoryBarrierShared(); subgroupBarrier();
-#define WAVE_DONE
+#define WAVE_DONE WAVE_SYNC
 #define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
