@@ -453,6 +453,33 @@ fn slower(block: &Block, blocks: &[&Block]) -> Option<String> {
     measures.find(clearly).cloned()
 }
 
+/// The switches for writing that did not win alone, as one switch: together they may reach what
+/// none of them does.
+pub const SMALL: Switch = switch("small_ones", Writing, Line("", ""), &[Percent(WRITE, 1.0)]);
+
+/// The members of [`SMALL`]: measured, with the same tokens, and neither faster on their own nor
+/// slower in anything. One whose two measurements both lie below both without it stays out.
+///
+/// They are chosen by their own measurements and judged by a new one, so a set without any effect
+/// wins no more often than a single switch.
+pub fn small(
+    blocks: &BTreeMap<String, Block>,
+    verdicts: &BTreeMap<String, Verdict>,
+) -> Vec<&'static str> {
+    let member = |s: &&Switch| {
+        let undecided = matches!(
+            verdicts.get(s.name),
+            Some(Verdict::NotFaster | Verdict::WithinNoise)
+        );
+        let gain = blocks.get(s.name).and_then(|b| b.gain(WRITE));
+        let worse = |(percent, _, agree): (f64, f64, bool)| agree && percent < 0.0;
+        s.part == Writing && !s.rounds && undecided && gain.is_some_and(|g| !worse(g))
+    };
+    let names: Vec<_> = SWITCHES.iter().filter(member).map(|s| s.name).collect();
+    // One alone has had its chance.
+    if names.len() > 1 { names } else { Vec::new() }
+}
+
 /// The winners that can be on together.
 pub fn together(verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
     let gain = |name: &str| match verdicts.get(name) {
@@ -641,18 +668,126 @@ mod tests {
         assert_eq!(together(&one), ["small_experts", "join"]);
     }
 
-    /// Without any effect a switch wins in at most about one of twenty runs.
-    #[test]
-    fn chance_rarely_wins() {
+    /// Normal numbers, the same in every run.
+    fn normals() -> impl FnMut() -> f64 {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut unit = || {
+        let mut unit = move || {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             (state >> 11) as f64 / (1u64 << 53) as f64
         };
-        let mut normal =
-            move || (-2.0 * (unit() + 1e-300).ln()).sqrt() * (std::f64::consts::TAU * unit()).cos();
+        move || (-2.0 * (unit() + 1e-300).ln()).sqrt() * (std::f64::consts::TAU * unit()).cos()
+    }
+
+    #[test]
+    fn the_small_ones_are_those_that_neither_won_nor_lost() {
+        let of = |list: &[(&str, f64, f64)]| {
+            let blocks: BTreeMap<String, Block> = list
+                .iter()
+                .map(|(n, v, spread)| ((*n).to_owned(), block(WRITE, *v, *spread)))
+                .collect();
+            let all: Vec<&Block> = blocks.values().collect();
+            let verdict =
+                |(n, b): (&String, &Block)| (n.clone(), judge(find(n).unwrap(), b, &all, false));
+            let verdicts = blocks.iter().map(verdict).collect();
+            small(&blocks, &verdicts)
+        };
+        // A winner, two with too little, one that is worse in both, one that is worse by chance.
+        let names = of(&[
+            ("join", 104.0, 0.1),
+            ("head_scan", 100.5, 0.1),
+            ("moe_up", 100.6, 0.1),
+            ("draft_order", 99.0, 0.1),
+            ("attn_uniform", 99.95, 0.1),
+        ]);
+        assert_eq!(names, ["head_scan", "moe_up", "attn_uniform"]);
+        assert!(of(&[("join", 104.0, 0.1), ("moe_up", 100.6, 0.1)]).is_empty());
+        // Other tokens, prompts, several users and rounding never get in.
+        let mut b = block(WRITE, 100.5, 0.1);
+        b.second.answers.insert("a".into(), "x".into());
+        let blocks = [
+            "join",
+            "moe_up",
+            "small_experts",
+            "mtp_context",
+            "expert_lean",
+        ];
+        let blocks = blocks.map(|n| (n.to_owned(), b.clone())).into();
+        let locked = [
+            ("join", Verdict::OtherTokens),
+            ("moe_up", Verdict::NotFaster),
+        ];
+        let rest = ["small_experts", "mtp_context", "expert_lean"].map(|n| (n, Verdict::NotFaster));
+        let verdicts = locked.into_iter().chain(rest);
+        let verdicts = verdicts.map(|(n, v)| (n.to_owned(), v)).collect();
+        assert!(small(&blocks, &verdicts).is_empty());
+    }
+
+    /// A whole run with the switches for writing: neighbours share the measurement without, the
+    /// small ones get one of their own. Without any effect they win in at most one of twenty
+    /// runs; with half a percent each, mostly.
+    #[test]
+    fn chance_rarely_wins_for_the_small_ones() {
+        let mut normal = normals();
+        let writing: Vec<&Switch> = SWITCHES.iter().filter(|s| s.part == Writing).collect();
+        for (each, sigma) in [(0.0, 0.2), (0.0, 0.5), (0.0, 1.0), (0.0, 2.0), (0.5, 0.5)] {
+            let mut wins = 0;
+            for _ in 0..4000 {
+                let mut v = |gain: f64| {
+                    let mut r = Reading::default();
+                    r.put(WRITE, 100.0 + gain + sigma * normal());
+                    r.put(PASS[1].0, 100.0);
+                    r.answers.insert("a".into(), "t".into());
+                    r
+                };
+                let mut before = v(0.0);
+                let mut blocks = BTreeMap::new();
+                for s in &writing {
+                    let (first, second, after) = (v(each), v(each), v(0.0));
+                    let b = Block {
+                        before,
+                        first,
+                        second,
+                        after,
+                    };
+                    before = b.after.clone();
+                    blocks.insert(s.name.to_owned(), b);
+                }
+                let all: Vec<&Block> = blocks.values().collect();
+                let verdict =
+                    |s: &&Switch| (s.name.to_owned(), judge(s, &blocks[s.name], &all, false));
+                let names = small(&blocks, &writing.iter().map(verdict).collect());
+                if names.is_empty() {
+                    continue;
+                }
+                let gain = each * names.len() as f64;
+                let own = Block {
+                    before: v(0.0),
+                    first: v(gain),
+                    second: v(gain),
+                    after: v(0.0),
+                };
+                let all: Vec<&Block> = blocks.values().chain([&own]).collect();
+                let won = judge(&SMALL, &own, &all, false);
+                wins += u32::from(matches!(won, Verdict::Faster(_)));
+            }
+            println!(
+                "gain {each} %, spread {sigma} %: {:.1} %",
+                f64::from(wins) / 40.0
+            );
+            if each == 0.0 {
+                assert!(wins <= 200, "{sigma}: {wins} of 4000");
+            } else {
+                assert!(wins > 3200, "{sigma}: {wins} of 4000");
+            }
+        }
+    }
+
+    /// Without any effect a switch wins in at most about one of twenty runs.
+    #[test]
+    fn chance_rarely_wins() {
+        let mut normal = normals();
         for sigma in [0.2, 0.5, 1.0, 2.0] {
             let mut wins = 0;
             for _ in 0..4000 {
