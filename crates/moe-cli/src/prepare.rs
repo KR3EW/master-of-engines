@@ -49,6 +49,20 @@ pub(crate) const TEXTS: &[&str] = corpus![
     "mixed/01-kickoff-mail.txt",
     "structured/02-tool-calls.json",
 ];
+/// Prose of one language, for measurements of each alone.
+pub(crate) const ENGLISH: &[&str] = corpus![
+    "prose-en/01-lighthouse.txt",
+    "prose-en/03-essay-maps.txt",
+    "technical/05-sourdough.txt",
+    "prose-en/05-kitchen.txt",
+];
+/// As [`ENGLISH`].
+pub(crate) const GERMAN: &[&str] = corpus![
+    "prose-de/02-werkstatt.txt",
+    "prose-de/03-brief.txt",
+    "technical/02-datensicherung.txt",
+    "prose-de/05-gedanken.txt",
+];
 /// Tokens read of each text, in passes of eight rows.
 const TOKENS: usize = 256;
 const ROWS: usize = 8;

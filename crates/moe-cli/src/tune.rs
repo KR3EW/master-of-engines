@@ -337,7 +337,8 @@ struct Prompts {
     /// Measure, name and tokens.
     read: Vec<(&'static str, String, Vec<u32>)>,
     write: Vec<(&'static str, String, Vec<u32>)>,
-    users: Vec<Vec<u32>>,
+    /// Several users at the same time: measure and the prompt of each.
+    users: Vec<(&'static str, Vec<Vec<u32>>)>,
 }
 
 const QUESTIONS: [&str; 3] = [
@@ -385,7 +386,26 @@ impl Prompts {
             write.push((rules::WRITE, format!("write-{i}"), chat((*q).to_owned())?));
         }
         write.push((rules::EDIT, "edit".into(), chat(format!("{EDIT}{CODE}"))?));
-        let users = (0..users).map(|_| piece(500)).collect();
+        // All users write one language, then all the other. Every prompt begins elsewhere.
+        let mut together = Vec::new();
+        for (measure, texts) in [
+            (rules::TOGETHER_EN, crate::prepare::ENGLISH),
+            (rules::TOGETHER_DE, crate::prepare::GERMAN),
+        ] {
+            let text = tokenizer.encode(&texts.join("\n\n"));
+            let text = text.map_err(|e| e.to_string())?;
+            let from = |u: usize| u * text.len() / users.max(1);
+            let prompt = |u| {
+                text.iter()
+                    .cycle()
+                    .skip(from(u))
+                    .take(500)
+                    .copied()
+                    .collect()
+            };
+            together.push((measure, (0..users).map(prompt).collect()));
+        }
+        let users = together;
         Ok(Prompts { read, write, users })
     }
 }
@@ -478,7 +498,7 @@ impl Machine {
         Ok(())
     }
 
-    /// All users ask at the same moment, twice.
+    /// All users ask at the same moment, twice in each language.
     fn together(
         &self,
         engine: &moe_engine::Engine,
@@ -486,13 +506,14 @@ impl Machine {
         stop: &AtomicBool,
         out: &mut Reading,
     ) -> Result<(), End> {
-        let (mut tokens, mut seconds, mut last_first) = (0.0, 0.0, 0.0);
+        let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+        let mut last_first = Vec::new();
         const TIMES: usize = 2;
-        for time in 0..TIMES {
+        let rounds = (0..TIMES).flat_map(|t| p.users.iter().map(move |u| (t, u)));
+        for (time, (measure, prompts)) in rounds {
             let asked = Instant::now();
             let answers: Vec<Result<Answer, End>> = std::thread::scope(|scope| {
-                let all: Vec<_> = p
-                    .users
+                let all: Vec<_> = prompts
                     .iter()
                     .map(|prompt| {
                         scope.spawn(|| answer(engine, prompt.clone(), WRITE_TOKENS, stop))
@@ -512,18 +533,21 @@ impl Machine {
             {
                 let within = |t: &&Instant| *t > from && *t <= to;
                 let count = answers.iter().flat_map(|a| &a.at).filter(within).count();
-                tokens += count as f64;
-                seconds += (*to - *from).as_secs_f64();
-                last_first += (*from - asked).as_secs_f64() * 1e3;
+                let sum = sums.entry(measure).or_default();
+                sum.0 += count as f64;
+                sum.1 += (*to - *from).as_secs_f64();
+                last_first.push((*from - asked).as_secs_f64() * 1e3);
             }
             for (i, a) in answers.iter().enumerate() {
-                let name = format!("user-{i}-{time}");
+                let name = format!("{measure}-user-{i}-{time}");
                 out.answers.insert(name, digest(&a.tokens));
             }
         }
-        if seconds > 0.0 {
-            out.put(rules::TOGETHER, tokens / seconds);
-            let mean = last_first / TIMES as f64;
+        for (measure, (tokens, seconds)) in sums {
+            out.put(measure, tokens / seconds);
+        }
+        if !last_first.is_empty() {
+            let mean = last_first.iter().sum::<f64>() / last_first.len() as f64;
             out.put(rules::LAST_FIRST, mean);
         }
         Ok(())

@@ -48,6 +48,10 @@ A switch is only on if all of this holds:
 - The gain is larger than the spread between equal measurements of the same run explains.
 - Prompts, writing or editing did not get slower.
 
+With `--users`, everybody writes English first and then everybody German, and both are measured and shown apart, because
+drafts are accepted at other rates. A switch such as `--pass-rule cost` wins if one language reaches the threshold and the
+other does not get clearly slower.
+
 A small real gain can fail this. That is intended: without the fourth rule, a switch without any effect would win in
 about one of six cases. With it, simulated switches without effect won in at most one of twenty. The same holds for the
 small ones as one. If they win, each of them is on, also one that does nothing by itself: which of them it was, the

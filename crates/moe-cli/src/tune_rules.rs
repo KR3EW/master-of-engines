@@ -91,7 +91,10 @@ pub const PASS: [(&str, u64); 4] = [
     ("pass_4_rows_ms", 4),
     ("pass_8_rows_ms", 8),
 ];
-pub const TOGETHER: &str = "together_tokens_per_s";
+/// Several users who all write English, and who all write German: drafts are accepted at other
+/// rates, so a switch can help one and not the other.
+pub const TOGETHER_EN: &str = "together_english_tokens_per_s";
+pub const TOGETHER_DE: &str = "together_german_tokens_per_s";
 pub const LAST_FIRST: &str = "last_first_token_ms";
 
 use Need::{Amount, Percent};
@@ -217,19 +220,19 @@ pub const SWITCHES: &[Switch] = &[
         "pass_rule",
         Together,
         Line("pass_rule", "cost"),
-        &[Percent(TOGETHER, 2.0)],
+        &[Percent(TOGETHER_EN, 2.0), Percent(TOGETHER_DE, 2.0)],
     )),
     quick(switch(
         "draft_group_together",
         Together,
         Write("draft_group", "together"),
-        &[Percent(TOGETHER, 3.0)],
+        &[Percent(TOGETHER_EN, 3.0), Percent(TOGETHER_DE, 3.0)],
     )),
     quick(switch(
         "draft_group_kept",
         Together,
         Write("draft_group", "kept"),
-        &[Percent(TOGETHER, 1.5)],
+        &[Percent(TOGETHER_EN, 1.5), Percent(TOGETHER_DE, 1.5)],
     )),
     quick(switch(
         "eight_rows_quad8",
@@ -340,7 +343,7 @@ impl Block {
 }
 
 pub fn higher_is_better(measure: &str) -> bool {
-    [WRITE, EDIT, TOGETHER].contains(&measure)
+    [WRITE, EDIT, TOGETHER_EN, TOGETHER_DE].contains(&measure)
 }
 
 /// How far equal measurements lie apart: standard deviation in percent of one, over all pairs
@@ -678,6 +681,39 @@ mod tests {
             Verdict::SlowerElsewhere(READ_SHORT.into())
         );
         assert!(judge_together(&b, &[&b], false).is_err());
+    }
+
+    /// One language is enough to win, unless the other one gets clearly slower.
+    #[test]
+    fn each_language_has_a_say() {
+        let both = |en: f64, de: f64, spread: f64| {
+            let mut b = block(TOGETHER_EN, en, spread);
+            let german = block(TOGETHER_DE, de, spread);
+            for (r, g) in [
+                (&mut b.before, german.before),
+                (&mut b.first, german.first),
+                (&mut b.second, german.second),
+                (&mut b.after, german.after),
+            ] {
+                r.values.extend(g.values);
+            }
+            verdict("pass_rule", &b)
+        };
+        assert!(matches!(both(100.0, 113.0, 0.1), Verdict::Faster(g) if g > 12.0));
+        assert!(matches!(both(104.0, 100.0, 0.1), Verdict::Faster(g) if g > 3.0));
+        // Worse by less than counts as worse.
+        assert!(matches!(both(99.5, 113.0, 0.1), Verdict::Faster(_)));
+        assert_eq!(
+            both(96.0, 113.0, 0.1),
+            Verdict::SlowerElsewhere(TOGETHER_EN.into())
+        );
+        assert_eq!(
+            both(113.0, 96.0, 0.1),
+            Verdict::SlowerElsewhere(TOGETHER_DE.into())
+        );
+        // Neither reaches the threshold, although both gain.
+        assert_eq!(both(101.5, 101.5, 0.0), Verdict::NotFaster);
+        assert_eq!(both(103.0, 103.0, 2.9), Verdict::WithinNoise);
     }
 
     #[test]
