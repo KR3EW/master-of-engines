@@ -329,6 +329,27 @@ impl CountSources {
         self.kinds.is_empty()
     }
 
+    /// Whether a pass with `live` rows stays within what `stages` record for every source but the
+    /// `idle` ones, which the owner sets to zero before a run. A program refuses more when it
+    /// runs; this finds it when it is recorded, on a driver that computes nothing as well.
+    pub(crate) fn check(
+        &self,
+        stages: &[crate::seq::Stage],
+        live: u32,
+        idle: &[usize],
+    ) -> Result<()> {
+        let capacity = crate::seq::capacity(stages);
+        for (i, units) in self.resolve(live).into_iter().enumerate() {
+            let most = capacity.get(i).copied().unwrap_or(0);
+            if units > most && !idle.contains(&i) {
+                return Err(Error::Plan(format!(
+                    "count source {i} has {units} live units, but the stages take {most}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The counts of a pass with `live` rows.
     pub fn resolve(&self, live: u32) -> Vec<u32> {
         self.kinds
@@ -760,6 +781,9 @@ mod tests {
         assert_eq!(c.live_rows(), l);
         assert_eq!((a, l, b), (0, 1, 2));
         assert_eq!(c.resolve(5), vec![7, 5, 3]);
+        // Nothing is recorded for any of them.
+        assert!(c.check(&[], 5, &[a, l]).is_err());
+        assert!(c.check(&[], 5, &[a, l, b]).is_ok());
     }
 
     #[test]

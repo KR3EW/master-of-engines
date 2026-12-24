@@ -344,6 +344,20 @@ pub struct Program {
     capacity: Vec<u32>,
 }
 
+/// Units per count source that `stages` have room for.
+pub(crate) fn capacity(stages: &[Stage]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for s in stages {
+        if let Stage::Work(w) | Stage::Indirect { work: w, .. } | Stage::Piece { work: w, .. } = s {
+            if out.len() <= w.count_source {
+                out.resize(w.count_source + 1, 0);
+            }
+            out[w.count_source] = out[w.count_source].max(w.max_units);
+        }
+    }
+    out
+}
+
 impl Program {
     /// Plans the stages against the device budget, creates the control buffer
     /// and records one command buffer per submission.
@@ -523,17 +537,7 @@ impl Program {
             }
             subs.push(cmds);
         }
-        let mut capacity = Vec::new();
-        for s in stages {
-            if let Stage::Work(w) | Stage::Indirect { work: w, .. } | Stage::Piece { work: w, .. } =
-                s
-            {
-                if capacity.len() <= w.count_source {
-                    capacity.resize(w.count_source + 1, 0);
-                }
-                capacity[w.count_source] = capacity[w.count_source].max(w.max_units);
-            }
-        }
+        let capacity = capacity(stages);
         let mut rec = match gpu.timed_record(&subs, &prices) {
             Ok(r) => r,
             Err(e) => {

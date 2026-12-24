@@ -281,8 +281,10 @@ impl VkBackend {
                     u32::from(crate::decode_order::draft_beside_commits(&mut body));
             }
             stages.extend(body);
-            let once = counts.fixed(1);
             let (mut draw, front) = head.shared_stages(gpu, kernels, panel)?;
+            // Without a packed panel no stage runs once for all, and a source nothing is recorded
+            // for may not count a unit.
+            let once = if front > 0 { counts.fixed(1) } else { rows };
             head.chain_resolver(gpu, kernels, &mut draw)?;
             for (i, st) in draw.iter_mut().enumerate() {
                 let Stage::Work(w) = st else {
@@ -308,6 +310,7 @@ impl VkBackend {
                     bytes,
                 });
             }
+            counts.check(&stages, stage, &[])?;
             let program = Program::build_write(gpu, &stages, cost.seconds_per_dispatch)?;
             if program.plan.submissions.len() != 1 || program.plan.longest_estimate() >= 0.099 {
                 program.free(gpu);

@@ -2707,7 +2707,11 @@ impl VkBackend {
             None
         };
         let proof = self.decode_pack.lookup(self_tuning, stage, trace);
-        let program = match Program::build_decode(gpu, &stages, cost.seconds_per_dispatch, proof) {
+        let idle = mtp_section.as_ref().map_or(&[][..], |s| &s.idle);
+        let program = match counts
+            .check(&stages, stage, idle)
+            .and_then(|()| Program::build_decode(gpu, &stages, cost.seconds_per_dispatch, proof))
+        {
             Ok(p) => p,
             Err(e) => {
                 for t in owned_tabs {
@@ -3851,7 +3855,10 @@ impl VkBackend {
         } else {
             None
         };
-        let program = match Program::build_write(gpu, &stages, cost.seconds_per_dispatch) {
+        let program = match counts
+            .check(&stages, 1, &section.idle)
+            .and_then(|()| Program::build_write(gpu, &stages, cost.seconds_per_dispatch))
+        {
             Ok(p) => p,
             Err(e) => {
                 for t in owned {
