@@ -1,4 +1,4 @@
-//! The four-bit input product of the recurrent mixer for wide passes.
+//! The input product of the recurrent mixer for wide passes.
 //!
 //! [`super::joined_input`] loads the activations again for every two matrix
 //! rows. With more rows of the pass those loads, not the weights, set the
@@ -7,11 +7,10 @@
 //! (for `part` rows of the pass) in registers and takes `tile` matrix rows
 //! past them. Lanes, blocks, the order of every sum and the tree are those of
 //! the joined kernel; the epilogue runs on `tile` lanes side by side.
-use super::joined_input;
+use super::joined_input::{self, Bits};
 use crate::trunkgen::quad_tile;
 use crate::{
     Error, Gpu, Kernels, Result,
-    kernelgen::{RowPlan, WeightFormat},
     seq::Stage,
     trunk::{CountSources, TrunkCtx},
     variant::rig::KernelSrc,
@@ -82,12 +81,13 @@ pub(crate) fn pipeline(
     gpu.pipeline(&src.id, &words)
 }
 
-/// Whether the projections of a mixer have the form [`kernel`] reads.
-pub(crate) fn fits(g: &crate::gdp::GdpMixer) -> bool {
-    g.shape == moe_twin::trunk::GdpShape::NANO
-        && g.proj.cols == 3072
-        && g.proj.format == WeightFormat::int_e4m4(4)
-        && g.proj.plan == RowPlan::WIDE
+/// The bits of the projections of a mixer without a shortcut partner, if they have the form
+/// [`kernel`] reads.
+pub(crate) fn fits(g: &crate::gdp::GdpMixer) -> Option<Bits> {
+    Bits::of_input(g).map(|input| Bits {
+        input,
+        ..Bits::FAST
+    })
 }
 
 /// The stages of a mixer without a shortcut partner with the tile in place of
@@ -100,6 +100,7 @@ pub(crate) fn replace(
     counts: &mut CountSources,
     mut stages: Vec<Stage>,
     t: Tile,
+    bits: Bits,
 ) -> Result<Option<Vec<Stage>>> {
     let [
         Stage::Work(read),
@@ -113,7 +114,7 @@ pub(crate) fn replace(
     if p.pc[1] != MATRIX || p.pc[8] != 0 || !p.label.ends_with(" projections rows 0..") {
         return Ok(None);
     }
-    let src = kernel(ctx.stage, ctx.strict, t)?;
+    let src = kernel(ctx.stage, ctx.strict, t, bits)?;
     p.pipeline = pipeline(gpu, kernels, &src, t)?;
     p.seconds_per_unit *= f64::from(p.max_units) / f64::from(joined_input::STRIPS);
     p.max_units = joined_input::STRIPS;
@@ -126,7 +127,7 @@ pub(crate) fn replace(
 }
 
 /// Same bindings and push constants as [`joined_input::kernel`].
-pub fn kernel(rows: u32, strict: bool, t: Tile) -> Result<KernelSrc> {
+pub fn kernel(rows: u32, strict: bool, t: Tile, bits: Bits) -> Result<KernelSrc> {
     if !MATRIX.is_multiple_of(2 * t.tile)
         || t.tile > 32
         || t.part == 0
@@ -136,12 +137,13 @@ pub fn kernel(rows: u32, strict: bool, t: Tile) -> Result<KernelSrc> {
             "mixer input tile {t:?} at {rows} rows"
         )));
     }
-    let base = joined_input::kernel(rows, strict)?;
+    let base = joined_input::kernel(rows, strict, bits)?;
     let id = format!(
-        "mixer-input/r{rows}/g{}-p{}{}/strict{strict}{}",
+        "mixer-input/r{rows}/g{}-p{}{}/strict{strict}{}{}",
         t.tile,
         t.part,
         if t.shortcut { "-joined" } else { "" },
+        bits.suffix(),
         if t.quad { "/quad@w64" } else { "" }
     );
     let changed = || Error::Plan("joined input source changed".into());
@@ -164,7 +166,8 @@ pub fn kernel(rows: u32, strict: bool, t: Tile) -> Result<KernelSrc> {
     if t.quad {
         let g = 2 * t.tile;
         s.push_str(&format!(
-            "    uint unit=strip*PER+x;\n    if(x>=PER || unit>=TILES) return;\n    uint nrows={MATRIX}u;\n    uint r0=unit*{g}u;\n#undef G\n#undef NBLK\n#undef BITS\n#define G {g}\n#define NBLK 96u\n#define BITS 4u\n"
+            "    uint unit=strip*PER+x;\n    if(x>=PER || unit>=TILES) return;\n    uint nrows={MATRIX}u;\n    uint r0=unit*{g}u;\n#undef G\n#undef NBLK\n#undef BITS\n#define G {g}\n#define NBLK 96u\n#define BITS {}u\n",
+            bits.input
         ));
         s = s.replacen(
             "#version 450\n",
@@ -172,8 +175,16 @@ pub fn kernel(rows: u32, strict: bool, t: Tile) -> Result<KernelSrc> {
             1,
         );
         s.push_str(quad_tile::BODY);
-    } else {
+    } else if bits.input == 4 {
         s.push_str(BODY);
+    } else {
+        // The text names the four words of a block of four-bit codes.
+        let words = "for(uint j=0u;j<4u;j++) blk[j]=W.w[base+4u*k+j];";
+        if BODY.matches(words).count() != 1 {
+            return Err(changed());
+        }
+        let any = "for(uint j=0u;j<BITS;j++) blk[j]=W.w[base+BITS*k+j];";
+        s.push_str(&BODY.replacen(words, any, 1));
     }
     s.push_str(crate::trunkgen::PROD_EPILOGUE);
     s.push_str("}\n");
@@ -278,15 +289,17 @@ mod tests {
                 if rows % t.part != 0 {
                     continue;
                 }
-                let k = kernel(rows, true, t)?;
                 let needs = if quad {
                     quad_tile::NEEDS.and(joined_input::NEEDS)
                 } else {
                     joined_input::NEEDS
                 };
-                assert!(crate::requires::scan_glsl(&k.glsl).within(needs));
-                if let Some(kernels) = &mut kernels {
-                    kernels.compiler.spirv(&k.glsl)?;
+                for (input, down) in [(4, 5), (5, 8), (6, 8), (6, 5)] {
+                    let k = kernel(rows, true, t, Bits { input, down })?;
+                    assert!(crate::requires::scan_glsl(&k.glsl).within(needs));
+                    if let Some(kernels) = &mut kernels {
+                        kernels.compiler.spirv(&k.glsl)?;
+                    }
                 }
             }
         }
@@ -296,7 +309,7 @@ mod tests {
             shortcut: true,
             quad: false,
         };
-        assert!(kernel(8, true, odd).is_err());
+        assert!(kernel(8, true, odd, Bits::FAST).is_err());
         Ok(())
     }
 }

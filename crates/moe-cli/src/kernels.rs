@@ -241,6 +241,9 @@ fn walk(
     let mut args = Options::try_parse_from(line)
         .map_err(|e| e.to_string())?
         .backend;
+    if close {
+        args.accuracy = Some(crate::calibrate::Accuracy::Close);
+    }
     args.resolve_profile()?;
     args.kernel_cache = None;
     args.kernel_access = access.clone();
@@ -262,7 +265,6 @@ fn walk(
         ));
     }
     if close {
-        args.accuracy = Some(crate::calibrate::Accuracy::Close);
         args.packed = crate::calibrate::planned(&args)?;
     }
     args.cache_walk = Some(moe_vk::device::WalkDevice::Named(

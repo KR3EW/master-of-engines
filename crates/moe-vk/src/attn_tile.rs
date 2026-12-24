@@ -12,7 +12,10 @@ pub fn key(d: DenseKey, outputs: u32, wide: bool, wave: bool) -> Option<ProdKey>
         || d.plan != RowPlan::WIDE
         || (d.rows > 4 && !wide)
         || d.cols != 3072
-        || !((outputs == 4608 && d.format == WeightFormat::int_e4m4(6))
+        // FP8 has the wave tile only, for two and more rows.
+        || !((outputs == 4608
+            && (d.format == WeightFormat::int_e4m4(6)
+                || (d.format == WeightFormat::FP8 && wave && d.rows > 1)))
             || (outputs == 512 && d.format == WeightFormat::int_e4m4(8)))
     {
         return None;

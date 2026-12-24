@@ -410,7 +410,7 @@ answers are those of 0.2.0.
 | `--accuracy` | Weights | Bytes read per pass | Speed |
 |---|---|---|---|
 | `fast` | `fast-v0`, rounded for the inputs they get | as in 0.2.0 | the same kernels as in 0.2.0 |
-| `close` | `close-v0`: what the vendor ships in FP8 stays on that grid, most of the rest gets 5 to 8 bits, rounded for its inputs | 800 MB more | not measured; by the bytes alone 12 % slower for one user, with four or eight probably more: the fastest kernels exist for the formats of `fast` only |
+| `close` | `close-v0`: what the vendor ships in FP8 stays on that grid, most of the rest gets 5 to 8 bits, rounded for its inputs | 800 MB more | not measured; by the bytes alone 12 % slower for one user |
 | `plain` (default) | `fast-v0`, rounded without looking at inputs | as in 0.2.0 | as in 0.2.0, with its answers |
 
 What they give is in [accuracy.md](accuracy.md#computed-fast-and-close).

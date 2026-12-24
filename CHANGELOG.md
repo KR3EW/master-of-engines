@@ -4,7 +4,7 @@
 
 Work towards 0.2.1. **Nothing in this section has run on the device yet, so it says nothing about speed.** Where bits are
 said to be the same, they were compared on a software Vulkan driver or on the processor, as noted. Everything new is off
-by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1204 modules.
+by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1321 modules.
 
 ### Added
 
@@ -16,8 +16,8 @@ by default unless it stands under "Without a switch". The kernel cache of 0.2.0 
   same bytes and kernels, but weights rounded for the inputs they get. `close` reads 800 MB more per pass and stays closer
   still. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated 20
   to 40 minutes; the start after that uses it. The numbers in docs/accuracy.md are computed on the processor and not
-  confirmed on the device yet. `close` is slower, by the bytes alone 12 % for one user and probably more with several;
-  its speed is not measured.
+  confirmed on the device yet. `close` is slower, by the bytes alone 12 % for one user; it has kernels of its own for two
+  and more rows, whose bits were compared on the processor. Its speed is not measured.
 - `--check-weights` compares the weight files with their checksums while they load; `moe check DIR` does it without a device.
 - `--read-first FILE` reads the beginning of chats before the server opens. It helps only where the prompt of the client
   begins with the same words; a date in the system prompt ends the match there.

@@ -22,26 +22,58 @@ pub const WIDTH: u32 = 185;
 /// Eight unused GDP tiles in the final strip.
 pub const STRIPS: u32 = 32;
 
+/// Bits of the integer codes the launch reads; the router always has eight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bits {
+    /// The input projections of the mixer: 4, 5 or 6.
+    pub input: u8,
+    /// The latent projection: 5 or 8.
+    pub down: u8,
+}
+
+impl Bits {
+    /// The recipe `fast-v0`.
+    pub const FAST: Bits = Bits { input: 4, down: 5 };
+    /// The end of the name of a kernel; empty for [`Bits::FAST`], whose kernels came first.
+    pub(crate) fn suffix(self) -> String {
+        if self == Bits::FAST {
+            String::new()
+        } else {
+            format!("/i{}-d{}", self.input, self.down)
+        }
+    }
+    /// The bits of the projections of a mixer, if there are kernels for them.
+    pub(crate) fn of_input(g: &crate::gdp::GdpMixer) -> Option<u8> {
+        (g.shape == moe_twin::trunk::GdpShape::NANO
+            && g.proj.cols == 3072
+            && g.proj.plan == RowPlan::WIDE)
+            .then(|| (4..=6u8).find(|b| g.proj.format == WeightFormat::int_e4m4(*b)))
+            .flatten()
+    }
+}
+
 /// Push constants of the GDP product plus p3 gate offset, p12 down offset,
 /// p13 shortcut input, p14 gate output and p15 shortcut output stride.
-pub fn kernel(rows: u32, strict: bool) -> Result<KernelSrc> {
-    if !matches!(rows, 1..=4 | 8) {
-        return Err(Error::Plan("joined input rows".into()));
+pub fn kernel(rows: u32, strict: bool, bits: Bits) -> Result<KernelSrc> {
+    if !matches!(rows, 1..=4 | 8) || !matches!(bits.input, 4..=6) || !matches!(bits.down, 5 | 8) {
+        return Err(Error::Plan(format!("joined input: {rows} rows, {bits:?}")));
     }
     let half = if rows == 8 { "/half4" } else { "" };
-    let id = format!("joined-input/fold32/r{rows}/strict{strict}{half}");
+    let id = format!(
+        "joined-input/fold32/r{rows}/strict{strict}{half}{}",
+        bits.suffix()
+    );
     let mut extra=crate::kernelgen::header(64,strict,&id).replacen("#version 450", "#version 450\n#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_shuffle : require",1);
-    let q4 = WeightFormat::int_e4m4(4);
+    let codes = WeightFormat::int_e4m4(bits.input);
     writeln!(
         extra,
         "#define R {rows}\n#define RT_WORDS {}\n#define CODE_WORDS {}\n#define ROW_WORDS {}",
         trunkgen::RT_WORDS,
-        q4.code_words(3072),
-        q4.row_words(3072)
+        codes.code_words(3072),
+        codes.row_words(3072)
     )
     .unwrap();
-    extra.push_str(
-        r#"
+    let shared = r#"
 #define EPI 1
 #define KTAPS 4
 #define CONV_CH 16896
@@ -54,9 +86,16 @@ layout(std430,set=0,binding=4) readonly buffer Params4 { uint p[]; } P;
 layout(std430,set=0,binding=5) buffer Window { float s[]; } S;
 #define PF(i) uintBitsToFloat(P.p[i])
 shared float sh[128*R];
-"#,
-    );
-    extra.push_str(&crate::kernelgen::decoder(q4));
+"#;
+    extra.push_str(&shared.replace(
+        "#define BITS 4\n",
+        &format!("#define BITS {}\n", bits.input),
+    ));
+    extra.push_str(&crate::kernelgen::decoder(codes));
+    if bits.input != 4 {
+        // Codes that lie across words, as in the wave tiles.
+        extra.push_str(super::dense::BFE_DECODER);
+    }
     extra.push_str(&crate::mathfn::glsl());
     extra.push_str(
         r#"
@@ -68,9 +107,9 @@ layout(std430,set=0,binding=2) readonly buffer ShortcutW { uint w[]; } WM;
 #define WD WM
 "#,
     );
-    for (tag, bits, pc, base) in [("G", 8, 3, 0), ("D", 5, 12, 512)] {
-        let fmt = WeightFormat::int_e4m4(bits);
-        writeln!(extra,"#define BITS{tag} {bits}\n#define NBLK_{tag} 96\n#define CODE_WORDS_{tag} {}\n#define ROW_WORDS_{tag} {}",fmt.code_words(3072),fmt.row_words(3072)).unwrap();
+    for (tag, code, pc, base) in [("G", 8, 3, 0), ("D", bits.down, 12, 512)] {
+        let fmt = WeightFormat::int_e4m4(code);
+        writeln!(extra,"#define BITS{tag} {code}\n#define NBLK_{tag} 96\n#define CODE_WORDS_{tag} {}\n#define ROW_WORDS_{tag} {}",fmt.code_words(3072),fmt.row_words(3072)).unwrap();
         extra.push_str(&trunkgen::named_decoder(fmt, tag));
         writeln!(
             extra,
@@ -155,6 +194,21 @@ void main() {
 "#);
     extra.push_str(trunkgen::PROD_EPILOGUE);
     extra.push_str("    }\n}\n");
+    if bits.input != 4 {
+        // The text above names the four words of a block of four-bit codes.
+        for (from, to) in [
+            (
+                "for(uint j=0u;j<4u;j++) blk[4u*g+j]=W.w[base+g*ROW_WORDS+4u*k+j];",
+                "for(uint j=0u;j<BITS;j++) blk[BITS*g+j]=W.w[base+g*ROW_WORDS+BITS*k+j];",
+            ),
+            ("vb=DEC4(4u,j)", "vb=DEC4(BITS,j)"),
+        ] {
+            if extra.matches(from).count() != 1 {
+                return Err(Error::Plan("joined input source changed".into()));
+            }
+            extra = extra.replacen(from, to, 1);
+        }
+    }
     if rows == 8 {
         // One read of the codes, the sums of four rows at a time: the inputs
         // of eight rows at once would cost registers. Same terms, same order.
@@ -186,24 +240,26 @@ void main() {
     Ok(KernelSrc { id, glsl: extra })
 }
 
-pub(crate) fn supports(g: &crate::gdp::GdpMixer, m: &crate::moe_block::MoeSublayer) -> bool {
-    let Some(down) = m.mats.down else {
-        return false;
+/// The bits of the three matrices, if one launch can take them.
+pub(crate) fn supports(
+    g: &crate::gdp::GdpMixer,
+    m: &crate::moe_block::MoeSublayer,
+) -> Option<Bits> {
+    let down = m.mats.down?;
+    let input = Bits::of_input(g)?;
+    let has = |m: &crate::trunk::MatrixRef, bits: u8| {
+        m.cols == 3072 && m.format == WeightFormat::int_e4m4(bits) && m.plan == RowPlan::WIDE
     };
-    g.shape == moe_twin::trunk::GdpShape::NANO
-        && m.shape.experts == 512
-        && m.shape.latent == 768
-        && [(g.proj, 4), (m.mats.gate, 8), (down, 5)]
-            .iter()
-            .all(|(m, bits)| {
-                m.cols == 3072
-                    && m.format == WeightFormat::int_e4m4(*bits)
-                    && m.plan == RowPlan::WIDE
-            })
+    if m.shape.experts != 512 || m.shape.latent != 768 || !has(&m.mats.gate, 8) {
+        return None;
+    }
+    let down = [5, 8].into_iter().find(|b| has(&down, *b))?;
+    Some(Bits { input, down })
 }
 
 /// Only accept complete matrices, with a shared arena chunk for both
 /// shortcut weights. Build from the normal checked stages, never the labels.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn join(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
@@ -211,6 +267,7 @@ pub(crate) fn join(
     counts: &mut CountSources,
     pre: &[Stage],
     mixer: &[Stage],
+    bits: Bits,
     tile: Option<super::mixer_input::Tile>,
 ) -> Result<Option<Vec<Stage>>> {
     let [Stage::Work(g), Stage::Work(d), Stage::Work(router)] = pre else {
@@ -236,10 +293,10 @@ pub(crate) fn join(
     }
     let (src, width) = match tile {
         Some(t) => (
-            super::mixer_input::kernel(ctx.stage, ctx.strict, t)?,
+            super::mixer_input::kernel(ctx.stage, ctx.strict, t, bits)?,
             t.width(),
         ),
-        None => (kernel(ctx.stage, ctx.strict)?, WIDTH),
+        None => (kernel(ctx.stage, ctx.strict, bits)?, WIDTH),
     };
     let mut joint = p.clone();
     joint.pipeline = match tile {
@@ -271,14 +328,19 @@ mod tests {
     #[test]
     fn compile_joined_inputs() {
         let mut kernels = crate::kernels::for_test("compile_joined_inputs");
-        for r in [1, 2, 3, 4, 8] {
-            let k = kernel(r, true).unwrap();
-            assert!(k.glsl.contains("subgroupShuffleXor"));
-            assert!(crate::requires::scan_glsl(&k.glsl).within(NEEDS));
-            if let Some(kernels) = &mut kernels {
-                kernels.compiler.spirv(&k.glsl).unwrap();
+        for (input, down) in [(4, 5), (5, 8), (6, 8)] {
+            let bits = Bits { input, down };
+            for r in [1, 2, 3, 4, 8] {
+                let k = kernel(r, true, bits).unwrap();
+                assert!(k.glsl.contains("subgroupShuffleXor"));
+                assert_eq!(k.id.contains("/i"), bits != Bits::FAST);
+                assert!(crate::requires::scan_glsl(&k.glsl).within(NEEDS));
+                if let Some(kernels) = &mut kernels {
+                    kernels.compiler.spirv(&k.glsl).unwrap();
+                }
             }
         }
-        assert!(kernel(5, true).is_err());
+        assert!(kernel(5, true, Bits::FAST).is_err());
+        assert!(kernel(4, true, Bits { input: 8, down: 8 }).is_err());
     }
 }

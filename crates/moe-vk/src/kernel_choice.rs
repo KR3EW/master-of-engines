@@ -178,11 +178,12 @@ pub fn product_variant(v: DenseVariant, format: WeightFormat, plan: RowPlan) -> 
     match v {
         DenseVariant::Std => DenseVariant::Std,
         _ if plan.lanes_per_row() != 64 => DenseVariant::Std,
-        // Whole waves read integer codes only.
-        v if crate::trunkgen::wave_tile::is_wave(v)
-            && !matches!(format.code, crate::kernelgen::Code::Int(_)) =>
-        {
-            DenseVariant::Std
+        v if crate::trunkgen::wave_tile::is_wave(v) => {
+            if crate::trunkgen::wave_tile::reads(format) {
+                v
+            } else {
+                DenseVariant::Std
+            }
         }
         DenseVariant::Tile {
             g,

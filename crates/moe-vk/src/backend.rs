@@ -2105,9 +2105,9 @@ impl VkBackend {
                                     )
                                 })
                                 .flatten()
-                                .filter(|_| crate::variant3::mixer_input::fits(m));
+                                .zip(crate::variant3::mixer_input::fits(m));
                             let tiled = match tile {
-                                Some(t) => {
+                                Some((t, bits)) => {
                                     let mut tmp = CountSources::new();
                                     let s = m.stages(gpu, kernels, &ctx, &w, pool, &mut tmp)?;
                                     crate::variant3::mixer_input::replace(
@@ -2117,6 +2117,7 @@ impl VkBackend {
                                         &mut counts,
                                         s,
                                         t,
+                                        bits,
                                     )?
                                 }
                                 None => None,
@@ -2320,7 +2321,7 @@ impl VkBackend {
                             && (stage <= 4 || kernels.fast.gdp_joined_wide)
                             && stage > 1
                             && let Some(Step::Gdp(g, _)) = steps.get(k + 1)
-                            && crate::variant3::joined_input::supports(g, m)
+                            && let Some(bits) = crate::variant3::joined_input::supports(g, m)
                         {
                             let mut tmp = CountSources::new();
                             let pre = m.pre_stages(gpu, kernels, &ctx, &mr, eb, &mut tmp, false)?;
@@ -2332,6 +2333,7 @@ impl VkBackend {
                                 &mut counts,
                                 &pre,
                                 &mix,
+                                bits,
                                 crate::variant3::mixer_input::pick(
                                     kernels.fast,
                                     stage,

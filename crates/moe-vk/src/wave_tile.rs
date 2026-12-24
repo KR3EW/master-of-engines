@@ -15,6 +15,7 @@ use super::{
     decoder, def, epilogue_defs, header, mathfn,
 };
 use crate::Error;
+use crate::kernelgen::{Code, WeightFormat};
 
 /// Whether a variant is a wave tile.
 pub(crate) fn is_wave(v: DenseVariant) -> bool {
@@ -28,6 +29,11 @@ pub(crate) fn is_wave(v: DenseVariant) -> bool {
     )
 }
 
+/// The formats a wave reads: integer codes and FP8 on the block scales of the vendor.
+pub(crate) fn reads(format: WeightFormat) -> bool {
+    matches!(format.code, Code::Int(_)) || format == WeightFormat::FP8
+}
+
 /// The kernel of `p`; `lanes` per matrix row (64, or 32 for the narrow plan).
 pub(crate) fn source(p: &ProdKey, id: &str, lanes: u32) -> Result<String> {
     let rows = p.variant.rows_per_group(p.rows);
@@ -36,8 +42,8 @@ pub(crate) fn source(p: &ProdKey, id: &str, lanes: u32) -> Result<String> {
             "wave product: {rows} matrix rows per workgroup, {lanes} lanes per row"
         )));
     }
-    if !matches!(p.format.code, crate::kernelgen::Code::Int(_)) {
-        return Err(Error::Plan("wave product: integer codes only".into()));
+    if !reads(p.format) {
+        return Err(Error::Plan("wave product: integer or FP8 codes".into()));
     }
     let mut s = header(64, p.strict, id).replacen(
         "#version 450\n",
@@ -58,7 +64,9 @@ pub(crate) fn source(p: &ProdKey, id: &str, lanes: u32) -> Result<String> {
     s.push_str(PROD_BUFFERS);
     s.push_str(DECODE_FUNCTIONS);
     s.push_str(&decoder(p.format));
-    s.push_str(crate::variant3::dense::BFE_DECODER);
+    if matches!(p.format.code, Code::Int(_)) {
+        s.push_str(crate::variant3::dense::BFE_DECODER);
+    }
     s.push_str(&mathfn::glsl());
     s.push_str(BODY);
     s.push_str(PROD_EPILOGUE);
@@ -132,23 +140,26 @@ void main() {
 mod tests {
     use super::super::{Epilogue, TrunkKey};
     use super::*;
-    use crate::kernelgen::{RowPlan, WeightFormat};
+    use crate::kernelgen::RowPlan;
 
     #[test]
     fn waves_translate_and_declare_their_needs() -> Result<()> {
         let mut kernels = crate::kernels::for_test("waves_translate_and_declare_their_needs");
-        for (bits, cols, epilogue) in [
-            (5, 768, Epilogue::Store),
+        let int = WeightFormat::int_e4m4;
+        for (format, cols, epilogue) in [
+            (int(5), 768, Epilogue::Store),
             (
-                5,
+                int(5),
                 3072,
                 Epilogue::Act {
                     clamp_bits: 16f32.to_bits(),
                 },
             ),
-            (5, 4096, Epilogue::Store),
+            (int(5), 4096, Epilogue::Store),
+            (WeightFormat::FP8, 3072, Epilogue::Store),
+            (WeightFormat::FP8, 12288, Epilogue::Store),
             (
-                6,
+                int(6),
                 4096,
                 Epilogue::Write {
                     streams: 3,
@@ -160,7 +171,7 @@ mod tests {
             for (_, variant) in DenseVariant::waves() {
                 for rows in [1, 2, 3, 4, 8] {
                     let k = TrunkKey::Prod(ProdKey {
-                        format: WeightFormat::int_e4m4(bits),
+                        format,
                         cols,
                         rows,
                         plan: RowPlan::WIDE,
@@ -176,6 +187,48 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// FP8 codes run in single precision like the integer ones: no half floats, no matrix
+    /// instruction. A device with fewer than 32 lanes is refused by name.
+    #[test]
+    fn waves_of_fp8_state_what_they_need() -> Result<()> {
+        for (_, variant) in DenseVariant::waves() {
+            let p = ProdKey {
+                format: WeightFormat::FP8,
+                cols: 3072,
+                rows: 4,
+                plan: RowPlan::WIDE,
+                strict: true,
+                epilogue: Epilogue::Store,
+                variant,
+            };
+            let glsl = TrunkKey::Prod(p).glsl()?;
+            for no in ["float16_t", "coopmat", "ibfe_at"] {
+                assert!(!glsl.contains(no), "{no}");
+            }
+            let choice = crate::kernel_choice::product_variant;
+            assert_eq!(choice(variant, WeightFormat::FP8, RowPlan::WIDE), variant);
+            assert_eq!(
+                choice(variant, WeightFormat::BF16, RowPlan::WIDE),
+                DenseVariant::Std
+            );
+            assert!(
+                source(
+                    &ProdKey {
+                        format: WeightFormat::BF16,
+                        ..p
+                    },
+                    "x",
+                    64
+                )
+                .is_err()
+            );
+            let few = crate::requires::Limits::with_subgroup(8);
+            let lacks = variant.requires().unmet(&few).expect("8 lanes");
+            assert!(lacks.to_string().contains("at least 32 lanes"));
         }
         Ok(())
     }

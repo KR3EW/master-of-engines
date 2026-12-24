@@ -859,7 +859,10 @@ fn tile_source(p: &ProdKey, id: &str, lanes: u32, body: &str) -> Result<String> 
             "product: the word decoder is for FP8 weights".into(),
         ));
     }
-    if bfe && !matches!(p.format.code, crate::kernelgen::Code::Int(_)) {
+    if bfe
+        && !matches!(p.format.code, crate::kernelgen::Code::Int(_))
+        && !wave_tile::is_wave(p.variant)
+    {
         return Err(Error::Plan(
             "product: the bitfield decoder is for integer codes".into(),
         ));

@@ -28,16 +28,18 @@ use crate::model::{BackendArgs, BackendKind};
 use crate::prepare::Screen;
 
 /// `--accuracy`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Accuracy {
     /// The bytes and the speed of the usual weights, rounded for the inputs they get.
     Fast,
     /// More bits where rounding hurts most: about an eighth more bytes per token.
     Close,
     /// The weights as they are packed without texts, as in 0.2.0.
-    #[default]
     Plain,
 }
+
+/// What a device profile has without the option. Without a profile the tier says it all.
+const DEFAULT: Accuracy = Accuracy::Plain;
 
 /// Weights packed for their inputs.
 #[derive(Clone, Debug)]
@@ -52,6 +54,17 @@ struct Wanted {
     recipe: Recipe,
     /// What may stand in for it if its file is there.
     instead: Option<Recipe>,
+    /// Asked for on the command line: only then a command that cannot do it later makes the file
+    /// first.
+    named: bool,
+}
+
+/// The accuracy of a command line, and whether it names it.
+fn chosen(args: &BackendArgs, default: Accuracy) -> Option<(Accuracy, bool)> {
+    match args.accuracy {
+        Some(a) => Some((a, true)),
+        None => args.profile.is_some().then_some((default, false)),
+    }
 }
 
 /// The recipe with error feedback.
@@ -68,20 +81,24 @@ fn wanted(args: &BackendArgs) -> Result<Option<Wanted>, String> {
         return Ok(Some(Wanted {
             recipe: for_inputs(recipe),
             instead: None,
+            named: true,
         }));
     }
     let fast = for_inputs(Recipe::fast_v0());
-    // Without the option the answers stay those of 0.2.0, with a profile and without.
-    let accuracy = args.accuracy.unwrap_or_default();
+    let Some((accuracy, named)) = chosen(args, DEFAULT) else {
+        return Ok(None);
+    };
     Ok(match accuracy {
         Accuracy::Plain => None,
         Accuracy::Fast => Some(Wanted {
             recipe: fast,
             instead: None,
+            named,
         }),
         Accuracy::Close => Some(Wanted {
             recipe: for_inputs(Recipe::builtin("close-v0").ok_or("no recipe close-v0")?),
             instead: Some(fast),
+            named,
         }),
     })
 }
@@ -331,7 +348,7 @@ pub fn choose(
         Err(e) => e,
     };
     let ready = writable(&checkpoint, &wanted.recipe, &dir);
-    if ready.is_ok() && !idle {
+    if ready.is_ok() && !idle && wanted.named {
         let clock = Instant::now();
         say(
             &json!({"event": "accuracy", "state": "packing", "weights": name, "reason": why,
@@ -386,8 +403,17 @@ pub fn choose(
                 screen: None,
             })))
         }
-        // The attempt above failed and said so.
-        Ok(()) => Ok(None),
+        Ok(()) => {
+            // Otherwise the attempt above failed and said so.
+            if !wanted.named {
+                say(
+                    &json!({"event": "accuracy", "state": "skipped", "weights": now, "wanted": name,
+                    "reason": why,
+                    "message": "This run uses the usual packing; `moe serve` makes the better file while it is idle, and --accuracy fast makes it before a run."}),
+                );
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -572,6 +598,28 @@ mod tests {
             .backend
     }
 
+    /// The default is one constant: it counts with a profile only, and never makes a command
+    /// pack before it runs.
+    #[test]
+    fn the_default_counts_with_a_profile_and_is_not_a_wish() {
+        assert_eq!(chosen(&args(Path::new("x"), &[]), Accuracy::Fast), None);
+        let line = [
+            "--device-profile",
+            crate::profile::NAME,
+            "--max-context",
+            "24576",
+        ];
+        let mut a = args(
+            Path::new("x"),
+            &[&line[..], &["--max-pass-rows", "32"]].concat(),
+        );
+        a.resolve_profile().unwrap();
+        assert_eq!(chosen(&a, Accuracy::Fast), Some((Accuracy::Fast, false)));
+        assert_eq!(chosen(&a, DEFAULT), Some((Accuracy::Plain, false)));
+        a.accuracy = Some(Accuracy::Close);
+        assert_eq!(chosen(&a, DEFAULT), Some((Accuracy::Close, true)));
+    }
+
     fn tiny() -> Option<PathBuf> {
         let dir = std::env::var_os("MOE_TINY_MODEL_DIR").map(PathBuf::from);
         if dir.is_none() {
@@ -645,12 +693,13 @@ mod tests {
     }
 
     #[test]
-    fn without_the_option_the_answers_are_those_of_0_2_0() {
+    fn without_the_option_the_default_decides_and_only_with_a_profile() {
         let dir = Path::new("nowhere");
         for more in [&[][..], &["--device-profile", "radeon-8060s"]] {
             let mut a = args(dir, more);
             a.resolve_profile().unwrap();
-            assert!(wanted(&a).unwrap().is_none());
+            let packed = a.profile.is_some() && DEFAULT != Accuracy::Plain;
+            assert_eq!(wanted(&a).unwrap().is_some(), packed);
         }
         assert!(
             wanted(&args(dir, &["--accuracy", "fast"]))

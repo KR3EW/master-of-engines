@@ -826,6 +826,15 @@ impl Profile {
         Ok(())
     }
 }
+/// The FP8 products `--accuracy close` has in the write path, and the kernel of one row: by waves
+/// of 32 lanes for two and more rows. The other recipe has no such matrix.
+const FP8_FORMS: [(&str, &str); 4] = [
+    ("fp8-e8m0/c3072/m4096", "mirror"),
+    ("fp8-e8m0/c3072/m12288", "mirror"),
+    ("fp8-e8m0/c4096/m3072", "std"),
+    ("fp8-e8m0/c12288/m3072", "mirror"),
+];
+
 impl BackendArgs {
     pub fn resolve_profile(&mut self) -> Result<(), String> {
         let named = self.head_screen.take();
@@ -837,7 +846,7 @@ impl BackendArgs {
             }
             return Ok(());
         };
-        let profile = if name == NAME {
+        let mut profile = if name == NAME {
             Profile::parse(PRESET)?
         } else {
             Profile::parse(&std::fs::read_to_string(name).map_err(|e| format!("{name}: {e}"))?)?
@@ -850,6 +859,10 @@ impl BackendArgs {
                     "--accuracy close goes with the kernels of the profile {NAME}; leave `prefill` \
                      and `write` of the profile file as they are there"
                 ));
+            }
+            for (form, one) in FP8_FORMS {
+                profile.write["dense_by_form"][form] =
+                    serde_json::json!({"1": one, "2": "wave2", "4": "wave2", "8": "wave2"});
             }
         }
         if self.tier != "fast-v0"

@@ -624,6 +624,7 @@ pub fn prod_stages_from(
     let chosen = special.as_ref().map_or(pk.variant, |(k, ..)| k.variant);
     let (pk, pipeline) = if crate::trunkgen::wave_tile::is_wave(chosen)
         && ctx.strict
+        && matches!(m.format.code, crate::kernelgen::Code::Int(_))
         && quads(gpu, kernels, ctx.stage)
     {
         use crate::trunkgen::quad_tile;
