@@ -28,8 +28,12 @@ def key_of(source):
 
 
 def wave(source, key):
-    """The subgroup size the engine asks for; it leaves the rest to the driver, which takes 64."""
-    return 32 if "coopMatLoad" in source or "w32" in key else 64
+    """The subgroup size the engine asks for; it leaves the rest to the driver, which takes 64.
+
+    `narrow32` in a name is the number of outputs of a workgroup, not a subgroup size. The way
+    down of the small expert tiles asks for 32 without matrix instructions."""
+    asks = "coopMatLoad" in source or key.startswith("pf16/small8/down/") or re.search(r"(?<![a-z])w32", key)
+    return 32 if asks else 64
 
 
 def blocks(text):
