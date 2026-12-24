@@ -233,6 +233,7 @@ impl VkBackend {
                 x,
                 x_base,
                 screen: None,
+                rank: false,
             },
             cost,
         )?;

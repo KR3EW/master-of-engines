@@ -19,6 +19,9 @@
   depend on how long earlier passes had taken, and blocks round differently from single rows, so an answer could change from
   one run to the next.
 - The kernel cache of 0.2.1-rc.1 does not fit; the list has 1396 modules.
+- `write.fast.head_rank` = `free` in a profile, off by default: `top_k` and `top_p` draw from the screened output matrix,
+  by the same proven bounds ([docs/device-profile.md](docs/device-profile.md#screening-the-output-matrix)).
+  It has not run on a device. The kernel list grows from 1323 to 1338 modules.
 
 ## 0.2.1-rc.1
 

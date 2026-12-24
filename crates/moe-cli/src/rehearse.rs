@@ -69,6 +69,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("eight_rows=quad8", Write("eight_rows", "quad8")),
     ("gdp_waves", Write("gdp_waves", "w32")),
     ("head_scan", Write("head_scan", "copy")),
+    ("head_rank", Write("head_rank", "free")),
     ("attn_uniform", Write("attn_uniform", "cast")),
     ("attn_fetch", Write("attn_fetch", "together")),
     ("mtp_context", Write("mtp_context", "rows")),

@@ -2780,8 +2780,14 @@ impl VkBackend {
         self.screen.is_some()
     }
 
+    /// Whether the screened head draws with `top_k` and `top_p` too.
+    fn ranks(&self) -> bool {
+        self.screen.is_some() && self.kernels.fast.head_rank
+    }
+
     fn ensure_head(&mut self, stage: u32) -> Result<()> {
         if !self.heads.contains_key(&stage) {
+            let rank = self.ranks();
             let h = Head::new(
                 &mut self.gpu,
                 &mut self.kernels,
@@ -2796,6 +2802,7 @@ impl VkBackend {
                     x: self.work,
                     x_base: self.regions.hidden,
                     screen: self.screen,
+                    rank,
                 },
                 &self.cost,
             )?;
@@ -3447,9 +3454,22 @@ impl VkBackend {
                         counters.head_bytes += head.matrix_bytes();
                     }
                     for (r, c) in ch.into_iter().enumerate() {
-                        if draws[sub_idx[r]].is_some() {
-                            choices[sub_idx[r]] = Some(c);
+                        let i = sub_idx[r];
+                        if draws[i].is_none() {
+                            continue;
                         }
+                        // A draw only the host can make: the full head has left the logits.
+                        if c.fallback == Some(crate::head::Fallback::LogitsToCpu)
+                            && logits_out[i].is_none()
+                        {
+                            let head = self
+                                .heads
+                                .get(&so.stage)
+                                .ok_or_else(|| Error::Plan("head".into()))?;
+                            logits_out[i] = Some(head.read_logits(&self.gpu, r as u32)?);
+                            counters.host_read_bytes += desc.vocab as u64 * 4;
+                        }
+                        choices[i] = Some(c);
                     }
                 }
                 // MTP context rows.
@@ -3942,6 +3962,7 @@ impl VkBackend {
                     x: buf,
                     x_base: base,
                     screen: None,
+                    rank: false,
                 },
                 &self.cost,
             )?;
@@ -4729,9 +4750,21 @@ impl Backend for VkBackend {
         }
         // Rows the device cannot draw for (nucleus filter, logit bias) need
         // their logits on the host.
+        // The screened head may draw with a nucleus filter, if few rows have one and no row
+        // needs its logits.
+        let filtered =
+            |p: &moe_sample::SamplerParams| p.temperature != 0.0 && (p.top_k != 0 || p.top_p < 1.0);
+        let all = || specs.iter().flatten();
+        let ranks = self.ranks()
+            && rows.iter().all(|r| !r.logits)
+            && all().all(|s| s.params.logit_bias.is_empty())
+            && all().filter(|s| filtered(s.params)).count() <= crate::head::RANKED_ROWS;
         let host: Vec<bool> = specs
             .iter()
-            .map(|s| s.as_ref().is_some_and(|s| !device_drawable(s.params)))
+            .map(|s| {
+                s.as_ref()
+                    .is_some_and(|s| !ranks && !device_drawable(s.params))
+            })
             .collect();
         let draws: Vec<Option<SampleSpec>> = specs
             .iter()
@@ -4785,6 +4818,19 @@ impl Backend for VkBackend {
                         },
                     },
                 }))),
+                // A draw with a nucleus filter without a proof; its logits are here.
+                Some(HeadChoice {
+                    fallback: Some(crate::head::Fallback::LogitsToCpu),
+                    ..
+                }) if output.logits(i).is_some() => {
+                    let logits = output.logits(i).unwrap_or_default();
+                    picks.push(Some(moe_core::pick_from_logits(logits, spec).map(|p| {
+                        RowPick {
+                            method: HeadMethod::Fallback,
+                            ..p
+                        }
+                    })));
+                }
                 _ => {
                     redo = true;
                     picks.push(None);

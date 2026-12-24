@@ -94,6 +94,8 @@ pub struct FastChoice {
     pub mul_add: bool,
     /// The scans of the head read their logits through shared memory.
     pub head_copy: bool,
+    /// The screened head draws with `top_k` and `top_p` too ([`crate::head::HeadSpec::rank`]).
+    pub head_rank: bool,
     /// The four-head attention kernel broadcasts queries and weights.
     pub attn_cast: bool,
     /// The four-head attention kernel reads four records at a time.
@@ -162,6 +164,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("mtp_context", vec!["std".into(), "rows".into()]),
         ("mul_add", vec!["std".into(), "fma".into()]),
         ("head_scan", vec!["std".into(), "copy".into()]),
+        ("head_rank", vec!["std".into(), "free".into()]),
         ("attn_uniform", vec!["std".into(), "cast".into()]),
         ("attn_fetch", vec!["std".into(), "together".into()]),
         (
@@ -210,6 +213,7 @@ impl FastChoice {
                 ("mtp_context", n) => c.context_rows = n == "rows",
                 ("mul_add", n) => c.mul_add = n == "fma",
                 ("head_scan", n) => c.head_copy = n == "copy",
+                ("head_rank", n) => c.head_rank = n == "free",
                 ("attn_uniform", n) => c.attn_cast = n == "cast",
                 ("attn_fetch", n) => c.attn_together = n == "together",
                 ("dattn_wide", n) => {
@@ -287,6 +291,7 @@ impl FastChoice {
             (self.wave_load, "wave_load", "ahead"),
             (self.mul_add, "mul_add", "fma"),
             (self.head_copy, "head_scan", "copy"),
+            (self.head_rank, "head_rank", "free"),
             (self.attn_cast, "attn_uniform", "cast"),
             (self.attn_together, "attn_fetch", "together"),
             (self.router_free, "router_next", "free"),

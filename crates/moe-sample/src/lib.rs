@@ -20,6 +20,7 @@
 //! - [`logprobs`](mod@logprobs): log-probabilities of the chosen token and the top alternatives.
 //! - [`bound`]: candidate preselection from upper bounds on the logits, so that an output head
 //!   can compute only a few rows exactly and still return the same token as the full computation.
+//! - [`steps`]: the same with bounds in two steps, and `top_k` and `top_p` from the free draw.
 //! - [`detmath`]: deterministic `ln` and `exp`.
 //!
 //! # Example
@@ -44,6 +45,7 @@ pub mod logprobs;
 pub mod noise;
 mod params;
 pub mod sample;
+pub mod steps;
 
 pub use logprobs::{
     LogprobSpace, Logprobs, TokenLogprob, log_sum_exp, logprobs, sample_with_logprobs,
