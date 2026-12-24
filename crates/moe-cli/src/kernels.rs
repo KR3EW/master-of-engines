@@ -64,9 +64,13 @@ struct Kernel {
 /// A directory that goes away with the value.
 pub(crate) struct Scratch(pub(crate) PathBuf);
 impl Scratch {
-    /// Not created yet.
+    /// Not created yet. With the time in the name: a process that was ended leaves its directory,
+    /// and the number of a process comes again.
     pub(crate) fn new(name: &str) -> Scratch {
-        Scratch(std::env::temp_dir().join(format!("{name}-{}", std::process::id())))
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_nanos());
+        let name = format!("{name}-{}-{now}", std::process::id());
+        Scratch(std::env::temp_dir().join(name))
     }
 }
 impl Drop for Scratch {
