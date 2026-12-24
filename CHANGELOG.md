@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.1-rc.1
 
-Work towards 0.2.1. **Nothing in this section has run on the device yet, so it says nothing about speed.** Where bits are
+A preview for people who want to measure. **Nothing in this section has run on the device yet, so it says nothing about
+speed.** Where bits are
 said to be the same, they were compared on a software Vulkan driver or on the processor, as noted. Everything new is off
 by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1323 modules.
 
