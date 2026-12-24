@@ -6,7 +6,7 @@ use std::time::Duration;
 use moe_bench::client::{
     Health, Outcome, RequestOptions, Target, chat_body, health, stream_chat, wait_until_idle,
 };
-use moe_bench::toy::{ToyConfig, ToyServer};
+use moe_bench::toy::{ToyConfig, ToyServer, ToyTimeline};
 use serde_json::{Map, json};
 
 /// Timing tests share the processor with each other when they run at the same time, and the
@@ -50,17 +50,24 @@ fn within(measured: f64, expected: f64, tolerance_pct: f64) -> bool {
     (measured - expected).abs() / expected * 100.0 <= tolerance_pct
 }
 
-/// What the server really did for its most recent finished stream: (first token, last token)
-/// in seconds after the request was complete. A sleeping server thread can wake up late, so
-/// the measurement is compared with this and not only with the configured schedule.
-fn truth(server: &ToyServer) -> (f64, f64) {
-    *server
+/// What the server really did for its most recent finished stream. On a busy machine it falls
+/// behind its schedule, so the measurement is compared with this and never with the schedule.
+fn truth(server: &ToyServer) -> ToyTimeline {
+    server
         .stats
         .timelines
         .lock()
         .expect("timelines")
         .last()
         .expect("one stream")
+        .clone()
+}
+
+/// No token leaves before its time, however late a busy machine makes it.
+fn keeps_its_schedule(sent: &ToyTimeline, tok_per_s: f64) -> bool {
+    let due = |index: usize| sent.due_s + index as f64 / tok_per_s;
+    let mut tokens = sent.sent_s.iter().enumerate();
+    tokens.all(|(index, at)| *at >= due(index) - 1e-6)
 }
 
 #[test]
@@ -82,7 +89,8 @@ fn measures_ttft_and_decode_rate_within_a_few_percent() {
     let usage = timing.usage.expect("usage");
     assert_eq!(usage.prompt_tokens, 4);
     assert_eq!(usage.completion_tokens, 101);
-    let (true_first, true_last) = truth(&server);
+    let sent = truth(&server);
+    let true_first = sent.first_s();
     let ttft = timing.first_token_s().expect("ttft");
     assert!(ttft >= 0.300, "ttft {ttft} is below the configured delay");
     assert!(
@@ -90,12 +98,14 @@ fn measures_ttft_and_decode_rate_within_a_few_percent() {
         "ttft {ttft}, server sent at {true_first}"
     );
     let rate = timing.decode_tok_s().expect("rate");
-    let true_rate = 100.0 / (true_last - true_first);
+    let true_rate = sent.tok_s();
     assert!(
         within(rate, true_rate, 3.0),
         "rate {rate}, server did {true_rate}"
     );
-    assert!(within(rate, 100.0, 10.0), "rate {rate}, configured 100");
+    assert!((sent.due_s - 0.300).abs() < 1e-9, "due {}", sent.due_s);
+    assert_eq!(sent.sent_s.len(), 101);
+    assert!(keeps_its_schedule(&sent, 100.0), "{sent:?}");
     assert!(timing.first_reasoning_s.is_none());
     assert_eq!(timing.chunk_times_s.len(), 101);
     assert!(timing.total_s >= timing.last_token_s.expect("last"));
@@ -121,24 +131,29 @@ fn separates_reasoning_and_content_and_measures_prefill() {
     let timing = stream_chat(&target, &body(&target, &prompt, 80), &options("t-2"));
     assert_eq!(timing.outcome, Outcome::Complete);
     // 800 tokens at 2000 tok/s = 0.4 s, plus 20 ms fixed delay.
-    let (true_first, true_last) = truth(&server);
+    let sent = truth(&server);
+    let true_first = sent.first_s();
+    assert!((sent.due_s - 0.420).abs() < 1e-9, "due {}", sent.due_s);
+    assert!(keeps_its_schedule(&sent, 200.0), "{sent:?}");
     let first_reasoning = timing.first_reasoning_s.expect("reasoning");
     assert!(first_reasoning >= 0.420, "{first_reasoning}");
     assert!(
         within(first_reasoning, true_first, 5.0),
         "{first_reasoning} vs {true_first}"
     );
-    // 40 reasoning tokens at 200 tok/s: the content starts 0.2 s after the reasoning.
+    // 40 reasoning tokens: the content starts with the 41st token.
     let first_content = timing.first_content_s.expect("content");
     let gap = first_content - first_reasoning;
-    assert!(within(gap, 0.200, 12.0), "gap {gap}");
+    let true_gap = sent.sent_s[40] - true_first;
+    assert!(within(gap, true_gap, 12.0), "gap {gap} vs {true_gap}");
     let prefill = timing.prefill_tok_s().expect("prefill");
     assert!(within(prefill, 800.0 / true_first, 5.0), "{prefill}");
     assert_eq!(timing.usage.expect("usage").reasoning_tokens, Some(40));
     let rate = timing.decode_tok_s().expect("rate");
     assert!(
-        within(rate, 79.0 / (true_last - true_first), 3.0),
-        "rate {rate}"
+        within(rate, sent.tok_s(), 3.0),
+        "rate {rate} vs {}",
+        sent.tok_s()
     );
 }
 

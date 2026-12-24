@@ -816,7 +816,21 @@ fn compare_alternates_and_reports_the_ratio() {
     let row = &comparison["rows"][0];
     assert_eq!(row["metric"], "decode_tok_s");
     let ratio = row["ratio_a_over_b"].as_f64().expect("ratio");
-    assert!((ratio - 2.0).abs() < 0.06, "ratio {ratio}");
+    // What the two servers really did in the five counted runs of 128 tokens; a busy machine
+    // makes them late against their schedules.
+    let truth = |server: &ToyServer| {
+        let sent = server.stats.timelines.lock().expect("timelines");
+        let long = sent.iter().filter(|s| s.sent_s.len() == 128);
+        let mut rates: Vec<f64> = long.skip(1).map(|s| s.tok_s()).collect();
+        assert_eq!(rates.len(), 5);
+        rates.sort_by(f64::total_cmp);
+        rates[2]
+    };
+    let true_ratio = truth(&fast) / truth(&slow);
+    assert!(
+        (ratio - true_ratio).abs() < 0.06,
+        "ratio {ratio}, the servers did {true_ratio}"
+    );
     assert_eq!(row["better"], "fast");
     assert_eq!(row["a"]["runs"].as_array().map(Vec::len), Some(5));
     for name in ["moe-bench-report-fast.json", "moe-bench-report-slow.json"] {

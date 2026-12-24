@@ -111,6 +111,38 @@ impl Default for ToyConfig {
     }
 }
 
+/// What really happened in one finished stream. All times are seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToyTimeline {
+    /// From the start of the server to the complete request.
+    pub received_s: f64,
+    /// From the complete request to the time the first token was due.
+    pub due_s: f64,
+    /// From the complete request to every token as sent, the first one also if it is hidden.
+    pub sent_s: Vec<f64>,
+}
+
+impl ToyTimeline {
+    /// When the first token was sent.
+    #[must_use]
+    pub fn first_s(&self) -> f64 {
+        self.sent_s.first().copied().unwrap_or(0.0)
+    }
+
+    /// When the last token was sent.
+    #[must_use]
+    pub fn last_s(&self) -> f64 {
+        self.sent_s.last().copied().unwrap_or(0.0)
+    }
+
+    /// Tokens per second after the first one, as sent.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn tok_s(&self) -> f64 {
+        self.sent_s.len().saturating_sub(1) as f64 / (self.last_s() - self.first_s())
+    }
+}
+
 /// Counters the tests can look at.
 #[derive(Debug, Default)]
 pub struct ToyStats {
@@ -124,10 +156,9 @@ pub struct ToyStats {
     pub peak_in_flight: AtomicU64,
     /// Values of the `X-Client-Request-Id` header, in order of arrival.
     pub request_ids: Mutex<Vec<String>>,
-    /// What really happened, per finished stream: seconds from the complete request to the
-    /// first and to the last token as sent. The yardstick for the measurement tests, because
-    /// a sleeping thread can wake up late.
-    pub timelines: Mutex<Vec<(f64, f64)>>,
+    /// What really happened, per finished stream, in the order they ended. The yardstick for
+    /// the measurement tests: on a busy machine the server falls behind its own schedule.
+    pub timelines: Mutex<Vec<ToyTimeline>>,
     /// Running totals: generated tokens, of those from the draft head, of those from lookup
     /// (see [`ToyConfig::engine_counters`]).
     pub origin: Mutex<(u64, u64, u64)>,
@@ -144,6 +175,7 @@ pub struct ToyServer {
 }
 
 struct Shared {
+    started: Instant,
     config: ToyConfig,
     stats: Arc<ToyStats>,
     last_prompt: Mutex<Vec<String>>,
@@ -160,6 +192,7 @@ impl ToyServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(ToyStats::default());
         let shared = Arc::new(Shared {
+            started: Instant::now(),
             config,
             stats: Arc::clone(&stats),
             last_prompt: Mutex::default(),
@@ -383,8 +416,7 @@ fn stream_tokens(
     send_ids: bool,
 ) -> std::io::Result<()> {
     let config = &shared.config;
-    let mut sent_first = 0.0;
-    let mut sent_last = 0.0;
+    let mut sent_s = Vec::new();
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
@@ -418,12 +450,9 @@ fn stream_tokens(
             "choices": [choice],
         });
         let payload = event.to_string();
-        sent_last = received.elapsed().as_secs_f64();
-        if index == 0 {
-            sent_first = sent_last;
-            if config.hidden_first_token {
-                continue;
-            }
+        sent_s.push(received.elapsed().as_secs_f64());
+        if index == 0 && config.hidden_first_token {
+            continue;
         }
         send_event(stream, &payload)?;
     }
@@ -434,7 +463,11 @@ fn stream_tokens(
         totals.2 += completion_tokens * origin.lookup_pct / 100;
     }
     if let Ok(mut timelines) = shared.stats.timelines.lock() {
-        timelines.push((sent_first, sent_last));
+        timelines.push(ToyTimeline {
+            received_s: (received - shared.started).as_secs_f64(),
+            due_s: (first - received).as_secs_f64(),
+            sent_s,
+        });
     }
     let done = json!({
         "id": "toy", "object": "chat.completion.chunk", "model": "toy",

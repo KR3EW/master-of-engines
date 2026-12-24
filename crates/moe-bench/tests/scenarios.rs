@@ -7,7 +7,7 @@ use std::time::Duration;
 use moe_bench::client::Target;
 use moe_bench::runner::{RunConfig, Session, run_interleaved, run_languages};
 use moe_bench::suite::{Corpus, Lang, ScenarioDef, Suite};
-use moe_bench::toy::{ToyConfig, ToyServer, toy_draft_counts};
+use moe_bench::toy::{ToyConfig, ToyServer, ToyTimeline, toy_draft_counts};
 use serde_json::{Map, json};
 
 /// Timing tests share the processor with each other when they run at the same time, and the
@@ -48,6 +48,22 @@ fn within(measured: f64, expected: f64, tolerance_pct: f64) -> bool {
     (measured - expected).abs() / expected * 100.0 <= tolerance_pct
 }
 
+/// What the server really sent, stream by stream. A busy machine makes it late against its own
+/// schedule, so measurements are compared with this and never with the schedule.
+fn sent(server: &ToyServer) -> Vec<ToyTimeline> {
+    server.stats.timelines.lock().expect("timelines").clone()
+}
+
+fn middle(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let half = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[half]
+    } else {
+        (values[half - 1] + values[half]) / 2.0
+    }
+}
+
 #[test]
 fn parallel_conversations_report_total_per_stream_and_p95() {
     let _serial = serial();
@@ -82,23 +98,37 @@ fn parallel_conversations_report_total_per_stream_and_p95() {
         .remove(0);
     assert_eq!(results.runs.len(), 2);
     assert_eq!(server.stats.peak_in_flight.load(Ordering::Relaxed), 4);
-    let summaries = results.summaries(&suite);
-    // Each stream: 50 tokens after the first in 0.5 s. Together: 204 tokens in 0.1 s + 0.5 s.
+    let sent = sent(&server);
+    // The warm-up, then the two counted runs, four streams of 51 tokens each.
+    assert_eq!(sent.len(), 12);
     assert!(
-        within(summaries["stream_tok_s"].median, 100.0, 8.0),
-        "{:?}",
-        summaries["stream_tok_s"]
+        sent.iter()
+            .all(|s| s.sent_s.len() == 51 && s.first_s() >= 0.1)
     );
-    assert!(
-        within(summaries["total_tok_s"].median, 204.0 / 0.6, 10.0),
-        "{:?}",
-        summaries["total_tok_s"]
-    );
-    assert!(
-        within(summaries["ttft_p95_ms"].median, 100.0, 30.0),
-        "{:?}",
-        summaries["ttft_p95_ms"]
-    );
+    for (run, sent) in results.runs.iter().zip(sent.chunks(4).skip(1)) {
+        let near = |name: &str, truth: f64, tolerance_pct: f64| {
+            let measured = run.metrics[name];
+            assert!(
+                within(measured, truth, tolerance_pct),
+                "{name}: {measured}, the server did {truth}"
+            );
+        };
+        near(
+            "stream_tok_s",
+            middle(sent.iter().map(ToyTimeline::tok_s).collect()),
+            8.0,
+        );
+        // From the first request to the last token of anybody.
+        let from = sent
+            .iter()
+            .map(|s| s.received_s)
+            .fold(f64::INFINITY, f64::min);
+        let to = sent.iter().map(|s| s.received_s + s.last_s());
+        near("total_tok_s", 204.0 / (to.fold(0.0, f64::max) - from), 10.0);
+        // The 95th percentile of four is the slowest.
+        let slowest = sent.iter().map(ToyTimeline::first_s).fold(0.0, f64::max);
+        near("ttft_p95_ms", slowest * 1000.0, 30.0);
+    }
 }
 
 #[test]
@@ -137,26 +167,40 @@ fn followup_turns_use_the_prefix_cache_and_cold_runs_do_not() {
         "t2",
     )];
     let mut results = run_interleaved(&mut sessions, &[followup, prefill], &config).remove(0);
-    let cold = results.remove(1).summaries(&suite);
-    let warm = results.remove(0).summaries(&suite);
+    let cold = results.remove(1);
+    let (cold_runs, cold) = (&cold.runs, cold.summaries(&suite));
+    let warm = results.remove(0);
+    let (warm_runs, warm) = (&warm.runs, warm.summaries(&suite));
     // Follow-up turns find almost everything cached; the first turn and cold runs do not.
     assert!(
         warm["cached_share_pct"].median > 85.0,
         "{:?}",
         warm["cached_share_pct"]
     );
-    assert!(
-        warm["first_ttft_ms"].median > 4.0 * warm["followup_ttft_ms"].median,
-        "{warm:?}"
-    );
+    // The warm-up and two runs of three turns, then the warm-up and two runs of cold reading.
+    let sent = sent(&server);
+    assert_eq!(sent.len(), 12);
+    for (run, turns) in warm_runs.iter().zip(sent[3..9].chunks(3)) {
+        let later = middle(turns[1..].iter().map(ToyTimeline::first_s).collect());
+        // By its schedule the server is ready much earlier in a later turn.
+        assert!(turns[1..].iter().all(|t| turns[0].due_s > 4.0 * t.due_s));
+        for (name, truth_s) in [
+            ("first_ttft_ms", turns[0].first_s()),
+            ("followup_ttft_ms", later),
+        ] {
+            let ttft_s = run.metrics[name] / 1000.0;
+            assert!(
+                ttft_s >= truth_s && ttft_s < truth_s + 0.1,
+                "{name}: {ttft_s}, the server did {truth_s}"
+            );
+        }
+    }
     // Cold reading: the nonce at the start defeats the cache in every run, warm-up included.
-    let tokens = cold["prompt_tokens"].median;
-    let expected = tokens / (0.010 + tokens / 2000.0);
-    assert!(
-        within(cold["prefill_tok_s"].median, expected, 12.0),
-        "{:?} vs {expected}",
-        cold["prefill_tok_s"]
-    );
+    for (run, sent) in cold_runs.iter().zip(&sent[10..]) {
+        let expected = run.metrics["prompt_tokens"] / sent.first_s();
+        let rate = run.metrics["prefill_tok_s"];
+        assert!(within(rate, expected, 12.0), "{rate} vs {expected}");
+    }
     assert!(
         cold["cached_tokens"].max <= 8.0,
         "{:?}",
@@ -287,9 +331,13 @@ fn abort_scenario_measures_recovery() {
         .remove(0);
     assert_eq!(result.runs.len(), 1, "{:?}", result.failed);
     let metrics = &result.runs[0].metrics;
+    // Aborted streams leave no timeline: the last one is the request after the abort.
+    let sent = sent(&server);
+    let truth_ms = sent.last().expect("a finished stream").first_s() * 1000.0;
+    let recover_ms = metrics["recover_ttft_ms"];
     assert!(
-        (45.0..500.0).contains(&metrics["recover_ttft_ms"]),
-        "{metrics:?}"
+        recover_ms >= truth_ms && recover_ms < truth_ms + 450.0,
+        "{recover_ms}, the server did {truth_ms}"
     );
     assert!(metrics["abort_after_s"] < 1.0, "{metrics:?}");
     assert_eq!(
@@ -386,11 +434,12 @@ fn a_single_token_that_never_appears_as_text_still_gives_a_reading_rate() {
         .remove(0)
         .remove(0);
     assert_eq!(result.runs.len(), 2, "{:?}", result.failed);
-    for run in &result.runs {
+    for (run, sent) in result.runs.iter().zip(&sent(&server)[1..]) {
         assert!(run.flags.iter().any(|flag| flag == "token-not-visible"));
         let tokens = run.metrics["prompt_tokens"];
-        // Truth: the toy generates the token after its delay plus the prompt at 2000 tok/s.
-        let truth_s = 0.020 + tokens / 2000.0;
+        // The toy generates the token after its delay plus the prompt at 2000 tok/s.
+        assert!((sent.due_s - (0.020 + tokens / 2000.0)).abs() < 1e-6);
+        let truth_s = sent.first_s();
         let ttft_s = run.metrics["ttft_ms"] / 1000.0;
         assert!(
             ttft_s >= truth_s && ttft_s < truth_s + 0.1,
@@ -548,11 +597,11 @@ fn draft_counters_of_the_endpoint_become_draft_statistics() {
         .remove(0);
     let (passes, proposed, accepted) = toy_draft_counts(128, 4);
     assert_eq!((passes, proposed, accepted), (32, 128, 96));
-    for run in &result.runs {
+    for (run, sent) in result.runs.iter().zip(&sent(&server)[1..]) {
         assert!((run.metrics["draft_tokens_per_pass"] - 4.0).abs() < 1e-9);
         assert!((run.metrics["draft_acceptance_pct"] - 75.0).abs() < 1e-9);
-        // 127 tokens after the first at 400 tok/s, spread over 31 passes.
-        let expected_ms = 127.0 / 400.0 * 1000.0 / 31.0;
+        // The time after the first token, spread over 31 passes.
+        let expected_ms = (sent.last_s() - sent.first_s()) * 1000.0 / 31.0;
         assert!(
             within(run.metrics["draft_pass_ms"], expected_ms, 15.0),
             "{}",
