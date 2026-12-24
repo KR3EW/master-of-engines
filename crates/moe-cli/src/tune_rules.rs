@@ -194,6 +194,13 @@ pub const SWITCHES: &[Switch] = &[
         Write("attn_uniform", "cast"),
         &[Percent(WRITE, 1.0)],
     ),
+    // Drafts make the passes of one user two and three rows wide.
+    switch(
+        "gdp_waves",
+        Writing,
+        Write("gdp_waves", "w32"),
+        &[Percent(WRITE, 1.0)],
+    ),
     quick(switch(
         "join_prompts",
         Together,
@@ -229,6 +236,12 @@ pub const SWITCHES: &[Switch] = &[
         Together,
         Write("eight_rows", "quad4"),
         &[Amount(PASS[3].0, 1.0)],
+    ),
+    switch(
+        "gdp_waves_users",
+        Together,
+        Write("gdp_waves", "w32"),
+        &[Amount(PASS[2].0, 0.3), Amount(PASS[3].0, 1.0)],
     ),
     switch(
         "mtp_context",

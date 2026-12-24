@@ -61,6 +61,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("even_rows", Prefill("even_rows")),
     ("eight_rows=quad4", Write("eight_rows", "quad4")),
     ("eight_rows=quad8", Write("eight_rows", "quad8")),
+    ("gdp_waves", Write("gdp_waves", "w32")),
     ("head_scan", Write("head_scan", "copy")),
     ("attn_uniform", Write("attn_uniform", "cast")),
     ("attn_fetch", Write("attn_fetch", "together")),

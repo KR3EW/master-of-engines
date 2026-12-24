@@ -71,6 +71,7 @@ pub const GROWN: [u32; 4] = [131_072, 262_144, 524_288, 1_048_576];
 /// `mul_add`, which gives others, the same at every number of rows.
 pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("eight_rows", &["quad4", "quad8"]),
+    ("gdp_waves", &["w32"]),
     ("head_scan", &["copy"]),
     ("attn_uniform", &["cast"]),
     ("attn_fetch", &["together"]),
@@ -312,6 +313,13 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let mut v = preset.clone();
         v["write"]["fast"]["eight_rows"] = name.into();
         add(format!("eight-{name}"), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+        v["write"]["fast"]["gdp_waves"] = "w32".into();
+        add(
+            format!("eight-{name}-waves"),
+            &v,
+            &CONTEXTS[3..4],
+            &CHUNKS[..1],
+        )?;
     }
     let mut v = preset.clone();
     v["write"]["fast"]["head_scan"] = "copy".into();
@@ -326,6 +334,7 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         ("draft-chains", "draft_order", "chains"),
         ("up-first", "moe_up", "first"),
         ("draft-group", "draft_group", "together"),
+        ("gdp-waves", "gdp_waves", "w32"),
     ] {
         let mut v = preset.clone();
         v["write"]["fast"][key] = value.into();

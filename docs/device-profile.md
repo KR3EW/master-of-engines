@@ -76,6 +76,10 @@ Three more switches with the same output either way; the preset has the second:
   with five to eight rows by waves in which four lanes share a block of the matrix: every code
   is decoded once for all rows, not once for every four. The number is that of matrix rows per
   wave. Needs waves of 64 lanes; elsewhere the usual kernels run. The bits are the same.
+- `write.fast.gdp_waves` = `w32` runs the tiled GDP input (passes of two and more rows) in waves of
+  32 lanes instead of the 64 the driver chooses. The module and the bits are the same. With
+  `eight_rows` the GDP input keeps this form and the other products take the shared blocks. Not
+  measured on a device yet.
 - `write.fast.draft_order` = `chains` runs the routed experts of the draft block beside its
   attention instead of behind it: the same kernels with eleven barriers less per draft step. The
   bits are the same.

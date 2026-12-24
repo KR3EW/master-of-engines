@@ -27,7 +27,12 @@ pub struct Tile {
     pub shortcut: bool,
     /// Lanes share a block in fours ([`crate::trunkgen::quad_tile`]).
     pub quad: bool,
+    /// Waves of 32 lanes instead of the driver's choice: the same module, the same sums.
+    pub w32: bool,
 }
+
+/// Lanes of a wave with [`Tile::w32`].
+const NARROW: u32 = 32;
 
 /// Rows of the matrix.
 const MATRIX: u32 = 18528;
@@ -44,13 +49,16 @@ impl Tile {
 }
 
 /// The measured tile of a row stage, if the choice asks for it: four and more
-/// rows of the pass, or two and three as well.
+/// rows of the pass, or two and three as well. Waves of 32 lanes keep the usual tile at eight
+/// rows: the one with shared blocks needs 64.
 pub(crate) fn pick(
     fast: crate::variant8::FastChoice,
     rows: u32,
     shortcut: bool,
     quad: bool,
 ) -> Option<Tile> {
+    let w32 = fast.gdp_waves32;
+    let quad = quad && !w32;
     let (tile, part) = match rows {
         // One wave takes a tile, not each half of a wave one.
         quad_tile::ROWS if quad => (fast.eight_quad / 2, rows),
@@ -64,11 +72,12 @@ pub(crate) fn pick(
         part,
         shortcut,
         quad,
+        w32,
     })
 }
 
 /// The pipeline of [`kernel`], with the waves it needs.
-pub(crate) fn pipeline(
+pub fn pipeline(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
     src: &KernelSrc,
@@ -77,6 +86,15 @@ pub(crate) fn pipeline(
     let words = kernels.compiler.spirv(&src.glsl)?;
     if t.quad {
         return gpu.pipeline_with_subgroup_size(&src.id, &words, quad_tile::WAVE);
+    }
+    // A device without the choice runs its own waves: the kernel takes 32 to 64 lanes and has a
+    // form without waves for the rest.
+    if t.w32
+        && gpu
+            .subgroup_size_range()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&NARROW))
+    {
+        return gpu.pipeline_with_subgroup_size(&format!("{}@w32", src.id), &words, NARROW);
     }
     gpu.pipeline(&src.id, &words)
 }
@@ -274,6 +292,7 @@ mod tests {
                 part,
                 shortcut,
                 quad,
+                w32: false,
             };
             let tiles = MATRIX / (2 * tile);
             assert!(t.mixer() * joined_input::STRIPS >= tiles);
@@ -296,6 +315,9 @@ mod tests {
                 };
                 for (input, down) in [(4, 5), (5, 8), (6, 8), (6, 5)] {
                     let k = kernel(rows, true, t, Bits { input, down })?;
+                    // The width of the waves is no part of the module.
+                    let narrow = kernel(rows, true, Tile { w32: true, ..t }, Bits { input, down })?;
+                    assert_eq!((&k.id, &k.glsl), (&narrow.id, &narrow.glsl));
                     assert!(crate::requires::scan_glsl(&k.glsl).within(needs));
                     if let Some(kernels) = &mut kernels {
                         kernels.compiler.spirv(&k.glsl)?;
@@ -308,8 +330,29 @@ mod tests {
             part: 3,
             shortcut: true,
             quad: false,
+            w32: false,
         };
         assert!(kernel(8, true, odd, Bits::FAST).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn narrow_waves_keep_the_usual_tile_beside_shared_blocks() {
+        let mut fast = crate::variant8::FastChoice {
+            gdp_tile: true,
+            gdp_tile_any: true,
+            eight_quad: 8,
+            ..Default::default()
+        };
+        let shared = pick(fast, 8, true, true).unwrap();
+        assert!(shared.quad && !shared.w32);
+        fast.gdp_waves32 = true;
+        for rows in [2, 3, 4, 8] {
+            let t = pick(fast, rows, true, rows == 8).unwrap();
+            assert!(t.w32 && !t.quad);
+            assert_eq!((t.tile, t.part), (8, rows.min(4)));
+        }
+        // One row has no tile.
+        assert_eq!(pick(fast, 1, true, false), None);
     }
 }
