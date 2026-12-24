@@ -130,6 +130,9 @@ pub struct VkOptions {
     pub record_sources: bool,
     /// With `record_sources`: what the modules read and write, for the check of barriers.
     pub record_access: Arc<crate::compile::AccessTable>,
+    /// For a rehearsal of a start on a device opened for a walk: the table of accesses, from
+    /// which stand-ins take the place of the listed modules.
+    pub stand_ins: Option<&'static str>,
     /// Largest context of a conversation (tokens).
     pub max_context: u32,
     /// Largest number of rows of one call of `forward`.
@@ -259,6 +262,7 @@ impl Default for VkOptions {
             cache_dir: None,
             record_sources: false,
             record_access: Default::default(),
+            stand_ins: None,
             max_context: 8192,
             // Every conversation, every row of a pass and every checkpoint holds one slot of
             // GDP state, and all slots lie in one buffer (at most 4 GiB). With the full model
@@ -964,7 +968,12 @@ impl VkBackend {
     pub fn open_replay(dir: &Path, opts: VkOptions, replay: Option<&str>) -> Result<VkBackend> {
         let mut kernels = Kernels::new(opts.cache_dir.clone());
         if let Some(keys) = replay {
-            kernels.compiler.pin_replay(keys)?;
+            match &opts.stand_ins {
+                Some(table) => kernels.compiler.pin_stand_ins(keys, table)?,
+                None => {
+                    kernels.compiler.pin_replay(keys)?;
+                }
+            }
         }
         let mut opts = opts;
         if opts.vision.as_ref().is_some_and(|v| v.matrix) {

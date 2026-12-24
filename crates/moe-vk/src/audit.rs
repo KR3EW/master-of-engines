@@ -115,7 +115,9 @@ pub fn advance() {
     let Some(lock) = TRACE.get() else { return };
     let t = lock.lock().unwrap_or_else(|_| stop("trace lock"));
     let old = PHASE.fetch_add(1, Ordering::SeqCst);
-    if old >= 4 || (old >= 2 && (t.uploads == 0 || !ready(t.tried, t.slow, t.max))) {
+    // Nothing runs with the driver that computes nothing, so there are no times to judge.
+    let timed = !crate::null_driver::enabled();
+    if old >= 4 || (old >= 2 && timed && (t.uploads == 0 || !ready(t.tried, t.slow, t.max))) {
         stop("first use rejected")
     }
     if old == 3 {
@@ -284,6 +286,21 @@ pub(crate) fn budget(a: f64, f: f64) -> u64 {
 }
 fn ready(n: u64, slow: u64, max: u64) -> bool {
     n > 0 && slow <= n / 1000 && max <= 250_000_000
+}
+/// The capabilities a module asks for, and its memory model.
+pub(crate) fn capabilities(w: &[u32]) -> (Vec<u32>, u32) {
+    let (mut caps, mut i) = (Vec::new(), 5);
+    while i < w.len() {
+        let n = (w[i] >> 16) as usize;
+        match w[i] & 65535 {
+            _ if n == 0 || i + n > w.len() => break,
+            17 if n == 2 => caps.push(w[i + 1]),
+            14 if n == 3 => return (caps, w[i + 2]),
+            _ => (),
+        }
+        i += n;
+    }
+    (caps, 0)
 }
 // The exact server device enables neither shaderFloat16 nor cooperative matrices
 // nor VulkanMemoryModel. Check the actual module, including the guard.

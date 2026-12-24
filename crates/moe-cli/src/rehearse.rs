@@ -1,0 +1,358 @@
+//! `moe rehearse`: everything `moe serve` does with the device profile before it opens, on a
+//! driver that computes nothing. No GPU, no weights and no modules are needed.
+//!
+//! The walk of `moe kernels` asks which kernels a setting uses. A server does more: it takes
+//! only the modules of the list, refuses those that ask for something unknown, compares the
+//! device, counts places for its users and goes through all rounds of the warm-up, and what a
+//! process does only once it does with the switches of this start. So every start here is a
+//! process of its own and goes through [`crate::serve::run`]; stand-ins with the capabilities
+//! of the listed modules take their place. Nothing is computed, so this says nothing about
+//! values, speed or the driver.
+
+use std::path::{Path, PathBuf};
+
+use clap::Parser as _;
+use serde_json::{Value, json};
+
+use crate::profile;
+
+/// Arguments of `moe rehearse`.
+#[derive(clap::Args)]
+pub struct Args {
+    /// Print the starts to go through, one per line: users, switches joined by `+`, and what a
+    /// start that has to be refused says.
+    #[arg(long)]
+    list: bool,
+    /// Names of the switches of this start, joined by `+`; none: the profile as it is.
+    #[arg(long, default_value = "", hide_default_value = true)]
+    with: String,
+    /// Users of this start.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
+    users: u32,
+    /// A `tekken.json`, of any model.
+    #[arg(long)]
+    tekken: Option<PathBuf>,
+}
+
+/// Where a switch is set.
+enum Place {
+    Prefill(&'static str),
+    /// In `write.fast`.
+    Write(&'static str, &'static str),
+    Profile(&'static str, fn() -> Value),
+    /// On the command line.
+    Line(&'static [&'static str]),
+}
+use Place::{Line, Prefill, Profile, Write};
+
+/// Every switch that is off in the preset, and the options that change what a start prepares.
+/// A test compares this with what a profile accepts.
+const SWITCHES: &[(&str, Place)] = &[
+    ("pdense_live", Prefill("pdense_live")),
+    ("moe_beside", Prefill("moe_beside")),
+    ("gdp_beside", Prefill("gdp_beside")),
+    ("small_experts", Prefill("small_experts")),
+    ("expert_space", Prefill("expert_space")),
+    ("expert_lean", Prefill("expert_lean")),
+    ("dense_blocks", Prefill("dense_blocks")),
+    ("even_rows", Prefill("even_rows")),
+    ("eight_rows=quad4", Write("eight_rows", "quad4")),
+    ("eight_rows=quad8", Write("eight_rows", "quad8")),
+    ("head_scan", Write("head_scan", "copy")),
+    ("attn_uniform", Write("attn_uniform", "cast")),
+    ("attn_fetch", Write("attn_fetch", "together")),
+    ("mtp_context", Write("mtp_context", "rows")),
+    ("draft_order", Write("draft_order", "chains")),
+    ("moe_up", Write("moe_up", "first")),
+    ("mul_add", Write("mul_add", "fma")),
+    ("join", Profile("join", || true.into())),
+    (
+        "final_stretch_us",
+        Profile("final_stretch_us", || 300.into()),
+    ),
+    ("copy_blocks", Profile("copy_blocks", || true.into())),
+    (
+        "conversation_format=f16",
+        Profile("conversation_format", || "f16".into()),
+    ),
+    (
+        "conversation_format=fp8",
+        Profile("conversation_format", || "fp8".into()),
+    ),
+    ("accuracy=fast", Line(&["--accuracy", "fast"])),
+    ("accuracy=close", Line(&["--accuracy", "close"])),
+    ("head_screen=off", Line(&["--head-screen", "off"])),
+    ("open_at", Line(&["--open-at", "8192"])),
+    ("pass_rule=cost", Line(&["--pass-rule", "cost"])),
+    ("join_prompts", Line(&["--join-prompts", "2"])),
+    ("background", Line(&["--background", "auto"])),
+    (
+        "grow=f32",
+        Line(&["--grow-context", "--conversation-format", "f32"]),
+    ),
+    (
+        "grow=f16",
+        Line(&["--grow-context", "--conversation-format", "f16"]),
+    ),
+    (
+        "grow=fp8",
+        Line(&["--grow-context", "--conversation-format", "fp8"]),
+    ),
+    ("vision", Line(&["--vision"])),
+];
+
+fn place(name: &str) -> Option<&'static Place> {
+    SWITCHES.iter().find(|s| s.0 == name).map(|s| &s.1)
+}
+
+/// What a start with these switches is refused with, where it has to be; the only reasons that
+/// are no fault.
+fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
+    let has = |name: &str| with.iter().any(|w| w.split('=').next() == Some(name));
+    if has("grow") && users > 1 {
+        return Some("--grow-context serves one user at a time");
+    }
+    if has("conversation_format") {
+        return Some("unsupported device profile");
+    }
+    if has("vision") {
+        // Its kernels are not in the list before they ran on the device.
+        return Some("unplanned replay module");
+    }
+    if has("small_experts") && has("expert_space") {
+        return Some("unsupported device profile");
+    }
+    let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | Write(..)));
+    if with.contains(&"accuracy=close") && with.iter().any(kernels) {
+        return Some("--accuracy close goes with the kernels of the profile");
+    }
+    if has("grow") && has("open_at") {
+        return Some("--open-at");
+    }
+    None
+}
+
+/// Everything that goes together at once: a pair shows what two switches make of a kernel, this
+/// what all of them do.
+fn whole_sets() -> Vec<Vec<&'static str>> {
+    let mut out: Vec<Vec<&str>> = Vec::new();
+    for bits in 0..8 {
+        let one = |i: u32, a: &'static str, b: &'static str| if bits >> i & 1 == 0 { b } else { a };
+        let left_out = [
+            one(0, "small_experts", "expert_space"),
+            one(1, "eight_rows=quad4", "eight_rows=quad8"),
+            one(2, "mul_add", "-"),
+        ];
+        out.push(
+            SWITCHES
+                .iter()
+                .filter(|s| !matches!(s.1, Line(_)) && !left_out.contains(&s.0))
+                .filter(|s| refusal(1, &[s.0]).is_none())
+                .map(|s| s.0)
+                .collect(),
+        );
+    }
+    let growing = ["grow=f32", "grow=f16", "grow=fp8"].map(|g| {
+        let mut set: Vec<&str> = out[0].clone();
+        set.push(g);
+        set
+    });
+    out.extend(growing);
+    out
+}
+
+/// All starts: the preset, every switch, every pair and [`whole_sets`], for each number of users.
+fn starts() -> Vec<(u32, Vec<&'static str>)> {
+    let names: Vec<&str> = SWITCHES.iter().map(|s| s.0).collect();
+    let mut sets = vec![Vec::new()];
+    sets.extend(names.iter().map(|n| vec![*n]));
+    for (i, a) in names.iter().enumerate() {
+        for b in &names[i + 1..] {
+            // Two values of one switch.
+            if a.split('=').next() != b.split('=').next() {
+                sets.push(vec![*a, *b]);
+            }
+        }
+    }
+    sets.extend(whole_sets());
+    let mut out = Vec::new();
+    for users in [1, 2, 4, 8] {
+        out.extend(sets.iter().map(|s| (users, s.clone())));
+    }
+    out
+}
+
+#[derive(clap::Parser)]
+struct Line_ {
+    #[command(flatten)]
+    serve: crate::serve::Args,
+}
+
+/// The arguments of a server with these switches. Writes the profile to `file`.
+fn arguments(
+    model: &Path,
+    file: &Path,
+    users: u32,
+    with: &[&str],
+) -> Result<crate::serve::Args, String> {
+    let mut v = profile::preset()?;
+    let mut line: Vec<&str> = Vec::new();
+    for name in with {
+        match place(name).ok_or_else(|| format!("unknown switch `{name}`"))? {
+            Prefill(key) => v["prefill"][key] = true.into(),
+            Write(key, value) => v["write"]["fast"][key] = (*value).into(),
+            Profile(key, value) => v[key] = value(),
+            Line(more) => line.extend(*more),
+        }
+    }
+    std::fs::write(file, v.to_string()).map_err(|e| format!("{}: {e}", file.display()))?;
+    let users = users.to_string();
+    let context = if line.contains(&"--grow-context") {
+        profile::GROWN[0]
+    } else {
+        24576
+    };
+    let context = context.to_string();
+    let fixed = [
+        "serve".as_ref(),
+        "--model".as_ref(),
+        model.as_os_str(),
+        "--device-profile".as_ref(),
+        file.as_os_str(),
+        "--max-context".as_ref(),
+        context.as_ref(),
+        "--users".as_ref(),
+        users.as_ref(),
+    ];
+    let line = fixed.into_iter().chain(line.iter().map(AsRef::as_ref));
+    let mut args = Line_::try_parse_from(line)
+        .map_err(|e| e.to_string())?
+        .serve;
+    args.backend.rehearsal = true;
+    args.backend.all_rounds = true;
+    args.backend.cache_walk = Some(moe_vk::device::WalkDevice::Named(
+        moe_vk::device::WALK_DEVICES[0].name.to_owned(),
+    ));
+    Ok(args)
+}
+
+pub fn run(args: &Args) -> Result<String, String> {
+    if args.list {
+        let line = |(users, with): &(u32, Vec<&str>)| {
+            let refused = refusal(*users, with).unwrap_or_default();
+            format!("{users}\t{}\t{refused}", with.join("+"))
+        };
+        return Ok(starts().iter().map(line).collect::<Vec<_>>().join("\n"));
+    }
+    let with: Vec<&str> = args.with.split('+').filter(|w| !w.is_empty()).collect();
+    let scratch = crate::kernels::Scratch::new("moe-rehearse");
+    moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+    let model = scratch.0.join("model");
+    std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
+    crate::kernels::write_headers(&model)?;
+    let tekken = args.tekken.as_deref().ok_or("--tekken is missing")?;
+    std::fs::copy(tekken, model.join("tekken.json"))
+        .map_err(|e| format!("{}: {e}", tekken.display()))?;
+    let file = scratch.0.join("profile.json");
+    let serve = arguments(&model, &file, args.users, &with)?;
+    crate::serve::run(&serve)?;
+    let contexts = contexts_that_fit(serve)?;
+    Ok(
+        json!({"event": "rehearsed", "users": args.users, "with": with, "contexts": contexts})
+            .to_string(),
+    )
+}
+
+/// The memory plan of the same start with every other context of the profile, with the fewest
+/// finished conversations: the contexts that fit.
+fn contexts_that_fit(serve: crate::serve::Args) -> Result<Vec<u32>, String> {
+    let mut fit = Vec::new();
+    if serve.backend.grow_context {
+        return Ok(fit);
+    }
+    for context in profile::CONTEXTS {
+        let mut b = serve.backend.clone();
+        b.max_context = context;
+        b.hold = Some(1);
+        b.resolve_profile()?;
+        b.packed = crate::calibrate::planned(&b)?;
+        let plan = crate::model::plan_only(serve.model(), &b)?;
+        if plan["fits_max_device_bytes"] == true {
+            fit.push(context);
+        }
+    }
+    Ok(fit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A switch somebody adds to the profile has to be rehearsed as well.
+    #[test]
+    fn every_switch_of_the_profile_is_here() {
+        for (key, names) in profile::WRITE_CHOICES {
+            for name in *names {
+                let there =
+                    |s: &(&str, Place)| matches!(s.1, Write(k, n) if (k, n) == (*key, *name));
+                assert!(SWITCHES.iter().any(there), "write.fast.{key} = {name}");
+            }
+        }
+        // The fields with a default are those a profile may leave out.
+        let source = include_str!("profile.rs");
+        let fields = |of: &str| -> Vec<&str> {
+            let from = source.find(of).unwrap();
+            let text = &source[from..][..source[from..].find("\n}").unwrap()];
+            let mut lines = text.lines();
+            let mut out = Vec::new();
+            while let Some(l) = lines.next() {
+                if l.trim() == "#[serde(default)]" {
+                    let field = lines.next().unwrap().trim().trim_start_matches("pub ");
+                    out.push(field.split(':').next().unwrap());
+                }
+            }
+            out
+        };
+        let preset = profile::preset().unwrap();
+        let prompt = fields("struct Prompt {");
+        assert!(prompt.contains(&"even_rows"), "{prompt:?}");
+        for key in prompt {
+            let on = preset["prefill"][key] == true;
+            let here = SWITCHES
+                .iter()
+                .any(|s| matches!(s.1, Prefill(k) if k == key));
+            assert!(
+                on != here,
+                "prefill.{key}: on in the preset or a switch here"
+            );
+        }
+        // Outside of `prefill` and `write`: what changes kernels, memory or the warm-up.
+        // `--conversation-format` sets this one, with `--grow-context` above.
+        const OTHERWISE: [&str; 1] = ["long_conversation_format"];
+        for key in fields("pub struct Profile {") {
+            let here = SWITCHES
+                .iter()
+                .any(|s| matches!(s.1, Profile(k, _) if k == key));
+            let set = !preset[key].is_null();
+            assert!(here || set || OTHERWISE.contains(&key), "{key}");
+        }
+    }
+
+    #[test]
+    fn every_pair_is_there_for_every_number_of_users() {
+        let all = starts();
+        assert_eq!(all.iter().filter(|s| s.1.is_empty()).count(), 4);
+        assert!(all.contains(&(8, vec!["small_experts", "even_rows"])));
+        assert!(
+            !all.iter()
+                .any(|s| s.1 == ["eight_rows=quad4", "eight_rows=quad8"])
+        );
+        let whole = whole_sets();
+        assert_eq!(whole.len(), 11);
+        let kernels = |s: &&(&str, Place)| !matches!(s.1, Line(_)) && refusal(1, &[s.0]).is_none();
+        for s in SWITCHES.iter().filter(kernels) {
+            assert!(whole.iter().any(|w| w.contains(&s.0)), "{}", s.0);
+        }
+        assert!(whole[..8].iter().all(|w| refusal(8, w).is_none()));
+    }
+}

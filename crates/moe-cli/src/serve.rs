@@ -117,7 +117,7 @@ pub struct Args {
     #[arg(long)]
     model_id: Option<String>,
     #[command(flatten)]
-    backend: model::BackendArgs,
+    pub(crate) backend: model::BackendArgs,
     #[command(flatten)]
     disk: DiskArgs,
     /// Upper limit of the memory held for finished conversations kept for prefix reuse
@@ -271,6 +271,10 @@ fn log(line: &serde_json::Value) {
 }
 
 impl Args {
+    pub(crate) fn model(&self) -> &std::path::Path {
+        &self.model
+    }
+
     fn shares_passes(&self) -> bool {
         self.pass_rule.is_some()
             || self.pass_users.is_some()
@@ -374,7 +378,9 @@ fn share_passes(
 fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), String> {
     if backend.profile.is_some() || args.hold.is_some() {
         // A plan is made for the memory of the profile, a start for what is free now as well.
-        let free = (!args.plan_only).then(model::free_for_a_load).flatten();
+        // A rehearsal takes no memory, so what this machine has does not matter.
+        let real = !args.plan_only && !backend.rehearsal;
+        let free = real.then(model::free_for_a_load).flatten();
         backend.hold = Some(model::held_that_fit(&args.model, backend, args.hold, free)?);
         backend.open_at = args.open_at;
         model::check_open_at(backend)?;
@@ -400,6 +406,14 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut backend = args.backend.clone();
     grows_for_one(&backend)?;
     backend.resolve_profile()?;
+    if backend.profile.is_some() && backend.vision.is_some() && !backend.rehearsal {
+        // Known now, not after minutes of loading.
+        return Err(
+            "--vision does not go with --device-profile yet: the kernels for pictures have not run \
+             on the device and are not in its kernel cache"
+                .into(),
+        );
+    }
     if args.plan_only {
         // For the weights asked for, also before their file is made.
         backend.packed = crate::calibrate::planned(&backend)?;
@@ -428,8 +442,10 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.port = port;
     }
     // Before the model is loaded: that takes minutes and most of the memory.
-    Server::check_address(&config)
-        .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
+    if !backend.rehearsal {
+        Server::check_address(&config)
+            .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
+    }
     let draft_text = args
         .draft
         .clone()
@@ -445,6 +461,11 @@ pub fn run(args: &Args) -> Result<String, String> {
     })?;
     // Without the file the server starts all the same and makes it when it is idle.
     let mut missing = None;
+    if backend.rehearsal && backend.head_screen.take().is_some() {
+        // As from the second start on, when the file is there.
+        let vocab = crate::prepare::vocab(&args.model)?;
+        backend.screen = Some(Arc::new(moe_vk::head::screen::ScreenData::blank(vocab)));
+    }
     if backend.head_screen.is_some() {
         match crate::prepare::Screen::of(&args.model, &backend) {
             Ok(screen) => match screen.open_and_tidy() {
@@ -553,6 +574,7 @@ pub fn run(args: &Args) -> Result<String, String> {
             );
         }
     }
+    let rehearsal = backend.rehearsal;
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;
@@ -577,6 +599,10 @@ pub fn run(args: &Args) -> Result<String, String> {
             "reason": format!("room for {} finished conversations", engine.config().max_held)}));
     } else {
         crate::begin::read(&engine, codec.as_ref(), &beginnings, log);
+    }
+    if rehearsal {
+        engine.shutdown();
+        return Ok(String::new());
     }
     let (host, port) = (config.host, config.port);
     let grace = config.shutdown_grace;

@@ -214,6 +214,12 @@ impl Compiler {
         Ok(n)
     }
     /// The verified words of all kernels of the list ([`Compiler::pin_replay`]).
+    /// As [`Compiler::pin_replay`], with stand-ins for the modules
+    /// ([`crate::cache_list::stand_ins`]).
+    pub fn pin_stand_ins(&mut self, list: &str, table: &str) -> Result<()> {
+        self.pinned = Some(crate::cache_list::stand_ins(list, table)?);
+        Ok(())
+    }
     pub fn pinned_modules(&self) -> Vec<Vec<u32>> {
         let entries = self.pinned.iter().flatten();
         entries.map(|(_, words)| words.clone()).collect()

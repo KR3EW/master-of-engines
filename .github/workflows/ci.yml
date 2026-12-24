@@ -206,6 +206,47 @@ jobs:
       - name: cargo test -p moe-format --test real_headers
         run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-format --test real_headers -- --show-output
 
+  # The start of a server with the device profile, on a driver that computes nothing: every
+  # switch of the profile and every pair of them, one process each, once per number of users.
+  # The job `test` goes through the switches alone.
+  starts:
+    name: starts with the device profile (${{ matrix.users }} users)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        users: [1, 2, 4, 8]
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$version" --profile minimal --no-self-update
+
+      - name: Restore the tiny test model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/moe-tiny-model
+          key: tiny-model-${{ runner.os }}-${{ hashFiles('.github/scripts/fetch-tiny-model.sh') }}
+
+      - name: Fetch and verify the tiny test model
+        run: |
+          bash .github/scripts/fetch-tiny-model.sh "$HOME/.cache/moe-tiny-model"
+          echo "MOE_TINY_MODEL_DIR=$HOME/.cache/moe-tiny-model" >> "$GITHUB_ENV"
+
+      - name: cargo test
+        env:
+          MOE_REHEARSE_PAIRS: "1"
+          MOE_REHEARSE_USERS: ${{ matrix.users }}
+        run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-cli --test rehearse -- --show-output
+
   # Vulkan tests on a software device (lavapipe) with the tiny test models: the kernels
   # against their scalar twins and the golden values, and the backend end to end. Part of
   # `ci`: a pull request that breaks a kernel on a real Vulkan driver does not merge.
@@ -357,6 +398,7 @@ jobs:
       - build-linux-x86_64
       - msrv
       - deny
+      - starts
       - vulkan
     runs-on: ubuntu-latest
     timeout-minutes: 5

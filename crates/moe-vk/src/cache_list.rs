@@ -67,7 +67,7 @@ fn parse(list: &str) -> Result<Vec<Entry<'_>>> {
 }
 
 /// First line of a table of accesses.
-const ACCESS_HEADER: &str = "moe-kernel-access v1";
+const ACCESS_HEADER: &str = "moe-kernel-access v2";
 
 /// What each module of a verified directory reads and writes: a line per module with two
 /// hexadecimal masks of its bindings ([`crate::hazard::spirv_access`]).
@@ -79,7 +79,14 @@ pub fn access_table(dir: &Path, list: &str) -> Result<String> {
             let mask = |f: fn(&Access) -> bool| -> u32 {
                 (0..).zip(&access).map(|(i, a)| u32::from(f(a)) << i).sum()
             };
-            format!("{name} {:x} {:x}", mask(|a| a.read), mask(|a| a.write))
+            let (caps, model) = crate::audit::capabilities(words);
+            let caps: Vec<String> = caps.iter().map(u32::to_string).collect();
+            format!(
+                "{name} {:x} {:x} {} {model}",
+                mask(|a| a.read),
+                mask(|a| a.write),
+                caps.join(",")
+            )
         })
         .collect();
     lines.sort();
@@ -102,7 +109,7 @@ pub fn parse_access(table: &str) -> Result<HashMap<String, [Access; BINDINGS]>> 
     for (i, line) in lines {
         let fields: Vec<_> = line.split(' ').collect();
         let entry = match fields.as_slice() {
-            [name, r, w] if module_name(name) => mask(r).zip(mask(w)).map(|m| (*name, m)),
+            [name, r, w, _, _] if module_name(name) => mask(r).zip(mask(w)).map(|m| (*name, m)),
             _ => None,
         };
         let (name, (r, w)) = entry.ok_or_else(|| bad(i))?;
@@ -115,6 +122,42 @@ pub fn parse_access(table: &str) -> Result<HashMap<String, [Access; BINDINGS]>> 
         }
     }
     Ok(out)
+}
+
+/// In place of the modules of `list`, for a start with the driver that computes nothing: modules
+/// that do nothing, but read, write and ask for what the `table` ([`access_table`]) says. What a
+/// start checks about the real ones is checked about these.
+pub(crate) fn stand_ins(list: &str, table: &str) -> Result<HashMap<String, Vec<u32>>> {
+    let bad = |name: &str, what: &str| Error::KernelCache(format!("{name}: {what}"));
+    let access = parse_access(table)?;
+    let rows: HashMap<&str, Vec<&str>> = table
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut fields = l.split(' ');
+            Some((fields.next()?, fields.collect()))
+        })
+        .collect();
+    let mut modules = HashMap::new();
+    for (i, e) in parse(list)?.iter().enumerate() {
+        let (Some(a), Some(row)) = (access.get(e.name), rows.get(e.name)) else {
+            return Err(bad(e.name, "listed, but not in the table of accesses"));
+        };
+        let numbers =
+            |text: &str| -> Option<Vec<u32>> { text.split(',').map(|n| n.parse().ok()).collect() };
+        let (Some(caps), Ok(model)) = (numbers(row[2]), row[3].parse()) else {
+            return Err(bad(e.name, "invalid capabilities"));
+        };
+        let mut words = crate::device::empty_kernel(i as u32 + 1, &caps, model);
+        crate::hazard::declare(&mut words, a);
+        if !(crate::audit::supported_module(&words, true, true)
+            || crate::audit::supported_dot_module(&words))
+        {
+            return Err(bad(e.name, "unsupported capabilities"));
+        }
+        modules.insert(e.name.to_owned(), words);
+    }
+    Ok(modules)
 }
 
 /// Reads the modules of `dir`, which must be exactly those of `list`: every
@@ -213,6 +256,28 @@ mod tests {
         }
         (Cache(dir), list)
     }
+    /// Stand-ins keep what the start checks: a kernel without a line in the table and one that
+    /// asks for an unknown capability are refused as the real ones would be.
+    #[test]
+    fn stand_ins_are_refused_like_the_modules() {
+        let (c, list) = cache("stand-ins");
+        let table = access_table(&c.0, &list).unwrap();
+        let made = stand_ins(&list, &table).unwrap();
+        assert_eq!(made.len(), 2);
+        let real = verify(&c.0, &list).unwrap();
+        for (name, words) in &made {
+            let of = crate::audit::capabilities;
+            assert_eq!(of(words), of(&real[name]));
+        }
+        let unknown = table.replace(" 1 1\n", " 1,5 1\n");
+        assert_ne!(unknown, table);
+        let e = stand_ins(&list, &unknown).unwrap_err().to_string();
+        assert!(e.contains("unsupported capabilities"), "{e}");
+        let short: Vec<&str> = table.lines().take(2).collect();
+        let e = stand_ins(&list, &short.join("\n")).unwrap_err().to_string();
+        assert!(e.contains("not in the table"), "{e}");
+    }
+
     fn refused(dir: &Path, list: &str) -> String {
         match verify(dir, list) {
             Err(Error::KernelCache(m)) => m,

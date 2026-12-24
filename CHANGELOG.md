@@ -62,6 +62,10 @@ Without a switch:
 - The check for missing barriers did not see loads and stores of the matrix instructions, and in the walk over all kernels
   it saw nothing, because stand-ins take the place of the kernels there. It now knows what each listed module reads and
   writes, and the walk checks every setting on any machine, without a GPU.
+- Kernels were missing in the list for some switches used together, which would have ended the start: `head_scan` with the
+  screened output matrix of the profile, `attn_uniform` or `even_rows` with growing memory, `moe_up` with `mul_add` or
+  `quad4`. A test now goes through the start of a server for every switch and every pair, for 1, 2, 4 and 8 users,
+  without a GPU.
 - `moe kernels` failed on a machine with little free memory, although it allocates nothing. On macOS it took more than
   40 GB of memory itself; over 28 settings the peak is now 3.9 GB.
 - `--prefill-rounding device-f16` without a device profile took devices whose subgroups cannot have 32 lanes, and read

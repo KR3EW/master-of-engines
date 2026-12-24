@@ -261,6 +261,10 @@ pub struct BackendArgs {
     /// `moe kernels`: what the modules read and write.
     #[arg(skip)]
     pub kernel_access: std::sync::Arc<moe_vk::compile::AccessTable>,
+    /// A start with everything a server does before it opens, on the driver that computes nothing
+    /// (`moe rehearse`).
+    #[arg(skip)]
+    pub rehearsal: bool,
     /// All rounds of the warm-up also where nothing computes (`moe kernels --rounds`).
     #[arg(skip)]
     pub all_rounds: bool,
@@ -809,14 +813,16 @@ fn load_vulkan(
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
         return Err("device profile exceeds the memory limit".into());
     }
-    opts.record_sources = moe_vk::null_driver::enabled();
+    opts.record_sources = moe_vk::null_driver::enabled() && !args.rehearsal;
+    opts.stand_ins = args.rehearsal.then_some(crate::profile::ACCESS);
     opts.record_access = args.kernel_access.clone();
     let shortlist = opts.draft_shortlist;
     let start = std::time::Instant::now();
     let mut backend = VkBackend::open_replay(
         dir,
         opts,
-        (args.profile.is_some() && args.cache_walk.is_none()).then_some(crate::profile::KEYS),
+        (args.profile.is_some() && (args.cache_walk.is_none() || args.rehearsal))
+            .then_some(crate::profile::KEYS),
     )
     .map_err(crate::profile::open_error)?;
     let rr = &backend.model().report;

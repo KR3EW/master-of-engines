@@ -58,7 +58,7 @@ const PRESET: &str = include_str!("radeon-8060s.json");
 const TAIL: u32 = 512;
 const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
 /// Contexts the profile accepts.
-const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
+pub const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
 
 fn f32_store() -> String {
     "f32".into()
@@ -66,6 +66,24 @@ fn f32_store() -> String {
 
 /// Contexts the profile accepts with `--grow-context` only.
 pub const GROWN: [u32; 4] = [131_072, 262_144, 524_288, 1_048_576];
+
+/// What `write.fast` may name besides the preset, each on its own. All keep the bits but
+/// `mul_add`, which gives others, the same at every number of rows.
+pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
+    ("eight_rows", &["quad4", "quad8"]),
+    ("head_scan", &["copy"]),
+    ("attn_uniform", &["cast"]),
+    ("attn_fetch", &["together"]),
+    ("mtp_context", &["rows"]),
+    ("draft_order", &["chains"]),
+    ("moe_up", &["first"]),
+    ("mul_add", &["fma"]),
+];
+
+/// The profile of this name, as JSON.
+pub fn preset() -> Result<Value, String> {
+    serde_json::from_str(PRESET).map_err(|e| e.to_string())
+}
 
 /// Name of the settings that [`settings`] lists for `--head-screen`.
 pub const SCREENED: &str = "head-screen";
@@ -171,8 +189,91 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         v["write"]["fast"]["attn_fetch"] = "together".into();
         add(format!("fetch-{name}"), &v, &CONTEXTS, &CHUNKS[..1])?;
     }
-    // `--head-screen`: other kernels of the head, which depend on nothing else here.
+    // `--head-screen`: other kernels of the head, which depend on how it is read and rounded.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    for (scan, fused) in [(true, false), (false, true), (true, true)] {
+        let mut v = preset.clone();
+        if scan {
+            v["write"]["fast"]["head_scan"] = "copy".into();
+        }
+        if fused {
+            v["write"]["fast"]["mul_add"] = "fma".into();
+        }
+        let name = format!("{SCREENED}-{}{}", u8::from(scan), u8::from(fused));
+        add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    }
+    // Switches that shape the same kernels, in every combination: a user may choose any of
+    // them. First the dense and the expert products of the prompt path. The two groups have no
+    // kernel in common, so one setting serves both.
+    let experts: [&[&str]; 6] = [
+        &[],
+        &["expert_lean"],
+        &["expert_space"],
+        &["small_experts"],
+        &["expert_lean", "expert_space"],
+        &["expert_lean", "small_experts"],
+    ];
+    for bits in 0..16usize {
+        let mut v = preset.clone();
+        let dense = ["dense_blocks", "pdense_live", "gdp_beside", "even_rows"];
+        let on = dense.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1);
+        for key in on.map(|(_, key)| key).chain(experts[bits % 8 % 6]) {
+            v["prefill"][key] = true.into();
+        }
+        let name = format!("prompt-cross-{bits:04b}");
+        add(name, &v, &CONTEXTS[3..4], &CHUNKS)?;
+    }
+    // Then the products of the write path.
+    for eight in [None, Some("quad4"), Some("quad8")] {
+        for bits in 0..8 {
+            let mut v = preset.clone();
+            let fast = &mut v["write"]["fast"];
+            if let Some(name) = eight {
+                fast["eight_rows"] = name.into();
+            }
+            for (i, (key, name)) in [
+                ("moe_up", "first"),
+                ("mul_add", "fma"),
+                ("mtp_context", "rows"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if bits >> i & 1 == 1 {
+                    fast[key] = name.into();
+                }
+            }
+            let name = format!("write-cross-{}-{bits:03b}", eight.unwrap_or("std"));
+            add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+        }
+    }
+    // And the attention, whose kernels depend on the context and on the format of growing
+    // memory as well.
+    for (uniform, fetch) in [(true, false), (false, true), (true, true)] {
+        let mut v = preset.clone();
+        if uniform {
+            v["write"]["fast"]["attn_uniform"] = "cast".into();
+        }
+        if fetch {
+            v["write"]["fast"]["attn_fetch"] = "together".into();
+        }
+        let flags = format!("{}{}", u8::from(uniform), u8::from(fetch));
+        for format in moe_vk::kvstore::StorePrecision::NAMES {
+            v["long_conversation_format"] = format.into();
+            add(
+                format!("grow-{format}-attention-{flags}"),
+                &v,
+                &GROWN,
+                &CHUNKS[..1],
+            )?;
+        }
+    }
+    for format in moe_vk::kvstore::StorePrecision::NAMES {
+        let mut v = preset.clone();
+        v["long_conversation_format"] = format.into();
+        v["prefill"]["even_rows"] = true.into();
+        add(format!("grow-{format}-even"), &v, &GROWN, &CHUNKS[..1])?;
+    }
     // `--vision`: the encoder in both forms, and the two kernels of the text model that read
     // embeddings.
     for form in ["exact", "fast"] {
@@ -540,6 +641,8 @@ impl Profile {
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
             || ((v.copy_edits || v.copy_blocks) && v.copy_rows == 0)
             || v.final_stretch_us > MAX_STRETCH_US
+            // The list has the kernels of the others with growing memory only.
+            || v.conversation_format != "f32"
             || (v.keep_shortlist && v.write["fast"].get("draft_panel").is_none())
             || !CHUNKS.contains(&p.chunk)
             || !matches!(p.pair.as_str(), "s96" | "h128x" | "h128r" | "h128v")
@@ -616,22 +719,7 @@ impl Profile {
                 }
             }
         }
-        // Other bits, the same at every number of rows.
-        if fast.get("mul_add").is_some_and(|o| o == "fma") {
-            allowed["fast"]["mul_add"] = "fma".into();
-        }
-        // Eight rows by waves that share their blocks, two kernels that load what a wave shares
-        // once, and the draft context by kernels for the rows of the pass; same bits, each on
-        // its own.
-        for (key, names) in [
-            ("eight_rows", &["quad4", "quad8"][..]),
-            ("head_scan", &["copy"]),
-            ("attn_uniform", &["cast"]),
-            ("attn_fetch", &["together"]),
-            ("mtp_context", &["rows"]),
-            ("draft_order", &["chains"]),
-            ("moe_up", &["first"]),
-        ] {
+        for (key, names) in WRITE_CHOICES {
             if let Some(name) = names
                 .iter()
                 .find(|n| fast.get(key).is_some_and(|o| o == **n))

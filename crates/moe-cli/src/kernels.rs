@@ -62,7 +62,13 @@ struct Kernel {
 }
 
 /// A directory that goes away with the value.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
+impl Scratch {
+    /// Not created yet.
+    pub(crate) fn new(name: &str) -> Scratch {
+        Scratch(std::env::temp_dir().join(format!("{name}-{}", std::process::id())))
+    }
+}
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -84,7 +90,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let access = moe_vk::cache_list::parse_access(&table).map_err(|e| e.to_string())?;
     let access = std::sync::Arc::new(access);
     moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
-    let dir = Scratch(std::env::temp_dir().join(format!("moe-kernels-{}", std::process::id())));
+    let dir = Scratch::new("moe-kernels");
     write_headers(&dir.0)?;
     let mut settings = profile::settings()?;
     settings.retain(|s| match &args.only {

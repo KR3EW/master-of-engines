@@ -935,6 +935,18 @@ pub(crate) const EMPTY_KERNEL: [u32; 92] = [
     0x000200f8, 0x00000005, 0x000100fd, 0x00010038,
 ];
 
+/// [`EMPTY_KERNEL`] with a number of its own that asks for `caps` and has memory model `model`.
+pub(crate) fn empty_kernel(number: u32, caps: &[u32], model: u32) -> Vec<u32> {
+    // Behind the header: one capability, the import of the instructions of GLSL, the model.
+    let mut w = EMPTY_KERNEL[..5].to_vec();
+    w[2] = number;
+    w.extend(caps.iter().flat_map(|c| [2 << 16 | 17, *c]));
+    w.extend(&EMPTY_KERNEL[7..15]);
+    w.push(model);
+    w.extend(&EMPTY_KERNEL[16..]);
+    w
+}
+
 /// The capabilities a walk plans with: those of the device itself, or with
 /// the identity of the named device.
 fn walk_caps(mut caps: Capabilities, walk: Option<&WalkDevice>) -> Result<Capabilities> {

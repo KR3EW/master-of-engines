@@ -10,6 +10,7 @@ mod kernels;
 mod model;
 mod prepare;
 mod profile;
+mod rehearse;
 mod serve;
 
 use std::io::Write as _;
@@ -59,6 +60,10 @@ enum Command {
     /// Opens no device, starts no compiler and needs no model: for building the kernel cache
     /// of a release and for checking where its modules come from (docs/device-profile.md).
     Kernels(kernels::Args),
+    /// Go through the start of a server with the device profile and switches of it, on a driver
+    /// that computes nothing. For tests: needs no GPU, no weights and no kernel cache.
+    #[command(hide = true)]
+    Rehearse(rehearse::Args),
     /// Compare the weight files with their checksums: the published ones if they lie beside the
     /// files, and those of an earlier check. Reads everything; needs no device.
     Check(check::Args),
@@ -72,6 +77,7 @@ fn main() -> ExitCode {
         Command::Serve(args) => serve::run(args),
         Command::Batch(args) => batch::run(args),
         Command::Kernels(args) => kernels::run(args),
+        Command::Rehearse(args) => rehearse::run(args),
         Command::Check(args) => check::run(args),
     };
     match result {
