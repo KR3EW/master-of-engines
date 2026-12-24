@@ -1,12 +1,15 @@
 //! The binary end to end: result file accepted by the leaderboard validator, comparison of
 //! two endpoints, and no trace of this machine's host name or user name in any output.
 
+mod truth;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use moe_bench::report::Manifest;
 use moe_bench::toy::{ToyConfig, ToyOrigin, ToyServer};
 use serde_json::Value;
+use truth::{Timed, settle};
 
 const BIN: &str = env!("CARGO_BIN_EXE_moe-bench");
 const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -766,87 +769,110 @@ fn no_output_contains_host_name_or_user_name() {
 #[test]
 fn compare_alternates_and_reports_the_ratio() {
     let _serial = serial();
-    let fast = ToyServer::start(
-        ToyConfig {
-            tok_per_s: 600.0,
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
-    let slow = ToyServer::start(
-        ToyConfig {
-            tok_per_s: 300.0,
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
-    let dir = scratch("compare");
-    let output = run(&[
-        "compare",
-        "--a-url",
-        &fast.base_url(),
-        "--a-label",
-        "fast",
-        "--b-url",
-        &slow.base_url(),
-        "--b-label",
-        "slow",
-        "--scenarios",
-        "decode-short,ttft-chat",
-        "--runs",
-        "5",
-        "--remote",
-        "--no-determinism",
-        "--out-dir",
-        dir.to_str().expect("path"),
-        "--quiet",
-    ]);
-    assert!(output.status.success(), "{}", text(&output));
-    let table = text(&output);
-    assert!(
-        table.contains("decode-short") && table.contains("A/B"),
-        "{table}"
-    );
-    let comparison: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("moe-bench-comparison.json")).expect("comparison"),
-    )
-    .expect("json");
-    let row = &comparison["rows"][0];
-    assert_eq!(row["metric"], "decode_tok_s");
-    let ratio = row["ratio_a_over_b"].as_f64().expect("ratio");
-    // What the two servers really did in the five counted runs of 128 tokens; a busy machine
-    // makes them late against their schedules.
-    let truth = |server: &ToyServer| {
-        let sent = server.stats.timelines.lock().expect("timelines");
-        let long = sent.iter().filter(|s| s.sent_s.len() == 128);
-        let mut rates: Vec<f64> = long.skip(1).map(|s| s.tok_s()).collect();
-        assert_eq!(rates.len(), 5);
-        rates.sort_by(f64::total_cmp);
-        rates[2]
-    };
-    let true_ratio = truth(&fast) / truth(&slow);
-    assert!(
-        (ratio - true_ratio).abs() < 0.06,
-        "ratio {ratio}, the servers did {true_ratio}"
-    );
-    assert_eq!(row["better"], "fast");
-    assert_eq!(row["a"]["runs"].as_array().map(Vec::len), Some(5));
-    for name in ["moe-bench-report-fast.json", "moe-bench-report-slow.json"] {
-        assert!(dir.join(name).exists(), "{name}");
-    }
-    // Both endpoints saw the same number of requests: (1 warm-up + 5 runs) x 2 scenarios.
-    use std::sync::atomic::Ordering;
-    assert_eq!(fast.stats.requests.load(Ordering::Relaxed), 12);
-    assert_eq!(slow.stats.requests.load(Ordering::Relaxed), 12);
-    assert_eq!(fast.stats.peak_in_flight.load(Ordering::Relaxed), 1);
-    let ids = fast.stats.request_ids.lock().expect("ids");
-    assert!(ids.iter().all(|id| id.starts_with("moe-bench-")), "{ids:?}");
-    let mut unique = ids.clone();
-    unique.sort();
-    unique.dedup();
-    assert_eq!(unique.len(), ids.len(), "request ids repeat");
+    settle(|| {
+        let fast = ToyServer::start(
+            ToyConfig {
+                tok_per_s: 600.0,
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy");
+        let slow = ToyServer::start(
+            ToyConfig {
+                tok_per_s: 300.0,
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy");
+        let dir = scratch("compare");
+        let output = run(&[
+            "compare",
+            "--a-url",
+            &fast.base_url(),
+            "--a-label",
+            "fast",
+            "--b-url",
+            &slow.base_url(),
+            "--b-label",
+            "slow",
+            "--scenarios",
+            "decode-short,ttft-chat",
+            "--runs",
+            "5",
+            "--remote",
+            "--no-determinism",
+            "--out-dir",
+            dir.to_str().expect("path"),
+            "--quiet",
+        ]);
+        assert!(output.status.success(), "{}", text(&output));
+        let table = text(&output);
+        assert!(
+            table.contains("decode-short") && table.contains("A/B"),
+            "{table}"
+        );
+        let comparison: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("moe-bench-comparison.json")).expect("comparison"),
+        )
+        .expect("json");
+        let row = &comparison["rows"][0];
+        assert_eq!(row["metric"], "decode_tok_s");
+        let ratio = row["ratio_a_over_b"].as_f64().expect("ratio");
+        // The ratio is that of the two medians, and each run is close to what its server did.
+        let reports = ["fast", "slow"].map(|label| -> Value {
+            let file = dir.join(format!("moe-bench-report-{label}.json"));
+            serde_json::from_str(&std::fs::read_to_string(file).expect(label)).expect("json")
+        });
+        let mut timed = Vec::new();
+        let mut medians = Vec::new();
+        for ((name, server), report) in [("fast", &fast), ("slow", &slow)].into_iter().zip(&reports)
+        {
+            let raw = report["scenarios"][0]["raw"].as_array().expect("runs");
+            assert_eq!(report["scenarios"][0]["id"], "decode-short");
+            let sent = server.stats.timelines.lock().expect("timelines");
+            // Without the warm-up.
+            let sent: Vec<_> = sent
+                .iter()
+                .filter(|s| s.sent_s.len() == 128)
+                .skip(1)
+                .collect();
+            assert_eq!((raw.len(), sent.len()), (5, 5));
+            let mut rates = Vec::new();
+            for (run, sent) in raw.iter().zip(sent) {
+                let metric = |name: &str| run["metrics"][name].as_f64().expect("metric");
+                let late = metric("ttft_ms") / 1000.0 - sent.first_s();
+                let writing = 127.0 / metric("decode_tok_s");
+                let truth = sent.last_s() - sent.first_s();
+                timed.push(Timed::since_first(name, writing, late, truth).within(3.0));
+                rates.push(metric("decode_tok_s"));
+            }
+            rates.sort_by(f64::total_cmp);
+            medians.push(rates[2]);
+        }
+        let expected = medians[0] / medians[1];
+        assert!((ratio - expected).abs() < 0.002, "{ratio} {expected}");
+        let better = row["better"].as_str().expect("better");
+        assert_eq!(better.starts_with("fast"), ratio > 1.0, "{row}");
+        assert_eq!(row["a"]["runs"].as_array().map(Vec::len), Some(5));
+        for name in ["moe-bench-report-fast.json", "moe-bench-report-slow.json"] {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        // Both endpoints saw the same number of requests: (1 warm-up + 5 runs) x 2 scenarios.
+        use std::sync::atomic::Ordering;
+        assert_eq!(fast.stats.requests.load(Ordering::Relaxed), 12);
+        assert_eq!(slow.stats.requests.load(Ordering::Relaxed), 12);
+        assert_eq!(fast.stats.peak_in_flight.load(Ordering::Relaxed), 1);
+        let ids = fast.stats.request_ids.lock().expect("ids");
+        assert!(ids.iter().all(|id| id.starts_with("moe-bench-")), "{ids:?}");
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "request ids repeat");
+        drop(ids);
+        timed
+    });
 }
 
 #[test]
