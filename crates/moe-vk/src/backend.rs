@@ -987,6 +987,9 @@ impl VkBackend {
         {
             // Before gigabytes of weights are read. Each kernel is checked again when it is made.
             gpu.check_matrix_instruction(32)?;
+            if opts.prefill.expert_lean {
+                gpu.check_small_f16()?;
+            }
         }
         if gpu.cache_walk().is_some() {
             // A backend on a device opened for a walk over a kernel cache is
@@ -5258,7 +5261,8 @@ fn build_resident(
     if opts.prefill.rounding != crate::prefill::f16::PrefillRounding::DeviceF16 {
         return Err(Error::Plan("resident copies require device-f16".into()));
     }
-    crate::prefill::f16::resident::Cache::build(gpu, model, kernels).map(Some)
+    let blocks = opts.prefill.pdense_blocks;
+    crate::prefill::f16::resident::Cache::build(gpu, model, kernels, blocks).map(Some)
 }
 
 /// Rows the buffers of the prompt path are made for: a chunk and the rest it may take along.

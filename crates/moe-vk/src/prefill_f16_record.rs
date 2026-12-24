@@ -168,6 +168,7 @@ fn grouped((id, mut src): (String, String)) -> Result<(String, String)> {
     Ok((format!("{id}/t64-dg2"), src))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pair_pipelines(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
@@ -176,9 +177,12 @@ pub(crate) fn pair_pipelines(
     fast: bool,
     vector: bool,
     space: bool,
+    lean: bool,
 ) -> Result<(PipelineId, PipelineId)> {
-    if space && !vector {
-        return Err(Error::Plan("spaced inner rows need the pair h128v".into()));
+    if (space || lean) && !vector {
+        return Err(Error::Plan(
+            "spaced inner rows and the lean schedule need the pair h128v".into(),
+        ));
     }
     if vector {
         pair::vector::check_device(gpu)?;
@@ -186,12 +190,18 @@ pub(crate) fn pair_pipelines(
         pair::check_device(gpu, packed)?;
     }
     let mut make = |up| {
-        let parts = format_args!("record pair {up} {shape:?} {packed} {fast} {vector} {space}");
+        let parts =
+            format_args!("record pair {up} {shape:?} {packed} {fast} {vector} {space} {lean}");
         made(gpu, kernels, parts, 32, || {
-            if space {
-                spaced(vector_source(shape, up)?, up)
-            } else if vector {
-                vector_source(shape, up)
+            if vector {
+                let mut code = vector_source(shape, up)?;
+                if space {
+                    code = spaced(code, up)?;
+                }
+                if lean {
+                    code = pair::shape::shaped(code, up, pair::shape::lean(up))?;
+                }
+                Ok(code)
             } else {
                 pair_source(shape, up, packed, fast)
             }

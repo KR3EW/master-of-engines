@@ -179,6 +179,9 @@ pub struct PrefillOptions {
     /// With `pdense_wide`: leave out the empty rows of the last token tile
     /// ([`super::f16::wide::live_source`]).
     pub pdense_live: bool,
+    /// With `pdense_wide`: products straight from resident weights in blocks of 16 x 16
+    /// ([`super::f16::wide::choose`]).
+    pub pdense_blocks: bool,
     /// Convolution and state of a GDP layer beside its input product, some rows behind
     /// ([`super::gdplag`]). With `pdense_wide` and `pgdp_fold`.
     pub gdp_beside: bool,
@@ -198,6 +201,9 @@ pub struct PrefillOptions {
     pub ppair: bool,
     /// Keep only the final hidden row when a committed prompt needs no other outputs.
     pub last_only: bool,
+    /// With `pair` = `H128v` and the record of the profile: whole workgroups, weights by a product
+    /// of FP16 numbers, activations four at a time ([`super::f16::pair::shape::lean`]).
+    pub expert_lean: bool,
     /// With `pair` = `H128v` and the record of the profile: spare values between the packed inner
     /// rows of the experts ([`super::f16::record::spaced`]).
     pub expert_space: bool,
@@ -257,6 +263,7 @@ impl Default for PrefillOptions {
             pdense_x: false,
             pdense_wide: false,
             pdense_live: false,
+            pdense_blocks: false,
             moe_beside: false,
             small_experts: false,
             gdp_beside: false,
@@ -267,6 +274,7 @@ impl Default for PrefillOptions {
             ppair: false,
             last_only: false,
             expert_space: false,
+            expert_lean: false,
             even_rows: false,
             expert_slice: None,
         }
@@ -1878,7 +1886,20 @@ impl Prefill {
             }
             if self.wide() {
                 let live = self.opts.pdense_live.then_some(cx.rows);
-                super::f16::wide::apply(gpu, kernels, &self.opts.cost, &spec, live, &mut out)?;
+                let form = (self.opts.pdense_blocks, self.opts.gdp_beside);
+                super::f16::wide::apply(
+                    gpu,
+                    kernels,
+                    &self.opts.cost,
+                    &spec,
+                    live,
+                    form,
+                    &mut out,
+                )?;
+            } else if self.opts.pdense_blocks && resident.is_some() {
+                return Err(Error::Plan(
+                    "weights in blocks need the wide products of packed activations".into(),
+                ));
             }
             if let Some(original) = original {
                 let mut packed = out.pop().expect("validated packed product");
@@ -3396,8 +3417,14 @@ impl Prefill {
                         pieces.extend(input);
                         Vec::new()
                     };
-                    let tall = super::f16::wide::select("projections", proj.rows, proj.cols)
-                        .map(|form| (form, proj.format, proj.cols));
+                    let tall = super::f16::wide::choose(
+                        "projections",
+                        proj.rows,
+                        proj.cols,
+                        o.pdense_blocks,
+                        o.gdp_beside,
+                    )
+                    .map(|form| (form, proj.format, proj.cols));
                     // The convolution over the rows; a row-parallel plan
                     // keeps its edges in the read-out and inner-value
                     // regions (adjacent), which nothing reads before the
@@ -4382,10 +4409,25 @@ impl Prefill {
                         }
                         super::f16::ensure_deterministic(gpu, kernels)?;
                         let vector = o.pair == Some(super::f16::pair::Choice::H128v);
-                        Some(super::f16::small::pipelines(gpu, kernels, es, vector)?)
+                        Some(super::f16::small::pipelines(
+                            gpu,
+                            kernels,
+                            es,
+                            vector,
+                            o.expert_lean,
+                        )?)
                     } else {
                         None
                     };
+                    if o.expert_lean
+                        && (generation.is_standard()
+                            || self.pair != Some(true)
+                            || o.pair != Some(super::f16::pair::Choice::H128v))
+                    {
+                        return Err(region_err(
+                            "the lean expert schedule needs the pair h128v, its record and packed operands",
+                        ));
+                    }
                     let space = o.expert_space;
                     if space
                         && (generation.is_standard()
@@ -4419,7 +4461,14 @@ impl Prefill {
                                     )?
                                 } else {
                                     super::f16::record::pair_pipelines(
-                                        gpu, kernels, es, packed, direct, vector, space,
+                                        gpu,
+                                        kernels,
+                                        es,
+                                        packed,
+                                        direct,
+                                        vector,
+                                        space,
+                                        o.expert_lean,
                                     )?
                                 }
                             } else if !generation.is_standard() {

@@ -394,6 +394,8 @@ pub struct Capabilities {
     pub shader_int64: bool,
     /// `VK_KHR_cooperative_matrix` present.
     pub cooperative_matrix: bool,
+    /// The device can keep subnormal FP16 numbers (`shaderDenormPreserveFloat16`).
+    pub keeps_small_f16: bool,
     /// `VK_KHR_shader_bfloat16` present.
     pub shader_bfloat16: bool,
     /// Memory types.
@@ -647,6 +649,7 @@ impl Capabilities {
             "shader_float16": self.shader_float16,
             "shader_int64": self.shader_int64,
             "cooperative_matrix": self.cooperative_matrix,
+            "keeps_small_f16": self.keeps_small_f16,
             "shader_bfloat16": self.shader_bfloat16,
             "memory_types": self.memory_types.iter().map(|t| json!({
                 "index": t.index, "heap": t.heap, "heap_bytes": t.heap_bytes, "flags": t.flags,
@@ -659,13 +662,33 @@ impl Capabilities {
 }
 
 /// Whether subgroups of `lanes` lanes are among the sizes `lo..=hi` a device offers.
-fn offers_lanes((lo, hi): (u32, u32), lanes: u32) -> Result<()> {
+pub(crate) fn offers_lanes((lo, hi): (u32, u32), lanes: u32) -> Result<()> {
     if (lo..=hi).contains(&lanes) {
         return Ok(());
     }
     Err(Error::Missing(format!(
         "these matrix kernels need subgroups of {lanes} lanes; the device offers {lo} to {hi}"
     )))
+}
+
+fn keeps_small(keeps: bool) -> Result<()> {
+    if keeps {
+        return Ok(());
+    }
+    Err(Error::Missing(
+        "`expert_lean` needs a driver that keeps subnormal FP16 numbers (shaderDenormPreserveFloat16)"
+            .into(),
+    ))
+}
+
+#[test]
+fn lean_products_need_small_numbers() {
+    assert!(keeps_small(true).is_ok());
+    let e = keeps_small(false).unwrap_err().to_string();
+    assert!(
+        e.contains("`expert_lean`") && e.contains("subnormal"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -924,6 +947,7 @@ fn walk_caps(mut caps: Capabilities, walk: Option<&WalkDevice>) -> Result<Capabi
     caps.subgroup_size = id.subgroup_size;
     caps.subgroup_ops = id.subgroup_ops;
     caps.max_shared_memory_size = id.shared_bytes;
+    caps.keeps_small_f16 = true;
     Ok(caps)
 }
 
@@ -948,6 +972,7 @@ fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilitie
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
     let mut maint3 = vk::PhysicalDeviceMaintenance3Properties::default();
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut float = vk::PhysicalDeviceFloatControlsProperties::default();
     let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut base = vk::PhysicalDeviceFeatures::default();
@@ -955,7 +980,8 @@ fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilitie
         let mut p2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup)
             .push_next(&mut maint3)
-            .push_next(&mut driver);
+            .push_next(&mut driver)
+            .push_next(&mut float);
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut f11)
             .push_next(&mut f12);
@@ -1024,6 +1050,7 @@ fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilitie
         shader_float16: f12.shader_float16 == vk::TRUE,
         shader_int64: base.shader_int64 == vk::TRUE,
         cooperative_matrix: has_ext("VK_KHR_cooperative_matrix"),
+        keeps_small_f16: float.shader_denorm_preserve_float16 == vk::TRUE,
         shader_bfloat16: has_ext("VK_KHR_shader_bfloat16"),
         memory_types,
         compute_queue: qf
@@ -2418,6 +2445,15 @@ impl Gpu {
         Err(Error::Missing(
             "the matrix kernels need 16 x 16 x 16 products of FP16 with sums in f32".into(),
         ))
+    }
+
+    /// Whether the device can keep subnormal FP16 numbers, which the weights of the lean expert
+    /// products are made from: without them small weights would become zero, without an error.
+    ///
+    /// # Errors
+    /// The device flushes them or does not say.
+    pub fn check_small_f16(&self) -> Result<()> {
+        keeps_small(self.caps.keeps_small_f16)
     }
 
     /// The subgroup sizes a pipeline may require (`VK_EXT_subgroup_size_control`

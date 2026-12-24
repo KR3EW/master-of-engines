@@ -28,6 +28,11 @@ pub enum Form {
     Rows192,
     /// 128 matrix rows x 64 tokens, both operands staged.
     Flat,
+    /// 128 matrix rows x 192 tokens, nothing staged: the weights lie in blocks of 16 x 16 in the
+    /// order of the matrix registers ([`pdense::weight_blocks`]).
+    Blocks192,
+    /// The same for 128 tokens, for a product cut into stretches.
+    Blocks128,
 }
 
 impl Form {
@@ -37,11 +42,14 @@ impl Form {
             Form::Rows256 => ("pf16-wide-t128x256", 2, 8),
             Form::Rows192 => ("pf16-wide-t192x128", 3, 4),
             Form::Flat => ("pf16-flat-t128x64", 2, 2),
+            Form::Blocks192 => ("pf16-blocks-t128x192", 2, 4),
+            Form::Blocks128 => ("pf16-blocks-t128x128", 2, 4),
         };
         F16Variant {
             name,
             sg_m,
             sg_n,
+            frag_n: if self == Form::Blocks192 { 3 } else { 2 },
             ..DENSE_WHX128
         }
     }
@@ -51,7 +59,7 @@ impl Form {
         match self {
             Form::Rows256 => 2,
             Form::Rows192 => 4,
-            Form::Flat => DENSE_BAND,
+            Form::Flat | Form::Blocks192 | Form::Blocks128 => DENSE_BAND,
         }
     }
 }
@@ -70,6 +78,26 @@ pub fn select(name: &str, m: u32, k: u32) -> Option<Form> {
         | ("router gate", 512, 3072)
         | ("router down", 768, 3072) => Some(Form::Flat),
         _ => None,
+    }
+}
+
+/// Whether the resident weights of a product lie in blocks with `prefill.dense_blocks`. Not those
+/// of the first product of a pair: the check of its packed output reads them as strips.
+pub fn in_blocks(name: &str, m: u32, k: u32) -> bool {
+    !matches!(name, "w1" | "shared w1")
+        && matches!(select(name, m, k), Some(Form::Rows256 | Form::Rows192))
+}
+
+/// [`select`] with the weights of [`in_blocks`] in blocks. `cut`: the input product of a GDP layer
+/// runs in stretches of whole bands.
+pub fn choose(name: &str, m: u32, k: u32, blocks: bool, cut: bool) -> Option<Form> {
+    match select(name, m, k) {
+        Some(_) if blocks && in_blocks(name, m, k) => Some(if cut && name == "projections" {
+            Form::Blocks128
+        } else {
+            Form::Blocks192
+        }),
+        form => form,
     }
 }
 
@@ -109,6 +137,55 @@ const DIRECT: &str = r#"#define AH 4u
 
 "#;
 
+/// Waves without a row leave: nothing below waits for the workgroup.
+const LEAVE: &str = "    if (sgn * FN * 16u >= nrows) return;\n";
+
+const BLOCKS: &str = r#"    CM_C acc[FN * FM];
+    [[unroll]] for (uint i = 0u; i < FN * FM; i++) acc[i] = CM_C(0.0);
+    CM_A fa[FN];
+    CM_B fb[FM];
+    for (uint s = 0u; s < COLS / 16u; s += 4u) {
+        [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
+            uint k = s + kk; // a constant beside the counter: the compiler folds it into the address
+            [[unroll]] for (uint i = 0u; i < FN; i++)
+                coopMatLoad(fa[i], XH.x, (pc.p[4] + min(n0 + (sgn * FN + i) * 16u, (live - 1u) & ~15u) * pc.p[5]) / 8u + k * 2u, pc.p[5] / 8u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < FM; j++)
+                coopMatLoad(fb[j], WV.w, wbase / 8u + (min(r0 / 16u + sgm * FM + j, mrows / 16u - 1u) * (COLS / 16u) + k) * 32u, 2u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < FN; i++)
+                [[unroll]] for (uint j = 0u; j < FM; j++)
+                    acc[i * FM + j] = coopMatMulAdd(fa[i], fb[j], acc[i * FM + j]);
+        }
+    }
+
+"#;
+
+/// Identifier and GLSL of a form over the resident blocks.
+fn blocks_source(
+    form: Form,
+    format: WeightFormat,
+    cols: u32,
+    epilogue: &PfEpilogue,
+) -> Result<(String, String)> {
+    let (id, s) = pdense::source(&form.variant(), format, cols, epilogue)?;
+    let cut = |s: &str, from: &str, to: &str, new: &str| -> Result<String> {
+        let err = || Error::Plan(format!("dense blocks: `{from}` not found"));
+        let a = s.find(from).ok_or_else(err)?;
+        let b = s[a..].find(to).ok_or_else(err)? + a;
+        Ok(format!("{}{new}{}", &s[..a], &s[b..]))
+    };
+    let s = cut(&s, "#define SA_SIZE (TN * KP4)", "#define CM_A ", "")?;
+    // Nothing is staged, so there are no row distances (and nothing for `even_rows`).
+    let unused = |l: &&str| !l.starts_with("#define KP4 ") && !l.starts_with("#define MP4 ");
+    let s: String = s.split_inclusive('\n').filter(unused).collect();
+    let s = cut(
+        &s,
+        "    // Global memory -> registers, slab `s`.",
+        "    // Epilogue.",
+        BLOCKS,
+    )?;
+    Ok((format!("{id}/blocks16"), s))
+}
+
 /// Identifier and GLSL of a form over the resident strips.
 pub fn source(
     form: Form,
@@ -116,6 +193,9 @@ pub fn source(
     cols: u32,
     epilogue: &PfEpilogue,
 ) -> Result<(String, String)> {
+    if matches!(form, Form::Blocks192 | Form::Blocks128) {
+        return blocks_source(form, format, cols, epilogue);
+    }
     let (id, s) = resident::strip_source(pdense::source(&form.variant(), format, cols, epilogue)?)?;
     let mut s = replace_once(
         &s,
@@ -183,6 +263,11 @@ pub fn live_source(
         return Err(Error::Plan("live rows: activations are staged".into()));
     }
     let (id, mut s) = source(form, format, cols, epilogue)?;
+    if matches!(form, Form::Blocks192 | Form::Blocks128) {
+        let start = "    CM_C acc[FN * FM];\n";
+        let s = replace_once(&s, start, &format!("{LEAVE}{start}"), "live rows")?;
+        return Ok((format!("{id}/live"), s));
+    }
     for (from, to) in [
         (
             "    CM_A fa[AH * FN];\n",
@@ -269,11 +354,12 @@ pub(crate) fn apply(
     cost: &PfCost,
     spec: &ProdSpec,
     rows: Option<u32>,
+    (blocks, cut): (bool, bool),
     pieces: &mut [Piece],
 ) -> Result<()> {
     let m = spec.matrix;
     let name = pdense::key(&spec.label, m.rows, m.cols);
-    let Some(form) = select(&name, m.rows, m.cols) else {
+    let Some(form) = choose(&name, m.rows, m.cols, blocks, cut) else {
         return Ok(());
     };
     let err = || Error::Plan(format!("{}: unsupported wide product", spec.label));
@@ -391,12 +477,60 @@ pub fn forms(act: PfEpilogue, write: PfEpilogue) -> Vec<(Form, WeightFormat, u32
         (Form::Flat, f(5), 768, s),
         (Form::Flat, f(8), 3072, s),
         (Form::Flat, f(5), 3072, s),
+        (Form::Blocks192, f(4), 3072, s),
+        (Form::Blocks128, f(4), 3072, s),
+        (Form::Blocks192, f(6), 3072, s),
+        (Form::Blocks192, f(6), 1536, s),
+        (Form::Blocks192, f(6), 1536, write),
+        (Form::Blocks192, f(5), 4096, s),
+        (Form::Blocks192, f(5), 12288, write),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_are_written_where_they_are_read() {
+        let (_, cv) = pdense::weight_blocks(WeightFormat::BF16, 1536).unwrap();
+        assert!(cv.contains("(j / 4u) * 32u"));
+        let (m, k) = (192usize, 1536usize);
+        let mut seen = vec![false; m * k];
+        for r in 0..m {
+            for kb in 0..k / 32 {
+                let ob = ((r / 16) * (k / 16) + kb * 2) * 32 + (r % 16) * 2;
+                for j in (0..8).step_by(2) {
+                    let at = (ob + (j / 2) % 2 + (j / 4) * 32) * 8;
+                    for h in 0..8 {
+                        let c = kb * 32 + j * 4 + h;
+                        // Read: block of the row and the step, 16 values per row in it.
+                        let want = ((r / 16) * (k / 16) + c / 16) * 256 + (r % 16) * 16 + c % 16;
+                        assert_eq!(at + h, want);
+                        assert!(!std::mem::replace(&mut seen[want], true));
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s));
+        assert_eq!(
+            choose("projections", 18528, 3072, true, true),
+            Some(Form::Blocks128)
+        );
+        assert_eq!(
+            choose("shared w2", 3072, 4096, true, true),
+            Some(Form::Blocks192)
+        );
+        assert_eq!(
+            choose("output-attn", 3072, 4096, true, false),
+            Some(Form::Flat)
+        );
+        assert_eq!(
+            choose("shared w1", 4096, 3072, true, false),
+            Some(Form::Rows256)
+        );
+        assert_eq!(choose("qkv", 4608, 3072, false, false), Some(Form::Rows256));
+    }
 
     #[test]
     fn padded_hidden_rows_stay_in_their_region() {
@@ -434,6 +568,29 @@ mod tests {
             }
             if form == Form::Flat {
                 assert!(live_source(form, fmt, k, &epi).is_err());
+                continue;
+            }
+            if matches!(form, Form::Blocks192 | Form::Blocks128) {
+                assert!(!g.contains("shared f16vec4") && !g.contains("KP4") && !g.contains("MP4"));
+                // With many empty rows their waves leave before the only loop, and behind the
+                // last wait for the whole workgroup.
+                let (id, l) = live_source(form, fmt, k, &epi).unwrap();
+                assert!(id.ends_with("/live"));
+                assert_eq!(l.replacen(LEAVE, "", 1), g);
+                let leave = l.find(LEAVE).unwrap();
+                assert!(leave < l.find("coopMatLoad(fa[i]").unwrap());
+                assert!(!l[leave..].contains(" barrier();"));
+                for (live, whole) in [(false, &g), (true, &l)] {
+                    let (id, f) = from_source(form, fmt, k, &epi, live).unwrap();
+                    assert!(id.ends_with("/from"));
+                    let back = f
+                        .replace("* TN + pc.p[14];", "* TN;")
+                        .replace("min(LIVE, pc.p[3])", "LIVE");
+                    assert_eq!(&back, whole);
+                    if let Some(kernels) = &kernels {
+                        spirv(kernels, &f).unwrap();
+                    }
+                }
                 continue;
             }
             // The products keep their text; only who computes them changes.

@@ -264,6 +264,63 @@ pub fn cast(k: KernelSrc) -> Result<KernelSrc> {
     Ok(k)
 }
 
+/// [`quad`] or [`cast`] with fewer waits: a lane reads the addresses of its four records once, then
+/// their values together. One by one, every record waits for its address and for its values. Same
+/// values in the same places.
+pub fn together(mut k: KernelSrc) -> Result<KernelSrc> {
+    let id = format!("{}/together", k.id);
+    k.glsl = k.glsl.replace(&k.id, &id);
+    k.id = id;
+    let keys = " for(uint c=0u;c<64u;c+=16u){\n  for(uint q=lid/16u;q<64u;q+=16u){\n   uint col=lid%16u;\n   cache[q*17u+col]=q<cnt?fetchKV(MAP.t[pos+q],c+col):vec4(0.);\n  }\n";
+    let values = "for(uint i=group;i<16u;i+=4u)if(q+i<cnt)cache[i*64u+lane]=fetchKV(MAP.t[pos+q+i],64u+lane);";
+    let fetch = "vec4 fetchKV(uint addr,uint c){";
+    let missing = |a: &str| Error::Plan(format!("missing attention anchor {a}"));
+    for (old, new) in [
+        ("shared vec4 cache[64*17];", TOGETHER),
+        (
+            keys,
+            " uint at_[4];\n for(uint i=0u;i<4u;i++)at_[i]=MAP.t[pos+min(lid/16u+16u*i,cnt-1u)];\n for(uint c=0u;c<64u;c+=16u){\n  uint col=lid%16u;\n  vec4 v_[4]=fetch4(at_,c+col);\n  for(uint i=0u;i<4u;i++){uint q=lid/16u+16u*i;cache[q*17u+col]=q<cnt?v_[i]:vec4(0.);}\n",
+        ),
+    ] {
+        if k.glsl.matches(old).count() != 1 || !k.glsl.contains(fetch) {
+            return Err(missing(old));
+        }
+        k.glsl = k.glsl.replacen(old, new, 1);
+    }
+    let four = |q: &str, zero: bool| {
+        format!(
+            "{{uint a_[4];for(uint i=0u;i<4u;i++)a_[i]=MAP.t[pos+min({q}+group+4u*i,cnt-1u)];vec4 v_[4]=fetch4(a_,64u+lane);for(uint i=0u;i<4u;i++)cache[(group+4u*i)*64u+lane]={};}}",
+            if zero {
+                format!("{q}+group+4u*i<cnt?v_[i]:vec4(0.)")
+            } else {
+                "v_[i]".into()
+            }
+        )
+    };
+    if k.glsl.matches(values).count() == 1 {
+        k.glsl = k.glsl.replacen(values, &four("q", false), 1);
+    } else {
+        for q in [0, 16, 32, 48] {
+            let old = format!(
+                "for(uint i=group;i<16u;i+=4u)cache[i*64u+lane]={q}u+i<cnt?fetchKV(MAP.t[pos+{q}u+i],64u+lane):vec4(0.);"
+            );
+            if k.glsl.matches(&old).count() != 1 {
+                return Err(missing(&old));
+            }
+            k.glsl = k.glsl.replacen(&old, &four(&format!("{q}u"), true), 1);
+        }
+    }
+    Ok(k)
+}
+/// Four records of a lane. Almost all lie in the first pool, whose addresses have no tag.
+const TOGETHER: &str = r#"shared vec4 cache[64*17];
+vec4[4] fetch4(uint a[4],uint c){
+ vec4 v[4];
+ if((a[0]|a[1]|a[2]|a[3])<0x40000000u){for(uint i=0u;i<4u;i++)v[i]=fetchKV(a[i]&0x3fffffffu,c);}
+ else{for(uint i=0u;i<4u;i++)v[i]=fetchKV(a[i],c);}
+ return v;
+}"#;
+
 /// Whether the waves of the device can run [`cast`].
 pub fn cast_fits(c: &crate::device::Capabilities) -> bool {
     matches!(c.subgroup_size, 32 | 64) && CAST_NEEDS.unmet(&c.limits()).is_none()
@@ -365,6 +422,17 @@ mod tests {
         assert_eq!(crate::requires::scan_shared_bytes(&c.glsl), Some(29_696));
         if let Some(mut kernels) = crate::kernels::for_test("cast attention kernel") {
             kernels.compiler.spirv(&c.glsl).unwrap();
+        }
+        for k in [quad(k.clone()).unwrap(), c.clone()] {
+            let t = together(k.clone()).unwrap();
+            assert!(
+                t.id.ends_with("/together") && t.glsl.contains("vec4 v_[4]=fetch4(at_,c+col);")
+            );
+            assert_eq!(t.glsl.matches("fetchKV(").count(), 3);
+            assert!(crate::requires::scan_glsl(&t.glsl).within(CAST_NEEDS));
+            if let Some(mut kernels) = crate::kernels::for_test("attention kernel, four records") {
+                kernels.compiler.spirv(&t.glsl).unwrap();
+            }
         }
         // The records of a packed store come through the same function.
         for store in [

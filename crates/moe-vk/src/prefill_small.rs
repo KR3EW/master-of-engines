@@ -97,7 +97,11 @@ pub(crate) fn pipelines(
     kernels: &mut Kernels,
     shape: ExpertShape,
     vector: bool,
+    lean: bool,
 ) -> Result<[PipelineId; 4]> {
+    if lean && !vector {
+        return Err(Error::Plan("the lean schedule needs the pair h128v".into()));
+    }
     if vector {
         pair::vector::check_device(gpu)?;
     } else {
@@ -105,12 +109,15 @@ pub(crate) fn pipelines(
     }
     let mut out = Vec::new();
     for (small, up) in [(false, true), (false, false), (true, true), (true, false)] {
-        let parts = format_args!("small tiles {small} {up} {vector} {shape:?}");
+        let parts = format_args!("small tiles {small} {up} {vector} {lean} {shape:?}");
         // The small kernels work with any subgroup width; whole ones waste no lanes.
         let wave = if small && up { 64 } else { 32 };
         out.push(made(gpu, kernels, parts, wave, || {
             if small {
                 source(shape, up)
+            } else if lean {
+                let code = record::vector_source(shape, up)?;
+                without_small(pair::shape::shaped(code, up, pair::shape::lean(up))?)
             } else if vector {
                 without_small(record::vector_source(shape, up)?)
             } else {

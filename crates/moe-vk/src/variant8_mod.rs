@@ -89,6 +89,8 @@ pub struct FastChoice {
     pub head_copy: bool,
     /// The four-head attention kernel broadcasts queries and weights.
     pub attn_cast: bool,
+    /// The four-head attention kernel reads four records at a time.
+    pub attn_together: bool,
     /// Four heads per workgroup quarter at more than two rows.
     pub dattn_wide_quad: bool,
 }
@@ -148,6 +150,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("mul_add", vec!["std".into(), "fma".into()]),
         ("head_scan", vec!["std".into(), "copy".into()]),
         ("attn_uniform", vec!["std".into(), "cast".into()]),
+        ("attn_fetch", vec!["std".into(), "together".into()]),
         (
             "dattn_wide",
             vec!["std".into(), "rows".into(), "quad".into()],
@@ -194,6 +197,7 @@ impl FastChoice {
                 ("mul_add", n) => c.mul_add = n == "fma",
                 ("head_scan", n) => c.head_copy = n == "copy",
                 ("attn_uniform", n) => c.attn_cast = n == "cast",
+                ("attn_fetch", n) => c.attn_together = n == "together",
                 ("dattn_wide", n) => {
                     c.dattn_wide = n != "std";
                     c.dattn_wide_quad = n == "quad";
@@ -252,6 +256,7 @@ impl FastChoice {
             (self.mul_add, "mul_add", "fma"),
             (self.head_copy, "head_scan", "copy"),
             (self.attn_cast, "attn_uniform", "cast"),
+            (self.attn_together, "attn_fetch", "together"),
             (self.router_free, "router_next", "free"),
             (self.host_lean, "host_read", "lean"),
             (self.no_update, "update_copy", "none"),

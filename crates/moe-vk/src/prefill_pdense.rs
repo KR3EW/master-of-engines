@@ -241,6 +241,25 @@ pub fn weight(f: WeightFormat, k: u32) -> Result<(String, String)> {
     Ok((format!("{id}/strip64"), g))
 }
 
+/// [`weight`] into blocks of 16 rows and 16 columns, 512 bytes each, all blocks of 16 rows in a
+/// line: the order in which a matrix register takes them.
+pub fn weight_blocks(f: WeightFormat, k: u32) -> Result<(String, String)> {
+    let (id, g) = weight(f, k)?;
+    let g = replace_once(
+        &g,
+        "((pc.p[6] / COLS + r) * 64u + (kb / 2u) * pc.p[7] * 64u + (kb % 2u) * 32u) / 8u",
+        "(((pc.p[6] / COLS + r) / 16u) * (COLS / 16u) + kb * 2u) * 32u + ((pc.p[6] / COLS + r) % 16u) * 2u",
+        "weight blocks",
+    )?;
+    let g = replace_once(
+        &g,
+        "YV.o[ob + j / 2u]",
+        "YV.o[ob + (j / 2u) % 2u + (j / 4u) * 32u]",
+        "weight blocks",
+    )?;
+    Ok((id.replace("/strip64", "/blocks16"), g))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

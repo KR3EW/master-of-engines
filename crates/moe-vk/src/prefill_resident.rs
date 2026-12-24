@@ -75,7 +75,19 @@ impl Cache {
             gpu.destroy_buffer(b);
         }
     }
-    pub(crate) fn build(gpu: &mut Gpu, model: &DeviceModel, kernels: &mut Kernels) -> Result<Self> {
+    /// `blocks`: the weights of [`wide::in_blocks`] in blocks instead of strips. Same bytes.
+    pub(crate) fn build(
+        gpu: &mut Gpu,
+        model: &DeviceModel,
+        kernels: &mut Kernels,
+        blocks: bool,
+    ) -> Result<Self> {
+        let mut tiled = std::collections::BTreeSet::new();
+        let mut name = |name: &str, m: MatrixRef| {
+            if blocks && wide::in_blocks(name, m.rows, m.cols) {
+                tiled.insert(m.placement);
+            }
+        };
         let mut matrices = Vec::new();
         let mat = |m: crate::attn::MatRef| MatrixRef {
             placement: m.placement,
@@ -86,14 +98,23 @@ impl Cache {
         };
         for block in &model.blocks {
             match &block.mixer {
-                DeviceMixer::Gdp { proj, wo, .. } => matrices.extend([*proj, *wo]),
+                DeviceMixer::Gdp { proj, wo, .. } => {
+                    name("projections", *proj);
+                    name("output-gdp", *wo);
+                    matrices.extend([*proj, *wo]);
+                }
                 DeviceMixer::Attention { at, .. } => {
+                    name("qkv", mat(at.qkv));
                     matrices.extend([mat(at.qkv), mat(at.wo), mat(at.idx_kw), mat(at.idx_q)])
                 }
             }
             match &block.ffn {
-                Some((_, DeviceFfn::Dense { w1, w2, .. })) => matrices.extend([*w1, *w2]),
+                Some((_, DeviceFfn::Dense { w1, w2, .. })) => {
+                    name("w2", *w2);
+                    matrices.extend([*w1, *w2]);
+                }
                 Some((_, DeviceFfn::Moe { mats, .. })) => {
+                    name("shared w2", mats.shared_w2);
                     matrices.extend([mats.gate, mats.up, mats.shared_w1, mats.shared_w2]);
                     matrices.extend(mats.down);
                 }
@@ -132,11 +153,16 @@ impl Cache {
         let result = (|| -> Result<()> {
             for m in matrices {
                 let p = model.arena.plan().placement(m.placement)?;
-                let key = (m.format.name(), m.cols);
+                let block = tiled.contains(&m.placement);
+                let key = (m.format.name(), m.cols, block);
                 let pipe = if let Some(&v) = pipes.get(&key) {
                     v
                 } else {
-                    let (id, glsl) = pdense::weight(m.format, m.cols)?;
+                    let (id, glsl) = if block {
+                        pdense::weight_blocks(m.format, m.cols)?
+                    } else {
+                        pdense::weight(m.format, m.cols)?
+                    };
                     let v = pipeline(gpu, kernels, &id, &glsl, 0)?;
                     pipes.insert(key, v);
                     v

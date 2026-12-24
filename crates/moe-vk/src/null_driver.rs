@@ -282,6 +282,10 @@ functions! {
                 s.driver_name = text(id.driver_name);
                 s.driver_info = text(id.driver_info);
             }
+            vk::StructureType::PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES => {
+                let s = &mut *p.cast::<vk::PhysicalDeviceFloatControlsProperties<'_>>();
+                s.shader_denorm_preserve_float16 = vk::TRUE;
+            }
             vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES => {
                 let s = &mut *p.cast::<vk::PhysicalDeviceSubgroupSizeControlProperties<'_>>();
                 s.min_subgroup_size = 32;

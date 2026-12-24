@@ -660,6 +660,7 @@ impl VkBackend {
             &mut self.gpu,
             &self.model,
             &mut self.kernels,
+            self.opts.prefill.pdense_blocks,
         )?);
         self.report("prefill restored");
         Ok(())

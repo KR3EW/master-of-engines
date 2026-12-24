@@ -157,6 +157,25 @@ otherwise lie 8 KiB apart and compete for the same places of the cache. It needs
 more memory and keeps every output bit. It is off by default and does not go together with
 `small_experts`.
 
+`prefill.expert_lean` changes how the paired expert products come to their operands. Weights are
+decoded with a product of two FP16 numbers instead of a sum in the exponent field, no lane asks
+whether its matrix row exists, and the first product loads four blocks of activations together. Same
+operands, same order of the sums, same bits. It needs `h128v` and a driver that keeps subnormal
+FP16 numbers, as RADV does; the start is refused where the driver does not report that. It goes
+together with `expert_space`, `small_experts` and `even_rows`.
+
+`prefill.dense_blocks` keeps the FP16 copies of the input and output of a GDP layer, of the
+attention inputs and of the second products of the dense and shared layers in blocks of 16 x 16, the
+order in which a matrix register takes them, and multiplies straight from there: nothing goes
+through workgroup memory. The copies are as large as before. It needs `pdense_wide` and keeps every
+output bit.
+
+`write.fast.attn_fetch` = `together` lets a lane of the attention kernel for one and two rows read
+the addresses of its four records once and their values together, instead of waiting for each. Same
+bits.
+
+All three are off by default: they are counted in machine code, not measured.
+
 `prefill.even_rows` puts 16 spare bytes instead of 8 between the rows of the operands that the
 products of the prompt path stage in workgroup memory. Vulkan asks for a multiple of 16 bytes there
 (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). No output bit depends on it. It is off by

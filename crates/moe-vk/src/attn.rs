@@ -1285,6 +1285,11 @@ impl AttnOp {
                 } else {
                     chunk
                 };
+                let chunk = if quad && fast.attn_together {
+                    direct::together(chunk)?
+                } else {
+                    chunk
+                };
                 (l.nb(), map, chunk)
             }
         } else {

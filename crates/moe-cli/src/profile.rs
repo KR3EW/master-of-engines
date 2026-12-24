@@ -134,6 +134,30 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut space = preset.clone();
     space["prefill"]["expert_space"] = true.into();
     add("expert-space".into(), &space, &CONTEXTS[3..4], &CHUNKS)?;
+    // Fewer instructions per weight, and dense products from blocks: alone, with whatever moves the
+    // same kernels, and beside the steps that cut a product.
+    let mut v = preset.clone();
+    v["prefill"]["expert_lean"] = true.into();
+    v["prefill"]["dense_blocks"] = true.into();
+    add("lean-blocks".into(), &v, &CONTEXTS[3..4], &CHUNKS)?;
+    v["prefill"]["expert_space"] = true.into();
+    v["prefill"]["even_rows"] = true.into();
+    add("lean-even-space".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    let mut v = live.clone();
+    v["prefill"]["expert_lean"] = true.into();
+    v["prefill"]["dense_blocks"] = true.into();
+    add("lean-live".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    v["prefill"]["even_rows"] = false.into();
+    add("lean-live-odd".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The attention of the write path with fewer waits, on both of its kernels.
+    for name in ["std", "cast"] {
+        let mut v = preset.clone();
+        if name != "std" {
+            v["write"]["fast"]["attn_uniform"] = name.into();
+        }
+        v["write"]["fast"]["attn_fetch"] = "together".into();
+        add(format!("fetch-{name}"), &v, &CONTEXTS, &CHUNKS[..1])?;
+    }
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The three switches on top of the packed operands: alone and together. The attention kernels
@@ -450,6 +474,12 @@ struct Prompt {
     /// Spare values between the packed inner rows of the experts. No output bit depends on it.
     #[serde(default)]
     expert_space: bool,
+    /// Expert products with fewer instructions per weight. No output bit depends on it.
+    #[serde(default)]
+    expert_lean: bool,
+    /// Dense products straight from weights in blocks of 16 x 16. No output bit depends on it.
+    #[serde(default)]
+    dense_blocks: bool,
     /// Rows of the staged matrix operands a multiple of 16 bytes apart. No output bit depends on it.
     #[serde(default)]
     even_rows: bool,
@@ -495,6 +525,8 @@ impl Profile {
             || (p.next && !p.resident)
             || ((p.pdense_wide || p.attn_merged || p.gdp_fold) && !p.pdense_x)
             || (p.pdense_live && !p.pdense_wide)
+            || (p.dense_blocks && !p.pdense_wide)
+            || (p.expert_lean && p.pair != "h128v")
             || (p.moe_beside && !p.pdense_x)
             || (p.expert_space && (p.pair != "h128v" || p.small_experts))
             || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
@@ -572,6 +604,7 @@ impl Profile {
             ("eight_rows", &["quad4", "quad8"][..]),
             ("head_scan", &["copy"]),
             ("attn_uniform", &["cast"]),
+            ("attn_fetch", &["together"]),
             ("mtp_context", &["rows"]),
             ("draft_order", &["chains"]),
             ("moe_up", &["first"]),
@@ -659,6 +692,8 @@ impl Profile {
         p.pgdp_fold = self.prefill.gdp_fold;
         p.index_coop = self.prefill.sieve;
         p.expert_space = self.prefill.expert_space;
+        p.expert_lean = self.prefill.expert_lean;
+        p.pdense_blocks = self.prefill.dense_blocks;
         p.even_rows = self.prefill.even_rows;
         p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };
         p.pdense_x = self.prefill.pdense_x;

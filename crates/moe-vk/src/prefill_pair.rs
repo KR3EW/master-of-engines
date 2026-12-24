@@ -6,6 +6,9 @@
 use super::*;
 use crate::kernelgen::DECODE_FUNCTIONS;
 use crate::mathfn;
+/// Other schedules of the packed pair.
+#[path = "prefill_pair_shape.rs"]
+pub mod shape;
 #[path = "prefill_pair_vector.rs"]
 pub mod vector;
 const FAST_SCALES: (u8, u8) = (114, 140);
