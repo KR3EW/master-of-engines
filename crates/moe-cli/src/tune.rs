@@ -87,6 +87,9 @@ struct Work {
     together: Option<(String, Block)>,
     /// Sets of winners that were not.
     not_together: Vec<String>,
+    /// The switches for writing that did not win alone, joined by `+`, measured as one.
+    #[serde(default)]
+    small: Option<(String, Block)>,
 }
 
 impl Progress {
@@ -664,6 +667,7 @@ struct Run<'a> {
     progress: Progress,
     users: u32,
     allow_rounding: bool,
+    quick: bool,
     /// The longest time one switch took.
     longest: Duration,
 }
@@ -793,6 +797,66 @@ impl Run<'_> {
             .collect()
     }
 
+    /// The switches for writing that are too small to win alone, if they win as one. They get a
+    /// single measurement, once every switch for writing has its own: with another try for every
+    /// set of them, chance would win more often.
+    fn small_ones(&mut self, m: &mut Machine) -> Result<Vec<&'static str>, End> {
+        let work = self.progress.users.get(&self.users);
+        let done = |s: &&Switch| {
+            work.is_some_and(|w| w.blocks.contains_key(s.name) || w.left_out.contains_key(s.name))
+        };
+        let writing = chosen(self.users, false);
+        let mut writing = writing.iter().filter(|s| s.part == Part::Writing);
+        if self.quick || self.users > 1 || !writing.all(done) {
+            return Ok(Vec::new());
+        }
+        let verdicts = self.verdicts();
+        let names = rules::small(&self.work().blocks, &verdicts);
+        self.measure_small(m, names)
+    }
+
+    fn measure_small(
+        &mut self,
+        m: &mut Machine,
+        names: Vec<&'static str>,
+    ) -> Result<Vec<&'static str>, End> {
+        let list = names.join("+");
+        let work = self.work();
+        if names.is_empty() || work.not_together.contains(&list) {
+            return Ok(Vec::new());
+        }
+        if work.small.is_none() {
+            // The winners together come after it.
+            if Instant::now() + self.longest * 4 > self.deadline {
+                say("no time left to measure the small gains together; the next call goes on");
+                return Ok(Vec::new());
+            }
+            say(&format!("too small alone, now together: {list}"));
+            let from = Instant::now();
+            // Its own measurement without: the last one had a part in choosing them.
+            let block = self.tried(m, &names, Task::Writing, None)?;
+            self.longest = self.longest.max(from.elapsed());
+            self.work().small = Some((list.clone(), block));
+            self.progress.save(&self.dir, &self.key)?;
+            if let Some((_, verdict)) = self.small_verdict() {
+                say(&format!("{list}: {}", verdict.text()));
+            }
+        }
+        Ok(match self.small_verdict() {
+            Some((of, Verdict::Faster(_))) if of == list => names,
+            _ => Vec::new(),
+        })
+    }
+
+    /// The set that was measured as one, and what came out.
+    fn small_verdict(&self) -> Option<(String, Verdict)> {
+        let work = self.progress.users.get(&self.users)?;
+        let (list, block) = work.small.as_ref()?;
+        let blocks: Vec<&Block> = work.blocks.values().chain([block]).collect();
+        let verdict = rules::judge(&rules::SMALL, block, &blocks, false);
+        Some((list.clone(), verdict))
+    }
+
     /// All winners at once; without the weakest if they are not good together. Only a set that
     /// was measured as a whole is returned.
     fn winners(&mut self, m: &mut Machine) -> Result<(Vec<&'static str>, Option<Block>), End> {
@@ -800,8 +864,15 @@ impl Run<'_> {
         verdicts.extend(self.verdicts());
         let mut names = self.prompts_won_alone();
         names.extend(rules::together(&self.verdicts()));
+        let small = self.small_ones(m)?;
+        names.extend(&small);
+        let of_small = match self.small_verdict() {
+            Some((_, Verdict::Faster(g))) => g,
+            _ => 0.0,
+        };
         let gain = |n: &str| match verdicts.get(n) {
             Some(Verdict::Faster(g)) => *g,
+            _ if small.contains(&n) => of_small,
             _ => 0.0,
         };
         while !names.is_empty() {
@@ -811,7 +882,10 @@ impl Run<'_> {
             if alone.is_some() {
                 return Ok((names, alone));
             }
-            let known = self.work().together.clone().filter(|(l, _)| *l == list);
+            let work = self.work();
+            let known = [&work.together, &work.small];
+            let known = known.into_iter().flatten().find(|(l, _)| *l == list);
+            let known = known.cloned();
             if let Some((_, block)) = known {
                 return Ok((names, Some(block)));
             }
@@ -854,7 +928,12 @@ impl Run<'_> {
                 .iter()
                 .copied()
                 .min_by(|a, b| gain(a).total_cmp(&gain(b)));
-            names.retain(|n| Some(*n) != weakest);
+            // The small ones won as one and go as one.
+            let goes = |n: &&str| {
+                Some(*n) == weakest
+                    || small.contains(n) && weakest.is_some_and(|w| small.contains(&w))
+            };
+            names.retain(|n| !goes(n));
         }
         Ok((names, None))
     }
@@ -875,6 +954,14 @@ impl Run<'_> {
             let gains = blocks.and_then(|b| b.get(&name)).map(rules::table);
             let entry = json!({"verdict": verdict.text(), "gains": gains});
             measured.insert(name, entry);
+        }
+        if let Some((list, verdict)) = self.small_verdict() {
+            let work = self.progress.users.get(&self.users);
+            let gains = work
+                .and_then(|w| w.small.as_ref())
+                .map(|(_, b)| rules::table(b));
+            let entry = json!({"verdict": verdict.text(), "gains": gains});
+            measured.insert(list, entry);
         }
         for (name, why) in rules::LEFT_ALONE.iter().filter(|_| self.users == 1) {
             let entry = json!({"verdict": format!("left alone: {why}"), "gains": null});
@@ -1050,6 +1137,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         progress,
         users: args.users,
         allow_rounding: args.allow_rounding,
+        quick: args.quick,
         longest: Duration::from_secs(60),
     };
     let watch = Watch::start(Path::new("/sys"));
@@ -1218,6 +1306,7 @@ fn rehearse_steps(
         progress: Progress::default(),
         users,
         allow_rounding: false,
+        quick: false,
         longest: Duration::ZERO,
     };
     let two = if users > 1 {
@@ -1256,6 +1345,22 @@ fn rehearse_steps(
         let equal = b.before.answers == b.after.answers && b.first.answers == b.second.answers;
         if !equal || b.before.answers.is_empty() || b.before.values.is_empty() {
             return Err("a measurement is empty or not repeatable".into());
+        }
+    }
+    if users == 1 {
+        // Not every switch for writing is measured: the small ones have to wait.
+        if !run.small_ones(m).map_err(text)?.is_empty() || run.work().small.is_some() {
+            return Err("the small ones were measured before all switches".into());
+        }
+        // One measurement and no other, whatever it says.
+        run.measure_small(m, vec!["join", "moe_up"]).map_err(text)?;
+        let once = run.work().small.clone();
+        let again = run.measure_small(m, vec!["head_scan", "moe_up"]);
+        if once.is_none() || !again.map_err(text)?.is_empty() || run.work().small != once {
+            return Err("the small ones were not measured exactly once".into());
+        }
+        if Progress::open(&run.dir, &run.key) != run.progress {
+            return Err("the small ones are not in the state on disk".into());
         }
     }
     let (names, block) = run.winners(m).map_err(text)?;
@@ -1304,6 +1409,15 @@ mod tests {
             ["join_prompts", "pass_rule", "mtp_context"]
         );
         assert_eq!(names(8, true).len(), 3);
+    }
+
+    #[test]
+    fn a_state_of_an_earlier_version_can_be_read() {
+        let old = r#"{"checks":{},"users":{"1":{"blocks":{},"left_out":{},"trying":null,
+            "together":null,"not_together":["join+moe_up"]}}}"#;
+        let p: Progress = serde_json::from_str(old).unwrap();
+        assert_eq!(p.users[&1].not_together, ["join+moe_up"]);
+        assert!(p.users[&1].small.is_none());
     }
 
     #[test]

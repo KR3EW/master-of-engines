@@ -4,6 +4,7 @@
 
 - `write.fast.wave_load = codes` or `codes-scale`: the dense products of passes of two to four rows ask for the weights of
   several matrix rows at once. The same words when run on a processor; not measured.
+- `moe tune` also measures the switches for writing that are too small to win alone, all of them as one.
 
 ## 0.2.1-rc.1
 

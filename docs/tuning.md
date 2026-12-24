@@ -33,8 +33,12 @@ loads the model again; that takes some minutes and is not part of the limit.
 2. **Each switch**: without, with, with, without. The model is loaded once; only kernels and options change. New
    kernels are proven as at every start of the server, alone twice and then bundled, with the same limit of 0.3 seconds for a
    submission.
-3. **All winners together** against none of them. If they are not good together, the weakest is left out and the rest
-   is measured again.
+3. **The small ones as one**, with one user and without `--quick`: all switches for writing that did not win alone, against
+   none of them. Several gains of half a percent each are too small to be seen, their sum is not. A switch that was worse
+   in both of its measurements stays out. The set wins or loses as a whole, by the rules below, and it gets one
+   measurement of its own, not one per combination.
+4. **All winners together** against none of them. If they are not good together, the weakest is left out and the rest
+   is measured again. The small ones count as one.
 
 A switch is only on if all of this holds:
 
@@ -45,7 +49,9 @@ A switch is only on if all of this holds:
 - Prompts, writing or editing did not get slower.
 
 A small real gain can fail this. That is intended: without the fourth rule, a switch without any effect would win in
-about one of six cases. With it, simulated switches without effect won in at most one of twenty.
+about one of six cases. With it, simulated switches without effect won in at most one of twenty. The same holds for the
+small ones as one. If they win, each of them is on, also one that does nothing by itself: which of them it was, the
+measurement does not say.
 
 `mul_add` and `copy_blocks` are left alone, because they can change tokens.
 
