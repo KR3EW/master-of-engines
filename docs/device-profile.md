@@ -84,6 +84,7 @@ Three more switches with the same output either way; the preset has the second:
   layer. One step less in each of the 28 layers with experts. The bits are the same.
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
+- `write.fast.head_rank` = `free` lets the [screened output matrix](#screening-the-output-matrix) serve `top_k` and `top_p`.
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a
   cached buffer and skips the counters of the kernels.
 
@@ -403,6 +404,12 @@ without it. Rows whose list becomes too long use the full matrix.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
 - **Not used** in a pass where a row asks for `logprobs`, `top_k`, `logit_bias` or `top_p` below
   1: these need every logit.
+
+With `write.fast.head_rank` = `free` (off by default, never run on a device), passes in which at most three rows have a
+`top_k` or a `top_p` use it too. The token is drawn without them first. Then every token whose bound reaches the logit of
+the drawn one is computed exactly, which gives its rank and the weight before it. If it is among the first `top_k` and
+inside the nucleus, it is the token the filters would have led to. If not, or if that cannot be shown, the whole matrix is
+computed as before. The bounds are the same proven ones, so the tokens do not change.
 
 ## Accuracy
 

@@ -144,6 +144,7 @@ fn check(cp: Checkpoint) {
                     x,
                     x_base: 0,
                     screen: None,
+                    rank: false,
                 },
                 &cost,
             )

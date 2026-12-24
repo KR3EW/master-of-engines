@@ -698,6 +698,18 @@ pub fn kernel_sources(vocab: u32, stage: u32, cap: u32) -> Vec<(String, String)>
     glsl::sources(&l, true)
 }
 
+/// As [`kernel_sources`]: the kernels that `top_k` and `top_p` need besides
+/// ([`HeadSpec::rank`]).
+pub fn rank_kernel_sources(vocab: u32, stage: u32, cap: u32) -> Vec<(String, String)> {
+    let l = HeadLayout {
+        vocab,
+        dim: DIM as u32,
+        cap,
+        stage,
+    };
+    glsl::rank_sources(&l, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +782,83 @@ mod tests {
             let u = s.bounds(&b, &xs[3]);
             let left = [0, 1].map(|k| u.iter().filter(|u| u[k] >= top).count());
             assert!(left[1] <= left[0] && left[1] < 4096, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn two_rounds_draw_the_token_of_the_full_row() {
+        use moe_sample::{SamplerParams, sample, steps::sample_two_step};
+        let m = random_matrix(WeightFormat::int_e4m4(6), 4096, DIM as u32, 7);
+        let b = basis();
+        let s = ScreenData::build(&m, &b).unwrap();
+        let row = |t: usize| (0..DIM).map(move |j| (t, j));
+        let (mut proven, mut full) = (0, 0);
+        for i in 0..12usize {
+            // A few tokens lead, by less and less.
+            let mut x = random_vec(DIM, 0.2, 90 + i as u64);
+            for k in 0..3 * (i % 4) {
+                let w: Vec<f32> = row((i * 997 + k * 301) % 4096)
+                    .map(|(t, j)| m.element(t, j) * m.scale(t, j / 32))
+                    .collect();
+                let f = (12.0 - k as f32 * 0.7) / w.iter().map(|v| v * v).sum::<f32>();
+                for (x, w) in x.iter_mut().zip(&w) {
+                    *x += f * w;
+                }
+            }
+            let u = s.bounds(&b, &x);
+            let l: Vec<f32> = (0..4096).map(|t| head_logit(&m, t, &x)).collect();
+            // To the next number above, as the bound is one from above.
+            let up = |k: usize| u.iter().map(|u| (u[k] as f32).next_up()).collect();
+            let (first, second): (Vec<f32>, Vec<f32>) = (up(0), up(1));
+            for (top_k, top_p) in [
+                (0, 1.0),
+                (1, 1.0),
+                (20, 1.0),
+                (0, 0.95),
+                (0, 0.5),
+                (40, 0.9),
+            ] {
+                for seed in 0..6 {
+                    let p = SamplerParams {
+                        temperature: 1.0,
+                        top_k,
+                        top_p,
+                        min_p: [0.0, 0.005][seed as usize % 2],
+                        logit_bias: Vec::new(),
+                    };
+                    let got = sample_two_step(
+                        &first,
+                        BLOCK as usize,
+                        |t, o| o.extend(t.iter().map(|t| second[*t as usize])),
+                        |t, o| o.extend(t.iter().map(|t| l[*t as usize])),
+                        &p,
+                        seed,
+                        i as u64,
+                    )
+                    .unwrap();
+                    assert_eq!(got.choice, sample(&l, &p, seed, i as u64).unwrap(), "{p:?}");
+                    if top_k != 0 || top_p < 1.0 {
+                        proven += u32::from(!got.full);
+                        full += u32::from(got.full);
+                    }
+                }
+            }
+        }
+        assert!(proven > 60 && full > 10, "{proven} {full}");
+    }
+
+    #[test]
+    fn the_second_round_leaves_the_first_as_it_is() {
+        for stage in [1, 2, 3, 4, 8] {
+            let screen = kernel_sources(262_144, stage, 4096);
+            let more = rank_kernel_sources(262_144, stage, 4096);
+            assert_eq!((screen.len(), more.len()), (7, 3));
+            for (id, glsl) in &more {
+                assert!(screen.iter().all(|(other, _)| other != id));
+                if let Some(mut kernels) = crate::kernels::for_test("second round of the head") {
+                    kernels.compiler.spirv(glsl).unwrap();
+                }
+            }
         }
     }
 

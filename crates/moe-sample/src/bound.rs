@@ -252,7 +252,7 @@ impl Bounds<'_> {
     }
 
     /// Bounds on the effective (biased) logits, one per token.
-    fn effective(&self, params: &SamplerParams) -> Result<Cow<'_, [f32]>> {
+    pub(crate) fn effective(&self, params: &SamplerParams) -> Result<Cow<'_, [f32]>> {
         self.check()?;
         let vocab = self.vocab();
         let mut owned: Vec<f32> = match *self {
@@ -424,7 +424,7 @@ fn max_upper(hi: &[f32]) -> f32 {
     }
 }
 
-fn floors_from(
+pub(crate) fn floors_from(
     items: impl Iterator<Item = (u32, f32)> + Clone,
     max_upper: f32,
     plan: &Plan,
@@ -518,7 +518,7 @@ pub fn max_candidates(
 }
 
 /// Tokens with `u >= floor`; NaN bounds are kept, banned tokens dropped.
-fn at_least(hi: &[f32], floor: f32) -> Vec<u32> {
+pub(crate) fn at_least(hi: &[f32], floor: f32) -> Vec<u32> {
     let mut out = Vec::new();
     if has_nan(hi) {
         out.extend(
@@ -542,7 +542,7 @@ fn at_least(hi: &[f32], floor: f32) -> Vec<u32> {
     out
 }
 
-fn preselect_eff(hi: &[f32], floors: &Floors, plan: &Plan) -> Preselection {
+pub(crate) fn preselect_eff(hi: &[f32], floors: &Floors, plan: &Plan) -> Preselection {
     if plan.greedy {
         return Preselection::Candidates(at_least(hi, floors.max_logit));
     }

@@ -182,6 +182,7 @@ fn run(a: &[String]) -> Res<()> {
                 x,
                 x_base: 0,
                 screen: Some(sb),
+                rank: false,
             },
             &cost,
         )?;

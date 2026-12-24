@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `write.fast.head_rank` = `free` in a profile, off by default: `top_k` and `top_p` draw from the screened output matrix,
+  by the same proven bounds ([docs/device-profile.md](docs/device-profile.md#screening-the-output-matrix)).
+  It has not run on a device. The kernel list grows from 1323 to 1338 modules.
+
 ## 0.2.1-rc.1
 
 A preview for people who want to measure. **Nothing in this section has run on the device yet, so it says nothing about

@@ -357,6 +357,112 @@ void main() {
 }
 "#;
 
+/// Unit = one row, after the check: gets the second round ready for a row with `top_k` or `top_p`
+/// (flag 16), which was drawn without them. The logit of its token becomes the floor of the
+/// round, and no score does. Nothing passes the floor of a row without them, or without a draw.
+const RANK_READY: &str = r#"
+layout(std430, set = 0, binding = 2) buffer B2 { uint q[]; } Q;
+void main() {
+    uint l = gl_LocalInvocationID.x, r = FIRST + gl_WorkGroupID.y, o = RES + r * 8u;
+    uint n = min(FL.f[o + 2u], CAP), tok = FL.f[o];
+    float own = NEG_INF;
+    for (uint j = l; j < n; j += 64u) {
+        if (FL.f[CL + r * CAP + j] == tok) own = uintBitsToFloat(FL.f[EX + r * CAP + j]);
+    }
+    own = subgroupMax(own);
+    bool on = (TAB.t[RP + r * 32u] & 16u) != 0u && FL.f[o + 1u] == 0u && own > -3.0e38;
+    if (l == 0u) {
+        uint a = AUX + r * 32u;
+        Q.q[a] = on ? floatBitsToUint(own) : 0x7f800000u;
+        Q.q[a + 1u] = 0x7f800000u;
+        Q.q[a + 5u] = 0u;
+        FL.f[CNT + r * 2u] = 0u;
+        atomicMax(Q.q[ARGS + 5u], r + 1u);
+        atomicMax(Q.q[ARGS + 6u], 1u);
+    }
+}
+"#;
+
+/// Unit = one row, one workgroup per 4096 tokens: every token whose bound of the first step
+/// reaches the logit of the drawn one. The second step and the exact kernel follow as before.
+const RANK_LIST: &str = r#"
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float u[]; } U;
+layout(std430, set = 0, binding = 2) buffer B2 { uint q[]; } Q;
+layout(std430, set = 0, binding = 5) writeonly buffer B5 { uint l[]; } L;
+void main() {
+    uint l = gl_LocalInvocationID.x, g = gl_WorkGroupID.x, r = FIRST + gl_WorkGroupID.y;
+    uint a = AUX + r * 32u;
+    float own = uintBitsToFloat(Q.q[a]);
+    if (!(own < 3.0e38)) return;
+    for (uint i = 0u; i < 64u; i++) {
+        uint t = g * 4096u + l * 64u + i;
+        float up = U.u[r * VOCAB + t];
+        uint c = up >= own ? 1u : 0u;
+        uint sum = subgroupAdd(c);
+        if (sum == 0u) continue;
+        uint base = 0u;
+        if (l == 0u) {
+            base = atomicAdd(Q.q[a + 5u], sum);
+            atomicMax(Q.q[ARGS + 4u], (base + sum + 63u) / 64u);
+        }
+        base = subgroupBroadcastFirst(base) + subgroupExclusiveAdd(c);
+        if (c != 0u && base < VOCAB) {
+            L.l[(r * VOCAB + base) * 2u] = t;
+            L.l[(r * VOCAB + base) * 2u + 1u] = floatBitsToUint(up);
+        }
+    }
+}
+"#;
+
+/// Unit = one row: the draw without `top_k` and `top_p` stands if its token is among the first `k`
+/// and inside the nucleus, by the rules of `moe_sample::steps::free_draw_stands`. The list holds
+/// every token from its logit up, so its rank and the weight before it are complete, and the
+/// weight of the whole row is at least that of the list. Any other row goes to the full method.
+///
+/// `MARGIN` covers what binary32 loses, without chance: a sum of at most 4096 terms in 64 lanes
+/// passes 70 additions (`4.2e-6`), an exponent off by three roundings of a value of at most 88
+/// changes its weight by `1.6e-5`, what lies below that weighs less than `4096 e^-87` together, and
+/// the exponential itself is good to `1e-6`; both sides of the comparison have it.
+const RANK_PLACE: &str = r#"
+layout(std430, set = 0, binding = 2) readonly buffer B2 { uint q[]; } Q;
+void main() {
+    uint l = gl_LocalInvocationID.x, r = FIRST + gl_WorkGroupID.y;
+    uint rp = RP + r * 32u, o = RES + r * 8u;
+    if ((TAB.t[rp] & 16u) == 0u || FL.f[o + 1u] != 0u) return;
+    row_rules(r);
+    uint total = FL.f[CNT + r * 2u], n = min(total, CAP), tok = FL.f[o];
+    float own = uintBitsToFloat(Q.q[AUX + r * 32u]), top = uintBitsToFloat(FL.f[o + 7u]);
+    uint found = 0u, rank = 0u, above = 0u;
+    float before = 0.0, known = 0.0, high = 0.0;
+    for (uint j = l; j < n; j += 64u) {
+        float e = uintBitsToFloat(FL.f[EX + r * CAP + j]);
+        uint t = FL.f[CL + r * CAP + j];
+        if (!(e > -3.0e38)) continue;
+        PREC float z = (e - top) * inv_t;
+        float m = det_exp(z);
+        known += m;
+        if (t == tok) found = 1u;
+        if (e >= own) { above++; high += m; }
+        if (e > own || (e == own && t < tok)) { rank++; before += m; }
+    }
+    found = subgroupAdd(found);
+    rank = subgroupAdd(rank);
+    above = subgroupAdd(above);
+    before = subgroupAdd(before);
+    known = subgroupAdd(known);
+    high = subgroupAdd(high);
+    uint k = TAB.t[rp + 1u];
+    float p = uintBitsToFloat(TAB.t[rp + 12u]);
+    PREC float last = (own - top) * inv_t;
+    float kept = k == NONE ? known : above <= k ? high : before + det_exp(last);
+    bool inside = p >= 1.0 || before * (1.0 + MARGIN) < p * kept * (1.0 - MARGIN);
+    if (l == 0u && !(total <= CAP && found == 1u && rank < k && inside)) {
+        FL.f[o] = NONE;
+        FL.f[o + 1u] = 1u;
+    }
+}
+"#;
+
 /// Local count sources of the screened stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sources {
@@ -366,6 +472,8 @@ pub(crate) struct Sources {
     pub first: usize,
     /// Live rows.
     pub rows: usize,
+    /// Live rows of a pass in which one has `top_k` or `top_p`, if the second round is there.
+    pub ranked: Option<usize>,
 }
 
 /// Buffers of one head: hidden rows (with base word), scan buffer, tables, partial sums, state,
@@ -427,7 +535,25 @@ pub(crate) fn sources(l: &HeadLayout, strict: bool) -> Vec<(String, String)> {
     .collect()
 }
 
-/// The stages of the screened method. `listed` are the stages that compute the exact logits of
+/// Kernels of the second round, for rows with `top_k` or `top_p`.
+pub(crate) fn rank_sources(l: &HeadLayout, strict: bool) -> Vec<(String, String)> {
+    [
+        ("rank-ready", RANK_READY),
+        ("rank-list", RANK_LIST),
+        ("rank-place", RANK_PLACE),
+    ]
+    .into_iter()
+    .map(|(n, b)| {
+        let (id, s) = source(l, strict, n, true, b);
+        (
+            id,
+            s.replacen("#define S4", "#define MARGIN 1e-4\n#define S4", 1),
+        )
+    })
+    .collect()
+}
+
+/// The stages of the screened method, with `rank` those of the second round too. `listed` are the stages that compute the exact logits of
 /// the candidate list, `resolve` the draw; both keep their own count source for the full method
 /// and get the one of the screened method here.
 #[allow(clippy::too_many_arguments)]
@@ -440,6 +566,7 @@ pub(crate) fn stages(
     own: &Own,
     listed: &[Stage],
     resolve: Stage,
+    rank: bool,
     cost: &CostModel,
     sources_used: &mut u32,
 ) -> Result<(Vec<Stage>, Sources)> {
@@ -453,10 +580,15 @@ pub(crate) fn stages(
         one: at,
         first: at + 1,
         rows: at + 2,
+        ranked: rank.then_some(at + 3),
     };
-    *sources_used += 3;
+    *sources_used += 3 + u32::from(rank);
     let mut pipes = Vec::new();
-    for (id, glsl) in sources(l, strict) {
+    let mut all = sources(l, strict);
+    if rank {
+        all.extend(rank_sources(l, strict));
+    }
+    for (id, glsl) in all {
         let spirv = kernels.compiler.spirv(&glsl)?;
         pipes.push(gpu.pipeline_with_subgroup_size(&id, &spirv, 64)?);
     }
@@ -483,7 +615,7 @@ pub(crate) fn stages(
         Stage::Fill {
             buffer: own.state,
             offset: u64::from(ARGS) * 4,
-            bytes: 16,
+            bytes: if rank { 32 } else { 16 },
             value: 0,
         },
         Stage::Work(work(
@@ -523,17 +655,17 @@ pub(crate) fn stages(
             src.rows,
         )),
     ];
-    let relist = |out: &mut Vec<Stage>| {
+    let relist = |out: &mut Vec<Stage>, source: usize| {
         for (i, s) in listed.iter().enumerate() {
             let mut s = s.clone();
             if let Stage::Work(k) = &mut s {
-                k.count_source = src.rows;
+                k.count_source = source;
                 k.barrier_before = i == 0;
             }
             out.push(s);
         }
     };
-    relist(&mut out);
+    relist(&mut out, src.rows);
     out.push(Stage::Work(work(
         4,
         "head-screen filter",
@@ -556,7 +688,7 @@ pub(crate) fn stages(
         args: own.state,
         args_offset: u64::from(ARGS) * 4,
     });
-    relist(&mut out);
+    relist(&mut out, src.rows);
     let mut last = resolve;
     if let Stage::Work(k) = &mut last {
         k.count_source = src.rows;
@@ -570,6 +702,50 @@ pub(crate) fn stages(
         rows,
         1 << 14,
         src.rows,
+    )));
+    let Some(ranked) = src.ranked else {
+        return Ok((out, src));
+    };
+    out.push(Stage::Work(work(
+        7,
+        "head-screen rank ready",
+        [own.state, own.state, own.tab, own.fl, own.fl],
+        1,
+        rows,
+        1 << 14,
+        ranked,
+    )));
+    out.push(Stage::Work(work(
+        8,
+        "head-screen rank list",
+        [own.bounds, own.state, own.tab, own.fl, own.list],
+        l.vocab / 4096,
+        rows,
+        v * 4,
+        ranked,
+    )));
+    out.push(Stage::Indirect {
+        work: work(
+            5,
+            "head-screen rank second",
+            [w.refine, own.state, own.tab, own.fl, own.list],
+            1,
+            1,
+            v / 8 * REF as u64,
+            ranked,
+        ),
+        args: own.state,
+        args_offset: u64::from(ARGS + 4) * 4,
+    });
+    relist(&mut out, ranked);
+    out.push(Stage::Work(work(
+        9,
+        "head-screen rank place",
+        [own.state, own.state, own.tab, own.fl, own.fl],
+        1,
+        rows,
+        1 << 14,
+        ranked,
     )));
     Ok((out, src))
 }

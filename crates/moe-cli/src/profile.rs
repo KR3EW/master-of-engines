@@ -72,6 +72,7 @@ pub const GROWN: [u32; 4] = [131_072, 262_144, 524_288, 1_048_576];
 pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("eight_rows", &["quad4", "quad8"]),
     ("head_scan", &["copy"]),
+    ("head_rank", &["free"]),
     ("attn_uniform", &["cast"]),
     ("attn_fetch", &["together"]),
     ("mtp_context", &["rows"]),
@@ -202,6 +203,15 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let name = format!("{SCREENED}-{}{}", u8::from(scan), u8::from(fused));
         add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     }
+    // `top_k` and `top_p` from the screened head: kernels of its own beside all of these.
+    let mut v = preset.clone();
+    v["write"]["fast"]["head_rank"] = "free".into();
+    add(
+        format!("{SCREENED}-rank"),
+        &v,
+        &CONTEXTS[3..4],
+        &CHUNKS[..1],
+    )?;
     // Switches that shape the same kernels, in every combination: a user may choose any of
     // them. First the dense and the expert products of the prompt path. The two groups have no
     // kernel in common, so one setting serves both.

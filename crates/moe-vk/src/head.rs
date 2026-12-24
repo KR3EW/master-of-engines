@@ -1147,7 +1147,13 @@ pub struct HeadSpec {
     pub x_base: u32,
     /// The rotated copy, if the screened method is wanted.
     pub screen: Option<screen::ScreenBuffers>,
+    /// The screened method draws with `top_k` and `top_p` too ([`RANKED_ROWS`]).
+    pub rank: bool,
 }
+
+/// Rows with `top_k` or `top_p` a screened pass takes. Each reads more, and one without a proof
+/// makes the pass read the whole matrix after all; from four on that costs more than it saves.
+pub const RANKED_ROWS: usize = 3;
 
 /// A recorded head stage.
 #[derive(Debug)]
@@ -1431,7 +1437,9 @@ impl Head {
                 None => None,
                 Some(w) => {
                     let y = mk(gpu, rows * 4 * u64::from(layout.dim), false)?;
-                    let state = mk(gpu, screen::STATE_WORDS, false)?;
+                    // The second round has a grid of its own.
+                    let grids = if spec.rank { 4 } else { 0 };
+                    let state = mk(gpu, screen::STATE_WORDS + grids, false)?;
                     let bounds = mk(gpu, rows * v, false)?;
                     let left = mk(gpu, rows * v * 2, false)?;
                     let own = screen::Own {
@@ -1454,6 +1462,7 @@ impl Head {
                         &own,
                         &listed,
                         resolve(1, 1, 0),
+                        spec.rank,
                         cost,
                         &mut sources,
                     )?;
@@ -1573,6 +1582,10 @@ impl Head {
                     return Err(Error::Range("head: one draw per live row".into()));
                 }
                 let l = self.layout;
+                if !logits && let Some((words, counts)) = self.screened_draw(specs) {
+                    gpu.write_u32(self.tab, u64::from(l.rp()), &words)?;
+                    return Ok(counts);
+                }
                 let mut words = vec![0u32; (live * RP_WORDS) as usize];
                 let mut any_topk = false;
                 for (r, s) in specs.iter().enumerate() {
@@ -1581,9 +1594,6 @@ impl Head {
                     any_topk |= w[0] & 2 != 0;
                 }
                 gpu.write_u32(self.tab, u64::from(l.rp()), &words)?;
-                if !logits && let Some(c) = self.screen_counts(live, &words) {
-                    return Ok(c);
-                }
                 Ok(self.counts(live, any_topk, false))
             }
             None if logits => {
@@ -1594,19 +1604,51 @@ impl Head {
         }
     }
 
-    /// Live units of the screened method, if there is one and it serves every row: greedy, or
-    /// a temperature with or without `min_p` (`words` are the parameters of the rows).
-    fn screen_counts(&self, live: u32, words: &[u32]) -> Option<Vec<u32>> {
+    /// Row parameters and live units of the screened method, if there is one and it serves every
+    /// row: greedy, or a temperature with or without `min_p`; with [`HeadSpec::rank`] also up to
+    /// [`RANKED_ROWS`] rows with `top_k` or `top_p`.
+    fn screened_draw(&self, specs: &[SampleSpec]) -> Option<(Vec<u32>, Vec<u32>)> {
         let s = self.screened.as_ref()?;
-        let rows = words.chunks(RP_WORDS as usize);
-        if rows.into_iter().any(|w| w[0] & 10 != 0) {
+        let vocab = self.layout.vocab;
+        let mut words = vec![0u32; specs.len() * RP_WORDS as usize];
+        let mut ranked = 0;
+        for (spec, w) in specs.iter().zip(words.chunks_mut(RP_WORDS as usize)) {
+            if s.sources.ranked.is_none() {
+                if !self.params(spec, vocab, w) || w[0] & 2 != 0 {
+                    return None;
+                }
+                continue;
+            }
+            // Drawn without `top_k` and `top_p`; flag 16 asks for the proof, with `k` in word 1
+            // (all ones: off) and the nucleus in word 12.
+            let free = SampleSpec {
+                top_k: 0,
+                top_p: 1.0,
+                ..*spec
+            };
+            // Not a number is refused too.
+            if !(spec.top_p > 0.0 && spec.top_p <= 1.0) || !self.params(&free, vocab, w) {
+                return None;
+            }
+            let k = spec.top_k != 0 && spec.top_k < vocab;
+            if spec.temperature != 0.0 && (k || spec.top_p < 1.0) {
+                ranked += 1;
+                w[0] |= 16;
+                w[1] = if k { spec.top_k } else { u32::MAX };
+                w[12] = spec.top_p.to_bits();
+            }
+        }
+        if ranked > RANKED_ROWS {
             return None;
         }
         let mut c = vec![0u32; self.sources];
         c[s.sources.one] = 1;
-        c[s.sources.first] = self.layout.vocab / screen::FIRST_UNIT;
-        c[s.sources.rows] = live;
-        Some(c)
+        c[s.sources.first] = vocab / screen::FIRST_UNIT;
+        c[s.sources.rows] = specs.len() as u32;
+        if ranked > 0 {
+            c[s.sources.ranked?] = specs.len() as u32;
+        }
+        Some((words, c))
     }
 
     /// Bytes the first step of the screened method reads per pass (the later steps depend on
@@ -1617,11 +1659,7 @@ impl Head {
 
     /// Whether a pass with these draws runs the screened method.
     pub fn screens(&self, specs: &[SampleSpec]) -> bool {
-        self.screened.is_some()
-            && specs.iter().all(|s| {
-                let mut w = [0u32; RP_WORDS as usize];
-                self.params(s, self.layout.vocab, &mut w) && w[0] & 10 == 0
-            })
+        self.screened_draw(specs).is_some()
     }
 
     /// The draws of the last pass of [`Head::pass_stages`].
@@ -1999,9 +2037,10 @@ impl Head {
                 res
             }
             HeadMethod::Screened => {
-                let counts = self.screen_counts(live, &words);
-                let mut res = match (&self.screened, counts) {
-                    (Some(s), Some(c)) => {
+                let draw = self.screened_draw(specs);
+                let mut res = match (&self.screened, draw) {
+                    (Some(s), Some((own, c))) => {
+                        gpu.write_u32(self.tab, u64::from(l.rp()), &own)?;
                         let stats = s.program.run(gpu, &c, live, mode)?;
                         add(&mut pass, stats);
                         self.read_results(gpu, live, HeadMethod::Screened)?
@@ -2013,6 +2052,8 @@ impl Head {
                     .iter()
                     .any(|c| c.method == HeadMethod::Screened && c.fallback.is_some())
                 {
+                    // The screened method has its own parameters for `top_k` and `top_p`.
+                    gpu.write_u32(self.tab, u64::from(l.rp()), &words)?;
                     let again = full(self, gpu, &mut pass)?;
                     for (a, b) in res.iter_mut().zip(again) {
                         if a.fallback.is_some() {
