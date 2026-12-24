@@ -700,6 +700,12 @@ pub fn pipeline(
     glsl: &str,
     subgroup: u32,
 ) -> Result<PipelineId> {
+    // The same kernel with even row distances is another one, and pipelines are kept by name.
+    let even = kernels.compiler.matrix_source(glsl)?;
+    let id = &*match &even {
+        Some(_) => format!("{id}{}", crate::even_rows::MARK),
+        None => id.to_owned(),
+    };
     if !compile_only()
         && let Some(p) = gpu.known_pipeline(id)
     {

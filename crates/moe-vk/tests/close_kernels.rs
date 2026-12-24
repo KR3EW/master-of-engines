@@ -6,19 +6,16 @@
 
 mod common;
 
-use moe_vk::kernel_choice::StageKernels;
 use moe_vk::kernelgen::{RowPlan, WeightFormat};
 use moe_vk::mathfn::same_bits;
 use moe_vk::synth::{random_matrix, random_vec};
-use moe_vk::trunk_ref::forward_ref;
-use moe_vk::trunk_run::{Trunk, TrunkOptions};
-use moe_vk::trunk_selftest::{SynthTrunk, synthetic_model, synthetic_streams};
+use moe_vk::trunk_selftest::{SynthTrunk, synthetic_model};
 use moe_vk::trunkgen::{Epilogue, ProdKey, RT_WORDS, TrunkKey};
 use moe_vk::variant::dense::DenseVariant;
 use moe_vk::variant::rig::{Dispatch, KernelSrc, Pipelines, Step, submit};
 use moe_vk::variant3::joined_input::{self, Bits, STRIPS};
 use moe_vk::variant3::mixer_input::{self, Tile};
-use moe_vk::{BufferId, CostModel, Gpu, Kernels, RunMode, gdp::PassRow};
+use moe_vk::{BufferId, Gpu, Kernels};
 
 #[test]
 fn waves_of_fp8_match_the_twin() {
@@ -36,44 +33,16 @@ fn waves_of_fp8_match_the_twin() {
         ..SynthTrunk::small()
     })
     .unwrap();
-    for (name, wave) in DenseVariant::waves() {
-        let forms = [("fp8-e8m0/*".to_owned(), wave)];
+    for wave in DenseVariant::waves() {
         for stage in [2u32, 3, 4, 8] {
-            let mut trunk = Trunk::build_tuned(
-                &mut gpu,
-                &mut kernels,
-                &model,
-                &TrunkOptions::new(stage),
-                &CostModel::default(),
-                StageKernels::STANDARD,
-                &forms,
-            )
-            .unwrap();
-            trunk.open(&mut gpu, 7).unwrap();
-            let mut xs = Vec::new();
-            let mut rows = Vec::new();
-            for n in 0..stage {
-                let x = synthetic_streams(&model, 300 + u64::from(n));
-                trunk.write_streams(&mut gpu, n, &x).unwrap();
-                xs.push(x);
-                rows.push(PassRow {
-                    conversation: 7,
-                    parent: n.checked_sub(1),
-                });
-            }
-            trunk.forward(&mut gpu, &rows, RunMode::Measured).unwrap();
-            for (n, mut x) in xs.into_iter().enumerate() {
-                let hidden = forward_ref(&model, &mut x, &mut model.zero_state())[0]
-                    .hidden
-                    .clone();
-                let got = trunk.read_hidden(&gpu, n as u32, hidden.len()).unwrap();
-                same(&format!("{name} r{stage} row {n}: inner"), &got, &hidden);
-                let got = trunk.read_streams(&gpu, n as u32).unwrap();
-                same(&format!("{name} r{stage} row {n}: streams"), &got, &x);
-            }
-            trunk.free(&mut gpu);
+            let wrong =
+                moe_vk::selfcheck::wave_matches(&mut gpu, &mut kernels, &model, &wave, stage);
+            assert_eq!(wrong.unwrap(), None);
         }
     }
+    // What `moe tune` runs.
+    let wrong = moe_vk::selfcheck::waves_of_fp8(&mut gpu, &mut kernels).unwrap();
+    assert_eq!(wrong, None);
 }
 
 fn same(what: &str, got: &[f32], want: &[f32]) {

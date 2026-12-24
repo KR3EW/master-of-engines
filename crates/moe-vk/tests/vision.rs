@@ -16,7 +16,6 @@ use moe_twin::mathfn::same_bits;
 use moe_twin::pvariant::fp16;
 use moe_twin::vision as twin;
 use moe_vk::device::{PC_WORDS, PipelineId, RunMode};
-use moe_vk::prefill::f16;
 use moe_vk::seq::{Program, Stage, Work};
 use moe_vk::vision::kern::{Operands, VisionKey, queries};
 use moe_vk::vision::{Extra, Form, VisionEncoder, VisionOptions, planned};
@@ -838,75 +837,8 @@ fn the_matrix_instruction_multiplies_known_numbers() {
         Ok(lanes) => lanes,
         Err(e) => return eprintln!("SKIP {test}: {e}"),
     };
-    let glsl = r#"#version 450
-#extension GL_KHR_cooperative_matrix : require
-#extension GL_KHR_memory_scope_semantics : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_KHR_shader_subgroup_basic : require
-layout(local_size_x = 64) in;
-layout(push_constant) uniform Params { uint p[16]; } pc;
-layout(std430, set = 0, binding = 1) readonly buffer B1 { f16vec4 h[]; } A;
-layout(std430, set = 0, binding = 2) readonly buffer B2 { f16vec4 h[]; } B;
-layout(std430, set = 0, binding = 4) buffer B4 { float f[]; } OUT;
-#define CM(t, u) coopmat<t, gl_ScopeSubgroup, 16, 16, u>
-shared float sums[2 * 272];
-void main() {
-    if (gl_SubgroupID == 0u) {
-        CM(float16_t, gl_MatrixUseA) a;
-        CM(float16_t, gl_MatrixUseB) b;
-        coopMatLoad(a, A.h, 1u, 6u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b, B.h, 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
-        CM(float, gl_MatrixUseAccumulator) c = coopMatMulAdd(a, b, CM(float, gl_MatrixUseAccumulator)(0.5));
-        coopMatStore(c, sums, 0u, 17u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b, B.h, 2u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
-        c = coopMatMulAdd(a, b, CM(float, gl_MatrixUseAccumulator)(0.0));
-        coopMatStore(c, sums, 272u, 17u, gl_CooperativeMatrixLayoutRowMajor);
-    }
-    barrier();
-    for (uint i = gl_LocalInvocationID.x; i < 544u; i += 64u) OUT.f[i] = sums[i];
-}
-"#;
-    // Row `r` of a buffer begins at value `first + r * stride`.
-    let number =
-        |seed: usize, r: usize, c: usize| ((r * (seed + 2) + c * 5 + seed) % 23) as f32 - 11.0;
-    let buffer = |seed: usize, first: usize, stride: usize| {
-        // What lies between the rows would show.
-        let mut v = vec![1000.0f32; first + 16 * stride];
-        for r in 0..16 {
-            for c in 0..16 {
-                v[first + r * stride + c] = number(seed, r, c);
-            }
-        }
-        packed(&v)
-    };
-    let (a, b) = (buffer(1, 4, 24), buffer(6, 8, 20));
-    let mut want = vec![0f32; 544];
-    for r in 0..16 {
-        for c in 0..16 {
-            let dot = |turned: bool| -> f32 {
-                let b = |k| {
-                    if turned {
-                        number(6, c, k)
-                    } else {
-                        number(6, k, c)
-                    }
-                };
-                (0..16).map(|k| number(1, r, k) * b(k)).sum()
-            };
-            want[r * 17 + c] = 0.5 + dot(false);
-            want[272 + r * 17 + c] = dot(true);
-        }
-    }
-    let id = format!("known-numbers-w{lanes}");
-    let pipeline = f16::pipeline(&mut gpu, &mut kernels, &id, glsl, lanes).unwrap();
-    let inputs: [&[u32]; 5] = [&a, &b, &[0], &vec![0; 544], &[0]];
-    let [got, _] = run_pipeline(&mut gpu, &id, pipeline, inputs, &[], 1, 1);
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        // Column 17 of the sums is not written.
-        if i % 17 < 16 {
-            assert_eq!(f32::from_bits(*g), *w, "{lanes} lanes, value {i}");
-        }
-    }
+    let wrong = moe_vk::selfcheck::matrix_instruction(&mut gpu, &mut kernels, lanes).unwrap();
+    assert_eq!(wrong, None);
     println!("the matrix instruction is right with {lanes} lanes");
 }
 

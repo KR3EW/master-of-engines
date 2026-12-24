@@ -92,6 +92,8 @@ pub use later_proof::LaterProof;
 mod prefill_glue;
 #[path = "backend_joint.rs"]
 mod prefill_joint;
+#[path = "backend_switch.rs"]
+mod switch;
 pub use prefill_glue::{BackendHook, PrefillDone};
 
 /// Most tokens of a draft short list (the capacity of the MTP head's list).
@@ -1606,23 +1608,7 @@ impl VkBackend {
     /// The sources of all kernels a walk asked for and the keys their pipelines
     /// have, if the backend was opened with [`VkOptions::record_sources`].
     pub fn recorded_kernels(&self) -> Vec<(crate::compile::KernelSource, Vec<String>)> {
-        let mut out: Vec<_> = self
-            .kernels
-            .compiler
-            .recorded_sources()
-            .into_iter()
-            .map(|s| (s, Vec::new()))
-            .collect();
-        for (number, key) in self.gpu.cache_walk().iter().flat_map(|w| &w.pipelines) {
-            if let Some((_, keys)) = (*number as usize)
-                .checked_sub(1)
-                .and_then(|i| out.get_mut(i))
-                && !keys.contains(key)
-            {
-                keys.push(key.clone());
-            }
-        }
-        out
+        self.kernels.recorded(&self.gpu)
     }
 
     /// What the backend computes with, for reports: the tuning (source,

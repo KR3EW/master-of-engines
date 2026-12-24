@@ -909,7 +909,8 @@ pub struct CacheWalk {
     pub skipped_submissions: u64,
     /// Keys of the kernels this device could not create.
     pub not_created: Vec<String>,
-    /// Number (word 2 of the SPIR-V) and key of every pipeline: connects the
+    /// Number (word 2 of the SPIR-V) and key of every pipeline, in the order they were made (the
+    /// number of a pipeline is its place): connects the
     /// keys to the sources of [`crate::compile::Compiler::record_sources`].
     pub(crate) pipelines: Vec<(u32, String)>,
     /// Round of the warm-up, and the rounds each pipeline was used in, as bits.
@@ -2345,6 +2346,13 @@ impl Gpu {
     pub fn note_walk_round(&mut self, round: u8) {
         if let Some(walk) = &mut self.cache_walk {
             walk.round = round;
+        }
+    }
+
+    /// Forgets the rounds of a walk, for the next proof in it.
+    pub fn forget_walk_rounds(&mut self) {
+        if let Some(walk) = &mut self.cache_walk {
+            walk.rounds.clear();
         }
     }
 

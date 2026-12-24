@@ -53,6 +53,22 @@ impl Kernels {
         }
     }
 
+    /// In a walk that writes down sources: every one, with the keys of its pipelines.
+    pub fn recorded(&self, gpu: &Gpu) -> Vec<(crate::compile::KernelSource, Vec<String>)> {
+        let sources = self.compiler.recorded_sources().into_iter();
+        let mut out: Vec<_> = sources.map(|s| (s, Vec::new())).collect();
+        for (number, key) in gpu.cache_walk().iter().flat_map(|w| &w.pipelines) {
+            if let Some((_, keys)) = (*number as usize)
+                .checked_sub(1)
+                .and_then(|i| out.get_mut(i))
+                && !keys.contains(key)
+            {
+                keys.push(key.clone());
+            }
+        }
+        out
+    }
+
     /// Returns the pipeline of `key`, building it on first use.
     pub fn pipeline(&mut self, gpu: &mut Gpu, key: &KernelKey) -> Result<PipelineId> {
         if let Some(id) = self.ids.get(key) {
@@ -75,7 +91,14 @@ impl Kernels {
         parts: std::fmt::Arguments<'_>,
         make: impl FnOnce(&mut Gpu, &mut Kernels) -> Result<PipelineId>,
     ) -> Result<PipelineId> {
-        let parts = parts.to_string();
+        // Changes the sources of kernels with matrix instructions, and can change while the
+        // backend is open.
+        let even = if self.compiler.even_rows() {
+            "even "
+        } else {
+            ""
+        };
+        let parts = format!("{even}{parts}");
         if let Some(id) = self.made.get(&parts) {
             return Ok(*id);
         }

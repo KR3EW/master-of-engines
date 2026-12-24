@@ -16,6 +16,9 @@
 
 use crate::error::{Error, Result};
 
+/// At the end of the name of a kernel whose source this changed.
+pub const MARK: &str = "/even";
+
 /// Row distances counted in vectors of four FP16 values (8 bytes): an even number is a multiple of
 /// 16 bytes.
 const VECTORS: [&str; 2] = ["KP4", "MP4"];

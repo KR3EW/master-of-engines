@@ -21,6 +21,7 @@
 //!   measurements, synthetic data.
 //! * [`pictures`]: vectors of pictures on the way into the text model.
 //! * [`vision`]: the image encoder.
+//! * [`selfcheck`]: what only the device of the profile can run, for `moe tune`.
 //! * [`counters`]: weight bytes, dispatches, submissions and durations.
 //!
 //! Building needs neither a Vulkan device nor a shader compiler. At run
@@ -70,6 +71,7 @@ pub mod prefill;
 pub mod pvariant;
 pub mod requires;
 mod router_free;
+pub mod selfcheck;
 pub mod selftest;
 pub mod seq;
 pub mod spare;

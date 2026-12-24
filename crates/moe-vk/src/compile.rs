@@ -250,10 +250,15 @@ impl Compiler {
         self.fuse = on;
         Ok(())
     }
-    /// Switches [`crate::even_rows`] on or off. No output bit depends on it, but pipelines are kept
-    /// by name: it is chosen when the model is opened.
+    /// Switches [`crate::even_rows`] on or off. No output bit depends on it. Pipelines are kept by
+    /// name, so [`crate::prefill::f16::pipeline`] gives the changed ones a name of their own.
     pub fn set_even_rows(&mut self, on: bool) {
         self.even_rows = on;
+    }
+
+    /// Whether [`crate::even_rows`] is on.
+    pub(crate) fn even_rows(&self) -> bool {
+        self.even_rows
     }
 
     /// The source of a kernel with matrix instructions as the switches want it; `None`: as it is.

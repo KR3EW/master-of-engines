@@ -26,6 +26,15 @@ impl DraftPicker for Coupled {
     }
 }
 
+fn tuning(switches: &[(&str, &str)]) -> KernelTuning {
+    let mut tuning = serde_json::json!({"moe_kernel_tuning": 1, "fast": {
+        "draft_rows": "one", "decode_order": "wide", "update_copy": "none"}});
+    for (key, value) in switches {
+        tuning["fast"][*key] = (*value).into();
+    }
+    KernelTuning::from_json(&tuning).unwrap()
+}
+
 /// `list`: drafts draw from a short list, several steps in one submission.
 fn open(switches: &[(&str, &str)], list: bool) -> Option<VkBackend> {
     let options = VkOptions {
@@ -38,13 +47,7 @@ fn open(switches: &[(&str, &str)], list: bool) -> Option<VkBackend> {
         ..VkOptions::default()
     };
     let mut b = backend_support::backend(Checkpoint::TinyX32, "ordered_steps", options)?;
-    let mut tuning = serde_json::json!({"moe_kernel_tuning": 1, "fast": {
-        "draft_rows": "one", "decode_order": "wide", "update_copy": "none"}});
-    for (key, value) in switches {
-        tuning["fast"][*key] = (*value).into();
-    }
-    b.set_kernel_tuning(KernelTuning::from_json(&tuning).unwrap())
-        .unwrap();
+    b.set_kernel_tuning(tuning(switches)).unwrap();
     b.set_draft_chain(list);
     b.set_draft_shortlist_in_step(list);
     b.open(1).unwrap();
@@ -138,4 +141,41 @@ fn the_routed_product_may_come_first() {
 #[test]
 fn both_together() {
     check(&[("draft_order", "chains"), ("moe_up", "first")], true);
+}
+
+/// What `moe tune` does: other kernels in a running backend, and back. Every number stays the one
+/// of a backend that never changed, and the order really is another one while it is on.
+#[test]
+fn switching_while_the_weights_stay_keeps_every_bit() {
+    let Some(mut usual) = open(&[], false) else {
+        return;
+    };
+    let want = run(&mut usual, false);
+    drop(usual);
+    let mut b = open(&[], false).unwrap();
+    let on = [
+        ("draft_order", "chains"),
+        ("moe_up", "first"),
+        ("head_scan", "copy"),
+        ("attn_uniform", "cast"),
+    ];
+    let mut before = b.reordered();
+    for (round, switches) in [&on[..], &[], &on[..], &[]].into_iter().enumerate() {
+        let to = VkOptions {
+            kernels: Some(tuning(switches)),
+            ..VkOptions::default()
+        };
+        let refused = b.switch_to(&to).unwrap_err().to_string();
+        assert!(refused.contains("close the conversations"), "{refused}");
+        b.close(1).unwrap();
+        assert!(!b.switch_to(&to).unwrap());
+        b.open(1).unwrap();
+        let got = run(&mut b, false);
+        assert!(want == got, "round {round}: other numbers");
+        let after = b.reordered();
+        let more = (after.0 > before.0, after.1 > before.1);
+        assert_eq!(more, (!switches.is_empty(), !switches.is_empty()));
+        before = after;
+    }
+    println!("{} entries equal after every change", want.len());
 }

@@ -119,6 +119,8 @@ type Touched = (u32, (u32, u32), (u32, u32));
 /// What a step touches, from its push constants.
 fn step(k: &Key, name: &str) -> Option<Touched> {
     let p = &k.2;
+    // Other distances in workgroup memory; the buffers are used the same way.
+    let name = name.strip_suffix(crate::even_rows::MARK).unwrap_or(name);
     let named = (p[NAMED.0], p[NAMED.1]);
     if name.starts_with("pf-gdp-seq/") {
         Some((0, (p[10], p[10].checked_add(p[11])?), (p[1], p[2])))
@@ -201,6 +203,17 @@ mod tests {
     use super::*;
     use crate::device::PipelineId;
     use crate::seq::Work;
+
+    /// The check for missing barriers knows the steps by the names of their kernels.
+    #[test]
+    fn a_kernel_with_even_rows_is_the_same_step() {
+        let k: Key = (PipelineId(0), [BufferId(0); BINDINGS], [7; PC_WORDS]);
+        let name = "pf16/pv-f16/x/from";
+        let even = format!("{name}{}", crate::even_rows::MARK);
+        assert!(step(&k, name).is_some_and(|s| s.0 == 3));
+        assert_eq!(step(&k, name), step(&k, &even));
+        assert_eq!(step(&k, "pf16/pv-f16/x/even"), None);
+    }
 
     #[test]
     fn stretches_cover_the_chunk_in_whole_bands() {
