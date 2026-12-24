@@ -95,6 +95,8 @@ pub struct ToyCounters {
     pub rollbacks: std::sync::atomic::AtomicU64,
     /// Calls of `fork`.
     pub forks: std::sync::atomic::AtomicU64,
+    /// Calls of `mtp_draft_group`.
+    pub draft_groups: std::sync::atomic::AtomicU64,
 }
 
 /// A backend whose logits are a hash of the last three tokens.
@@ -112,6 +114,8 @@ pub struct ToyBackend {
     mtp_error: f32,
     fork_fails: bool,
     state_bytes_per_token: Option<u64>,
+    drafts_together: usize,
+    halt: Option<(u64, std::sync::Arc<[std::sync::Barrier; 2]>)>,
     counters: std::sync::Arc<ToyCounters>,
 }
 
@@ -156,6 +160,8 @@ impl ToyBackend {
             mtp_error: 0.0,
             fork_fails: false,
             state_bytes_per_token: None,
+            drafts_together: 1,
+            halt: None,
             counters: std::sync::Arc::default(),
         }
     }
@@ -212,6 +218,26 @@ impl ToyBackend {
     #[must_use]
     pub fn with_state_bytes(mut self, bytes: u64) -> Self {
         self.state_bytes_per_token = Some(bytes);
+        self
+    }
+
+    /// Takes the drafts of up to `n` conversations in one call ([`Backend::mtp_draft_group`]).
+    #[must_use]
+    pub fn with_drafts_together(mut self, n: usize) -> Self {
+        self.drafts_together = n;
+        self
+    }
+
+    /// Stops once behind the first draft of a group, in the group number `group` (from 0): the
+    /// first barrier says that it stands there, the second lets it go on. What a test does
+    /// between the two happens in the middle of a draft.
+    #[must_use]
+    pub fn halting_in_group(
+        mut self,
+        group: u64,
+        barriers: std::sync::Arc<[std::sync::Barrier; 2]>,
+    ) -> Self {
+        self.halt = Some((group, barriers));
         self
     }
 
@@ -547,6 +573,30 @@ impl Backend for ToyBackend {
                 .pick(conversation, position, logits)
                 .map(|pick| (pick.token, pick.probability))
         })
+    }
+
+    fn drafts_together(&self) -> usize {
+        self.drafts_together
+    }
+
+    fn mtp_draft_group(
+        &mut self,
+        asks: &[moe_core::DraftAsk],
+        picker: &mut dyn DraftPicker,
+    ) -> Result<Vec<PickedDraft>, ToyError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let group = self.counters.draft_groups.fetch_add(1, Relaxed);
+        let mut out = Vec::with_capacity(asks.len());
+        for (i, a) in asks.iter().enumerate() {
+            if i == 1 && self.halt.as_ref().is_some_and(|(at, _)| *at == group) {
+                let (_, barriers) = self.halt.take().expect("checked above");
+                for b in barriers.iter() {
+                    b.wait();
+                }
+            }
+            out.push(self.mtp_draft_with(a.conversation, a.first_token, a.steps, picker)?);
+        }
+        Ok(out)
     }
 
     fn set_draft_shortlist(&mut self, _conversation: ConversationId, tokens: &[TokenId]) {

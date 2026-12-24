@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use moe_core::{
-    Backend, DraftPick, DraftPicker, HeadMethod, PassOptions, PickSpec, PrefillRequest,
+    Backend, DraftAsk, DraftPick, DraftPicker, HeadMethod, PassOptions, PickSpec, PrefillRequest,
     PrefillStep, PrefillTask, Row, RowRequest,
 };
 use moe_draft::{
@@ -122,6 +122,7 @@ pub(crate) struct Counters {
     mtp_picked_steps: u64,
     mtp_confidence_sum: f64,
     mtp_errors: u64,
+    mtp_groups: u64,
     prefill_seconds: f64,
     pass_seconds: f64,
     mtp_seconds: f64,
@@ -192,6 +193,38 @@ pub(crate) struct Core<B: Backend> {
 }
 
 impl<B: Backend> Core<B> {
+    /// Books a draft of `tokens` that took `seconds` and makes it one for the driver.
+    fn drafted(
+        &mut self,
+        row: u32,
+        probabilities: Option<Vec<f32>>,
+        tokens: &[u32],
+        seconds: f64,
+    ) -> ModelDraft {
+        self.counters.mtp_calls += 1;
+        self.counters.mtp_steps += tokens.len() as u64;
+        self.counters.mtp_seconds += seconds;
+        self.mtp_observed.push((tokens.len(), seconds));
+        let confidence = |index: usize| match &probabilities {
+            Some(p) => p[index].clamp(MTP_MIN_CONFIDENCE, 1.0),
+            None => MTP_CONFIDENCE,
+        };
+        if probabilities.is_some() {
+            self.counters.mtp_picked_steps += tokens.len() as u64;
+        }
+        let tokens: Vec<DraftToken> = tokens
+            .iter()
+            .enumerate()
+            .map(|(index, &token)| DraftToken {
+                token,
+                confidence: confidence(index),
+            })
+            .collect();
+        self.counters.mtp_confidence_sum +=
+            tokens.iter().map(|t| f64::from(t.confidence)).sum::<f64>();
+        ModelDraft { row, tokens }
+    }
+
     /// Drops one inner checkpoint of the idle conversation that has most; the last one, where
     /// the conversation is continued, stays. `false`: none has two.
     fn thin_idle(&mut self) -> bool {
@@ -784,6 +817,7 @@ impl<B: Backend> RowModel for Adapter<B> {
                     .insert((row.conversation, row.position + 1), logprob);
             }
         }
+        let mut asks = Vec::new();
         for request in requests {
             if self.mtp_depth == 0 || request.depth == 0 {
                 continue;
@@ -802,48 +836,65 @@ impl<B: Backend> RowModel for Adapter<B> {
             if !at_end {
                 continue;
             }
-            let steps = request.depth.min(self.mtp_depth) as usize;
+            let ask = DraftAsk {
+                conversation: row.conversation,
+                first_token: first,
+                steps: request.depth.min(self.mtp_depth) as usize,
+            };
+            asks.push((request.row, request.pair, ask));
+        }
+        let together = if self.mtp_coupled {
+            core.backend.drafts_together().max(1)
+        } else {
+            1
+        };
+        let mut single = Vec::new();
+        for group in asks.chunks(together) {
+            if group.len() < 2 {
+                single.extend_from_slice(group);
+                continue;
+            }
             let started = self.clock.seconds();
-            core.backend.expect_pair(request.pair);
+            core.backend.expect_pair(false);
+            self.ahead_s = 0.0;
+            let wanted: Vec<DraftAsk> = group.iter().map(|(_, _, ask)| *ask).collect();
+            let mut picker = MtpPicker(&self.shared);
+            match core.backend.mtp_draft_group(&wanted, &mut picker) {
+                Ok(all) => {
+                    let steps = all.iter().map(|d| d.tokens.len()).sum::<usize>();
+                    let per_step = (self.clock.seconds() - started) / steps.max(1) as f64;
+                    core.counters.mtp_groups += 1;
+                    for ((row, _, _), draft) in group.iter().zip(all) {
+                        let seconds = per_step * draft.tokens.len() as f64;
+                        let picked = draft.picked().then_some(draft.probabilities);
+                        drafts.push(core.drafted(*row, picked, &draft.tokens, seconds));
+                    }
+                }
+                // As below, for all of them.
+                Err(e) => {
+                    audit_failure(&e);
+                    core.counters.mtp_errors += 1;
+                }
+            }
+        }
+        for (row, pair, ask) in single {
+            let started = self.clock.seconds();
+            core.backend.expect_pair(pair);
             let result = if self.mtp_coupled {
                 let mut picker = MtpPicker(&self.shared);
                 core.backend
-                    .mtp_draft_with(row.conversation, first, steps, &mut picker)
+                    .mtp_draft_with(ask.conversation, ask.first_token, ask.steps, &mut picker)
                     .map(|draft| (draft.picked().then_some(draft.probabilities), draft.tokens))
             } else {
                 core.backend
-                    .mtp_draft(row.conversation, first, steps)
+                    .mtp_draft(ask.conversation, ask.first_token, ask.steps)
                     .map(|draft| (None, draft.tokens))
             };
             match result {
                 Ok((probabilities, tokens)) => {
                     self.ahead_s = core.backend.ahead_seconds();
                     let seconds = (self.clock.seconds() - started - self.ahead_s).max(0.0);
-                    core.counters.mtp_calls += 1;
-                    core.counters.mtp_steps += tokens.len() as u64;
-                    core.counters.mtp_seconds += seconds;
-                    core.mtp_observed.push((tokens.len(), seconds));
-                    let confidence = |index: usize| match &probabilities {
-                        Some(p) => p[index].clamp(MTP_MIN_CONFIDENCE, 1.0),
-                        None => MTP_CONFIDENCE,
-                    };
-                    if probabilities.is_some() {
-                        core.counters.mtp_picked_steps += tokens.len() as u64;
-                    }
-                    let tokens: Vec<DraftToken> = tokens
-                        .iter()
-                        .enumerate()
-                        .map(|(index, &token)| DraftToken {
-                            token,
-                            confidence: confidence(index),
-                        })
-                        .collect();
-                    core.counters.mtp_confidence_sum +=
-                        tokens.iter().map(|t| f64::from(t.confidence)).sum::<f64>();
-                    drafts.push(ModelDraft {
-                        row: request.row,
-                        tokens,
-                    });
+                    drafts.push(core.drafted(row, probabilities, &tokens, seconds));
                 }
                 // A failed draft costs speed, not correctness: write on without it.
                 Err(e) => {
@@ -3847,6 +3898,7 @@ impl<B: Backend> Worker<B> {
             mtp_calls: core.counters.mtp_calls,
             mtp_steps: core.counters.mtp_steps,
             mtp_errors: core.counters.mtp_errors,
+            mtp_groups: core.counters.mtp_groups,
             mtp_coupled: self.config.mtp_coupled,
             mtp_picked_steps: core.counters.mtp_picked_steps,
             mtp_confidence_sum: core.counters.mtp_confidence_sum,

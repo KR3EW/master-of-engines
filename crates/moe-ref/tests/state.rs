@@ -4,10 +4,12 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use common::{Checkpoint, Golden};
 use moe_core::{
-    Backend, DraftPick, DraftPicker, HeadMethod, PassOptions, PassOutput, PickSpec, Row, RowError,
-    RowRequest,
+    Backend, DraftAsk, DraftPick, DraftPicker, HeadMethod, PassOptions, PassOutput, PickSpec, Row,
+    RowError, RowRequest,
 };
 use moe_ref::{Error, RefBackend, WeightMode};
 use moe_sample::SamplerParams;
@@ -389,6 +391,73 @@ fn picked_drafts_follow_the_picker() {
 
         // Drafting never changes committed state.
         assert_eq!(backend.export_state(1).unwrap(), before);
+    }
+}
+
+/// Drafts computed step by step together are the drafts computed alone, bit for bit, whatever
+/// their lengths, and no conversation changes.
+#[test]
+fn a_group_of_drafts_is_every_draft_alone() {
+    struct Own(HashMap<u64, usize>, HashMap<u64, usize>);
+    impl DraftPicker for Own {
+        // The token depends on the conversation, the position and the logits.
+        fn pick(&mut self, c: u64, position: u64, logits: &[f32]) -> Option<DraftPick> {
+            let n = self.1.entry(c).or_default();
+            if self.0.get(&c).is_some_and(|stop| *n >= *stop) {
+                return None;
+            }
+            *n += 1;
+            let shift = (c * 7 + position) as usize % logits.len();
+            let best = (0..logits.len()).max_by(|a, b| {
+                let v = |i: usize| logits[i] + if i == shift { 1.0 } else { 0.0 };
+                v(*a).total_cmp(&v(*b))
+            })?;
+            Some(DraftPick {
+                token: best as u32,
+                probability: logits[best],
+            })
+        }
+    }
+    for (mut backend, tokens) in backends() {
+        let options = PassOptions { mtp_context: true };
+        for (c, range) in [(1u64, 0..9), (2, 20..34), (3, 5..6), (4, 9..20)] {
+            backend.open(c).unwrap();
+            feed(&mut backend, c, &tokens[range], &options);
+        }
+        let before = [1, 2, 3, 4].map(|c| backend.export_state(c).unwrap());
+        let ask = |conversation: u64, steps| DraftAsk {
+            conversation,
+            first_token: tokens[40 + conversation as usize],
+            steps,
+        };
+        for (steps, stops) in [
+            (vec![1, 1], vec![]),
+            (vec![3, 1], vec![]),
+            (vec![0, 2, 1], vec![]),
+            (vec![3, 3, 2, 1], vec![(1u64, 1usize)]),
+            (vec![2, 3, 1, 3], vec![(2, 0), (4, 2)]),
+        ] {
+            let picker = || Own(stops.iter().copied().collect(), HashMap::new());
+            let asks: Vec<DraftAsk> = (1..).zip(&steps).map(|(c, n)| ask(c, *n)).collect();
+            let all = backend.mtp_draft_group(&asks, &mut picker()).unwrap();
+            assert_eq!(all.len(), asks.len());
+            for (draft, ask) in all.iter().zip(&asks) {
+                let alone = backend
+                    .mtp_draft_with(ask.conversation, ask.first_token, ask.steps, &mut picker())
+                    .unwrap();
+                assert_eq!(draft.tokens, alone.tokens);
+                assert_eq!(bits(&draft.hidden), bits(&alone.hidden));
+                assert_eq!(bits(&draft.probabilities), bits(&alone.probabilities));
+            }
+        }
+        let mut picker = Own(HashMap::new(), HashMap::new());
+        assert!(
+            backend
+                .mtp_draft_group(&[ask(1, 1), ask(1, 1)], &mut picker)
+                .is_err()
+        );
+        let after = [1, 2, 3, 4].map(|c| backend.export_state(c).unwrap());
+        assert_eq!(before, after);
     }
 }
 

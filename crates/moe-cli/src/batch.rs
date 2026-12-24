@@ -237,6 +237,16 @@ impl<B: Backend> Backend for Shared<B> {
         self.lock()
             .mtp_draft_with(conversation, first_token, steps, picker)
     }
+    fn drafts_together(&self) -> usize {
+        self.lock().drafts_together()
+    }
+    fn mtp_draft_group(
+        &mut self,
+        asks: &[moe_core::DraftAsk],
+        picker: &mut dyn DraftPicker,
+    ) -> Result<Vec<PickedDraft>, Self::Error> {
+        self.lock().mtp_draft_group(asks, picker)
+    }
     fn prefill_chunk(&self) -> Option<usize> {
         self.lock().prefill_chunk()
     }

@@ -145,6 +145,68 @@ fn a_fixed_seed_gives_the_same_tokens_in_every_run() {
     assert!(!first.0.is_empty());
 }
 
+/// Two and four users, their drafts asked for together: the tokens each gets alone.
+#[test]
+fn drafts_for_several_users_at_once_change_no_token() {
+    let Some(tiny) = Tiny::open() else { return };
+    let prompts = [
+        "Hello, who are you?",
+        REPETITIVE,
+        "Zähle bis zehn.",
+        "fn main() {",
+    ];
+    let prompts = prompts.map(|p| tiny.user(p));
+    for (case, sampler) in samplers().into_iter().enumerate() {
+        let alone: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| {
+                let engine = tiny.drafting(Policy::Off);
+                run(&engine, request(p, 24, sampler.clone(), 11)).0
+            })
+            .collect();
+        for (users, depth, together) in [(2, 1, 1), (2, 1, 2), (2, 3, 4), (4, 1, 4)] {
+            let model = RefModel::load(&tiny.dir, WeightMode::Fp8).unwrap();
+            let mut backend = RefBackend::new(model);
+            backend.set_drafts_together(together);
+            let engine = Engine::start(
+                backend,
+                EngineConfig {
+                    eos: tiny.tokenizer.eos_id().into_iter().collect(),
+                    draft: Policy::FixedDepth(depth),
+                    lookup: false,
+                    max_active: 4,
+                    max_draft_rows: Some(8),
+                    pass_rule: moe_engine::PassRule::Limits,
+                    conversations_per_pass: 4,
+                    draft_conversations: 4,
+                    ..EngineConfig::default()
+                },
+            )
+            .unwrap();
+            let streams: Vec<_> = prompts[..users]
+                .iter()
+                .map(|p| {
+                    engine
+                        .generate(request(p, 24, sampler.clone(), 11))
+                        .unwrap()
+                })
+                .collect();
+            let tokens: Vec<Vec<u32>> = streams
+                .into_iter()
+                .map(|s| s.collect().unwrap().0)
+                .collect();
+            assert_eq!(
+                tokens,
+                alone[..users],
+                "sampler {case}, {users} users, {depth}"
+            );
+            let stats = engine.stats();
+            assert_eq!(stats.mtp_errors, 0);
+            assert_eq!(stats.mtp_groups > 0, together > 1, "{}", stats.mtp_groups);
+        }
+    }
+}
+
 #[test]
 fn drafts_give_exactly_the_tokens_of_plain_writing() {
     let Some(tiny) = Tiny::open() else { return };
