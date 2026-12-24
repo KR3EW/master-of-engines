@@ -1,6 +1,8 @@
 //! Scenario logic against the toy server: parallel conversations, follow-up turns with a
 //! prefix cache, foreign load, missing usage, abort and recovery.
 
+mod truth;
+
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -9,6 +11,7 @@ use moe_bench::runner::{RunConfig, Session, run_interleaved, run_languages};
 use moe_bench::suite::{Corpus, Lang, ScenarioDef, Suite};
 use moe_bench::toy::{ToyConfig, ToyServer, ToyTimeline, toy_draft_counts};
 use serde_json::{Map, json};
+use truth::{Timed, settle};
 
 /// Timing tests share the processor with each other when they run at the same time, and the
 /// toy server keeps its schedule by spinning. One at a time keeps them honest on small machines.
@@ -67,145 +70,150 @@ fn middle(mut values: Vec<f64>) -> f64 {
 #[test]
 fn parallel_conversations_report_total_per_stream_and_p95() {
     let _serial = serial();
-    let server = ToyServer::start(
-        ToyConfig {
-            first_token_delay: Duration::from_millis(100),
-            tok_per_s: 100.0,
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
-    let (suite, corpus, config) = (
-        Suite::builtin().expect("suite"),
-        Corpus::builtin(Lang::En).expect("corpus"),
-        config(2),
-    );
-    let def = scenario(
-        json!({"id": "parallel-4", "kind": "parallel", "prompt_tokens": 64, "max_tokens": 51,
-        "parallel": 4, "sampling": "greedy", "sets": []}),
-    );
-    let mut sessions = vec![Session::new(
-        "toy",
-        target(&server),
-        &suite,
-        &corpus,
-        &config,
-        "t1",
-    )];
-    let results = run_interleaved(&mut sessions, &[def], &config)
-        .remove(0)
-        .remove(0);
-    assert_eq!(results.runs.len(), 2);
-    assert_eq!(server.stats.peak_in_flight.load(Ordering::Relaxed), 4);
-    let sent = sent(&server);
-    // The warm-up, then the two counted runs, four streams of 51 tokens each.
-    assert_eq!(sent.len(), 12);
-    assert!(
-        sent.iter()
-            .all(|s| s.sent_s.len() == 51 && s.first_s() >= 0.1)
-    );
-    for (run, sent) in results.runs.iter().zip(sent.chunks(4).skip(1)) {
-        let near = |name: &str, truth: f64, tolerance_pct: f64| {
-            let measured = run.metrics[name];
-            assert!(
-                within(measured, truth, tolerance_pct),
-                "{name}: {measured}, the server did {truth}"
-            );
-        };
-        near(
-            "stream_tok_s",
-            middle(sent.iter().map(ToyTimeline::tok_s).collect()),
-            8.0,
+    settle(|| {
+        let server = ToyServer::start(
+            ToyConfig {
+                first_token_delay: Duration::from_millis(100),
+                tok_per_s: 100.0,
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy");
+        let (suite, corpus, config) = (
+            Suite::builtin().expect("suite"),
+            Corpus::builtin(Lang::En).expect("corpus"),
+            config(2),
         );
-        // From the first request to the last token of anybody.
-        let from = sent
-            .iter()
-            .map(|s| s.received_s)
-            .fold(f64::INFINITY, f64::min);
-        let to = sent.iter().map(|s| s.received_s + s.last_s());
-        near("total_tok_s", 204.0 / (to.fold(0.0, f64::max) - from), 10.0);
-        // The 95th percentile of four is the slowest.
-        let slowest = sent.iter().map(ToyTimeline::first_s).fold(0.0, f64::max);
-        near("ttft_p95_ms", slowest * 1000.0, 30.0);
-    }
+        let def = scenario(
+            json!({"id": "parallel-4", "kind": "parallel", "prompt_tokens": 64, "max_tokens": 51,
+        "parallel": 4, "sampling": "greedy", "sets": []}),
+        );
+        let mut sessions = vec![Session::new(
+            "toy",
+            target(&server),
+            &suite,
+            &corpus,
+            &config,
+            "t1",
+        )];
+        let results = run_interleaved(&mut sessions, &[def], &config)
+            .remove(0)
+            .remove(0);
+        assert_eq!(results.runs.len(), 2);
+        assert_eq!(server.stats.peak_in_flight.load(Ordering::Relaxed), 4);
+        let sent = sent(&server);
+        // The warm-up, then the two counted runs, four streams of 51 tokens each.
+        assert_eq!(sent.len(), 12);
+        assert!(
+            sent.iter()
+                .all(|s| s.sent_s.len() == 51 && s.first_s() >= 0.1)
+        );
+        let mut timed = Vec::new();
+        for (run, sent) in results.runs.iter().zip(sent.chunks(4).skip(1)) {
+            // The 95th percentile of four is the slowest.
+            let slowest = sent.iter().map(ToyTimeline::first_s).fold(0.0, f64::max);
+            let ttft = run.metrics["ttft_p95_ms"] / 1000.0;
+            timed.push(Timed::arrival("slowest first token", ttft, slowest));
+            // From the first request to the last token of anybody.
+            let from = sent.iter().map(|s| s.received_s);
+            let from = from.fold(f64::INFINITY, f64::min);
+            let to = sent.iter().map(|s| s.received_s + s.last_s());
+            let to = to.fold(0.0, f64::max);
+            let all = 204.0 / run.metrics["total_tok_s"];
+            timed.push(Timed::arrival("all tokens", all, to - from));
+            // The middle one of four writes 50 tokens after its first. No first token was later
+            // than this against its sending, so no stream can seem faster than that explains.
+            let earliest = sent.iter().map(ToyTimeline::first_s);
+            let late = ttft - earliest.fold(f64::INFINITY, f64::min);
+            let writing = |late: f64| {
+                let rate = |s: &ToyTimeline| 50.0 / (s.last_s() - s.first_s() - late).max(1e-9);
+                50.0 / middle(sent.iter().map(rate).collect())
+            };
+            let middle_one = 50.0 / run.metrics["stream_tok_s"];
+            timed.push(
+                Timed::since_first("middle stream", middle_one, late, writing(0.0))
+                    .at_least(writing(late) + late),
+            );
+        }
+        timed
+    });
 }
 
 #[test]
 fn followup_turns_use_the_prefix_cache_and_cold_runs_do_not() {
     let _serial = serial();
-    let server = ToyServer::start(
-        ToyConfig {
-            first_token_delay: Duration::from_millis(10),
-            prefill_tok_per_s: Some(2000.0),
-            prefix_cache: true,
-            tok_per_s: 500.0,
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
-    let (suite, corpus, config) = (
-        Suite::builtin().expect("suite"),
-        Corpus::builtin(Lang::De).expect("corpus"),
-        config(2),
-    );
-    let followup = scenario(
-        json!({"id": "followup", "kind": "followup", "prompt_tokens": 600, "max_tokens": 10,
+    settle(|| {
+        let server = ToyServer::start(
+            ToyConfig {
+                first_token_delay: Duration::from_millis(30),
+                prefill_tok_per_s: Some(2000.0),
+                prefix_cache: true,
+                tok_per_s: 500.0,
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy");
+        let (suite, corpus, config) = (
+            Suite::builtin().expect("suite"),
+            Corpus::builtin(Lang::De).expect("corpus"),
+            config(2),
+        );
+        let followup = scenario(
+            json!({"id": "followup", "kind": "followup", "prompt_tokens": 600, "max_tokens": 10,
         "turns": 3, "sampling": "greedy", "sets": []}),
-    );
-    let prefill = scenario(
-        json!({"id": "prefill", "kind": "prefill", "prompt_tokens": 600, "max_tokens": 1,
+        );
+        let prefill = scenario(
+            json!({"id": "prefill", "kind": "prefill", "prompt_tokens": 600, "max_tokens": 1,
         "sampling": "greedy", "sets": []}),
-    );
-    let mut sessions = vec![Session::new(
-        "toy",
-        target(&server),
-        &suite,
-        &corpus,
-        &config,
-        "t2",
-    )];
-    let mut results = run_interleaved(&mut sessions, &[followup, prefill], &config).remove(0);
-    let cold = results.remove(1);
-    let (cold_runs, cold) = (&cold.runs, cold.summaries(&suite));
-    let warm = results.remove(0);
-    let (warm_runs, warm) = (&warm.runs, warm.summaries(&suite));
-    // Follow-up turns find almost everything cached; the first turn and cold runs do not.
-    assert!(
-        warm["cached_share_pct"].median > 85.0,
-        "{:?}",
-        warm["cached_share_pct"]
-    );
-    // The warm-up and two runs of three turns, then the warm-up and two runs of cold reading.
-    let sent = sent(&server);
-    assert_eq!(sent.len(), 12);
-    for (run, turns) in warm_runs.iter().zip(sent[3..9].chunks(3)) {
-        let later = middle(turns[1..].iter().map(ToyTimeline::first_s).collect());
-        // By its schedule the server is ready much earlier in a later turn.
-        assert!(turns[1..].iter().all(|t| turns[0].due_s > 4.0 * t.due_s));
-        for (name, truth_s) in [
-            ("first_ttft_ms", turns[0].first_s()),
-            ("followup_ttft_ms", later),
-        ] {
-            let ttft_s = run.metrics[name] / 1000.0;
-            assert!(
-                ttft_s >= truth_s && ttft_s < truth_s + 0.1,
-                "{name}: {ttft_s}, the server did {truth_s}"
-            );
+        );
+        let mut sessions = vec![Session::new(
+            "toy",
+            target(&server),
+            &suite,
+            &corpus,
+            &config,
+            "t2",
+        )];
+        let mut results = run_interleaved(&mut sessions, &[followup, prefill], &config).remove(0);
+        let cold = results.remove(1);
+        let (cold_runs, cold) = (&cold.runs, cold.summaries(&suite));
+        let warm = results.remove(0);
+        let (warm_runs, warm) = (&warm.runs, warm.summaries(&suite));
+        // Follow-up turns find almost everything cached; the first turn and cold runs do not.
+        assert!(
+            warm["cached_share_pct"].median > 85.0,
+            "{:?}",
+            warm["cached_share_pct"]
+        );
+        // The warm-up and two runs of three turns, then the warm-up and two runs of cold reading.
+        let sent = sent(&server);
+        assert_eq!(sent.len(), 12);
+        let mut timed = Vec::new();
+        for (run, turns) in warm_runs.iter().zip(sent[3..9].chunks(3)) {
+            let later = middle(turns[1..].iter().map(ToyTimeline::first_s).collect());
+            // By its schedule the server is ready much earlier in a later turn.
+            assert!(turns[1..].iter().all(|t| turns[0].due_s > 4.0 * t.due_s));
+            for (name, sent) in [
+                ("first_ttft_ms", turns[0].first_s()),
+                ("followup_ttft_ms", later),
+            ] {
+                timed.push(Timed::arrival(name, run.metrics[name] / 1000.0, sent));
+            }
         }
-    }
-    // Cold reading: the nonce at the start defeats the cache in every run, warm-up included.
-    for (run, sent) in cold_runs.iter().zip(&sent[10..]) {
-        let expected = run.metrics["prompt_tokens"] / sent.first_s();
-        let rate = run.metrics["prefill_tok_s"];
-        assert!(within(rate, expected, 12.0), "{rate} vs {expected}");
-    }
-    assert!(
-        cold["cached_tokens"].max <= 8.0,
-        "{:?}",
-        cold["cached_tokens"]
-    );
+        // Cold reading: the nonce at the start defeats the cache in every run, warm-up included.
+        for (run, sent) in cold_runs.iter().zip(&sent[10..]) {
+            let reading = run.metrics["prompt_tokens"] / run.metrics["prefill_tok_s"];
+            timed.push(Timed::arrival("cold reading", reading, sent.first_s()));
+        }
+        assert!(
+            cold["cached_tokens"].max <= 8.0,
+            "{:?}",
+            cold["cached_tokens"]
+        );
+        timed
+    });
 }
 
 #[test]
@@ -301,50 +309,55 @@ fn foreign_load_and_missing_usage_are_flagged_not_hidden() {
 #[test]
 fn abort_scenario_measures_recovery() {
     let _serial = serial();
-    let server = ToyServer::start(
-        ToyConfig {
-            tok_per_s: 200.0,
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
-    let (suite, corpus, config) = (
-        Suite::builtin().expect("suite"),
-        Corpus::builtin(Lang::En).expect("corpus"),
-        config(1),
-    );
-    let def = scenario(
-        json!({"id": "abort", "kind": "abort", "prompt_tokens": 64, "max_tokens": 2000,
+    settle(|| {
+        let server = ToyServer::start(
+            ToyConfig {
+                tok_per_s: 200.0,
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy");
+        let (suite, corpus, config) = (
+            Suite::builtin().expect("suite"),
+            Corpus::builtin(Lang::En).expect("corpus"),
+            config(1),
+        );
+        let def = scenario(
+            json!({"id": "abort", "kind": "abort", "prompt_tokens": 64, "max_tokens": 2000,
         "abort_after_chunks": 10, "sampling": "greedy", "sets": []}),
-    );
-    let mut sessions = vec![Session::new(
-        "toy",
-        target(&server),
-        &suite,
-        &corpus,
-        &config,
-        "t5",
-    )];
-    let result = run_interleaved(&mut sessions, &[def], &config)
-        .remove(0)
-        .remove(0);
-    assert_eq!(result.runs.len(), 1, "{:?}", result.failed);
-    let metrics = &result.runs[0].metrics;
-    // Aborted streams leave no timeline: the last one is the request after the abort.
-    let sent = sent(&server);
-    let truth_ms = sent.last().expect("a finished stream").first_s() * 1000.0;
-    let recover_ms = metrics["recover_ttft_ms"];
-    assert!(
-        recover_ms >= truth_ms && recover_ms < truth_ms + 450.0,
-        "{recover_ms}, the server did {truth_ms}"
-    );
-    assert!(metrics["abort_after_s"] < 1.0, "{metrics:?}");
-    assert_eq!(
-        server.stats.client_aborts.load(Ordering::Relaxed),
-        2,
-        "warm-up and counted run"
-    );
+        );
+        let mut sessions = vec![Session::new(
+            "toy",
+            target(&server),
+            &suite,
+            &corpus,
+            &config,
+            "t5",
+        )];
+        let result = run_interleaved(&mut sessions, &[def], &config)
+            .remove(0)
+            .remove(0);
+        assert_eq!(result.runs.len(), 1, "{:?}", result.failed);
+        let metrics = &result.runs[0].metrics;
+        // Aborted streams leave no timeline: the last one is the request after the abort.
+        let sent = sent(&server);
+        let after = sent.last().expect("a finished stream").first_s();
+        assert_eq!(
+            server.stats.client_aborts.load(Ordering::Relaxed),
+            2,
+            "warm-up and counted run"
+        );
+        vec![
+            Timed::arrival(
+                "after the abort",
+                metrics["recover_ttft_ms"] / 1000.0,
+                after,
+            ),
+            // Ten tokens at 200 per second, the first one after 50 ms.
+            Timed::arrival("abort", metrics["abort_after_s"], 0.050 + 9.0 / 200.0),
+        ]
+    });
 }
 
 #[test]
@@ -403,51 +416,52 @@ fn a_single_token_that_never_appears_as_text_still_gives_a_reading_rate() {
     // Some endpoints open every answer with a reasoning marker that is generated but not
     // streamed as text. With one token allowed, the finish reason is the only sign of it.
     let _serial = serial();
-    let server = ToyServer::start(
-        ToyConfig {
-            hidden_first_token: true,
-            first_token_delay: Duration::from_millis(20),
-            prefill_tok_per_s: Some(2000.0),
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
-    let (suite, corpus, config) = (
-        Suite::builtin().expect("suite"),
-        Corpus::builtin(Lang::En).expect("corpus"),
-        config(2),
-    );
-    let def = scenario(
-        json!({"id": "prefill", "kind": "prefill", "prompt_tokens": 512,
-        "max_tokens": 1, "sampling": "greedy", "sets": []}),
-    );
-    let mut sessions = vec![Session::new(
-        "toy",
-        target(&server),
-        &suite,
-        &corpus,
-        &config,
-        "t8",
-    )];
-    let result = run_interleaved(&mut sessions, &[def], &config)
-        .remove(0)
-        .remove(0);
-    assert_eq!(result.runs.len(), 2, "{:?}", result.failed);
-    for (run, sent) in result.runs.iter().zip(&sent(&server)[1..]) {
-        assert!(run.flags.iter().any(|flag| flag == "token-not-visible"));
-        let tokens = run.metrics["prompt_tokens"];
-        // The toy generates the token after its delay plus the prompt at 2000 tok/s.
-        assert!((sent.due_s - (0.020 + tokens / 2000.0)).abs() < 1e-6);
-        let truth_s = sent.first_s();
-        let ttft_s = run.metrics["ttft_ms"] / 1000.0;
-        assert!(
-            ttft_s >= truth_s && ttft_s < truth_s + 0.1,
-            "{ttft_s} {truth_s}"
+    settle(|| {
+        let server = ToyServer::start(
+            ToyConfig {
+                hidden_first_token: true,
+                first_token_delay: Duration::from_millis(20),
+                prefill_tok_per_s: Some(2000.0),
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy");
+        let (suite, corpus, config) = (
+            Suite::builtin().expect("suite"),
+            Corpus::builtin(Lang::En).expect("corpus"),
+            config(2),
         );
-        assert!(run.metrics["prefill_tok_s"] > 0.0);
-        assert!(!run.metrics.contains_key("decode_tok_s"));
-    }
+        let def = scenario(
+            json!({"id": "prefill", "kind": "prefill", "prompt_tokens": 512,
+        "max_tokens": 1, "sampling": "greedy", "sets": []}),
+        );
+        let mut sessions = vec![Session::new(
+            "toy",
+            target(&server),
+            &suite,
+            &corpus,
+            &config,
+            "t8",
+        )];
+        let result = run_interleaved(&mut sessions, &[def], &config)
+            .remove(0)
+            .remove(0);
+        assert_eq!(result.runs.len(), 2, "{:?}", result.failed);
+        let mut timed = Vec::new();
+        for (run, sent) in result.runs.iter().zip(&sent(&server)[1..]) {
+            assert!(run.flags.iter().any(|flag| flag == "token-not-visible"));
+            let tokens = run.metrics["prompt_tokens"];
+            // The toy generates the token after its delay plus the prompt at 2000 tok/s.
+            assert!((sent.due_s - (0.020 + tokens / 2000.0)).abs() < 1e-6);
+            let ttft = run.metrics["ttft_ms"] / 1000.0;
+            timed.push(Timed::arrival("first token", ttft, sent.first_s()));
+            let reading = tokens / run.metrics["prefill_tok_s"];
+            timed.push(Timed::arrival("reading", reading, sent.first_s()));
+            assert!(!run.metrics.contains_key("decode_tok_s"));
+        }
+        timed
+    });
 }
 
 #[test]
@@ -565,49 +579,51 @@ fn both_languages_run_one_after_the_other_english_first() {
 #[test]
 fn draft_counters_of_the_endpoint_become_draft_statistics() {
     let _serial = serial();
-    let server = ToyServer::start(
-        ToyConfig {
-            first_token_delay: Duration::from_millis(20),
-            tok_per_s: 400.0,
-            draft_tokens_per_pass: Some(4),
-            ..ToyConfig::default()
-        },
-        0,
-    )
-    .expect("toy");
     let (suite, corpus, config) = (
         Suite::builtin().expect("suite"),
         Corpus::builtin(Lang::En).expect("corpus"),
         config(2),
     );
-    let def = scenario(
-        json!({"id": "decode", "kind": "decode", "prompt_tokens": 64, "max_tokens": 128,
+    settle(|| {
+        let server = ToyServer::start(
+            ToyConfig {
+                first_token_delay: Duration::from_millis(20),
+                tok_per_s: 400.0,
+                draft_tokens_per_pass: Some(4),
+                ..ToyConfig::default()
+            },
+            0,
+        )
+        .expect("toy");
+        let def = scenario(
+            json!({"id": "decode", "kind": "decode", "prompt_tokens": 64, "max_tokens": 128,
         "sampling": "greedy", "sets": []}),
-    );
-    let mut sessions = vec![Session::new(
-        "toy",
-        target(&server),
-        &suite,
-        &corpus,
-        &config,
-        "t11",
-    )];
-    let result = run_interleaved(&mut sessions, &[def], &config)
-        .remove(0)
-        .remove(0);
-    let (passes, proposed, accepted) = toy_draft_counts(128, 4);
-    assert_eq!((passes, proposed, accepted), (32, 128, 96));
-    for (run, sent) in result.runs.iter().zip(&sent(&server)[1..]) {
-        assert!((run.metrics["draft_tokens_per_pass"] - 4.0).abs() < 1e-9);
-        assert!((run.metrics["draft_acceptance_pct"] - 75.0).abs() < 1e-9);
-        // The time after the first token, spread over 31 passes.
-        let expected_ms = (sent.last_s() - sent.first_s()) * 1000.0 / 31.0;
-        assert!(
-            within(run.metrics["draft_pass_ms"], expected_ms, 15.0),
-            "{}",
-            run.metrics["draft_pass_ms"]
         );
-    }
+        let mut sessions = vec![Session::new(
+            "toy",
+            target(&server),
+            &suite,
+            &corpus,
+            &config,
+            "t11",
+        )];
+        let result = run_interleaved(&mut sessions, &[def], &config)
+            .remove(0)
+            .remove(0);
+        let (passes, proposed, accepted) = toy_draft_counts(128, 4);
+        assert_eq!((passes, proposed, accepted), (32, 128, 96));
+        let mut timed = Vec::new();
+        for (run, sent) in result.runs.iter().zip(&sent(&server)[1..]) {
+            assert!((run.metrics["draft_tokens_per_pass"] - 4.0).abs() < 1e-9);
+            assert!((run.metrics["draft_acceptance_pct"] - 75.0).abs() < 1e-9);
+            // The time after the first token, spread over 31 passes.
+            let passes = run.metrics["draft_pass_ms"] * 31.0 / 1000.0;
+            let late = run.metrics["ttft_ms"] / 1000.0 - sent.first_s();
+            let truth = sent.last_s() - sent.first_s();
+            timed.push(Timed::since_first("passes", passes, late, truth));
+        }
+        timed
+    });
     // An endpoint without the counters has no draft statistics, and nothing is guessed.
     let plain = ToyServer::start(ToyConfig::default(), 0).expect("toy");
     let def = scenario(
