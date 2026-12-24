@@ -1,13 +1,17 @@
 //! The measurement core against the toy server: known timeline in, measured numbers out.
 
+mod truth;
+
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use moe_bench::client::{
-    Health, Outcome, RequestOptions, Target, chat_body, health, stream_chat, wait_until_idle,
+    Health, Outcome, RequestOptions, StreamTiming, Target, chat_body, health, stream_chat,
+    wait_until_idle,
 };
 use moe_bench::toy::{ToyConfig, ToyServer, ToyTimeline};
 use serde_json::{Map, json};
+use truth::{Timed, settle};
 
 /// Timing tests share the processor with each other when they run at the same time, and the
 /// toy server keeps its schedule by spinning. One at a time keeps them honest on small machines.
@@ -46,8 +50,10 @@ fn body(target: &Target, prompt: &str, max_tokens: u64) -> serde_json::Value {
     )
 }
 
-fn within(measured: f64, expected: f64, tolerance_pct: f64) -> bool {
-    (measured - expected).abs() / expected * 100.0 <= tolerance_pct
+/// Every token arrives after it was sent, however late that is.
+fn arrives_after_sending(timing: &StreamTiming, sent: &ToyTimeline) -> bool {
+    let mut pairs = timing.chunk_times_s.iter().zip(&sent.sent_s);
+    timing.chunk_times_s.len() == sent.sent_s.len() && pairs.all(|(got, sent)| got >= sent)
 }
 
 /// What the server really did for its most recent finished stream. On a busy machine it falls
@@ -73,88 +79,88 @@ fn keeps_its_schedule(sent: &ToyTimeline, tok_per_s: f64) -> bool {
 #[test]
 fn measures_ttft_and_decode_rate_within_a_few_percent() {
     let _serial = serial();
-    let config = ToyConfig {
-        first_token_delay: Duration::from_millis(300),
-        tok_per_s: 100.0,
-        ..ToyConfig::default()
-    };
-    let server = ToyServer::start(config, 0).expect("toy server");
-    let target = target(&server);
-    let timing = stream_chat(
-        &target,
-        &body(&target, "one two three four", 101),
-        &options("t-1"),
-    );
-    assert_eq!(timing.outcome, Outcome::Complete);
-    let usage = timing.usage.expect("usage");
-    assert_eq!(usage.prompt_tokens, 4);
-    assert_eq!(usage.completion_tokens, 101);
-    let sent = truth(&server);
-    let true_first = sent.first_s();
-    let ttft = timing.first_token_s().expect("ttft");
-    assert!(ttft >= 0.300, "ttft {ttft} is below the configured delay");
-    assert!(
-        within(ttft, true_first, 5.0),
-        "ttft {ttft}, server sent at {true_first}"
-    );
-    let rate = timing.decode_tok_s().expect("rate");
-    let true_rate = sent.tok_s();
-    assert!(
-        within(rate, true_rate, 3.0),
-        "rate {rate}, server did {true_rate}"
-    );
-    assert!((sent.due_s - 0.300).abs() < 1e-9, "due {}", sent.due_s);
-    assert_eq!(sent.sent_s.len(), 101);
-    assert!(keeps_its_schedule(&sent, 100.0), "{sent:?}");
-    assert!(timing.first_reasoning_s.is_none());
-    assert_eq!(timing.chunk_times_s.len(), 101);
-    assert!(timing.total_s >= timing.last_token_s.expect("last"));
-    assert_eq!(
-        server.stats.request_ids.lock().expect("ids").as_slice(),
-        ["t-1"]
-    );
+    settle(|| {
+        let config = ToyConfig {
+            first_token_delay: Duration::from_millis(300),
+            tok_per_s: 100.0,
+            ..ToyConfig::default()
+        };
+        let server = ToyServer::start(config, 0).expect("toy server");
+        let target = target(&server);
+        let timing = stream_chat(
+            &target,
+            &body(&target, "one two three four", 101),
+            &options("t-1"),
+        );
+        assert_eq!(timing.outcome, Outcome::Complete);
+        let usage = timing.usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, 4);
+        assert_eq!(usage.completion_tokens, 101);
+        let sent = truth(&server);
+        let true_first = sent.first_s();
+        let ttft = timing.first_token_s().expect("ttft");
+        assert!(ttft >= 0.300, "ttft {ttft} is below the configured delay");
+        assert!(arrives_after_sending(&timing, &sent), "{timing:?} {sent:?}");
+        let rate = timing.decode_tok_s().expect("rate");
+        assert!((sent.due_s - 0.300).abs() < 1e-9, "due {}", sent.due_s);
+        assert_eq!(sent.sent_s.len(), 101);
+        assert!(keeps_its_schedule(&sent, 100.0), "{sent:?}");
+        assert!(timing.first_reasoning_s.is_none());
+        assert_eq!(timing.chunk_times_s.len(), 101);
+        assert!(timing.total_s >= timing.last_token_s.expect("last"));
+        assert_eq!(
+            server.stats.request_ids.lock().expect("ids").as_slice(),
+            ["t-1"]
+        );
+        let late = ttft - true_first;
+        let writing = sent.last_s() - true_first;
+        vec![
+            Timed::arrival("first token", ttft, true_first),
+            Timed::since_first("writing", 100.0 / rate, late, writing).within(3.0),
+        ]
+    });
 }
 
 #[test]
 fn separates_reasoning_and_content_and_measures_prefill() {
     let _serial = serial();
-    let config = ToyConfig {
-        first_token_delay: Duration::from_millis(20),
-        prefill_tok_per_s: Some(2000.0),
-        tok_per_s: 200.0,
-        reasoning_tokens: 40,
-        ..ToyConfig::default()
-    };
-    let server = ToyServer::start(config, 0).expect("toy server");
-    let target = target(&server);
-    let prompt = vec!["word"; 800].join(" ");
-    let timing = stream_chat(&target, &body(&target, &prompt, 80), &options("t-2"));
-    assert_eq!(timing.outcome, Outcome::Complete);
-    // 800 tokens at 2000 tok/s = 0.4 s, plus 20 ms fixed delay.
-    let sent = truth(&server);
-    let true_first = sent.first_s();
-    assert!((sent.due_s - 0.420).abs() < 1e-9, "due {}", sent.due_s);
-    assert!(keeps_its_schedule(&sent, 200.0), "{sent:?}");
-    let first_reasoning = timing.first_reasoning_s.expect("reasoning");
-    assert!(first_reasoning >= 0.420, "{first_reasoning}");
-    assert!(
-        within(first_reasoning, true_first, 5.0),
-        "{first_reasoning} vs {true_first}"
-    );
-    // 40 reasoning tokens: the content starts with the 41st token.
-    let first_content = timing.first_content_s.expect("content");
-    let gap = first_content - first_reasoning;
-    let true_gap = sent.sent_s[40] - true_first;
-    assert!(within(gap, true_gap, 12.0), "gap {gap} vs {true_gap}");
-    let prefill = timing.prefill_tok_s().expect("prefill");
-    assert!(within(prefill, 800.0 / true_first, 5.0), "{prefill}");
-    assert_eq!(timing.usage.expect("usage").reasoning_tokens, Some(40));
-    let rate = timing.decode_tok_s().expect("rate");
-    assert!(
-        within(rate, sent.tok_s(), 3.0),
-        "rate {rate} vs {}",
-        sent.tok_s()
-    );
+    settle(|| {
+        let config = ToyConfig {
+            first_token_delay: Duration::from_millis(20),
+            prefill_tok_per_s: Some(2000.0),
+            tok_per_s: 200.0,
+            reasoning_tokens: 40,
+            ..ToyConfig::default()
+        };
+        let server = ToyServer::start(config, 0).expect("toy server");
+        let target = target(&server);
+        let prompt = vec!["word"; 800].join(" ");
+        let timing = stream_chat(&target, &body(&target, &prompt, 80), &options("t-2"));
+        assert_eq!(timing.outcome, Outcome::Complete);
+        // 800 tokens at 2000 tok/s = 0.4 s, plus 20 ms fixed delay.
+        let sent = truth(&server);
+        let true_first = sent.first_s();
+        assert!((sent.due_s - 0.420).abs() < 1e-9, "due {}", sent.due_s);
+        assert!(keeps_its_schedule(&sent, 200.0), "{sent:?}");
+        let first_reasoning = timing.first_reasoning_s.expect("reasoning");
+        assert!(first_reasoning >= 0.420, "{first_reasoning}");
+        assert!(arrives_after_sending(&timing, &sent), "{timing:?} {sent:?}");
+        // 40 reasoning tokens: the content starts with the 41st token.
+        let first_content = timing.first_content_s.expect("content");
+        let gap = first_content - first_reasoning;
+        let true_gap = sent.sent_s[40] - true_first;
+        let prefill = timing.prefill_tok_s().expect("prefill");
+        assert_eq!(timing.usage.expect("usage").reasoning_tokens, Some(40));
+        let rate = timing.decode_tok_s().expect("rate");
+        let late = first_reasoning - true_first;
+        let writing = sent.last_s() - true_first;
+        vec![
+            Timed::arrival("first token", first_reasoning, true_first),
+            Timed::arrival("reading", 800.0 / prefill, true_first),
+            Timed::since_first("reasoning", gap, late, true_gap),
+            Timed::since_first("writing", 79.0 / rate, late, writing).within(3.0),
+        ]
+    });
 }
 
 #[test]
@@ -311,4 +317,23 @@ fn stream_without_terminating_event_counts_if_a_finish_reason_was_seen() {
     assert_eq!(timing.outcome, Outcome::Complete);
     assert_eq!(timing.finish_reason.as_deref(), Some("length"));
     assert_eq!(timing.usage.expect("usage").completion_tokens, 12);
+}
+
+/// The checks themselves: what a delay explains passes, what it does not is refused.
+#[test]
+fn delays_are_forgiven_and_wrong_values_are_not() {
+    let ok = |all: &[Timed]| truth::judge(all).map(|open| open.is_empty());
+    let first = |measured| Timed::arrival("first", measured, 1.0);
+    let window = |measured, late| Timed::since_first("window", measured, late, 1.0);
+    // Late once or twice, close once.
+    assert_eq!(ok(&[first(1.4), first(1.01), first(2.0)]), Ok(true));
+    // Always a tenth too long, or never close.
+    assert_eq!(ok(&[first(1.1), first(1.1), first(1.5)]), Ok(false));
+    // Too short once is enough, whatever the others say.
+    assert!(ok(&[first(1.0), first(0.99), first(1.0)]).is_err());
+    // The first token came late, so the time after it seems short; that alone says nothing.
+    assert_eq!(ok(&[window(0.7, 0.3)]), Ok(false));
+    assert_eq!(ok(&[window(0.7, 0.3), window(1.0, 0.001)]), Ok(true));
+    // Shorter than the delay explains.
+    assert!(ok(&[window(0.9, 0.001), window(1.0, 0.001)]).is_err());
 }
