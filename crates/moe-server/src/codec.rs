@@ -443,14 +443,23 @@ impl ToySplitter {
         }
     }
 
+    fn start_call(&mut self, events: &mut Vec<OutputEvent>) {
+        let name = String::from_utf8_lossy(&self.bytes).into_owned();
+        self.bytes.clear();
+        let index = self.call_index.map_or(0, |index| index + 1);
+        self.call_index = Some(index);
+        events.push(OutputEvent::ToolCallStart { index, name });
+    }
+
+    /// As the real parser: a name without `[ARGS]` is a call without arguments.
     fn close_call(&mut self, events: &mut Vec<OutputEvent>) {
-        if self.state == ToyState::ToolArguments
+        if self.state == ToyState::ToolName {
+            self.start_call(events);
+        }
+        if matches!(self.state, ToyState::ToolName | ToyState::ToolArguments)
             && let Some(index) = self.call_index
         {
             events.push(OutputEvent::ToolCallEnd { index });
-        }
-        if self.state == ToyState::ToolName {
-            self.bytes.clear();
         }
     }
 }
@@ -485,11 +494,7 @@ impl OutputSplitter for ToySplitter {
             }
             ToyCodec::ARGS => {
                 if self.state == ToyState::ToolName {
-                    let name = String::from_utf8_lossy(&self.bytes).into_owned();
-                    self.bytes.clear();
-                    let index = self.call_index.map_or(0, |index| index + 1);
-                    self.call_index = Some(index);
-                    events.push(OutputEvent::ToolCallStart { index, name });
+                    self.start_call(events);
                     self.state = ToyState::ToolArguments;
                 }
             }

@@ -1036,6 +1036,8 @@ struct Job {
     prompt_tokens: u32,
     max_tokens: u32,
     ends_in_thinking: bool,
+    /// The prompt offered tools. Without them a call the model writes anyway is text.
+    offers_tools: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -1277,7 +1279,10 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
         stops: std::mem::take(&mut job.params.stop),
         held: String::new(),
     };
-    let mut tool_calls = 0usize;
+    let mut calls = Calls {
+        offered: job.offers_tools,
+        ..Calls::default()
+    };
     let request_started = log.started;
 
     let (reason, finish) = loop {
@@ -1380,7 +1385,8 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
             sink,
             &mut stop,
             &mut logprobs,
-            &mut tool_calls,
+            &mut calls,
+            true,
         )
         .await
         {
@@ -1400,7 +1406,8 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
             sink,
             &mut stop,
             &mut logprobs,
-            &mut tool_calls,
+            &mut calls,
+            reason != "length",
         )
         .await
         {
@@ -1419,7 +1426,7 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
             }
         }
     }
-    let reason = if reason == "stop" && tool_calls > 0 {
+    let reason = if reason == "stop" && calls.count > 0 {
         "tool_calls"
     } else {
         reason
@@ -1437,17 +1444,37 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
     Outcome::Finished { reason, finish }
 }
 
+/// Tool calls of an answer.
+#[derive(Default)]
+struct Calls {
+    /// See [`Job::offers_tools`].
+    offered: bool,
+    count: usize,
+    /// The current call has no arguments so far.
+    blank: bool,
+}
+
 /// Turns parser events into deltas. `Ok(true)` means a stop string ended
-/// the answer.
+/// the answer. A call that ends without arguments gets an empty object, which clients can
+/// parse, unless the answer was cut off there (`whole` is `false`).
 async fn forward(
     inner: &Inner,
     parsed: &mut Vec<OutputEvent>,
     sink: &mut Sink,
     stop: &mut StopFilter,
     logprobs: &mut Vec<Value>,
-    tool_calls: &mut usize,
+    calls: &mut Calls,
+    whole: bool,
 ) -> Result<bool, Gone> {
     for event in parsed.drain(..) {
+        let event = match event {
+            OutputEvent::ToolCallStart { name, .. } if !calls.offered => OutputEvent::Text(name),
+            OutputEvent::ToolCallArguments { delta, .. } if !calls.offered => {
+                OutputEvent::Text(delta)
+            }
+            OutputEvent::ToolCallEnd { .. } if !calls.offered => continue,
+            other => other,
+        };
         let delta = match event {
             OutputEvent::Thinking(text) => Delta::Reasoning(text),
             OutputEvent::Text(text) => {
@@ -1465,7 +1492,8 @@ async fn forward(
                 if !held.is_empty() {
                     sink.delta(Delta::Content(held), logprobs).await?;
                 }
-                *tool_calls += 1;
+                calls.count += 1;
+                calls.blank = true;
                 Delta::ToolStart {
                     index,
                     id: tool_call_id(inner),
@@ -1473,8 +1501,13 @@ async fn forward(
                 }
             }
             OutputEvent::ToolCallArguments { index, delta } => {
+                calls.blank &= delta.trim().is_empty();
                 Delta::ToolArguments { index, text: delta }
             }
+            OutputEvent::ToolCallEnd { index } if calls.blank && whole => Delta::ToolArguments {
+                index,
+                text: "{}".to_owned(),
+            },
             OutputEvent::ToolCallEnd { .. } | OutputEvent::End => continue,
         };
         let empty = matches!(&delta, Delta::Reasoning(text) | Delta::ToolArguments { text, .. } if text.is_empty());
@@ -1825,6 +1858,7 @@ async fn chat_inner(
         prompt_tokens,
         max_tokens,
         ends_in_thinking: prompt.ends_in_thinking,
+        offers_tools: !params.chat.tools.is_empty(),
         params,
         _permit: permit,
     };

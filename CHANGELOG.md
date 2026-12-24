@@ -39,6 +39,10 @@
 - The rotation of the screened output matrix comes from 40 built-in texts instead of 16, conversations and tool calls
   among them. On texts it has not seen, a third fewer tokens are left after the first step; the tokens drawn are the
   same. Counted, not measured on a device. The program does not grow: the texts were in it for `--calibrate`.
+- A request that offers no tools, or has `tool_choice: "none"`, never gets `tool_calls` any more. If the model writes a
+  call all the same, it is text in `content` and `finish_reason` is `stop`. Before, a
+  client could take it for a call to one of its tools. A call without arguments has `"{}"` instead of an empty string, which is not JSON. Versions 0.1.0
+  to 0.2.1-rc.1 are affected.
 
 ## 0.2.1-rc.1
 
