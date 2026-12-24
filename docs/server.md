@@ -64,7 +64,7 @@ A field with the value `null` counts as absent.
 | `reasoning` | Nested form of the same: `{"effort": "high", "enabled": true}`. `enabled: false` asks for no reasoning |
 | `logprobs`, `top_logprobs` | Only if the engine reports the capability; `top_logprobs` up to the engine's limit (at most 20) |
 | `tools` | Functions (`type: "function"`). The JSON text of `parameters` goes into the prompt with the key order of the request |
-| `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt) |
+| `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt). Without a tool list the answer never has `tool_calls`: a call the model writes all the same is part of `content`, name and arguments in a row |
 | `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only if the engine reports grammar masking, else 400 `unsupported_response_format` |
 | `prompt_cache_key` | Names the conversation for the cache: hashed (FNV-1a, 64 bit) into the key the engine uses to find the state it holds for this conversation (see "Held conversations") |
 | `user` | Used as the cache key when there is no `prompt_cache_key` (hashed in its own name space, so it never equals a `prompt_cache_key`). The request header `X-Client-Request-Id` is not used for this: clients send a new one with every request |
@@ -395,7 +395,8 @@ Without `stream`:
 - `finish_reason`: `stop` (the model ended its turn, or a stop string matched), `length`
   (`max_tokens` or the context was reached), `tool_calls` (the model ended its turn and called at
   least one tool).
-- Tool call ids are nine letters and digits.
+- Tool call ids are nine letters and digits. A call without arguments has `"{}"`, so that `arguments` is JSON;
+  only where the answer was cut off (`length`) it can be empty or incomplete.
 - `logprobs.content` lists every generated text token (reasoning included, control tokens not) with
   `token`, `logprob`, `bytes` and `top_logprobs`. A token that is part of a character shows as
   U+FFFD in `token`; `bytes` is exact.

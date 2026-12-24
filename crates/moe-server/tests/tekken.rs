@@ -187,6 +187,33 @@ async fn real_output_is_split_into_reasoning_text_and_tool_calls() {
         tokens.len()
     );
 
+    // Without tools the same answer is text, and a call without `[ARGS]` has an empty object.
+    let plain = json!({"model": MODEL, "messages": [{"role": "user", "content": "Wetter?"}]});
+    let untooled = server.post(&plain).await.json()["choices"][0].clone();
+    assert_eq!(untooled["finish_reason"], "stop");
+    assert_eq!(
+        untooled["message"]["content"],
+        "Größe: 😀 日本語wetter{\"ort\": \"Köln\"}"
+    );
+    assert_eq!(untooled["message"].get("tool_calls"), None);
+    let special = |name: &str| codec.tokenizer().special_id(name).unwrap();
+    let mut bare = vec![special("[TOOL_CALLS]")];
+    bare.extend(codec.tokenizer().encode("uhr").unwrap());
+    bare.push(special("</s>"));
+    server.engine.set_script(ToyScript {
+        tokens: bare,
+        ..ToyScript::default()
+    });
+    let response = server
+        .send("POST", "/v1/chat/completions", &[], raw.as_bytes())
+        .await;
+    let bare = &response.json()["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(bare["function"], json!({"name": "uhr", "arguments": "{}"}));
+    server.engine.set_script(ToyScript {
+        tokens: tokens.clone(),
+        ..ToyScript::default()
+    });
+
     // Second turn with the ids the server made up.
     let id = call["id"].as_str().unwrap();
     let second = json!({"model": MODEL, "tools": serde_json::from_str::<Value>(TOOLS).unwrap(),

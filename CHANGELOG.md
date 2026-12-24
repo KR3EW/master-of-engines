@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A request that offers no tools, or has `tool_choice: "none"`, never gets `tool_calls` any more. If the model writes a
+  call all the same, it is text in `content` and `finish_reason` is `stop`. Before, a
+  client could take it for a call to one of its tools. A call without arguments has `"{}"` instead of an empty string, which is not JSON. Versions 0.1.0
+  to 0.2.1-rc.1 are affected.
+
 ## 0.2.1-rc.1
 
 A preview for people who want to measure. **Nothing in this section has run on the device yet, so it says nothing about

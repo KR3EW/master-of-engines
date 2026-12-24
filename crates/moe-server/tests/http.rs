@@ -561,6 +561,137 @@ async fn tool_calls_round_trip() {
     }
 }
 
+/// Text, finish reason and tool calls (name and arguments) of an answer, without and with a stream.
+async fn both_ways(
+    server: &common::TestServer,
+    body: &Value,
+) -> [(String, String, Vec<(String, String)>); 2] {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let answer = server.post(body).await.json();
+    let choice = &answer["choices"][0];
+    let calls = choice["message"]["tool_calls"].as_array().map(|calls| {
+        let pair = |c: &Value| {
+            (
+                text(&c["function"]["name"]),
+                text(&c["function"]["arguments"]),
+            )
+        };
+        calls.iter().map(pair).collect()
+    });
+    let collected = (
+        text(&choice["message"]["content"]),
+        text(&choice["finish_reason"]),
+        calls.unwrap_or_default(),
+    );
+    let events = server
+        .post(&with(body.clone(), json!({"stream": true})))
+        .await
+        .events();
+    let mut streamed = (String::new(), String::new(), Vec::new());
+    for event in &events {
+        let choice = &event["choices"][0];
+        streamed.0.push_str(&text(&choice["delta"]["content"]));
+        streamed.1.push_str(&text(&choice["finish_reason"]));
+        for delta in choice["delta"]["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = delta["function"]["name"].as_str() {
+                streamed.2.push((name.to_owned(), String::new()));
+            }
+            let index = delta["index"].as_u64().unwrap() as usize;
+            streamed.2[index]
+                .1
+                .push_str(&text(&delta["function"]["arguments"]));
+        }
+    }
+    [collected, streamed]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_nobody_offered_a_tool_for_is_text() {
+    let tools = json!([{"type": "function", "function": {"name": "wetter"}}]);
+    let call = r#"{"ort": "Köln"}"#;
+    let server = start(ToyScript {
+        tokens: script_tokens("", "Moment. ", &[("wetter", call)]),
+        ..ToyScript::default()
+    })
+    .await;
+    for extra in [
+        json!({}),
+        json!({"tools": []}),
+        json!({"tool_choice": "none"}),
+        json!({"tools": tools, "tool_choice": "none"}),
+    ] {
+        for (text, reason, calls) in both_ways(&server, &with(user("x"), extra.clone())).await {
+            assert_eq!(text, format!("Moment. wetter{call}"), "{extra}");
+            assert_eq!(reason, "stop", "{extra}");
+            assert_eq!(calls, [], "{extra}");
+        }
+    }
+    // A stop string holds for that text too.
+    let body = with(user("x"), json!({"stop": "ort"}));
+    for (text, reason, calls) in both_ways(&server, &body).await {
+        assert_eq!(
+            (text.as_str(), reason.as_str()),
+            ("Moment. wetter{\"", "stop")
+        );
+        assert_eq!(calls, []);
+    }
+    // The call ends reasoning the model did not close, as it does with tools.
+    let mut tokens = vec![ToyCodec::THINK];
+    tokens.extend(ToyCodec::text("Hm"));
+    tokens.extend(script_tokens("", "", &[("wetter", call)]));
+    server.engine.set_script(ToyScript {
+        tokens,
+        ..ToyScript::default()
+    });
+    for (text, reason, calls) in both_ways(&server, &user("x")).await {
+        assert_eq!((text, reason.as_str()), (format!("wetter{call}"), "stop"));
+        assert_eq!(calls, []);
+    }
+    // Offered, it stays a call.
+    for (_, reason, calls) in both_ways(&server, &with(user("x"), json!({"tools": tools}))).await {
+        assert_eq!(reason, "tool_calls");
+        assert_eq!(calls, [("wetter".to_owned(), call.to_owned())]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_without_arguments_has_an_empty_object() {
+    let tools = json!([{"type": "function", "function": {"name": "uhr"}}]);
+    let body = with(user("x"), json!({"tools": tools}));
+    let named = [vec![ToyCodec::TOOL_CALLS], ToyCodec::text("uhr")].concat();
+    let blank = [named.clone(), vec![ToyCodec::ARGS]].concat();
+    let server = start(ToyScript::default()).await;
+    let script = |tokens: Vec<u32>| ToyScript {
+        tokens,
+        ..ToyScript::default()
+    };
+    // No `[ARGS]`, `[ARGS]` with nothing behind it, two calls in a row.
+    let end = [ToyCodec::EOS];
+    for (tokens, count) in [
+        ([&named[..], &end].concat(), 1),
+        ([&blank[..], &end].concat(), 1),
+        ([&named[..], &blank, &end].concat(), 2),
+    ] {
+        server.engine.set_script(script(tokens));
+        for (_, reason, calls) in both_ways(&server, &body).await {
+            assert_eq!(reason, "tool_calls");
+            assert_eq!(calls, vec![("uhr".to_owned(), "{}".to_owned()); count]);
+        }
+    }
+    // Cut off by the limit it is no whole call, and nothing is made up.
+    let limit = u32::try_from(blank.len()).unwrap();
+    let cut = [blank, ToyCodec::text(r#"{"a": 1}"#)].concat();
+    server.engine.set_script(script(cut));
+    for (_, reason, calls) in both_ways(&server, &with(body, json!({"max_tokens": limit}))).await {
+        assert_eq!(reason, "length");
+        assert_eq!(calls, [("uhr".to_owned(), String::new())]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_and_unsupported_parameters_are_named() {
     let server = start(say("ok")).await;
