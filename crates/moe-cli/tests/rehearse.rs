@@ -116,3 +116,33 @@ fn every_start_gets_as_far_as_its_first_request() {
         faults.join("\n")
     );
 }
+
+/// What `moe tune` does between its measurements: after every change of the switches the running
+/// process has to use exactly the kernels of a fresh start with them, each proven alone twice, and
+/// after the change back those from before. Then measuring, stopping, going on and the file.
+/// Takes minutes, so without `MOE_REHEARSE_PAIRS=1` only for two users, who have few switches.
+#[test]
+fn switching_gives_the_kernels_of_a_fresh_start() {
+    let Some(model) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
+        eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+        return;
+    };
+    let tekken = Path::new(&model).join("tekken.json");
+    let tekken = tekken.to_str().unwrap();
+    let pairs = std::env::var("MOE_REHEARSE_PAIRS").is_ok_and(|v| v == "1");
+    let only = std::env::var("MOE_REHEARSE_USERS").ok();
+    let users: Vec<&str> = match &only {
+        Some(one) => vec![one],
+        None if pairs => vec!["1", "2", "4", "8"],
+        None => vec!["2"],
+    };
+    for users in users {
+        let done = moe(&["--tune", "--users", users, "--tekken", tekken]);
+        let log = String::from_utf8_lossy(&done.stderr);
+        let end: Vec<&str> = log.lines().rev().take(4).collect();
+        assert!(done.status.success(), "{users} users: {end:#?}");
+        let said: Value = serde_json::from_slice(&done.stdout).unwrap();
+        assert!(said["sets"].as_array().unwrap().len() >= 3, "{said}");
+        println!("{said}");
+    }
+}

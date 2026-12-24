@@ -18,7 +18,7 @@ const OWN_VARIABLES: &[&str] = &[
 ];
 
 /// Conversations on disk. Without a directory nothing of a conversation is ever written.
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 struct DiskArgs {
     /// Write finished conversations to this directory when nothing else is to do, and take
     /// them back from there when their memory was needed: seconds instead of minutes of
@@ -108,7 +108,7 @@ fn disk_origin(
 }
 
 /// Arguments of `moe serve`.
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 pub struct Args {
     /// Directory with params.json, the weight files and tekken.json.
     #[arg(long)]
@@ -154,6 +154,11 @@ pub struct Args {
     /// May be given up to eight times. Needs room for finished conversations.
     #[arg(long, value_name = "FILE")]
     read_first: Vec<PathBuf>,
+    /// With --device-profile radeon-8060s: switch on what `moe tune` found faster on this
+    /// machine. Results of another device, driver, version of moe or power setting are not
+    /// used, and the log says so.
+    #[arg(long)]
+    tuned: bool,
     /// Print the memory plan of the Vulkan backend for these settings (weights and the
     /// estimated runtime buffers, from the headers alone) as JSON and exit without loading.
     #[arg(long)]
@@ -229,7 +234,7 @@ fn choose_sources(config: &mut moe_engine::EngineConfig, sources: &str) {
 
 /// Which signal asked the server to stop.
 #[derive(Clone, Copy)]
-enum Signal {
+pub(crate) enum Signal {
     Interrupt,
     Terminate,
 }
@@ -244,7 +249,7 @@ impl Signal {
 }
 
 /// Completes on SIGINT or SIGTERM.
-async fn signal() -> Signal {
+pub(crate) async fn signal() -> Signal {
     let interrupt = async {
         let _ = tokio::signal::ctrl_c().await;
         Signal::Interrupt
@@ -276,12 +281,71 @@ impl Args {
     }
 
     fn shares_passes(&self) -> bool {
-        self.pass_rule.is_some()
-            || self.pass_users.is_some()
-            || self.draft_users.is_some()
-            || self.read_pause_ms.is_some()
-            || self.join_prompts.is_some()
-            || self.long_answer_after.is_some()
+        self.sharing() != Sharing::default()
+    }
+
+    fn sharing(&self) -> Sharing {
+        Sharing {
+            pass_rule: self.pass_rule.clone(),
+            pass_users: self.pass_users,
+            draft_users: self.draft_users,
+            read_pause_ms: self.read_pause_ms,
+            join_prompts: self.join_prompts,
+            long_answer_after: self.long_answer_after,
+        }
+    }
+
+    /// Takes the options among the switches of `moe tune`. What the command line names stays.
+    /// Returns the switches that stay off because of it.
+    pub(crate) fn take_options(&mut self, switches: &[&'static str]) -> Vec<&'static str> {
+        let found = Sharing::of(switches);
+        let mut stay = Vec::new();
+        if found.join_prompts.is_some() {
+            match self.join_prompts {
+                None => self.join_prompts = found.join_prompts,
+                Some(_) => stay.push("join_prompts"),
+            }
+        }
+        if found.pass_rule.is_some() {
+            // Limits given on the command line are a rule of their own.
+            let named = self.pass_rule.is_some() || self.pass_users.is_some();
+            if named || self.draft_users.is_some() {
+                stay.push("pass_rule");
+            } else {
+                self.pass_rule = found.pass_rule;
+            }
+        }
+        stay
+    }
+}
+
+/// The options about several users.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Sharing {
+    pass_rule: Option<String>,
+    pass_users: Option<u32>,
+    draft_users: Option<u32>,
+    read_pause_ms: Option<u32>,
+    join_prompts: Option<u32>,
+    long_answer_after: Option<u32>,
+}
+
+impl Sharing {
+    /// With these switches of `moe tune`.
+    pub(crate) fn of(switches: &[&str]) -> Sharing {
+        let mut out = Sharing::default();
+        for s in switches.iter().filter_map(|n| crate::tune_rules::find(n)) {
+            match s.set {
+                crate::tune_rules::Set::Option("join_prompts", n) => {
+                    out.join_prompts = n.parse().ok();
+                }
+                crate::tune_rules::Set::Option("pass_rule", rule) => {
+                    out.pass_rule = Some(rule.into());
+                }
+                _ => {}
+            }
+        }
+        out
     }
 }
 
@@ -331,9 +395,9 @@ fn room_message(
 }
 
 /// How `users` conversations share the passes and the reading of prompts.
-fn share_passes(
+pub(crate) fn share_passes(
     config: &mut moe_engine::EngineConfig,
-    args: &Args,
+    args: &Sharing,
     users: usize,
 ) -> Result<(), String> {
     use moe_engine::PassRule;
@@ -403,7 +467,18 @@ fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), Str
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
+    let mut chosen;
+    let args = if args.tuned {
+        chosen = args.clone();
+        log(&crate::tuned::use_in(&mut chosen)?);
+        &chosen
+    } else {
+        args
+    };
     let mut backend = args.backend.clone();
+    if backend.accuracy == Some(crate::calibrate::Accuracy::Close) && !backend.rehearsal {
+        crate::tuned::allow_close()?;
+    }
     grows_for_one(&backend)?;
     backend.resolve_profile()?;
     if backend.profile.is_some() && backend.vision.is_some() && !backend.rehearsal {
@@ -505,7 +580,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut engine_config = model::engine_config(&loaded, draft);
     if backend.profile.is_some() || backend.users.is_some() {
         let users = backend.users.unwrap_or(1) as usize;
-        share_passes(&mut engine_config, args, users)?;
+        share_passes(&mut engine_config, &args.sharing(), users)?;
         config.max_concurrent = users;
     } else if args.shares_passes() {
         return Err(
@@ -727,7 +802,11 @@ mod tests {
         let joined = |more: &[&str], users| {
             let args = Line::try_parse_from([&["serve", "--model", "m"], more].concat());
             let mut config = moe_engine::EngineConfig::default();
-            share_passes(&mut config, &args.map_err(|e| e.to_string())?.args, users)?;
+            share_passes(
+                &mut config,
+                &args.map_err(|e| e.to_string())?.args.sharing(),
+                users,
+            )?;
             Ok::<_, String>(config.join_prompts)
         };
         assert_eq!(joined(&[], 8), Ok(1));
@@ -799,7 +878,7 @@ mod tests {
                 draft: moe_engine::Policy::FixedDepth(1),
                 ..Default::default()
             };
-            share_passes(&mut config, &args, 8)?;
+            share_passes(&mut config, &args.sharing(), 8)?;
             Ok::<_, String>((
                 config.pass_rule,
                 config.conversations_per_pass,

@@ -145,8 +145,20 @@ pub fn run(args: &Args) -> Result<String, String> {
     });
     let mut all: BTreeMap<String, Kernel> = BTreeMap::new();
     let walked = settings.len();
+    let mut results: Vec<(usize, Recorded)> = Vec::new();
     for (i, result) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        for (source, keys) in result? {
+        results.push((i, result?));
+    }
+    if args.only.is_none() {
+        // The checks `moe tune` begins with.
+        let target = moe_vk::device::WalkDevice::Named(moe_vk::device::WALK_DEVICES[0].name.into());
+        let sources =
+            moe_vk::selfcheck::sources(target, access.clone()).map_err(|e| e.to_string())?;
+        results.push((settings.len(), sources));
+        settings.push(("checks of moe tune".into(), String::new(), 0, 0));
+    }
+    for (i, result) in results {
+        for (source, keys) in result {
             let k = all.entry(source.module).or_insert_with(|| Kernel {
                 glsl: source.glsl,
                 keys: Vec::new(),

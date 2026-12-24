@@ -29,6 +29,9 @@ pub struct Args {
     /// Users of this start.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
     users: u32,
+    /// Go through what `moe tune` does between its measurements instead.
+    #[arg(long, conflicts_with = "with")]
+    tune: bool,
     /// A `tekken.json`, of any model.
     #[arg(long)]
     tekken: Option<PathBuf>,
@@ -253,6 +256,9 @@ pub fn run(args: &Args) -> Result<String, String> {
     let tekken = args.tekken.as_deref().ok_or("--tekken is missing")?;
     std::fs::copy(tekken, model.join("tekken.json"))
         .map_err(|e| format!("{}: {e}", tekken.display()))?;
+    if args.tune {
+        return crate::tune::rehearse(&model, args.users);
+    }
     let file = scratch.0.join("profile.json");
     let serve = arguments(&model, &file, args.users, &with)?;
     crate::serve::run(&serve)?;

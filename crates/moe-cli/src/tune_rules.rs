@@ -1,0 +1,675 @@
+//! What `moe tune` tries and when a switch counts as faster. Nothing here touches a device.
+//!
+//! A switch wins only if all of this holds; a gain in both pairs alone happens in one of six
+//! cases without any effect:
+//!
+//! 1. every answer has the tokens it has without the switch;
+//! 2. the gain reaches the threshold of the switch, and at least [`LEAST`] percent;
+//! 3. both measurements with it are better than both without;
+//! 4. the gain is larger than what the spread between equal measurements explains, as measured
+//!    in this run ([`Noise`]);
+//! 5. nothing else that was measured beside it got slower by the same standard.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Smallest gain in percent that counts, whatever the threshold of a switch says.
+pub const LEAST: f64 = 1.0;
+
+/// Which part of the work a switch changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    Prompts,
+    Writing,
+    /// Only with several users.
+    Together,
+}
+
+/// Where a switch is set.
+#[derive(Clone, Copy, Debug)]
+pub enum Set {
+    /// In `prefill` of the profile.
+    Prefill(&'static str),
+    /// In `write.fast`.
+    Write(&'static str, &'static str),
+    /// At the top of the profile.
+    Top(&'static str, Setting),
+    /// An option of `moe serve`.
+    Option(&'static str, &'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Setting {
+    On,
+    Number(u32),
+}
+
+/// A gain that is asked for: of this measure, in percent or in its unit.
+#[derive(Clone, Copy, Debug)]
+pub enum Need {
+    Percent(&'static str, f64),
+    Amount(&'static str, f64),
+}
+
+pub struct Switch {
+    pub name: &'static str,
+    pub part: Part,
+    pub set: Set,
+    /// One of these is enough.
+    pub needs: &'static [Need],
+    /// Part of `--quick`.
+    pub quick: bool,
+    /// Rounds differently, so its answers may have other tokens.
+    pub rounds: bool,
+}
+
+const fn switch(name: &'static str, part: Part, set: Set, needs: &'static [Need]) -> Switch {
+    Switch {
+        name,
+        part,
+        set,
+        needs,
+        quick: false,
+        rounds: false,
+    }
+}
+
+const fn quick(s: Switch) -> Switch {
+    Switch { quick: true, ..s }
+}
+
+pub const READ_SHORT: &str = "read_short_ms";
+pub const READ_MIDDLE: &str = "read_middle_ms";
+pub const READ_LONG: &str = "read_long_ms";
+pub const WRITE: &str = "write_tokens_per_s";
+pub const EDIT: &str = "edit_tokens_per_s";
+pub const PASS: [(&str, u64); 4] = [
+    ("pass_1_row_ms", 1),
+    ("pass_2_rows_ms", 2),
+    ("pass_4_rows_ms", 4),
+    ("pass_8_rows_ms", 8),
+];
+pub const TOGETHER: &str = "together_tokens_per_s";
+pub const LAST_FIRST: &str = "last_first_token_ms";
+
+use Need::{Amount, Percent};
+use Part::{Prompts, Together, Writing};
+use Set::{Option as Line, Prefill, Top, Write};
+
+/// All switches that are off in the profile and can change while the weights stay, in the order
+/// they are measured: by the gain counted or computed for them, not measured.
+pub const SWITCHES: &[Switch] = &[
+    quick(switch(
+        "gdp_beside",
+        Prompts,
+        Prefill("gdp_beside"),
+        &[Percent(READ_LONG, 1.5)],
+    )),
+    quick(switch(
+        "final_stretch_us",
+        Writing,
+        Top("final_stretch_us", Setting::Number(300)),
+        &[Percent(WRITE, 1.0)],
+    )),
+    quick(switch(
+        "pdense_live",
+        Prompts,
+        Prefill("pdense_live"),
+        &[Percent(READ_SHORT, 2.0)],
+    )),
+    quick(switch(
+        "head_scan",
+        Writing,
+        Write("head_scan", "copy"),
+        &[Percent(WRITE, 1.0)],
+    )),
+    quick(switch(
+        "expert_lean",
+        Prompts,
+        Prefill("expert_lean"),
+        &[Percent(READ_LONG, 1.3)],
+    )),
+    quick(switch(
+        "attn_fetch",
+        Writing,
+        Write("attn_fetch", "together"),
+        &[Amount(PASS[0].0, 0.1), Amount(PASS[1].0, 0.1)],
+    )),
+    Switch {
+        rounds: true,
+        ..switch(
+            "small_experts",
+            Prompts,
+            Prefill("small_experts"),
+            &[Amount(READ_SHORT, 25.0)],
+        )
+    },
+    switch(
+        "dense_blocks",
+        Prompts,
+        Prefill("dense_blocks"),
+        &[Percent(READ_LONG, 1.3)],
+    ),
+    switch(
+        "join",
+        Writing,
+        Top("join", Setting::On),
+        &[Percent(WRITE, 1.0)],
+    ),
+    switch(
+        "expert_space",
+        Prompts,
+        Prefill("expert_space"),
+        &[Percent(READ_LONG, 1.0)],
+    ),
+    switch(
+        "moe_up",
+        Writing,
+        Write("moe_up", "first"),
+        &[Percent(WRITE, 1.0)],
+    ),
+    switch(
+        "moe_beside",
+        Prompts,
+        Prefill("moe_beside"),
+        &[Percent(READ_LONG, 1.0)],
+    ),
+    switch(
+        "draft_order",
+        Writing,
+        Write("draft_order", "chains"),
+        &[Percent(WRITE, 1.0)],
+    ),
+    switch(
+        "even_rows",
+        Prompts,
+        Prefill("even_rows"),
+        &[Percent(READ_LONG, 1.0)],
+    ),
+    switch(
+        "attn_uniform",
+        Writing,
+        Write("attn_uniform", "cast"),
+        &[Percent(WRITE, 1.0)],
+    ),
+    quick(switch(
+        "join_prompts",
+        Together,
+        Line("join_prompts", "2"),
+        &[Percent(LAST_FIRST, 1.0)],
+    )),
+    quick(switch(
+        "pass_rule",
+        Together,
+        Line("pass_rule", "cost"),
+        &[Percent(TOGETHER, 2.0)],
+    )),
+    quick(switch(
+        "eight_rows_quad8",
+        Together,
+        Write("eight_rows", "quad8"),
+        &[Amount(PASS[3].0, 1.0)],
+    )),
+    switch(
+        "eight_rows_quad4",
+        Together,
+        Write("eight_rows", "quad4"),
+        &[Amount(PASS[3].0, 1.0)],
+    ),
+    switch(
+        "mtp_context",
+        Together,
+        Write("mtp_context", "rows"),
+        &[Amount(PASS[2].0, 0.3), Amount(PASS[3].0, 0.3)],
+    ),
+];
+
+/// Switches that exclude each other: the one that gains more stays.
+const EITHER: [[&str; 2]; 2] = [
+    ["small_experts", "expert_space"],
+    ["eight_rows_quad4", "eight_rows_quad8"],
+];
+
+/// Switches of a profile that this command leaves alone, and why.
+pub const LEFT_ALONE: &[(&str, &str)] = &[
+    (
+        "mul_add",
+        "gives other tokens; how close they are to the original model has to be measured first",
+    ),
+    ("copy_blocks", "can change single tokens"),
+];
+
+pub fn find(name: &str) -> Option<&'static Switch> {
+    SWITCHES.iter().find(|s| s.name == name)
+}
+
+/// Sets these switches in a profile. Options of the command line are left out.
+pub fn apply(profile: &mut Value, names: &[&str]) {
+    for s in names.iter().filter_map(|n| find(n)) {
+        match s.set {
+            Prefill(key) => profile["prefill"][key] = true.into(),
+            Write(key, value) => profile["write"]["fast"][key] = value.into(),
+            Top(key, Setting::On) => profile[key] = true.into(),
+            Top(key, Setting::Number(n)) => profile[key] = n.into(),
+            Line(..) => {}
+        }
+    }
+}
+
+/// What one set of runs gave.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub values: BTreeMap<String, f64>,
+    /// Digest of the tokens of every answer.
+    pub answers: BTreeMap<String, String>,
+}
+
+impl Reading {
+    /// Four decimals, so that the file gives back the same number.
+    pub fn put(&mut self, measure: &str, value: f64) {
+        self.values
+            .insert(measure.into(), (value * 1e4).round() / 1e4);
+    }
+}
+
+/// The four readings of one switch: without, with, with, without.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Block {
+    pub before: Reading,
+    pub first: Reading,
+    pub second: Reading,
+    pub after: Reading,
+}
+
+impl Block {
+    fn four(&self, measure: &str) -> Option<[f64; 4]> {
+        let v = |r: &Reading| r.values.get(measure).copied().filter(|v| *v > 0.0);
+        Some([
+            v(&self.before)?,
+            v(&self.after)?,
+            v(&self.first)?,
+            v(&self.second)?,
+        ])
+    }
+
+    /// Gain in percent and in the unit of the measure, and whether all four comparisons agree.
+    fn gain(&self, measure: &str) -> Option<(f64, f64, bool)> {
+        let [a, b, x, y] = self.four(measure)?;
+        let sign = if higher_is_better(measure) { 1.0 } else { -1.0 };
+        let (without, with) = ((a + b) / 2.0, (x + y) / 2.0);
+        let amount = sign * (with - without);
+        let agree = [a, b]
+            .iter()
+            .all(|p| [x, y].iter().all(|q| sign * (q - p) * amount > 0.0));
+        Some((100.0 * amount / without, amount, agree))
+    }
+}
+
+pub fn higher_is_better(measure: &str) -> bool {
+    [WRITE, EDIT, TOGETHER].contains(&measure)
+}
+
+/// How far equal measurements lie apart: standard deviation in percent of one, over all pairs
+/// of a run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Noise {
+    pub percent: f64,
+    pub pairs: usize,
+}
+
+impl Noise {
+    pub fn of<'a>(blocks: impl Iterator<Item = &'a Block>, measure: &str) -> Option<Noise> {
+        let mut squares = Vec::new();
+        for [a, b, x, y] in blocks.filter_map(|b| b.four(measure)) {
+            for (p, q) in [(a, b), (x, y)] {
+                squares.push((200.0 * (p - q) / (p + q)).powi(2) / 2.0);
+            }
+        }
+        let pairs = squares.len();
+        (pairs > 0).then(|| Noise {
+            percent: (squares.iter().sum::<f64>() / pairs as f64).sqrt(),
+            pairs,
+        })
+    }
+
+    /// The gain in percent that chance reaches in one of twenty cases, or with `choices`
+    /// measures to win by in one of twenty over all of them.
+    fn bar(self, choices: usize) -> f64 {
+        // Student's t for one side, by the number of pairs.
+        const ONE: [f64; 10] = [6.31, 2.92, 2.35, 2.13, 2.02, 1.94, 1.89, 1.86, 1.83, 1.81];
+        const TWO: [f64; 10] = [12.7, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23];
+        let table = if choices > 1 { TWO } else { ONE };
+        table[self.pairs.clamp(1, 10) - 1] * self.percent
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Faster by this many percent.
+    Faster(f64),
+    /// Not faster, or by less than asked for.
+    NotFaster,
+    /// Better on average, but not beyond the spread of equal measurements.
+    WithinNoise,
+    /// Faster in one thing and slower in another.
+    SlowerElsewhere(String),
+    /// Answers with other tokens.
+    OtherTokens,
+    /// Faster, but rounds differently and nobody asked for that (`--allow-rounding`).
+    RoundsDifferently(f64),
+    NotMeasured(String),
+}
+
+impl Verdict {
+    /// For people.
+    pub fn text(&self) -> String {
+        match self {
+            Verdict::Faster(g) => format!("faster by {g:.1} %"),
+            Verdict::NotFaster => "not faster, or by too little".into(),
+            Verdict::WithinNoise => "unclear: within the spread of equal measurements".into(),
+            Verdict::SlowerElsewhere(m) => format!("faster, but {m} got worse"),
+            Verdict::OtherTokens => "LOCKED: other tokens".into(),
+            Verdict::RoundsDifferently(g) => {
+                format!("faster by {g:.1} %, but rounds differently (--allow-rounding)")
+            }
+            Verdict::NotMeasured(why) => format!("not measured: {why}"),
+        }
+    }
+}
+
+/// The verdict on one switch. `blocks`: all of this run, for the spread.
+pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool) -> Verdict {
+    let same = |a: &Reading, b: &Reading| a.answers == b.answers && !a.answers.is_empty();
+    if !same(&block.before, &block.after) || !same(&block.first, &block.second) {
+        return Verdict::OtherTokens;
+    }
+    if !s.rounds && !same(&block.before, &block.first) {
+        return Verdict::OtherTokens;
+    }
+    let noise = |m: &str| Noise::of(blocks.iter().copied(), m);
+    let (mut best, mut unclear, mut seen) = (None::<f64>, false, false);
+    for need in s.needs {
+        let (Percent(measure, least) | Amount(measure, least)) = *need;
+        let Some((percent, amount, agree)) = block.gain(measure) else {
+            continue;
+        };
+        seen = true;
+        let gained = if matches!(need, Percent(..)) {
+            percent
+        } else {
+            amount
+        };
+        if gained < least || percent < LEAST {
+            continue;
+        }
+        match noise(measure) {
+            Some(n) if agree && percent > n.bar(s.needs.len()) => {
+                best = Some(best.map_or(percent, |b| b.max(percent)));
+            }
+            _ => unclear = true,
+        }
+    }
+    let Some(best) = best else {
+        return if !seen {
+            Verdict::NotMeasured("the passes it changes did not occur".into())
+        } else if unclear {
+            Verdict::WithinNoise
+        } else {
+            Verdict::NotFaster
+        };
+    };
+    if let Some(measure) = slower(block, blocks) {
+        return Verdict::SlowerElsewhere(measure);
+    }
+    if s.rounds && !allow_rounding {
+        return Verdict::RoundsDifferently(best);
+    }
+    Verdict::Faster(best)
+}
+
+/// Whether a user notices this measure. The time of a pass is none: a switch that shares passes
+/// differently changes what a pass of so many rows holds.
+fn counts(measure: &str) -> bool {
+    !measure.starts_with("pass_")
+}
+
+/// A measure that got clearly worse.
+fn slower(block: &Block, blocks: &[&Block]) -> Option<String> {
+    let clearly = |m: &&String| {
+        let noise = Noise::of(blocks.iter().copied(), m);
+        matches!((block.gain(m), noise), (Some((percent, _, true)), Some(n))
+            if -percent >= LEAST && -percent > n.bar(1))
+    };
+    let mut measures = block.before.values.keys().filter(|m| counts(m));
+    measures.find(clearly).cloned()
+}
+
+/// The winners that can be on together.
+pub fn together(verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
+    let gain = |name: &str| match verdicts.get(name) {
+        Some(Verdict::Faster(g)) => Some(*g),
+        _ => None,
+    };
+    let loses = |name: &str| {
+        EITHER.iter().any(|pair| {
+            let [a, b] = pair.map(|n| gain(n).unwrap_or(f64::MIN));
+            name == pair[if a >= b { 1 } else { 0 }] && a.min(b) > f64::MIN
+        })
+    };
+    let names = SWITCHES.iter().map(|s| s.name);
+    names.filter(|n| gain(n).is_some() && !loses(n)).collect()
+}
+
+/// Whether all winners at once are as good as they were one by one: the same tokens, nothing
+/// clearly slower and something clearly faster.
+pub fn judge_together(block: &Block, blocks: &[&Block], rounds: bool) -> Result<(), String> {
+    if block.before.answers != block.after.answers || block.first.answers != block.second.answers {
+        return Err("answers are not repeatable".into());
+    }
+    if !rounds && block.before.answers != block.first.answers {
+        return Err("other tokens than without them".into());
+    }
+    if let Some(measure) = slower(block, blocks) {
+        return Err(format!("{measure} got worse"));
+    }
+    let faster = block.before.values.keys().filter(|m| counts(m)).any(|m| {
+        let noise = Noise::of(blocks.iter().copied(), m);
+        matches!((block.gain(m), noise), (Some((percent, _, true)), Some(n))
+            if percent >= LEAST && percent > n.bar(1))
+    });
+    if faster {
+        Ok(())
+    } else {
+        Err("no gain beyond the noise".into())
+    }
+}
+
+/// The gains of a block for people: every measure without, with, and the change in percent.
+pub fn table(block: &Block) -> Value {
+    let rows = block.before.values.keys().filter_map(|m| {
+        let [a, b, x, y] = block.four(m)?;
+        let (percent, ..) = block.gain(m)?;
+        let round = |v: f64, by: f64| (v * by).round() / by;
+        Some((
+            m.clone(),
+            json!({"without": round((a + b) / 2.0, 100.0), "with": round((x + y) / 2.0, 100.0),
+                   "gain_percent": round(percent, 10.0)}),
+        ))
+    });
+    Value::Object(rows.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reading(values: &[(&str, f64)], tokens: &str) -> Reading {
+        Reading {
+            values: values.iter().map(|(m, v)| ((*m).into(), *v)).collect(),
+            answers: [("a".to_owned(), tokens.to_owned())].into(),
+        }
+    }
+    /// Without: 100 and `100 + spread`; with: `v` and `v + spread`.
+    fn block(measure: &str, v: f64, spread: f64) -> Block {
+        Block {
+            before: reading(&[(measure, 100.0)], "t"),
+            first: reading(&[(measure, v)], "t"),
+            second: reading(&[(measure, v + spread)], "t"),
+            after: reading(&[(measure, 100.0 + spread)], "t"),
+        }
+    }
+    fn verdict(name: &str, b: &Block) -> Verdict {
+        judge(find(name).unwrap(), b, &[b, b, b], false)
+    }
+
+    /// No switch can win by less than one percent, however quiet the machine is.
+    #[test]
+    fn no_switch_wins_below_the_least_gain() {
+        for s in SWITCHES {
+            for need in s.needs {
+                let (Percent(m, _) | Amount(m, _)) = *need;
+                let sign = if higher_is_better(m) { 1.0 } else { -1.0 };
+                let b = block(m, 100.0 + sign * 0.9, 0.0);
+                assert_ne!(verdict(s.name, &b), Verdict::Faster(0.9), "{}", s.name);
+                assert!(
+                    !matches!(verdict(s.name, &b), Verdict::Faster(_)),
+                    "{}",
+                    s.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_clear_gain_wins_and_an_unclear_one_does_not() {
+        assert!(
+            matches!(verdict("join", &block(WRITE, 103.0, 0.1)), Verdict::Faster(g) if g > 2.0)
+        );
+        // Better in both, by less than equal measurements differ.
+        assert_eq!(
+            verdict("join", &block(WRITE, 103.0, 2.9)),
+            Verdict::WithinNoise
+        );
+        assert_eq!(
+            verdict("join", &block(WRITE, 97.0, 0.1)),
+            Verdict::NotFaster
+        );
+        // Fewer milliseconds are better.
+        assert!(matches!(
+            verdict("gdp_beside", &block(READ_LONG, 97.0, 0.1)),
+            Verdict::Faster(_)
+        ));
+        // Below the threshold of the switch, above one percent.
+        assert_eq!(
+            verdict("gdp_beside", &block(READ_LONG, 98.7, 0.0)),
+            Verdict::NotFaster
+        );
+    }
+
+    #[test]
+    fn other_tokens_end_it() {
+        let mut b = block(WRITE, 120.0, 0.1);
+        b.second.answers.insert("a".into(), "x".into());
+        assert_eq!(verdict("join", &b), Verdict::OtherTokens);
+        b.first.answers = b.second.answers.clone();
+        assert_eq!(verdict("join", &b), Verdict::OtherTokens);
+        let empty = Block {
+            before: Reading::default(),
+            first: Reading::default(),
+            second: Reading::default(),
+            after: Reading::default(),
+        };
+        assert_eq!(verdict("join", &empty), Verdict::OtherTokens);
+    }
+
+    /// Rounding is a decision of the user, and even then the answers have to repeat.
+    #[test]
+    fn other_rounding_needs_a_word() {
+        let mut b = block(READ_SHORT, 70.0, 0.1);
+        for r in [&mut b.first, &mut b.second] {
+            r.answers.insert("a".into(), "x".into());
+        }
+        let s = find("small_experts").unwrap();
+        assert!(matches!(
+            judge(s, &b, &[&b], false),
+            Verdict::RoundsDifferently(_)
+        ));
+        assert!(matches!(judge(s, &b, &[&b], true), Verdict::Faster(_)));
+        b.second.answers.insert("a".into(), "y".into());
+        assert_eq!(judge(s, &b, &[&b], true), Verdict::OtherTokens);
+        assert_eq!(SWITCHES.iter().filter(|s| s.rounds).count(), 1);
+    }
+
+    #[test]
+    fn a_gain_does_not_pay_for_a_loss() {
+        let mut b = block(READ_LONG, 95.0, 0.1);
+        for (r, v) in [
+            (&mut b.before, 50.0),
+            (&mut b.after, 50.1),
+            (&mut b.first, 55.0),
+            (&mut b.second, 55.1),
+        ] {
+            r.values.insert(READ_SHORT.into(), v);
+        }
+        assert_eq!(
+            verdict("gdp_beside", &b),
+            Verdict::SlowerElsewhere(READ_SHORT.into())
+        );
+        assert!(judge_together(&b, &[&b], false).is_err());
+    }
+
+    #[test]
+    fn of_two_that_exclude_each_other_the_better_one_stays() {
+        let verdicts = |a: f64, b: f64| {
+            let list = [("small_experts", a), ("expert_space", b), ("join", 2.0)];
+            let list = list.map(|(n, g)| (n.to_owned(), Verdict::Faster(g)));
+            list.into_iter().collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(together(&verdicts(5.0, 2.0)), ["small_experts", "join"]);
+        assert_eq!(together(&verdicts(2.0, 5.0)), ["join", "expert_space"]);
+        let mut one = verdicts(2.0, 5.0);
+        one.insert("expert_space".into(), Verdict::NotFaster);
+        assert_eq!(together(&one), ["small_experts", "join"]);
+    }
+
+    /// Without any effect a switch wins in at most about one of twenty runs.
+    #[test]
+    fn chance_rarely_wins() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut normal =
+            move || (-2.0 * (unit() + 1e-300).ln()).sqrt() * (std::f64::consts::TAU * unit()).cos();
+        for sigma in [0.2, 0.5, 1.0, 2.0] {
+            let mut wins = 0;
+            for _ in 0..4000 {
+                let blocks: Vec<Block> = (0..5)
+                    .map(|_| {
+                        let mut v = || reading(&[(WRITE, 100.0 + sigma * normal())], "t");
+                        Block {
+                            before: v(),
+                            first: v(),
+                            second: v(),
+                            after: v(),
+                        }
+                    })
+                    .collect();
+                let all: Vec<&Block> = blocks.iter().collect();
+                let won = judge(find("join").unwrap(), &blocks[0], &all, false);
+                wins += u32::from(matches!(won, Verdict::Faster(_)));
+            }
+            println!(
+                "spread {sigma} %: {:.1} % of switches without effect win",
+                f64::from(wins) / 40.0
+            );
+            assert!(wins < 240, "{sigma}: {wins} of 4000");
+        }
+    }
+}

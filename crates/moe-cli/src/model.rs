@@ -35,6 +35,9 @@ pub struct BackendArgs {
     pub device_profile: Option<String>,
     #[arg(skip)]
     pub profile: Option<crate::profile::Profile>,
+    /// The profile with the switches of `moe serve --tuned`, in place of the built-in one.
+    #[arg(skip)]
+    pub tuned: Option<String>,
     /// Conversations written at the same time: 1, 2, 4 or 8. Each may be `--max-context`
     /// tokens long; the memory plan counts all of them. Default: 1 with a device profile, else
     /// what the engine takes. More than one is for `moe serve` on the Vulkan backend.
@@ -442,7 +445,7 @@ fn grow_options(
 }
 
 /// The options of the Vulkan backend for these arguments and context length.
-fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String> {
+pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String> {
     if !(args.fence_timeout > 0. && args.fence_timeout <= 0.3) {
         return Err("invalid fence timeout".into());
     }
@@ -784,7 +787,7 @@ pub fn check_open_at(args: &BackendArgs) -> Result<(), String> {
 const OPEN_AT_LEAST: u32 = 4096;
 
 /// In a walk: fails if round `used_in` used a kernel that no pair of rounds in `alone` proved.
-fn proven_alone(vk: &VkBackend, what: &str, used_in: u8, alone: &[u8]) -> Result<(), String> {
+pub fn proven_alone(vk: &VkBackend, what: &str, used_in: u8, alone: &[u8]) -> Result<(), String> {
     let (used, missing) = vk.gpu().unproven(used_in, alone);
     if used == 0 || !missing.is_empty() {
         return Err(format!(
@@ -797,7 +800,7 @@ fn proven_alone(vk: &VkBackend, what: &str, used_in: u8, alone: &[u8]) -> Result
     Ok(())
 }
 
-fn load_vulkan(
+pub fn load_vulkan(
     dir: &Path,
     args: &BackendArgs,
     context: u32,
@@ -855,6 +858,7 @@ fn load_vulkan(
         one: args.profile.as_ref().is_some_and(|p| p.one),
         users: args.users.unwrap_or(1),
         wide: copy_rows(args) > 4,
+        write: true,
     };
     let all = backend.warm_context() as usize;
     let mut handed_on = WarmRounds {
@@ -1174,6 +1178,8 @@ struct WarmUse {
     one: bool,
     users: u32,
     wide: bool,
+    /// Write passes and drafts too, not only prompts.
+    write: bool,
 }
 
 /// First conversation of the rounds that run beside requests; the engine counts from 1.
@@ -1251,6 +1257,112 @@ impl moe_vk::backend::LaterProof for LaterRounds {
     }
 }
 
+/// Which kernels a [`Reproof`] is about.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Changed {
+    /// Those of prompts; with `true` also those that copy the weights.
+    Prompts(bool),
+    /// Those of write passes, drafts and heads.
+    Writing,
+}
+
+/// The rounds of the warm-up again, for a backend that got other kernels while its weights stay
+/// ([`VkBackend::switch_to`]): alone, alone, bundled, with the same limits and checks.
+pub struct Reproof {
+    how: WarmUse,
+    budget: f64,
+    abort_after: f64,
+    shortlist: bool,
+    fold: bool,
+}
+
+/// First round of a [`Reproof`] as a walk counts them.
+pub const REPROOF_ROUND: u8 = 3;
+
+impl Reproof {
+    pub fn new(args: &BackendArgs) -> Result<Reproof, String> {
+        let one = args.profile.as_ref().is_some_and(|p| p.one);
+        Ok(Reproof {
+            how: WarmUse {
+                max_rows: args.max_pass_rows as usize,
+                chain: args.profile.as_ref().is_some_and(|p| p.chain),
+                one,
+                users: args.users.unwrap_or(1),
+                wide: copy_rows(args) > 4,
+                write: true,
+            },
+            budget: args.budget,
+            abort_after: args.abort_after,
+            shortlist: shortlist_on(&args.draft_shortlist, &args.tier)?,
+            fold: one && !moe_vk::null_driver::enabled(),
+        })
+    }
+
+    /// Kernels that are `new` run alone twice first. Without, they did before, and only the
+    /// bundled round follows: it learns the times and folds the write passes again. Afterwards
+    /// conversations of up to `context` tokens may follow. Returns the seconds it took.
+    pub fn run(
+        &self,
+        vk: &mut VkBackend,
+        changed: Changed,
+        new: bool,
+        context: usize,
+    ) -> Result<f64, String> {
+        let started = std::time::Instant::now();
+        let text = |e: moe_vk::Error| format!("first use: {e}");
+        let topk = moe_core::Backend::desc(vk).attn.topk;
+        let mut rounds = WarmRounds {
+            long: None,
+            keep: true,
+            // Longer than the indexer takes without choosing, so that it chooses once.
+            context: context.max(topk + 600).min(vk.max_context() as usize),
+            beside: false,
+        };
+        let how = WarmUse {
+            write: changed == Changed::Writing,
+            ..self.how
+        };
+        if self.fold {
+            vk.set_decode_one(false).map_err(text)?;
+        }
+        vk.set_draft_shortlist_enabled(true);
+        if new {
+            vk.begin_proof();
+        }
+        for round in if new { 1 } else { 3 }..=3 {
+            let alone = round < 3;
+            moe_vk::audit::enter_round(round);
+            vk.note_walk_round(REPROOF_ROUND + round - 1);
+            vk.warm_mode(alone);
+            if alone {
+                vk.drop_prompt_path(changed == Changed::Prompts(true));
+            } else if how.write {
+                vk.forget_folds();
+            }
+            vk.set_submission_limits(
+                self.budget * if alone { 1.0 } else { 0.5 },
+                self.abort_after,
+            );
+            vk.set_prefill_budget((!alone).then_some(self.budget * 0.2));
+            rounds.keep = alone;
+            warm_up(vk, &mut rounds, how).map_err(text)?;
+            vk.reset_prefill_learning();
+            moe_vk::audit::leave_round();
+        }
+        if new {
+            vk.end_proof();
+        }
+        vk.set_submission_limits(self.budget, self.abort_after);
+        vk.set_prefill_budget(None);
+        vk.set_draft_shortlist_enabled(self.shortlist);
+        if self.fold {
+            vk.set_decode_one(true).map_err(text)?;
+        }
+        vk.record_decode().map_err(text)?;
+        Ok(started.elapsed().as_secs_f64())
+    }
+}
+
 /// One round of the warm-up. The first reads a prompt near the longest context as a whole and
 /// leaves it open; the others go back by one full chunk and read only that again, which is the
 /// largest work of every prompt kernel.
@@ -1265,6 +1377,7 @@ fn warm_up(
         one,
         users,
         wide,
+        write,
     } = how;
     use moe_core::{Backend as _, PassOptions};
     use moe_vk::head::SampleSpec;
@@ -1398,81 +1511,83 @@ fn warm_up(
                 }
                 from = end;
             }
-            let copy = conversation + 100;
-            for vendor in [false, true] {
-                vk.fork(conversation, copy, None)?;
-                // After both isolated rounds, at the longest prefix.
-                if one && users == 1 && i == 1 && vendor && moe_vk::audit::in_bundled_warmup() {
+            if write {
+                let copy = conversation + 100;
+                for vendor in [false, true] {
+                    vk.fork(conversation, copy, None)?;
+                    // After both isolated rounds, at the longest prefix.
+                    if one && users == 1 && i == 1 && vendor && moe_vk::audit::in_bundled_warmup() {
+                        let toks = warm_tokens(9, 8, vocab);
+                        for &n in folds {
+                            vk.qualify_decode(
+                                &warm_chain(copy, want, &toks[..n], true),
+                                &options,
+                                &draws(want, n, vendor),
+                            )?;
+                        }
+                    }
+                    write_passes(vk, copy, want, 9, vendor)?;
+                    vk.close(copy)?;
+                    if vk.has_head_screen() {
+                        // The same row stages drawing without logits: the screened head.
+                        vk.fork(conversation, copy, None)?;
+                        let (mut at, mut next) = (want, 0);
+                        let toks = warm_tokens(11, 8 + 4 + 3 + 2 + 1, vocab);
+                        for size in [8usize, 4, 3, 2, 1].into_iter().filter(|&n| n <= max_rows) {
+                            let rows = warm_chain(copy, at, &toks[next..next + size], false);
+                            vk.forward_draw(&rows, &options, &draws(at, size, vendor))?;
+                            if vk.last.head_screened_rows != size as u32 {
+                                return Err(moe_vk::Error::Plan(
+                                    "the screened head was not exercised".into(),
+                                ));
+                            }
+                            vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
+                            at += size;
+                            next += size;
+                        }
+                        vk.close(copy)?;
+                    }
+                    vk.fork(conversation, copy, None)?;
+                    let rows = warm_chain(copy, want, &[1], true);
+                    vk.forward_draw(
+                        &rows,
+                        &PassOptions { mtp_context: false },
+                        &draws(want, 1, vendor),
+                    )?;
+                    vk.commit(&[0])?;
+                    vk.close(copy)?;
+                }
+                if vk.has_blocks() {
+                    // A block kept whole, and one that broke between two of its states.
+                    for (vendor, keep) in [(false, 48), (true, 45)] {
+                        vk.fork(conversation, copy, None)?;
+                        let n = if vendor { BLOCK_ROWS } else { keep };
+                        if want + n + 8 <= vk.max_context() as usize {
+                            let rows = warm_chain(copy, want, &warm_tokens(12, n, vocab), false);
+                            vk.forward_draw(&rows, &options, &draws(want, n, vendor))?;
+                            vk.commit(&(0..keep as u32).collect::<Vec<_>>())?;
+                        }
+                        vk.close(copy)?;
+                    }
+                }
+                // What only slow repeats kept from its fold gets one more round here: other work
+                // lies between, the longest prefix is still there, and no request waits.
+                if one && users == 1 && i == 1 && moe_vk::audit::in_bundled_warmup() {
+                    vk.fork(conversation, copy, None)?;
                     let toks = warm_tokens(9, 8, vocab);
                     for &n in folds {
-                        vk.qualify_decode(
+                        vk.requalify_decode(
                             &warm_chain(copy, want, &toks[..n], true),
                             &options,
-                            &draws(want, n, vendor),
+                            &draws(want, n, true),
                         )?;
                     }
-                }
-                write_passes(vk, copy, want, 9, vendor)?;
-                vk.close(copy)?;
-                if vk.has_head_screen() {
-                    // The same row stages drawing without logits: the screened head.
-                    vk.fork(conversation, copy, None)?;
-                    let (mut at, mut next) = (want, 0);
-                    let toks = warm_tokens(11, 8 + 4 + 3 + 2 + 1, vocab);
-                    for size in [8usize, 4, 3, 2, 1].into_iter().filter(|&n| n <= max_rows) {
-                        let rows = warm_chain(copy, at, &toks[next..next + size], false);
-                        vk.forward_draw(&rows, &options, &draws(at, size, vendor))?;
-                        if vk.last.head_screened_rows != size as u32 {
-                            return Err(moe_vk::Error::Plan(
-                                "the screened head was not exercised".into(),
-                            ));
-                        }
-                        vk.commit(&(0..size as u32).collect::<Vec<_>>())?;
-                        at += size;
-                        next += size;
-                    }
                     vk.close(copy)?;
                 }
-                vk.fork(conversation, copy, None)?;
-                let rows = warm_chain(copy, want, &[1], true);
-                vk.forward_draw(
-                    &rows,
-                    &PassOptions { mtp_context: false },
-                    &draws(want, 1, vendor),
-                )?;
-                vk.commit(&[0])?;
-                vk.close(copy)?;
-            }
-            if vk.has_blocks() {
-                // A block kept whole, and one that broke between two of its states.
-                for (vendor, keep) in [(false, 48), (true, 45)] {
-                    vk.fork(conversation, copy, None)?;
-                    let n = if vendor { BLOCK_ROWS } else { keep };
-                    if want + n + 8 <= vk.max_context() as usize {
-                        let rows = warm_chain(copy, want, &warm_tokens(12, n, vocab), false);
-                        vk.forward_draw(&rows, &options, &draws(want, n, vendor))?;
-                        vk.commit(&(0..keep as u32).collect::<Vec<_>>())?;
-                    }
-                    vk.close(copy)?;
+                if users > 1 {
+                    let fold = one && i == 1 && moe_vk::audit::in_bundled_warmup();
+                    warm_users(vk, conversation, want, users as usize, fold, chain, &draws)?;
                 }
-            }
-            // What only slow repeats kept from its fold gets one more round here: other work
-            // lies between, the longest prefix is still there, and no request waits.
-            if one && users == 1 && i == 1 && moe_vk::audit::in_bundled_warmup() {
-                vk.fork(conversation, copy, None)?;
-                let toks = warm_tokens(9, 8, vocab);
-                for &n in folds {
-                    vk.requalify_decode(
-                        &warm_chain(copy, want, &toks[..n], true),
-                        &options,
-                        &draws(want, n, true),
-                    )?;
-                }
-                vk.close(copy)?;
-            }
-            if users > 1 {
-                let fold = one && i == 1 && moe_vk::audit::in_bundled_warmup();
-                warm_users(vk, conversation, want, users as usize, fold, chain, &draws)?;
             }
             if i == 0 {
                 vk.close(conversation)?;
@@ -1893,7 +2008,7 @@ pub fn parse_bytes(value: &str) -> Result<u64, String> {
 }
 
 /// Parses `--users`.
-fn parse_users(value: &str) -> Result<u32, String> {
+pub fn parse_users(value: &str) -> Result<u32, String> {
     match value {
         "1" => Ok(1),
         "2" => Ok(2),

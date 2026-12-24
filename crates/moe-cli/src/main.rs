@@ -12,6 +12,9 @@ mod prepare;
 mod profile;
 mod rehearse;
 mod serve;
+mod tune;
+mod tune_rules;
+mod tuned;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -64,6 +67,10 @@ enum Command {
     /// that computes nothing. For tests: needs no GPU, no weights and no kernel cache.
     #[command(hide = true)]
     Rehearse(rehearse::Args),
+    /// Measure on this machine which switches of the device profile make it faster, for
+    /// `moe serve --tuned`. No device has run them yet, that is what this is for. Takes up to 45
+    /// minutes, can be stopped and goes on where it was. Sends nothing.
+    Tune(tune::Args),
     /// Compare the weight files with their checksums: the published ones if they lie beside the
     /// files, and those of an earlier check. Reads everything; needs no device.
     Check(check::Args),
@@ -78,6 +85,7 @@ fn main() -> ExitCode {
         Command::Batch(args) => batch::run(args),
         Command::Kernels(args) => kernels::run(args),
         Command::Rehearse(args) => rehearse::run(args),
+        Command::Tune(args) => tune::run(args),
         Command::Check(args) => check::run(args),
     };
     match result {

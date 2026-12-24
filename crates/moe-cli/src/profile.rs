@@ -633,6 +633,10 @@ impl Profile {
             self.draft.to_string()
         }
     }
+    #[cfg(test)]
+    pub fn from_value(v: &Value) -> Result<Self, String> {
+        Self::parse(&v.to_string())
+    }
     fn parse(text: &str) -> Result<Self, String> {
         let v: Self = serde_json::from_str(text).map_err(|e| format!("device profile: {e}"))?;
         let p = &v.prefill;
@@ -847,7 +851,8 @@ impl BackendArgs {
             return Ok(());
         };
         let mut profile = if name == NAME {
-            Profile::parse(PRESET)?
+            // With what `moe tune` found on this machine, if the server was asked to use it.
+            Profile::parse(self.tuned.as_deref().unwrap_or(PRESET))?
         } else {
             Profile::parse(&std::fs::read_to_string(name).map_err(|e| format!("{name}: {e}"))?)?
         };

@@ -1,0 +1,1347 @@
+//! `moe tune`: measures on this machine the switches of the device profile that nobody has
+//! measured yet, and writes down which make it faster, for `moe serve --tuned`.
+//!
+//! The weights are loaded once. Between two measurements only kernels and options change
+//! ([`moe_vk::backend::VkBackend::switch_to`]), with the same proof of every new kernel as at the
+//! start of a server: alone twice, then bundled, every submission within the same limits. Each
+//! switch is measured without, with, with, without; what counts as a gain is in
+//! [`crate::tune_rules`], the file in [`crate::tuned`].
+//!
+//! After every switch the state is written, so a run can stop at any time and go on later. A
+//! switch that was being measured when the program ended without a word is not tried again.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use moe_engine::{Event, Finish, Request, SamplerParams, Summary};
+use moe_tokenizer::{ChatRequest, Message, PromptFormat};
+use moe_vk::selfcheck;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::batch::{Shared, digest};
+use crate::model::{self, BackendArgs, Changed, Reproof};
+use crate::serve::{Sharing, share_passes};
+use crate::tune_rules::{self as rules, Block, Part, Reading, Set, Switch, Verdict};
+use crate::tuned::{self, Found, Key, Tuned};
+
+/// Arguments of `moe tune`.
+#[derive(clap::Args)]
+pub struct Args {
+    /// Directory with params.json, the weight files and tekken.json.
+    #[arg(long)]
+    model: PathBuf,
+    /// Directory of the kernel cache, as for `moe serve`.
+    #[arg(long)]
+    kernel_cache: Option<PathBuf>,
+    /// Only the most promising switches: three for prompts and three for writing.
+    #[arg(long)]
+    quick: bool,
+    /// Measure what matters with this many users at the same time (2, 4 or 8) instead of
+    /// prompts and writing with one user.
+    #[arg(long, default_value_t = 1, value_parser = model::parse_users)]
+    users: u32,
+    /// Begin nothing new that would not be done after this many minutes, loading included.
+    /// Default: 45, with --quick 15. The next call goes on with what is left.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
+    minutes: Option<u32>,
+    /// Also switch on what is faster but rounds differently (`small_experts`). Answers may then
+    /// have other tokens than without --tuned.
+    #[arg(long)]
+    allow_rounding: bool,
+    /// Forget what earlier calls measured for this number of users.
+    #[arg(long)]
+    fresh: bool,
+}
+
+/// Why a run ended early.
+enum End {
+    /// Ctrl-C or a signal.
+    Asked,
+    Broken(String),
+}
+impl From<String> for End {
+    fn from(e: String) -> End {
+        End::Broken(e)
+    }
+}
+
+/// What is measured so far, for the next call.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Progress {
+    checks: BTreeMap<String, String>,
+    users: BTreeMap<u32, Work>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Work {
+    blocks: BTreeMap<String, Block>,
+    /// Not to be tried again, and why.
+    left_out: BTreeMap<String, String>,
+    /// Being measured. Still there at the next start: it ended the program.
+    trying: Option<Vec<String>>,
+    /// The last set of winners, joined by `+`, that was good together, and its measurements.
+    together: Option<(String, Block)>,
+    /// Sets of winners that were not.
+    not_together: Vec<String>,
+}
+
+impl Progress {
+    fn file(dir: &Path, key: &Key) -> PathBuf {
+        Tuned::path(dir, key).with_extension("progress")
+    }
+    /// What is there for this key; a damaged file counts as none.
+    fn open(dir: &Path, key: &Key) -> Progress {
+        std::fs::read_to_string(Progress::file(dir, key))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self, dir: &Path, key: &Key) -> Result<(), String> {
+        let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        tuned::write(&Progress::file(dir, key), &text)
+    }
+}
+
+impl Work {
+    /// Locks what was being tried when the program ended without a word.
+    fn after_a_crash(&mut self) -> Option<String> {
+        let names = self.trying.take()?;
+        let list = names.join("+");
+        match &*names {
+            [] => {}
+            [one] => {
+                self.left_out.insert(
+                    one.clone(),
+                    "the program ended while it was measured; --fresh tries it again".into(),
+                );
+            }
+            _ => self.not_together.push(list.clone()),
+        }
+        (!names.is_empty()).then_some(list)
+    }
+}
+
+fn say(text: &str) {
+    eprintln!("tune: {text}");
+}
+
+/// Length of the conversations: the longest prompt here and room to write.
+const CONTEXT: u32 = 16384;
+/// Longest prefix the proofs go through; nothing measured here is longer.
+const PROVEN: usize = 9216;
+/// Prompt lengths and how often each is read.
+const PROMPTS: [(&str, usize, usize); 3] = [
+    (rules::READ_SHORT, 533, 4),
+    (rules::READ_MIDDLE, 1058, 3),
+    (rules::READ_LONG, 8000, 2),
+];
+const WRITE_TOKENS: u32 = 256;
+
+/// The settings of a server for this command.
+fn backend_args(users: u32, cache: Option<&Path>) -> Result<BackendArgs, String> {
+    use clap::Parser as _;
+    #[derive(clap::Parser)]
+    struct Line {
+        #[command(flatten)]
+        backend: BackendArgs,
+    }
+    let (context, users) = (CONTEXT.to_string(), users.to_string());
+    let mut line: Vec<&std::ffi::OsStr> = [
+        "tune",
+        "--device-profile",
+        crate::profile::NAME,
+        "--max-context",
+        &context,
+        "--users",
+        &users,
+    ]
+    .map(AsRef::as_ref)
+    .to_vec();
+    if let Some(dir) = cache {
+        line.extend(["--kernel-cache".as_ref(), dir.as_os_str()]);
+    }
+    Ok(Line::try_parse_from(line)
+        .map_err(|e| e.to_string())?
+        .backend)
+}
+
+/// The settings with these switches. `line`: before the profile was resolved.
+fn with(line: &BackendArgs, loaded: &BackendArgs, names: &[&str]) -> Result<BackendArgs, String> {
+    let mut profile = crate::profile::preset()?;
+    rules::apply(&mut profile, names);
+    let mut args = line.clone();
+    args.tuned = Some(profile.to_string());
+    args.resolve_profile()?;
+    args.hold = loaded.hold;
+    args.screen = loaded.screen.clone();
+    args.head_screen = loaded.head_screen.clone();
+    args.packed = loaded.packed.clone();
+    args.cache_walk = loaded.cache_walk.clone();
+    args.kernel_access = loaded.kernel_access.clone();
+    Ok(args)
+}
+
+/// The loaded model and the switches that are on.
+struct Machine {
+    shared: Shared,
+    line: BackendArgs,
+    args: BackendArgs,
+    now: Vec<&'static str>,
+    /// Sets of kernels that ran alone twice.
+    proven: BTreeSet<Vec<&'static str>>,
+    /// The write passes are folded for the kernels that are on.
+    folded: bool,
+    config: moe_engine::EngineConfig,
+    users: usize,
+    context: usize,
+}
+
+/// Whether a switch changes kernels, so that a proof has to follow.
+fn new_kernels(s: &Switch) -> bool {
+    matches!(
+        s.set,
+        Set::Prefill(_) | Set::Write(..) | Set::Top("join", _)
+    )
+}
+
+impl Machine {
+    /// Switches these on and all others off. `writing`: write passes will be measured.
+    fn set(&mut self, names: &[&'static str], writing: bool) -> Result<(), String> {
+        let differs = |s: &&Switch| names.contains(&s.name) != self.now.contains(&s.name);
+        let changed: Vec<&Switch> = rules::SWITCHES.iter().filter(differs).collect();
+        let prompts = changed.iter().any(|s| matches!(s.set, Set::Prefill(_)));
+        let passes = changed
+            .iter()
+            .any(|s| new_kernels(s) && !matches!(s.set, Set::Prefill(_)));
+        let args = with(&self.line, &self.args, names)?;
+        let options = model::vulkan_options(&args, args.max_context)?;
+        let mut vk = self.shared.lock();
+        let text = |e: moe_vk::Error| format!("{}: {e}", names.join("+"));
+        let mut copies = false;
+        if prompts || passes {
+            copies = vk.switch_to(&options).map_err(text)?;
+        }
+        if let Some(p) = &args.profile {
+            vk.set_draft_chain(p.chain);
+            vk.set_join(p.join);
+            vk.set_final_stretch(p.final_stretch());
+        }
+        let kernels = |n: &&&'static str| rules::find(n).is_some_and(new_kernels);
+        let mut set: Vec<&'static str> = names.iter().filter(kernels).copied().collect();
+        set.sort_unstable();
+        let new = self.proven.insert(set);
+        let proof = Reproof::new(&args)?;
+        if prompts {
+            proof.run(&mut vk, Changed::Prompts(copies), new, self.context)?;
+            self.folded = false;
+        }
+        if passes || writing && !self.folded {
+            proof.run(&mut vk, Changed::Writing, new, self.context)?;
+            self.folded = true;
+        }
+        self.now = names.to_vec();
+        Ok(())
+    }
+
+    fn engine(&self) -> Result<moe_engine::Engine, String> {
+        let mut config = self.config.clone();
+        share_passes(&mut config, &Sharing::of(&self.now), self.users)?;
+        // Nothing is read that was read before.
+        config.max_held = 1;
+        config.min_reuse = usize::MAX;
+        moe_engine::Engine::start(self.shared.clone(), config)
+            .map_err(|e| format!("cannot start the engine: {e}"))
+    }
+
+    /// Ends an engine. A lost device ends everything.
+    fn finish(&self, engine: moe_engine::Engine) -> Result<(), String> {
+        engine.shutdown();
+        drop(engine);
+        self.shared.close_all()?;
+        if self.shared.lock().gpu().is_lost() {
+            return Err("the device was lost".into());
+        }
+        Ok(())
+    }
+}
+
+/// An answer: its tokens, when each came, and what the engine says about it.
+struct Answer {
+    tokens: Vec<u32>,
+    at: Vec<Instant>,
+    summary: Summary,
+}
+
+fn answer(
+    engine: &moe_engine::Engine,
+    prompt: Vec<u32>,
+    most: u32,
+    stop: &AtomicBool,
+) -> Result<Answer, End> {
+    let sampler = engine
+        .recommended_sampling()
+        .cloned()
+        .unwrap_or_else(SamplerParams::default);
+    let generation = engine
+        .generate(Request {
+            prompt,
+            sampler,
+            seed: Some(20261224),
+            max_tokens: most,
+            stop_sequences: Vec::new(),
+            logprobs: None,
+            prediction: Vec::new(),
+            cache_key: None,
+            draft: None,
+            pass_rule: None,
+            background: false,
+            pictures: Vec::new(),
+        })
+        .map_err(|e| e.to_string())?;
+    let (mut tokens, mut at) = (Vec::new(), Vec::new());
+    while let Some(event) = generation.recv() {
+        if stop.load(Ordering::Relaxed) {
+            generation.cancel();
+        }
+        match event {
+            Event::Prompt { .. } => {}
+            Event::Token { id, .. } => {
+                tokens.push(id);
+                at.push(Instant::now());
+            }
+            Event::End(summary) => {
+                return match &summary.finish {
+                    Finish::Error(e) => Err(End::Broken(e.clone())),
+                    Finish::Cancelled => Err(End::Asked),
+                    _ => Ok(Answer {
+                        tokens,
+                        at,
+                        summary,
+                    }),
+                };
+            }
+        }
+    }
+    Err(End::Broken("the engine stopped".into()))
+}
+
+/// The prompts, the same in every run.
+struct Prompts {
+    /// Measure, name and tokens.
+    read: Vec<(&'static str, String, Vec<u32>)>,
+    write: Vec<(&'static str, String, Vec<u32>)>,
+    users: Vec<Vec<u32>>,
+}
+
+const QUESTIONS: [&str; 3] = [
+    "Write a short story about a lighthouse keeper who finds a letter that was never sent.",
+    "Erkläre ausführlich, wie eine Wärmepumpe arbeitet und wann sie sich für ein Haus lohnt.",
+    "Write a Python class for a priority queue with a method that changes the priority of an \
+     entry, and explain why each step is correct.",
+];
+const EDIT: &str = "Rename the main type in this file to `Line` and give back the whole file \
+                    without any other change:\n\n";
+const CODE: &str = include_str!("../../../eval/calibration/code-1-queue.rs");
+
+impl Prompts {
+    fn new(tokenizer: &moe_tokenizer::Tekken, users: usize) -> Result<Prompts, String> {
+        let format = PromptFormat::new(tokenizer).map_err(|e| format!("prompt format: {e}"))?;
+        let chat = |text: String| {
+            let request = ChatRequest {
+                messages: vec![Message::user(text)],
+                ..ChatRequest::default()
+            };
+            let encoded = format.encode_chat(&request).map_err(|e| e.to_string())?;
+            Ok::<_, String>(encoded.tokens)
+        };
+        // One long text; every prompt begins at another place of it.
+        let text = crate::prepare::TEXTS.join("\n\n");
+        let text = tokenizer.encode(&text).map_err(|e| e.to_string())?;
+        if text.is_empty() {
+            return Err("no tokens".into());
+        }
+        let mut at = 0;
+        let mut piece = |n: usize| {
+            let tokens = text.iter().cycle().skip(at).take(n).copied().collect();
+            // Not a divisor of the length, so that a second time around begins elsewhere.
+            at = (at + n + 101) % text.len();
+            tokens
+        };
+        let mut read = Vec::new();
+        for (measure, length, times) in PROMPTS {
+            for i in 0..times {
+                read.push((measure, format!("{measure}-{i}"), piece(length)));
+            }
+        }
+        let mut write = Vec::new();
+        for (i, q) in QUESTIONS.iter().enumerate() {
+            write.push((rules::WRITE, format!("write-{i}"), chat((*q).to_owned())?));
+        }
+        write.push((rules::EDIT, "edit".into(), chat(format!("{EDIT}{CODE}"))?));
+        let users = (0..users).map(|_| piece(500)).collect();
+        Ok(Prompts { read, write, users })
+    }
+}
+
+/// Which work a reading goes through.
+#[derive(Clone, Copy, PartialEq)]
+enum Task {
+    Prompts,
+    Writing,
+    Both,
+    Together,
+}
+
+impl Machine {
+    fn reading(&self, task: Task, p: &Prompts, stop: &AtomicBool) -> Result<Reading, End> {
+        let engine = self.engine()?;
+        let mut out = Reading::default();
+        let measured: Result<(), End> = (|| {
+            if matches!(task, Task::Prompts | Task::Both) {
+                self.read(&engine, p, stop, &mut out)?;
+            }
+            if matches!(task, Task::Writing | Task::Both) {
+                self.write(&engine, p, stop, &mut out)?;
+            }
+            if task == Task::Together {
+                self.together(&engine, p, stop, &mut out)?;
+            }
+            Ok(())
+        })();
+        let stats = engine.stats();
+        let ended = self.finish(engine);
+        measured?;
+        ended?;
+        if task != Task::Prompts {
+            for (measure, rows) in rules::PASS {
+                let bucket = stats.passes_by_rows.iter().find(|b| b.rows as u64 == rows);
+                if let Some(b) = bucket.filter(|b| b.passes >= 20) {
+                    let ms = b.seconds * 1e3 / b.passes as f64;
+                    out.put(measure, ms);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn read(
+        &self,
+        engine: &moe_engine::Engine,
+        p: &Prompts,
+        stop: &AtomicBool,
+        out: &mut Reading,
+    ) -> Result<(), End> {
+        let mut times: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+        for (measure, name, prompt) in &p.read {
+            let a = answer(engine, prompt.clone(), 8, stop)?;
+            if a.summary.cached_tokens > 0 {
+                return Err(End::Broken("a prompt was not read as a whole".into()));
+            }
+            let ms = a.summary.prompt_time.as_secs_f64() * 1e3;
+            times.entry(measure).or_default().push(ms);
+            out.answers.insert(name.clone(), digest(&a.tokens));
+        }
+        for (measure, list) in times {
+            let mean = list.iter().sum::<f64>() / list.len() as f64;
+            out.put(measure, mean);
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        engine: &moe_engine::Engine,
+        p: &Prompts,
+        stop: &AtomicBool,
+        out: &mut Reading,
+    ) -> Result<(), End> {
+        let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+        for (measure, name, prompt) in &p.write {
+            let a = answer(engine, prompt.clone(), WRITE_TOKENS, stop)?;
+            let sum = sums.entry(measure).or_default();
+            sum.0 += a.tokens.len() as f64;
+            sum.1 += a.summary.generation_time.as_secs_f64();
+            out.answers.insert(name.clone(), digest(&a.tokens));
+        }
+        for (measure, (tokens, seconds)) in sums {
+            if seconds > 0.0 {
+                out.put(measure, tokens / seconds);
+            }
+        }
+        Ok(())
+    }
+
+    /// All users ask at the same moment, twice.
+    fn together(
+        &self,
+        engine: &moe_engine::Engine,
+        p: &Prompts,
+        stop: &AtomicBool,
+        out: &mut Reading,
+    ) -> Result<(), End> {
+        let (mut tokens, mut seconds, mut last_first) = (0.0, 0.0, 0.0);
+        const TIMES: usize = 2;
+        for time in 0..TIMES {
+            let asked = Instant::now();
+            let answers: Vec<Result<Answer, End>> = std::thread::scope(|scope| {
+                let all: Vec<_> = p
+                    .users
+                    .iter()
+                    .map(|prompt| {
+                        scope.spawn(|| answer(engine, prompt.clone(), WRITE_TOKENS, stop))
+                    })
+                    .collect();
+                let ended = |_| Err(End::Broken("a thread ended".into()));
+                all.into_iter()
+                    .map(|t| t.join().unwrap_or_else(ended))
+                    .collect()
+            });
+            let answers = answers.into_iter().collect::<Result<Vec<_>, End>>()?;
+            // While everybody writes: from the last first token to the first end.
+            let from = answers.iter().filter_map(|a| a.at.first()).max();
+            let to = answers.iter().filter_map(|a| a.at.last()).min();
+            if let (Some(from), Some(to)) = (from, to)
+                && to > from
+            {
+                let within = |t: &&Instant| *t > from && *t <= to;
+                let count = answers.iter().flat_map(|a| &a.at).filter(within).count();
+                tokens += count as f64;
+                seconds += (*to - *from).as_secs_f64();
+                last_first += (*from - asked).as_secs_f64() * 1e3;
+            }
+            for (i, a) in answers.iter().enumerate() {
+                let name = format!("user-{i}-{time}");
+                out.answers.insert(name, digest(&a.tokens));
+            }
+        }
+        if seconds > 0.0 {
+            out.put(rules::TOGETHER, tokens / seconds);
+            let mean = last_first / TIMES as f64;
+            out.put(rules::LAST_FIRST, mean);
+        }
+        Ok(())
+    }
+}
+
+/// Power and clock every second, only written down.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<(Vec<f64>, Vec<f64>)>>,
+}
+
+impl Watch {
+    fn start(sys: &Path) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ended, dir) = (stop.clone(), tuned::sensors(sys));
+        let thread = std::thread::Builder::new().spawn(move || {
+            let (mut watts, mut clocks) = (Vec::new(), Vec::new());
+            let Some(dir) = dir else {
+                return (watts, clocks);
+            };
+            while !ended.load(Ordering::Relaxed) {
+                let power = tuned::number(&dir.join("power1_average"))
+                    .or_else(|| tuned::number(&dir.join("power1_input")));
+                watts.extend(power.map(|p| p / 1e6));
+                clocks.extend(tuned::number(&dir.join("freq1_input")).map(|f| f / 1e6));
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            (watts, clocks)
+        });
+        Watch {
+            stop,
+            thread: thread.ok(),
+        }
+    }
+
+    fn medians(mut self) -> (Option<f64>, Option<f64>) {
+        self.stop.store(true, Ordering::Relaxed);
+        let middle = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied()
+        };
+        let lists = self.thread.take().and_then(|t| t.join().ok());
+        lists.map_or((None, None), |(w, c)| (middle(w), middle(c)))
+    }
+}
+
+/// Sets the flag at the first signal; the second one ends the program.
+fn listen(stop: Arc<AtomicBool>) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the runtime: {e}"))?;
+    let wait = move || {
+        runtime.block_on(async {
+            crate::serve::signal().await;
+            stop.store(true, Ordering::Relaxed);
+            say("stopping after the work on the device; what is measured stays");
+            crate::serve::signal().await;
+            std::process::exit(130);
+        });
+    };
+    std::thread::Builder::new()
+        .spawn(wait)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// The kernels no Vulkan driver of the CI can run, against known numbers, before the weights are
+/// loaded.
+fn check_device(cache: Option<PathBuf>) -> Result<BTreeMap<String, String>, String> {
+    let mut kernels = moe_vk::Kernels::new(cache);
+    kernels
+        .compiler
+        .pin_replay(crate::profile::KEYS)
+        .map_err(crate::profile::open_error)?;
+    let mut gpu = moe_vk::Gpu::new(selfcheck::device()).map_err(|e| e.to_string())?;
+    let mut out = BTreeMap::new();
+    for (name, result) in [
+        (
+            tuned::MATRIX,
+            selfcheck::matrix_instruction(&mut gpu, &mut kernels, 32),
+        ),
+        (
+            tuned::FP8_WAVES,
+            selfcheck::waves_of_fp8(&mut gpu, &mut kernels),
+        ),
+    ] {
+        // A check that could not run is no pass.
+        let text = match result {
+            Ok(None) => tuned::PASSED.to_owned(),
+            Ok(Some(wrong)) => format!("wrong: {wrong}"),
+            Err(e) => format!("did not run: {e}"),
+        };
+        say(&format!("check {name}: {text}"));
+        out.insert(name.to_owned(), text);
+        if gpu.is_lost() {
+            return Err("the device was lost in a check".into());
+        }
+    }
+    Ok(out)
+}
+
+/// The switches of a call, in order.
+fn chosen(users: u32, quick: bool) -> Vec<&'static Switch> {
+    let here = |s: &&Switch| (s.part == Part::Together) == (users > 1) && (s.quick || !quick);
+    // Passes of eight rows need eight users.
+    let occurs = |s: &&Switch| users == 8 || !s.name.starts_with("eight_rows");
+    let mut list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).filter(occurs).collect();
+    // Prompts and writing apart: the time limit then costs the least promising of each, and
+    // neighbours share the measurement without.
+    list.sort_by_key(|s| (!s.quick, s.part));
+    list
+}
+
+fn task(s: &Switch) -> Task {
+    match s.part {
+        Part::Prompts => Task::Prompts,
+        Part::Writing => Task::Writing,
+        Part::Together => Task::Together,
+    }
+}
+
+/// What all winners together are measured with.
+fn task_of_all(users: u32) -> Task {
+    if users > 1 {
+        Task::Together
+    } else {
+        Task::Both
+    }
+}
+
+/// Everything one call needs beside the machine.
+struct Run<'a> {
+    prompts: Prompts,
+    stop: &'a AtomicBool,
+    deadline: Instant,
+    dir: PathBuf,
+    key: Key,
+    progress: Progress,
+    users: u32,
+    allow_rounding: bool,
+    /// The longest time one switch took.
+    longest: Duration,
+}
+
+impl Run<'_> {
+    fn work(&mut self) -> &mut Work {
+        self.progress.users.entry(self.users).or_default()
+    }
+
+    /// Without, with, with, without. `base`: the measurement without that was just taken.
+    fn block(
+        &mut self,
+        m: &mut Machine,
+        names: &[&'static str],
+        task: Task,
+        base: Option<Reading>,
+    ) -> Result<Block, End> {
+        let writing = task != Task::Prompts;
+        let reading = |m: &Machine| match self.stop.load(Ordering::Relaxed) {
+            true => Err(End::Asked),
+            false => m.reading(task, &self.prompts, self.stop),
+        };
+        let before = match base {
+            Some(r) => r,
+            None => {
+                m.set(&[], writing)?;
+                reading(m)?
+            }
+        };
+        m.set(names, writing)?;
+        let first = reading(m)?;
+        let second = reading(m)?;
+        m.set(&[], writing)?;
+        let after = reading(m)?;
+        Ok(Block {
+            before,
+            first,
+            second,
+            after,
+        })
+    }
+
+    /// [`Run::block`], with a note on disk that says what is being tried.
+    fn tried(
+        &mut self,
+        m: &mut Machine,
+        names: &[&'static str],
+        task: Task,
+        base: Option<Reading>,
+    ) -> Result<Block, End> {
+        self.work().trying = Some(names.iter().map(|n| (*n).to_owned()).collect());
+        self.progress.save(&self.dir, &self.key)?;
+        let block = self.block(m, names, task, base);
+        // Kept only if the device or a rule ended it: the next call must not walk into it again.
+        if !matches!(block, Err(End::Broken(_))) {
+            self.work().trying = None;
+            self.progress.save(&self.dir, &self.key)?;
+        }
+        block
+    }
+
+    fn verdicts(&self) -> BTreeMap<String, Verdict> {
+        self.verdicts_of(self.users)
+    }
+
+    fn verdicts_of(&self, users: u32) -> BTreeMap<String, Verdict> {
+        let none = Work::default();
+        let work = self.progress.users.get(&users).unwrap_or(&none);
+        let blocks: Vec<&Block> = work.blocks.values().collect();
+        let mut out = BTreeMap::new();
+        for s in chosen(users, false) {
+            let verdict = match (work.blocks.get(s.name), work.left_out.get(s.name)) {
+                (Some(b), _) => rules::judge(s, b, &blocks, self.allow_rounding),
+                (None, Some(why)) => Verdict::NotMeasured(why.clone()),
+                (None, None) => Verdict::NotMeasured("not yet".into()),
+            };
+            out.insert(s.name.to_owned(), verdict);
+        }
+        out
+    }
+
+    /// Every switch that is left, as far as the time goes.
+    fn switches(&mut self, m: &mut Machine, list: &[&'static Switch]) -> Result<(), End> {
+        let mut base: Option<(Task, Reading)> = None;
+        for s in list {
+            let work = self.work();
+            if work.blocks.contains_key(s.name) || work.left_out.contains_key(s.name) {
+                continue;
+            }
+            // The winners together take about twice as long as one switch.
+            if Instant::now() + self.longest * 3 > self.deadline {
+                say("the time is used up; the next call goes on with what is left");
+                break;
+            }
+            let (from, task) = (Instant::now(), task(s));
+            let before = base.take().filter(|(t, _)| *t == task).map(|(_, r)| r);
+            say(&format!("measuring {}", s.name));
+            let block = self.tried(m, &[s.name], task, before)?;
+            base = Some((task, block.after.clone()));
+            self.work().blocks.insert(s.name.into(), block);
+            self.progress.save(&self.dir, &self.key)?;
+            self.longest = self.longest.max(from.elapsed());
+            let verdict = &self.verdicts()[s.name];
+            let seconds = from.elapsed().as_secs();
+            say(&format!("{}: {} ({seconds} s)", s.name, verdict.text()));
+        }
+        Ok(())
+    }
+
+    /// With several users: the switches for prompts that won with one user. They are part of the
+    /// set that is measured, because the server would have them on as well.
+    fn prompts_won_alone(&self) -> Vec<&'static str> {
+        if self.users == 1 {
+            return Vec::new();
+        }
+        let file = Tuned::find(&self.dir, &self.key).ok();
+        let one = file.and_then(|t| t.users.get(&1).map(|f| f.switches.clone()));
+        let left_out = |n: &str| {
+            let work = self.progress.users.get(&self.users);
+            work.is_some_and(|w| w.left_out.contains_key(n))
+        };
+        one.iter()
+            .flatten()
+            .filter_map(|n| rules::find(n))
+            .filter(|s| s.part == Part::Prompts && !left_out(s.name))
+            .map(|s| s.name)
+            .collect()
+    }
+
+    /// All winners at once; without the weakest if they are not good together. Only a set that
+    /// was measured as a whole is returned.
+    fn winners(&mut self, m: &mut Machine) -> Result<(Vec<&'static str>, Option<Block>), End> {
+        let mut verdicts = self.verdicts_of(1);
+        verdicts.extend(self.verdicts());
+        let mut names = self.prompts_won_alone();
+        names.extend(rules::together(&self.verdicts()));
+        let gain = |n: &str| match verdicts.get(n) {
+            Some(Verdict::Faster(g)) => *g,
+            _ => 0.0,
+        };
+        while !names.is_empty() {
+            let list = names.join("+");
+            // One alone was measured against nothing else already.
+            let alone = self.work().blocks.get(&list).cloned();
+            if alone.is_some() {
+                return Ok((names, alone));
+            }
+            let known = self.work().together.clone().filter(|(l, _)| *l == list);
+            if let Some((_, block)) = known {
+                return Ok((names, Some(block)));
+            }
+            if !self.work().not_together.contains(&list) {
+                if Instant::now() + self.longest * 2 > self.deadline {
+                    say(
+                        "no time left to measure the winners together: only the best one is on; \
+                         the next call goes on",
+                    );
+                    let blocks = &self.work().blocks;
+                    names.retain(|n| blocks.contains_key(*n));
+                    names.sort_by(|a, b| gain(b).total_cmp(&gain(a)));
+                    names.truncate(1);
+                    let block = names.first().and_then(|n| blocks.get(*n).cloned());
+                    return Ok((names, block));
+                }
+                say(&format!("all winners together: {list}"));
+                let from = Instant::now();
+                let block = self.tried(m, &names, task_of_all(self.users), None)?;
+                self.longest = self.longest.max(from.elapsed());
+                let work = self.work();
+                let mut blocks: Vec<&Block> = work.blocks.values().collect();
+                blocks.push(&block);
+                let rounds = names
+                    .iter()
+                    .filter_map(|n| rules::find(n))
+                    .any(|s| s.rounds);
+                let good = rules::judge_together(&block, &blocks, rounds);
+                match &good {
+                    Ok(()) => work.together = Some((list, block.clone())),
+                    Err(_) => work.not_together.push(list),
+                }
+                self.progress.save(&self.dir, &self.key)?;
+                match good {
+                    Ok(()) => return Ok((names, Some(block))),
+                    Err(why) => say(&format!("not together: {why}")),
+                }
+            }
+            let weakest = names
+                .iter()
+                .copied()
+                .min_by(|a, b| gain(a).total_cmp(&gain(b)));
+            names.retain(|n| Some(*n) != weakest);
+        }
+        Ok((names, None))
+    }
+
+    /// Puts what was found into the file of this machine.
+    fn found(
+        &self,
+        names: &[&'static str],
+        block: Option<&Block>,
+        (watts, clock_mhz): (Option<f64>, Option<f64>),
+    ) -> Tuned {
+        let old = Tuned::find(&self.dir, &self.key).ok();
+        let mut t = old.unwrap_or_else(|| Tuned::new(self.key.clone()));
+        t.checks = self.progress.checks.clone();
+        let blocks = self.progress.users.get(&self.users).map(|w| &w.blocks);
+        let mut measured = BTreeMap::new();
+        for (name, verdict) in self.verdicts() {
+            let gains = blocks.and_then(|b| b.get(&name)).map(rules::table);
+            let entry = json!({"verdict": verdict.text(), "gains": gains});
+            measured.insert(name, entry);
+        }
+        for (name, why) in rules::LEFT_ALONE.iter().filter(|_| self.users == 1) {
+            let entry = json!({"verdict": format!("left alone: {why}"), "gains": null});
+            measured.insert((*name).into(), entry);
+        }
+        let found = Found {
+            switches: names.iter().map(|n| (*n).to_owned()).collect(),
+            settings: tuned::settings(names),
+            together: block.map_or(json!({}), rules::table),
+            measured,
+            watts,
+            clock_mhz,
+        };
+        t.users.insert(self.users, found);
+        t
+    }
+}
+
+/// Loads the model as a server does. `Ok(None)`: the file of `--head-screen` was missing and is
+/// made now, and the weights have to be loaded with it.
+fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, String> {
+    let mut backend = line.clone();
+    backend.resolve_profile()?;
+    let users = args.users;
+    let screen = match backend.head_screen {
+        None => None,
+        Some(_) => Some(crate::prepare::Screen::of(&args.model, &backend)?),
+    };
+    let mut missing = None;
+    if let Some(screen) = screen {
+        match screen.open_and_tidy() {
+            Ok(data) => backend.screen = Some(data),
+            Err(why) => {
+                backend.head_screen = None;
+                missing = Some((screen, why));
+            }
+        }
+    }
+    let free = model::free_for_a_load();
+    let least = Some(model::proof_places(users) as u32 + 2);
+    backend.hold = Some(model::held_that_fit(&args.model, &backend, least, free)?);
+    moe_vk::audit::start_guarded(None, backend.profile.as_ref().is_some_and(|p| p.direct))?;
+    moe_engine::enable_audit();
+    let mut loaded = model::load(&args.model, None, &backend)?;
+    let config = config(&loaded, &backend)?;
+    let model::AnyBackend::Vulkan(vk) = &mut loaded.backend else {
+        return Err("moe tune needs the Vulkan backend".into());
+    };
+    if let Some((screen, why)) = missing {
+        say("a file that makes writing faster is missing; making it takes some minutes, once");
+        let mut work = screen
+            .later(&args.model, &loaded.tokenizer, &why)
+            .ok_or("the file of --head-screen cannot be made (see above)")?;
+        while !work.step(vk).map_err(|e| e.to_string())? {}
+        let from = Instant::now();
+        let screen = {
+            let mut again = line.clone();
+            again.resolve_profile()?;
+            crate::prepare::Screen::of(&args.model, &again)?
+        };
+        while !screen.is_there() {
+            if from.elapsed() > Duration::from_secs(1200) {
+                return Err("the file of --head-screen was not made (see above)".into());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        return Ok(None);
+    }
+    let prompts = Prompts::new(&loaded.tokenizer, users as usize)?;
+    let model::AnyBackend::Vulkan(vk) = loaded.backend else {
+        return Err("moe tune needs the Vulkan backend".into());
+    };
+    Ok(Some((machine(*vk, line, backend, config, PROVEN), prompts)))
+}
+
+fn config(
+    loaded: &model::Loaded,
+    backend: &BackendArgs,
+) -> Result<moe_engine::EngineConfig, String> {
+    let policy = backend.profile.as_ref().map(|p| p.policy());
+    let draft = model::parse_draft(&policy.ok_or("no device profile")?)?;
+    Ok(model::engine_config(loaded, draft))
+}
+
+fn machine(
+    vk: moe_vk::backend::VkBackend,
+    line: &BackendArgs,
+    args: BackendArgs,
+    config: moe_engine::EngineConfig,
+    context: usize,
+) -> Machine {
+    Machine {
+        shared: Shared::new(vk),
+        line: line.clone(),
+        users: args.users.unwrap_or(1) as usize,
+        args,
+        now: Vec::new(),
+        proven: [Vec::new()].into(),
+        folded: true,
+        config,
+        context,
+    }
+}
+
+/// Starts this program again in place of itself, with the same arguments. The device and the
+/// weights are given back by then.
+fn again() -> Result<String, String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(program);
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        Err(format!("cannot start again: {}", command.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(String::new())
+        } else {
+            Err("the second start failed".into())
+        }
+    }
+}
+
+pub fn run(args: &Args) -> Result<String, String> {
+    let begun = Instant::now();
+    let minutes = args.minutes.unwrap_or(if args.quick { 15 } else { 45 });
+    let deadline = begun + Duration::from_secs(u64::from(minutes) * 60);
+    let dir = model::own_cache_dir()?;
+    let key = Key::here();
+    let mut progress = Progress::open(&dir, &key);
+    if args.fresh {
+        progress.users.remove(&args.users);
+        progress.checks.clear();
+    }
+    let work = progress.users.entry(args.users).or_default();
+    if let Some(what) = work.after_a_crash() {
+        say(&format!("{what} ended the last call and is left out"));
+    }
+    if !work.blocks.is_empty() {
+        let n = work.blocks.len();
+        say(&format!("going on: {n} switches are measured already"));
+    }
+    // Written now, so that a directory that cannot be used is known before minutes of loading.
+    progress.save(&dir, &key)?;
+    let line = backend_args(args.users, args.kernel_cache.as_deref())?;
+    if progress.checks.is_empty() {
+        progress.checks = check_device(line.kernel_cache_dir())?;
+        progress.save(&dir, &key)?;
+    }
+    if progress.checks.get(tuned::MATRIX).map(String::as_str) != Some(tuned::PASSED) {
+        // The profile reads prompts with this instruction, whatever is switched on.
+        return Err(
+            "the matrix instruction of this driver does not work as the device profile needs \
+                    it; nothing was measured, and `moe serve` should run without --device-profile"
+                .into(),
+        );
+    }
+    say("loading the model; this takes minutes");
+    let Some((mut machine, prompts)) = load(args, &line)? else {
+        return again();
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    listen(stop.clone())?;
+    let mut run = Run {
+        prompts,
+        stop: &stop,
+        deadline,
+        dir,
+        key,
+        progress,
+        users: args.users,
+        allow_rounding: args.allow_rounding,
+        longest: Duration::from_secs(60),
+    };
+    let watch = Watch::start(Path::new("/sys"));
+    let list = chosen(args.users, args.quick);
+    let done = run
+        .switches(&mut machine, &list)
+        .and_then(|()| run.winners(&mut machine));
+    let sensors = watch.medians();
+    match done {
+        Ok((names, block)) => {
+            let t = run.found(&names, block.as_ref(), sensors);
+            let file = t.save(&run.dir)?;
+            say(&format!("written: {}", file.display()));
+            let users = if args.users > 1 {
+                format!(" --users {}", args.users)
+            } else {
+                String::new()
+            };
+            say(&format!(
+                "use it with: moe serve --device-profile {}{users} --tuned",
+                crate::profile::NAME
+            ));
+            say(
+                "the text below names the device, the driver, power, clock and gains, nothing else. \
+                 Nothing was sent; you may post it as an issue",
+            );
+            Ok(t.text_to_share())
+        }
+        Err(End::Asked) => {
+            say("stopped; the same command goes on from here. The file for --tuned is as before");
+            Ok(String::new())
+        }
+        Err(End::Broken(e)) => Err(format!(
+            "stopped: {e}. What was being measured is left out from now on; the same command goes \
+             on with the rest"
+        )),
+    }
+}
+
+/// For `moe rehearse --tune`: goes through all switches on a driver that computes nothing. After
+/// each change the kernels in use have to be exactly those of a fresh start with that switch,
+/// each proven alone twice, and all of them in the list of the profile.
+pub fn rehearse(model: &Path, users: u32) -> Result<String, String> {
+    let line = backend_args(users, None)?;
+    let mut base = line.clone();
+    base.kernel_cache = None;
+    base.resolve_profile()?;
+    base.head_screen = None;
+    base.all_rounds = true;
+    base.hold = Some(model::proof_places(users) as u32 + 2);
+    base.screen = Some(Arc::new(moe_vk::head::screen::ScreenData::blank(
+        crate::prepare::vocab(model)?,
+    )));
+    base.cache_walk = Some(moe_vk::device::WalkDevice::Named(
+        moe_vk::device::WALK_DEVICES[0].name.to_owned(),
+    ));
+    let known: BTreeSet<&str> = crate::profile::KEYS.split_whitespace().collect();
+    // With it the check for missing barriers sees what every kernel reads and writes.
+    let access = moe_vk::cache_list::parse_access(crate::profile::ACCESS);
+    base.kernel_access = Arc::new(access.map_err(|e| e.to_string())?);
+    let fresh = |names: &[&str]| -> Result<BTreeSet<String>, String> {
+        let mut args = with(&line, &base, names)?;
+        args.all_rounds = true;
+        let (vk, _) = model::load_vulkan(model, &args, CONTEXT)?;
+        Ok(vk.modules_of_round(2))
+    };
+    let loaded = model::load(model, None, &base)?;
+    let config = config(&loaded, &base)?;
+    let prompts = Prompts::new(&loaded.tokenizer, users as usize)?;
+    let model::AnyBackend::Vulkan(vk) = loaded.backend else {
+        return Err("no Vulkan backend".into());
+    };
+    let plain = vk.modules_of_round(2);
+    if plain.is_empty() {
+        return Err("no kernels were recorded".into());
+    }
+    let mut m = machine(*vk, &line, base.clone(), config, CONTEXT as usize);
+    let here = |s: &&Switch| new_kernels(s) && (s.part == Part::Together) == (users > 1);
+    let list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).collect();
+    let mut sets: Vec<Vec<&'static str>> = list.iter().map(|s| vec![s.name]).collect();
+    // All that can be on together, from both sides of every choice.
+    for first in [true, false] {
+        let verdicts = list.iter().zip(1..).map(|(s, i)| {
+            let gain = if first {
+                f64::from(i)
+            } else {
+                100.0 - f64::from(i)
+            };
+            (s.name.to_owned(), Verdict::Faster(gain))
+        });
+        sets.push(rules::together(&verdicts.collect()));
+    }
+    let mut out = Vec::new();
+    for names in &sets {
+        for (names, want) in [(&names[..], fresh(names)?), (&[][..], plain.clone())] {
+            let before = {
+                let mut vk = m.shared.lock();
+                vk.forget_walk_rounds();
+                vk.reordered()
+            };
+            // Kernels that ran before go through the bundled round only; for this check all
+            // rounds, so that there is evidence of the whole set.
+            m.proven.clear();
+            m.folded = false;
+            m.set(names, true)?;
+            let vk = m.shared.lock();
+            let what = format!("{users} users, `{}`", names.join("+"));
+            let round = model::REPROOF_ROUND;
+            model::proven_alone(&vk, &what, round + 2, &[round])?;
+            let got = vk.modules_of_round(round + 2);
+            // These two change the order as well, or nothing else.
+            let after = vk.reordered();
+            for (name, more) in [
+                ("draft_order", after.0 > before.0),
+                ("moe_up", after.1 > before.1),
+            ] {
+                if more != names.contains(&name) {
+                    return Err(format!("{what}: the order of `{name}` is on: {more}"));
+                }
+            }
+            if got != want {
+                let more: Vec<_> = got.difference(&want).collect();
+                let less: Vec<_> = want.difference(&got).collect();
+                return Err(format!(
+                    "{what}: not the kernels of a fresh start: more {more:?}, missing {less:?}"
+                ));
+            }
+            let listed = |k: &&String| {
+                known.contains(k.as_str()) || known.contains(format!("{k}.spv").as_str())
+            };
+            if let Some(k) = got.iter().find(|k| !listed(k)) {
+                return Err(format!("{what}: {k} is not in the list of the profile"));
+            }
+            if let Some(k) = got.iter().find(|k| !base.kernel_access.contains_key(*k)) {
+                return Err(format!("{what}: nothing says what {k} reads and writes"));
+            }
+            if !names.is_empty() {
+                let new = got.difference(&plain).count();
+                out.push(json!({"with": names, "kernels": got.len(), "other_kernels": new}));
+            }
+        }
+    }
+    let steps = rehearse_steps(&mut m, prompts, users)?;
+    Ok(json!({"event": "rehearsed_tune", "users": users, "sets": out, "steps": steps}).to_string())
+}
+
+/// Measuring, stopping, going on and writing the file, with two switches. The times are those of
+/// a driver that computes nothing.
+fn rehearse_steps(
+    m: &mut Machine,
+    prompts: Prompts,
+    users: u32,
+) -> Result<serde_json::Value, String> {
+    let text = |e: End| match e {
+        End::Asked => "stopped".to_owned(),
+        End::Broken(e) => e,
+    };
+    let scratch = crate::kernels::Scratch::new("moe-tune-steps");
+    let stop = AtomicBool::new(false);
+    let mut run = Run {
+        prompts,
+        stop: &stop,
+        deadline: Instant::now() + Duration::from_secs(3600),
+        dir: scratch.0.clone(),
+        key: Key::here(),
+        progress: Progress::default(),
+        users,
+        allow_rounding: false,
+        longest: Duration::ZERO,
+    };
+    let two = if users > 1 {
+        ["join_prompts", "mtp_context"]
+    } else {
+        ["gdp_beside", "join"]
+    };
+    let list: Vec<&'static Switch> = two.iter().filter_map(|n| rules::find(n)).collect();
+    run.switches(m, &list[..1]).map_err(text)?;
+    // Asked to stop: nothing new is measured, and nothing is locked by that.
+    stop.store(true, Ordering::Relaxed);
+    if !matches!(run.switches(m, &list), Err(End::Asked)) {
+        return Err("a signal did not stop it".into());
+    }
+    stop.store(false, Ordering::Relaxed);
+    let back = Progress::open(&run.dir, &run.key);
+    let work = back.users.get(&users).ok_or("nothing was written")?;
+    if back != run.progress || work.blocks.len() != 1 || work.trying.is_some() {
+        return Err("the state on disk is not the state of the run".into());
+    }
+    let first = work.blocks.clone();
+    // No time left: nothing new begins.
+    run.deadline = Instant::now();
+    run.switches(m, &list).map_err(text)?;
+    if run.work().blocks != first {
+        return Err("something was measured after the end of the time".into());
+    }
+    run.deadline = Instant::now() + Duration::from_secs(3600);
+    run.switches(m, &list).map_err(text)?;
+    let blocks = run.work().blocks.clone();
+    if blocks.len() != 2 || first.iter().any(|(n, b)| blocks.get(n) != Some(b)) {
+        return Err("going on measured something again".into());
+    }
+    let all = run.block(m, &two, task_of_all(users), None).map_err(text)?;
+    for b in blocks.values().chain([&all]) {
+        let equal = b.before.answers == b.after.answers && b.first.answers == b.second.answers;
+        if !equal || b.before.answers.is_empty() || b.before.values.is_empty() {
+            return Err("a measurement is empty or not repeatable".into());
+        }
+    }
+    let (names, block) = run.winners(m).map_err(text)?;
+    let t = run.found(&names, block.as_ref(), (None, None));
+    let file = t.save(&run.dir)?;
+    if Tuned::find(&run.dir, &run.key)? != t {
+        return Err(format!("{} does not read back", file.display()));
+    }
+    let measures = |b: &Block| b.before.values.keys().cloned().collect::<Vec<_>>();
+    Ok(
+        json!({"measured": blocks.iter().map(|(n, b)| (n.clone(), measures(b))).collect::<BTreeMap<_, _>>(),
+        "together": measures(&all)}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checks before the load keep the limits of a server.
+    #[test]
+    fn the_checks_keep_the_limit() {
+        let d = selfcheck::device();
+        assert!(d.submission_guard && d.abort_s <= 0.3 && d.fence_timeout_s <= 0.3);
+        assert!(d.max_abort_s.is_some_and(|s| s <= 0.3) && d.budget_s <= 0.1);
+        let args = backend_args(1, None).unwrap();
+        assert!(args.abort_after <= 0.3 && args.fence_timeout <= 0.3);
+    }
+
+    #[test]
+    fn quick_takes_three_for_each_part() {
+        let names = |users, quick| -> Vec<&str> {
+            chosen(users, quick).into_iter().map(|s| s.name).collect()
+        };
+        let part = |p: Part| {
+            let list = chosen(1, true);
+            list.iter().filter(|s| s.part == p).count()
+        };
+        assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
+        assert_eq!(names(1, false).len(), 15);
+        // The promising ones come first in a long run too.
+        assert_eq!(names(1, false)[..6], names(1, true));
+        assert_eq!(names(8, false).len(), 5);
+        assert_eq!(
+            names(4, false),
+            ["join_prompts", "pass_rule", "mtp_context"]
+        );
+        assert_eq!(names(8, true).len(), 3);
+    }
+
+    #[test]
+    fn what_ended_the_program_is_not_tried_again() {
+        let dir = std::env::temp_dir().join(format!("moe-tune-{}", std::process::id()));
+        let key = Key::here();
+        assert_eq!(Progress::open(&dir, &key), Progress::default());
+        let mut p = Progress::default();
+        let work = p.users.entry(1).or_default();
+        work.trying = Some(vec!["join".into()]);
+        p.save(&dir, &key).unwrap();
+        let mut back = Progress::open(&dir, &key);
+        assert_eq!(back, p);
+        let work = back.users.get_mut(&1).unwrap();
+        assert_eq!(work.after_a_crash().as_deref(), Some("join"));
+        assert!(work.left_out.contains_key("join"));
+        assert_eq!(work.after_a_crash(), None);
+        work.trying = Some(vec!["join".into(), "moe_up".into()]);
+        work.after_a_crash();
+        assert_eq!(work.not_together, ["join+moe_up"]);
+        // Half a file counts as none.
+        std::fs::write(Progress::file(&dir, &key), "{\"users\":").unwrap();
+        assert_eq!(Progress::open(&dir, &key), Progress::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_settings_of_every_switch_can_be_made() {
+        let line = backend_args(1, None).unwrap();
+        for s in rules::SWITCHES {
+            let args = with(&line, &line, &[s.name]).unwrap();
+            assert!(
+                model::vulkan_options(&args, CONTEXT)
+                    .unwrap()
+                    .kernels
+                    .is_some()
+            );
+        }
+        assert!(backend_args(3, None).is_err());
+    }
+}

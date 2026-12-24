@@ -31,7 +31,7 @@ macro_rules! corpus {
 }
 
 /// German and English alike, prose as well as code, numbers and tables.
-const TEXTS: &[&str] = corpus![
+pub(crate) const TEXTS: &[&str] = corpus![
     "prose-de/01-faehre.txt",
     "prose-en/02-market.txt",
     "technical/01-waermepumpe.txt",
@@ -199,6 +199,11 @@ impl Screen {
             key,
             recipe,
         })
+    }
+
+    /// Whether there is a file; it is complete then.
+    pub fn is_there(&self) -> bool {
+        self.file.exists()
     }
 
     /// Reads and checks the file: size, SHA-256, checkpoint and recipe. The matrix on the device

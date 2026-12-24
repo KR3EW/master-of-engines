@@ -42,7 +42,7 @@ fn encode(format: &PromptFormat, r: &Run) -> Result<Vec<u32>, String> {
     Ok(tokens)
 }
 
-fn digest(tokens: &[u32]) -> String {
+pub(crate) fn digest(tokens: &[u32]) -> String {
     let bytes: Vec<_> = tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
     moe_pack::Digest::of(&bytes).to_string()
 }
@@ -87,7 +87,7 @@ pub struct Args {
 }
 
 /// The backend shared by the engines of the runs, one at a time.
-struct Shared<B = VkBackend> {
+pub(crate) struct Shared<B = VkBackend> {
     inner: Arc<Mutex<B>>,
     desc: ModelDesc,
     /// Conversations opened and not closed (closed at the end of a run).
@@ -104,7 +104,15 @@ impl<B> Clone for Shared<B> {
     }
 }
 impl<B: Backend> Shared<B> {
-    fn lock(&self) -> MutexGuard<'_, B> {
+    pub(crate) fn new(backend: B) -> Self {
+        Shared {
+            desc: backend.desc().clone(),
+            inner: Arc::new(Mutex::new(backend)),
+            open: Arc::new(Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, B> {
         match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -124,7 +132,7 @@ impl<B: Backend> Shared<B> {
     }
 
     /// Closes what the last run left open.
-    fn close_all(&self) -> Result<Vec<ConversationId>, String> {
+    pub(crate) fn close_all(&self) -> Result<Vec<ConversationId>, String> {
         let left: Vec<ConversationId> = match self.open.lock() {
             Ok(mut g) => std::mem::take(&mut *g).into_iter().collect(),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner())
@@ -486,12 +494,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let model::AnyBackend::Vulkan(vk) = backend else {
         return Err("batch runs need the Vulkan backend".to_owned());
     };
-    let desc = vk.desc().clone();
-    let shared = Shared {
-        inner: Arc::new(Mutex::new(*vk)),
-        desc,
-        open: Arc::new(Mutex::new(BTreeSet::new())),
-    };
+    let shared = Shared::new(*vk);
     let format = PromptFormat::new(&tokenizer).map_err(|e| format!("prompt format: {e}"))?;
     let mut out = std::fs::OpenOptions::new()
         .create(true)
