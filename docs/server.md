@@ -255,7 +255,7 @@ a wrong token.
   there already are not written again, and conversations with a common beginning share them.
 - **After an update** of the server, its settings or the weights the old files are not used.
 
-`timings` and `/metrics` never mix the two rates: `prompt_per_second` counts computed tokens
+`timings` and `/v1/moe/stats` never mix the two rates: `prompt_per_second` counts computed tokens
 only, `cache_n` the reused ones, `prompt_effective_per_second` both. The engine's `prompt_rates`
 has the same three as sums, and apart from them what was read between requests.
 
