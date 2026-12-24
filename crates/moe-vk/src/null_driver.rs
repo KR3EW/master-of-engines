@@ -73,6 +73,12 @@ const EXTENSIONS: [&CStr; 4] = [
 const HEAP: u64 = 78_350_934_016;
 const BUDGET: u64 = 78_235_795_456;
 
+/// Free system memory while this driver is in use, instead of what the machine has: nothing is
+/// allocated, so nothing may depend on the computer a rehearsal happens to run on. More than any
+/// plan asks for; whether a plan fits the device is decided by [`BUDGET`]. A test that needs a
+/// small machine sets [`crate::backend::memory::GrowOptions::machine`].
+pub const FREE_MEMORY: u64 = crate::backend::memory::UNLIMITED;
+
 /// Uses this driver, as the device `identity`, for everything this process
 /// opens from now on. The first call decides.
 pub fn enable(identity: WalkIdentity) {

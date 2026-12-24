@@ -35,28 +35,45 @@ pub struct Room {
     pub fixed: Option<u64>,
 }
 
+/// What the system says about its memory, as `/proc/meminfo` has it; `None` where there is no
+/// such file. The only place that reads it: under [`crate::null_driver`] the answer is
+/// [`crate::null_driver::FREE_MEMORY`], whatever the machine has.
+pub fn meminfo() -> Option<String> {
+    let file = PathBuf::from("/proc/meminfo");
+    // Tests put a small machine here; a released program does not look.
+    #[cfg(debug_assertions)]
+    let file = std::env::var_os("MOE_TEST_MEMINFO").map_or(file, PathBuf::from);
+    meminfo_of(crate::null_driver::enabled(), &file)
+}
+
+fn meminfo_of(nothing_computes: bool, file: &Path) -> Option<String> {
+    if nothing_computes {
+        let kib = crate::null_driver::FREE_MEMORY / 1024;
+        return Some(format!("MemTotal: {kib} kB\nMemAvailable: {kib} kB\n"));
+    }
+    std::fs::read_to_string(file).ok()
+}
+
 /// Where the numbers of one card are read.
 #[derive(Debug, Clone)]
 pub struct Source {
-    meminfo: PathBuf,
     card: PathBuf,
 }
 
 impl Source {
     /// The card at a PCI address, if its driver reports its memory.
     pub(crate) fn of_card(domain: u32, bus: u32, device: u32, function: u32) -> Option<Source> {
+        if crate::null_driver::enabled() {
+            return None;
+        }
         Self::at(
-            Path::new("/proc/meminfo"),
             &Path::new("/sys/bus/pci/devices")
                 .join(format!("{domain:04x}:{bus:02x}:{device:02x}.{function:x}")),
         )
     }
 
-    fn at(meminfo: &Path, card: &Path) -> Option<Source> {
-        let s = Source {
-            meminfo: meminfo.into(),
-            card: card.into(),
-        };
+    fn at(card: &Path) -> Option<Source> {
+        let s = Source { card: card.into() };
         s.fixed().is_some().then_some(s)
     }
 
@@ -75,7 +92,10 @@ impl Source {
 
     /// All numbers now.
     pub fn room(&self) -> Room {
-        let host = std::fs::read_to_string(&self.meminfo).ok();
+        self.room_with(meminfo())
+    }
+
+    fn room_with(&self, host: Option<String>) -> Room {
         Room {
             host: host.and_then(|text| for_buffers(&text)),
             mapped: self.free("gtt"),
@@ -220,19 +240,30 @@ mod tests {
         assert_eq!(for_buffers("GPUReclaim: 27 kB\n"), None);
     }
 
+    /// A device that computes is judged by its machine, one that does not never is.
+    #[test]
+    fn only_a_driver_that_computes_asks_the_machine() {
+        let file = std::env::temp_dir().join(format!("moe-meminfo-{}", std::process::id()));
+        std::fs::write(&file, "MemTotal: 1024 kB\nMemAvailable: 1024 kB\n").unwrap();
+        let free = |nothing_computes| for_buffers(&meminfo_of(nothing_computes, &file).unwrap());
+        assert_eq!(free(false), Some(1 << 20));
+        assert_eq!(free(true), Some(crate::null_driver::FREE_MEMORY));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(meminfo_of(false, &file), None);
+    }
+
     #[test]
     fn the_numbers_of_a_card_are_read() {
         let dir = std::env::temp_dir().join(format!("moe-headroom-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
-        let meminfo = dir.join("meminfo");
-        put("meminfo", "MemTotal: 9 kB\nMemAvailable:   2000 kB\n");
-        assert!(Source::at(&meminfo, &dir).is_none());
+        let host = Some("MemTotal: 9 kB\nMemAvailable:   2000 kB\n".to_owned());
+        assert!(Source::at(&dir).is_none());
         put("mem_info_vram_total", "1073741824\n");
         put("mem_info_vram_used", "154935296\n");
         put("mem_info_gtt_total", "1000\n");
         put("mem_info_gtt_used", "400\n");
-        let room = Source::at(&meminfo, &dir).unwrap().room();
+        let room = Source::at(&dir).unwrap().room_with(host);
         std::fs::remove_dir_all(&dir).unwrap();
         let want = Room {
             host: Some(2_048_000),

@@ -1082,7 +1082,10 @@ fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilitie
 /// Reports available memory, transparent huge page setting and the number of
 /// free blocks of at least 2 MiB (buddy order 9 and above).
 pub fn host_memory_state() -> Option<Value> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    if crate::null_driver::enabled() {
+        return None;
+    }
+    let meminfo = crate::headroom::meminfo()?;
     let kib = |name: &str| {
         meminfo
             .lines()

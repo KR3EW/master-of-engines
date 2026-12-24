@@ -359,8 +359,12 @@ fn skipped(why: &str) {
     );
 }
 
-/// Free bytes for this user on the file system of a directory that exists.
+/// Free bytes for this user on the file system of a directory that exists. A driver that computes
+/// nothing writes no files either, so the disk of this machine does not matter then.
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    if moe_vk::null_driver::enabled() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

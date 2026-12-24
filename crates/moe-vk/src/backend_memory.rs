@@ -193,22 +193,7 @@ pub const UNLIMITED: u64 = 1 << 60;
 /// Bytes the machine can still give without swapping (Linux); `None` where
 /// the system does not say.
 pub fn host_available() -> Option<u64> {
-    let file = "/proc/meminfo".into();
-    // Tests put a small machine here; a released program does not look.
-    #[cfg(debug_assertions)]
-    let file = std::env::var_os("MOE_TEST_MEMINFO").map_or(file, std::path::PathBuf::from);
-    parse_available(&std::fs::read_to_string::<std::path::PathBuf>(file).ok()?)
-}
-
-/// `MemAvailable`, and what the kernel keeps of freed graphics memory: it
-/// is no other program's, the next buffer takes it first, and the kernel
-/// can take it back.
-fn parse_available(text: &str) -> Option<u64> {
-    let kib = |name: &str| -> Option<u64> {
-        let line = text.lines().find_map(|l| l.strip_prefix(name))?;
-        line.trim().strip_suffix("kB")?.trim().parse().ok()
-    };
-    Some((kib("MemAvailable:")? + kib("GPUReclaim:").unwrap_or(0)) * 1024)
+    crate::headroom::for_buffers(&crate::headroom::meminfo()?)
 }
 
 /// Whether `bytes` more can be mapped by the device. A mapping its driver
@@ -1091,10 +1076,10 @@ mod tests {
     #[test]
     fn available_memory_is_read() {
         let t = "MemTotal: 5 kB\nMemAvailable:   105541464 kB\n";
-        assert_eq!(parse_available(t), Some(105_541_464 * 1024));
+        assert_eq!(crate::headroom::for_buffers(t), Some(105_541_464 * 1024));
         let kept = "MemAvailable: 100 kB\nGPUActive: 7 kB\nGPUReclaim:   28 kB\n";
-        assert_eq!(parse_available(kept), Some(128 * 1024));
-        assert_eq!(parse_available("MemFree: 1 kB\n"), None);
-        assert_eq!(parse_available("MemAvailable: x kB\n"), None);
+        assert_eq!(crate::headroom::for_buffers(kept), Some(128 * 1024));
+        assert_eq!(crate::headroom::for_buffers("MemFree: 1 kB\n"), None);
+        assert_eq!(crate::headroom::for_buffers("MemAvailable: x kB\n"), None);
     }
 }

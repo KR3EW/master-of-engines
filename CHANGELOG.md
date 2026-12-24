@@ -70,7 +70,8 @@ Without a switch:
   screened output matrix of the profile, `attn_uniform` or `even_rows` with growing memory, `moe_up` with `mul_add` or
   `quad4`. A test now goes through the start of a server for every switch and every pair, for 1, 2, 4 and 8 users,
   without a GPU.
-- `moe kernels` failed on a machine with little free memory, although it allocates nothing. On macOS it took more than
+- `moe kernels` and the rehearsals failed on a machine with little free memory, although they allocate nothing. One place
+  now asks for the free memory, and without a device its answer is a fixed number. On macOS it took more than
   40 GB of memory itself; over 28 settings the peak is now 3.9 GB.
 - `--prefill-rounding device-f16` without a device profile took devices whose subgroups cannot have 32 lanes, and read
   prompts wrong there without a word. They are refused now, before the weights are read. The profile was never affected:

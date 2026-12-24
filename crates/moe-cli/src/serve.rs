@@ -442,8 +442,7 @@ pub(crate) fn share_passes(
 fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), String> {
     if backend.profile.is_some() || args.hold.is_some() {
         // A plan is made for the memory of the profile, a start for what is free now as well.
-        // A rehearsal takes no memory, so what this machine has does not matter.
-        let real = !args.plan_only && !backend.rehearsal;
+        let real = !args.plan_only;
         let free = real.then(model::free_for_a_load).flatten();
         backend.hold = Some(model::held_that_fit(&args.model, backend, args.hold, free)?);
         backend.open_at = args.open_at;

@@ -745,8 +745,7 @@ const SPARE: u64 = 1_000_000_000;
 
 /// System memory that is available now, where the device takes its buffers from it.
 pub fn free_for_a_load() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    moe_vk::headroom::for_buffers(&text)
+    moe_vk::headroom::for_buffers(&moe_vk::headroom::meminfo()?)
 }
 
 /// The memory plan `moe serve --plan-only` prints: what the Vulkan backend would load for
@@ -1952,7 +1951,7 @@ pub fn free_state_memory(loaded: &Loaded) -> Option<(u64, &'static str)> {
 /// Memory the operating system reports as available: `MemAvailable` on Linux, free plus
 /// inactive pages (`vm_stat`) on macOS.
 pub fn host_available() -> Option<u64> {
-    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+    if let Some(meminfo) = moe_vk::headroom::meminfo() {
         let kib = meminfo
             .lines()
             .find(|l| l.starts_with("MemAvailable:"))?

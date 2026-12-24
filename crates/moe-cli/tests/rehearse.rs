@@ -4,6 +4,9 @@
 //! asks for something the list check refuses, a memory plan that does not fit, a barrier that is
 //! missing in the order a server records. Needs no GPU, no weights and no shader compiler.
 //!
+//! Nothing here takes memory, so every start runs on a machine that says it has 1 MB free: a
+//! place that asks the machine nevertheless fails here, not on the first small computer.
+//!
 //! Every start is a process of its own. Without `MOE_REHEARSE_PAIRS=1` the pairs are left out;
 //! CI has a job for them. `MOE_REHEARSE_USERS` keeps to one number of users.
 
@@ -15,15 +18,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 
 fn moe(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_moe"))
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    // A released program does not look at the variable below.
+    const { assert!(cfg!(debug_assertions)) };
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let small = format!("moe-1mb-{}-{number}", std::process::id());
+    let small = std::env::temp_dir().join(small);
+    std::fs::write(&small, "MemTotal: 1024 kB\nMemAvailable: 1024 kB\n").unwrap();
+    let done = Command::new(env!("CARGO_BIN_EXE_moe"))
         .arg("rehearse")
         .args(args)
         .env("GLSLC", "/nonexistent/glslc")
         .env("MOE_VULKAN_LIB", "/nonexistent/vulkan")
         .env("MOE_VK_CHECK_BARRIERS", "1")
         .env("MallocLargeCache", "0")
+        .env("MOE_TEST_MEMINFO", &small)
         .output()
-        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&small).unwrap();
+    done
 }
 
 /// What is wrong with a start, if anything.
@@ -145,4 +158,49 @@ fn switching_gives_the_kernels_of_a_fresh_start() {
         assert!(said["sets"].as_array().unwrap().len() >= 3, "{said}");
         println!("{said}");
     }
+}
+
+/// One place asks the system for its memory, because that place knows whether anything computes.
+/// `moe-bench` describes the machine and never opens a device.
+#[test]
+fn only_one_place_asks_for_the_memory_of_the_machine() {
+    fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            match e.path() {
+                p if p.is_dir() => files(&p, out),
+                p if p.extension().is_some_and(|e| e == "rs") => out.push(p),
+                _ => {}
+            }
+        }
+    }
+    // Ways to ask, and the one file that may.
+    let ways = [
+        ("\"/proc/meminfo\"", "moe-vk/src/headroom.rs"),
+        ("mem_info_", "moe-vk/src/headroom.rs"),
+        ("\"/proc/buddyinfo\"", "moe-vk/src/device.rs"),
+        ("\"vm_stat\"", "moe-cli/src/model.rs"),
+        ("libc::statvfs(", "moe-cli/src/prepare.rs"),
+        ("libc::sysinfo", ""),
+        ("hw.memsize", ""),
+    ];
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut all = Vec::new();
+    for e in std::fs::read_dir(crates).unwrap().flatten() {
+        if e.file_name() != "moe-bench" && e.path().join("src").is_dir() {
+            files(&e.path().join("src"), &mut all);
+        }
+    }
+    assert!(all.len() > 100, "{} files", all.len());
+    let mut seen = [0; 7];
+    for file in &all {
+        let text = std::fs::read_to_string(file).unwrap();
+        let name = file.strip_prefix(crates).unwrap().to_str().unwrap();
+        for (i, (way, place)) in ways.iter().enumerate() {
+            if text.contains(way) {
+                assert_eq!(name, *place, "{way}: use moe_vk::headroom::meminfo");
+                seen[i] += 1;
+            }
+        }
+    }
+    assert_eq!(seen, [1, 1, 1, 1, 1, 0, 0]);
 }
