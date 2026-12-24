@@ -138,6 +138,93 @@ fn rows_in_a_bundle_equal_rows_alone() {
     assert_eq!(single[0], bundle[5]);
 }
 
+/// Up to `topk` tokens of context every row reads all of them; from there on the index picks. A
+/// bundle may have rows on both sides, and each has to answer as it does alone.
+#[test]
+fn a_bundle_across_the_start_of_the_index_equals_rows_alone() {
+    let Some(mut b) = open("a_bundle_across_the_start_of_the_index") else {
+        return;
+    };
+    let dir = Checkpoint::TinyX32.dir().expect("model");
+    let mut r = RefBackend::new(RefModel::load(&dir, WeightMode::Fp8).unwrap());
+    // Both checkpoints pick 2048. The rows have 2047 to 2054 tokens of context, their own included.
+    let (first, last) = (2046usize, 2054usize);
+    let toks = tokens(31, last);
+    // The long beginning comes from the reference: the device would need hundreds of passes.
+    r.open(1).unwrap();
+    prefill(&mut r, 1, &toks[..first]);
+    b.import_state(1, r.export_state(1).unwrap()).unwrap();
+    drop(r);
+
+    // Every row alone, committed one by one.
+    b.fork(1, 2, None).unwrap();
+    let mut alone = Vec::new();
+    for at in first..last {
+        let row = chain(2, at as u64, &toks[at..=at]);
+        alone.extend(outputs(&b.forward(&row, &PassOptions::default()).unwrap()));
+        b.commit(&[0]).unwrap();
+    }
+    b.close(2).unwrap();
+    let equal = |got: Vec<(Vec<u32>, Vec<u32>)>, positions: &[usize], what: &str| {
+        assert_eq!(got.len(), positions.len(), "{what}");
+        for (row, (got, at)) in got.iter().zip(positions).enumerate() {
+            let want = &alone[at - first];
+            assert!(got.0 == want.0, "{what}: hidden of row {row} at {at}");
+            assert!(got.1 == want.1, "{what}: logits of row {row} at {at}");
+        }
+    };
+
+    // One conversation: chains of 2, 3, 4 and 8 rows from every beginning. Conversation 1 goes on
+    // token by token; the lengths the pairs below need stay open as 10 to 14.
+    for start in first..last - 1 {
+        if start <= 2050 {
+            b.fork(1, (10 + start - first) as u64, None).unwrap();
+        }
+        for n in [2usize, 3, 4, 8] {
+            if start + n > last {
+                continue;
+            }
+            let rows = chain(1, start as u64, &toks[start..start + n]);
+            let out = b.forward(&rows, &PassOptions::default()).unwrap();
+            let positions: Vec<usize> = (start..start + n).collect();
+            equal(outputs(&out), &positions, &format!("{n} rows from {start}"));
+            b.commit(&[]).unwrap();
+        }
+        prefill(&mut b, 1, &toks[start..=start]);
+    }
+
+    // Two conversations in turns, one of them behind the other.
+    for (one, two) in [(2046usize, 2048usize), (2047, 2050), (2049, 2046)] {
+        let (mut rows, mut positions) = (Vec::new(), Vec::new());
+        for i in 0..4 {
+            for start in [one, two] {
+                let parent = (i > 0).then(|| rows.len() as u32 - 2);
+                let at = start + i;
+                let conversation = (10 + start - first) as u64;
+                rows.push(req(conversation, at as u64, parent, toks[at]));
+                positions.push(at);
+            }
+        }
+        let out = b.forward(&rows, &PassOptions::default()).unwrap();
+        equal(outputs(&out), &positions, &format!("{one} with {two}"));
+        b.commit(&[]).unwrap();
+    }
+
+    // A tree: the second branch must not see the first.
+    let (c, at) = (10, first as u64);
+    let rows = [
+        req(c, at, None, toks[first]),
+        req(c, at + 1, Some(0), toks[first + 1] ^ 1),
+        req(c, at + 1, Some(0), toks[first + 1]),
+        req(c, at + 2, Some(1), toks[first + 2]),
+        req(c, at + 2, Some(2), toks[first + 2]),
+        req(c, at + 3, Some(4), toks[first + 3]),
+    ];
+    let out = outputs(&b.forward(&rows, &PassOptions::default()).unwrap());
+    let own = [0usize, 2, 4, 5].map(|i| out[i].clone()).to_vec();
+    equal(own, &[first, first + 1, first + 2, first + 3], "tree");
+}
+
 #[test]
 fn dropped_rows_leave_no_trace_and_parts_equal_the_whole() {
     let Some(mut b) = open("dropped_rows_leave_no_trace") else {
