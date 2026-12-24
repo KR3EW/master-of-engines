@@ -48,7 +48,6 @@ fn waves_of_fp8_match_the_twin() {
 /// `wave_load`: the waves that ask for the codes of all their matrix rows at once.
 #[test]
 fn waves_that_load_ahead_match_the_twin() {
-    use moe_vk::trunkgen::wave_tile::Load;
     let Some((mut gpu, mut kernels)) = common::gpu("waves_that_load_ahead_match_the_twin") else {
         return;
     };
@@ -57,21 +56,18 @@ fn waves_that_load_ahead_match_the_twin() {
         eprintln!("SKIP waves_that_load_ahead_match_the_twin: {lacks}");
         return;
     }
+    // Only products of 3072 and more columns in passes of three rows have such kernels.
     let model = synthetic_model(&SynthTrunk {
-        pattern: "-".into(),
+        hidden: 4096,
         ffn_format: WeightFormat::int_e4m4(5),
-        ..SynthTrunk::small()
+        ..SynthTrunk::nano("-")
     })
     .unwrap();
-    for load in Load::NAMES {
-        kernels.fast.wave_load = Load::from_name(load);
-        for wave in DenseVariant::waves() {
-            for stage in [2u32, 3, 4] {
-                let wrong =
-                    moe_vk::selfcheck::wave_matches(&mut gpu, &mut kernels, &model, &wave, stage);
-                assert_eq!(wrong.unwrap(), None, "{load}");
-            }
-        }
+    let wave = DenseVariant::waves().remove(0);
+    for on in [false, true] {
+        kernels.fast.wave_load = on;
+        let wrong = moe_vk::selfcheck::wave_matches(&mut gpu, &mut kernels, &model, &wave, 3);
+        assert_eq!(wrong.unwrap(), None, "{on}");
     }
 }
 

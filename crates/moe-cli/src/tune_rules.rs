@@ -173,7 +173,7 @@ pub const SWITCHES: &[Switch] = &[
     switch(
         "wave_load",
         Writing,
-        Write("wave_load", "codes"),
+        Write("wave_load", "ahead"),
         &[Percent(WRITE, 1.0)],
     ),
     switch(

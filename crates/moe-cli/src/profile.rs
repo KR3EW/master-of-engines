@@ -77,7 +77,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("mtp_context", &["rows"]),
     ("draft_order", &["chains"]),
     ("moe_up", &["first"]),
-    ("wave_load", &["codes", "codes-scale"]),
+    ("wave_load", &["ahead"]),
     ("mul_add", &["fma"]),
 ];
 
@@ -225,11 +225,6 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         add(name, &v, &CONTEXTS[3..4], &CHUNKS)?;
     }
     // Then the products of the write path.
-    const PRODUCTS: [(&str, &str); 3] = [
-        ("moe_up", "first"),
-        ("mul_add", "fma"),
-        ("mtp_context", "rows"),
-    ];
     for eight in [None, Some("quad4"), Some("quad8")] {
         for bits in 0..8 {
             let mut v = preset.clone();
@@ -237,7 +232,14 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             if let Some(name) = eight {
                 fast["eight_rows"] = name.into();
             }
-            for (i, (key, name)) in PRODUCTS.into_iter().enumerate() {
+            for (i, (key, name)) in [
+                ("moe_up", "first"),
+                ("mul_add", "fma"),
+                ("mtp_context", "rows"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 if bits >> i & 1 == 1 {
                     fast[key] = name.into();
                 }
@@ -246,21 +248,12 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
         }
     }
-    // The wave tiles that load ahead, with everything above that shapes those of up to four rows.
-    for load in ["codes", "codes-scale"] {
-        for bits in 0..8 {
-            let mut v = preset.clone();
-            let fast = &mut v["write"]["fast"];
-            fast["wave_load"] = load.into();
-            for (i, (key, name)) in PRODUCTS.into_iter().enumerate() {
-                if bits >> i & 1 == 1 {
-                    fast[key] = name.into();
-                }
-            }
-            let name = format!("wave-load-{load}-{bits:03b}");
-            add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
-        }
-    }
+    // The wave tiles that load ahead, with what else shapes them.
+    let mut v = preset.clone();
+    v["write"]["fast"]["wave_load"] = "ahead".into();
+    add("wave-load".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    v["write"]["fast"]["moe_up"] = "first".into();
+    add("wave-load-up".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // And the attention, whose kernels depend on the context and on the format of growing
     // memory as well.
     for (uniform, fetch) in [(true, false), (false, true), (true, true)] {
