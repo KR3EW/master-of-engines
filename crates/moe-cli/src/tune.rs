@@ -49,8 +49,9 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
     /// Also measure and switch on what is faster but rounds differently: `copy_blocks`,
-    /// `mul_add` and `small_experts`. Answers may then have other words than without --tuned,
-    /// where two words are nearly equally likely; the same request still gives the same answer.
+    /// `mul_add`, `small_experts`, `half_gdp` and `half_streams`. Answers may then have other
+    /// words than without --tuned, where two words are nearly equally likely; the same request
+    /// still gives the same answer.
     #[arg(long)]
     allow_rounding: bool,
     /// Forget what earlier calls measured for this number of users.
@@ -1222,6 +1223,7 @@ fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, S
     let mut backend = line.clone();
     // Decided when the model is opened: the memory for it is there in every measurement.
     backend.copy_blocks = args.allow_rounding && args.users == 1;
+    backend.half_buffers = true;
     backend.resolve_profile()?;
     let users = args.users;
     let screen = match backend.head_screen {
@@ -1438,6 +1440,7 @@ pub fn rehearse(model: &Path, users: u32) -> Result<String, String> {
     base.resolve_profile()?;
     base.head_screen = None;
     base.all_rounds = true;
+    base.half_buffers = true;
     base.hold = Some(model::proof_places(users) as u32 + 2);
     base.screen = Some(Arc::new(moe_vk::head::screen::ScreenData::blank(
         crate::prepare::vocab(model)?,
@@ -1678,7 +1681,7 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 16);
+        assert_eq!(names(1, false).len(), 17);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
         assert_eq!(names(8, false).len(), 6);
@@ -1697,11 +1700,12 @@ mod tests {
         assert!(names(2, true).contains(&"pass_rule"));
         // What rounds differently is measured when asked for only, and then in a short run too.
         for users in [1, 2, 4, 8] {
-            let more: Vec<&str> = match users {
-                1 => vec!["copy_blocks", "mul_add"],
-                _ => vec!["mul_add_users"],
-            };
             for quick in [false, true] {
+                let more: &[&str] = match (users, quick) {
+                    (1, true) => &["copy_blocks", "mul_add"],
+                    (1, false) => &["copy_blocks", "mul_add", "half_gdp", "half_streams"],
+                    _ => &["mul_add_users"],
+                };
                 let (without, with) = (names(users, quick), of(users, quick, true));
                 assert_eq!(with.len(), without.len() + more.len());
                 assert!(

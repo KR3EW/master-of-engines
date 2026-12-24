@@ -226,6 +226,20 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let name = format!("prompt-cross-{bits:04b}");
         add(name, &v, &CONTEXTS[3..4], &CHUNKS)?;
     }
+    // FP16 between the kernels of the prompt path, with everything that shapes the same dense
+    // products. The two switches have no kernel in common, nor with those of the experts, so both
+    // at once cover each alone.
+    for bits in 0..16usize {
+        let mut v = preset.clone();
+        let dense = ["dense_blocks", "pdense_live", "gdp_beside", "even_rows"];
+        let on = dense.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1);
+        let half = ["half_gdp", "half_streams"];
+        for key in on.map(|(_, key)| key).chain(&half) {
+            v["prefill"][key] = true.into();
+        }
+        let name = format!("half-cross-{bits:04b}");
+        add(name, &v, &CONTEXTS[3..4], &CHUNKS)?;
+    }
     // Then the products of the write path.
     for eight in [None, Some("quad4"), Some("quad8")] {
         for bits in 0..8 {
@@ -649,6 +663,12 @@ struct Prompt {
     /// Rows of the staged matrix operands a multiple of 16 bytes apart. No output bit depends on it.
     #[serde(default)]
     even_rows: bool,
+    /// The projections of the GDP layers between their kernels as FP16. Rounds differently.
+    #[serde(default)]
+    half_gdp: bool,
+    /// The residual streams and what is added to them as FP16. Rounds differently.
+    #[serde(default)]
+    half_streams: bool,
 }
 /// See [`moe_vk::stir::Stir`].
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -703,6 +723,8 @@ impl Profile {
             || (p.expert_space && (p.pair != "h128v" || p.small_experts))
             || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
             || (p.small_experts && !p.pdense_x)
+            || (p.half_gdp && !(p.pdense_wide && p.gdp_fold))
+            || (p.half_streams && !p.pdense_x)
         {
             return Err("unsupported device profile".into());
         }
@@ -852,6 +874,8 @@ impl Profile {
         p.expert_lean = self.prefill.expert_lean;
         p.pdense_blocks = self.prefill.dense_blocks;
         p.even_rows = self.prefill.even_rows;
+        p.half_gdp = self.prefill.half_gdp;
+        p.half_streams = self.prefill.half_streams;
         p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };
         p.pdense_x = self.prefill.pdense_x;
         p.pair = Some(match self.prefill.pair.as_str() {

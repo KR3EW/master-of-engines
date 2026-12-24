@@ -685,6 +685,30 @@ fn keeps_small(keeps: bool) -> Result<()> {
     ))
 }
 
+/// What kernels that load halves from a buffer one by one need.
+fn halves(enabled: bool, keeps: bool) -> Result<()> {
+    if enabled && keeps {
+        return Ok(());
+    }
+    Err(Error::Missing(
+        "`half_gdp` and `half_streams` need 16-bit values in buffers and a driver that keeps subnormal FP16 numbers (storageBuffer16BitAccess, shaderDenormPreserveFloat16)"
+            .into(),
+    ))
+}
+
+#[test]
+fn stored_halves_need_both_features() {
+    assert!(halves(true, true).is_ok());
+    for (enabled, keeps) in [(false, true), (true, false)] {
+        assert!(
+            halves(enabled, keeps)
+                .unwrap_err()
+                .to_string()
+                .contains("`half_gdp`")
+        );
+    }
+}
+
 #[test]
 fn lean_products_need_small_numbers() {
     assert!(keeps_small(true).is_ok());
@@ -2529,6 +2553,14 @@ impl Gpu {
     /// The device flushes them or does not say.
     pub fn check_small_f16(&self) -> Result<()> {
         keeps_small(self.caps.keeps_small_f16)
+    }
+
+    /// Whether kernels may load and store FP16 numbers of a buffer one by one, and small ones stay.
+    ///
+    /// # Errors
+    /// The device was opened without 16-bit buffers, or its driver flushes subnormal numbers.
+    pub fn check_half_buffers(&self) -> Result<()> {
+        halves(self.cfg.half_buffers, self.caps.keeps_small_f16)
     }
 
     /// The subgroup sizes a pipeline may require (`VK_EXT_subgroup_size_control`

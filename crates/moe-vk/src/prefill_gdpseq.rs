@@ -749,6 +749,8 @@ pub struct SeqStages {
     /// Speed of the plan against the per-head kernel's rate in
     /// [`super::ops::PfCost::gdp_row_s`] (`None`: [`SEQ_SPEEDUP_ESTIMATE`]).
     pub speedup: Option<f64>,
+    /// The projections are halves ([`super::half`]); only for prepared inputs with a row ahead.
+    pub half: bool,
 }
 
 /// The planner's estimate of a row of the sequential kernel: the state
@@ -811,7 +813,13 @@ pub fn seq_pieces(
         Live::Rows,
     ));
     let key = GdpSeqKey { shape, plan };
-    let pipe = pipeline(gpu, kernels, &PfKey::GdpSeq(key))?;
+    let pipe = if at.half {
+        super::half::pipeline(gpu, kernels, format_args!("{key:?}"), || {
+            super::half::state((key.id(), key.glsl()?), &shape)
+        })?
+    } else {
+        pipeline(gpu, kernels, &PfKey::GdpSeq(key))?
+    };
     let mut pc = [0u32; PC_WORDS];
     pc[1] = at.proj.0;
     pc[2] = at.proj.1;

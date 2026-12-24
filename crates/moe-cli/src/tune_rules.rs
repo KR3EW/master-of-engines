@@ -228,6 +228,24 @@ pub const SWITCHES: &[Switch] = &[
         Prefill("even_rows"),
         &[Percent(READ_LONG, 1.0)],
     ),
+    Switch {
+        rounds: true,
+        ..switch(
+            "half_gdp",
+            Prompts,
+            Prefill("half_gdp"),
+            &[Percent(READ_LONG, 1.0)],
+        )
+    },
+    Switch {
+        rounds: true,
+        ..switch(
+            "half_streams",
+            Prompts,
+            Prefill("half_streams"),
+            &[Percent(READ_LONG, 1.0)],
+        )
+    },
     switch(
         "attn_uniform",
         Writing,
@@ -331,6 +349,14 @@ pub const ASKED_FOR: &[(&str, &str)] = &[
     (
         "mul_add_users",
         "the products of the write path round once per weight instead of twice, in every answer",
+    ),
+    (
+        "half_gdp",
+        "the inputs of the GDP layers are rounded to 16 bits between two kernels that read prompts",
+    ),
+    (
+        "half_streams",
+        "the residual streams are rounded to 16 bits between two kernels that read prompts",
     ),
 ];
 
@@ -810,7 +836,7 @@ mod tests {
             .filter(|s| s.rounds)
             .map(|s| s.name)
             .collect();
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 6);
         for name in list {
             assert_eq!(asked_for(name, false), name == "small_experts");
             assert!(asked_for(name, true));

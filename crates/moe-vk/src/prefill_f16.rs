@@ -376,6 +376,7 @@ const EPILOGUE: &str = r#"    // Epilogue.
 fn epi_name(e: &PfEpilogue) -> String {
     match e {
         PfEpilogue::Store => "store".into(),
+        PfEpilogue::StoreHalf { rows } => format!("store-half{rows}"),
         PfEpilogue::Act { clamp_bits } => format!("act-{clamp_bits:08x}"),
         PfEpilogue::Write {
             streams,
@@ -393,7 +394,7 @@ fn epi_name(e: &PfEpilogue) -> String {
 fn epi_defs(e: &PfEpilogue) -> Result<String> {
     let mut s = String::new();
     match *e {
-        PfEpilogue::Store => s.push_str("#define EPI 0\n"),
+        PfEpilogue::Store | PfEpilogue::StoreHalf { .. } => s.push_str("#define EPI 0\n"),
         PfEpilogue::Act { clamp_bits } => {
             let c = f32::from_bits(clamp_bits);
             if !(c.is_finite() && c > 0.0) {
@@ -508,6 +509,10 @@ pub fn dense_glsl_opts(
     epilogue: &PfEpilogue,
     direct: bool,
 ) -> Result<(String, String)> {
+    if let PfEpilogue::StoreHalf { rows } = *epilogue {
+        let plain = dense_glsl_opts(v, format, cols, &PfEpilogue::Store, direct)?;
+        return super::half::product(plain, rows);
+    }
     let kind = F16Kind::Dense { format, cols };
     let search = pf16::glsl(v, &kind)?;
     let id = format!(

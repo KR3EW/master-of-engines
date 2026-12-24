@@ -991,6 +991,8 @@ impl VkBackend {
             opts.device.cooperative = true;
             opts.device.half_buffers = true;
         }
+        let halves = opts.prefill.half_gdp || opts.prefill.half_streams;
+        opts.device.half_buffers |= halves;
         let mut gpu = Gpu::new(opts.device.clone())?;
         if replay.is_some() {
             let c = gpu.caps();
@@ -1014,6 +1016,9 @@ impl VkBackend {
             gpu.check_matrix_instruction(32)?;
             if opts.prefill.expert_lean {
                 gpu.check_small_f16()?;
+            }
+            if halves {
+                gpu.check_half_buffers()?;
             }
         }
         if gpu.cache_walk().is_some() {

@@ -26,6 +26,9 @@ impl VkBackend {
         if to.prefill.expert_lean {
             self.gpu.check_small_f16()?;
         }
+        if to.prefill.half_gdp || to.prefill.half_streams {
+            self.gpu.check_half_buffers()?;
+        }
         let tuning = to
             .kernels
             .clone()
@@ -40,6 +43,8 @@ impl VkBackend {
         p.expert_space = to.prefill.expert_space;
         p.expert_lean = to.prefill.expert_lean;
         p.even_rows = to.prefill.even_rows;
+        p.half_gdp = to.prefill.half_gdp;
+        p.half_streams = to.prefill.half_streams;
         self.kernels.compiler.set_even_rows(p.even_rows);
         let copies = p.pdense_resident && from.pdense_blocks != p.pdense_blocks;
         // Gives the expert buffers new places, and with them every folded plan its end.

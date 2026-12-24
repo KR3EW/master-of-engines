@@ -1305,8 +1305,16 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
         m.top_k as u64,
     );
     let ffn = (desc.dense_hidden as u64).max(m.shared_hidden as u64);
-    let work =
-        r * (s * d + 6 * d + proj + heads * vd + ffn + experts + 3 * latent + heads * (j + 1)) + d;
+    // Halves take half a word, but decay and beta.
+    let proj = if opts.prefill.half_gdp {
+        (channels + heads * vd) / 2 + heads + heads * j
+    } else {
+        proj
+    };
+    let streams = s * d / if opts.prefill.half_streams { 2 } else { 1 };
+    let work = r
+        * (streams + 6 * d + proj + heads * vd + ffn + experts + 3 * latent + heads * (j + 1))
+        + d;
     let a = &desc.attn;
     let (ah, da, ih, di) = (
         a.heads as u64,

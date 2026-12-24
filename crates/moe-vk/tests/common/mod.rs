@@ -25,6 +25,13 @@ pub fn gpu(test: &str) -> Option<(Gpu, Kernels)> {
     gpu_with(test, DeviceConfig::for_test(SMALL_SHAPES_MIN_BUFFER_BYTES))
 }
 
+/// Like [`gpu`], for kernels that load and store 16-bit values of a buffer one by one.
+pub fn gpu_with_halves(test: &str) -> Option<(Gpu, Kernels)> {
+    let mut cfg = DeviceConfig::for_test(SMALL_SHAPES_MIN_BUFFER_BYTES);
+    cfg.half_buffers = true;
+    gpu_with(test, cfg)
+}
+
 /// Like [`gpu`], with the device configuration `cfg`.
 pub fn gpu_with(test: &str, cfg: DeviceConfig) -> Option<(Gpu, Kernels)> {
     let gpu = match Gpu::new(cfg) {

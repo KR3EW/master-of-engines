@@ -174,6 +174,18 @@ another order, so the last bits of a prompt can differ from those without the sw
 processor, over 3,240 positions, the divergence from the exact weights did not grow. No speed is
 measured.
 
+`prefill.half_gdp` and `prefill.half_streams`, off by default, store as FP16 what one kernel of the
+prompt path leaves in memory for the next: the first the input projections of a GDP layer and what its
+preparation writes over them, the second the residual streams and the outputs added to them. Half the
+bytes move. Every value is rounded once when it is stored, to the nearest and ties to even; decay and
+beta of a GDP layer stay FP32, because a decay next to one would become one. Everything between a load
+and the next store is computed in FP32 as before, and the writing path does not change. The last bits of
+a prompt differ from those without the switches. `half_gdp` needs `pdense_wide` and `gdp_fold`,
+`half_streams` needs `pdense_x`; both need 16-bit values in buffers and a driver that keeps subnormal FP16
+numbers, and the start is refused without. The outputs of the few dense layers stay FP32
+too: they are the only ones that come near the largest FP16 number. On the processor, over 7,496 positions of 24
+texts, the divergence from the exact weights did not grow. No speed is measured.
+
 `prefill.expert_space` leaves 384 spare values between the packed inner rows of the experts, which
 otherwise lie 8 KiB apart and compete for the same places of the cache. It needs `h128v`, takes no
 more memory and keeps every output bit. It is off by default and does not go together with

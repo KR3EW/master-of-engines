@@ -70,7 +70,7 @@ pub fn source(
     } else {
         (id, g)
     };
-    if matches!(epi, PfEpilogue::Store) {
+    if matches!(epi, PfEpilogue::Store | PfEpilogue::StoreHalf { .. }) {
         return Ok((id, g));
     }
     if matches!(epi, PfEpilogue::Act { .. }) {

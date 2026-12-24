@@ -53,8 +53,8 @@ empty machine, the second how much memory the plan has with `--hold 1`, the smal
 Both come from the plan, not from runs with every combination. With `--accuracy close` the plan takes
 1.0 GB more: up to one finished conversation less, and no room for eight users with 65536 tokens
 each, where the start goes on with `--accuracy fast`. With `--copy-blocks` there is no room for
-eight users with 65536 tokens each either; that start is refused unless `--head-screen off` frees
-the memory. Without `--hold` the plan takes
+eight users with 65536 tokens each either; that start is refused unless `--head-screen off`,
+`prefill.half_gdp` or `prefill.half_streams` frees the memory. Without `--hold` the plan takes
 81 to 85 GB. 0.6 GB of it are for the [screen of the output matrix](device-profile.md#screening-the-output-matrix);
 `--head-screen off` frees them.
 

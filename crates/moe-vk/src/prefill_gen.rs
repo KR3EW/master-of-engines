@@ -133,6 +133,12 @@ impl Tiling {
 pub enum PfEpilogue {
     /// Store the product.
     Store,
+    /// Store the first `rows` outputs as FP16 ([`super::half::product`]), the others as FP32 behind
+    /// them. Only the products of the class `DeviceF16`.
+    StoreHalf {
+        /// Outputs stored as halves.
+        rows: u32,
+    },
     /// `(max(0, c tanh(x / c)))^2`.
     Act {
         /// The clamp `c` as `f32` bits.
@@ -162,6 +168,7 @@ impl PfEpilogue {
     fn name(&self) -> String {
         match self {
             PfEpilogue::Store => "store".into(),
+            PfEpilogue::StoreHalf { rows } => format!("store-half{rows}"),
             PfEpilogue::Act { clamp_bits } => format!("act-{clamp_bits:08x}"),
             PfEpilogue::Write {
                 streams,
@@ -758,6 +765,11 @@ fn prod_glsl(id: &str, p: &PfProdKey) -> Result<String> {
     }
     match p.epilogue {
         PfEpilogue::Store => def(&mut s, "EPI", 0),
+        PfEpilogue::StoreHalf { .. } => {
+            return Err(Error::Plan(
+                "halves are stored by products with matrix instructions only".into(),
+            ));
+        }
         PfEpilogue::Act { clamp_bits } => {
             let c = f32::from_bits(clamp_bits);
             if !(c.is_finite() && c > 0.0) {
