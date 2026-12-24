@@ -78,6 +78,7 @@ impl DecodeOrder {
 enum Kind {
     PairedRead,
     Joined,
+    Projections,
     Gate,
     Down,
     Router,
@@ -153,6 +154,7 @@ fn kind(s: &Stage) -> Kind {
         "experts up" => Kind::Experts,
         "experts statistics" => Kind::Stats,
         "experts mix and norm" => Kind::Mix,
+        r if r.starts_with("projections rows") => Kind::Projections,
         r if r.starts_with("gate rows") => Kind::Gate,
         r if r.starts_with("down rows") => Kind::Down,
         r if r.starts_with("output rows") => Kind::Output,
@@ -274,7 +276,32 @@ fn one(part: &'static str, r: &Range<usize>) -> Phase {
     (part, vec![r.clone()])
 }
 
+/// The recurrent block without the joined kernel ([`crate::variant3::joined_input`]), which
+/// knows one set of formats: its three products as stages of their own, in the places where
+/// [`GDP_BLOCK`] has the paired read, the joined products and the router.
+const APART: [Kind; 5] = [
+    Kind::PairedRead,
+    Kind::Gate,
+    Kind::Down,
+    Kind::Router,
+    Kind::Projections,
+];
+
 fn gdp_phases(b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase>> {
+    if b.len() > APART.len() && b.iter().map(|r| r.0).take(APART.len()).eq(APART) {
+        let r = |i: usize| b[i].1.clone();
+        let mut whole = vec![
+            (Kind::PairedRead, r(0)),
+            (Kind::Joined, r(1)),
+            (Kind::Router, r(3)),
+        ];
+        whole.extend_from_slice(&b[APART.len()..]);
+        let mut phases = gdp_phases(&whole)?;
+        // All three read what the paired read wrote and write their own places, as in the
+        // joined kernel.
+        phases.get_mut(1)?.1 = vec![r(1), r(2), r(4)];
+        return Some(phases);
+    }
     if b.iter().map(|r| r.0).eq(GDP_BLOCK_UP_FIRST) {
         let r = |i: usize| b[i].1.clone();
         return Some(vec![
@@ -958,6 +985,41 @@ mod tests {
                 v
             })
         );
+    }
+
+    /// The same block where no kernel joins its input products.
+    fn gdp_apart() -> Vec<Stage> {
+        let mut s = gdp();
+        s.splice(
+            1..3,
+            [
+                work("layers.8 gate rows 0..", true),
+                work("layers.8 down rows 0..", true),
+                work("layers.8 router", true),
+                work("layers.7 projections rows 0..", true),
+                work("layers.7 projections rows 9264..", true),
+            ],
+        );
+        s
+    }
+
+    #[test]
+    fn three_input_products_take_the_place_of_the_joined_one() {
+        let on = DecodeOrder::from_name("wide");
+        let mut s = gdp_apart();
+        let mut joined = gdp();
+        assert_eq!(apply(on, &mut s, &mut Vec::new()), (1, 0, 0));
+        apply(on, &mut joined, &mut Vec::new());
+        assert_eq!(labels(&s), labels(&gdp_apart()));
+        assert_eq!(barriers(&s), barriers(&joined));
+        // Behind them the block is the same, stage by stage.
+        assert_eq!(s[5..], joined[2..]);
+        // Without the projections in their place nothing moves.
+        let mut other = gdp_apart();
+        other.swap(3, 4);
+        let before = other.clone();
+        assert_eq!(apply(on, &mut other, &mut Vec::new()), (0, 0, 0));
+        assert_eq!(other, before);
     }
 
     #[test]

@@ -50,7 +50,9 @@ empty machine, the second how much memory the plan has with `--hold 1`, the smal
 | 4 | 71.8 | 73.0 | 73.9 | 75.9 | 77.9 |
 | 8 | 73.8 | 75.9 | 77.6 | 81.1 | 84.5 |
 
-Both come from the plan, not from runs with every combination. Without `--hold` the plan takes
+Both come from the plan, not from runs with every combination. With `--accuracy close` the plan takes
+1.0 GB more: up to one finished conversation less, and no room for eight users with 65536 tokens
+each, where the start goes on with `--accuracy fast`. Without `--hold` the plan takes
 81 to 85 GB. 0.6 GB of it are for the [screen of the output matrix](device-profile.md#screening-the-output-matrix);
 `--head-screen off` frees them.
 

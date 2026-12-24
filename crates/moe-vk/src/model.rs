@@ -198,6 +198,14 @@ pub struct LoadOptions {
     /// packed while loading; the bits are the same. Without a matching file
     /// the tensors are packed as without a cache.
     pub pack_cache: Option<std::path::PathBuf>,
+    /// An opened cache of this checkpoint and recipe whose data was already compared with its
+    /// checksums; in place of [`LoadOptions::pack_cache`]. The load reads what was checked, also
+    /// if the file is replaced or removed meanwhile.
+    pub pack: Option<std::sync::Arc<moe_pack::PackCache>>,
+    /// Keep the router and the projection beside it two matrices also where they have one format.
+    /// The order of a write pass with its two chains side by side knows them apart
+    /// ([`crate::kernel_choice`], `decode_order`).
+    pub router_apart: bool,
     /// With [`LoadOptions::pack_cache`]: if no matching cache file is there,
     /// pack the checkpoint into one first (and load from it).
     pub write_pack_cache: bool,
@@ -226,6 +234,8 @@ impl Default for LoadOptions {
             reserve_bytes: 0,
             recipe: None,
             pack_cache: None,
+            pack: None,
+            router_apart: false,
             write_pack_cache: false,
             check_weights: None,
             expert_layout: moe_twin::variant2::Layout::STD,
@@ -884,6 +894,8 @@ struct Planner<'w> {
     host_peak: u64,
     streamed: usize,
     converted: usize,
+    /// [`LoadOptions::router_apart`].
+    router_apart: bool,
 }
 
 /// Rows converted per piece when a matrix is converted in pieces.
@@ -1082,7 +1094,8 @@ impl<'w> Planner<'w> {
         let gs = st(&w.gate, TensorClass::Router);
         let ds = st(&w.down, TensorClass::Latent);
         let us = st(&w.up, TensorClass::Latent);
-        let (gate, down) = if planned_format(&w.gate, gs) == planned_format(&w.down, ds) {
+        let one = !self.router_apart && planned_format(&w.gate, gs) == planned_format(&w.down, ds);
+        let (gate, down) = if one {
             (
                 self.stacked(
                     &format!("{name}.gate_down"),
@@ -1271,6 +1284,7 @@ fn layout<'w>(
         host_peak: 0,
         streamed: 0,
         converted: 0,
+        router_apart: opts.router_apart,
     };
     let gdp = GdpShape {
         heads: desc.gdp.heads as u32,
@@ -1800,9 +1814,16 @@ impl DeviceModel {
         };
         let es = lay.moe.experts_shape();
         let cache_start = Instant::now();
-        let cache = match (&opts.recipe, &opts.pack_cache) {
-            (Some(recipe), Some(cdir)) => {
+        let cache = match (&opts.recipe, &opts.pack, &opts.pack_cache) {
+            (Some(recipe), Some(pack), _) => {
+                if pack.recipe().hash() != recipe.hash() {
+                    return Err(Error::Range("pack cache: made with another recipe".into()));
+                }
+                Some((pack.clone(), false))
+            }
+            (Some(recipe), None, Some(cdir)) => {
                 open_pack_cache(&checkpoint, recipe, cdir, opts.write_pack_cache)?
+                    .map(|(cache, written)| (std::sync::Arc::new(cache), written))
             }
             _ => None,
         };
@@ -1869,7 +1890,7 @@ impl DeviceModel {
                     opts.upload,
                     &experts,
                     &mut report,
-                    cache.as_ref().map(|(c, _)| c),
+                    cache.as_ref().map(|(c, _)| &**c),
                     gate,
                 )?;
                 if gate.refused() {

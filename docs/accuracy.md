@@ -236,6 +236,48 @@ proves that they cannot win. Shortcuts without a proof exist only in the draft h
 kernels measured here. Generating German text was not measured, and prompts beyond 2,048 tokens were only sampled with
 two pairs of texts.
 
+## Computed: `fast` and `close`
+
+***Computed on the CPU with the packed weights, not yet confirmed on the device. Neither is the default.** The kernels of
+the device round differently from this computation, and the speed of `close` is not measured.*
+
+What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`, in nats. `plain` is the packing of
+0.2.0 and of the series above.
+
+| Weights | Reading: KL divergence (95 %) | Writing: loss per token (95 %) | Same best token when writing | Bytes per pass |
+|---|---:|---:|---:|---:|
+| `plain` | 0.0158 (0.0124 to 0.0192) | 0.0130 (0.0098 to 0.0162) | 96.0 % | as in 0.2.0 |
+| `fast` | 0.0082 (0.0064 to 0.0102) | 0.0075 (0.0053 to 0.0097) | 96.8 % | the same |
+| `close` | 0.0024 (0.0018 to 0.0031) | 0.0022 (0.0014 to 0.0032) | 98.3 % | 800 MB more |
+
+- **Reading:** 574 positions in 24 texts, German and English prose, code and chats. The value is a lower bound from the
+  20 most likely tokens, computed as for the other engines in the comparison. Over all 7,496 positions of these texts
+  and the whole vocabulary it is higher: 0.0161, 0.0095 and 0.0029.
+- **Writing:** 7,680 positions in 60 answers. The loss is the logit of the best token minus that of the chosen one, both
+  by the exact weights. It hangs on few positions where the best token changes, so it scatters more than the divergence.
+- **Chats deviate most.** Reading them, `fast` has 0.0127 in German and 0.0101 in English, prose 0.0057 and 0.0054.
+- **None of these texts shaped the weights.** The texts for the rounding are others, in `eval/calibration`.
+- **How far the CPU can be trusted here.** `plain` on the CPU gave 0.0158 where version 0.1.2 gave 0.0156 on the device,
+  and it chose the token of 0.1.2 at every position of its eight answers. That says nothing yet about the kernels that
+  only `close` uses.
+
+**Beside other engines `fast` is not the most accurate when writing.** Each row is the text one engine wrote for the same
+eight questions: the loss of that engine, and ours at the same positions.
+
+| Text by | Its own loss | `plain` | `fast` | `close` |
+|---|---:|---:|---:|---:|
+| libosmos | 0.0012 | 0.0176 | 0.0085 | 0.0021 |
+| Loom | 0.0046 | 0.0207 | 0.0092 | 0.0023 |
+| Gufo | 0.0050 | 0.0177 | 0.0108 | 0.0010 |
+| Crucible | 0.0209 | 0.0193 | 0.0133 | 0.0033 |
+
+- `fast` is behind libosmos, Loom and Gufo; all three differences are outside the 95 % range. Against Crucible the
+  difference is within it.
+- `close` is ahead of Loom, Gufo and Crucible, outside the range. Against libosmos the difference is within it: neither
+  is shown to be better.
+- When reading, `fast` (0.0082) is ahead of Crucible (0.0138), outside the range.
+- Eight questions are few. The texts of the others were written on the device, our values are computed.
+
 ## The corpus
 
 `eval/corpus/` holds 48 texts written for this project and dedicated to the public domain
@@ -426,7 +468,7 @@ target/release/moe-eval compare --model /path/to/model --candidate dense8-v0 \
 target/release/moe-eval check fast-v0.accuracy.json --reference-id mistral5-nano-ref-v1
 ```
 
-A candidate is a built-in recipe (`exact`, `dense8-v0`, `fast-v0`), a recipe file or a pack
+A candidate is a built-in recipe (`exact`, `dense8-v0`, `close-v0`, `fast-v0`), a recipe file or a pack
 cache file built from the model. Further options (`moe-eval help`): `--path read|write|both`,
 `--stride N` (score every N-th position on the read path), `--max-tokens N` (cut every text),
 `--prompt-tokens`, `--new-tokens`, `--chooser greedy|sample:SEED`, `--draft gate|off|all|fixed:N`,

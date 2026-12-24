@@ -1,0 +1,197 @@
+{
+  "name": "close-v0",
+  "description": "Closer to the original than fast-v0, about 12 % more bytes per token: matrices the vendor ships in FP8 keep its grid, the others get 5 to 8 bits; the draft head as in fast-v0. Deviation from `exact`: see docs/accuracy.md.",
+  "scale_search": "mse",
+  "rules": [
+    {
+      "select": {
+        "class": "routed-expert"
+      },
+      "format": "keep"
+    },
+    {
+      "select": {
+        "class": "embedding"
+      },
+      "format": "keep"
+    },
+    {
+      "select": {
+        "class": "output-head"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "router"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "indexer"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "mtp-linear"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "mtp_layers.*.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "mtp_layers.*_proj.weight"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "name": "mtp_layers.*.shared_experts.w*.weight"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "name": "layers.0.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.2.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.4.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.7.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.11.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.14.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.20.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.23.attention.wo.weight"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "name": "layers.0.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "layers.2.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "layers.4.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "layers.7.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "layers.11.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "layers.14.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "layers.20.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "name": "layers.23.attention.w*.weight"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "gdp-input"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "class": "gdp-output"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "latent-projection"
+      },
+      "format": "int8"
+    },
+    {
+      "select": "fp8-scales",
+      "format": "fp8-e4m3"
+    },
+    {
+      "select": {
+        "class": "attention"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "dense-ffn"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "shared-expert"
+      },
+      "format": "int8"
+    }
+  ]
+}

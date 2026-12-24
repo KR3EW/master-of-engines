@@ -235,6 +235,10 @@ pub struct Recipe {
     pub measured: Option<Measured>,
 }
 
+/// Closer to `exact` than `fast-v0`, for about an eighth more bytes per token. Its formats were
+/// chosen layer by layer, so it is written down as data.
+const CLOSE_V0: &str = include_str!("../recipes/close-v0.json");
+
 /// `true` if `name` matches `pattern`, in which `*` stands for any (possibly empty) run of
 /// characters. Every other character stands for itself.
 pub fn name_matches(pattern: &str, name: &str) -> bool {
@@ -262,13 +266,14 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 
 impl Recipe {
     /// Names of the recipes that ship with the crate.
-    pub const BUILTIN: [&'static str; 3] = ["exact", "dense8-v0", "fast-v0"];
+    pub const BUILTIN: [&'static str; 4] = ["exact", "dense8-v0", "close-v0", "fast-v0"];
 
     /// A built-in recipe by name.
     pub fn builtin(name: &str) -> Option<Recipe> {
         match name {
             "exact" => Some(Recipe::exact()),
             "dense8-v0" => Some(Recipe::dense8_v0()),
+            "close-v0" => Recipe::from_json(CLOSE_V0).ok(),
             "fast-v0" => Some(Recipe::fast_v0()),
             _ => None,
         }
@@ -511,6 +516,7 @@ mod tests {
         let files = [
             ("exact", include_str!("../recipes/exact.json")),
             ("dense8-v0", include_str!("../recipes/dense8-v0.json")),
+            ("close-v0", CLOSE_V0),
             ("fast-v0", include_str!("../recipes/fast-v0.json")),
         ];
         assert_eq!(files.len(), Recipe::BUILTIN.len());

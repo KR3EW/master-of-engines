@@ -1,4 +1,5 @@
-//! `--calibrate`: the trunk packed with error feedback, once, on this machine.
+//! `--accuracy`: which weights a start computes with, and the trunk packed with error feedback,
+//! once, on this machine.
 //!
 //! What an engine rounds while packing is lost; which part of it hurts depends on what the
 //! matrices read. The texts below go through the exact model on the CPU, and every matrix is
@@ -6,8 +7,12 @@
 //! cache: the same bytes per token, the same kernels, and later starts only read the file.
 //! The texts were written for this purpose (CC0) and are not part of the evaluation corpus:
 //! accuracy is never measured on a text that shaped the weights.
+//!
+//! No start depends on the file. Whatever is wrong with it, missing, cut short, damaged, made by
+//! another version or for another model, the start takes the next best weights and says so.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use moe_format::MistralCheckpoint;
@@ -19,7 +24,86 @@ use moe_vk::backend::VkBackend;
 use moe_vk::spare::{self, SpareWork};
 use serde_json::{Value, json};
 
+use crate::model::{BackendArgs, BackendKind};
 use crate::prepare::Screen;
+
+/// `--accuracy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Accuracy {
+    /// The bytes and the speed of the usual weights, rounded for the inputs they get.
+    Fast,
+    /// More bits where rounding hurts most: about an eighth more bytes per token.
+    Close,
+    /// The weights as they are packed without texts, as in 0.2.0.
+    #[default]
+    Plain,
+}
+
+/// Weights packed for their inputs.
+#[derive(Clone, Debug)]
+pub struct Packed {
+    pub recipe: Recipe,
+    /// The checked file; `None` where nothing is loaded: for a memory plan and for a walk.
+    pub cache: Option<Arc<PackCache>>,
+}
+
+/// What a command line asks for.
+struct Wanted {
+    recipe: Recipe,
+    /// What may stand in for it if its file is there.
+    instead: Option<Recipe>,
+}
+
+/// The recipe with error feedback.
+fn for_inputs(recipe: Recipe) -> Recipe {
+    Recipe {
+        scale_search: ScaleSearch::Feedback,
+        ..recipe
+    }
+}
+
+fn wanted(args: &BackendArgs) -> Result<Option<Wanted>, String> {
+    if args.calibrate {
+        let recipe = crate::model::recipe(&args.tier)?.ok_or("--calibrate needs a packed tier")?;
+        return Ok(Some(Wanted {
+            recipe: for_inputs(recipe),
+            instead: None,
+        }));
+    }
+    let fast = for_inputs(Recipe::fast_v0());
+    // Without the option the answers stay those of 0.2.0, with a profile and without.
+    let accuracy = args.accuracy.unwrap_or_default();
+    Ok(match accuracy {
+        Accuracy::Plain => None,
+        Accuracy::Fast => Some(Wanted {
+            recipe: fast,
+            instead: None,
+        }),
+        Accuracy::Close => Some(Wanted {
+            recipe: for_inputs(Recipe::builtin("close-v0").ok_or("no recipe close-v0")?),
+            instead: Some(fast),
+        }),
+    })
+}
+
+/// The weights a memory plan or a walk is for: those asked for, whether the file exists or not.
+pub fn planned(args: &BackendArgs) -> Result<Option<Packed>, String> {
+    Ok(wanted(args)?.map(|w| Packed {
+        recipe: w.recipe,
+        cache: None,
+    }))
+}
+
+fn directory(args: &BackendArgs) -> Result<PathBuf, String> {
+    match &args.pack_cache {
+        Some(dir) => Ok(dir.clone()),
+        None => crate::model::own_cache_dir(),
+    }
+}
+
+fn say(event: &Value) {
+    eprintln!("{event}");
+}
 
 macro_rules! texts {
     ($($file:literal),* $(,)?) => {
@@ -139,64 +223,192 @@ pub fn sequences(tokenizer: &Tekken) -> Result<Vec<Vec<u32>>, String> {
         .collect()
 }
 
-/// The recipe to load with: `recipe` with feedback if its cache is in `dir` or could be made
-/// there now, else `None`: pack as without the option. A start never fails because of this.
-pub fn recipe(model: &Path, recipe: &Recipe, dir: &Path) -> Option<Recipe> {
-    let wanted = Recipe {
-        scale_search: ScaleSearch::Feedback,
-        ..recipe.clone()
-    };
-    let clock = Instant::now();
-    match prepare(model, &wanted, dir, &clock) {
-        Ok(()) => Some(wanted),
-        Err(why) => {
-            eprintln!(
-                "{}",
-                json!({"event": "calibration_failed", "reason": why, "seconds": clock.elapsed().as_secs_f64(),
-                    "message": "the weights are packed as without --calibrate: the answers are right, but a little further from the original model. The next start tries again"})
-            );
-            None
-        }
-    }
-}
-
-/// Whether the file of `recipe` is there and whole. `Ok(false)`: there is none; an error: it is
+/// The file of `recipe` if it is there and whole. `Ok(None)`: there is none; an error: it is
 /// damaged and has to be made again.
-fn stored(checkpoint: &MistralCheckpoint, recipe: &Recipe, dir: &Path) -> Result<bool, String> {
+fn open(
+    checkpoint: &MistralCheckpoint,
+    recipe: &Recipe,
+    dir: &Path,
+) -> Result<Option<Arc<PackCache>>, String> {
     let key = CacheKey::for_checkpoint(checkpoint, recipe, FingerprintMode::Quick)
         .map_err(|e| e.to_string())?;
-    PackCache::find(dir, recipe, &key)
-        .and_then(|cache| {
-            cache.as_ref().map_or(Ok(()), PackCache::read_and_verify)?;
-            Ok(cache.is_some())
-        })
-        .map_err(|e| e.to_string())
+    let found = PackCache::find(dir, recipe, &key).map_err(|e| e.to_string())?;
+    let Some(cache) = found else {
+        return Ok(None);
+    };
+    cache.read_and_verify().map_err(|e| e.to_string())?;
+    cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
+    Ok(Some(Arc::new(cache)))
 }
 
-/// Known before the work, not after it.
-fn writable(dir: &Path) -> Result<(), String> {
+/// Known before the work, not after it: whether the file can be written and has room.
+fn writable(checkpoint: &MistralCheckpoint, recipe: &Recipe, dir: &Path) -> Result<(), String> {
     let probe = dir.join(format!(".calibrate-{}", std::process::id()));
     std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&probe, b""))
         .and_then(|()| std::fs::remove_file(&probe))
-        .map_err(|e| format!("{}: {e}", dir.display()))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    moe_pack::tidy::remove_abandoned(dir);
+    let key = CacheKey::for_checkpoint(checkpoint, recipe, FingerprintMode::Quick)
+        .map_err(|e| e.to_string())?;
+    let options = moe_pack::PackOptions::default();
+    let bytes = moe_pack::PackPlan::new(checkpoint, recipe, key, options.max_part_bytes)
+        .map_err(|e| e.to_string())?
+        .file_bytes();
+    has_room(crate::prepare::free_bytes(dir), bytes).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-fn prepare(model: &Path, recipe: &Recipe, dir: &Path, clock: &Instant) -> Result<(), String> {
-    let checkpoint = MistralCheckpoint::open(model).map_err(|e| e.to_string())?;
-    let why = match stored(&checkpoint, recipe, dir) {
-        Ok(true) => return Ok(()),
-        Ok(false) => "first start with this checkpoint and recipe".to_owned(),
+fn has_room(free: Option<u64>, bytes: u64) -> Result<(), String> {
+    match free {
+        Some(free) if free < bytes.saturating_add(crate::prepare::SPARE_BYTES) => Err(format!(
+            "only {} MB are free on the disk, {} MB are needed",
+            free / 1_000_000,
+            bytes.saturating_add(crate::prepare::SPARE_BYTES) / 1_000_000
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Chooses the weights of this start: `args.packed`, or none for the usual packing. A server
+/// that can work in idle time gets the work for the file that is missing; other commands make it
+/// first. Never an error of the start: every reason is a line in
+/// the log. Only a command line that contradicts itself is one.
+pub fn choose(
+    model: &Path,
+    args: &mut BackendArgs,
+    idle: bool,
+) -> Result<Option<Box<Calibration>>, String> {
+    let mut wanted = wanted(args)?;
+    args.calibrate = false;
+    args.accuracy = Some(Accuracy::Plain);
+    let Some(mut wanted) = wanted.take() else {
+        return Ok(None);
+    };
+    crate::model::check_dir(model)?;
+    if args.cache_walk.is_some() {
+        args.packed = Some(Packed {
+            recipe: wanted.recipe,
+            cache: None,
+        });
+        return Ok(None);
+    }
+    if let Some(fast) = wanted
+        .instead
+        .take_if(|_| !fits(model, args, &wanted.recipe, idle))
+    {
+        say(
+            &json!({"event": "accuracy", "state": "skipped", "wanted": wanted.recipe.name,
+            "reason": "its memory plan is above the limit of the profile",
+            "message": "With these users and this context there is no room for the closer weights, so this start goes on with --accuracy fast."}),
+        );
+        wanted.recipe = fast;
+    }
+    let name = wanted.recipe.name.clone();
+    let checked = MistralCheckpoint::open(model)
+        .map_err(|e| e.to_string())
+        .and_then(|c| Ok((c, directory(args)?)));
+    let (checkpoint, dir) = match checked {
+        Ok(v) => v,
+        // What is wrong with the model the load says better.
+        Err(why) => {
+            say(&json!({"event": "accuracy", "state": "skipped", "reason": why}));
+            return Ok(None);
+        }
+    };
+    let why = match open(&checkpoint, &wanted.recipe, &dir) {
+        Ok(Some(cache)) => {
+            args.packed = Some(Packed {
+                recipe: wanted.recipe,
+                cache: Some(cache),
+            });
+            say(
+                &json!({"event": "accuracy", "state": "used", "weights": name, "directory": dir,
+                "message": "The weights are rounded for the inputs they get."}),
+            );
+            return Ok(None);
+        }
+        Ok(None) => "there is no file for this checkpoint, recipe and version yet".to_owned(),
         Err(e) => e,
     };
-    eprintln!(
-        "{}",
-        json!({"event": "calibration", "reason": why, "directory": dir,
-            "message": "packing the weights for this model once; this takes a few minutes, later starts read the file"})
-    );
-    writable(dir)?;
-    make(model, &checkpoint, recipe, dir, clock, 100).map(|_| ())
+    let ready = writable(&checkpoint, &wanted.recipe, &dir);
+    if ready.is_ok() && !idle {
+        let clock = Instant::now();
+        say(
+            &json!({"event": "accuracy", "state": "packing", "weights": name, "reason": why,
+            "directory": dir,
+            "message": "Packing the weights for this model once; this takes some minutes, later starts read the file."}),
+        );
+        let made = make(model, &checkpoint, &wanted.recipe, &dir, &clock, 100)
+            .and_then(|_| open(&checkpoint, &wanted.recipe, &dir));
+        match made {
+            Ok(Some(cache)) => {
+                args.packed = Some(Packed {
+                    recipe: wanted.recipe,
+                    cache: Some(cache),
+                });
+                return Ok(None);
+            }
+            Ok(None) => failed("the file is gone"),
+            Err(e) => failed(&e),
+        }
+    }
+    // The next best weights that are there.
+    if let Some(recipe) = wanted.instead
+        && let Ok(Some(cache)) = open(&checkpoint, &recipe, &dir)
+    {
+        args.packed = Some(Packed {
+            recipe,
+            cache: Some(cache),
+        });
+    }
+    let now = args
+        .packed
+        .as_ref()
+        .map_or("fast-v0, usual packing", |p| &p.recipe.name);
+    match ready {
+        Err(e) => {
+            say(
+                &json!({"event": "accuracy", "state": "skipped", "weights": now, "wanted": name,
+                "reason": why, "not_made": e,
+                "message": "The file with the better rounded weights cannot be made here, so this start goes on without it."}),
+            );
+            Ok(None)
+        }
+        Ok(()) if idle => {
+            say(
+                &json!({"event": "accuracy", "state": "waiting", "weights": now, "wanted": name,
+                "reason": why, "directory": dir, "message": LATER}),
+            );
+            Ok(Some(Box::new(Calibration {
+                model: model.to_owned(),
+                recipe: wanted.recipe,
+                dir,
+                screen: None,
+            })))
+        }
+        // The attempt above failed and said so.
+        Ok(()) => Ok(None),
+    }
 }
+
+/// Whether a start with the weights of `recipe` is within the memory limit, with the fewest
+/// finished conversations a server can hold. What else is wrong the load says better.
+fn fits(model: &Path, args: &BackendArgs, recipe: &Recipe, server: bool) -> bool {
+    let sized = BackendArgs {
+        packed: Some(Packed {
+            recipe: recipe.clone(),
+            cache: None,
+        }),
+        hold: server.then_some(1).or(args.hold),
+        ..args.clone()
+    };
+    crate::model::plan_only(model, &sized)
+        .map_or(true, |plan| plan["fits_max_device_bytes"] != false)
+}
+
+/// What a server says when it starts without the file.
+const LATER: &str = "The server starts with the weights it has; while nobody asks for anything it \
+    packs closer ones, once, in some tens of minutes, and the next start uses them.";
 
 /// Computes and stores the file; the final states of the texts. `share`: the part of the whole
 /// work this is, in percent.
@@ -214,7 +426,7 @@ fn make(
         if done.is_multiple_of(8) || done == all {
             eprintln!(
                 "{}",
-                json!({"event": "calibration", "blocks": done, "of": all,
+                json!({"event": "accuracy", "state": "packing", "blocks": done, "of": all,
                     "percent": done * share / all, "seconds": clock.elapsed().as_secs_f64()})
             );
         }
@@ -225,19 +437,11 @@ fn make(
             .map_err(|e| e.to_string())?;
     eprintln!(
         "{}",
-        json!({"event": "calibrated", "files": made.files, "bytes": made.report.packed_bytes,
+        json!({"event": "accuracy", "state": "done", "files": made.files, "bytes": made.report.packed_bytes,
             "tokens": texts.iter().map(Vec::len).sum::<usize>(),
             "seconds": clock.elapsed().as_secs_f64()})
     );
     Ok(states)
-}
-
-/// What a server does with `--calibrate` at its start.
-pub enum AtStart {
-    /// The file is there: load with this recipe from this directory.
-    Ready(Recipe, PathBuf),
-    /// Start as without the option and make the file when nobody asks for anything.
-    Later(Box<Calibration>),
 }
 
 /// The file that is missing.
@@ -247,29 +451,6 @@ pub struct Calibration {
     dir: PathBuf,
     /// Made from the final states of the same pass.
     screen: Option<Screen>,
-    why: String,
-}
-
-/// Looks for the file. An error: there is no use in trying; the server starts without it.
-pub fn at_start(model: &Path, recipe: &Recipe, dir: PathBuf) -> Result<AtStart, String> {
-    let recipe = Recipe {
-        scale_search: ScaleSearch::Feedback,
-        ..recipe.clone()
-    };
-    let checkpoint = MistralCheckpoint::open(model).map_err(|e| e.to_string())?;
-    let why = match stored(&checkpoint, &recipe, &dir) {
-        Ok(true) => return Ok(AtStart::Ready(recipe, dir)),
-        Ok(false) => "first start with this checkpoint and recipe".to_owned(),
-        Err(e) => e,
-    };
-    writable(&dir)?;
-    Ok(AtStart::Later(Box::new(Calibration {
-        model: model.to_owned(),
-        recipe,
-        dir,
-        screen: None,
-        why,
-    })))
 }
 
 /// Host memory the work takes at most, with room for the rest of the machine.
@@ -280,15 +461,6 @@ impl Calibration {
     /// `--head-screen`, if `screen` is given.
     pub fn work(mut self, screen: Option<Screen>) -> Box<dyn SpareWork> {
         self.screen = screen;
-        eprintln!(
-            "{}",
-            json!({"event": "calibration", "state": "waiting", "reason": self.why,
-                "directory": self.dir, "head_screen": self.screen.is_some(),
-                "message": "The server is ready. When it is idle it packs the weights again, closer \
-                    to the original model (--calibrate): some minutes of idle time, once for this \
-                    model, 3 GB on the disk. Requests go first. It is used from the next start on; \
-                    until then the answers are those of a server without the option."})
-        );
         Box::new(Waiting(Some(self)))
     }
 
@@ -355,11 +527,15 @@ impl SpareWork for Waiting {
 }
 
 fn failed(why: &str) {
-    eprintln!(
-        "{}",
-        json!({"event": "calibration_failed", "reason": why,
-            "message": "The server goes on as without --calibrate; the next start tries again."})
+    say(
+        &json!({"event": "accuracy", "state": "failed", "reason": why,
+        "message": "Nothing else changes: the weights in use stay, and the next start tries again."}),
     );
+}
+
+/// Whether a server on this backend has idle time for the work.
+pub fn has_idle_time(args: &BackendArgs) -> bool {
+    args.backend != BackendKind::Reference
 }
 
 #[cfg(test)]
@@ -375,43 +551,174 @@ mod tests {
         assert_eq!(&digest[..16], "c4c2bb455dc2d00d", "raise the revision");
     }
 
-    /// Beside a server: it stands still while a request is served, and what comes out is the
-    /// file a start of its own would make.
-    #[test]
-    fn a_request_holds_the_work_and_the_file_is_the_same() {
-        let Some(model) = std::env::var_os("MOE_TINY_MODEL_DIR").map(PathBuf::from) else {
+    fn args(dir: &Path, more: &[&str]) -> BackendArgs {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let line = [
+            "moe",
+            "--backend",
+            "vulkan",
+            "--tier",
+            "fast-v0",
+            "--pack-cache",
+        ];
+        let line = line.into_iter().chain([dir.to_str().unwrap()]);
+        Line::try_parse_from(line.chain(more.iter().copied()))
+            .unwrap()
+            .backend
+    }
+
+    fn tiny() -> Option<PathBuf> {
+        let dir = std::env::var_os("MOE_TINY_MODEL_DIR").map(PathBuf::from);
+        if dir.is_none() {
             eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
-            return;
-        };
-        let base = std::env::temp_dir().join(format!("moe-calibrate-{}", std::process::id()));
-        let bytes = |dir: &Path| -> Option<Vec<u8>> {
-            let file = std::fs::read_dir(dir).ok()?.flatten().find(|f| {
-                let name = f.file_name().into_string().unwrap_or_default();
-                name.ends_with(".moepack") && !name.starts_with('.')
-            })?;
-            std::fs::read(file.path()).ok()
-        };
-        let plain = Recipe::fast_v0();
-        let wanted = recipe(&model, &plain, &base.join("first")).unwrap();
-        let AtStart::Later(work) = at_start(&model, &plain, base.join("idle")).unwrap() else {
-            panic!("there is no file yet");
-        };
+        }
+        dir
+    }
+
+    fn cache_file(dir: &Path) -> Option<PathBuf> {
+        let files = std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path());
+        files.into_iter().find(|f| {
+            let name = f.file_name().unwrap().to_str().unwrap();
+            name.ends_with(".moepack") && !name.starts_with('.')
+        })
+    }
+
+    /// Beside a server: it stands still while a request is served, and what comes out is the
+    /// file a run of its own would make. No state of the directory keeps a server from starting.
+    #[test]
+    fn a_request_holds_the_work_and_no_file_stops_a_start() {
+        let Some(model) = tiny() else { return };
+        let base = moe_format::testing::TempDir::new("moe-accuracy").unwrap();
+        let (first, idle) = (base.path().join("first"), base.path().join("idle"));
+        let mut run = args(&first, &["--calibrate"]);
+        assert!(choose(&model, &mut run, false).unwrap().is_none());
+        assert!(run.packed.unwrap().cache.is_some());
+        let good = std::fs::read(cache_file(&first).unwrap()).unwrap();
+
+        let mut start = args(&idle, &["--calibrate"]);
+        let work = choose(&model, &mut start, true).unwrap().unwrap();
+        assert!(start.packed.is_none());
         spare::set_cores(crate::prepare::CORES);
         moe_pack::lanes::set_turn(spare::turn);
         spare::set_busy(true);
         let thread = std::thread::spawn(move || work.run());
         std::thread::sleep(std::time::Duration::from_secs(4));
-        assert!(!thread.is_finished() && bytes(&base.join("idle")).is_none());
+        assert!(!thread.is_finished() && cache_file(&idle).is_none());
         spare::set_busy(false);
         thread.join().unwrap().unwrap();
         spare::set_cores(0);
-        assert_eq!(bytes(&base.join("idle")), bytes(&base.join("first")));
-        // The next start finds it.
-        let AtStart::Ready(found, _) = at_start(&model, &plain, base.join("idle")).unwrap() else {
-            panic!("the file is there");
+        let file = cache_file(&idle).unwrap();
+        assert!(std::fs::read(&file).unwrap() == good);
+
+        // The next start finds it. A file that is cut short, has a wrong bit, belongs to
+        // another recipe or is empty is as good as none, and is made again.
+        let state = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            let mut start = args(&idle, &["--calibrate"]);
+            let work = choose(&model, &mut start, true).unwrap();
+            assert_eq!(start.packed.is_some(), work.is_none());
+            work.is_none()
         };
-        assert_eq!(found, wanted);
-        std::fs::remove_dir_all(&base).unwrap();
+        assert!(state(&good));
+        let mut bit = good.clone();
+        let last = bit.len() - 1;
+        bit[last - 4096] ^= 1;
+        let other = base.path().join("other");
+        let mut plain = args(&other, &["--calibrate"]);
+        plain.tier = "dense8-v0".into();
+        choose(&model, &mut plain, false).unwrap();
+        let other = std::fs::read(cache_file(&other).unwrap()).unwrap();
+        for bytes in [&good[..good.len() / 2], &good[..64], &[], &bit, &other] {
+            assert!(!state(bytes));
+        }
+        assert!(state(&good));
+
+        // A directory that is none.
+        let mut start = args(&file, &["--calibrate"]);
+        assert!(choose(&model, &mut start, true).unwrap().is_none());
+        assert!(start.packed.is_none());
+    }
+
+    #[test]
+    fn without_the_option_the_answers_are_those_of_0_2_0() {
+        let dir = Path::new("nowhere");
+        for more in [&[][..], &["--device-profile", "radeon-8060s"]] {
+            let mut a = args(dir, more);
+            a.resolve_profile().unwrap();
+            assert!(wanted(&a).unwrap().is_none());
+        }
+        assert!(
+            wanted(&args(dir, &["--accuracy", "fast"]))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// `close` takes the place of nothing until its file is there: until then a start uses the
+    /// file of `fast` if there is one, else the usual packing.
+    #[test]
+    fn close_waits_and_fast_stands_in() {
+        let Some(model) = tiny() else { return };
+        let base = moe_format::testing::TempDir::new("moe-close").unwrap();
+        let name = |a: &BackendArgs| a.packed.as_ref().map(|p| p.recipe.name.clone());
+        let mut start = args(base.path(), &["--accuracy", "close"]);
+        assert!(choose(&model, &mut start, true).unwrap().is_some());
+        assert_eq!(name(&start), None);
+        let mut run = args(base.path(), &["--accuracy", "fast"]);
+        choose(&model, &mut run, false).unwrap();
+        assert_eq!(name(&run).as_deref(), Some("fast-v0"));
+        let mut start = args(base.path(), &["--accuracy", "close"]);
+        let work = choose(&model, &mut start, true).unwrap().unwrap();
+        assert_eq!(name(&start).as_deref(), Some("fast-v0"));
+        work.run().unwrap();
+        let mut start = args(base.path(), &["--accuracy", "close"]);
+        assert!(choose(&model, &mut start, true).unwrap().is_none());
+        assert_eq!(name(&start).as_deref(), Some("close-v0"));
+        // Both files stay, and `plain` looks at neither.
+        let mut start = args(base.path(), &["--accuracy", "fast"]);
+        assert!(choose(&model, &mut start, true).unwrap().is_none());
+        assert_eq!(name(&start).as_deref(), Some("fast-v0"));
+        let mut start = args(base.path(), &["--accuracy", "plain"]);
+        assert!(choose(&model, &mut start, true).unwrap().is_none());
+        assert_eq!(name(&start), None);
+        // The memory limit of a device: with none to spare `close` is not even begun.
+        let mut start = args(
+            base.path(),
+            &["--accuracy", "close", "--max-gpu-bytes", "1M"],
+        );
+        assert!(choose(&model, &mut start, true).unwrap().is_none());
+        assert_eq!(name(&start).as_deref(), Some("fast-v0"));
+    }
+
+    #[test]
+    fn a_disk_without_room_is_known_before_the_work() {
+        let spare = crate::prepare::SPARE_BYTES;
+        assert!(has_room(Some(3_000_000_000 + spare), 3_000_000_000).is_ok());
+        assert!(has_room(None, 3_000_000_000).is_ok());
+        let e = has_room(Some(3_000_000_000), 3_000_000_000).unwrap_err();
+        assert!(
+            e.contains("only 3000 MB are free") && e.contains("4000 MB are needed"),
+            "{e}"
+        );
+    }
+
+    /// The bounds of `--head-screen` belong to one output matrix: all choices share it.
+    #[test]
+    fn every_accuracy_has_the_same_output_matrix() {
+        let head = |r: Recipe| {
+            r.format_for(&moe_pack::recipe::TensorTraits {
+                name: "output.weight",
+                class: moe_pack::TensorClass::OutputHead,
+                has_fp8_scales: false,
+            })
+        };
+        let close = Recipe::builtin("close-v0").unwrap();
+        assert_eq!(head(close), head(Recipe::fast_v0()));
     }
 
     #[test]

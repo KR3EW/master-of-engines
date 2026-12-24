@@ -4,7 +4,7 @@
 
 Work towards 0.2.1. **Nothing in this section has run on the device yet, so it says nothing about speed.** Where bits are
 said to be the same, they were compared on a software Vulkan driver or on the processor, as noted. Everything new is off
-by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1135 modules.
+by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1204 modules.
 
 ### Added
 
@@ -12,8 +12,12 @@ by default unless it stands under "Without a switch". The kernel cache of 0.2.0 
   context, instead of a fixed place each. `--conversation-format f16|fp8` keeps them in a half or about a quarter of the
   memory; both round, so answers can differ. `--draft-window N` shortens what the draft block keeps. `--disk-dir DIR`
   keeps finished conversations on disk, encrypted and readable by their owner only.
-- `--calibrate` rounds the weights for the inputs they see. On the processor, over the answers of 24 chats, the divergence
-  from the exact weights was 0.0082 nats instead of 0.0139. Answers differ from those without it.
+- `--accuracy plain|fast|close` with the device profile. `plain`, the default, keeps the answers of 0.2.0. `fast` has the
+  same bytes and kernels, but weights rounded for the inputs they get. `close` reads 800 MB more per pass and stays closer
+  still. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated 20
+  to 40 minutes; the start after that uses it. The numbers in docs/accuracy.md are computed on the processor and not
+  confirmed on the device yet. `close` is slower, by the bytes alone 12 % for one user and probably more with several;
+  its speed is not measured.
 - `--check-weights` compares the weight files with their checksums while they load; `moe check DIR` does it without a device.
 - `--read-first FILE` reads the beginning of chats before the server opens. It helps only where the prompt of the client
   begins with the same words; a date in the system prompt ends the match there.
@@ -35,6 +39,9 @@ by default unless it stands under "Without a switch". The kernel cache of 0.2.0 
   another order; on the processor the divergence from the exact weights did not grow. Not together with `expert_space`.
 - `write.fast.draft_order = chains` and `write.fast.moe_up = first` order the stages of a pass so that there are fewer
   steps. The sums are the same.
+- `prefill.expert_lean`, `prefill.dense_blocks` and `write.fast.attn_fetch`: kernels with fewer instructions, fewer trips
+  through workgroup memory and fewer waits. The same words when run on a processor. `expert_lean` needs a driver that
+  keeps subnormal FP16 numbers and is refused elsewhere.
 - `--vision` is in the program but does not work yet: its kernels give wrong values on the software driver.
 
 ### Changed
@@ -50,6 +57,7 @@ Without a switch:
 
 ### Fixed
 
+- A file of the screened output matrix that was made for another matrix no longer ends the start.
 - The check for missing barriers did not see loads and stores of the matrix instructions, and in the walk over all kernels
   it saw nothing, because stand-ins take the place of the kernels there. It now knows what each listed module reads and
   writes, and the walk checks every setting on any machine, without a GPU.

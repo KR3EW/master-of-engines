@@ -343,6 +343,17 @@ pub struct PackCache {
     index: HashMap<String, (usize, usize)>,
 }
 
+/// The same files of the same key.
+impl PartialEq for PackCache {
+    fn eq(&self, other: &Self) -> bool {
+        let id = |c: &PackCache| -> Vec<(PathBuf, Digest)> {
+            let part = |p: &Part| (p.path.clone(), p.parsed.header.key_id);
+            c.parts.iter().map(part).collect()
+        };
+        id(self) == id(other)
+    }
+}
+
 impl std::fmt::Debug for PackCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackCache")

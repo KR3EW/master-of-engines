@@ -327,11 +327,11 @@ impl Screen {
 }
 
 /// Bytes everything the server keeps in the directory may take together.
-const KEEP_BYTES: u64 = 8_000_000_000;
+const KEEP_BYTES: u64 = 9_000_000_000;
 /// Bytes of the file, to know in time whether there is room.
 const FILE_BYTES: u64 = 540_000_000;
 /// Bytes left free on the disk.
-const SPARE_BYTES: u64 = 1_000_000_000;
+pub(crate) const SPARE_BYTES: u64 = 1_000_000_000;
 /// Files used within this time belong to a server that may still run.
 const IN_USE: Duration = Duration::from_secs(24 * 3600);
 /// Age from which a file under a temporary name belongs to a writer that was interrupted.
@@ -355,7 +355,7 @@ fn skipped(why: &str) {
 }
 
 /// Free bytes for this user on the file system of a directory that exists.
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

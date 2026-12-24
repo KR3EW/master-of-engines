@@ -70,6 +70,9 @@ pub const GROWN: [u32; 4] = [131_072, 262_144, 524_288, 1_048_576];
 /// Name of the settings that [`settings`] lists for `--head-screen`.
 pub const SCREENED: &str = "head-screen";
 
+/// Beginning of the names of the settings that [`settings`] lists for `--accuracy close`.
+pub const CLOSE: &str = "close";
+
 /// Everything the profile accepts, as name, profile text, context and chunk capacity: what the
 /// list of modules must cover (`moe kernels`). The preset with every context and chunk, and every
 /// alternative of the prompt path and of the write path once; alternatives whose kernels depend on
@@ -109,6 +112,14 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let mut v = preset.clone();
         v["long_conversation_format"] = format.into();
         add(format!("grow-{format}"), &v, &GROWN, &CHUNKS[..1])?;
+    }
+    // `--accuracy close`: other formats, so other kernels, for the products of the trunk. Only with
+    // the prompt and write path of the preset ([`BackendArgs::resolve_profile`]).
+    add(format!("{CLOSE}-preset"), &preset, &CONTEXTS, &CHUNKS)?;
+    for format in moe_vk::kvstore::StorePrecision::NAMES {
+        let mut v = preset.clone();
+        v["long_conversation_format"] = format.into();
+        add(format!("{CLOSE}-grow-{format}"), &v, &GROWN, &CHUNKS[..1])?;
     }
     plain["long_conversation_format"] = "f32".into();
     add("grow-plain".into(), &plain, &GROWN, &CHUNKS[..1])?;
@@ -435,7 +446,7 @@ pub struct Profile {
     prefill: Prompt,
     write: serde_json::Value,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prompt {
     chunk: usize,
@@ -721,6 +732,9 @@ impl BackendArgs {
         let off = named.as_deref() == Some(std::path::Path::new("off"));
         self.head_screen = named.filter(|_| !off);
         let Some(name) = &self.device_profile else {
+            if self.accuracy.is_some() {
+                return Err("--accuracy needs --device-profile".into());
+            }
             return Ok(());
         };
         let profile = if name == NAME {
@@ -728,6 +742,16 @@ impl BackendArgs {
         } else {
             Profile::parse(&std::fs::read_to_string(name).map_err(|e| format!("{name}: {e}"))?)?
         };
+        if self.accuracy == Some(crate::calibrate::Accuracy::Close) {
+            let preset = Profile::parse(PRESET)?;
+            let same = (&profile.prefill, &profile.write) == (&preset.prefill, &preset.write);
+            if !same {
+                return Err(format!(
+                    "--accuracy close goes with the kernels of the profile {NAME}; leave `prefill` \
+                     and `write` of the profile file as they are there"
+                ));
+            }
+        }
         if self.tier != "fast-v0"
             || self.prefill_rounding != "device-f16"
             || !matches!(self.draft_shortlist.as_str(), "auto" | "on")

@@ -48,7 +48,7 @@ pub struct BackendArgs {
     #[arg(long, value_enum, default_value = "auto")]
     pub backend: BackendKind,
     /// Storage of the dense weights: exact (the vendor's reading), bf16 (as stored), fast-v0,
-    /// dense8-v0, or a precision recipe file (.json). Both backends compute with the same
+    /// close-v0, dense8-v0, or a precision recipe file (.json). Both backends compute with the same
     /// weights for the same tier.
     #[arg(
         long,
@@ -126,18 +126,21 @@ pub struct BackendArgs {
     /// `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. `moe check` does the same without a device.
     #[arg(long)]
     pub check_weights: bool,
-    /// Pack the weights for the inputs they really get: same size, same speed, closer to the
-    /// original model. This needs some texts computed exactly on the processor once, which takes
-    /// some minutes; the result (about 3 GB) stays in the directory of `--pack-cache`, or in
-    /// `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. `moe serve` starts at once with the usual packing,
-    /// does this while it is idle and uses the result from the next start on; other commands do
-    /// it first. If it fails, everything goes on with the usual packing. Needs a packed tier.
-    /// Changes the answers; off without this option.
-    #[arg(long)]
+    /// How close the answers are to the original model. `plain` (the default): rounded without
+    /// looking at inputs, the answers of 0.2.0. `fast`: the same bytes and kernels, weights rounded
+    /// for the inputs they get. `close`: closer still, for about an eighth more bytes per token.
+    /// Both change the answers (docs/accuracy.md) and need `--device-profile` and a file of 3 to
+    /// 4 GB, made once on this machine: `moe serve` starts at once, makes it while it is idle and
+    /// uses it from the next start on; other commands make it first. It stays in the directory of
+    /// `--pack-cache`, or in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`.
+    #[arg(long, value_enum)]
+    pub accuracy: Option<crate::calibrate::Accuracy>,
+    /// The rounding of `--accuracy` for the recipe of `--tier`, whatever it is.
+    #[arg(long, hide = true, conflicts_with = "accuracy")]
     pub calibrate: bool,
-    /// The recipe after `calibrate`, in place of the one of the tier.
+    /// The weights chosen for `accuracy` or `calibrate`, in place of the recipe of the tier.
     #[arg(skip)]
-    pub packed: Option<moe_pack::Recipe>,
+    pub packed: Option<crate::calibrate::Packed>,
     /// Vulkan backend: kernel variants per kernel kind and row stage: `device` (the built-in
     /// choice for the device), `standard`, `radeon-8060s`, `radeon-8060s-g128`, or a tuning file (.json). The
     /// kernel generations in use are part of the backend name.
@@ -323,6 +326,14 @@ impl BackendArgs {
         }
     }
 
+    /// Names the weights in use: the tier, or the recipe packed for its inputs.
+    pub fn weights(&self) -> String {
+        match &self.packed {
+            Some(p) => format!("{} {}", p.recipe.name, p.recipe.scale_search.label()),
+            None => self.tier.clone(),
+        }
+    }
+
     /// The kernel cache of the command line, else the one of the environment.
     pub fn kernel_cache_dir(&self) -> Option<PathBuf> {
         self.kernel_cache.clone().or_else(|| {
@@ -345,7 +356,7 @@ fn tier(name: &str) -> Result<(Option<moe_pack::Recipe>, bool), String> {
         other => moe_pack::Recipe::builtin(other)
             .map(|r| (Some(r), false))
             .ok_or_else(|| {
-                format!("unknown tier `{other}` (exact, bf16, fast-v0, dense8-v0 or a recipe file)")
+                format!("unknown tier `{other}` (exact, bf16, fast-v0, close-v0, dense8-v0 or a recipe file)")
             }),
     }
 }
@@ -446,7 +457,8 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
     positive(args.prefill_gbps, "--prefill-gbps")?;
     positive(args.prefill_gdp_us, "--prefill-gdp-us")?;
     let (recipe, as_stored) = tier(&args.tier)?;
-    let recipe = args.packed.clone().or(recipe);
+    let packed = args.packed.as_ref();
+    let recipe = packed.map(|p| p.recipe.clone()).or(recipe);
     let precision = if as_stored {
         Precision::as_stored()
     } else {
@@ -470,6 +482,8 @@ fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String>
             precision,
             recipe,
             pack_cache: args.pack_cache.clone(),
+            pack: packed.and_then(|p| p.cache.clone()),
+            router_apart: args.profile.is_some(),
             write_pack_cache: args.pack_cache.is_some(),
             check_weights: if args.check_weights {
                 Some(match &args.pack_cache {
@@ -1705,18 +1719,9 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
             Err(e) => return Err(e),
         }
     }
-    if args.calibrate && args.packed.is_none() && args.cache_walk.is_none() {
-        let own = recipe(&args.tier)?.ok_or("--calibrate needs a packed tier")?;
-        let env = |name| std::env::var_os(name).map(PathBuf::from);
-        let dir = match &args.pack_cache {
-            Some(dir) => dir.clone(),
-            None => crate::prepare::default_dir(env("XDG_CACHE_HOME"), env("HOME"))?,
-        };
-        // On the processor and before the device is opened.
-        if let Some(packed) = crate::calibrate::recipe(model, &own, &dir) {
-            args.packed = Some(packed);
-            args.pack_cache = Some(dir);
-        }
+    // On the processor and before the device is opened. A server has chosen already.
+    if args.packed.is_none() {
+        crate::calibrate::choose(model, &mut args, false)?;
     }
     let args = &args;
     let cache = args.kernel_cache_dir();
@@ -1754,7 +1759,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         let mut name = format!(
             "moe-vk (Vulkan, {}, tier {}, kernels {}: {})",
             vk.gpu().caps().device_name,
-            args.tier,
+            args.weights(),
             vk.kernel_tuning().name,
             vk.kernel_generations().summary()
         );
@@ -1767,7 +1772,9 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         (AnyBackend::Vulkan(Box::new(vk)), name, context, Some(plan))
     } else {
         let (recipe, as_stored) = tier(&args.tier)?;
+        let packed = args.packed.as_ref().and_then(|p| p.cache.as_deref());
         let source = match &recipe {
+            _ if packed.is_some() => WeightSource::Cache(packed.ok_or("no packed weights")?),
             Some(r) => WeightSource::Recipe(r),
             None if as_stored => WeightSource::Checkpoint(WeightMode::Bf16),
             None => WeightSource::Checkpoint(WeightMode::Fp8),
@@ -1777,7 +1784,7 @@ pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Lo
         let name = if args.tier == "exact" {
             "moe-ref (scalar CPU reference)".to_owned()
         } else {
-            format!("moe-ref (scalar CPU reference, tier {})", args.tier)
+            format!("moe-ref (scalar CPU reference, tier {})", args.weights())
         };
         (
             AnyBackend::Reference(Box::new(RefBackend::new(model))),

@@ -108,12 +108,13 @@ pub fn run(args: &Args) -> Result<String, String> {
                         .map_err(|e| format!("{}: {e}", file.display()))
                         .and_then(|()| {
                             let screened = name.starts_with(profile::SCREENED);
+                            let close = name.starts_with(profile::CLOSE);
                             walk(
                                 &dir.0,
                                 &file,
                                 *context,
                                 *chunk,
-                                screened,
+                                (screened, close),
                                 (args.rounds, args.open_at),
                                 &access,
                             )
@@ -202,7 +203,7 @@ fn walk(
     file: &Path,
     context: u32,
     chunk: usize,
-    screened: bool,
+    (screened, close): (bool, bool),
     (rounds, open_at): (Option<u32>, Option<u32>),
     access: &std::sync::Arc<moe_vk::compile::AccessTable>,
 ) -> Result<Recorded, String> {
@@ -245,6 +246,10 @@ fn walk(
         args.screen = Some(std::sync::Arc::new(
             moe_vk::head::screen::ScreenData::blank(vocab),
         ));
+    }
+    if close {
+        args.accuracy = Some(crate::calibrate::Accuracy::Close);
+        args.packed = crate::calibrate::planned(&args)?;
     }
     args.cache_walk = Some(moe_vk::device::WalkDevice::Named(
         moe_vk::device::WALK_DEVICES[0].name.to_owned(),

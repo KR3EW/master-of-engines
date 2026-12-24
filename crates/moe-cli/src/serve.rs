@@ -70,6 +70,15 @@ impl DiskArgs {
     }
 }
 
+/// The weights in use, for [`disk_origin`]: every bit of a packed matrix follows from its recipe
+/// and the weight files.
+fn weights_of(args: &model::BackendArgs) -> String {
+    match &args.packed {
+        Some(p) => format!("\n{}", p.recipe.hash()),
+        None => format!("\n{}", args.tier),
+    }
+}
+
 /// What the rows of a conversation depend on besides its tokens: this version, the weight
 /// files, the kernels and how they are used.
 fn disk_origin(
@@ -355,21 +364,14 @@ fn share_passes(
     Ok(())
 }
 
-pub fn run(args: &Args) -> Result<String, String> {
-    let mut backend = args.backend.clone();
-    grows_for_one(&backend)?;
-    backend.resolve_profile()?;
+/// How many finished conversations fit beside the users, for the weights of this start.
+fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), String> {
     if backend.profile.is_some() || args.hold.is_some() {
         // A plan is made for the memory of the profile, a start for what is free now as well.
         let free = (!args.plan_only).then(model::free_for_a_load).flatten();
-        backend.hold = Some(model::held_that_fit(
-            &args.model,
-            &backend,
-            args.hold,
-            free,
-        )?);
+        backend.hold = Some(model::held_that_fit(&args.model, backend, args.hold, free)?);
         backend.open_at = args.open_at;
-        model::check_open_at(&backend)?;
+        model::check_open_at(backend)?;
         // The later rounds take places of finished conversations, and two must be left.
         let needed = model::proof_places(backend.users.unwrap_or(1)) as u32 + 2;
         if let (Some(_), Some(held)) = (backend.open_at, backend.hold)
@@ -385,7 +387,17 @@ pub fn run(args: &Args) -> Result<String, String> {
     } else if args.park_bytes > 0 {
         return Err("--park-bytes needs --hold or --device-profile".into());
     }
+    Ok(())
+}
+
+pub fn run(args: &Args) -> Result<String, String> {
+    let mut backend = args.backend.clone();
+    grows_for_one(&backend)?;
+    backend.resolve_profile()?;
     if args.plan_only {
+        // For the weights asked for, also before their file is made.
+        backend.packed = crate::calibrate::planned(&backend)?;
+        count_places(args, &mut backend)?;
         let plan = model::plan_only(&args.model, &backend)?;
         return Ok(plan.to_string());
     }
@@ -439,26 +451,10 @@ pub fn run(args: &Args) -> Result<String, String> {
             backend.head_screen = None;
         }
     }
-    // The same with --calibrate: a start never waits for it.
-    let mut calibration = None;
-    if std::mem::take(&mut backend.calibrate) {
-        let recipe = model::recipe(&backend.tier)?.ok_or("--calibrate needs a packed tier")?;
-        let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
-        let dir = match &backend.pack_cache {
-            Some(dir) => Ok(dir.clone()),
-            None => crate::prepare::default_dir(env("XDG_CACHE_HOME"), env("HOME")),
-        };
-        match dir.and_then(|dir| crate::calibrate::at_start(&args.model, &recipe, dir)) {
-            Ok(crate::calibrate::AtStart::Ready(recipe, dir)) => {
-                log(&json!({"event": "calibration", "state": "used", "directory": dir}));
-                backend.packed = Some(recipe);
-                backend.pack_cache = Some(dir);
-            }
-            Ok(crate::calibrate::AtStart::Later(work)) => calibration = Some(work),
-            Err(why) => log(&json!({"event": "calibration_failed", "reason": why,
-                "message": "The server starts as without --calibrate."})),
-        }
-    }
+    // The same with the weights of --accuracy: a start never waits for them.
+    let idle = crate::calibrate::has_idle_time(&backend);
+    let calibration = crate::calibrate::choose(&args.model, &mut backend, idle)?;
+    count_places(args, &mut backend)?;
     moe_vk::audit::start_guarded(
         args.submission_trace.as_deref(),
         backend.profile.as_ref().is_some_and(|p| p.direct),
@@ -511,6 +507,8 @@ pub fn run(args: &Args) -> Result<String, String> {
     if args.disk.disk_dir.is_some() {
         let mut origin = disk_origin(&args.model, loaded.memory_plan.as_ref())?;
         origin.push_str(backend.conversation_format());
+        // Rows computed with other weights are other rows.
+        origin.push_str(&weights_of(&backend));
         engine_config.disk = args.disk.options(origin)?;
     }
     let (held_limit, held_source) = match args.max_held_bytes {
@@ -612,6 +610,34 @@ pub fn run(args: &Args) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saved conversations hold rows of the weights they were computed with.
+    #[test]
+    fn other_weights_are_another_origin() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: model::BackendArgs,
+        }
+        let mut args = Line::try_parse_from(["moe", "--tier", "fast-v0"])
+            .unwrap()
+            .backend;
+        let mut seen = vec![weights_of(&args)];
+        for name in ["fast-v0", "close-v0"] {
+            args.packed = Some(crate::calibrate::Packed {
+                recipe: moe_pack::Recipe {
+                    scale_search: moe_pack::ScaleSearch::Feedback,
+                    ..moe_pack::Recipe::builtin(name).unwrap()
+                },
+                cache: None,
+            });
+            seen.push(weights_of(&args));
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 3);
+    }
     use clap::Parser;
 
     #[derive(Parser)]

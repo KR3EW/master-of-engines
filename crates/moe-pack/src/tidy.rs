@@ -13,8 +13,9 @@ use std::time::{Duration, SystemTime};
 use crate::cache::PackCache;
 use crate::error::Result;
 
-/// Bytes all caches of a directory may take together.
-pub const KEEP_BYTES: u64 = 6_000_000_000;
+/// Bytes all caches of a directory may take together: room for those of `fast-v0` (2.8 GB) and
+/// `close-v0` (3.6 GB), so that going back and forth packs nothing anew.
+pub const KEEP_BYTES: u64 = 8_000_000_000;
 
 /// Age from which a file under a temporary name belongs to a writer that was interrupted.
 const ABANDONED: Duration = Duration::from_secs(3600);
@@ -36,6 +37,26 @@ struct Other {
     used: SystemTime,
     bytes: u64,
     parts: Vec<PathBuf>,
+}
+
+/// Removes what interrupted writers left in a directory: parts under a temporary name that
+/// nobody has touched for an hour. What cannot be removed stays.
+pub fn remove_abandoned(dir: &Path) {
+    let now = SystemTime::now();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        let (Some(name), Ok(meta)) = (file_name.to_str(), entry.metadata()) else {
+            continue;
+        };
+        let part = name
+            .strip_prefix('.')
+            .and_then(|n| n.split_once(".tmp-"))
+            .is_some_and(|(name, _)| stem(name).is_some());
+        let used = meta.modified().unwrap_or(now);
+        if part && meta.is_file() && now.duration_since(used).is_ok_and(|d| d > ABANDONED) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 impl PackCache {
@@ -70,6 +91,7 @@ impl PackCache {
             let _ = file.set_modified(now);
         }
         let own: Vec<&OsStr> = self.paths().filter_map(Path::file_name).collect();
+        remove_abandoned(dir);
         let mut others: BTreeMap<String, Other> = BTreeMap::new();
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let file_name = entry.file_name();
@@ -80,11 +102,7 @@ impl PackCache {
                 continue;
             }
             let used = meta.modified().unwrap_or(now);
-            if let Some((name, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".tmp-")) {
-                if stem(name).is_some() && now.duration_since(used).is_ok_and(|d| d > ABANDONED) {
-                    let _ = fs::remove_file(entry.path());
-                }
-            } else if let Some(stem) = stem(name) {
+            if let Some(stem) = stem(name).filter(|_| !name.starts_with('.')) {
                 let other = others.entry(stem.to_string()).or_insert(Other {
                     used,
                     bytes: 0,

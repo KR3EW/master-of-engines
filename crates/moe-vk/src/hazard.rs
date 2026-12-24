@@ -329,14 +329,30 @@ fn disjoint_products(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool
         .all(|w| apart(input.0, input.1, w[6], (ROWS - 1) * w[7] + w[1]))
 }
 
+/// The state pool in the projections of a recurrent mixer.
+const POOL_BINDING: usize = 5;
+
 /// Two products that store (or activate and store) their rows, with the ranges they read and
 /// write from their push constants: no range one writes meets a range of the other. For any
 /// inputs and strides; every range counts up to the largest number of rows of a pass.
+///
+/// One of the two may be the projections of a recurrent mixer (`/conv-`): they store their rows
+/// the same way. Besides, they move the window of the convolution in the state pool
+/// ([`POOL_BINDING`]), so the other one must not have that buffer as its input or output.
 fn products_apart(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
     const ROWS: u64 = crate::trunk::MAX_STAGE as u64;
     // Input and output of a product, in words of its buffers.
+    let conv = |name: &str| name.starts_with("trunk-prod/") && name.contains("/conv-");
+    let on_pool = |c: &DispatchKey, o: &DispatchKey| o.1[2..=3].contains(&c.1[POOL_BINDING]);
+    match names.map(conv) {
+        [true, true] => return false,
+        [true, false] if on_pool(a, b) => return false,
+        [false, true] if on_pool(b, a) => return false,
+        _ => {}
+    }
     let ranges = |k: &DispatchKey, name: &str| -> Option<[(u64, u64); 2]> {
         let stores = name.starts_with("dense/")
+            || conv(name)
             || (name.starts_with("trunk-prod/")
                 && (name.contains("/store") || name.contains("/act-")));
         let cols: u64 = name
@@ -1002,6 +1018,57 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
         };
         assert!(draft_vectors_apart(&mode(4), &mode(3), "mtp-vec/x"));
         assert!(!draft_vectors_apart(&mode(2), &mode(3), "mtp-vec/x"));
+    }
+
+    /// The projections of a mixer beside the router product of the block behind it: apart by
+    /// their ranges, and never two projections, which may move the same window.
+    #[test]
+    fn projections_beside_a_router_are_excused_by_their_ranges() {
+        let key = |p: u32, rows: u32, input: u32, output: u32, stride: u32| {
+            let mut pc = [0; PC_WORDS];
+            (pc[1], pc[4], pc[5], pc[6], pc[7]) = (rows, input, 3072, output, stride);
+            let mut buffers = [BufferId(0); BINDINGS];
+            buffers[POOL_BINDING] = BufferId(7);
+            (PipelineId(p), buffers, pc) as DispatchKey
+        };
+        let names = [
+            "trunk-prod/i8-e4m4/c3072/r8/strict/store/tile-g4",
+            "trunk-prod/i5-e4m4/c3072/r8/strict/conv-c16896-k4/tile-g4",
+        ];
+        let rows = crate::trunk::MAX_STAGE;
+        let input = 3072 * rows;
+        // Router: reads [0, input), writes behind both inputs. Projections: read the second input.
+        let router = key(1, 512, 0, 2 * input, 1280);
+        let behind = 2 * input + (rows - 1) * 1280 + 512;
+        assert!(products_apart(
+            &router,
+            &key(2, 18_528, input, behind, 18_528),
+            names
+        ));
+        assert!(!products_apart(
+            &router,
+            &key(2, 18_528, input, behind - 1, 18_528),
+            names
+        ));
+        assert!(!products_apart(
+            &router,
+            &key(2, 18_528, 2 * input, behind, 18_528),
+            names
+        ));
+        // A product that reads or writes the state pool may meet the window.
+        for binding in [2, 3] {
+            let mut other = router;
+            other.1[binding] = BufferId(7);
+            let conv = key(2, 18_528, input, behind, 18_528);
+            assert!(!products_apart(&other, &conv, names));
+            assert!(!products_apart(&conv, &other, [names[1], names[0]]));
+        }
+        let two = [names[1], names[1]];
+        assert!(!products_apart(
+            &router,
+            &key(2, 18_528, input, behind, 18_528),
+            two
+        ));
     }
 
     #[test]

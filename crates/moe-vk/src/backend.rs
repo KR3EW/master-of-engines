@@ -1378,10 +1378,17 @@ impl VkBackend {
         };
         let screen = match opts.head_screen.take() {
             None => None,
-            Some(s) => {
-                s.check_source(&gpu, &model.arena, model.output)?;
-                Some(s.upload(&mut gpu)?)
+            // It only makes things faster: without it every row takes the full matrix.
+            Some(s) if !s.check_source(&gpu, &model.arena, model.output)? => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event": "head_screen", "used": false,
+                        "reason": "the file was prepared for another output matrix",
+                        "message": "The server writes without it; remove the file to have it made again."})
+                );
+                None
             }
+            Some(s) => Some(s.upload(&mut gpu)?),
         };
         let picture_rows = crate::pictures::buffer(&mut gpu, model.pictures.as_ref(), MAX_STAGE)?;
         let mut backend = VkBackend {

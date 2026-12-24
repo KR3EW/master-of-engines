@@ -332,6 +332,7 @@ point for own recipes):
 | Name | Content |
 |---|---|
 | `exact` | tensors with FP8 block scales on the vendor grid (`fp8-e4m3`); everything else as stored. This is what the vendor reference computes with. |
+| `close-v0` | FP8 scales: `fp8-e4m3`; GDP inputs `int5`, in eight layers `int6`; GDP outputs, router, indexer, latent projections `int8`; output head `int6`; draft head as in `fast-v0` |
 | `dense8-v0` | as `exact`, plus `int8` for the remaining dense trunk matrices and the output head |
 | `fast-v0` | first proposal for the fast tier: GDP inputs `int4`; dense FFN, shared experts, latent projections `int5`; GDP outputs, sparse attention, output head `int6`; router, indexer, `mtp_linear` `int8` |
 

@@ -518,11 +518,11 @@ impl ScreenData {
     }
 
     /// Compares the check value with the output matrix on the device: the bounds hold only for
-    /// the matrix they were built from.
-    pub fn check_source(&self, gpu: &Gpu, arena: &Arena, m: MatRef) -> Result<()> {
+    /// the matrix they were built from. `false`: it is another one, so the screen is of no use.
+    pub fn check_source(&self, gpu: &Gpu, arena: &Arena, m: MatRef) -> Result<bool> {
         // A walk over a kernel cache holds no weights and computes nothing.
         if gpu.cache_walk().is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let row = u64::from(m.format.row_words(m.cols));
         let mut value = 0;
@@ -535,13 +535,7 @@ impl ScreenData {
                 at += n;
             }
         }
-        if value == self.source && m.rows == self.vocab {
-            Ok(())
-        } else {
-            Err(Error::Plan(
-                "screen: the file was prepared for another output matrix or recipe".into(),
-            ))
-        }
+        Ok(value == self.source && m.rows == self.vocab)
     }
 
     /// Creates the device buffers (shared by the heads of all row stages).

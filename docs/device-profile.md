@@ -94,7 +94,8 @@ matching cache. The preset does not silently fall back to another device.
 
 ## Computation
 
-Both paths read the same weights. The recipe `fast-v0` converts them in memory while they load:
+Both paths read the same weights, chosen by [`--accuracy`](#accuracy). The recipe `fast-v0` converts
+them in memory while they load:
 
 | Weights | Format |
 |---|---|
@@ -314,7 +315,7 @@ first start, which takes as long as any start without the file; later starts rea
 The routed experts are not in it. The file belongs to one checkpoint, one recipe and one version of
 the codec, and its checksums are compared at every start: a damaged file is made anew, and where
 none can be written the model loads as without the option. Files of other checkpoints or versions
-are removed, the one used longest ago first, while all together take more than 6 GB. Nothing else
+are removed, the one used longest ago first, while all together take more than 8 GB. Nothing else
 in the directory is touched. In `startup`, `pack_s` is the time for this file, and `expert_wait_s`
 the time the upload waited for the next experts.
 
@@ -394,30 +395,51 @@ without it. Rows whose list becomes too long use the full matrix.
   matrix on the device. A damaged file is made again in the same way.
 - **If it cannot be made,** because the directory cannot be written or the disk is full, the log
   says so and the server goes on without it.
-- **Space.** What `moe` keeps in the directory takes at most 8 GB together with the cache of packed
+- **Space.** What `moe` keeps in the directory takes at most 9 GB together with the cache of packed
   weights there; the files used longest ago go first, none that was used within a day.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
 - **Not used** in a pass where a row asks for `logprobs`, `top_k`, `logit_bias` or `top_p` below
   1: these need every logit.
 
-## Packing for the real inputs
+## Accuracy
 
-`--calibrate` packs the weights of the trunk so that rounding hurts less: same size, same
-kernels, same speed. Off by default. It changes the answers, as another recipe would.
+`--accuracy` chooses how close the answers are to the original model. It goes with the profile and
+is the only switch for it: weights, kernels and memory plan follow. Without it nothing changes: the
+answers are those of 0.2.0.
 
-- **`moe serve` starts at once,** with the usual packing. While nobody asks for anything, built-in
-  texts go through the exact model on four processor cores with low priority, and every matrix is
-  rounded for the inputs it gets. A request interrupts this; the pause takes effect within one
-  piece of work, some ten milliseconds. **The next start uses the result.** The weights never
-  change while a server runs.
-- **One pass for both files.** With `--head-screen` the final states of the same texts also give
-  that file, and the model is not read a second time.
-- **Other commands** (`generate`, `batch`) do the work first and then start.
-- **Once per checkpoint and recipe.** Nothing is downloaded, and no weights are part of a release.
-  The file takes about 3 GB in the directory of `--pack-cache`, or in `$XDG_CACHE_HOME/moe` or
-  `~/.cache/moe`. A damaged file is made again. The work needs 8 GB of free host memory.
-- **If it fails,** the server goes on with the usual packing and prints `calibration_failed`
-  with the reason. If the server ends before the work is done, the next one begins anew.
+| `--accuracy` | Weights | Bytes read per pass | Speed |
+|---|---|---|---|
+| `fast` | `fast-v0`, rounded for the inputs they get | as in 0.2.0 | the same kernels as in 0.2.0 |
+| `close` | `close-v0`: what the vendor ships in FP8 stays on that grid, most of the rest gets 5 to 8 bits, rounded for its inputs | 800 MB more | not measured; by the bytes alone 12 % slower for one user, with four or eight probably more: the fastest kernels exist for the formats of `fast` only |
+| `plain` (default) | `fast-v0`, rounded without looking at inputs | as in 0.2.0 | as in 0.2.0, with its answers |
+
+What they give is in [accuracy.md](accuracy.md#computed-fast-and-close).
+
+- **The first start waits for nothing.** `fast` and `close` need a file that is made on this machine
+  from the checkpoint. Without it `moe serve` starts with the weights it has: the usual packing, or
+  for `close` the file of `fast` if there is one. While nobody asks for anything, built-in texts go
+  through the exact model on four processor cores with low priority, and every matrix is rounded
+  for the inputs it gets. A request interrupts this within some ten milliseconds. **The next start
+  uses the file.** The weights never change while a server runs.
+- **How long it takes.** Not measured on the machine of the profile. On an Apple M5 the first 11 of
+  the 72 layers took 670 seconds of processor time; for the whole model that would be about 20
+  minutes on four free cores, more on slower or busy ones. Expect 20 to 40 minutes of idle time,
+  once. If the server ends before that, the next one begins anew.
+- **Whatever is wrong with the file, the server starts.** Missing, cut short, damaged, made by
+  another version or for another model: it is made again. If the directory cannot be written or the
+  disk has no room (checked before the work), or if the work fails, the start goes on without it.
+  The log has a line for each case: `"event":"accuracy"` with the `state` `used`, `waiting`,
+  `packing`, `done`, `skipped` or `failed`, and a sentence.
+- **Space.** 2.8 GB for `fast` and 3.7 GB for `close`, in the directory of `--pack-cache`, or in
+  `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. The work needs 8 GB of free host memory. Nothing is
+  downloaded, and no weights are part of a release.
+- **Device memory.** `close` takes 1.0 GB more. Every number of users and every context of the
+  profile fits, except eight users with 65536 tokens each: there the start goes on with `fast`.
+- **One pass for both files.** The final states of the same texts also give the file of
+  `--head-screen`, which serves every choice here.
+- **Other commands** (`moe generate`, `moe batch`) make a missing file first.
+- **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
+  `write` it is refused.
 - **Repeatable.** The same checkpoint, recipe and revision give the same bytes; neither the
   number of processor threads nor an interruption matters.
 

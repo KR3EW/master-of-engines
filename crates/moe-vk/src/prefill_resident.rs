@@ -132,9 +132,10 @@ impl Cache {
                 || count == 0
                 || count > DENSE_SCRATCH_BYTES / 2
                 || !m.cols.is_multiple_of(64)
-                || ![4, 5, 6, 8]
-                    .into_iter()
-                    .any(|bits| m.format == WeightFormat::int_e4m4(bits))
+                || !(m.format == WeightFormat::FP8
+                    || [4, 5, 6, 8]
+                        .into_iter()
+                        .any(|bits| m.format == WeightFormat::int_e4m4(bits)))
                 || p.unit_bytes != 4 * u64::from(m.format.row_words(m.cols))
                 || p.units != u64::from(m.rows)
             {
