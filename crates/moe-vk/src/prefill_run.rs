@@ -209,6 +209,12 @@ pub struct PrefillOptions {
     pub expert_space: bool,
     /// Rows of the staged matrix operands a multiple of 16 bytes apart ([`crate::even_rows`]).
     pub even_rows: bool,
+    /// Store the input projections of the GDP layers and what is prepared from them as FP16
+    /// ([`super::half`]). With `pdense_wide` and `pgdp_fold`. Rounds differently.
+    pub half_gdp: bool,
+    /// Store the residual streams and the outputs of the sublayers as FP16 ([`super::half`]).
+    /// With `pdense_x`. Rounds differently.
+    pub half_streams: bool,
 }
 
 impl Default for PrefillOptions {
@@ -276,6 +282,8 @@ impl Default for PrefillOptions {
             expert_space: false,
             expert_lean: false,
             even_rows: false,
+            half_gdp: false,
+            half_streams: false,
             expert_slice: None,
         }
     }
@@ -541,7 +549,12 @@ pub struct PfRegions {
 }
 
 impl PfRegions {
-    fn new(model: &DeviceModel, rows: u32) -> Result<PfRegions> {
+    fn new(
+        model: &DeviceModel,
+        rows: u32,
+        half_gdp: bool,
+        half_streams: bool,
+    ) -> Result<PfRegions> {
         let desc = &model.desc;
         let d = desc.dim as u32;
         let s = desc.streams as u32;
@@ -554,10 +567,14 @@ impl PfRegions {
             at += u64::from(stride) * u64::from(rows);
             (base, stride)
         };
-        let streams = region(s * d);
+        let streams = region(if half_streams { s * d / 2 } else { s * d });
         let read = region(d);
         let z = region(d);
-        let proj = region(g.proj_rows());
+        let proj = region(if half_gdp {
+            super::half::gdp_words(g)
+        } else {
+            g.proj_rows()
+        });
         let gated = region(g.gate_len());
         let hidden = region((desc.dense_hidden as u32).max(m.shared_hidden));
         let update = region(d);
@@ -965,7 +982,23 @@ impl Prefill {
                 )));
             }
         }
-        let regions = PfRegions::new(model, rows)?;
+        let watched = opts.capture_streams || opts.audit.is_some();
+        if opts.half_gdp
+            && (watched
+                || !(opts.pdense_x && opts.pdense_wide && opts.pgdp_fold)
+                || opts.pgdp8
+                || model.gdp != moe_twin::trunk::GdpShape::NANO)
+            || opts.half_streams
+                && (watched || !(opts.pdense_x && opts.pstream && opts.pdense_next))
+        {
+            return Err(region_err(
+                "halves between kernels need the packed operands of the profile, and no copies for checks",
+            ));
+        }
+        if (opts.half_gdp || opts.half_streams) && !super::f16::compile_only() {
+            gpu.check_half_buffers()?;
+        }
+        let regions = PfRegions::new(model, rows, opts.half_gdp, opts.half_streams)?;
         let a = attn_shape(desc, &desc.attn);
         let ak = PfAttnKey {
             kernel: PfAttnKernel::Chunk,
@@ -2973,16 +3006,35 @@ impl Prefill {
                     Some(Step::Gdp { .. } | Step::Attn { .. })
                 )
         };
+        let halves = o.half_streams;
+        if (halves || o.half_gdp) && !direct {
+            return Err(region_err("halves between kernels need packed operands"));
+        }
+        // The output of a sublayer for the kernel that adds it to the streams.
+        // Not that of a dense layer, see [`super::half::Update`].
+        let (store, ustride) = if halves {
+            (PfEpilogue::StoreHalf { rows: d }, d / 2)
+        } else {
+            (PfEpilogue::Store, r.update.1)
+        };
         for (i, step) in self.steps.iter().enumerate() {
+            let pending = halves.then(|| match i.checked_sub(1).and_then(|j| self.steps.get(j)) {
+                Some(Step::MoePost { .. }) => super::half::Update::Two,
+                Some(Step::Dense { .. }) => super::half::Update::Whole,
+                _ => super::half::Update::One,
+            });
             // Exactly the first trunk read following an eligible up projection.
             let after_up = |gpu: &mut Gpu, kernels: &mut Kernels, dest, read, label: &str| {
                 if direct {
-                    let write = if let Some(Step::MoePost { moe, .. }) =
-                        i.checked_sub(1).and_then(|j| self.steps.get(j))
-                    {
-                        Some((self.moe[*moe].write, true))
-                    } else {
-                        None
+                    let write = match i.checked_sub(1).and_then(|j| self.steps.get(j)) {
+                        Some(Step::MoePost { moe, .. }) => Some((self.moe[*moe].write, true)),
+                        // With halves no product writes the streams, so its reader does.
+                        Some(
+                            Step::Gdp { write, .. }
+                            | Step::Attn { write, .. }
+                            | Step::Dense { write, .. },
+                        ) if halves => Some((*write, false)),
+                        _ => None,
                     };
                     let (second, attn) = match step {
                         Step::MoePre { .. } => match self.steps.get(i + 1) {
@@ -3009,6 +3061,7 @@ impl Prefill {
                         write,
                         attn,
                         false,
+                        pending,
                     );
                 }
                 if next_up
@@ -3065,6 +3118,7 @@ impl Prefill {
                         write,
                         false,
                         false,
+                        pending,
                     );
                 }
                 if fuse_stream
@@ -3117,7 +3171,13 @@ impl Prefill {
                         streams: ns,
                         pictures: self.pictures.is_some(),
                     };
-                    let pipe = crate::trunk::pipeline(gpu, kernels, &key)?;
+                    let pipe = if halves {
+                        super::half::pipeline(gpu, kernels, format_args!("{key:?}"), || {
+                            super::half::embed((key.id(), key.glsl()?))
+                        })?
+                    } else {
+                        crate::trunk::pipeline(gpu, kernels, &key)?
+                    };
                     let mut pc = [0u32; PC_WORDS];
                     pc[1] = r.streams.0;
                     pc[2] = r.streams.1;
@@ -3389,13 +3449,20 @@ impl Prefill {
                             &format!("{label} read"),
                         )?);
                     }
+                    let raw = if o.half_gdp {
+                        PfEpilogue::StoreHalf {
+                            rows: super::half::gdp_halves(&g),
+                        }
+                    } else {
+                        PfEpilogue::Store
+                    };
                     let input = self.prod(
                         gpu,
                         kernels,
                         cx,
                         format!("{label} projections"),
                         *proj,
-                        PfEpilogue::Store,
+                        raw,
                         (work_, r.read.0, r.read.1),
                         (work_, r.proj.0, r.proj.1),
                         [0; 5],
@@ -3474,6 +3541,7 @@ impl Prefill {
                                     &cat,
                                     *sbase,
                                     &o.cost,
+                                    o.half_gdp,
                                 )?);
                             } else if !eight {
                                 pieces.extend(super::gdpconv::conv_pieces(
@@ -3529,6 +3597,7 @@ impl Prefill {
                                     rows,
                                     max_rows: o.max_rows,
                                     speedup,
+                                    half: o.half_gdp,
                                 };
                                 let mut stages = super::gdpseq::seq_pieces(
                                     gpu, kernels, &label, g, eps, plan, &at, &o.cost,
@@ -3668,7 +3737,7 @@ impl Prefill {
                                     cut,
                                     |at| {
                                         super::f16::wide::stretch(
-                                            gpu, kernels, spec, live, whole, at,
+                                            gpu, kernels, spec, &raw, live, whole, at,
                                         )
                                     },
                                     [edges, fold, state],
@@ -3713,8 +3782,8 @@ impl Prefill {
                         cx,
                         format!("{label} output"),
                         *wo,
-                        if mixer_tail() {
-                            PfEpilogue::Store
+                        if halves || mixer_tail() {
+                            store
                         } else {
                             PfEpilogue::Write {
                                 streams: ns,
@@ -3723,7 +3792,7 @@ impl Prefill {
                             }
                         },
                         (work_, r.gated.0, r.gated.1),
-                        (work_, r.update.0, r.update.1),
+                        (work_, r.update.0, ustride),
                         [*write, r.streams.0, r.streams.1, 0, 0],
                         packed_post.then_some(r.read.0),
                     )?);
@@ -4231,8 +4300,8 @@ impl Prefill {
                         cx,
                         format!("{label} output"),
                         mref(at.wo),
-                        if mixer_tail() {
-                            PfEpilogue::Store
+                        if halves || mixer_tail() {
+                            store
                         } else {
                             PfEpilogue::Write {
                                 streams: ns,
@@ -4241,7 +4310,7 @@ impl Prefill {
                             }
                         },
                         (self.awb, aw.mixed, ash.heads * ash.head_dim),
-                        (work_, r.update.0, r.update.1),
+                        (work_, r.update.0, ustride),
                         [*write, r.streams.0, r.streams.1, 0, 0],
                         packed_divide.as_ref().map(|_| aw.mixed),
                     )?);
@@ -4284,10 +4353,14 @@ impl Prefill {
                         cx,
                         format!("{label} w2"),
                         *w2,
-                        PfEpilogue::Write {
-                            streams: ns,
-                            d,
-                            store_update: true,
+                        if halves {
+                            PfEpilogue::Store
+                        } else {
+                            PfEpilogue::Write {
+                                streams: ns,
+                                d,
+                                store_update: true,
+                            }
                         },
                         (work_, r.hidden.0, r.hidden.1),
                         (work_, r.update.0, r.update.1),
@@ -4325,9 +4398,9 @@ impl Prefill {
                         cx,
                         format!("{label} shared w2"),
                         mats.shared_w2,
-                        PfEpilogue::Store,
+                        store,
                         (work_, r.hidden.0, r.hidden.1),
-                        (work_, r.shared.0, r.shared.1),
+                        (work_, r.shared.0, if halves { d / 2 } else { r.shared.1 }),
                         [0; 5],
                     )?;
                     let p = cx.arena.plan().placement(mats.experts)?;
@@ -4814,6 +4887,7 @@ impl Prefill {
                                 None,
                                 false,
                                 true,
+                                pending,
                             )?);
                         } else {
                             pieces.push(self.read_piece(
@@ -4836,13 +4910,16 @@ impl Prefill {
                         cx,
                         format!("{label} up"),
                         mats.up,
-                        if next_up
-                            && matches!(
-                                self.steps.get(i + 1),
-                                Some(Step::MoePre { .. } | Step::Gdp { .. } | Step::Attn { .. })
-                            )
+                        if halves
+                            || next_up
+                                && matches!(
+                                    self.steps.get(i + 1),
+                                    Some(
+                                        Step::MoePre { .. } | Step::Gdp { .. } | Step::Attn { .. }
+                                    )
+                                )
                         {
-                            PfEpilogue::Store
+                            store
                         } else {
                             PfEpilogue::WriteAdd {
                                 streams: ns,
@@ -4851,7 +4928,7 @@ impl Prefill {
                             }
                         },
                         (work_, r.latent_normed.0, r.latent_normed.1),
-                        (work_, r.update.0, r.update.1),
+                        (work_, r.update.0, ustride),
                         [mb.write, r.streams.0, r.streams.1, r.shared.0, r.shared.1],
                     )?);
                     pieces.extend(self.capture_piece(cap_index, rows));
@@ -4859,6 +4936,47 @@ impl Prefill {
                 }
                 Step::Final { read } => {
                     label = "final read".to_string();
+                    if let Some(update) = pending {
+                        let (write, shared) = match i.checked_sub(1).and_then(|j| self.steps.get(j))
+                        {
+                            Some(Step::MoePost { moe, .. }) => (self.moe[*moe].write, true),
+                            Some(
+                                Step::Gdp { write, .. }
+                                | Step::Attn { write, .. }
+                                | Step::Dense { write, .. },
+                            ) => (*write, false),
+                            _ => return Err(region_err("no sublayer before the final read")),
+                        };
+                        let parts = format_args!("last {:08x} {update:?}", eps.to_bits());
+                        let pipe = super::half::pipeline(gpu, kernels, parts, || {
+                            super::half::last(eps, update)
+                        })?;
+                        let mut pc = [0u32; PC_WORDS];
+                        (pc[1], pc[2]) = r.streams;
+                        (pc[3], pc[4], pc[5]) = (r.hidden_out, d, *read);
+                        (pc[6], pc[7], pc[8]) = (r.update.0, ustride, write);
+                        if update == super::half::Update::Whole {
+                            pc[7] = r.update.1;
+                        }
+                        if shared {
+                            (pc[9], pc[10]) = (r.shared.0, ustride);
+                        }
+                        pieces.push(Piece::plain(
+                            work(
+                                label.clone(),
+                                pipe,
+                                [self.params, work_, work_, self.params, self.params],
+                                pc,
+                                1,
+                                o.max_rows,
+                                o.cost.bytes(f64::from((ns + 4) * d) * 2.0),
+                                true,
+                            ),
+                            Live::Rows,
+                        ));
+                        groups.push(Group { label, pieces });
+                        continue;
+                    }
                     pieces.push(self.read_piece(
                         gpu,
                         kernels,

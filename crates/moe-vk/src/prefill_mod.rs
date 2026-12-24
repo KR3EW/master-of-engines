@@ -30,6 +30,8 @@ pub mod gdpconv;
 pub mod gdplag;
 #[path = "prefill_gdpseq.rs"]
 pub mod gdpseq;
+#[path = "prefill_half.rs"]
+pub mod half;
 #[path = "prefill_index_coop.rs"]
 pub mod index_coop;
 #[path = "prefill_index_pick.rs"]

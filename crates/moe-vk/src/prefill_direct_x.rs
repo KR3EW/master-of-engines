@@ -1,11 +1,12 @@
 //! Direct FP16 reads. One dispatch owns the pending write and, for routers,
 //! both subsequent norms. The residual and the indexer's source stay F32.
 use super::*;
+use crate::prefill::half;
 use crate::prefill::run::PfRegions;
 
 // Force the original binary32 product to round before binary16, even
 // at half ties. 2^-24 is the spacing immediately above 0.5 in FP32.
-const ROUND: &str = r#"
+pub(crate) const ROUND: &str = r#"
 uint x16(float y){
  uint b=floatBitsToUint(y), a=b&0x7fffffffu;
  uint h=(a-0x38000000u+4095u+((a>>13u)&1u))>>13u;
@@ -167,6 +168,8 @@ pub(crate) fn read(
     write: Option<(u32, bool)>,
     attn: bool,
     latent: bool,
+    // With streams of halves: how the update of `write` lies.
+    halves: Option<half::Update>,
 ) -> Result<Piece> {
     let mode = match (latent, second, write) {
         (true, None, None) => 5,
@@ -175,6 +178,8 @@ pub(crate) fn read(
         (false, None, Some((_, true))) => 2,
         (false, Some(_), None) => 3,
         (false, Some(_), Some((_, true))) => 4,
+        // The update of a dense layer has one part; only with halves is it left for the reader.
+        (false, Some(_), Some((_, false))) if halves.is_some() => 4,
         _ => return Err(Error::Plan("invalid packed producer".into())),
     };
     let m = address(r, cap, if attn { "qkv" } else { "projections" }).unwrap();
@@ -207,7 +212,7 @@ pub(crate) fn read(
     if c.max_shared_memory_size < 25088
         || c.max_work_group_invocations < 256
         || c.max_work_group_size[0] < 256
-        || r.streams.1 != 9216
+        || r.streams.1 != if halves.is_some() { 4608 } else { 9216 }
         || r.z.1 != 3072
         || r.read.1 != 3072
         || r.update.1 != 3072
@@ -217,8 +222,13 @@ pub(crate) fn read(
     {
         return Err(Error::Plan("pdense_x unsupported shape".into()));
     }
-    let parts = format_args!("direct x {mode}");
-    let pipe = made(gpu, kernels, parts, 0, || Ok(source(mode)))?;
+    let pipe = if let Some(update) = halves.filter(|_| !latent) {
+        let parts = format_args!("direct x {mode} {update:?}");
+        half::pipeline(gpu, kernels, parts, || half::read(mode, update))?
+    } else {
+        let parts = format_args!("direct x {mode}");
+        made(gpu, kernels, parts, 0, || Ok(source(mode)))?
+    };
     Ok(Piece::plain(
         work(
             format!("{label} packed read"),
@@ -227,7 +237,7 @@ pub(crate) fn read(
             pc,
             1,
             cap,
-            cost.bytes(12. * 3072. * 4.),
+            cost.bytes(12. * 3072. * if halves.is_some() { 2. } else { 4. }),
             true,
         ),
         Live::Rows,

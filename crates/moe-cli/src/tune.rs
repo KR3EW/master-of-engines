@@ -48,8 +48,8 @@ pub struct Args {
     /// Default: 45, with --quick 15. The next call goes on with what is left.
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
-    /// Also switch on what is faster but rounds differently (`small_experts`). Answers may then
-    /// have other tokens than without --tuned.
+    /// Also switch on what is faster but rounds differently (`small_experts`, `half_gdp`,
+    /// `half_streams`). Answers may then have other tokens than without --tuned.
     #[arg(long)]
     allow_rounding: bool,
     /// Forget what earlier calls measured for this number of users.
@@ -897,6 +897,7 @@ impl Run<'_> {
 /// made now, and the weights have to be loaded with it.
 fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, String> {
     let mut backend = line.clone();
+    backend.half_buffers = true;
     backend.resolve_profile()?;
     let users = args.users;
     let screen = match backend.head_screen {
@@ -1099,6 +1100,7 @@ pub fn rehearse(model: &Path, users: u32) -> Result<String, String> {
     base.resolve_profile()?;
     base.head_screen = None;
     base.all_rounds = true;
+    base.half_buffers = true;
     base.hold = Some(model::proof_places(users) as u32 + 2);
     base.screen = Some(Arc::new(moe_vk::head::screen::ScreenData::blank(
         crate::prepare::vocab(model)?,
@@ -1295,7 +1297,7 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 15);
+        assert_eq!(names(1, false).len(), 17);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
         assert_eq!(names(8, false).len(), 5);

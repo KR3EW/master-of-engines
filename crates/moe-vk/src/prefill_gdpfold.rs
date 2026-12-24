@@ -249,6 +249,7 @@ pub fn pieces(
     at: &ConvStages,
     params: u32,
     cost: &PfCost,
+    half: bool,
 ) -> Result<Vec<crate::prefill::ops::Piece>> {
     use crate::prefill::ops::{Cut, Live, Piece, pipeline, work};
     let edge = plan.edge(&shape);
@@ -258,9 +259,19 @@ pub fn pieces(
     let pc = constants(at, params);
     let buffers = [at.pool, at.work, at.work, at.params, at.params];
     let blocks = edge.plan.blocks(at.rows);
-    let copy = pipeline(gpu, kernels, &crate::prefill::kern::PfKey::ConvPar(edge))?;
+    use crate::prefill::half;
+    let copy = if half {
+        half::pipeline(gpu, kernels, format_args!("{edge:?}"), || {
+            half::edge((edge.id(), edge.glsl()?))
+        })?
+    } else {
+        pipeline(gpu, kernels, &crate::prefill::kern::PfKey::ConvPar(edge))?
+    };
     let id = plan.id(&shape);
     let main = match gpu.known_pipeline(&id) {
+        _ if half => half::pipeline(gpu, kernels, format_args!("{plan:?}"), || {
+            half::fold(source(&shape, plan)?, &shape, plan.batch)
+        })?,
         Some(p) => p,
         None => {
             let spirv = kernels.compiler.spirv(&source(&shape, plan)?.1)?;
@@ -268,7 +279,12 @@ pub fn pieces(
         }
     };
     let ch = f64::from(shape.channels());
-    let wide = f64::from(shape.proj_rows()) * f64::from(plan.block);
+    let words = if half {
+        half::gdp_words(&shape)
+    } else {
+        shape.proj_rows()
+    };
+    let wide = f64::from(words) * f64::from(plan.block);
     let stage = |name: &str, pipe, x, bytes| Piece {
         cut: Cut::Units,
         ..Piece::plain(

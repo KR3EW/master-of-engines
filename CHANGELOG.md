@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `prefill.half_gdp` and `prefill.half_streams` keep what one kernel of the prompt path leaves for the next in FP16 instead
+  of FP32, so half the bytes move. Both are off by default. They round once more; on the processor, over 7,496 positions, the
+  divergence from the exact weights did not grow. The kernels gave the expected words when they ran on a processor, with
+  values of the real model. `moe tune` measures them and switches them on only with `--allow-rounding`. No speed is
+  measured. The kernel cache of 0.2.1-rc.1 does not fit; the list has 1382 modules.
+
 ## 0.2.1-rc.1
 
 A preview for people who want to measure. **Nothing in this section has run on the device yet, so it says nothing about

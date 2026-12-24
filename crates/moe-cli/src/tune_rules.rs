@@ -188,6 +188,24 @@ pub const SWITCHES: &[Switch] = &[
         Prefill("even_rows"),
         &[Percent(READ_LONG, 1.0)],
     ),
+    Switch {
+        rounds: true,
+        ..switch(
+            "half_gdp",
+            Prompts,
+            Prefill("half_gdp"),
+            &[Percent(READ_LONG, 1.0)],
+        )
+    },
+    Switch {
+        rounds: true,
+        ..switch(
+            "half_streams",
+            Prompts,
+            Prefill("half_streams"),
+            &[Percent(READ_LONG, 1.0)],
+        )
+    },
     switch(
         "attn_uniform",
         Writing,
@@ -600,7 +618,7 @@ mod tests {
         assert!(matches!(judge(s, &b, &[&b], true), Verdict::Faster(_)));
         b.second.answers.insert("a".into(), "y".into());
         assert_eq!(judge(s, &b, &[&b], true), Verdict::OtherTokens);
-        assert_eq!(SWITCHES.iter().filter(|s| s.rounds).count(), 1);
+        assert_eq!(SWITCHES.iter().filter(|s| s.rounds).count(), 3);
     }
 
     #[test]

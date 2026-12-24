@@ -271,6 +271,10 @@ pub struct BackendArgs {
     /// All rounds of the warm-up also where nothing computes (`moe kernels --rounds`).
     #[arg(skip)]
     pub all_rounds: bool,
+    /// Open the device with what the switches of `half_gdp` and `half_streams` need, so that they
+    /// can be set later (`moe tune`).
+    #[arg(skip)]
+    pub half_buffers: bool,
     /// Open the server once conversations of up to this many tokens are proven, and prove
     /// longer ones when it is idle or as soon as one is asked for (`moe serve --open-at`).
     #[arg(skip)]
@@ -810,6 +814,7 @@ pub fn load_vulkan(
         return Err("device profile requires the configured context and active audit".into());
     }
     let mut opts = vulkan_options(args, context)?;
+    opts.device.half_buffers |= args.half_buffers;
     let mut plan = vulkan_plan(dir, &mut opts, args.hold)?;
     let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {

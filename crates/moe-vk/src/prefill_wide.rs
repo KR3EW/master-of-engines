@@ -314,10 +314,12 @@ pub fn from_source(
 }
 
 /// The part of a finished product of [`apply`] for the rows `[first, end)` of its chunk.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stretch(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
     spec: (Form, WeightFormat, u32),
+    epilogue: &PfEpilogue,
     live: bool,
     whole: &Piece,
     (first, end): (u32, u32),
@@ -332,10 +334,9 @@ pub(crate) fn stretch(
         return Err(Error::Plan(format!("{}: rows {first} to {end}", w.label)));
     }
     let live = live && !mostly_live(form, end - first);
-    let epilogue = PfEpilogue::Store;
-    let parts = format_args!("wide from {form:?} {format:?} {cols} {live}");
+    let parts = format_args!("wide from {form:?} {format:?} {cols} {epilogue:?} {live}");
     w.pipeline = made(gpu, kernels, parts, v.subgroup, || {
-        from_source(form, format, cols, &epilogue, live)
+        from_source(form, format, cols, epilogue, live)
     })?;
     let tiles = (end - first).div_ceil(v.tn());
     w.seconds_per_unit *= f64::from(tiles) / f64::from(w.x_groups.max(1));
