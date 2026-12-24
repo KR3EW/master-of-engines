@@ -279,6 +279,17 @@ pub trait DraftPicker {
     }
 }
 
+/// What one conversation asks of [`Backend::mtp_draft_group`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftAsk {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The token at its committed length.
+    pub first_token: TokenId,
+    /// Draft steps.
+    pub steps: usize,
+}
+
 /// The result of [`Backend::mtp_draft_with`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PickedDraft {
@@ -459,6 +470,29 @@ pub trait Backend {
     /// the draft. Only a hint: any other pass is answered as ever.
     fn expect_pair(&mut self, next: bool) {
         let _ = next;
+    }
+
+    /// How many conversations [`Backend::mtp_draft_group`] computes together; 1 (the default):
+    /// it has no way of its own, and callers ask for one draft after the other.
+    fn drafts_together(&self) -> usize {
+        1
+    }
+
+    /// The drafts of several conversations in one call, one per ask and in their order. None
+    /// sees another: each is a draft of its own conversation from its own list, and what is
+    /// written stays the same, because every draft is verified. A backend that computes the rows
+    /// of a step together overrides this; the default drafts for one after the other.
+    ///
+    /// # Errors
+    /// As [`Backend::mtp_draft_with`]. A failed call leaves all conversations as they were.
+    fn mtp_draft_group(
+        &mut self,
+        asks: &[DraftAsk],
+        picker: &mut dyn DraftPicker,
+    ) -> Result<Vec<PickedDraft>, Self::Error> {
+        asks.iter()
+            .map(|a| self.mtp_draft_with(a.conversation, a.first_token, a.steps, picker))
+            .collect()
     }
 
     /// Seconds of the last draft that went into the pass behind it ([`Backend::expect_pair`]).

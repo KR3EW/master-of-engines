@@ -209,6 +209,9 @@ pub struct EngineStats {
     pub mtp_steps: u64,
     /// MTP draft calls that failed (the generation continues without the draft).
     pub mtp_errors: u64,
+    /// Calls that drafted for several conversations at once
+    /// ([`moe_core::Backend::mtp_draft_group`]).
+    pub mtp_groups: u64,
     /// MTP draft tokens are drawn with the sampler of the conversation (coupled to the
     /// verification) rather than greedily.
     pub mtp_coupled: bool,
@@ -365,6 +368,7 @@ impl EngineStats {
             "last_seed": self.last_seed,
             "draft_sources": sources,
         });
+        value["mtp_groups"] = json!(self.mtp_groups);
         value["ready_up_to_tokens"] = json!(self.ready_up_to_tokens);
         value["passes_by_rows"] = Value::Array(passes_by_rows);
         value["draft_shortlist"]["switched_off"] = json!(self.shortlists_off);

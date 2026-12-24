@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use moe_core::backend::{
-    DraftPick, DraftPicker, MtpDraft, PickSpec, PickedDraft, PickedPass, pick_from_logits,
+    DraftAsk, DraftPick, DraftPicker, MtpDraft, PickSpec, PickedDraft, PickedPass, pick_from_logits,
 };
 use moe_core::desc::SublayerKind;
 use moe_core::row::{validate_commit, validate_rows};
@@ -15,7 +15,7 @@ use moe_core::{
 
 use crate::error::{Error, Result};
 use crate::forward::{
-    ActivationStats, RowState, RowStats, RowsView, Sink, Trace, forward_row, mtp_step,
+    ActivationStats, AttnRow, RowState, RowStats, RowsView, Sink, Trace, forward_row, mtp_step,
 };
 use crate::model::RefModel;
 
@@ -41,6 +41,7 @@ pub struct RefBackend {
     max_pending_bytes: u64,
     /// The picture computed last, until it is taken.
     encoded: Option<Vec<f32>>,
+    drafts_together: usize,
 }
 
 /// Default of [`RefBackend::set_max_pending_bytes`]: 4 GiB.
@@ -58,6 +59,7 @@ impl RefBackend {
             row_stats: None,
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             encoded: None,
+            drafts_together: 1,
         }
     }
 
@@ -381,6 +383,103 @@ impl RefBackend {
         }
         Ok(draft)
     }
+
+    /// Lets callers ask for the drafts of up to `n` conversations at once
+    /// ([`Backend::drafts_together`]); 1, as after [`RefBackend::new`]: one after the other.
+    pub fn set_drafts_together(&mut self, n: usize) {
+        self.drafts_together = n.max(1);
+    }
+
+    /// The draft loop for several conversations: every step computes the rows of all, then draws
+    /// for all. Each row reads the keys of its own conversation only.
+    fn draft_group(
+        &mut self,
+        asks: &[DraftAsk],
+        picker: &mut dyn DraftPicker,
+    ) -> Result<Vec<PickedDraft>> {
+        struct Lane {
+            ask: DraftAsk,
+            token: TokenId,
+            hidden: Vec<f32>,
+            rows: Vec<AttnRow>,
+            draft: PickedDraft,
+            ended: bool,
+        }
+        let RefBackend {
+            model,
+            conversations,
+            stats,
+            ..
+        } = self;
+        let mut lanes: Vec<Lane> = Vec::with_capacity(asks.len());
+        for &ask in asks {
+            if lanes.iter().any(|l| l.ask.conversation == ask.conversation) {
+                return Err(Error::Mtp("a group has one draft per conversation".into()));
+            }
+            let state = conversations
+                .get(&ask.conversation)
+                .ok_or(Error::UnknownConversation(ask.conversation))?;
+            if state.mtp.is_none() || state.is_empty() || !mtp_context_complete(state) {
+                return Err(Error::Mtp(
+                    "a draft needs a conversation computed with MTP context from its start".into(),
+                ));
+            }
+            lanes.push(Lane {
+                ask,
+                token: ask.first_token,
+                hidden: state.last_hidden.clone(),
+                rows: Vec::with_capacity(ask.steps),
+                draft: PickedDraft::default(),
+                ended: ask.steps == 0,
+            });
+        }
+        let mut sink = Sink {
+            trace: None,
+            stats,
+            row: None,
+        };
+        while lanes.iter().any(|l| !l.ended) {
+            // One step: a row for every conversation still drafting, ...
+            let mut step = Vec::with_capacity(lanes.len());
+            for (i, lane) in lanes.iter().enumerate().filter(|(_, l)| !l.ended) {
+                let state = &conversations[&lane.ask.conversation];
+                let committed = state
+                    .mtp
+                    .as_ref()
+                    .ok_or_else(|| Error::Mtp("the model has no MTP block".into()))?;
+                let view = RowsView {
+                    committed,
+                    pending: lane.rows.iter().collect(),
+                };
+                let (h, row) = mtp_step(model, lane.token, &lane.hidden, &view, &mut sink, false)?;
+                step.push((i, state.len(), h, row));
+            }
+            // ... then the draws.
+            for (i, len, h, row) in step {
+                let lane = &mut lanes[i];
+                let position = len + 1 + lane.draft.tokens.len() as u64;
+                let logits = model.logits(&h);
+                let Some(pick) = picker.pick(lane.ask.conversation, position, &logits) else {
+                    lane.ended = true;
+                    continue;
+                };
+                if pick.token as usize >= model.desc().vocab {
+                    return Err(Error::Mtp(format!(
+                        "the draft picker chose token {} outside the vocabulary",
+                        pick.token
+                    )));
+                }
+                lane.token = pick.token;
+                lane.draft.hidden.extend_from_slice(&h);
+                lane.draft.tokens.push(pick.token);
+                lane.draft.probabilities.push(pick.probability);
+                lane.rows.push(row);
+                lane.hidden = h;
+                lane.ended = lane.draft.tokens.len() == lane.ask.steps;
+            }
+        }
+        Ok(lanes.into_iter().map(|l| l.draft).collect())
+    }
 }
 
 /// MTP context rows exist for every committed position but the first.
@@ -574,6 +673,18 @@ impl Backend for RefBackend {
             hidden: draft.hidden,
             tokens: draft.tokens,
         })
+    }
+
+    fn drafts_together(&self) -> usize {
+        self.drafts_together
+    }
+
+    fn mtp_draft_group(
+        &mut self,
+        asks: &[DraftAsk],
+        picker: &mut dyn DraftPicker,
+    ) -> Result<Vec<PickedDraft>> {
+        self.draft_group(asks, picker)
     }
 
     fn mtp_draft_with(

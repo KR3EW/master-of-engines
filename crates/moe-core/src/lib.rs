@@ -30,8 +30,8 @@ pub mod state;
 pub mod weights;
 
 pub use backend::{
-    Backend, DraftPick, DraftPicker, HeadMethod, MtpDraft, PassOptions, PassOutput, PickSpec,
-    PickedDraft, PickedPass, RowPick, RowRequest, StateSize, pick_from_logits,
+    Backend, DraftAsk, DraftPick, DraftPicker, HeadMethod, MtpDraft, PassOptions, PassOutput,
+    PickSpec, PickedDraft, PickedPass, RowPick, RowRequest, StateSize, pick_from_logits,
 };
 pub use desc::{ModelDesc, Sublayer, SublayerKind};
 pub use error::{Error, Result};

@@ -1,6 +1,7 @@
 //! The engine on the toy backend: no model file needed.
 
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use moe_engine::toy::ToyBackend;
@@ -1776,6 +1777,72 @@ fn users_share_passes_and_keep_their_tokens() {
         assert_eq!((stats.completed, stats.cancelled), (n as u64, 1));
         let most = stats.passes_by_rows.iter().map(|b| b.rows).max().unwrap();
         assert!(most <= 8, "{:?}", stats.passes_by_rows);
+    }
+}
+
+/// Drafts asked for together. While such a call is under way one user leaves and another one
+/// comes: nobody else gets another token than alone.
+#[test]
+fn users_come_and_go_in_the_middle_of_a_draft_for_several() {
+    let sampler = |i: usize| samplers()[i % 4].clone();
+    let users: Vec<Request> = (0..5)
+        .map(|i| request(&prompt(60 + i, 20 + i as usize), 90, sampler(i as usize), 5))
+        .collect();
+    let alone: Vec<Vec<u32>> = users
+        .iter()
+        .map(|r| run(&engine(Policy::Off), r.clone()).0)
+        .collect();
+    for (n, together, rule, depth) in [
+        (2usize, 2usize, PassRule::Count, 1),
+        (2, 4, PassRule::Count, 2),
+        (3, 4, PassRule::Limits, 1),
+        (4, 4, PassRule::Limits, 1),
+        (4, 3, PassRule::Limits, 1),
+        (4, 2, PassRule::Limits, 1),
+    ] {
+        for group in [0, 7] {
+            let barriers = Arc::new([Barrier::new(2), Barrier::new(2)]);
+            let backend = ToyBackend::new(VOCAB, 3)
+                .with_mtp_error(1.0)
+                .with_drafts_together(together)
+                .halting_in_group(group, Arc::clone(&barriers));
+            let counters = backend.counters();
+            let settings = EngineConfig {
+                draft: Policy::FixedDepth(depth),
+                lookup: false,
+                max_active: 8,
+                max_draft_rows: Some(8),
+                conversations_per_pass: 4,
+                draft_conversations: 4,
+                pass_rule: rule,
+                context_length: u32::MAX,
+                ..EngineConfig::default()
+            };
+            let shared = Engine::start(backend, settings).unwrap();
+            let endless = request(&prompt(99, 30), u32::MAX, SamplerParams::greedy(), 1);
+            let gone = shared.generate(endless).unwrap();
+            let running: Vec<_> = users[..n - 1]
+                .iter()
+                .map(|r| shared.generate(r.clone()).unwrap())
+                .collect();
+            barriers[0].wait();
+            // Here the first draft of a group is computed and the others are not.
+            drop(gone);
+            let late = shared.generate(users[n - 1].clone()).unwrap();
+            barriers[1].wait();
+            for (i, generation) in running.into_iter().chain([late]).enumerate() {
+                let tokens = generation.collect().unwrap().0;
+                assert_eq!(
+                    tokens, alone[i],
+                    "{n} users, {together}, {rule:?}, user {i}"
+                );
+            }
+            let stats = shared.stats();
+            assert_eq!((stats.completed, stats.cancelled), (n as u64, 1));
+            assert_eq!(stats.mtp_errors, 0);
+            let calls = counters.draft_groups.load(Ordering::Relaxed);
+            assert!(calls > group && stats.mtp_groups == calls, "{calls} calls");
+        }
     }
 }
 
