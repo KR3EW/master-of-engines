@@ -279,6 +279,7 @@ impl Trunk {
                     });
                     stages.extend(s);
                 }
+                counts.check(&stages, opts.stage, &[])?;
                 let program = Program::build(gpu, &stages, cost.seconds_per_dispatch)?;
                 // The label of every dispatch per submission, as planned.
                 submission_labels = program
