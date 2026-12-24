@@ -77,6 +77,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("mtp_context", &["rows"]),
     ("draft_order", &["chains"]),
     ("moe_up", &["first"]),
+    ("wave_load", &["codes", "codes-scale"]),
     ("mul_add", &["fma"]),
 ];
 
@@ -224,6 +225,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         add(name, &v, &CONTEXTS[3..4], &CHUNKS)?;
     }
     // Then the products of the write path.
+    const PRODUCTS: [(&str, &str); 3] = [
+        ("moe_up", "first"),
+        ("mul_add", "fma"),
+        ("mtp_context", "rows"),
+    ];
     for eight in [None, Some("quad4"), Some("quad8")] {
         for bits in 0..8 {
             let mut v = preset.clone();
@@ -231,19 +237,27 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             if let Some(name) = eight {
                 fast["eight_rows"] = name.into();
             }
-            for (i, (key, name)) in [
-                ("moe_up", "first"),
-                ("mul_add", "fma"),
-                ("mtp_context", "rows"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (i, (key, name)) in PRODUCTS.into_iter().enumerate() {
                 if bits >> i & 1 == 1 {
                     fast[key] = name.into();
                 }
             }
             let name = format!("write-cross-{}-{bits:03b}", eight.unwrap_or("std"));
+            add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+        }
+    }
+    // The wave tiles that load ahead, with everything above that shapes those of up to four rows.
+    for load in ["codes", "codes-scale"] {
+        for bits in 0..8 {
+            let mut v = preset.clone();
+            let fast = &mut v["write"]["fast"];
+            fast["wave_load"] = load.into();
+            for (i, (key, name)) in PRODUCTS.into_iter().enumerate() {
+                if bits >> i & 1 == 1 {
+                    fast[key] = name.into();
+                }
+            }
+            let name = format!("wave-load-{load}-{bits:03b}");
             add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
         }
     }

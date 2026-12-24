@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `write.fast.wave_load = codes` or `codes-scale`: the dense products of passes of two to four rows ask for the weights of
+  several matrix rows at once. The same words when run on a processor; not measured.
+
 ## 0.2.1-rc.1
 
 A preview for people who want to measure. **Nothing in this section has run on the device yet, so it says nothing about

@@ -333,7 +333,7 @@ jobs:
           MOE_VK_TEST_ABORT_S: "120"
           FORBID: "^SKIP[ :]"
           ALLOW_MISSING: MOE_NANO_SYNTH_DIR
-          ALLOW_SKIP: "^SKIP ((nano_shape_prefill_equals_the_write_path|nano_shape_g_slice_128_prefill_equals_the_write_path|a_chunk_of_2048_runs_in_a_few_dozen_submissions): no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)|slices_of_128_match_the_twin_in_the_real_widths: MOE_NANO_SYNTH_DIR is not set|(the_matrix_instruction_multiplies_known_numbers|the_matrix_kernels_match_the_reference_and_repeat): device capability missing: the matrix kernels need 16 x 16 x 16 products of FP16 with sums in f32|waves_of_fp8_match_the_twin: subgroups of at least 32 lanes \\(the device has 8\\))$"
+          ALLOW_SKIP: "^SKIP ((nano_shape_prefill_equals_the_write_path|nano_shape_g_slice_128_prefill_equals_the_write_path|a_chunk_of_2048_runs_in_a_few_dozen_submissions): no usable Vulkan device \\(device capability missing: buffer-256-mib: [^;]*\\)|slices_of_128_match_the_twin_in_the_real_widths: MOE_NANO_SYNTH_DIR is not set|(the_matrix_instruction_multiplies_known_numbers|the_matrix_kernels_match_the_reference_and_repeat): device capability missing: the matrix kernels need 16 x 16 x 16 products of FP16 with sums in f32|(waves_of_fp8|waves_that_load_ahead)_match_the_twin: subgroups of at least 32 lanes \\(the device has 8\\))$"
         run: |
           targets=()
           package=moe-vk

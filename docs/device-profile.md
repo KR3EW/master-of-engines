@@ -82,6 +82,10 @@ Three more switches with the same output either way; the preset has the second:
 - `write.fast.moe_up` = `first` lets the product of the routed experts' sum run beside the first
   product of the shared expert in passes of two and more rows; the second one then writes the
   layer. One step less in each of the 28 layers with experts. The bits are the same.
+- `write.fast.wave_load` = `codes` lets a wave ask for the weights of all its matrix rows at once instead
+  of waiting for each row, in the shared experts, the dense layers and the attention of passes of two to four
+  rows. `codes-scale` does the same with the scales. The bits are the same. Passes of one row have other kernels
+  and stay as they are.
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a

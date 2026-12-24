@@ -165,7 +165,7 @@ pub fn waves_of_fp8(gpu: &mut Gpu, kernels: &mut Kernels) -> Result<Option<Strin
     Ok(None)
 }
 
-/// One pass of `stage` rows through `model` with one kernel for all FP8 products.
+/// One pass of `stage` rows through `model` with one kernel for all products of FP8 and of 5 bits.
 pub fn wave_matches(
     gpu: &mut Gpu,
     kernels: &mut Kernels,
@@ -176,7 +176,7 @@ pub fn wave_matches(
     if let Some(lacks) = wave.requires().unmet(&gpu.caps().limits()) {
         return Err(Error::Missing(lacks.to_string()));
     }
-    let forms = [("fp8-e8m0/*".to_owned(), *wave)];
+    let forms = ["fp8-e8m0/*", "i5-e4m4/*"].map(|f| (f.to_owned(), *wave));
     let mut trunk = Trunk::build_tuned(
         gpu,
         kernels,

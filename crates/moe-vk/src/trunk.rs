@@ -94,6 +94,12 @@ pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &TrunkKey) -> Result<
         let spirv = kernels.compiler.spirv(&src.glsl)?;
         return gpu.pipeline(&src.id, &spirv);
     }
+    if let TrunkKey::Prod(p) = key
+        && let Some((id, glsl)) = loads_ahead(kernels, p, &key.id(), 64)?
+    {
+        let spirv = kernels.compiler.spirv(&glsl)?;
+        return gpu.pipeline(&id, &spirv);
+    }
     let glsl = key.glsl()?;
     let spirv = kernels.compiler.spirv(&glsl)?;
     // Products of a variant with subgroups of 32 lanes, where the device
@@ -110,6 +116,19 @@ pub fn pipeline(gpu: &mut Gpu, kernels: &mut Kernels, key: &TrunkKey) -> Result<
         return gpu.pipeline_with_subgroup_size(&key.id(), &spirv, 32);
     }
     gpu.pipeline(&key.id(), &spirv)
+}
+
+/// The kernel that takes the place of the wave tile `p` where a tuning chose `wave_load`.
+fn loads_ahead(
+    kernels: &Kernels,
+    p: &ProdKey,
+    id: &str,
+    lanes: u32,
+) -> Result<Option<(String, String)>> {
+    if kernels.plain_trunk {
+        return Ok(None);
+    }
+    crate::trunkgen::wave_tile::ahead(p, id, lanes, kernels.fast.wave_load)
 }
 
 /// Whether products of a pass of `rows` rows run by [`crate::trunkgen::quad_tile`]: where a
@@ -644,6 +663,8 @@ pub fn prod_stages_from(
         let pipeline = gpu.pipeline_with_subgroup_size(&id, &words, quad_tile::WAVE)?;
         (k, pipeline)
     } else if let Some((compact, id, glsl)) = special {
+        // Of the two special forms only the narrow one has wave tiles.
+        let (id, glsl) = loads_ahead(kernels, &compact, &id, 32)?.unwrap_or((id, glsl));
         let words = kernels.compiler.spirv(&glsl)?;
         (compact, gpu.pipeline(&id, &words)?)
     } else {

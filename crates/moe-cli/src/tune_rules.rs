@@ -171,6 +171,12 @@ pub const SWITCHES: &[Switch] = &[
         &[Percent(WRITE, 1.0)],
     ),
     switch(
+        "wave_load",
+        Writing,
+        Write("wave_load", "codes"),
+        &[Percent(WRITE, 1.0)],
+    ),
+    switch(
         "moe_beside",
         Prompts,
         Prefill("moe_beside"),

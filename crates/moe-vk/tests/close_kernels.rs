@@ -45,6 +45,36 @@ fn waves_of_fp8_match_the_twin() {
     assert_eq!(wrong, None);
 }
 
+/// `wave_load`: the waves that ask for the codes of all their matrix rows at once.
+#[test]
+fn waves_that_load_ahead_match_the_twin() {
+    use moe_vk::trunkgen::wave_tile::Load;
+    let Some((mut gpu, mut kernels)) = common::gpu("waves_that_load_ahead_match_the_twin") else {
+        return;
+    };
+    let needs = DenseVariant::waves()[0].1.requires();
+    if let Some(lacks) = needs.unmet(&gpu.caps().limits()) {
+        eprintln!("SKIP waves_that_load_ahead_match_the_twin: {lacks}");
+        return;
+    }
+    let model = synthetic_model(&SynthTrunk {
+        pattern: "-".into(),
+        ffn_format: WeightFormat::int_e4m4(5),
+        ..SynthTrunk::small()
+    })
+    .unwrap();
+    for load in Load::NAMES {
+        kernels.fast.wave_load = Load::from_name(load);
+        for wave in DenseVariant::waves() {
+            for stage in [2u32, 3, 4] {
+                let wrong =
+                    moe_vk::selfcheck::wave_matches(&mut gpu, &mut kernels, &model, &wave, stage);
+                assert_eq!(wrong.unwrap(), None, "{load}");
+            }
+        }
+    }
+}
+
 fn same(what: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len(), "{what}");
     let bad = (0..got.len()).find(|&i| !same_bits(got[i], want[i]));
