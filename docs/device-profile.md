@@ -516,3 +516,24 @@ also applies during loading. Use `--submission-trace FILE` to record each submis
 Its `path` field separates `prompt` from `write` submissions.
 Without it the guard, fences, limits and admission counters still run. `SIGTERM` drains and
 stops the server. Keep the memory plan and trace if admission fails.
+
+## Not covered by the CI
+
+The CI runs the kernels on lavapipe, a Vulkan driver in software. It has 8 lanes per subgroup instead of the 32 of the
+Radeon 8060S, and no matrix instruction for products of 16 x 16 x 16 in FP16 with sums in f32. **A green CI therefore says
+nothing about these kernels on a Vulkan driver:**
+
+| Kernels | Used by | What the CI checks instead | On the device |
+|---|---|---|---|
+| Matrix kernels that read prompts | every prompt with the profile | `tests/live_rows.rs`: with plain loops in place of the instruction. Translation and list of modules | No test of their own. Those of 0.2.0 run there in every start; the forms behind switches that came later never did |
+| Matrix path of the picture encoder | `--vision` | the path without the instruction, and both on the processor | `the_matrix_instruction_multiplies_known_numbers` and `the_matrix_kernels_match_the_reference_and_repeat` in `tests/vision.rs`; not run yet |
+| Products of FP8 by whole waves | `--accuracy close` with two and more rows | the same products on the processor | `waves_of_fp8_match_the_twin` in `tests/close_kernels.rs`; not run yet |
+
+The three tests named here skip themselves on lavapipe. The CI allows that for exactly these three and these reasons
+(`ALLOW_SKIP` in `.github/workflows/ci.yml`); any other skipped test fails it. On a device with 32 lanes, `glslc` and the
+matrix instruction they run, and a line that starts with `SKIP` means that they did not:
+
+```sh
+cargo test -p moe-vk --test vision the_matrix_ -- --show-output
+cargo test -p moe-vk --test close_kernels waves_of_fp8_match_the_twin -- --show-output
+```
