@@ -232,12 +232,9 @@ jobs:
   # new one lands in a part by its name. The parts are cut so that none comes near the
   # time limit of the job on a slow runner.
   vulkan:
-    name: vulkan on lavapipe (${{ matrix.part }}${{ matrix.part == 'pictures' && ', not blocking' || '' }})
+    name: vulkan on lavapipe (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # For now: the kernels for pictures give wrong values on lavapipe. The part shows it, and
-    # `ci` does not wait for it. Remove this line and the words in the name with the repair.
-    continue-on-error: ${{ matrix.part == 'pictures' }}
     strategy:
       fail-fast: false
       matrix:
@@ -351,7 +348,6 @@ jobs:
 
   # One stable name for branch rules: green only if every blocking job succeeded. The
   # job `nano-headers` is deliberately not listed.
-  # The part `pictures` of `vulkan` does not count either until its kernels are repaired.
   ci:
     name: ci
     if: ${{ always() }}

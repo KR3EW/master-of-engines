@@ -42,7 +42,8 @@ by default unless it stands under "Without a switch". The kernel cache of 0.2.0 
 - `prefill.expert_lean`, `prefill.dense_blocks` and `write.fast.attn_fetch`: kernels with fewer instructions, fewer trips
   through workgroup memory and fewer waits. The same words when run on a processor. `expert_lean` needs a driver that
   keeps subnormal FP16 numbers and is refused elsewhere.
-- `--vision` is in the program but does not work yet: its kernels give wrong values on the software driver.
+- `--vision` reads pictures. Its kernels give the values of the reference when they run on a processor; on a Vulkan driver
+  the repaired kernels have not run yet, and on the device never. They are not in the kernel cache of the device profile.
 
 ### Changed
 

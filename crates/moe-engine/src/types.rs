@@ -207,6 +207,9 @@ pub struct EngineConfig {
     pub max_picture_bytes: u64,
     /// Take prompts with pictures, if the backend has an image encoder. Off by default.
     pub pictures: bool,
+    /// Longest side a picture is read with, in pixels, if that is less than the encoder takes.
+    /// Time and tokens grow with the area, the time of large pictures faster still.
+    pub picture_side: Option<u32>,
     /// Sampler settings to recommend for the model; the HTTP server uses them for fields a
     /// request leaves out. `None`: take the vendor's recommendation from the model description
     /// of the backend ([`moe_core::ModelFamily::recommended_sampling`]).
@@ -264,6 +267,7 @@ impl Default for EngineConfig {
             max_parked_bytes: 0,
             max_picture_bytes: 512 << 20,
             pictures: false,
+            picture_side: None,
             recommended_sampling: None,
         }
     }

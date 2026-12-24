@@ -170,8 +170,8 @@ pub struct BackendArgs {
     pub gpu_timestamps: Option<PathBuf>,
     /// Read pictures in user and tool messages. Loads the image encoder of the checkpoint beside
     /// the text model, which takes about 4 GB more; without this option it takes nothing.
-    /// `exact` computes the encoder as close to 32-bit numbers as the device can, `fast` splits
-    /// only the numbers of the first ten layers, in about two thirds of the time.
+    /// `exact` stays within about 0.03 % of 32-bit arithmetic, `fast` within about 0.3 % in
+    /// less than two thirds of the time.
     #[arg(long, value_name = "FORM", num_args = 0..=1, default_missing_value = VISION_DEFAULT,
           value_parser = ["exact", "fast"])]
     pub vision: Option<String>,
@@ -390,15 +390,12 @@ const VISION_DEFAULT: &str = "exact";
 
 /// The image encoder of a `--vision` form.
 fn vision_options(form: &str) -> moe_vk::vision::VisionOptions {
-    let careful = moe_vk::vision::VisionOptions::default();
-    if form == "fast" {
-        return moe_vk::vision::VisionOptions {
-            extra: moe_vk::vision::early_layers(10),
-            attention: moe_vk::vision::kern::Operands::Scores,
-            ..careful
-        };
-    }
-    careful
+    use moe_vk::vision::{Form, planned};
+    planned(if form == "fast" {
+        Form::Fast
+    } else {
+        Form::Exact
+    })
 }
 
 /// Conversations open at once with `--grow-context`; what they take decides, not their number.

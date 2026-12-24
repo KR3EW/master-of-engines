@@ -344,12 +344,13 @@ the encoder from the checkpoint of the model, which takes about 4 GB more.
 
 - **As a data URL only.** The server never fetches an address from a request: it could be made to
   reach into the network it stands in.
-- PNG, JPEG and WebP without animation, up to 20 MiB and 40 million pixels per file. The first
+- PNG, JPEG and WebP without animation, up to 40 MiB and 50 million pixels per file. The first
   bytes decide what a file is, not the type in the URL. All pictures of a request together may take
   512 MiB after scaling, about 50 of 1024 x 768. With `--vision` the limit of the request body is
-  64 MiB unless `MOE_MAX_BODY_BYTES` is set.
+  128 MiB unless `MOE_MAX_BODY_BYTES` is set.
 - In `user` and `tool` messages. `detail` is accepted and ignored: a picture is always read in full,
-  scaled down only if a side is longer than 1540 pixels.
+  scaled down only if a side is longer than 1540 pixels. `--vision-side 1024` lowers that limit for
+  all pictures: less time and fewer tokens, at the price of small print.
 - A picture takes one token per 28 x 28 pixels, one more per row: 1064 tokens for 1024 x 768.
 - **Photos are turned upright** by the orientation mark phones write (Exif). The vendor's
   preprocessing ignores that mark and shows the model such a photo lying on its side. Files without
@@ -362,8 +363,9 @@ the encoder from the checkpoint of the model, which takes about 4 GB more.
 - Pictures are compared by the SHA-256 of their pixels and size. Two users whose prompts differ
   only in the picture never share anything from the picture on.
 - A conversation with a picture is never written to disk (`--disk-dir`).
-- `--vision exact` computes the encoder as close to 32-bit arithmetic as the device can,
-  `--vision fast` splits numbers only in the first ten layers. `--vision` alone means `exact`.
+- `--vision exact` keeps the result of the encoder within about 0.03 % of 32-bit arithmetic,
+  `--vision fast` within about 0.3 % in less than two thirds of the time. `--vision` alone means
+  `exact`.
 
 ## Answers
 

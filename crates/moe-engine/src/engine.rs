@@ -142,7 +142,14 @@ impl Engine {
     {
         let vocab = backend.desc().vocab;
         let picture_shape = match backend.pictures() {
-            Some(encoder) if config.pictures => Some(encoder.shape()),
+            Some(encoder) if config.pictures => {
+                let shape = encoder.shape();
+                let side = config.picture_side.unwrap_or(shape.max_side);
+                Some(PictureShape {
+                    max_side: side.clamp(shape.patch * shape.merge, shape.max_side),
+                    ..shape
+                })
+            }
             _ => None,
         };
         let prefill_chunk = worker::effective_prefill_chunk(&config, &backend);

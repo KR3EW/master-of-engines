@@ -966,6 +966,12 @@ impl VkBackend {
         if let Some(keys) = replay {
             kernels.compiler.pin_replay(keys)?;
         }
+        let mut opts = opts;
+        if opts.vision.as_ref().is_some_and(|v| v.matrix) {
+            // What the kernels of the image encoder need of the device.
+            opts.device.cooperative = true;
+            opts.device.half_buffers = true;
+        }
         let mut gpu = Gpu::new(opts.device.clone())?;
         if replay.is_some() {
             let c = gpu.caps();
@@ -1024,7 +1030,6 @@ impl VkBackend {
         let mut model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
         // Before the first use of a kernel, so that nothing else runs beside its proof.
         model.report.kernels_ahead = gpu.finish_ahead(true);
-        let mut opts = opts;
         let mut vision = None;
         if let Some(how) = &opts.vision {
             let checkpoint = moe_format::MistralCheckpoint::open(dir)

@@ -69,6 +69,8 @@ pub const GROWN: [u32; 4] = [131_072, 262_144, 524_288, 1_048_576];
 
 /// Name of the settings that [`settings`] lists for `--head-screen`.
 pub const SCREENED: &str = "head-screen";
+/// Beginning of the names of the settings with the image encoder; its form follows.
+pub const SEEING: &str = "vision-";
 
 /// Beginning of the names of the settings that [`settings`] lists for `--accuracy close`.
 pub const CLOSE: &str = "close";
@@ -171,6 +173,16 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     }
     // `--head-screen`: other kernels of the head, which depend on nothing else here.
     add(SCREENED.into(), &preset, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // `--vision`: the encoder in both forms, and the two kernels of the text model that read
+    // embeddings.
+    for form in ["exact", "fast"] {
+        add(
+            format!("{SEEING}{form}"),
+            &preset,
+            &CONTEXTS[3..4],
+            &CHUNKS[..1],
+        )?;
+    }
     // The three switches on top of the packed operands: alone and together. The attention kernels
     // of `attn_merged` depend on the context.
     for (wide, merged, fold, contexts) in [

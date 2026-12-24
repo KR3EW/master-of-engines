@@ -1,45 +1,67 @@
 
 layout(std430, set = 0, binding = 4) buffer B4 { uint u[]; } OUT;
 // p1 base of q, p2 stride, p3 base of k, p4 base of v, p5 base of the output: queries, keys,
-// values, each by head, then patch; p11 patches
+// values, each by head, then patch; p11 patches; p12 and p13 the order of the dimensions of
+// every head, for queries and keys and for values
+float dimension(uint base, uint n, uint d) {
+    vec2 pair = turned(base, n, d / 2u);
+    return (d & 1u) == 0u ? pair.x : pair.y;
+}
+#if HALVES == 1
+uint high_pair(float a, float b) { return pair_bits(a, b); }
+uint low_pair(float a, float b) { return low_bits(a) | (low_bits(b) << 16u); }
+#define EACH 2u
+#else
+#define EACH 1u
+#endif
 void main() {
     uint n = FIRST + gl_WorkGroupID.y;
     if (n >= LIVE) return;
     uint all = pc.p[11];
-    for (uint t = gl_LocalInvocationID.x; t < uint(HEADS) * uint(DH) / 2u; t += uint(LS)) {
-        uint h = t / (uint(DH) / 2u);
-        uint u = t % (uint(DH) / 2u);
-        uint at = n * pc.p[2] + h * uint(DH);
-        vec2 q = turned(pc.p[1] + at, n, u);
-        vec2 k = turned(pc.p[3] + at, n, u);
-        vec2 v = vec2(X.f[pc.p[4] + at + 2u * u], X.f[pc.p[4] + at + 2u * u + 1u]);
-        uint slot = h * all + n;
-        uint oq = pc.p[5] + slot * uint(WQK);
-        uint ok = pc.p[5] + (uint(HEADS) * all + slot) * uint(WQK);
-        uint ov = pc.p[5] + 2u * uint(HEADS) * all * uint(WQK) + slot * uint(WV);
-#if HALVES == 0
-        for (uint i = 0u; i < 2u; i++) {
-            OUT.u[oq + 2u * u + i] = floatBitsToUint(q[i]);
-            OUT.u[ok + 2u * u + i] = floatBitsToUint(k[i]);
-            OUT.u[ov + 2u * u + i] = floatBitsToUint(v[i]);
+    const uint MAIN = uint(DH) / EACH;
+    for (uint t = gl_LocalInvocationID.x; t < uint(HEADS) * uint(WQK); t += uint(LS)) {
+        uint h = t / uint(WQK);
+        uint w = t % uint(WQK);
+        // Scores: [high, low, high] times [high, high, low]; the second and third part hold the
+        // first SCORES dimensions of the order.
+        uint part = 0u;
+        uint e = w;
+#if SCORES > 0
+        if (w >= MAIN) {
+            part = 1u + (w - MAIN) / (uint(SCORES) / 2u);
+            e = (w - MAIN) % (uint(SCORES) / 2u);
         }
+#endif
+        uint at = n * pc.p[2] + h * uint(DH);
+        uint order = pc.p[12] + h * uint(DH) + EACH * e;
+        uint slot = h * all + n;
+        uint oq = pc.p[5] + slot * uint(WQK) + w;
+        uint ok = pc.p[5] + (uint(HEADS) * all + slot) * uint(WQK) + w;
+        float qa = dimension(pc.p[1] + at, n, P.u[order]);
+        float ka = dimension(pc.p[3] + at, n, P.u[order]);
+#if HALVES == 0
+        OUT.u[oq] = floatBitsToUint(qa);
+        OUT.u[ok] = floatBitsToUint(ka);
 #else
-        uint qh = pair_bits(q.x, q.y);
-        uint kh = pair_bits(k.x, k.y);
-        OUT.u[oq + u] = qh;
-        OUT.u[ok + u] = kh;
-        OUT.u[ov + u] = pair_bits(v.x, v.y);
-#if PARTS == 3
-        // Scores: [high low high] times [high high low]. Values: high, then low.
-        uint w = uint(DH) / 2u;
-        OUT.u[oq + w + u] = low_bits(q.x) | (low_bits(q.y) << 16u);
-        OUT.u[ok + w + u] = kh;
-        OUT.u[oq + 2u * w + u] = qh;
-        OUT.u[ok + 2u * w + u] = low_bits(k.x) | (low_bits(k.y) << 16u);
+        float qb = dimension(pc.p[1] + at, n, P.u[order + 1u]);
+        float kb = dimension(pc.p[3] + at, n, P.u[order + 1u]);
+        OUT.u[oq] = part == 1u ? low_pair(qa, qb) : high_pair(qa, qb);
+        OUT.u[ok] = part == 2u ? low_pair(ka, kb) : high_pair(ka, kb);
 #endif
-#if SPLIT == 1
-        OUT.u[ov + uint(DH) / 2u + u] = low_bits(v.x) | (low_bits(v.y) << 16u);
-#endif
+    }
+    for (uint t = gl_LocalInvocationID.x; t < uint(HEADS) * uint(WV); t += uint(LS)) {
+        uint h = t / uint(WV);
+        uint w = t % uint(WV);
+        uint e = w % MAIN;
+        uint at = pc.p[4] + n * pc.p[2] + h * uint(DH);
+        uint order = pc.p[13] + h * uint(DH) + EACH * e;
+        uint ov = pc.p[5] + 2u * uint(HEADS) * all * uint(WQK) + (h * all + n) * uint(WV) + w;
+        float a = X.f[at + P.u[order]];
+#if HALVES == 0
+        OUT.u[ov] = floatBitsToUint(a);
+#else
+        float b = X.f[at + P.u[order + 1u]];
+        OUT.u[ov] = w < MAIN ? high_pair(a, b) : low_pair(a, b);
 #endif
     }
 }

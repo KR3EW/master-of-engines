@@ -237,6 +237,17 @@ fn pictures_need_the_switch() {
     let model = RefModel::load(&tiny.dir, WeightMode::Fp8).unwrap();
     let blind = Engine::start(RefBackend::new(model), EngineConfig::default()).unwrap();
     assert!(blind.picture_shape().is_none());
+    // A shorter side than the encoder's, never a longer one.
+    for (wanted, side) in [(1024, 1024), (9000, 1540), (1, 28)] {
+        let model = RefModel::load(&tiny.dir, WeightMode::Fp8).unwrap();
+        let config = EngineConfig {
+            pictures: true,
+            picture_side: Some(wanted),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::start(RefBackend::new(model), config).unwrap();
+        assert_eq!(engine.picture_shape().unwrap().max_side, side);
+    }
     assert!(blind.generate(request.clone()).is_err());
     // Numbers without the picture they stand for.
     let bare = Request {

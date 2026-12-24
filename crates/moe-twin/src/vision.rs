@@ -48,14 +48,18 @@ pub fn norm(h: &[f32], gain: &[f32], eps: f32) -> Vec<f32> {
     h.iter().zip(gain).map(|(v, g)| (v * scale) * g).collect()
 }
 
-/// `silu(a) * b` brought below `2^14` by a power of two; the row and the power to undo it.
-pub fn gate(a: &[f32], b: &[f32]) -> (Vec<f32>, f32) {
-    let inner: Vec<f32> = a.iter().zip(b).map(|(a, b)| silu(*a) * b).collect();
-    let top = inner.iter().fold(0f32, |m, v| m.max(v.abs()));
+/// A row brought to `[2^13, 2^14)` by a power of two (at most `2^14`), and the power to undo it.
+pub fn level(row: Vec<f32>) -> (Vec<f32>, f32) {
+    let top = row.iter().fold(0f32, |m, v| m.max(v.abs()));
     let e = ((top.to_bits() >> 23) as i32 - 127 - 13).max(-14);
     let down = f32::from_bits(((127 - e) as u32) << 23);
     let up = f32::from_bits(((127 + e) as u32) << 23);
-    (inner.into_iter().map(|v| v * down).collect(), up)
+    (row.into_iter().map(|v| v * down).collect(), up)
+}
+
+/// [`level`] of `silu(a) * b`.
+pub fn gate(a: &[f32], b: &[f32]) -> (Vec<f32>, f32) {
+    level(a.iter().zip(b).map(|(a, b)| silu(*a) * b).collect())
 }
 
 /// `h + y * scale`.
@@ -104,8 +108,8 @@ pub fn split(x: f32) -> (f32, f32) {
 /// Attention of one query over all keys of its head, in the order of the plain kernel.
 ///
 /// `keys` has the width of `q`. `values` holds rows of `d` values; `lows`, if not empty, what
-/// their rounding lost, and the weights are then split as well. `rounded` without `lows`
-/// rounds the weights to FP16 once.
+/// rounding lost of the first ones of each row, and the weights are then split as well for
+/// these. Everything else is summed with the weights rounded once (`rounded`) or as they are.
 pub fn attend(
     q: &[f32],
     keys: &[f32],
@@ -118,7 +122,9 @@ pub fn attend(
     let n = keys.len() / kw;
     let inv = rsqrt(d as f32);
     let mut out = vec![0f32; d];
+    let split_to = lows.len() / n;
     let mut total = 0f32;
+    let mut total_high = 0f32;
     let mut top = LOWEST;
     for first in (0..n).step_by(SLAB) {
         let count = SLAB.min(n - first);
@@ -138,32 +144,35 @@ pub fn attend(
                 (true, false) => split(a),
             })
             .unzip();
-        let mut parts = [0f32; 4];
-        for (i, part) in parts.iter_mut().enumerate() {
-            for k in i * SLAB / 4..(i + 1) * SLAB / 4 {
-                *part += high[k] + low[k];
-            }
-        }
-        total = total * shrink + ((parts[0] + parts[1]) + (parts[2] + parts[3]));
+        let sum = |w: &dyn Fn(usize) -> f32| {
+            let quarter = |i: usize| {
+                let of = i * SLAB / 4..(i + 1) * SLAB / 4;
+                of.fold(0f32, |s, k| s + w(k))
+            };
+            (quarter(0) + quarter(1)) + (quarter(2) + quarter(3))
+        };
+        total = total * shrink + sum(&|k| high[k] + low[k]);
+        total_high = total_high * shrink + sum(&|k| high[k]);
         for (i, o) in out.iter_mut().enumerate() {
             let at = |k: usize| (first + k) * d + i;
             let mut p = 0f32;
             for (k, a) in high[..count].iter().enumerate() {
                 p += a * values[at(k)];
             }
-            if !lows.is_empty() {
+            if i < split_to {
                 for (k, a) in low[..count].iter().enumerate() {
                     p += a * values[at(k)];
                 }
                 for (k, a) in high[..count].iter().enumerate() {
-                    p += a * lows[at(k)];
+                    p += a * lows[(first + k) * split_to + i];
                 }
             }
             *o = *o * shrink + p;
         }
     }
-    let share = recip(total);
-    out.iter().map(|o| o * share).collect()
+    let shares = [recip(total), recip(total_high)];
+    let share = |i: usize| shares[usize::from(i >= split_to)];
+    out.iter().enumerate().map(|(i, o)| o * share(i)).collect()
 }
 
 /// Below every score; its weight is zero.

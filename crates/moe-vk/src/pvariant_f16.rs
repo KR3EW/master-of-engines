@@ -194,7 +194,9 @@ impl F16Variant {
     pub fn check(&self, kind: &F16Kind) -> Result<()> {
         let cols = kind.cols();
         let accs = self.frag_m * self.frag_n * if self.split == ActSplit::Split { 2 } else { 1 };
-        let ok = matches!(self.subgroup, 32 | 64)
+        // 8 and 16 are for software devices, where nothing is fast but everything can be
+        // checked.
+        let ok = matches!(self.subgroup, 8 | 16 | 32 | 64)
             && self.threads() <= 1024
             && self.frag_m > 0
             && self.frag_n > 0

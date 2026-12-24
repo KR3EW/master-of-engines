@@ -9,8 +9,9 @@ mod backend_support;
 use backend_support::Checkpoint;
 use moe_core::{Backend, PICTURE_TOKENS, PassOptions, Row, RowRequest};
 use moe_format::{MistralCheckpoint, TensorKey};
-use moe_vk::backend::VkOptions;
+use moe_vk::backend::{VkBackend, VkOptions};
 use moe_vk::vision::VisionOptions;
+use moe_vk::{DeviceConfig, Gpu};
 
 /// Logits of the last row and MTP drafts after it, as bits.
 fn read(b: &mut impl Backend, conversation: u64, tokens: &[u32]) -> (Vec<u32>, Vec<u32>) {
@@ -29,7 +30,9 @@ fn read(b: &mut impl Backend, conversation: u64, tokens: &[u32]) -> (Vec<u32>, V
             logits: i + 1 == n,
         })
         .collect();
-    let pass = b.forward(&rows, &PassOptions::default()).unwrap();
+    // Drafts need the MTP block to read every row from the first one on.
+    let options = PassOptions { mtp_context: true };
+    let pass = b.forward(&rows, &options).unwrap();
     let logits = pass
         .logits(n - 1)
         .unwrap()
@@ -45,7 +48,14 @@ fn read(b: &mut impl Backend, conversation: u64, tokens: &[u32]) -> (Vec<u32>, V
 #[test]
 fn vectors_equal_to_table_rows_give_the_same_bits() {
     let name = "vectors_equal_to_table_rows_give_the_same_bits";
+    let Some(dir) = Checkpoint::Tiny.dir() else {
+        return;
+    };
+    // Through the way `moe serve` takes: `backend_support::backend` builds the backend around
+    // the text model alone and would leave the encoder out.
     let options = VkOptions {
+        device: backend_support::test_device(&DeviceConfig::default()),
+        cache_dir: Some(std::env::temp_dir().join("moe-vk-test-cache")),
         max_context: 4096,
         vision: Some(VisionOptions {
             matrix: false,
@@ -53,10 +63,11 @@ fn vectors_equal_to_table_rows_give_the_same_bits() {
         }),
         ..VkOptions::default()
     };
-    let Some(mut b) = backend_support::backend(Checkpoint::Tiny, name, options) else {
+    if let Err(e) = Gpu::new(options.device.clone()) {
+        eprintln!("SKIP {name}: no usable Vulkan device ({e})");
         return;
-    };
-    let dir = std::env::var_os("MOE_TINY_MODEL_DIR").unwrap();
+    }
+    let mut b = VkBackend::open(&dir, options).unwrap();
     let checkpoint = MistralCheckpoint::open(dir).unwrap();
     let table = checkpoint.weight(&TensorKey::TokenEmbedding).unwrap();
     let table = table.decode_f32().unwrap();

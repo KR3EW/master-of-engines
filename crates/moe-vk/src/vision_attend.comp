@@ -1,5 +1,6 @@
 
 layout(std430, set = 0, binding = 2) readonly buffer B2 { uint u[]; } IN;
+layout(std430, set = 0, binding = 1) readonly buffer B1 { uint u[]; } TAB;
 layout(std430, set = 0, binding = 4) buffer B4 { float f[]; } OUT;
 #if COOP == 1
 layout(std430, set = 0, binding = 2) readonly buffer B2h { f16vec4 h[]; } INH;
@@ -7,7 +8,7 @@ layout(std430, set = 0, binding = 2) readonly buffer B2h { f16vec4 h[]; } INH;
 #define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 shared f16vec4 high[QN * SLAB / 4];
-#if SPLIT == 1
+#if SPLIT > 0
 shared f16vec4 low[QN * SLAB / 4];
 #endif
 #else
@@ -19,9 +20,14 @@ shared float sums[QN * DP];
 shared float part[LS];
 shared float top[QN];
 shared float shrink[QN];
+// Sums of the weights, with their second parts and without: every dimension is divided by the
+// sum of what it was summed with.
 shared float total[QN];
+shared float part_high[LS];
+shared float total_high[QN];
 // Unit: QN queries of a head. p1 base of the queries, p3 of the keys, p4 of the values (each
-// by head, then patch), p5 output base, p6 output stride, p11 patches, p12 units per head.
+// by head, then patch), p5 output base, p6 output stride, p8 the order of the dimensions of the
+// values by head, p11 patches, p12 units per head. SPLIT halves of a head have second parts.
 // LS is four lanes per query.
 #define KWORDS uint(WQK)
 #define VWORDS uint(WV)
@@ -72,6 +78,7 @@ void main() {
     if (lane < uint(QN)) {
         top[lane] = LOWEST;
         total[lane] = 0.0;
+        total_high[lane] = 0.0;
     }
     uint q = lane % uint(QN);
     uint quarter = lane / uint(QN) * (uint(SLAB) / 4u);
@@ -80,11 +87,13 @@ void main() {
         barrier();
         // Scores of the slab.
 #if COOP == 1
-        // A fragment is 16 x 16; every subgroup of 32 lanes takes two of the sixteen. Rows
-        // past the end read rows of the next head or of the next region: the host leaves room
-        // behind the last one, and their scores are replaced below.
-        [[unroll]] for (uint f = 0u; f < 2u; f++) {
-            uint frag = gl_SubgroupID * 2u + f;
+        // A fragment is 16 x 16; the sixteen are shared out among the subgroups. Rows past the end
+        // read rows of the next head or of the next region: the host leaves room behind the last
+        // one, and their scores are replaced below.
+        const uint OF_SCORES = max(16u / uint(GROUPS), 1u);
+        [[unroll]] for (uint f = 0u; f < OF_SCORES; f++) {
+            uint frag = gl_SubgroupID * OF_SCORES + f;
+            if (frag >= 16u) break;
             uint fq = frag / 4u;
             uint fk = frag % 4u;
             CM_C acc = CM_C(0.0);
@@ -130,6 +139,7 @@ void main() {
         }
         barrier();
         PREC float sum = 0.0;
+        PREC float sum_high = 0.0;
         for (uint i = 0u; i < uint(SLAB) / 4u; i += 4u) {
             vec4 wh = vec4(0.0);
             vec4 wl = vec4(0.0);
@@ -140,34 +150,40 @@ void main() {
                 float a = det_exp(d);
 #if HALVES == 1
                 uint bits = half_bits(a);
-#if SPLIT == 1
+#if SPLIT > 0
                 bits |= low_bits(a) << 16u;
 #endif
                 wh[j] = half_value(bits & 0xffffu);
                 wl[j] = half_value(bits >> 16u);
                 PREC float whole = wh[j] + wl[j];
                 sum = sum + whole;
+                sum_high = sum_high + wh[j];
 #if COOP == 0
                 weight[q * uint(SLAB) + k] = bits;
 #endif
 #else
                 sum = sum + a;
+                sum_high = sum_high + a;
                 weight[q * uint(SLAB) + k] = floatBitsToUint(a);
 #endif
             }
 #if COOP == 1
             high[(q * uint(SLAB) + quarter + i) / 4u] = f16vec4(wh);
-#if SPLIT == 1
+#if SPLIT > 0
             low[(q * uint(SLAB) + quarter + i) / 4u] = f16vec4(wl);
 #endif
 #endif
         }
         part[lane] = sum;
+        part_high[lane] = sum_high;
         barrier();
         if (lane < uint(QN)) {
             PREC float new_ = (part[lane] + part[lane + uint(QN)]) + (part[lane + 2u * uint(QN)] + part[lane + 3u * uint(QN)]);
             PREC float t = total[lane] * shrink[lane] + new_;
             total[lane] = t;
+            PREC float high_ = (part_high[lane] + part_high[lane + uint(QN)]) + (part_high[lane + 2u * uint(QN)] + part_high[lane + 3u * uint(QN)]);
+            PREC float th = total_high[lane] * shrink[lane] + high_;
+            total_high[lane] = th;
         }
         // Weights times values, one half of the head after the other.
         for (uint side = 0u; side < 2u; side++) {
@@ -175,7 +191,7 @@ void main() {
             if (side == 1u) barrier();
 #if COOP == 1
             const uint FD = uint(DP) / 16u;
-            const uint EACH = max(4u * FD / 8u, 1u);
+            const uint EACH = max(4u * FD / uint(GROUPS), 1u);
             [[unroll]] for (uint f = 0u; f < EACH; f++) {
                 uint frag = gl_SubgroupID * EACH + f;
                 if (frag >= 4u * FD) break;
@@ -183,9 +199,11 @@ void main() {
                 uint fd = frag % FD;
                 CM_C acc = CM_C(0.0);
                 PASS(high, 0u)
-#if SPLIT == 1
-                PASS(low, 0u)
-                PASS(high, uint(DH) / 2u)
+#if SPLIT > 0
+                if (side < uint(SPLIT)) {
+                    PASS(low, 0u)
+                    PASS(high, uint(DH) / 2u)
+                }
 #endif
                 coopMatStore(acc, sums, fq * 16u * uint(DP) + fd * 16u, uint(DP), gl_CooperativeMatrixLayoutRowMajor);
             }
@@ -195,9 +213,11 @@ void main() {
                 uint d = 4u * t % uint(DP);
                 PREC vec4 s = vec4(0.0);
                 PASS(HIGH, 0u)
-#if SPLIT == 1
-                PASS(LOW, 0u)
-                PASS(HIGH, uint(DH) / 2u)
+#if SPLIT > 0
+                if (side < uint(SPLIT)) {
+                    PASS(LOW, 0u)
+                    PASS(HIGH, uint(DH) / 2u)
+                }
 #endif
                 for (uint i = 0u; i < 4u; i++) sums[4u * t + i] = s[i];
             }
@@ -216,7 +236,9 @@ void main() {
         uint q_ = t / uint(DP);
         uint d = t % uint(DP) + (j / MINE) * uint(DP);
         if (q_ >= queries) continue;
-        PREC float o = kept[j] * det_recip(total[q_]);
-        OUT.f[pc.p[5] + (q0 + q_) * pc.p[6] + h * uint(DH) + d] = o;
+        float share = det_recip(j / MINE < uint(SPLIT) ? total[q_] : total_high[q_]);
+        PREC float o = kept[j] * share;
+        uint to = TAB.u[pc.p[8] + h * uint(DH) + d];
+        OUT.f[pc.p[5] + (q0 + q_) * pc.p[6] + h * uint(DH) + to] = o;
     }
 }

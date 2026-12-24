@@ -21,12 +21,13 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// 20 MiB, 40 million pixels, 16,384 pixels on a side: a picture of a current phone camera
-    /// fits, and decoding holds at most a few hundred megabytes.
+    /// 40 MiB, 50 million pixels, 16,384 pixels on a side. A photo of a current phone camera (48
+    /// megapixels) fits, and one of 24 megapixels also as a PNG, which some clients make of the
+    /// phone's own format. Decoding holds at most a few hundred megabytes.
     fn default() -> Self {
         Limits {
-            max_file_bytes: 20 << 20,
-            max_pixels: 40_000_000,
+            max_file_bytes: 40 << 20,
+            max_pixels: 50_000_000,
             max_side: 16_384,
         }
     }

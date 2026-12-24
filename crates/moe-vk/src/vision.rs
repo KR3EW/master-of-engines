@@ -26,12 +26,10 @@ use moe_twin::pvariant::fp16;
 pub mod kern;
 use kern::{Operands, VisionKey, queries};
 
-/// Most rows of a feed-forward step: its inner values are the widest of the encoder.
-const FFN_ROWS: u32 = 4096;
-
-/// Rows of a feed-forward step for `n` patches: equal steps of whole tiles, no short rest.
-fn step_rows(n: u32) -> u32 {
-    n.div_ceil(n.div_ceil(FFN_ROWS))
+/// Rows of a feed-forward step for `n` patches, at most about `most`: equal steps of whole
+/// tiles, no short rest.
+fn step_rows(n: u32, most: u32) -> u32 {
+    n.div_ceil(n.div_ceil(most.max(1)))
         .next_multiple_of(128)
         .min(n)
 }
@@ -51,27 +49,57 @@ pub enum Extra {
     Listed(Vec<[Vec<u32>; 4]>),
 }
 
-/// Columns of every input that carry most of the rounding error, for the encoder of Mistral 5
-/// Nano: 64 per input, four inputs per layer, as found on a few photos, pages and charts. A
-/// choice for speed; which columns are listed never makes a result wrong, only less close.
-const COLUMNS: &[u8] = include_bytes!("../data/vision-columns.u16");
+/// The two forms of the encoder of Mistral 5 Nano.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// Everything in two parts: within about 0.03 % of 32-bit arithmetic.
+    Exact,
+    /// Within about 0.3 %, in less than two thirds of the time.
+    Fast,
+}
 
-/// Splits every input of the first `layers` layers but the inner values, whose rounding matters
-/// little, and lists 64 columns everywhere else: errors made early grow on the way.
-pub fn early_layers(layers: usize) -> Extra {
-    let lists = COLUMNS.as_chunks::<{ 4 * 64 * 2 }>().0.iter().enumerate();
-    let of_layer = |(index, bytes): (usize, &[u8; 512])| {
-        let words = bytes.as_chunks::<2>().0.iter();
-        let listed: Vec<u32> = words.map(|b| u32::from(u16::from_le_bytes(*b))).collect();
-        std::array::from_fn(|input| {
-            if index < layers && input != 3 {
-                (0..2048).collect()
-            } else {
-                listed[input * 64..][..64].to_vec()
+/// The plan of [`Form::Fast`].
+const PLAN: &[u8] = include_bytes!("../data/vision-fast.u16");
+
+/// The encoder in one of its forms.
+///
+/// The plan of [`Form::Fast`] says what every input and every head carries in two parts, chosen
+/// place by place for the least time within the deviation. Found on photos, pages, screenshots
+/// and charts and checked on others. It moves rounding only; no choice in it can make a result
+/// wrong. The file, in little-endian 16-bit words, layer by layer: dimensions of queries and
+/// keys and of the values in two parts; for every head the first dimensions of both orders, as
+/// many as are in two parts; for each of the four inputs the number of its columns with a low
+/// part (65535: all) and the columns.
+pub fn planned(form: Form) -> VisionOptions {
+    if form == Form::Exact {
+        return VisionOptions::default();
+    }
+    let words = PLAN.as_chunks::<2>().0.iter();
+    let mut words = words.map(|b| u32::from(u16::from_le_bytes(*b)));
+    let (mut lists, mut attention, mut order) = (Vec::new(), Vec::new(), Vec::new());
+    while let (Some(scores), Some(values)) = (words.next(), words.next()) {
+        attention.push(Operands::Halves { scores, values });
+        let mut whole = |count: u32| -> Vec<u32> {
+            let mut out = Vec::with_capacity(16 * 128);
+            for _ in 0..16 {
+                let first: Vec<u32> = words.by_ref().take(count as usize).collect();
+                let rest = (0..128).filter(|d| !first.contains(d));
+                out.extend(first.iter().copied().chain(rest));
             }
-        })
-    };
-    Extra::Listed(lists.map(of_layer).collect())
+            out
+        };
+        order.push([whole(scores % 128), whole(values % 128)]);
+        lists.push(std::array::from_fn(|input| match words.next() {
+            Some(0xffff) | None => (0..if input == 3 { 6144 } else { 2048 }).collect(),
+            Some(count) => words.by_ref().take(count as usize).collect(),
+        }));
+    }
+    VisionOptions {
+        extra: Extra::Listed(lists),
+        attention,
+        order,
+        ..VisionOptions::default()
+    }
 }
 
 /// The matrices of a layer.
@@ -93,10 +121,19 @@ pub const INPUTS: [usize; 7] = [0, 0, 0, 1, 2, 2, 3];
 pub struct VisionOptions {
     /// The matrix instruction (`false`: plain sums, for devices without it).
     pub matrix: bool,
+    /// Lanes of the subgroups the matrix kernels are made for. 32 but on software devices.
+    pub lanes: u32,
     /// Extra columns of the weight products.
     pub extra: Extra,
-    /// Operands of attention.
-    pub attention: Operands,
+    /// Operands of attention by layer; the last one holds for the layers after it.
+    pub attention: Vec<Operands>,
+    /// By layer, the order in which the dimensions of its heads are computed, all heads one
+    /// after the other: for queries and keys, and for values. The first ones get the second
+    /// parts of [`Operands::Halves`]. Empty: as they are. Changes nothing but rounding.
+    pub order: Vec<[Vec<u32>; 2]>,
+    /// Most rows a step of the feed-forward takes: its inner values are the widest of the
+    /// encoder.
+    pub rows_per_step: u32,
     /// Multiplications and additions per second the planner counts on, products and attention.
     pub flops_per_s: [f64; 2],
 }
@@ -106,10 +143,28 @@ impl Default for VisionOptions {
     fn default() -> Self {
         VisionOptions {
             matrix: true,
+            lanes: 32,
             extra: Extra::All,
-            attention: Operands::Full,
+            attention: vec![Operands::FULL],
+            order: Vec::new(),
+            rows_per_step: 4096,
             flops_per_s: [1e12, 0.5e12],
         }
+    }
+}
+
+impl VisionOptions {
+    /// Operands of attention in a layer.
+    fn operands(&self, layer: usize) -> Operands {
+        let of = self.attention.get(layer).or(self.attention.last());
+        of.copied().unwrap_or_default()
+    }
+
+    /// Most words of a row of queries or keys, and of values, over all layers.
+    fn widest_words(&self, head: u32) -> (u32, u32) {
+        let first = self.operands(0).words(head);
+        let words = self.attention.iter().map(|o| o.words(head));
+        words.fold(first, |a, b| (a.0.max(b.0), a.1.max(b.1)))
     }
 }
 
@@ -184,6 +239,10 @@ struct Wide {
 struct Layer {
     attention_norm: u32,
     ffn_norm: u32,
+    /// How its attention computes.
+    operands: Operands,
+    /// Words of the two orders of its dimensions in the parameters.
+    order: [u32; 2],
     m: [Wide; 7],
 }
 
@@ -199,7 +258,7 @@ struct Buffers {
     x: BufferId,
     /// Queries, keys and values by head.
     att: BufferId,
-    /// Scales of the feed-forward rows.
+    /// Scales of the rows of a product.
     scales: BufferId,
 }
 
@@ -226,13 +285,16 @@ pub struct Encoding {
     cols: u32,
     rows: u32,
     next: usize,
+    /// Rows of a step of the feed-forward.
+    piece: u32,
     /// Submissions so far and the longest one in seconds.
     pub submissions: u32,
     /// Longest submission so far in seconds.
     pub longest_s: f64,
     /// Device seconds so far.
     pub seconds: f64,
-    /// Runs every stage by itself and adds its time to `stages` (measurements only: slower).
+    /// Runs every stage by itself and adds its time to `stages` (measurements and the first
+    /// use of the kernels: slower).
     pub by_stage: bool,
     /// Device seconds per stage.
     pub stages: BTreeMap<String, f64>,
@@ -273,23 +335,23 @@ fn wide_cols(base: u32, extra: u32) -> (u32, u32) {
 
 /// Bytes of the buffers for `n` patches: residual, products, inputs, heads, scales. `cols` are
 /// the widest inputs of the patches, attention, the feed-forward and the projector.
-fn buffer_sizes(s: &Shape, attention: Operands, cols: [u32; 4], n: u32) -> [u64; 5] {
+fn buffer_sizes(s: &Shape, options: &VisionOptions, cols: [u32; 4], n: u32) -> [u64; 5] {
     let n64 = u64::from(n);
-    let ffn = u64::from(n.min(FFN_ROWS + 128));
+    let ffn = u64::from(n.min(options.rows_per_step.saturating_add(128)));
     let t = (n64 * u64::from(3 * s.d))
         .max(ffn * u64::from(2 * s.inner))
         .max(n64 / 4 * u64::from(s.out));
     let rows = [n64, n64, ffn, n64 / 4];
     let x = rows.iter().zip(cols).map(|(r, c)| r * u64::from(c)).max();
     // The matrix kernel reads up to a slab of rows past the last one.
-    let (keys, values) = attention.words(s.head);
+    let (keys, values) = options.widest_words(s.head);
     let att = (n64 * u64::from(s.heads) + 64) * u64::from(2 * keys + values);
     [
         n64 * u64::from(s.d) * 4,
         t * 4,
         x.unwrap_or(0) * 2,
         att * 4,
-        ffn * 4,
+        n64.max(ffn) * 4,
     ]
 }
 
@@ -337,7 +399,7 @@ pub fn planned_bytes(params: &moe_format::ModelParams, options: &VisionOptions) 
     let widest = projector.into_iter().max().unwrap_or(0);
     let n = (s.side / s.patch).pow(2);
     let cols = [conv, attention, ffn, widest];
-    let buffers = buffer_sizes(&s, options.attention, cols, n);
+    let buffers = buffer_sizes(&s, options, cols, n);
     Ok(weights + buffers.iter().sum::<u64>())
 }
 
@@ -356,7 +418,10 @@ impl VisionEncoder {
         let p = checkpoint.params();
         let shape = Shape::of(p)?;
         if options.matrix {
-            f16::det::ensure_deterministic(gpu, kernels)?;
+            gpu.check_matrix_instruction(options.lanes)?;
+            if options.lanes == 32 {
+                f16::det::ensure_deterministic(gpu, kernels)?;
+            }
         }
 
         // Layout first: every matrix with its list, then the arena in one go.
@@ -421,7 +486,26 @@ impl VisionEncoder {
                 let list = lists.map(|l| &l[INPUTS[i]]);
                 m.push(matrix(VisionPart::Layer { index, part }, list, &mut words)?);
             }
+            let as_is: Vec<u32> = (0..shape.heads).flat_map(|_| 0..shape.head).collect();
+            let mut order = [0; 2];
+            for (which, at) in order.iter_mut().enumerate() {
+                let given = options.order.get(index).map_or(&as_is, |o| &o[which]);
+                let heads = given.chunks_exact(shape.head as usize);
+                let whole = given.len() == as_is.len()
+                    && heads
+                        .into_iter()
+                        .all(|h| (0..shape.head).all(|d| h.contains(&d)));
+                if !whole {
+                    return Err(Error::Plan(
+                        "image encoder: an order that leaves out a dimension".into(),
+                    ));
+                }
+                *at = words.len() as u32;
+                words.extend(given);
+            }
             layers.push(Layer {
+                order,
+                operands: options.operands(index),
                 attention_norm: gain(
                     VisionPart::Layer {
                         index,
@@ -506,16 +590,19 @@ impl VisionEncoder {
         self.make_buffers(gpu, self.largest())
     }
 
-    /// Computes the smallest picture, so that every kernel is built before the first request: a
-    /// server that may only use checked kernels ends at the start if one is missing, and not at
-    /// the first picture.
+    /// Computes the smallest picture twice, every stage in submissions of its own: afterwards
+    /// every kernel is built and has run alone two times. A server that may only use checked
+    /// kernels ends at the start if one is missing, and not at the first picture.
     ///
     /// # Errors
     /// If a kernel cannot be built or the device fails.
     pub fn warm(&mut self, gpu: &mut Gpu, kernels: &mut Kernels) -> Result<()> {
         let side = (self.shape.patch * self.shape.merge) as usize;
-        let mut picture = self.begin(gpu, &vec![0.0; 3 * side * side], side, side)?;
-        while !picture.step(gpu, kernels, self)? {}
+        for _ in 0..2 {
+            let mut picture = self.begin(gpu, &vec![0.0; 3 * side * side], side, side)?;
+            picture.by_stage = true;
+            while !picture.step(gpu, kernels, self)? {}
+        }
         Ok(())
     }
 
@@ -541,7 +628,7 @@ impl VisionEncoder {
             layers(4..7),
             widest(&[self.merge, self.adapter_in, self.adapter_out]),
         ];
-        buffer_sizes(&self.shape, self.options.attention, cols, n)
+        buffer_sizes(&self.shape, &self.options, cols, n)
     }
 
     fn free_buffers(&mut self, gpu: &mut Gpu) {
@@ -622,6 +709,7 @@ impl VisionEncoder {
             cols: cols as u32,
             rows: rows as u32,
             next: 0,
+            piece: step_rows(n, self.options.rows_per_step),
             submissions: 0,
             longest_s: 0.0,
             seconds: 0.0,
@@ -673,17 +761,41 @@ impl VisionEncoder {
             ));
         }
         let tokens = (e.cols * e.rows / 4) as usize;
-        gpu.read_f32(self.buffers()?.t, 0, tokens * self.shape.out as usize)
+        let b = self.buffers()?;
+        let width = self.shape.out as usize;
+        let mut vectors = gpu.read_f32(b.t, 0, tokens * width)?;
+        let scales = gpu.read_f32(b.scales, 0, tokens)?;
+        for (row, scale) in vectors.chunks_exact_mut(width).zip(scales) {
+            row.iter_mut().for_each(|v| *v *= scale);
+        }
+        Ok(vectors)
     }
 
-    /// The residual of the picture (tests).
+    /// What the step just run left, under the name it has in the scalar reference
+    /// (`moe_ref::VisionTower::encode_traced`); `None` between two pieces of a feed-forward.
     #[doc(hidden)]
-    pub fn residual(&self, gpu: &Gpu, e: &Encoding) -> Result<Vec<f32>> {
-        gpu.read_f32(
-            self.buffers()?.h,
-            0,
-            (e.cols * e.rows * self.shape.d) as usize,
-        )
+    pub fn stage(&self, gpu: &Gpu, e: &Encoding) -> Result<Option<(String, Vec<f32>)>> {
+        let b = self.buffers()?;
+        let n = e.cols * e.rows;
+        let per_layer = 1 + e.chunks();
+        let values = (n * self.shape.d) as usize;
+        let last = e.steps(self);
+        let (name, at, values) = match e.next {
+            0 => return Ok(None),
+            1 => ("ln_pre".to_owned(), b.h, values),
+            i if i == last => return Ok(Some(("out".to_owned(), self.vectors(gpu, e)?))),
+            i if i + 1 == last => ("pre_norm".to_owned(), b.t, values),
+            i => {
+                let (layer, piece) = ((i - 2) / per_layer, (i - 2) % per_layer);
+                let name = match piece {
+                    0 => format!("after_attention.{layer}"),
+                    p if p + 1 == per_layer => format!("after_ffn.{layer}"),
+                    _ => return Ok(None),
+                };
+                (name, b.h, values)
+            }
+        };
+        Ok(Some((name, gpu.read_f32(at, 0, values)?)))
     }
 }
 
@@ -715,8 +827,11 @@ impl Steps<'_> {
             return Ok(p);
         }
         let glsl = key.glsl()?;
-        if key.cooperative() {
-            return f16::pipeline(self.gpu, self.kernels, &id, &glsl, 32);
+        if let VisionKey::Attend {
+            lanes: lanes @ 1.., ..
+        } = *key
+        {
+            return f16::pipeline(self.gpu, self.kernels, &id, &glsl, lanes);
         }
         let spirv = self.kernels.compiler.spirv(&glsl)?;
         self.gpu.pipeline(&id, &spirv)
@@ -773,7 +888,7 @@ impl Encoding {
     fn chunks(&self) -> usize {
         {
             let n = self.cols * self.rows;
-            n.div_ceil(step_rows(n)) as usize
+            n.div_ceil(self.piece) as usize
         }
     }
 
@@ -833,8 +948,8 @@ impl Encoding {
                         n
                     }
                     c => {
-                        let first = (c as u32 - 1) * step_rows(n);
-                        let rows = step_rows(n).min(n - first);
+                        let first = (c as u32 - 1) * self.piece;
+                        let rows = self.piece.min(n - first);
                         v.feed_forward(&mut s, layer, first, rows)?;
                         rows
                     }
@@ -900,11 +1015,12 @@ impl VisionEncoder {
             let (count, first) = (seg.units as u32, seg.first_unit as u32);
             let wait = wait && i == 0;
             if self.options.matrix {
-                let variant = if m.rows >= f16::dense128_from() {
+                let mut variant = if m.rows >= f16::dense128_from() {
                     f16::DENSE_WHX128
                 } else {
                     f16::DENSE_WHX
                 };
+                variant.subgroup = self.options.lanes;
                 let (id, glsl) = kern::dense(&variant, m.cols, m.stored)?;
                 let p = f16::pipeline(s.gpu, s.kernels, &id, &glsl, variant.subgroup)?;
                 let flops = 2.0 * f64::from(variant.tm()) * f64::from(m.cols) * f64::from(rows);
@@ -998,7 +1114,7 @@ impl VisionEncoder {
         {
             self.product(s, name, m, n, i as u32 * d, 3 * d, i == 0)?;
         }
-        let operands = self.options.attention;
+        let operands = l.operands;
         let of_rows = self.turns;
         let of_cols = of_rows + rows * head / 2;
         let key = VisionKey::Heads {
@@ -1015,6 +1131,8 @@ impl VisionEncoder {
             (9, of_cols),
             (10, cols),
             (11, n),
+            (12, l.order[0]),
+            (13, l.order[1]),
         ];
         s.rows(
             "heads",
@@ -1031,10 +1149,10 @@ impl VisionEncoder {
         let p = s.pipeline(&VisionKey::Attend {
             head,
             operands,
-            matrix,
+            lanes: if matrix { self.options.lanes } else { 0 },
         })?;
         let pairs = f64::from(queries(matrix)) * f64::from(n);
-        let flops = 2.0 * pairs * f64::from(head * operands.passes());
+        let flops = pairs * f64::from(operands.work(head));
         let rate = if matrix {
             self.options.flops_per_s[1]
         } else {
@@ -1047,6 +1165,7 @@ impl VisionEncoder {
             (5, 0),
             (6, 3 * d),
             (7, 0),
+            (8, l.order[1]),
             (11, n),
             (12, per_head),
         ];
@@ -1065,16 +1184,16 @@ impl VisionEncoder {
         s.rows(
             "pack",
             self.pack(d, wo, false, false),
-            [self.params, b.t, b.t, b.x, b.x],
+            [self.params, b.t, b.t, b.x, b.scales],
             &pc,
             n,
         )?;
         self.product(s, "output", wo, n, 0, d, true)?;
         s.rows(
             "add",
-            VisionKey::Add { d, scaled: false },
+            VisionKey::Add { d },
             [b.t, b.t, b.scales, b.h, b.h],
-            &[(2, d), (6, d)],
+            &[(2, d), (6, d), (7, 0)],
             n,
         )
     }
@@ -1108,7 +1227,7 @@ impl VisionEncoder {
         let pc = [(2, d), (5, first * d), (6, d), (7, 0)];
         s.rows(
             "add",
-            VisionKey::Add { d, scaled: true },
+            VisionKey::Add { d },
             [b.t, b.t, b.scales, b.h, b.h],
             &pc,
             rows,
@@ -1120,31 +1239,25 @@ impl VisionEncoder {
         self.norm(s, b.h, 0, self.last_norm, b.t, None, n)
     }
 
+    /// Every product takes rows brought to the range of FP16; the next step, and in the end
+    /// [`VisionEncoder::vectors`], brings its result back. Scales of tokens lie in two places
+    /// in turn: a step reads those of the one before while it writes its own.
     fn project(&self, s: &mut Steps<'_>, tokens: u32, cols: u32) -> Result<()> {
         let b = self.buffers()?;
         let Shape { d, out, .. } = self.shape;
-        let to_x = [self.params, b.t, b.t, b.x, b.x];
+        let to_x = [self.params, b.t, b.t, b.x, b.scales];
         let m = &self.merge;
-        let pc = [(2, d), (3, cols), (4, m.list), (6, m.cols / 2)];
+        let pc = [(2, d), (3, cols), (4, m.list), (6, m.cols / 2), (7, 0)];
         s.rows("merge", self.pack(d, m, true, false), to_x, &pc, tokens)?;
         self.product(s, "merge", m, tokens, 0, d, true)?;
         let m = &self.adapter_in;
-        s.rows(
-            "pack",
-            self.pack(d, m, false, false),
-            to_x,
-            &[(2, d), (4, m.list), (6, m.cols / 2)],
-            tokens,
-        )?;
+        let pc = [(2, d), (4, m.list), (6, m.cols / 2), (7, tokens), (8, 1)];
+        s.rows("pack", self.pack(d, m, false, false), to_x, &pc, tokens)?;
         self.product(s, "adapter in", m, tokens, 0, out, true)?;
         let m = &self.adapter_out;
-        s.rows(
-            "gelu",
-            self.pack(out, m, false, true),
-            to_x,
-            &[(2, out), (4, m.list), (6, m.cols / 2)],
-            tokens,
-        )?;
+        let from = tokens + 1;
+        let pc = [(2, out), (4, m.list), (6, m.cols / 2), (7, 0), (8, from)];
+        s.rows("gelu", self.pack(out, m, false, true), to_x, &pc, tokens)?;
         self.product(s, "adapter out", m, tokens, 0, out, true)
     }
 }
@@ -1154,18 +1267,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_built_in_lists_name_columns_once() {
-        let Extra::Listed(lists) = early_layers(3) else {
+    fn the_built_in_plan_is_whole() {
+        assert_eq!(planned(Form::Exact), VisionOptions::default());
+        let plan = planned(Form::Fast);
+        let Extra::Listed(lists) = &plan.extra else {
             panic!("lists");
         };
-        assert_eq!(lists.len(), 30);
-        for (index, layer) in lists.iter().enumerate() {
-            for (input, list) in layer.iter().enumerate() {
-                let all = index < 3 && input != 3;
-                assert_eq!(list.len(), if all { 2048 } else { 64 });
-                assert!(list.is_sorted_by(|a, b| a < b));
-                assert!(list[list.len() - 1] < if input == 3 { 6144 } else { 2048 });
+        let layers = (lists.len(), plan.attention.len(), plan.order.len());
+        assert_eq!(layers, (30, 30, 30));
+        for ((list, order), operands) in lists.iter().zip(&plan.order).zip(&plan.attention) {
+            for (input, list) in list.iter().enumerate() {
+                let width = if input == 3 { 6144 } else { 2048 };
+                assert!(list.len().is_multiple_of(64) && list.is_sorted_by(|a, b| a < b));
+                assert!(list.last().is_none_or(|c| *c < width));
             }
+            for order in order {
+                assert_eq!(order.len(), 2048);
+                for head in order.as_chunks::<128>().0 {
+                    assert!((0..128).all(|d| head.contains(&d)));
+                }
+            }
+            // Few kernels: each has to prove itself at every start.
+            let few = [(32, 0), (32, 64), (64, 64), (128, 64), (128, 128)];
+            assert!(few.contains(&operands.split(128)));
         }
     }
 

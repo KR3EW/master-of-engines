@@ -16,7 +16,7 @@ use std::path::Path;
 use moe_format::MistralCheckpoint;
 use moe_image::{Geometry, Limits, decode, preprocess, testing};
 use moe_vk::vision::kern::Operands;
-use moe_vk::vision::{Extra, VisionEncoder, VisionOptions, early_layers};
+use moe_vk::vision::{Extra, Form, VisionEncoder, VisionOptions, planned};
 use moe_vk::{DeviceConfig, Gpu, Kernels};
 use serde_json::json;
 
@@ -38,27 +38,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut gpu = Gpu::new(config)?;
     let cache = std::env::var_os("MOE_VK_CACHE_DIR").map(Into::into);
     let mut kernels = Kernels::new(cache);
-    // From the careful form to the fastest: every weight product split or a few columns only,
-    // attention in six, four or two passes.
-    let forms: Vec<(&str, Extra, Operands)> = vec![
-        ("exact", Extra::All, Operands::Full),
-        ("exact, attention in f32", Extra::All, Operands::F32),
-        ("early 20 layers", early_layers(20), Operands::Full),
-        ("early 10 layers", early_layers(10), Operands::Scores),
-        ("listed columns", early_layers(0), Operands::Scores),
-        (
-            "listed columns, attention rounded",
-            early_layers(0),
-            Operands::Rounded,
-        ),
-        ("rounded", Extra::None, Operands::Rounded),
+    // The two forms of `moe serve --vision` between everything split and everything rounded.
+    let whole = |extra: Extra, attention: Operands| VisionOptions {
+        extra,
+        attention: vec![attention],
+        ..VisionOptions::default()
+    };
+    let forms = [
+        ("split", whole(Extra::All, Operands::FULL)),
+        ("split, attention in f32", whole(Extra::All, Operands::F32)),
+        ("exact", planned(Form::Exact)),
+        ("fast", planned(Form::Fast)),
+        ("rounded", whole(Extra::None, Operands::ROUNDED)),
     ];
-    for (form, extra, attention) in forms {
-        let options = VisionOptions {
-            extra,
-            attention,
-            ..VisionOptions::default()
-        };
+    for (form, options) in forms {
         let mut encoder = VisionEncoder::load(&mut gpu, &mut kernels, &checkpoint, options)?;
         for name in pictures {
             let size = name

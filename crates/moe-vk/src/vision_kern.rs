@@ -17,45 +17,84 @@ use moe_twin::vision::{GELU_A, GELU_B, LOWEST, SLAB};
 pub const LANES: u32 = 64;
 
 /// How the operands of attention enter its two products. Rounding to FP16 loses what the scores
-/// are most sensitive to; a second part per operand brings it back for more passes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// are most sensitive to. A second part of an operand brings it back, for all dimensions of a
+/// head or for the first ones of an order in which the ones that matter come first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Operands {
     /// `f32`, without the matrix instruction.
     F32,
-    /// FP16, rounded once: two passes.
-    Rounded,
-    /// Queries and keys in two parts: four passes.
-    Scores,
-    /// Weights and values as well: six passes, as close to `f32` as the split products.
-    #[default]
-    Full,
+    /// FP16.
+    Halves {
+        /// Dimensions of queries and keys in two parts: a multiple of 8. At most the head.
+        scores: u32,
+        /// Dimensions of the values, and of the weights they are summed with, in two parts:
+        /// none, half a head or a whole one.
+        values: u32,
+    },
+}
+
+impl Default for Operands {
+    fn default() -> Self {
+        Operands::FULL
+    }
 }
 
 impl Operands {
-    /// Parts side by side in a row of queries or keys.
-    pub fn parts(self) -> u32 {
+    /// Rounded once: two passes.
+    pub const ROUNDED: Operands = Operands::Halves {
+        scores: 0,
+        values: 0,
+    };
+    /// Queries and keys in two parts: four passes.
+    pub const SCORES: Operands = Operands::Halves {
+        scores: u32::MAX,
+        values: 0,
+    };
+    /// Weights and values as well: six passes, as close to `f32` as the split products.
+    pub const FULL: Operands = Operands::Halves {
+        scores: u32::MAX,
+        values: u32::MAX,
+    };
+
+    /// Dimensions of a head in two parts: queries and keys, values.
+    pub fn split(self, head: u32) -> (u32, u32) {
         match self {
-            Operands::F32 | Operands::Rounded => 1,
-            Operands::Scores | Operands::Full => 3,
+            Operands::F32 => (0, 0),
+            Operands::Halves { scores, values } => (scores.min(head), values.min(head)),
         }
     }
 
-    /// Products of queries and keys, and of weights and values, by their cost.
-    pub fn passes(self) -> u32 {
-        match self {
-            Operands::F32 | Operands::Rounded => 2,
-            Operands::Scores => 4,
-            Operands::Full => 6,
-        }
+    /// Whether a kernel exists for heads of `head` dimensions.
+    fn fits(self, head: u32) -> bool {
+        let (scores, values) = self.split(head);
+        scores.is_multiple_of(8) && (2 * values).is_multiple_of(head)
+    }
+
+    /// Width of queries and keys with their second parts.
+    pub fn keys(self, head: u32) -> u32 {
+        head + 2 * self.split(head).0
+    }
+
+    /// Multiplications and additions per pair of query and key.
+    pub fn work(self, head: u32) -> u32 {
+        2 * (self.keys(head) + head + 2 * self.split(head).1)
     }
 
     /// Words of a row of queries or keys and of a row of values.
     pub fn words(self, head: u32) -> (u32, u32) {
         match self {
             Operands::F32 => (head, head),
-            Operands::Rounded => (head / 2, head / 2),
-            Operands::Scores => (3 * head / 2, head / 2),
-            Operands::Full => (3 * head / 2, head),
+            _ => (self.keys(head) / 2, (head + self.split(head).1) / 2),
+        }
+    }
+
+    fn name(self, head: u32) -> String {
+        match self {
+            Operands::F32 => "f32".to_owned(),
+            _ => {
+                let (scores, values) = self.split(head);
+                format!("s{scores}v{values}")
+            }
         }
     }
 }
@@ -85,10 +124,9 @@ pub enum VisionKey {
     Add {
         /// Row width.
         d: u32,
-        /// Reads the scale of the row (else 1).
-        scaled: bool,
     },
-    /// `f32` rows to FP16 with low columns. `merge`: a row is a square of 2 x 2 patches.
+    /// `f32` rows, scaled below `2^14`, to FP16 with low columns. `merge`: a row is a square of
+    /// 2 x 2 patches.
     Pack {
         /// Width of a source row.
         d: u32,
@@ -114,8 +152,8 @@ pub enum VisionKey {
         head: u32,
         /// Form of queries, keys and values.
         operands: Operands,
-        /// The matrix instruction (else plain sums in the order of the twin).
-        matrix: bool,
+        /// Lanes of the subgroup that holds a matrix; 0: plain sums in the order of the twin.
+        lanes: u32,
     },
     /// A product with FP16 operands and plain sums (devices without the instruction).
     Product {
@@ -142,7 +180,7 @@ impl VisionKey {
                 )
             }
             VisionKey::Gate { d, extra } => format!("vision/gate-d{d}-x{extra}"),
-            VisionKey::Add { d, scaled } => format!("vision/add-d{d}-s{}", u8::from(scaled)),
+            VisionKey::Add { d } => format!("vision/add-d{d}"),
             VisionKey::Pack {
                 d,
                 extra,
@@ -159,14 +197,18 @@ impl VisionKey {
                 heads,
                 head,
                 operands,
-            } => format!("vision/heads-{heads}x{head}-{operands:?}").to_lowercase(),
+            } => format!("vision/heads-{heads}x{head}-{}", operands.name(head)),
             VisionKey::Attend {
                 head,
                 operands,
-                matrix,
+                lanes,
             } => {
-                let how = if matrix { "matrix" } else { "plain" };
-                format!("vision/attend-{head}-{operands:?}-{how}").to_lowercase()
+                let how = match lanes {
+                    0 => "plain".to_owned(),
+                    32 => "matrix".to_owned(),
+                    lanes => format!("matrix-w{lanes}"),
+                };
+                format!("vision/attend-{head}-{}-{how}", operands.name(head))
             }
             VisionKey::Product { cols, stored } => format!("vision/product-c{cols}-w{stored}"),
         }
@@ -174,7 +216,7 @@ impl VisionKey {
 
     /// Whether the kernel needs the matrix instruction.
     pub fn cooperative(&self) -> bool {
-        matches!(self, VisionKey::Attend { matrix: true, .. })
+        matches!(self, VisionKey::Attend { lanes: 1.., .. })
     }
 
     /// The source.
@@ -209,14 +251,14 @@ impl VisionKey {
                 s = header(LANES, true, &id);
                 rows(&mut s, d, extra, true);
                 s.push_str(GATE);
+                s.push_str(LEVEL);
             }
-            VisionKey::Add { d, scaled } => {
+            VisionKey::Add { d } => {
                 if !row(d, 0) {
                     return Err(refuse());
                 }
                 s = header(LANES, true, &id);
                 def(&mut s, "D", d);
-                def(&mut s, "SCALED", u32::from(scaled));
                 s.push_str(ADD);
             }
             VisionKey::Pack {
@@ -237,13 +279,14 @@ impl VisionKey {
                 bits(&mut s, "GELU_B", GELU_B);
                 rows(&mut s, wide, extra, true);
                 s.push_str(PACK);
+                s.push_str(LEVEL);
             }
             VisionKey::Heads {
                 heads,
                 head,
                 operands,
             } => {
-                if heads == 0 || head == 0 || !head.is_multiple_of(4) {
+                if heads == 0 || head == 0 || !head.is_multiple_of(4) || !operands.fits(head) {
                     return Err(refuse());
                 }
                 s = header(LANES, true, &id);
@@ -257,12 +300,15 @@ impl VisionKey {
             VisionKey::Attend {
                 head,
                 operands,
-                matrix,
+                lanes,
             } => {
+                let matrix = lanes > 0;
                 let queries = queries(matrix);
                 let fits = head > 0
+                    && matches!(lanes, 0 | 8 | 16 | 32 | 64)
                     && head <= 128
                     && head.is_multiple_of(if matrix { 32 } else { 16 })
+                    && operands.fits(head)
                     && !(matrix && operands == Operands::F32);
                 if !fits {
                     return Err(refuse());
@@ -270,12 +316,15 @@ impl VisionKey {
                 s = header(4 * queries, true, &id);
                 def(&mut s, "DH", head);
                 forms(&mut s, operands, head);
-                def(&mut s, "KW", head * operands.parts());
+                def(&mut s, "KW", operands.keys(head));
                 def(&mut s, "SLAB", SLAB as u32);
                 def(&mut s, "QN", queries);
                 // Half a head at a time: less workgroup memory.
                 def(&mut s, "DP", head / 2);
                 def(&mut s, "COOP", u32::from(matrix));
+                if matrix {
+                    def(&mut s, "GROUPS", 4 * queries / lanes);
+                }
                 bits(&mut s, "INV", mathfn::rsqrt(head as f32));
                 bits(&mut s, "LOWEST", LOWEST);
                 if matrix {
@@ -327,9 +376,11 @@ pub fn queries(matrix: bool) -> u32 {
 /// Definitions of the layout of queries, keys and values.
 fn forms(s: &mut String, operands: Operands, head: u32) {
     let (row, values) = operands.words(head);
+    let (scores, of_values) = operands.split(head);
     def(s, "HALVES", u32::from(operands != Operands::F32));
-    def(s, "PARTS", operands.parts());
-    def(s, "SPLIT", u32::from(operands == Operands::Full));
+    def(s, "SCORES", scores);
+    // Halves of a head whose values have a second part.
+    def(s, "SPLIT", 2 * of_values / head);
     def(s, "WQK", row);
     def(s, "WV", values);
 }
@@ -463,6 +514,30 @@ float inner(uint c) {
     PREC float v = det_silu(A.f[pc.p[1] + i]) * A.f[pc.p[3] + i];
     return v;
 }
+"#;
+
+const ADD: &str = r#"
+layout(std430, set = 0, binding = 2) readonly buffer B2 { float f[]; } Y;
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float f[]; } SCALE;
+layout(std430, set = 0, binding = 4) buffer B4 { float f[]; } H;
+// p1 base of y, p2 stride of y, p5 base of h, p6 stride of h, p7 base of the scales
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = FIRST + gl_WorkGroupID.y;
+    if (row >= LIVE) return;
+    float s = SCALE.f[pc.p[7] + row];
+    for (uint c = lane; c < uint(D); c += uint(LS)) {
+        PREC float u = Y.f[pc.p[1] + row * pc.p[2] + c] * s;
+        PREC float h = H.f[pc.p[5] + row * pc.p[6] + c] + u;
+        H.f[pc.p[5] + row * pc.p[6] + c] = h;
+    }
+}
+"#;
+
+/// The rest of a kernel whose values are `inner(c)`: brings the largest value of a row to
+/// `[2^13, 2^14)` by a power of two, which is stored to undo it after the product. Without it
+/// FP16 has no digits left for small rows, and no room for large ones.
+const LEVEL: &str = r#"
 float VALUE(uint c) {
     PREC float v = inner(c) * down;
     return v;
@@ -494,42 +569,25 @@ void main() {
 }
 "#;
 
-const ADD: &str = r#"
-layout(std430, set = 0, binding = 2) readonly buffer B2 { float f[]; } Y;
-layout(std430, set = 0, binding = 3) readonly buffer B3 { float f[]; } SCALE;
-layout(std430, set = 0, binding = 4) buffer B4 { float f[]; } H;
-// p1 base of y, p2 stride of y, p5 base of h, p6 stride of h, p7 base of the scales
-void main() {
-    uint lane = gl_LocalInvocationID.x;
-    uint row = FIRST + gl_WorkGroupID.y;
-    if (row >= LIVE) return;
-#if SCALED == 1
-    float s = SCALE.f[pc.p[7] + row];
-#else
-    float s = 1.0;
-#endif
-    for (uint c = lane; c < uint(D); c += uint(LS)) {
-        PREC float u = Y.f[pc.p[1] + row * pc.p[2] + c] * s;
-        PREC float h = H.f[pc.p[5] + row * pc.p[6] + c] + u;
-        H.f[pc.p[5] + row * pc.p[6] + c] = h;
-    }
-}
-"#;
-
 const PACK: &str = r#"
 layout(std430, set = 0, binding = 1) readonly buffer B1 { uint u[]; } P;
 layout(std430, set = 0, binding = 2) readonly buffer B2 { float f[]; } X;
 layout(std430, set = 0, binding = 4) buffer B4 { uint u[]; } OUT;
+layout(std430, set = 0, binding = 5) buffer B5 { float f[]; } SCALE;
+shared float part[LS];
 uint row;
-// p1 input base, p2 input stride, p3 patches per row of the picture (merge)
-float VALUE(uint c) {
+float down;
+// p1 input base, p2 input stride, p3 patches per row of the picture (merge), p7 base of the
+// scales, p8 base of the scales the input still needs, plus one (0: none)
+float inner(uint c) {
 #if MERGE == 1
     uint cells = pc.p[3] / 2u;
     uint k = c / uint(SRC);
     uint patch_ = (2u * (row / cells) + k / 2u) * pc.p[3] + 2u * (row % cells) + k % 2u;
     float x = X.f[pc.p[1] + patch_ * pc.p[2] + c % uint(SRC)];
 #else
-    float x = X.f[pc.p[1] + row * pc.p[2] + c];
+    PREC float x = X.f[pc.p[1] + row * pc.p[2] + c];
+    if (pc.p[8] != 0u) x = x * SCALE.f[pc.p[8] - 1u + row];
 #endif
 #if GELU == 1
     PREC float x3 = (x * x) * x;
@@ -540,17 +598,6 @@ float VALUE(uint c) {
 #else
     return x;
 #endif
-}
-WRITE_HALF
-void main() {
-    uint lane = gl_LocalInvocationID.x;
-    row = FIRST + gl_WorkGroupID.y;
-    if (row >= LIVE) return;
-    for (uint i = lane; i < uint(D) / 4u; i += uint(LS)) {
-        vec4 v = vec4(VALUE(4u * i), VALUE(4u * i + 1u), VALUE(4u * i + 2u), VALUE(4u * i + 3u));
-        STORE_FOUR(i, v)
-    }
-    STORE_EXTRA
 }
 "#;
 
@@ -621,14 +668,7 @@ mod tests {
                 half: false,
             },
             VisionKey::Gate { d: 6144, extra: 64 },
-            VisionKey::Add {
-                d: 2048,
-                scaled: false,
-            },
-            VisionKey::Add {
-                d: 2048,
-                scaled: true,
-            },
+            VisionKey::Add { d: 2048 },
             VisionKey::Pack {
                 d: 2048,
                 extra: 64,
@@ -652,11 +692,16 @@ mod tests {
                 stored: 2048,
             },
         ];
+        let some = Operands::Halves {
+            scores: 32,
+            values: 64,
+        };
         for operands in [
             Operands::F32,
-            Operands::Rounded,
-            Operands::Scores,
-            Operands::Full,
+            Operands::ROUNDED,
+            Operands::SCORES,
+            Operands::FULL,
+            some,
         ] {
             let (heads, head) = (16, 128);
             out.push(VisionKey::Heads {
@@ -664,12 +709,12 @@ mod tests {
                 head,
                 operands,
             });
-            for matrix in [false, true] {
-                if !(matrix && operands == Operands::F32) {
+            for lanes in [0, 8, 32] {
+                if lanes == 0 || operands != Operands::F32 {
                     out.push(VisionKey::Attend {
                         head,
                         operands,
-                        matrix,
+                        lanes,
                     });
                 }
             }
@@ -685,12 +730,12 @@ mod tests {
             assert!(!s.contains("WRITE_HALF"), "{}", key.id());
             seen.insert(key.id());
         }
-        assert_eq!(seen.len(), 20);
+        assert_eq!(seen.len(), 26);
         assert!(VisionKey::Gate { d: 102, extra: 0 }.glsl().is_err());
         let key = VisionKey::Attend {
             head: 128,
             operands: Operands::F32,
-            matrix: true,
+            lanes: 32,
         };
         assert!(key.glsl().is_err());
     }
@@ -712,7 +757,9 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{}: {e}", key.id()));
             }
         }
-        for variant in [f16::DENSE_WHX, f16::DENSE_WHX128] {
+        let mut narrow = f16::DENSE_WHX;
+        narrow.subgroup = 8;
+        for variant in [f16::DENSE_WHX, f16::DENSE_WHX128, narrow] {
             for (cols, stored) in [(2112, 2112), (4096, 2048), (12288, 6144)] {
                 let (id, s) = dense(&variant, cols, stored).unwrap();
                 crate::prefill::coop::translate(&s).unwrap_or_else(|e| panic!("{id}: {e}"));

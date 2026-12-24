@@ -207,13 +207,19 @@ pub struct Args {
     /// are the same either way.
     #[arg(long, default_value = "off", value_parser = ["off", "auto"])]
     background: String,
+    /// With --vision: longest side a picture is read with, in pixels (default 1540, the most the
+    /// model takes). A photo of 4032 x 3024 takes 2352 tokens at 1540 and 1064 at 1024, and the
+    /// encoder about a third of the time; small print may become unreadable.
+    #[arg(long, value_name = "PIXELS", requires = "vision",
+          value_parser = clap::value_parser!(u32).range(28..=1540))]
+    vision_side: Option<u32>,
     /// TCP port to bind on the configured host.
     #[arg(long)]
     port: Option<u16>,
 }
 
 /// Largest request body with `--vision`: a chat sends all its pictures with every turn.
-const PICTURE_BODY_BYTES: usize = 64 << 20;
+const PICTURE_BODY_BYTES: usize = 128 << 20;
 
 /// Leaves out the draft sources `--draft-sources` does not name.
 fn choose_sources(config: &mut moe_engine::EngineConfig, sources: &str) {
@@ -530,6 +536,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     choose_sources(&mut engine_config, &args.draft_sources);
     engine_config.pictures = backend.vision.is_some();
+    engine_config.picture_side = args.vision_side;
     if engine_config.pictures && std::env::var_os("MOE_MAX_BODY_BYTES").is_none() {
         config.max_body_bytes = PICTURE_BODY_BYTES;
     }

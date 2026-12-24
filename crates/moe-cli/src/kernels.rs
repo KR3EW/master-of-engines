@@ -87,7 +87,12 @@ pub fn run(args: &Args) -> Result<String, String> {
     let dir = Scratch(std::env::temp_dir().join(format!("moe-kernels-{}", std::process::id())));
     write_headers(&dir.0)?;
     let mut settings = profile::settings()?;
-    settings.retain(|s| args.only.as_ref().is_none_or(|o| s.0.contains(o)));
+    settings.retain(|s| match &args.only {
+        Some(only) => s.0.contains(only),
+        // The kernels of the image encoder have not run on the device yet, so they are not in
+        // the list of its profile either: `--only vision-` writes them.
+        None => !s.0.starts_with(profile::SEEING),
+    });
     if settings.is_empty() {
         return Err("--only: no setting has this in its name".into());
     }
@@ -109,12 +114,14 @@ pub fn run(args: &Args) -> Result<String, String> {
                         .and_then(|()| {
                             let screened = name.starts_with(profile::SCREENED);
                             let close = name.starts_with(profile::CLOSE);
+                            let rest = name.strip_prefix(profile::SEEING);
+                            let form = rest.and_then(|r| r.split('/').next());
                             walk(
                                 &dir.0,
                                 &file,
                                 *context,
                                 *chunk,
-                                (screened, close),
+                                (screened, close, form),
                                 (args.rounds, args.open_at),
                                 &access,
                             )
@@ -203,7 +210,7 @@ fn walk(
     file: &Path,
     context: u32,
     chunk: usize,
-    (screened, close): (bool, bool),
+    (screened, close, vision): (bool, bool, Option<&str>),
     (rounds, open_at): (Option<u32>, Option<u32>),
     access: &std::sync::Arc<moe_vk::compile::AccessTable>,
 ) -> Result<Recorded, String> {
@@ -241,6 +248,7 @@ fn walk(
         // A server without places for the later rounds does not open early.
         args.hold = Some(args.users.unwrap_or(1) + 3);
     }
+    args.vision = vision.map(str::to_owned);
     if screened {
         let vocab = crate::prepare::vocab(dir)?;
         args.screen = Some(std::sync::Arc::new(

@@ -97,6 +97,9 @@ pub struct DeviceConfig {
     /// `DeviceF16`. A device without the extension is an error, not a
     /// silent fallback. Off by default.
     pub cooperative: bool,
+    /// Let kernels read 16-bit values straight from buffers (`storageBuffer16BitAccess`): needed
+    /// by the attention of the image encoder. A device without it is an error. Off by default.
+    pub half_buffers: bool,
     /// Enable integer dot products of packed bytes (`shaderIntegerDotProduct`): needed by the
     /// screened output head. A device without them is an error. Off by default.
     pub integer_dot: bool,
@@ -133,6 +136,7 @@ impl Default for DeviceConfig {
             all_barriers: false,
             submission_guard: std::env::var(SUBMISSION_GUARD_ENV).map_or(true, |v| v.trim() != "0"),
             cooperative: false,
+            half_buffers: false,
             integer_dot: false,
             cache_walk: None,
             max_abort_s: None,
@@ -1622,6 +1626,19 @@ impl Gpu {
             }
             ext_names.push(c"VK_KHR_cooperative_matrix".as_ptr());
         }
+        if cfg.half_buffers {
+            let mut half = vk::PhysicalDeviceVulkan11Features::default();
+            let mut q2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut half);
+            // SAFETY: plain query on a live instance and physical device.
+            unsafe { instance.get_physical_device_features2(pd, &mut q2) };
+            if half.storage_buffer16_bit_access != vk::TRUE {
+                return Err(Error::Missing(
+                    "16-bit values in buffers are not available on this device".into(),
+                ));
+            }
+        }
+        let mut half_feature =
+            vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
         let mut coop_feature =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         if cfg.integer_dot {
@@ -1689,6 +1706,9 @@ impl Gpu {
         }
         if cooperative {
             dci = dci.push_next(&mut coop_feature).push_next(&mut f12_feature);
+        }
+        if cfg.half_buffers {
+            dci = dci.push_next(&mut half_feature);
         }
         if cfg.integer_dot {
             dci = dci.push_next(&mut dot_feature);
@@ -2362,7 +2382,7 @@ impl Gpu {
     pub fn make_ahead(&mut self, mut modules: Vec<Vec<u32>>) {
         self.finish_ahead(false);
         modules.retain(|m| {
-            audit::supported_module(m, self.cfg.cooperative)
+            audit::supported_module(m, self.cfg.cooperative, self.cfg.half_buffers)
                 || (self.cfg.integer_dot && audit::supported_dot_module(m))
         });
         let (device, layout) = (&self.device, self.layout);
@@ -2383,7 +2403,7 @@ impl Gpu {
 
     fn create_pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
         if audit::active()
-            && !audit::supported_module(spirv, self.cfg.cooperative)
+            && !audit::supported_module(spirv, self.cfg.cooperative, self.cfg.half_buffers)
             && !(self.cfg.integer_dot && audit::supported_dot_module(spirv))
         {
             audit::stop(format_args!("unsupported module {key}"))
@@ -2479,7 +2499,7 @@ impl Gpu {
             return Ok(*id);
         }
         if audit::active()
-            && !audit::supported_module(spirv, self.cfg.cooperative)
+            && !audit::supported_module(spirv, self.cfg.cooperative, self.cfg.half_buffers)
             && !(self.cfg.integer_dot && audit::supported_dot_module(spirv))
         {
             audit::stop(format_args!("unsupported module {key}"))

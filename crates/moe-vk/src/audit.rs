@@ -287,7 +287,7 @@ fn ready(n: u64, slow: u64, max: u64) -> bool {
 }
 // The exact server device enables neither shaderFloat16 nor cooperative matrices
 // nor VulkanMemoryModel. Check the actual module, including the guard.
-pub(crate) fn supported_module(w: &[u32], cooperative: bool) -> bool {
+pub(crate) fn supported_module(w: &[u32], cooperative: bool, half_buffers: bool) -> bool {
     if !cooperative {
         return exact_module(w);
     }
@@ -306,6 +306,8 @@ pub(crate) fn supported_module(w: &[u32], cooperative: bool) -> bool {
                 // kernel is chosen.
                 1 | 61 | 63..=68 => (),
                 9 => half = true,
+                // 16-bit values in storage buffers.
+                4433 if half_buffers => (),
                 5345 => memory = true,
                 6022 => matrix = true,
                 _ => return false,
@@ -369,12 +371,12 @@ fn cooperative_modules_need_the_enabled_memory_model() {
         w.extend([(2 << 16) | 17, c]);
     }
     w.extend([(3 << 16) | 14, 0, 3]);
-    assert!(supported_module(&w, true));
-    assert!(!supported_module(&w, false));
+    assert!(supported_module(&w, true, false));
+    assert!(!supported_module(&w, false, false));
     w[6] = 67;
-    assert!(supported_module(&w, true));
+    assert!(supported_module(&w, true, false));
     w[10] = 5346;
-    assert!(!supported_module(&w, true));
+    assert!(!supported_module(&w, true, false));
 }
 #[test]
 fn dot_modules_allow_nothing_else() {
@@ -389,11 +391,11 @@ fn dot_modules_allow_nothing_else() {
     let m = module(&[1, 61, 63, 64, 65, 6018, 6019], 1);
     assert!(supported_dot_module(&m));
     // Without the switch neither kind of device takes it.
-    assert!(!supported_module(&m, true));
+    assert!(!supported_module(&m, true, false));
     // Shuffle, ballot and quad together, as the products for eight rows have them: with matrix
     // instructions or without.
     let quads = module(&[1, 61, 64, 65, 68], 1);
-    assert!(supported_module(&quads, true) && supported_module(&quads, false));
+    assert!(supported_module(&quads, true, false) && supported_module(&quads, false, false));
     for c in [9, 5345, 6022, 6017] {
         assert!(!supported_dot_module(&module(&[1, c], 1)));
     }
