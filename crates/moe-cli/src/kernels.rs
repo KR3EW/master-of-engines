@@ -105,7 +105,8 @@ pub fn run(args: &Args) -> Result<String, String> {
     // Every setting is a backend of its own; the results are merged in the order of the list.
     let next = AtomicUsize::new(0);
     let done = Mutex::new(BTreeMap::new());
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    // A setting with a million tokens takes more than 1 GB; eight at once came to 8.3 GB.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
