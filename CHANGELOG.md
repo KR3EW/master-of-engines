@@ -10,6 +10,8 @@ Not released yet.
 - `moe tune --allow-rounding` also measures `mul_add` and `gdp_waves` at once, for one user and for several, without
   `--quick`. What gains most stays: one of them, or both. Neither this nor the line above needs a kernel that 0.2.2 does
   not have.
+- `moe tune` measures first what promises most for the number of users. It says before loading the model which switches it has
+  time for, and at the end which are still open.
 
 Nothing here has run on a device. Everything is off unless `moe tune` finds a gain and `--tuned` is given.
 

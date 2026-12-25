@@ -900,10 +900,149 @@ fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
             && (users < 4 || !s.name.starts_with("draft_group"))
     };
     let mut list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).filter(occurs).collect();
-    // Prompts and writing apart: the time limit then costs the least promising of each, and
-    // neighbours share the measurement without.
-    list.sort_by_key(|s| (!s.quick, s.part));
+    // What promises most comes first, because the time may be up after it. Then prompts and
+    // writing apart: the time limit costs the least promising of each, and neighbours share the
+    // measurement without.
+    let first = most_promising(users);
+    let place = |s: &Switch| first.iter().position(|n| *n == s.name);
+    list.sort_by_key(|s| (!s.quick, place(s).unwrap_or(first.len()), s.part));
     list
+}
+
+/// The switches with the largest computed gain for this number of users, in their order; none is
+/// measured. The others follow in the order of [`rules::SWITCHES`].
+fn most_promising(users: u32) -> &'static [&'static str] {
+    match users {
+        // Files a third faster; the rest promises a few percent.
+        1 => &["copy_blocks"],
+        // Between 10 and 4 percent.
+        2 => &[
+            "draft_group_together",
+            "pass_rule",
+            "join_prompts",
+            "draft_group_kept",
+        ],
+        // 19 percent; 25 and 6 with eight users.
+        4 => &["join_prompts"],
+        _ => &["join_prompts", "eight_rows_quad8"],
+    }
+}
+
+/// Nothing new begins without this many times the longest switch left: the winners together take
+/// about twice as long as one.
+const TIME_LEFT: u32 = 3;
+/// What [`Run::longest`] is before anything was measured.
+const LONGEST: Duration = Duration::from_secs(60);
+
+/// About how many seconds one reading of a task takes, from the speed of 0.2.0.
+fn seconds_of(task: Task, users: u32) -> f64 {
+    let read = |tokens: usize| 0.275 + 0.000_58 * tokens as f64;
+    let write = |tokens: u32| f64::from(tokens) / 72.0;
+    let question = read(60) + write(WRITE_TOKENS);
+    match task {
+        Task::Prompts => {
+            let each = PROMPTS.iter();
+            each.map(|(_, tokens, times)| *times as f64 * (read(*tokens) + write(8)))
+                .sum()
+        }
+        Task::Writing => 4.0 * (read(400) + write(WRITE_TOKENS)),
+        Task::Rounding => 2.0 * (read(900) + 0.8 * f64::from(FILE_TOKENS) / 130.0 + question),
+        Task::Sampling => 6.0 * question,
+        Task::Both { .. } => seconds_of(Task::Prompts, users) + seconds_of(Task::Writing, users),
+        Task::Together => {
+            // From one word of a user to the next one of the same user.
+            let word = match users {
+                2 => 0.020,
+                4 => 0.026,
+                _ => 0.053,
+            };
+            4.0 * (f64::from(users) * read(500) + f64::from(WRITE_TOKENS) * word)
+        }
+    }
+}
+
+/// How many of these a call of so many minutes has time for, by the rule of [`Run::switches`].
+/// Computed: nobody has seen `moe tune` run on a device.
+fn fit(users: u32, list: &[&Switch], minutes: u32) -> usize {
+    const LOADING: f64 = 150.0;
+    // New kernels take three rounds of proof, and going back takes one.
+    const PROOF: f64 = 4.0 * 12.0;
+    let limit = f64::from(minutes) * 60.0;
+    let (mut now, mut longest) = (LOADING, LONGEST.as_secs_f64());
+    let mut base = None;
+    for (i, s) in list.iter().enumerate() {
+        if now + longest * f64::from(TIME_LEFT) > limit {
+            return i;
+        }
+        let task = task(s);
+        let shared = base == Some(task) && !s.rounds;
+        let mut takes = seconds_of(task, users) * if shared { 3.0 } else { 4.0 };
+        if new_kernels(s) {
+            takes += PROOF;
+        }
+        if s.rounds {
+            // The question where two answers part.
+            takes += 3.0 * f64::from(users);
+        }
+        now += takes;
+        longest = longest.max(takes);
+        base = (!s.rounds).then_some(task);
+    }
+    list.len()
+}
+
+fn names_of(list: &[&Switch]) -> String {
+    let names: Vec<&str> = list.iter().map(|s| s.name).collect();
+    names.join(", ")
+}
+
+/// Said before the model is loaded: what there is time for, and what has to wait.
+fn outlook(users: u32, list: &[&Switch], minutes: u32, quick: bool) -> String {
+    let (now, waiting) = list.split_at(fit(users, list, minutes));
+    if list.is_empty() {
+        return "every switch of this call is measured already".into();
+    }
+    if waiting.is_empty() {
+        let all = names_of(now);
+        return format!("computed, not measured: {minutes} minutes are enough for {all}");
+    }
+    let has = match now {
+        [] => "there is no time for any switch".to_owned(),
+        [one] => format!("there is time for one switch only, {}", one.name),
+        _ => format!("there is time for {}: {}", now.len(), names_of(now)),
+    };
+    let more = if quick {
+        "Start without --quick to measure everything"
+    } else {
+        "The next call goes on with them; --minutes gives this one more time"
+    };
+    format!(
+        "computed, not measured: in {minutes} minutes {has}. Waiting: {}. {more}",
+        names_of(waiting)
+    )
+}
+
+/// Said at the end: what no call has measured yet. `list`: the switches of this call, `all`: those
+/// of a call without `--quick`.
+fn still_open(work: &Work, list: &[&'static Switch], all: &[&'static Switch]) -> Option<String> {
+    let open = |s: &&&'static Switch| {
+        !work.blocks.contains_key(s.name) && !work.left_out.contains_key(s.name)
+    };
+    let here: Vec<&Switch> = list.iter().filter(open).copied().collect();
+    let in_list = |s: &&&'static Switch| list.iter().any(|l| l.name == s.name);
+    let rest = all.iter().filter(open).filter(|s| !in_list(s));
+    let rest: Vec<&Switch> = rest.copied().collect();
+    let mut out = Vec::new();
+    if !here.is_empty() {
+        out.push(format!(
+            "not measured yet: {}; the same command goes on with them",
+            names_of(&here)
+        ));
+    }
+    if !rest.is_empty() {
+        out.push(format!("only without --quick: {}", names_of(&rest)));
+    }
+    (!out.is_empty()).then(|| out.join(". "))
 }
 
 /// The switches of `--sampling`.
@@ -1053,8 +1192,7 @@ impl Run<'_> {
             if work.blocks.contains_key(s.name) || work.left_out.contains_key(s.name) {
                 continue;
             }
-            // The winners together take about twice as long as one switch.
-            if Instant::now() + self.longest * 3 > self.deadline {
+            if Instant::now() + self.longest * TIME_LEFT > self.deadline {
                 say("the time is used up; the next call goes on with what is left");
                 break;
             }
@@ -1433,6 +1571,17 @@ pub fn run(args: &Args) -> Result<String, String> {
     if args.allow_rounding {
         say_what_can_change(args.users);
     }
+    let list = if args.sampling {
+        sampling()
+    } else {
+        chosen(args.users, args.quick, args.allow_rounding)
+    };
+    if let Some(work) = progress.users.get(&args.users) {
+        let left =
+            |s: &&Switch| !work.blocks.contains_key(s.name) && !work.left_out.contains_key(s.name);
+        let left: Vec<&Switch> = list.iter().copied().filter(left).collect();
+        say(&outlook(args.users, &left, minutes, args.quick));
+    }
     say("loading the model; this takes minutes");
     let Some((mut machine, prompts)) = load(args, &line)? else {
         return again();
@@ -1449,18 +1598,23 @@ pub fn run(args: &Args) -> Result<String, String> {
         users: args.users,
         allow_rounding: args.allow_rounding,
         quick: args.quick,
-        longest: Duration::from_secs(60),
+        longest: LONGEST,
     };
     let watch = Watch::start(Path::new("/sys"));
-    let list = if args.sampling {
-        sampling()
-    } else {
-        chosen(args.users, args.quick, args.allow_rounding)
-    };
     let done = run
         .switches(&mut machine, &list)
         .and_then(|()| run.winners(&mut machine));
     let sensors = watch.medians();
+    if !matches!(done, Err(End::Broken(_))) {
+        let all = if args.sampling {
+            list.clone()
+        } else {
+            chosen(args.users, false, args.allow_rounding)
+        };
+        if let Some(open) = still_open(run.work(), &list, &all) {
+            say(&open);
+        }
+    }
     match done {
         Ok((names, block)) => {
             let t = run.found(&names, block.as_ref(), sensors);
@@ -1876,6 +2030,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The time may be up after the first switch, so that has to be the one that promises most.
+    #[test]
+    fn the_most_promising_switch_is_measured_first() {
+        for (users, rounding, first) in [
+            (1, true, "copy_blocks"),
+            (2, false, "draft_group_together"),
+            (2, true, "draft_group_together"),
+            (4, false, "join_prompts"),
+            (4, true, "join_prompts"),
+            (8, false, "join_prompts"),
+            (8, true, "join_prompts"),
+        ] {
+            for quick in [true, false] {
+                let list = chosen(users, quick, rounding);
+                assert_eq!(list[0].name, first, "{users} users, {rounding}, {quick}");
+            }
+        }
+        for users in [1, 2, 4, 8] {
+            let list = chosen(users, true, true);
+            for n in most_promising(users) {
+                assert!(list.iter().any(|s| s.name == *n), "{users} users, {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_says_what_it_has_time_for() {
+        let of = |users, quick, rounding| {
+            let list = chosen(users, quick, rounding);
+            let minutes = if quick { 15 } else { 45 };
+            let waiting = list[fit(users, &list, minutes)..].iter().map(|s| s.name);
+            let waiting: Vec<&str> = waiting.collect();
+            let text = outlook(users, &list, minutes, quick);
+            println!("{users} users: {text}");
+            (waiting, text)
+        };
+        for rounding in [false, true] {
+            let (waiting, text) = of(8, true, rounding);
+            assert_eq!(waiting.len(), if rounding { 3 } else { 2 });
+            assert!(text.contains("one switch only, join_prompts. Waiting: eight_rows_quad8"));
+            assert!(text.ends_with("Start without --quick to measure everything"));
+        }
+        for users in [1, 2, 4] {
+            // The promising one at least.
+            assert!(of(users, true, true).0.len() < chosen(users, true, true).len());
+        }
+        assert!(of(1, false, true).0.len() < 6);
+        // What docs/tuning.md says.
+        for users in [1, 2, 4] {
+            let (waiting, text) = of(users, false, false);
+            assert!(waiting.is_empty() && text.contains("45 minutes are enough"));
+        }
+        let (waiting, text) = of(8, false, false);
+        assert_eq!(waiting, ["mtp_context"]);
+        assert!(text.contains("The next call goes on"));
+        assert!(of(8, false, true).0.contains(&"mul_add_waves_users"));
+        let list = chosen(8, true, false);
+        assert_eq!(fit(8, &list, 5), 0);
+        assert!(outlook(8, &list, 5, true).contains("no time for any"));
+        assert!(outlook(8, &[], 15, true).contains("already"));
+    }
+
+    #[test]
+    fn the_end_says_what_is_still_open() {
+        let (list, all) = (chosen(8, true, false), chosen(8, false, false));
+        let mut work = Work::default();
+        let block = Block {
+            before: Reading::default(),
+            first: Reading::default(),
+            second: Reading::default(),
+            after: Reading::default(),
+            likeness: None,
+        };
+        work.blocks.insert("join_prompts".into(), block.clone());
+        work.left_out.insert("mtp_context".into(), "why".into());
+        let text = still_open(&work, &list, &all).unwrap();
+        assert!(text.starts_with("not measured yet: eight_rows_quad8, pass_rule; the same"));
+        assert!(text.contains("only without --quick: attn_fetch_users"));
+        assert!(!text.contains("mtp_context") && !text.contains("join_prompts"));
+        for s in &all {
+            work.blocks.insert(s.name.into(), block.clone());
+        }
+        assert_eq!(still_open(&work, &list, &all), None);
     }
 
     /// The less likely of the two words counts, and one that is not in the list is far away.

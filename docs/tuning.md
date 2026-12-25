@@ -14,7 +14,7 @@ everything else that runs makes the measurement less certain.
 
 | Option | |
 |---|---|
-| `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes |
+| `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes; with `--users` those that matter most there |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
 | `--sampling` | only what helps requests with `top_p` or `top_k` (`head_rank`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
 | `--minutes N` | another time limit |
@@ -22,11 +22,18 @@ everything else that runs makes the measurement less certain.
 | `--prompt-weights original` | measure with the published weights for prompts, as `moe serve` with this option. All switches can be measured; for `dense_blocks` some copies are written again from the model files, a few seconds each time |
 | `--fresh` | forget what earlier calls measured for this number of users |
 
-The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the
-next call goes on with what is left. One call should do for everything without `--allow-rounding`, except with eight users:
-there `mtp_context` waits for a second one. With `--allow-rounding`, one user may need a second call and eight users do.
-`--quick` with eight users has time for one switch only, so leave it out there. If the file of `--head-screen` is missing, `moe tune` makes it first, once, and
-loads the model again; that takes some minutes and is not part of the limit.
+The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the next call goes on
+with what is left. The switch that promises most is measured first. Before the model is loaded, `moe tune` says how many
+switches it has time for and which have to wait, and at the end which are still open.
+
+- Without `--allow-rounding` one call should do for everything, except with eight users: there `mtp_context` waits for a
+  second one.
+- With `--allow-rounding` one user may need a second call, and eight users do.
+- `--quick` with eight users has time for one switch only, `join_prompts`. It promises most there, by far. For everything
+  else start without `--quick`.
+
+If the file of `--head-screen` is missing, `moe tune` makes it first, once, and loads the model again; that takes some
+minutes and is not part of the limit.
 
 ## What it does
 
