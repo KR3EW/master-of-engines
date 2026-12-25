@@ -162,6 +162,8 @@ pub struct EngineConfig {
     /// ([`EngineConfig::exact_reuse`]). A request that comes sooner reads the answer itself,
     /// together with what is new, in one piece instead of two.
     pub settle_after: Duration,
+    /// How often the client of a request that waits for others hears so.
+    pub waiting_every: Duration,
     /// How long no request must have come before the backend proves longer conversations
     /// ([`moe_core::Backend::prove_longer`]). A request that needs one does not wait for this.
     pub prove_after: Duration,
@@ -253,6 +255,7 @@ impl Default for EngineConfig {
             read_pause: Duration::ZERO,
             read_pause_long: Duration::ZERO,
             settle_after: Duration::ZERO,
+            waiting_every: Duration::from_secs(10),
             prove_after: Duration::from_secs(3),
             spare_after: Duration::from_secs(20),
             prefill_chunk: 0,

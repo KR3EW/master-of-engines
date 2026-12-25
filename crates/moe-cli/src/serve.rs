@@ -391,16 +391,13 @@ impl Sharing {
     }
 }
 
-/// Growing conversation memory is for one user so far: with several the memory is not proven to
-/// be enough at every moment. An error if more are asked for.
-fn grows_for_one(backend: &model::BackendArgs) -> Result<(), String> {
-    match backend.users {
-        Some(users) if backend.grow_context && users > 1 => Err(format!(
-            "--grow-context serves one user at a time so far; leave it out for --users {users}, \
-             or start without --users"
-        )),
-        _ => Ok(()),
+/// An answer that gave its memory to others is computed once more and has to come out the same;
+/// long copied chains are rounded differently beside other users.
+fn grows_with_blocks(backend: &model::BackendArgs) -> Result<(), String> {
+    if backend.grow_context && backend.users.unwrap_or(1) > 1 && model::copy_blocks(backend) {
+        return Err("--copy-blocks does not go with --grow-context for several users".into());
     }
+    Ok(())
 }
 
 /// One sentence for the start log: what the free memory is enough for.
@@ -520,8 +517,8 @@ pub fn run(args: &Args) -> Result<String, String> {
     if backend.accuracy == Some(crate::calibrate::Accuracy::Close) && !backend.rehearsal {
         crate::tuned::allow_close()?;
     }
-    grows_for_one(&backend)?;
     backend.resolve_profile()?;
+    grows_with_blocks(&backend)?;
     if backend.profile.is_some() && backend.vision.is_some() && !backend.rehearsal {
         // Known now, not after minutes of loading.
         return Err(
@@ -652,9 +649,9 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.max_concurrent = engine_config.max_active;
     }
     if backend.grow_context {
-        // One at a time, whatever the engine would take: see `grows_for_one`.
-        engine_config.max_active = 1;
-        config.max_concurrent = 1;
+        // As many at a time as were asked for, whatever the engine would take.
+        engine_config.max_active = backend.users.unwrap_or(1) as usize;
+        config.max_concurrent = engine_config.max_active;
         // Every conversation stays until its memory is needed.
         engine_config.max_held = moe_engine::HOLD_ALL;
         engine_config.exact_reuse = Some(model::exact_reuse(&loaded));
@@ -706,6 +703,17 @@ pub fn run(args: &Args) -> Result<String, String> {
         }
     }
     let rehearsal = backend.rehearsal;
+    if rehearsal
+        && backend.grow_context
+        && let model::AnyBackend::Vulkan(vk) = &mut loaded.backend
+    {
+        let users = backend.users.unwrap_or(1) as usize;
+        let format = moe_vk::kvstore::StorePrecision::from_name(backend.conversation_format())
+            .ok_or("--conversation-format: f32, f16 or fp8")?;
+        let done = model::rehearse_long(vk, users, format)
+            .map_err(|e| format!("long conversations of {users} users: {e}"))?;
+        log(&done);
+    }
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;
@@ -912,19 +920,19 @@ mod tests {
     }
 
     #[test]
-    fn growing_memory_is_refused_for_several_users() {
+    fn growing_memory_goes_with_several_users_but_not_with_blocks() {
         let check = |more: &[&str]| {
-            let line = [&["serve", "--model", "m"], more].concat();
+            let line = [&["serve", "--model", "m", "--grow-context"], more].concat();
             let args = Line::try_parse_from(line).unwrap().args;
-            grows_for_one(&args.backend)
+            grows_with_blocks(&args.backend)
         };
-        assert!(check(&["--grow-context"]).is_ok());
-        assert!(check(&["--grow-context", "--users", "1"]).is_ok());
-        assert!(check(&["--users", "8"]).is_ok());
-        for users in ["2", "8"] {
-            let e = check(&["--grow-context", "--users", users]).unwrap_err();
-            assert!(e.contains("one user") && e.contains(users), "{e}");
+        for users in ["1", "2", "4", "8"] {
+            assert!(check(&["--users", users]).is_ok());
         }
+        let blocks = ["--copy-rows", "8", "--copy-blocks"];
+        assert!(check(&blocks).is_ok());
+        let e = check(&[&blocks[..], &["--users", "2"]].concat()).unwrap_err();
+        assert!(e.contains("--copy-blocks"), "{e}");
     }
 
     /// Reading together is off unless asked for, and never for more prompts than users.

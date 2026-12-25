@@ -93,8 +93,7 @@ Three more switches with the same output either way; the preset has the second:
   has a place of its own for its rare tokens. It takes about 80 MB more memory. In rare cases a draft is
   another token than alone, because no frequent token has to make room; what is written is the
   same, because every draft is verified. What cannot go together (more than one draft step, a
-  sampler with `top_p`, `--grow-context`) is drafted one after the other. Not measured on a
-  device yet.
+  sampler with `top_p`) is drafted one after the other. Not measured on a device yet.
 - `write.fast.moe_up` = `first` lets the product of the routed experts' sum run beside the first
   product of the shared expert in passes of two and more rows; the second one then writes the
   layer. One step less in each of the 28 layers with experts. The bits are the same.

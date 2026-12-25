@@ -1330,6 +1330,12 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
                 }
                 continue;
             }
+            Some(Some(Event::Waiting)) => {
+                if sink.send_raw(": waiting\n\n".to_owned()).await.is_err() {
+                    return Outcome::Gone;
+                }
+                continue;
+            }
             Some(Some(Event::End(finish))) => {
                 let reason = match &finish.reason {
                     FinishReason::Stop => "stop",

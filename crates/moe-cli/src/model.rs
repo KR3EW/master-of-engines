@@ -1830,6 +1830,71 @@ fn warm_groups(
     Ok(())
 }
 
+/// Rehearsal: `users` conversations as long as the stores have addresses for, together in write
+/// passes and drafts, as after hours of use. What the lists and tables of a pass are too small
+/// for, or what one submission would take too long for, shows here and not in an answer.
+pub fn rehearse_long(
+    vk: &mut VkBackend,
+    users: usize,
+    format: moe_vk::kvstore::StorePrecision,
+) -> Result<serde_json::Value, moe_vk::Error> {
+    use moe_core::{Backend as _, PassOptions};
+    let desc = vk.desc();
+    let (vocab, mtp) = (desc.vocab, desc.mtp.is_some());
+    let options = PassOptions { mtp_context: mtp };
+    let most = moe_vk::backend::memory::most_tokens(format, moe_vk::attn::AttnShape::NANO.head_dim);
+    let each = (vk.max_context() as usize).min(most as usize / users) - 2048;
+    let chunk = vk.prefill_chunk().unwrap_or(2048);
+    let mut convs: Vec<(u64, usize)> = (0..users as u64).map(|k| (301 + k, each)).collect();
+    for c in &convs {
+        vk.open(c.0)?;
+        read_prompt(vk, c.0, each, chunk)?;
+    }
+    let draws = |n: usize| -> Vec<Option<moe_vk::head::SampleSpec>> {
+        let one = |i| moe_vk::head::SampleSpec {
+            top_k: 0,
+            position: (each + i + 1) as u64,
+            temperature: 1.0,
+            top_p: 1.0,
+            min_p: 0.005,
+            seed: 1,
+        };
+        (0..n).map(|i| Some(one(i))).collect()
+    };
+    let tokens = warm_tokens(10, 8, vocab);
+    let mut passes = Vec::new();
+    for n in [users, 8.min(2 * users)] {
+        let rows = warm_spread(&convs, n, &tokens);
+        vk.forward_draw(&rows, &options, &draws(n))?;
+        passes.push(serde_json::json!({"rows": n, "submissions": vk.last.submissions}));
+        vk.commit(&(0..n as u32).collect::<Vec<_>>())?;
+        for (i, c) in convs.iter_mut().enumerate() {
+            c.1 += (n - i.min(n)).div_ceil(users);
+        }
+    }
+    let mut together = 0;
+    if mtp && vk.drafts_together() > 1 {
+        let before = vk.grouped_drafts().0;
+        // More context than one submission may score is drafted one after the other.
+        let refused = warm_groups(vk, &convs, tokens[0]).is_err();
+        together = vk.grouped_drafts().0 - before;
+        if refused && together == 0 {
+            for c in &convs {
+                vk.mtp_draft(c.0, tokens[0], 1)?;
+            }
+        }
+    }
+    let plans = vk.write_plans();
+    let longest = plans.iter().map(|p| p.2).fold(0.0, f64::max);
+    for c in convs {
+        vk.close(c.0)?;
+    }
+    Ok(
+        serde_json::json!({"event": "rehearsed_long", "users": users, "tokens_each": each,
+        "passes": passes, "longest_estimate_s": longest, "drafts_together": together}),
+    )
+}
+
 /// A chain of rows of one conversation from position `start`.
 fn warm_chain(
     conversation: u64,

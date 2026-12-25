@@ -206,6 +206,9 @@ pub enum Event {
         /// Prompt tokens taken from a cache.
         cached: u32,
     },
+    /// The request waits for others and goes on by itself. Streams get a comment line, which
+    /// clients skip, so that nobody takes the silence for a broken connection.
+    Waiting,
     /// A generated token. The end-of-sequence token may be sent or left out.
     Token {
         /// The token id.

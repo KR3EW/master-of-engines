@@ -939,13 +939,19 @@ impl VkBackend {
 
     /// Pages and programs for `rows` draft rows of a conversation.
     pub(super) fn room_for_draft(&mut self, conversation: u64, rows: usize) -> Result<()> {
+        self.room_for_drafts(&[conversation], rows)
+    }
+
+    /// The same for `rows` draft rows of each of these conversations in one step.
+    pub(super) fn room_for_drafts(&mut self, conversations: &[u64], rows: usize) -> Result<()> {
         if self.memory.is_none() {
             return Ok(());
         }
         // A draft follows a pass over perhaps more conversations: only up.
         let page = self.opts.page_tokens as usize;
-        let len = self.convs.get(&conversation).map_or(0, |c| c.tokens.len());
-        let need = (len + rows).div_ceil(page) * page;
+        let len = |c| self.convs.get(c).map_or(0, |c| c.tokens.len());
+        let pages = conversations.iter().map(|c| (len(c) + rows).div_ceil(page));
+        let need = pages.sum::<usize>() * page;
         if let Some(c) = self
             .memory
             .as_ref()
@@ -954,7 +960,7 @@ impl VkBackend {
         {
             self.apply_reach(c);
         }
-        if self.have_pages(self.pages_for(rows as u64))? {
+        if self.have_pages(self.pages_for((rows * conversations.len()) as u64))? {
             Ok(())
         } else {
             Err(Error::NoRoom("a draft needs a new page".into()))

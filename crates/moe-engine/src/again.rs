@@ -70,6 +70,10 @@ impl Sink for Again {
         self.broken || self.inner.cancelled()
     }
 
+    fn waiting(&mut self) {
+        self.inner.waiting();
+    }
+
     fn written(&self) -> u32 {
         u32::try_from(self.sent.len()).unwrap_or(u32::MAX)
     }

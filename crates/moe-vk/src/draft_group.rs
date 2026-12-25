@@ -4,7 +4,7 @@
 //! once for all rows. Every row has its own token, hidden state, keys and list, and its draw has
 //! the noise of its own conversation. Nothing is committed: like every draft, these are verified
 //! by the pass behind them. What cannot go together (another depth, a sampler the device does not
-//! know, growing memory, a list too long for its place) is drafted one after the other as ever.
+//! know, a list too long for its place, more context than one submission may score) is drafted one after the other as ever.
 use super::*;
 use crate::head::DraftGroup;
 use moe_core::DraftAsk;
@@ -84,13 +84,22 @@ impl VkBackend {
         out
     }
 
+    /// The recorded write passes: rows, submissions and the longest estimate of one in seconds.
+    pub fn write_plans(&self) -> Vec<(u32, usize, f64)> {
+        let plans = self.programs.iter().map(|((rows, _), p)| {
+            let plan = &p.program.plan;
+            (*rows, plan.submissions.len(), plan.longest_estimate())
+        });
+        let mut out: Vec<_> = plans.collect();
+        out.sort_by_key(|p| p.0);
+        out
+    }
+
     /// Conversations that can draft in one step with the kernels in use.
     pub(super) fn group_size(&self) -> usize {
         let on = self.kernels.fast.draft_group == DraftGroup::Together
             && self.opts.draft_shortlist_in_step
             && !self.opts.gpu_timestamps
-            // Growing memory moves the stores the step is recorded for.
-            && self.memory.is_none()
             && self.mtp.as_ref().is_some_and(|m| m.chain_enabled);
         if on { MOST } else { 1 }
     }
@@ -145,6 +154,9 @@ impl VkBackend {
         self.discard()?;
         self.last = PassCounters::default();
         let stage = if asks.len() == 2 { 2 } else { MOST as u32 };
+        // The step reads the keys of all of them.
+        let ids: Vec<u64> = asks.iter().map(|a| a.conversation).collect();
+        self.room_for_drafts(&ids, 1)?;
         if !self.ensure_group(stage)? {
             return Ok(None);
         }

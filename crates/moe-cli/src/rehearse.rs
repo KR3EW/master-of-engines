@@ -29,6 +29,9 @@ pub struct Args {
     /// Users of this start.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
     users: u32,
+    /// With `grow` among the switches: the longest conversation, in tokens.
+    #[arg(long, conflicts_with = "tune")]
+    context: Option<u32>,
     /// Go through what `moe tune` does between its measurements instead.
     #[arg(long, conflicts_with = "with")]
     tune: bool,
@@ -131,8 +134,8 @@ fn place(name: &str) -> Option<&'static Place> {
 /// are no fault.
 fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
     let has = |name: &str| with.iter().any(|w| w.split('=').next() == Some(name));
-    if has("grow") && users > 1 {
-        return Some("--grow-context serves one user at a time");
+    if has("grow") && users > 1 && has("copy_blocks") {
+        return Some("--copy-blocks does not go with --grow-context");
     }
     if has("conversation_format") {
         return Some("unsupported device profile");
@@ -334,7 +337,10 @@ pub fn run(args: &Args) -> Result<String, String> {
         return crate::tune::rehearse(&model, args.users, args.prompt_weights, args.part);
     }
     let file = scratch.0.join("profile.json");
-    let serve = arguments(&model, &file, args.users, &with)?;
+    let mut serve = arguments(&model, &file, args.users, &with)?;
+    if let Some(context) = args.context {
+        serve.backend.max_context = context;
+    }
     crate::serve::run(&serve)?;
     let contexts = contexts_that_fit(serve)?;
     Ok(

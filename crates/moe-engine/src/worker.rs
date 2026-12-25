@@ -33,6 +33,8 @@ pub(crate) trait Sink: Send {
     fn send(&mut self, event: Event) -> bool;
     /// `true` once the receiver asked to stop or went away.
     fn cancelled(&self) -> bool;
+    /// A sign of life: the request waits for others and goes on by itself.
+    fn waiting(&mut self) {}
     /// Tokens the receiver has of an answer that is computed once more ([`Again`]).
     fn written(&self) -> u32 {
         0
@@ -1129,6 +1131,8 @@ struct Worker<B: Backend> {
     max_draft_rows: usize,
     /// Passes still due before reading goes on, so that every writing conversation gets a row.
     owed_passes: usize,
+    /// When those who wait were last told so.
+    told: Instant,
 }
 
 /// A seed for a request that brought none. 53 bits, so that it survives JSON clients that
@@ -1689,6 +1693,7 @@ impl<B: Backend> Worker<B> {
             shortlist_max_miss,
             max_draft_rows: max_rows,
             owed_passes: 0,
+            told: Instant::now(),
             cost_profile_name: device_cost.map(|c| c.name).unwrap_or_default(),
             config,
             prefill_chunk,
@@ -3867,6 +3872,25 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// Tells everybody whose request waits that it is not forgotten: clients and proxies end a
+    /// stream that is silent for minutes.
+    fn tell_waiting(&mut self) {
+        if self.told.elapsed() < self.config.waiting_every {
+            return;
+        }
+        self.told = Instant::now();
+        let queued = self.waiting.iter_mut().chain(&mut self.background);
+        let on_disk = self.disk.iter_mut().flat_map(|d| &mut d.queue);
+        for (_, sink, _) in queued.chain(on_disk) {
+            sink.waiting();
+        }
+        for job in &mut self.jobs {
+            if job.halted || job.writing_since.is_none() || job.sink.written() > 0 {
+                job.sink.waiting();
+            }
+        }
+    }
+
     /// Ends everything; used when the engine stops.
     fn abort_all(&mut self, message: &str) {
         // Shutdown interrupts the stream, but is not a backend fault. Cleanup
@@ -4202,6 +4226,7 @@ pub(crate) fn run<B: Backend>(
         worker.write();
         worker.tend_memory();
         worker.park_rest();
+        worker.tell_waiting();
         worker.publish();
     }
     worker.abort_all("the engine was shut down");

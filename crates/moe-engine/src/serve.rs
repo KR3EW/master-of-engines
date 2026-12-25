@@ -64,6 +64,11 @@ impl Sink for ServerSink {
     fn cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
+
+    fn waiting(&mut self) {
+        // Whoever has gone is found by `cancelled`.
+        let _ = self.0.blocking_send(moe_server::Event::Waiting);
+    }
 }
 
 impl moe_server::Engine for Engine {
