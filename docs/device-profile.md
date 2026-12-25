@@ -133,7 +133,10 @@ check is a per-product bound, not a promise of bit equality to scalar FP32.
 Paired experts also have a different reduction order from the list path. They
 read the generation layout directly, changing the word addresses rather than
 repacking expert weights. Dense panels stay resident. The indexer uses the
-`p64m` union. For fewer than 4096 new prompt tokens the chunk limit is 4096; otherwise
+`p64m` union. With `prefill.sieve` the matrix instructions only decide which positions are scored exactly.
+Vulkan promises no accuracy for them; AMD documents that they compute in FP32. The margin covers the
+worst that sums in FP32 can do, in any order and with every step rounded to either side, so the lists
+are those of the exact scores. For fewer than 4096 new prompt tokens the chunk limit is 4096; otherwise
 it is 10240. `--prefill-chunk` accepts 4096, 8192, 10240 and 12288. Every chunk reads
 nearly all experts once, so a larger limit can save a pass, but it needs more
 workspace: the memory plan refuses 12288 at the longest context. Prefix hits count
@@ -424,13 +427,13 @@ without it. Rows whose list becomes too long use the full matrix.
 
 - **The file.** It is made on this machine from the checkpoint and is not part of a release:
   `head-screen-<key>.bin`, 535 MB, in `DIR`, or without `DIR` in `$XDG_CACHE_HOME/moe` or
-  `~/.cache/moe`. The key names the checkpoint, the recipe and the version of the form. A file of an earlier version is
-  not used: the log names it, and a new one is made the same way.
+  `~/.cache/moe`. The key names the checkpoint, the recipe and the version of the form. The file
+  of 0.2.0 is converted at the start, in some seconds and without rounding, and used until the next start has a new one.
 - **First start.** Nothing takes longer: the server starts without the file and is ready as
-  always. When no request has come for 20 seconds it reads 16 short built-in texts, one writing
+  always. When no request has come for 20 seconds it reads 40 short built-in texts, one writing
   pass at a time, then computes the file on four cores. A request interrupts both. The log says
   what happens and how far it is (`"event":"preparation"`), and the file is used from the next
-  start on. It takes about two minutes of idle time and up to 2.5 GB of host memory meanwhile.
+  start on. It takes about three minutes of idle time and up to 2.5 GB of host memory meanwhile.
   Texts of users are never used.
 - **Later starts** check size, SHA-256, checkpoint and recipe, and compare the file with the
   matrix on the device. A damaged file is made again in the same way.

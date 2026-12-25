@@ -420,10 +420,11 @@ void main() {
 /// every token from its logit up, so its rank and the weight before it are complete, and the
 /// weight of the whole row is at least that of the list. Any other row goes to the full method.
 ///
-/// `MARGIN` covers what binary32 loses, without chance: a sum of at most 4096 terms in 64 lanes
-/// passes 70 additions (`4.2e-6`), an exponent off by three roundings of a value of at most 88
-/// changes its weight by `1.6e-5`, what lies below that weighs less than `4096 e^-87` together, and
-/// the exponential itself is good to `1e-6`; both sides of the comparison have it.
+/// `MARGIN` covers what binary32 loses, without chance and with every step rounded to either
+/// neighbour: a sum of at most 4096 terms in 64 lanes passes 70 additions (`8.4e-6`), an exponent
+/// off by three roundings of a value of at most 88 changes its weight by `3.2e-5`, what lies below
+/// that weighs less than `4096 e^-87` together, and the exponential itself is good to `2e-6`; both
+/// sides of the comparison have it.
 const RANK_PLACE: &str = r#"
 layout(std430, set = 0, binding = 2) readonly buffer B2 { uint q[]; } Q;
 void main() {

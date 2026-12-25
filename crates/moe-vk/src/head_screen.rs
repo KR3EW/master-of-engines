@@ -13,8 +13,8 @@
 //! binary64 and rounded up. The rotation only decides how tight the bound is, never whether it
 //! holds.
 //!
-//! What the bound asks of a driver: binary32 sums and products rounded to a neighbour, and
-//! nothing about subnormal numbers. `B` holds no subnormal FP16 number (what would be one is zero
+//! What the bound asks of a driver: binary32 sums and products rounded to a neighbour, the farther
+//! one included as Vulkan allows, and nothing about subnormal numbers. `B` holds no subnormal FP16 number (what would be one is zero
 //! and part of `I - A^T B`), and the length of the state is taken `1e-12` too large, which is more
 //! than all binary32 results together lose if they are flushed to zero.
 use super::*;
@@ -27,7 +27,7 @@ const FINE: usize = 1536;
 const S4: f64 = 0.335;
 const S2: f64 = 0.28;
 /// Share of the radius of the first step that rounding may leave in the second (16 roundings).
-const BACK: f64 = 2e-6;
+const BACK: f64 = 2.5e-6;
 /// Slots of a bound: nine bands, input rounding, everything relative to `|x|`, unused.
 const SLOTS: usize = 12;
 /// Words per token of the first step, and of the second.
@@ -193,6 +193,19 @@ impl ScreenBasis {
         }
     }
 
+    /// Upper bound of the spectral norm of `B`: `|B|^2 <= |B B^T|_F`.
+    fn stretch(b: &[f32]) -> f64 {
+        let mut rows = vec![0f64; DIM];
+        parallel(&mut rows, 1, |first, part| {
+            for (r, o) in part.iter_mut().enumerate() {
+                let own = &b[(first + r) * DIM..][..DIM];
+                let others = b.as_chunks::<DIM>().0.iter();
+                *o = others.map(|other| dot64(own, other).powi(2)).sum();
+            }
+        });
+        rows.iter().sum::<f64>().sqrt().sqrt() * 1.0001
+    }
+
     /// Upper bound of the spectral norm of `I - A^T B`: `|E|^2 <= |E^T E|_F`.
     fn defect(&self, b: &[f32]) -> f64 {
         let turn = |x: &[f32]| -> Vec<f32> {
@@ -253,9 +266,29 @@ fn band(i: usize) -> usize {
     }
 }
 
-/// Beginning of the file. A file of an earlier version (`MOESCRD4`) held subnormal numbers, so its
-/// bounds leaned on the driver; it is refused and made again.
+/// Beginning of the file.
 const MAGIC: &[u8; 8] = b"MOESCRD5";
+/// The same of version 0.2.0: [`ScreenData::from_earlier`].
+const EARLIER: &[u8; 8] = b"MOESCRD4";
+
+/// What the rounding of the device depends on: both norms of `B` and that of the mean row.
+struct Rounding {
+    bf: f64,
+    b2: f64,
+    muf: f64,
+}
+
+impl Rounding {
+    /// Bound of it relative to `|x|` and to the scale `s` of a token, for the lengths `q` of the
+    /// stored row and `y` of the row itself in that scale. Every step may round to the farther
+    /// neighbour. 200 of them follow each other in the rotation, where the terms add up to
+    /// `|B|_F |x|`; 160 in sums that reach `|Y| |x'|`, with `|x'|` at most the spectral norm of
+    /// `B` times `|x|`; then the mean.
+    fn on_device(&self, q: f64, y: f64, s: f64) -> f64 {
+        const STEP: f64 = 1.0 / 8_388_608.0;
+        STEP * (q.max(y) * (210.0 * self.bf + 170.0 * self.b2) + 200.0 * self.muf / s)
+    }
+}
 
 /// The stored forms of a matrix, ready for the device.
 #[derive(Debug, Clone, PartialEq)]
@@ -290,6 +323,11 @@ impl ScreenData {
         let bf = norm64(b.iter().map(|x| f64::from(*x))) * 1.0001;
         let af = norm64(basis.a.iter().map(|x| f64::from(*x))) * 1.0001;
         let muf = norm64(basis.mu.iter().map(|x| f64::from(*x))) * 1.0001;
+        let rounding = Rounding {
+            bf,
+            b2: ScreenBasis::stretch(&b),
+            muf,
+        };
         let root: Vec<f64> = basis.weight.iter().map(|g| f64::from(*g).sqrt()).collect();
         // Per token: codes, refinement codes, scale, norms of both steps (binary64).
         let unit = HEADER + MORE + 1 + 4 * SLOTS;
@@ -361,10 +399,7 @@ impl ScreenData {
                         + U * (n6 + muf)
                         // the exact kernel (27 rounded operations deep)
                         + 8e-6 * n6
-                        // Rotation, sums and mean on the device: 200 roundings of a chain in the
-                        // rotation, 160 of sums that reach at most `|Y| |x'|`. `|Y|` is
-                        // `s sqrt(DIM)`.
-                        + 400.0 * U * (q2[h].sqrt().max(s * (DIM as f64).sqrt()) * bf + muf);
+                        + s * rounding.on_device(q2[h].sqrt() / s, (DIM as f64).sqrt(), s);
                     for (b, z) in n[h].iter().enumerate() {
                         let bits = (z / s * (1.0 + 1e-6)).to_bits();
                         o[HEADER + MORE + 1 + (h * SLOTS + b) * 2] = bits as u32;
@@ -512,6 +547,139 @@ impl ScreenData {
     /// Reads [`ScreenData::to_bytes`]. Sizes and digest are checked here, the matrix it belongs to by
     /// [`ScreenData::check_source`].
     pub fn from_bytes(bytes: &[u8]) -> Result<ScreenData> {
+        let out = Self::read(bytes, MAGIC)?;
+        let safe = |w: &u32| safe_half(*w as u16) && safe_half((w >> 16) as u16);
+        if out.rotate.iter().all(safe) {
+            Ok(out)
+        } else {
+            Err(Error::Plan(
+                "screen: the file holds subnormal numbers".into(),
+            ))
+        }
+    }
+
+    /// Reads a file of version 4 and makes it one of this version, without the matrix and without
+    /// states. Its rotation holds subnormal numbers, so its bounds asked the driver to keep them,
+    /// and they counted on rounding to the nearest.
+    ///
+    /// `B` times a power of two is exact, also for what was subnormal, and normal then. The scale
+    /// of every token takes the power back out, so all products and the bands of the bound stay
+    /// as they are. What the bound needs beyond the old one goes on top of the old constants,
+    /// for the token that needs most of it.
+    pub fn from_earlier(bytes: &[u8]) -> Result<ScreenData> {
+        let bad = |what: &str| Error::Plan(format!("screen: the earlier file {what}"));
+        let mut out = Self::read(bytes, EARLIER)?;
+        let halves = |w: &u32| [half(*w as u16), half((w >> 16) as u16)];
+        let most = out.rotate.iter().flat_map(halves);
+        let most = most.fold(0f64, |m, v| m.max(v.abs()));
+        // Also refuses the codes of infinity, which `half` reads as large numbers.
+        if !(most > 0.0 && most < 65_536.0) {
+            return Err(bad("holds no rotation"));
+        }
+        let up = 2f64.powi(12 - most.log2().floor() as i32);
+        let mut b = vec![0f32; DIM * DIM];
+        for (at, w) in out.rotate.iter_mut().enumerate() {
+            let mut both = 0;
+            for (i, v) in halves(w).into_iter().enumerate() {
+                let code = fit::to_half(v * up);
+                if half(code) != v * up {
+                    return Err(bad("cannot be scaled exactly"));
+                }
+                both |= u32::from(code) << (16 * i);
+                // Eight columns per four words, the outputs next to each other.
+                let (row, column) = ((at / 4) % DIM, at / 4 / DIM * 8 + at % 4 * 2 + i);
+                b[row * DIM + column] = (v * up) as f32;
+            }
+            *w = both;
+        }
+        let norm = |v: &[f32]| norm64(v.iter().map(|x| f64::from(*x))) * 1.0001;
+        let rounding = Rounding {
+            bf: norm(&b),
+            b2: ScreenBasis::stretch(&b),
+            muf: norm(&out.fixed[DIM..2 * DIM]),
+        };
+        let v = out.vocab as usize;
+        for t in 0..v {
+            let s = f64::from(f32::from_bits(out.norms[t * 4])) / up;
+            let s = s as f32;
+            if !s.is_normal() || out.refine[t * REF + MORE] != out.norms[t * 4] {
+                return Err(bad("has an unusable scale"));
+            }
+            out.norms[t * 4] = s.to_bits();
+            out.refine[t * REF + MORE] = s.to_bits();
+        }
+        // Per token what is missing in the slot of `|x|`, and in every slot of the second step.
+        let fixed = &out.fixed;
+        let old = f64::from(fixed[2 * DIM + 1]) * up;
+        let second = |b: usize| f64::from(fixed[2 * DIM + 4 + b]);
+        let mut missing = vec![[0f64; SLOTS]; v];
+        parallel(&mut missing, 1, |first, part| {
+            for (i, o) in part.iter_mut().enumerate() {
+                let t = first + i;
+                let s = f64::from(f32::from_bits(out.norms[t * 4]));
+                let code = |h: usize, b: usize| {
+                    let w = out.refine[t * REF + MORE + 1 + 3 * h + b / 4];
+                    f64::from((w >> (8 * (b % 4))) & 255)
+                };
+                let q = out.lengths(t);
+                let need = q.map(|q| rounding.on_device(q, (DIM as f64).sqrt(), s));
+                let first = need[0] / (code(0, 10) * old);
+                o[SLOTS - 1] = first.max(need[1] / (code(1, 10) * second(10) * old));
+                for (b, o) in o[..SLOTS - 1].iter_mut().enumerate() {
+                    if code(0, b) > 0.0 {
+                        *o = BACK * code(0, b) / (code(1, b) * second(b));
+                    }
+                }
+            }
+        });
+        let most = |b: usize| missing.iter().fold(0f64, |m, v| m.max(v[b]));
+        let more = |v: f64, share: f64| ((v * (1.0 + share) * (1.0 + 1e-6)) as f32).next_up();
+        let shares: Vec<f64> = (0..SLOTS).map(most).collect();
+        // A code of zero gives infinity or no number.
+        if !shares.iter().all(|s| (0.0..100.0).contains(s)) {
+            return Err(bad("leaves no room for the bound"));
+        }
+        out.fixed[2 * DIM + 1] = more(old, shares[SLOTS - 1]);
+        for (b, share) in shares[..SLOTS - 1].iter().enumerate() {
+            let at = 2 * DIM + 4 + b;
+            out.fixed[at] = more(f64::from(out.fixed[at]), *share);
+        }
+        Ok(out)
+    }
+
+    /// Lengths of the stored rows of both steps, in units of the scale of the token.
+    fn lengths(&self, t: usize) -> [f64; 2] {
+        let mut sum = [0f64; 2];
+        let (at, odd) = ((t / 2) * 2 * CODE, t & 1);
+        for l in 0..64 {
+            let codes = &self.codes[at + l * 9..][..9];
+            for z in 0..24 {
+                let fine = codes[odd * 3 + z / 8] >> (8 * (z % 4) + 4 * ((z / 4) % 2));
+                let coarse = if z < 16 {
+                    codes[6 + odd] >> (2 * (z / 4))
+                } else {
+                    codes[8] >> (4 * odd + 2 * (z / 4 - 4))
+                };
+                let refined = |z: usize| {
+                    let (word, shift) = more(l, z);
+                    f64::from((self.refine[t * REF + word] >> shift) & 3) - 1.5
+                };
+                let one = [
+                    (f64::from(fine & 15) - 7.5) * S4,
+                    4.0 * (f64::from((coarse >> (8 * (z % 4))) & 3) - 1.5) * S2,
+                ];
+                let two = [
+                    one[0] + refined(z) / 4.0 * S4,
+                    one[1] + refined(24 + z) * S2,
+                ];
+                sum[0] += one[0] * one[0] + one[1] * one[1];
+                sum[1] += two[0] * two[0] + two[1] * two[1];
+            }
+        }
+        sum.map(f64::sqrt)
+    }
+
+    fn read(bytes: &[u8], magic: &[u8; 8]) -> Result<ScreenData> {
         let bad = || Error::Plan("screen: damaged file or one of another version".into());
         let end = bytes.len().checked_sub(32).ok_or_else(bad)?;
         let (content, digest) = bytes.split_at(end);
@@ -521,7 +689,7 @@ impl ScreenData {
         let sizes = [v * CODE, v * 4, v * REF, DIM * DIM / 2, 2 * DIM + 16];
         let mut key = [0; 32];
         key.copy_from_slice(&head[16..]);
-        if &head[..8] != MAGIC
+        if &head[..8] != magic
             || v == 0
             || v > 1 << 22
             || !v.is_multiple_of(4096)
@@ -537,12 +705,6 @@ impl ScreenData {
             .map(|b| u32::from_le_bytes(*b));
         let mut take = |n: usize| words.by_ref().take(n).collect::<Vec<u32>>();
         let [codes, norms, refine, rotate, fixed] = sizes.map(&mut take);
-        if !rotate
-            .iter()
-            .all(|w| safe_half(*w as u16) && safe_half((w >> 16) as u16))
-        {
-            return Err(bad());
-        }
         Ok(ScreenData {
             vocab,
             key,
@@ -861,6 +1023,89 @@ mod tests {
         assert!(b.check().is_ok());
         b.b[5] = 0x03ff;
         assert!(b.check().is_err());
+    }
+
+    #[test]
+    fn a_file_of_the_version_before_is_made_one_of_this() {
+        let m = random_matrix(WeightFormat::int_e4m4(6), 4096, DIM as u32, 7);
+        // Few bits per value, so that also what is subnormal later is exact.
+        let mut b = basis();
+        for h in &mut b.b {
+            *h = fit::to_half((half(*h) * 32.0).round() / 32.0);
+        }
+        let s = ScreenData::build(&m, &b).unwrap();
+        // As version 4 wrote it: a small rotation, larger scales, less for the rounding.
+        let mut old = s.clone();
+        for w in &mut old.rotate {
+            let small =
+                |h: u16| u32::from((half(h).abs() * 2f64.powi(24 - 19)) as u16 | (h & 0x8000));
+            *w = small(*w as u16) | (small((*w >> 16) as u16) << 16);
+        }
+        let times = |w: &mut u32| *w = (f32::from_bits(*w) * 2f32.powi(19)).to_bits();
+        for t in 0..4096 {
+            times(&mut old.norms[t * 4]);
+            times(&mut old.refine[t * REF + MORE]);
+        }
+        old.fixed[2 * DIM + 1] *= 0.4 * 2f32.powi(-19);
+        old.key = [3; 32];
+        let seal = |magic: &[u8; 8], data: &ScreenData| {
+            let mut bytes = data.to_bytes();
+            bytes.truncate(bytes.len() - 32);
+            bytes[..8].copy_from_slice(magic);
+            let digest = moe_pack::Digest::of(&bytes);
+            bytes.extend(digest.0);
+            bytes
+        };
+        let bytes = seal(EARLIER, &old);
+        assert!(ScreenData::from_bytes(&bytes).is_err());
+        let new = ScreenData::from_earlier(&bytes).unwrap();
+        assert_eq!((new.key, new.vocab, new.source), ([3; 32], 4096, s.source));
+        assert_eq!(ScreenData::from_bytes(&new.to_bytes()).unwrap(), new);
+        // The codes stay, and the rotation is the one from before times a power of two.
+        assert!(new.codes == s.codes && new.rotate != old.rotate);
+        let mut turned = b.clone();
+        for (at, w) in new.rotate.iter().enumerate() {
+            let (row, column) = ((at / 4) % DIM, at / 4 / DIM * 8 + at % 4 * 2);
+            turned.b[row * DIM + column] = *w as u16;
+            turned.b[row * DIM + column + 1] = (w >> 16) as u16;
+        }
+        let ratio = half(turned.b[0]) / half(b.b[0]);
+        assert!(ratio.log2().fract() == 0.0);
+        let same = |(n, o): (&u16, &u16)| half(*n) == half(*o) * ratio;
+        assert!(turned.b.iter().zip(&b.b).all(same));
+        // The slot for the rounding is at least what a new file asks for.
+        let slot = |d: &ScreenData, t: usize, by: f64| {
+            let scale = f64::from(f32::from_bits(d.norms[t * 4]));
+            let code = f64::from((d.norms[t * 4 + 3] >> 16) & 255);
+            code * scale * f64::from(d.fixed[2 * DIM + 1]) * by
+        };
+        let rounding = Rounding {
+            bf: norm64(b.b.iter().map(|h| half(*h))),
+            b2: 0.0,
+            muf: 0.0,
+        };
+        for t in 0..4096 {
+            let scale = f64::from(f32::from_bits(s.norms[t * 4]));
+            let need = scale * rounding.on_device(s.lengths(t)[0], (DIM as f64).sqrt(), scale);
+            assert!(slot(&new, t, 1.0) >= need, "{t}");
+        }
+        let mut xs: Vec<Vec<f32>> = (0..3).map(|i| random_vec(DIM, 2.0, 50 + i)).collect();
+        xs.push(vec![0.0; DIM]);
+        for x in &xs {
+            for (t, u) in new.bounds(&turned, x).iter().enumerate() {
+                let y = f64::from(head_logit(&m, t, x));
+                assert!(u[0] >= y && u[1] >= y, "token {t}: {u:?} below {y}");
+            }
+        }
+        // Not a file of this version, not a damaged one, not one without room for the bound.
+        assert!(ScreenData::from_earlier(&new.to_bytes()).is_err());
+        let mut damaged = bytes;
+        damaged[5000] ^= 1;
+        assert!(ScreenData::from_earlier(&damaged).is_err());
+        for t in 0..4096 {
+            old.refine[t * REF + MORE + 6] &= 0xff00_ffff;
+        }
+        assert!(ScreenData::from_earlier(&seal(EARLIER, &old)).is_err());
     }
 
     #[test]
