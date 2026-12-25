@@ -868,9 +868,17 @@ impl BackendArgs {
         let named = self.head_screen.take();
         let off = named.as_deref() == Some(std::path::Path::new("off"));
         self.head_screen = named.filter(|_| !off);
+        let original = self.prompt_weights == crate::model::PromptWeights::Original;
+        if original && self.grow_context {
+            // Its copies are given back when the server is idle and made again from what is loaded.
+            return Err("--prompt-weights original does not go with --grow-context".into());
+        }
         let Some(name) = &self.device_profile else {
             if self.accuracy.is_some() {
                 return Err("--accuracy needs --device-profile".into());
+            }
+            if original {
+                return Err("--prompt-weights original needs --device-profile".into());
             }
             return Ok(());
         };
@@ -932,6 +940,9 @@ impl BackendArgs {
         };
         if !supported {
             return Err("unplanned prompt settings for the sealed device profile".into());
+        }
+        if original && !p.resident {
+            return Err("--prompt-weights original needs `prefill.resident` in the profile".into());
         }
         self.prefill_chunk = Some(chunk);
         self.max_pass_rows = self.max_pass_rows.min(32);

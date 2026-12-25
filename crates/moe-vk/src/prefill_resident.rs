@@ -64,6 +64,54 @@ impl Segment {
     }
 }
 
+/// The matrices of the trunk that have a copy, and the placements of those whose copy lies in
+/// blocks ([`wide::in_blocks`]) if `blocks` is set. The others lie in strips.
+pub(crate) fn matrices(
+    model: &[crate::model::DeviceBlock],
+    blocks: bool,
+) -> (Vec<MatrixRef>, std::collections::BTreeSet<usize>) {
+    let mut tiled = std::collections::BTreeSet::new();
+    let mut name = |name: &str, m: MatrixRef| {
+        if blocks && wide::in_blocks(name, m.rows, m.cols) {
+            tiled.insert(m.placement);
+        }
+    };
+    let mut matrices = Vec::new();
+    let mat = |m: crate::attn::MatRef| MatrixRef {
+        placement: m.placement,
+        rows: m.rows,
+        cols: m.cols,
+        format: m.format,
+        plan: crate::RowPlan::WIDE,
+    };
+    for block in model {
+        match &block.mixer {
+            DeviceMixer::Gdp { proj, wo, .. } => {
+                name("projections", *proj);
+                name("output-gdp", *wo);
+                matrices.extend([*proj, *wo]);
+            }
+            DeviceMixer::Attention { at, .. } => {
+                name("qkv", mat(at.qkv));
+                matrices.extend([mat(at.qkv), mat(at.wo), mat(at.idx_kw), mat(at.idx_q)])
+            }
+        }
+        match &block.ffn {
+            Some((_, DeviceFfn::Dense { w1, w2, .. })) => {
+                name("w2", *w2);
+                matrices.extend([*w1, *w2]);
+            }
+            Some((_, DeviceFfn::Moe { mats, .. })) => {
+                name("shared w2", mats.shared_w2);
+                matrices.extend([mats.gate, mats.up, mats.shared_w1, mats.shared_w2]);
+                matrices.extend(mats.down);
+            }
+            None => {}
+        }
+    }
+    (matrices, tiled)
+}
+
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Cache(BTreeMap<usize, BufferId>);
 impl Cache {
@@ -75,6 +123,11 @@ impl Cache {
             gpu.destroy_buffer(b);
         }
     }
+    /// Copies made while the model was loaded ([`crate::prompt_weights`]).
+    pub(crate) fn of(copies: BTreeMap<usize, BufferId>) -> Self {
+        Cache(copies)
+    }
+
     /// `blocks`: the weights of [`wide::in_blocks`] in blocks instead of strips. Same bytes.
     pub(crate) fn build(
         gpu: &mut Gpu,
@@ -82,46 +135,7 @@ impl Cache {
         kernels: &mut Kernels,
         blocks: bool,
     ) -> Result<Self> {
-        let mut tiled = std::collections::BTreeSet::new();
-        let mut name = |name: &str, m: MatrixRef| {
-            if blocks && wide::in_blocks(name, m.rows, m.cols) {
-                tiled.insert(m.placement);
-            }
-        };
-        let mut matrices = Vec::new();
-        let mat = |m: crate::attn::MatRef| MatrixRef {
-            placement: m.placement,
-            rows: m.rows,
-            cols: m.cols,
-            format: m.format,
-            plan: crate::RowPlan::WIDE,
-        };
-        for block in &model.blocks {
-            match &block.mixer {
-                DeviceMixer::Gdp { proj, wo, .. } => {
-                    name("projections", *proj);
-                    name("output-gdp", *wo);
-                    matrices.extend([*proj, *wo]);
-                }
-                DeviceMixer::Attention { at, .. } => {
-                    name("qkv", mat(at.qkv));
-                    matrices.extend([mat(at.qkv), mat(at.wo), mat(at.idx_kw), mat(at.idx_q)])
-                }
-            }
-            match &block.ffn {
-                Some((_, DeviceFfn::Dense { w1, w2, .. })) => {
-                    name("w2", *w2);
-                    matrices.extend([*w1, *w2]);
-                }
-                Some((_, DeviceFfn::Moe { mats, .. })) => {
-                    name("shared w2", mats.shared_w2);
-                    matrices.extend([mats.gate, mats.up, mats.shared_w1, mats.shared_w2]);
-                    matrices.extend(mats.down);
-                }
-                None => {}
-            }
-        }
-
+        let (matrices, tiled) = matrices(&model.blocks, blocks);
         let mut cache = Self::default();
         let mut total = 0u64;
         let mut unique = std::collections::BTreeSet::new();

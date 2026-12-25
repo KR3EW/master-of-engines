@@ -269,6 +269,69 @@ impl Arena {
         self.upload_units(gpu, kernels, placement, 0, data, mode)
     }
 
+    /// Uploads bytes into a buffer beside the arena, the way weights get into it.
+    pub fn upload_buffer(
+        &mut self,
+        gpu: &mut Gpu,
+        target: BufferId,
+        data: &[u8],
+        mode: UploadMode,
+    ) -> Result<UploadStats> {
+        let mut stats = UploadStats {
+            bytes: data.len() as u64,
+            ..UploadStats::default()
+        };
+        match mode {
+            UploadMode::GpuCopy => self.copy_in(gpu, target, 0, data, &mut stats)?,
+            UploadMode::Direct | UploadMode::DirectThenTouch => gpu.write_bytes(target, 0, data)?,
+        }
+        Ok(stats)
+    }
+
+    /// Through the staging buffer into `target` from `offset` on.
+    fn copy_in(
+        &mut self,
+        gpu: &mut Gpu,
+        target: BufferId,
+        offset: u64,
+        data: &[u8],
+        stats: &mut UploadStats,
+    ) -> Result<()> {
+        let bytes = data.len() as u64;
+        let piece = self
+            .staging_bytes
+            .max(4096)
+            .min(gpu.caps().max_buffer_bytes());
+        let staging = match self.staging {
+            Some((b, size)) if size >= piece => b,
+            _ => {
+                if let Some((old, _)) = self.staging.take() {
+                    gpu.destroy_buffer(old);
+                }
+                let b = gpu.create_buffer(piece)?;
+                self.staging = Some((b, piece));
+                b
+            }
+        };
+        let mut done = 0u64;
+        while done < bytes {
+            let n = piece.min(bytes - done);
+            gpu.write_bytes(staging, 0, &data[done as usize..(done + n) as usize])?;
+            let pass = gpu.run_once(&[vec![Cmd::Copy {
+                src: staging,
+                src_offset: 0,
+                dst: target,
+                dst_offset: offset + done,
+                bytes: n,
+            }]])?;
+            stats.submissions += pass.submissions;
+            stats.gpu_seconds += pass.total_s;
+            stats.longest_s = stats.longest_s.max(pass.longest_s);
+            done += n;
+        }
+        Ok(())
+    }
+
     /// Uploads whole units starting at `first_unit` (for tensors that are
     /// produced piece by piece). `data` must be a whole number of units.
     pub fn upload_units(
@@ -322,37 +385,7 @@ impl Arena {
                     }
                 }
                 UploadMode::GpuCopy => {
-                    let piece = self
-                        .staging_bytes
-                        .max(4096)
-                        .min(gpu.caps().max_buffer_bytes());
-                    let staging = match self.staging {
-                        Some((b, size)) if size >= piece => b,
-                        _ => {
-                            if let Some((old, _)) = self.staging.take() {
-                                gpu.destroy_buffer(old);
-                            }
-                            let b = gpu.create_buffer(piece)?;
-                            self.staging = Some((b, piece));
-                            b
-                        }
-                    };
-                    let mut done = 0u64;
-                    while done < seg_bytes {
-                        let n = piece.min(seg_bytes - done);
-                        gpu.write_bytes(staging, 0, &part[done as usize..(done + n) as usize])?;
-                        let pass = gpu.run_once(&[vec![Cmd::Copy {
-                            src: staging,
-                            src_offset: 0,
-                            dst: target,
-                            dst_offset: seg_offset + done,
-                            bytes: n,
-                        }]])?;
-                        stats.submissions += pass.submissions;
-                        stats.gpu_seconds += pass.total_s;
-                        stats.longest_s = stats.longest_s.max(pass.longest_s);
-                        done += n;
-                    }
+                    self.copy_in(gpu, target, seg_offset, part, &mut stats)?;
                 }
             }
         }
