@@ -78,7 +78,8 @@ void main() {
     for (uint b = 0u; b < 6u; b++) { float s = sqrt(subgroupAdd(b4 == b ? n4 : 0.0)); if (l == b) xi = s; }
     for (uint b = 6u; b < 9u; b++) { float s = sqrt(subgroupAdd(b2 == b ? n2 : 0.0)); if (l == b) xi = s; }
     float input_error = sqrt(subgroupAdd(e)) * K.f[6144];
-    float size = sqrt(subgroupAdd(nx)) * K.f[6145];
+    // The little more covers what a driver loses that flushes subnormal numbers.
+    float size = (sqrt(subgroupAdd(nx)) + 1e-12) * K.f[6145];
     if (l == 9u) xi = input_error;
     if (l == 10u) xi = size;
     float f4 = s4 * S4, f2 = s2 * S2 * 4.0;

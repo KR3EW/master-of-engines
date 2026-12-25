@@ -251,14 +251,14 @@ fn eigen(mut a: Vec<f64>, n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
     Some((order.iter().map(|k| d[*k]).collect(), rows))
 }
 
-/// Nearest FP16, ties to even. Values beyond the range give the infinity code, which
-/// [`ScreenBasis::check`] refuses.
-fn to_half(v: f64) -> u16 {
+/// Nearest FP16, ties to even, and zero for everything below the normal range: a driver may read
+/// subnormal numbers as zero, and the bound must not depend on that. Values beyond the range give
+/// the infinity code, which [`ScreenBasis::check`] refuses.
+pub(super) fn to_half(v: f64) -> u16 {
     let sign = u16::from(v.is_sign_negative()) << 15;
     let a = v.abs();
     if a < 2f64.powi(-14) {
-        // May round up to the smallest normal value, whose code follows.
-        return sign | (a * 2f64.powi(24)).round_ties_even() as u16;
+        return sign;
     }
     if a.is_nan() || a >= 65520.0 {
         return sign | 0x7c00;
@@ -266,6 +266,20 @@ fn to_half(v: f64) -> u16 {
     let e = ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023;
     let m = (a * 2f64.powi(10 - e)).round_ties_even() as u16;
     sign | ((((e + 15) as u16) << 10) + (m - 1024))
+}
+
+/// Moves a power of two from `A` to `B`, so that the largest value of `B` lies in
+/// `2^12 .. 2^13`. That is far from the end of FP16 (`2^16`), and as few values as possible fall
+/// below its normal range. `A^T B` and the weights stay what they are, bit for bit.
+pub(super) fn balance(a: &mut [f64], b: &mut [f64]) {
+    let most = b.iter().fold(0f64, |m, v| m.max(v.abs()));
+    if !(most.is_normal() && most < 1e100) {
+        return;
+    }
+    let exponent = ((most.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let factor = 2f64.powi(12 - exponent);
+    a.iter_mut().for_each(|v| *v /= factor);
+    b.iter_mut().for_each(|v| *v *= factor);
 }
 
 /// `A`, `B` (rows) and the weight per direction for a covariance and a second moment.
@@ -357,8 +371,9 @@ impl ScreenBasis {
         for v in &mut s {
             *v /= count as f64;
         }
-        let (a, b, weight) = rotation(c, s, DIM)
+        let (mut a, mut b, weight) = rotation(c, s, DIM)
             .ok_or_else(|| Error::Plan("screen: the states give no rotation".into()))?;
+        balance(&mut a, &mut b);
         let single = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect();
         let out = ScreenBasis {
             a: single(a),
@@ -386,7 +401,11 @@ mod tests {
     fn half_rounds_to_the_nearest_code() {
         for code in (0..0x7c00u16).chain(0x8000..0xfc00) {
             let v = half(code);
-            // Negative zero keeps its sign.
+            if code & 0x7c00 == 0 {
+                // Below the normal range; the sign stays.
+                assert_eq!(to_half(v), code & 0x8000, "{code:04x}");
+                continue;
+            }
             assert_eq!(to_half(v), code, "{code:04x}");
             if code & 0x7fff < 0x7bff {
                 let next = half(code + 1);
@@ -397,6 +416,26 @@ mod tests {
         }
         assert_eq!(to_half(1e6), 0x7c00);
         assert_eq!(to_half(f64::NAN) & 0x7c00, 0x7c00);
+    }
+
+    #[test]
+    fn a_power_of_two_moves_between_the_sides() {
+        for scale in [1e-30, 3e-9, 0.02, 1.0, 9e4, 1e30] {
+            let one: Vec<f64> = random_vec(64, 1.0, 3)
+                .iter()
+                .map(|v| f64::from(*v) * scale)
+                .collect();
+            let (mut a, mut b) = (one.clone(), one.clone());
+            balance(&mut a, &mut b);
+            let most = b.iter().fold(0f64, |m, v| m.max(v.abs()));
+            assert!((4096.0..8192.0).contains(&most), "{most}");
+            for ((a, b), v) in a.iter().zip(&b).zip(&one) {
+                assert_eq!(a * b, v * v);
+            }
+        }
+        let mut zero = vec![0.0; 4];
+        balance(&mut [1.0; 4], &mut zero);
+        assert_eq!(zero, [0.0; 4]);
     }
 
     #[test]

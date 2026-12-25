@@ -178,6 +178,9 @@ pub fn default_dir(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBu
 /// The file of a checkpoint and a recipe.
 pub struct Screen {
     file: PathBuf,
+    /// What a version before 0.2.2 called it. Its bounds leaned on how the driver treats
+    /// subnormal numbers, so it is not used any more.
+    earlier: PathBuf,
     key: moe_pack::Digest,
     recipe: moe_pack::Recipe,
 }
@@ -205,11 +208,16 @@ impl Screen {
             moe_pack::FingerprintMode::Quick,
         )
         .map_err(|e| e.to_string())?;
-        let key = moe_pack::Digest::of(
-            format!("moe head-screen v1\n{}", source.canonical_text()).as_bytes(),
-        );
+        let key = |version: u32| {
+            let text = format!("moe head-screen v{version}\n{}", source.canonical_text());
+            moe_pack::Digest::of(text.as_bytes())
+        };
+        let file = |key: &moe_pack::Digest| place.join(format!("head-screen-{}.bin", key.short()));
+        let earlier = file(&key(1));
+        let key = key(2);
         Ok(Screen {
-            file: place.join(format!("head-screen-{}.bin", key.short())),
+            file: file(&key),
+            earlier,
             key,
             recipe,
         })
@@ -236,7 +244,14 @@ impl Screen {
     pub fn open_and_tidy(&self) -> Result<Arc<ScreenData>, String> {
         let clock = Instant::now();
         if !self.file.exists() {
-            return Err("there is none yet for this checkpoint and recipe".into());
+            return Err(if self.earlier.exists() {
+                format!(
+                    "{} is from an earlier version and not used any more; a new one is made",
+                    self.earlier.display()
+                )
+            } else {
+                "there is none yet for this checkpoint and recipe".into()
+            });
         }
         let screen = self.open()?;
         // The time of the file is the time of its last use.
@@ -575,6 +590,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("moe-screen-{}", std::process::id()));
         let screen = Screen {
             file: dir.join("head-screen-x.bin"),
+            earlier: dir.join("head-screen-w.bin"),
             key: moe_pack::Digest([5; 32]),
             recipe: moe_pack::Recipe::fast_v0(),
         };
@@ -651,12 +667,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(free_bytes(&dir).is_some_and(|n| n > 0));
         let screen = |file: PathBuf| Screen {
+            earlier: file.with_file_name("head-screen-w.bin"),
             file,
             key: moe_pack::Digest([5; 32]),
             recipe: moe_pack::Recipe::fast_v0(),
         };
         let good = screen(dir.join("new/head-screen-x.bin"));
         assert!(good.open_and_tidy().unwrap_err().contains("none yet"));
+        // The file of an earlier version is named and left alone.
+        store(&good.earlier, b"MOESCRD4").unwrap();
+        let why = good.open_and_tidy().unwrap_err();
+        assert!(why.contains("head-screen-w.bin is from an earlier version"));
+        assert!(!good.is_there() && good.earlier.exists());
         good.writable(1).unwrap();
         assert!(good.writable(u64::MAX / 2).unwrap_err().contains("free"));
         // A file where the directory should be.
