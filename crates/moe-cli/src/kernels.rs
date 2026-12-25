@@ -123,8 +123,13 @@ pub fn run(args: &Args) -> Result<String, String> {
                     let result = std::fs::write(&file, text)
                         .map_err(|e| format!("{}: {e}", file.display()))
                         .and_then(|()| {
+                            use crate::calibrate::Accuracy;
                             let screened = name.starts_with(profile::SCREENED);
-                            let close = name.starts_with(profile::CLOSE);
+                            let accuracy = if name.starts_with(profile::CLOSE) {
+                                Some(Accuracy::Close)
+                            } else {
+                                name.starts_with(profile::FAST).then_some(Accuracy::Fast)
+                            };
                             let rest = name.strip_prefix(profile::SEEING);
                             let form = rest.and_then(|r| r.split('/').next());
                             walk(
@@ -132,7 +137,7 @@ pub fn run(args: &Args) -> Result<String, String> {
                                 &file,
                                 *context,
                                 *chunk,
-                                (screened, close, form),
+                                (screened, accuracy, form),
                                 (args.rounds, args.open_at),
                                 &access,
                             )
@@ -233,7 +238,7 @@ fn walk(
     file: &Path,
     context: u32,
     chunk: usize,
-    (screened, close, vision): (bool, bool, Option<&str>),
+    (screened, accuracy, vision): (bool, Option<crate::calibrate::Accuracy>, Option<&str>),
     (rounds, open_at): (Option<u32>, Option<u32>),
     access: &std::sync::Arc<moe_vk::compile::AccessTable>,
 ) -> Result<Recorded, String> {
@@ -258,9 +263,7 @@ fn walk(
     let mut args = Options::try_parse_from(line)
         .map_err(|e| e.to_string())?
         .backend;
-    if close {
-        args.accuracy = Some(crate::calibrate::Accuracy::Close);
-    }
+    args.accuracy = accuracy;
     args.resolve_profile()?;
     args.kernel_cache = None;
     args.kernel_access = access.clone();
@@ -281,7 +284,7 @@ fn walk(
             moe_vk::head::screen::ScreenData::blank(vocab),
         ));
     }
-    if close {
+    if accuracy.is_some() {
         args.packed = crate::calibrate::planned(&args)?;
     }
     args.cache_walk = Some(moe_vk::device::WalkDevice::Named(

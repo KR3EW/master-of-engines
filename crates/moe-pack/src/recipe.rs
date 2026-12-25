@@ -239,6 +239,10 @@ pub struct Recipe {
 /// chosen layer by layer, so it is written down as data.
 const CLOSE_V0: &str = include_str!("../recipes/close-v0.json");
 
+/// `fast-v0` with 8 bits instead of 5 for the two projections around the routed experts: what
+/// `moe serve --accuracy fast` packs.
+const FAST_V1: &str = include_str!("../recipes/fast-v1.json");
+
 /// `true` if `name` matches `pattern`, in which `*` stands for any (possibly empty) run of
 /// characters. Every other character stands for itself.
 pub fn name_matches(pattern: &str, name: &str) -> bool {
@@ -266,7 +270,7 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 
 impl Recipe {
     /// Names of the recipes that ship with the crate.
-    pub const BUILTIN: [&'static str; 4] = ["exact", "dense8-v0", "close-v0", "fast-v0"];
+    pub const BUILTIN: [&'static str; 5] = ["exact", "dense8-v0", "close-v0", "fast-v1", "fast-v0"];
 
     /// A built-in recipe by name.
     pub fn builtin(name: &str) -> Option<Recipe> {
@@ -274,6 +278,7 @@ impl Recipe {
             "exact" => Some(Recipe::exact()),
             "dense8-v0" => Some(Recipe::dense8_v0()),
             "close-v0" => Recipe::from_json(CLOSE_V0).ok(),
+            "fast-v1" => Recipe::from_json(FAST_V1).ok(),
             "fast-v0" => Some(Recipe::fast_v0()),
             _ => None,
         }
@@ -517,12 +522,46 @@ mod tests {
             ("exact", include_str!("../recipes/exact.json")),
             ("dense8-v0", include_str!("../recipes/dense8-v0.json")),
             ("close-v0", CLOSE_V0),
+            ("fast-v1", FAST_V1),
             ("fast-v0", include_str!("../recipes/fast-v0.json")),
         ];
         assert_eq!(files.len(), Recipe::BUILTIN.len());
         for (name, json) in files {
             let recipe = Recipe::from_json(json).unwrap();
             assert_eq!(Some(&recipe), Recipe::builtin(name).as_ref(), "{name}");
+        }
+    }
+
+    /// `fast-v1` is `fast-v0` but for the two projections around the routed experts of the trunk.
+    #[test]
+    fn fast_v1_differs_in_the_latent_projections_only() {
+        let (old, new) = (Recipe::fast_v0(), Recipe::builtin("fast-v1").unwrap());
+        let of = |r: &Recipe, name, class| {
+            r.format_for(&TensorTraits {
+                name,
+                class,
+                has_fp8_scales: false,
+            })
+        };
+        for class in TensorClass::ALL {
+            for name in [
+                "layers.7.routed_expert_down_proj.weight",
+                "layers.7.routed_expert_up_proj.weight",
+                "mtp_layers.0.routed_expert_up_proj.weight",
+            ] {
+                // The draft head keeps its kernels.
+                let trunk = class == TensorClass::LatentProjection && !name.starts_with("mtp_");
+                let mtp = class != TensorClass::LatentProjection && name.starts_with("mtp_");
+                if mtp {
+                    continue; // No other class has such a name.
+                }
+                let want = if trunk {
+                    PackFormat::Int8
+                } else {
+                    of(&old, name, class)
+                };
+                assert_eq!(of(&new, name, class), want, "{name} {class:?}");
+            }
         }
     }
 

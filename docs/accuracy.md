@@ -244,24 +244,36 @@ the device round differently from this computation, and the speed of `close` is 
 What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`, in nats. `plain` is the packing of
 0.2.0 and of the series above.
 
-| Weights | Reading: KL divergence (95 %) | Writing: loss per token (95 %) | Same best token when writing | Bytes per pass |
-|---|---:|---:|---:|---:|
-| `plain` | 0.0158 (0.0124 to 0.0192) | 0.0130 (0.0098 to 0.0162) | 96.0 % | as in 0.2.0 |
-| `fast` | 0.0082 (0.0064 to 0.0102) | 0.0075 (0.0053 to 0.0097) | 96.8 % | the same |
-| `close` | 0.0024 (0.0018 to 0.0031) | 0.0022 (0.0014 to 0.0032) | 98.3 % | 800 MB more |
+| `--accuracy` | `--prompt-weights` | Reading: KL divergence (95 %) | Answer: KL divergence (95 %) | Answer: loss per token | Same best token | Weights read per pass |
+|---|---|---:|---:|---:|---:|---:|
+| `plain` | `packed` | 0.0158 (0.0125 to 0.0191) | 0.0151 (0.0127 to 0.0177) | 0.0130 | 95.9 % | 3.63 GB |
+| `plain` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0129 (0.0107 to 0.0152) | 0.0113 | 96.2 % | 3.63 GB |
+| `fast` | `packed` | 0.0069 (0.0055 to 0.0083) | 0.0067 (0.0057 to 0.0078) | 0.0050 | 97.3 % | 3.68 GB |
+| `fast` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0061 (0.0051 to 0.0071) | 0.0042 | 97.6 % | 3.68 GB |
+| `close` | `packed` | 0.0024 (0.0018 to 0.0031) | 0.0023 (0.0019 to 0.0028) | 0.0022 | 98.3 % | 4.43 GB |
+| `close` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0021 (0.0016 to 0.0025) | 0.0018 | 98.4 % | 4.43 GB |
+
+**How to read it.** Smaller is closer to the original model, 0 is the same. The column "Answer" is what a user sees: there the
+choice of `--accuracy` matters most, and `--prompt-weights original` adds 10 to 15 %.
+
+**Where the numbers come from.** Everything about closeness is computed on the processor. The bytes are counted from the
+sizes of the matrices, for one row without a draft. Nothing in this table is measured on the device, and it says nothing about
+speed.
 
 - **Reading:** 574 positions in 24 texts, German and English prose, code and chats. The value is a lower bound from the
   20 most likely tokens, computed as for the other engines in the comparison. Over all 7,496 positions of these texts
-  and the whole vocabulary it is higher: 0.0161, 0.0095 and 0.0029.
-- **Writing:** 7,680 positions in 60 answers. The loss is the logit of the best token minus that of the chosen one, both
+  and the whole vocabulary it is higher: 0.0161, 0.0075 and 0.0029, and 0.0010 with the original weights.
+- **Answer:** 7,680 positions in 60 answers of 128 tokens, after prompts of 28 to 62 tokens. The divergence is over the whole
+  vocabulary. The loss is the logit of the best token minus that of the chosen one, both
   by the exact weights. It hangs on few positions where the best token changes, so it scatters more than the divergence.
-- **Chats deviate most.** Reading them, `fast` has 0.0127 in German and 0.0101 in English, prose 0.0057 and 0.0054.
+- **Chats deviate most.** Reading them, `fast` has 0.0098 in German and 0.0078 in English, prose 0.0041 and 0.0048.
 - **None of these texts shaped the weights.** The texts for the rounding are others, in `eval/calibration`.
 - **How far the CPU can be trusted here.** `plain` on the CPU gave 0.0158 where version 0.1.2 gave 0.0156 on the device,
   and it chose the token of 0.1.2 at every position of its eight answers. That says nothing yet about the kernels that
   only `close` uses.
 
-**Beside other engines `fast` is not the most accurate when writing.** Each row is the text one engine wrote for the same
+**Beside other engines `fast` is not the most accurate when writing.** *The column `fast` is that of 0.2.1-rc.1, with 5 bits
+around the experts. The present one is closer, but was not computed on these texts.* Each row is the text one engine wrote for the same
 eight questions: the loss of that engine, and ours at the same positions.
 
 | Text by | Its own loss | `plain` | `fast` | `close` |
@@ -275,7 +287,7 @@ eight questions: the loss of that engine, and ours at the same positions.
   difference is within it.
 - `close` is ahead of Loom, Gufo and Crucible, outside the range. Against libosmos the difference is within it: neither
   is shown to be better.
-- When reading, `fast` (0.0082) is ahead of Crucible (0.0138), outside the range.
+- When reading, `fast` (now 0.0069) is ahead of Crucible (0.0138), outside the range.
 - Eight questions are few. The texts of the others were written on the device, our values are computed.
 
 ## Prompts read with the original weights
@@ -283,19 +295,13 @@ eight questions: the loss of that engine, and ours at the same positions.
 ***Computed on the CPU, not yet confirmed on the device. Off by default (`--prompt-weights original`).***
 
 The prompt path multiplies with FP16 copies of the dense weights. They can be made from the published weights instead of
-the packed ones: the same bytes on the device, the same kernels. The packed weights here are those of `--accuracy fast`.
+the packed ones: the same bytes on the device, the same kernels. The numbers are in the [table above](#computed-fast-and-close).
 
-| | `packed` | `original` |
-|---|---:|---:|
-| Reading, KL divergence, 574 positions, weights as FP16 like on the device | 0.0082 (0.0065 to 0.0102) | 0.0008 (0.0007 to 0.0010) |
-| Writing after such a prompt, KL divergence, 7,680 positions | 0.0090 (0.0075 to 0.0106) | 0.0079 (0.0065 to 0.0093) |
-| Writing, loss per token | 0.0076 (0.0055 to 0.0098) | 0.0052 (0.0039 to 0.0067) |
-
-- **What a user sees is the writing row.** Without `--copy-blocks` no answer comes straight from the prompt path: the last token of a prompt and
-  every written token go through the packed weights. The conversation they continue is closer to the original.
-- **Writing, paired:** the divergence falls by 0.0012 (0.0008 to 0.0015), the loss by 0.0023 (0.0010 to 0.0038).
-  Measured over 128 tokens after prompts of 28 to 62 tokens. In this run the original weights were not rounded
-  to FP16, as they are on the device; in reading that rounding costs 0.0003.
+- **What a user sees is the answer.** Without `--copy-blocks` no answer comes straight from the prompt path: the last token of
+  a prompt and every written token go through the packed weights. The conversation they continue is closer to the original.
+- **Paired, the divergence of the answer falls** by 0.0022 with `plain` (0.0016 to 0.0029), by 0.0007 with `fast` (0.0004 to
+  0.0009) and by 0.0002 with `close` (0.0001 to 0.0003). With `fast` and `close` the loss falls too, but within its 95 % range.
+- **Reading is the same with every `--accuracy`,** because the prompt then never meets the packed matrices of the trunk.
 - **With `--copy-blocks`** long copied passages of an answer are checked on the prompt path, so with the original weights
   too. The same request still gives the same answer. Not measured together.
 - **Short prompts gain nothing.** A conversation with fewer than 32 tokens before the last one is read by the write path.
@@ -493,7 +499,7 @@ target/release/moe-eval compare --model /path/to/model --candidate dense8-v0 \
 target/release/moe-eval check fast-v0.accuracy.json --reference-id mistral5-nano-ref-v1
 ```
 
-A candidate is a built-in recipe (`exact`, `dense8-v0`, `close-v0`, `fast-v0`), a recipe file or a pack
+A candidate is a built-in recipe (`exact`, `dense8-v0`, `close-v0`, `fast-v1`, `fast-v0`), a recipe file or a pack
 cache file built from the model. Further options (`moe-eval help`): `--path read|write|both`,
 `--stride N` (score every N-th position on the read path), `--max-tokens N` (cut every text),
 `--prompt-tokens`, `--new-tokens`, `--chooser greedy|sample:SEED`, `--draft gate|off|all|fixed:N`,

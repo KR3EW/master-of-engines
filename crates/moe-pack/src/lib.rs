@@ -6,7 +6,7 @@
 //! [`Recipe`]: plain data with a stable hash. Recipes are distributed, weights never are.
 //!
 //! - [`recipe`]: recipes, tensor classes, the built-in recipes `exact`, `dense8-v0`,
-//!   `close-v0`, `fast-v0`;
+//!   `close-v0`, `fast-v1`, `fast-v0`;
 //! - [`mod@format`]: the target formats and their exact byte layout;
 //! - [`codec`]: encoders and decoders (vendor FP8 grid, block-scaled integers, MXFP4);
 //! - [`key`]: the cache key (recipe hash, source fingerprints, format and codec revision);

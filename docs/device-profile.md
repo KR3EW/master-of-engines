@@ -436,7 +436,7 @@ answers are those of 0.2.0.
 
 | `--accuracy` | Weights | Bytes read per pass | Speed |
 |---|---|---|---|
-| `fast` | `fast-v0`, rounded for the inputs they get | as in 0.2.0 | the same kernels as in 0.2.0 |
+| `fast` | `fast-v1`: as `fast-v0`, but 8 bits for the projections around the routed experts; rounded for the inputs they get | 50 MB more | not measured; by the bytes alone under 1 % slower for one user |
 | `close` | `close-v0`: what the vendor ships in FP8 stays on that grid, most of the rest gets 5 to 8 bits, rounded for its inputs | 800 MB more | not measured; by the bytes alone 12 % slower for one user |
 | `plain` (default) | `fast-v0`, rounded without looking at inputs | as in 0.2.0 | as in 0.2.0, with its answers |
 
@@ -457,6 +457,10 @@ What they give is in [accuracy.md](accuracy.md#computed-fast-and-close).
   disk has no room (checked before the work), or if the work fails, the start goes on without it.
   The log has a line for each case: `"event":"accuracy"` with the `state` `used`, `waiting`,
   `packing`, `done`, `skipped` or `failed`, and a sentence.
+- **`fast` changed after 0.2.1-rc.1.** There its projections around the experts had 5 bits. A file made by that version is
+  noticed, not used, and a new one is made beside it. The log says so.
+- **All switches of the write path work with `fast`.** `eight_rows`, `mul_add` and `moe_up` have kernels for its two
+  8-bit matrices, for every number of rows. Their bits were compared on the processor, not on the device.
 - **Space.** 2.8 GB for `fast` and 3.7 GB for `close`, in the directory of `--pack-cache`, or in
   `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. The work needs 8 GB of free host memory. Nothing is
   downloaded, and no weights are part of a release.

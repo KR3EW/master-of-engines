@@ -12,12 +12,21 @@
 - `prefill.half_experts` does the same for the outputs of the routed experts.
 - `--prompt-weights original` reads prompts with the published weights, rounded once to FP16, in place of the packed ones.
   Same speed and memory by construction, the start reads and converts more. On the processor the divergence of the answers
-  from the exact weights fell from 0.0090 to 0.0079 ([docs/accuracy.md](docs/accuracy.md)). Off by default; it changes the
+  from the exact weights fell by 10 to 15 % ([docs/accuracy.md](docs/accuracy.md)). Off by default; it changes the
   answers. Not together with `--grow-context`. `moe tune` takes the option too.
+- `--accuracy fast` packs the two projections around the routed experts in 8 bits instead of 5, reads 50 MB more per pass
+  and takes 0.12 GB more memory. On the processor the divergence of the answers from the exact weights fell from 0.0090 to
+  0.0067, a quarter. The speed is not measured. `eight_rows`, `mul_add` and `moe_up` have kernels for it. A file made by
+  0.2.1-rc.1 is noticed and a new one made while the server is idle. `plain` stays the default and unchanged.
+- `--accuracy close` multiplies the projection behind the experts by whole waves with two and more rows, like `fast`. The bits
+  stay the same.
+- The kernel cache of 0.2.1-rc.1 does not fit; the list has 1444 modules.
+
+### Fixed
+
 - `--copy-blocks`: the same request now really gives the same answer. Where a block of a copied passage began could
   depend on how long earlier passes had taken, and blocks round differently from single rows, so an answer could change from
   one run to the next.
-- The kernel cache of 0.2.1-rc.1 does not fit; the list has 1396 modules.
 
 ## 0.2.1-rc.1
 
@@ -96,6 +105,12 @@ Without a switch:
 - `--prefill-rounding device-f16` without a device profile took devices whose subgroups cannot have 32 lanes, and read
   prompts wrong there without a word. They are refused now, before the weights are read. The profile was never affected:
   it checks the device. Nor is the default without a profile, which does not use the matrix instructions.
+
+### Known problems
+
+- With `--copy-blocks` the same request can get different answers from one run to the next, because where a block begins
+  depends on measured times. Without the switch, the default, this does not happen. Leave it off if answers have to repeat;
+  the next version fixes it.
 
 ## 0.2.0
 
