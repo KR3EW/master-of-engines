@@ -1,0 +1,204 @@
+# The machine code of all kernels of a release, from three versions of the driver side by side.
+#
+# Built like kernel-code.yml: RADV compiles for a graphics chip that is not there, and nothing
+# runs. It tells what a new driver makes of the kernels, not how fast they are and not
+# whether their results stay the same.
+#
+# It runs on its own branch only, when this comparison itself changes.
+name: kernel-drivers
+
+on:
+  push:
+    branches:
+      - pre/isa-probe
+    paths:
+      - .github/workflows/kernel-drivers.yml
+      - .github/kernel-code/kernel_drivers.py
+
+permissions: {}
+
+concurrency:
+  group: kernel-drivers
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  translate:
+    name: machine code (${{ matrix.driver }})
+    runs-on: ubuntu-latest
+    # The same image for all three: they differ in the driver alone, not in its libraries.
+    container: registry.fedoraproject.org/fedora:44@sha256:b8670ec4ae7a81d1494fc7e40e1aa8a4fc6b26646441ec48a162857456b90d86
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: "26.3.2"
+            version: "Mesa 26.3.2"
+            sha256: a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+          - driver: "26.3.3"
+            version: "Mesa 26.3.3"
+            sha256: 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
+          # The branch main of 25 December 2026. The commit names its contents.
+          - driver: "27.0-devel"
+            version: "Mesa 27.0.0-devel"
+            commit: 31ffcd5c6056fe6c07d7fca86ecef1ba7fc49183
+    permissions:
+      contents: read
+    env:
+      DRIVER: ${{ matrix.driver }}
+      VERSION: ${{ matrix.version }}
+      SHA256: ${{ matrix.sha256 }}
+      COMMIT: ${{ matrix.commit }}
+    steps:
+      - name: Install the tools
+        run: |
+          dnf -y -q install --setopt=install_weak_deps=False \
+            git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang \
+            python3-mako python3-packaging python3-pyyaml python3-ply llvm-devel \
+            vulkan-headers vulkan-loader-devel spirv-tools-devel \
+            libdrm-devel elfutils-libelf-devel expat-devel zlib-devel libzstd-devel systemd-devel
+          rpm -q gcc llvm-libs libdrm vulkan-loader meson
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the driver
+        id: driver
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/mesa
+          key: mesa-drivers-${{ matrix.driver }}-${{ matrix.commit || matrix.sha256 }}-${{ hashFiles('.github/kernel-code/mesa-strix-halo.patch') }}
+
+      - name: Build RADV and the device that does nothing
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          chip="$PWD/.github/kernel-code/mesa-strix-halo.patch"
+          cd "$RUNNER_TEMP"
+          if [ -n "$COMMIT" ]; then
+            git init -q mesa
+            git -C mesa fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$COMMIT"
+            git -C mesa checkout -q FETCH_HEAD
+            [ "$(git -C mesa rev-parse HEAD)" = "$COMMIT" ]
+          else
+            curl --proto '=https' --tlsv1.2 -sSfLO --retry 3 "https://archive.mesa3d.org/mesa-$DRIVER.tar.xz"
+            echo "$SHA256  mesa-$DRIVER.tar.xz" | sha256sum --check
+            mkdir mesa
+            tar -xf "mesa-$DRIVER.tar.xz" -C mesa --strip-components=1
+          fi
+          cd mesa
+          patch -p1 < "$chip"
+          meson setup build --prefix=/opt/mesa --libdir=lib --buildtype=release \
+            -Dvulkan-drivers=amd -Dgallium-drivers= -Dtools=drm-shim -Dplatforms= \
+            -Dllvm=enabled -Dshared-llvm=enabled -Dopengl=false -Dglx=disabled -Degl=disabled \
+            -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dvideo-codecs= -Dvalgrind=disabled
+          ninja -C build install > build.log 2>&1 || { tail -n 80 build.log; exit 1; }
+          find /opt/mesa -name '*.so' -o -name '*icd*.json'
+
+      # The published kernel cache: modules and the sources they come from.
+      - name: Fetch the kernels of the release
+        env:
+          CACHE: moe-kernel-cache-radeon-8060s-4f20222b1b2e.tar.xz
+          CACHE_SHA256: 16284b5ff0cb545440584d45e67aec54459ca9fa86ff930226764a462568038f
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -sSfLO --retry 3 \
+            "https://github.com/KR3EW/master-of-engines/releases/download/v0.2.2/$CACHE"
+          echo "$CACHE_SHA256  $CACHE" | sha256sum --check
+          mkdir release
+          tar -xJf "$CACHE" -C release --strip-components=1 --no-same-owner
+
+      - name: Translate the modules
+        run: |
+          cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_code" .github/kernel-code/kernel_code.c -lvulkan
+          cd "$RUNNER_TEMP"
+          shim="$(find /opt/mesa -name 'libamdgpu_noop_drm_shim.so')"
+          icd="$(find /opt/mesa -name 'radeon_icd*.json')"
+          export AMDGPU_GPU_ID=strix_halo VK_DRIVER_FILES="$icd" MESA_SHADER_CACHE_DISABLE=true SHIM="$shim"
+          want="$(find release/kernel-cache -name '*.spv' | wc -l)"
+          missing=0
+          for size in 32 64; do
+            out="result/$DRIVER/$size"
+            mkdir -p "$out"
+            # A process per module: the driver may stop at one it cannot take.
+            find "$PWD/release/kernel-cache" -name '*.spv' | sort | xargs -P "$(nproc)" -I '{}' \
+              bash -c 'n="$(basename "$1")"; echo "$1 $2" | LD_PRELOAD="$SHIM" ./kernel_code "$3" > "$3/$n.json" 2> "$3/$n.err" || { echo "$n: status $?" >> "$3/$n.err"; rm -f "$3/$n.json"; }' _ '{}' "$size" "$out"
+            find "$out" -name '*.json' -print0 | sort -z | xargs -0 -r cat > "$out/statistics.jsonl"
+            find "$out" -name '*.err' -print0 | xargs -0 -r cat | sort | uniq -c | sort -rn > "$out/messages.txt"
+            find "$out" \( -name '*.json' -o -name '*.err' \) -delete
+            head -n 12 "$out/messages.txt"
+            have="$(wc -l < "$out/statistics.jsonl")"
+            echo "$size: $have of $want modules"
+            [ "$have" -eq "$want" ] || missing=1
+          done
+          # The chip and the driver that were asked for, not whatever the image brings along.
+          grep -qF 'STRIX_HALO' "result/$DRIVER/64/messages.txt"
+          grep -qF "driver $VERSION" "result/$DRIVER/64/messages.txt"
+          exit "$missing"
+
+      - name: Pack
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p result
+          tar -cJf "$GITHUB_WORKSPACE/result.tar.xz" result
+
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: driver-${{ matrix.driver }}
+          path: result.tar.xz
+          retention-days: 14
+
+  compare:
+    name: side by side
+    needs: translate
+    # A driver that refuses some modules is a result too.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: driver-*
+          path: drivers
+
+      - name: Compare
+        env:
+          CACHE: moe-kernel-cache-radeon-8060s-4f20222b1b2e.tar.xz
+          CACHE_SHA256: 16284b5ff0cb545440584d45e67aec54459ca9fa86ff930226764a462568038f
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfLO --retry 3 \
+            "https://github.com/KR3EW/master-of-engines/releases/download/v0.2.2/$CACHE"
+          echo "$CACHE_SHA256  $CACHE" | sha256sum --check
+          mkdir release
+          tar -xJf "$CACHE" -C release --strip-components=1
+          for f in drivers/*/result.tar.xz; do tar -xJf "$f"; done
+          mkdir table
+          status=0
+          python3 .github/kernel-code/kernel_drivers.py result release/sources --out table \
+            --drivers 26.3.2 26.3.3 27.0-devel > table/summary.md || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < table/summary.md
+          exit "$status"
+
+      - name: Keep the tables
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: side-by-side
+          path: table
+          retention-days: 14
