@@ -103,6 +103,23 @@ fn chains_of(args: &model::BackendArgs) -> &'static str {
     }
 }
 
+/// The driver, for [`disk_origin`]: it makes the machine code of the kernels, so another build can
+/// round differently. A conversation saved without this line (before 0.2.3) counts as one of
+/// another driver.
+fn driver_of(backend: &model::AnyBackend) -> String {
+    match backend {
+        model::AnyBackend::Reference(_) => driver_line(None),
+        model::AnyBackend::Vulkan(vk) => driver_line(Some(&vk.gpu().caps().driver())),
+    }
+}
+
+fn driver_line(driver: Option<&moe_vk::drivers::Driver>) -> String {
+    match driver {
+        Some(driver) => format!("\ndriver: {driver}"),
+        None => "\ndriver: none".into(),
+    }
+}
+
 /// What the rows of a conversation depend on besides its tokens: this version, the weight
 /// files, the kernels and how they are used.
 fn disk_origin(
@@ -642,6 +659,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         // Rows computed with other weights are other rows.
         origin.push_str(&weights_of(&backend));
         origin.push_str(chains_of(&backend));
+        origin.push_str(&driver_of(&loaded.backend));
         engine_config.disk = args.disk.options(origin)?;
     }
     let (held_limit, held_source) = match args.max_held_bytes {
@@ -769,6 +787,54 @@ mod tests {
         assert_eq!(usual.0, "");
         assert_ne!(original.0, "");
         assert_eq!(usual.1, original.1);
+    }
+
+    /// A conversation on disk goes on with the driver that computed it, and with no other.
+    #[test]
+    fn a_saved_conversation_belongs_to_its_driver() {
+        use moe_engine::shelf::{Keep, Shelf, ShelfConfig};
+        let driver = |info: &str, build: &str| moe_vk::drivers::Driver {
+            name: "radv".into(),
+            info: info.into(),
+            build: build.into(),
+        };
+        let made = driver("Mesa 26.3.2", "00aa");
+        let line = |d: &moe_vk::drivers::Driver| driver_line(Some(d));
+        let tokens = [1u32, 2, 3, 4];
+        let dir = std::env::temp_dir().join(format!("moe-origin-{}", std::process::id()));
+        let shelf = |origin: &str| {
+            Shelf::open(ShelfConfig {
+                dir: dir.clone(),
+                keep: Keep::Restarts,
+                max_bytes: 1 << 20,
+                max_bytes_per_day: 1 << 20,
+                page: 1,
+                origin: format!("everything else{origin}"),
+            })
+            .unwrap()
+        };
+        for (saved, now, found) in [
+            (line(&made), line(&made), true),
+            (line(&made), line(&driver("Mesa 26.3.3", "00aa")), false),
+            // Another package of the same version.
+            (line(&made), line(&driver("Mesa 26.3.2", "00bb")), false),
+            (line(&made), driver_line(None), false),
+            // From before the driver was written down.
+            (String::new(), line(&made), false),
+        ] {
+            let mut s = shelf(&saved);
+            let point = s.point(&tokens);
+            for name in &point.pages {
+                s.put_page(name, &tokens).unwrap();
+            }
+            s.put_point(&point, &tokens).unwrap();
+            drop(s);
+            let s = shelf(&now);
+            let there = s.best(&tokens, tokens.len()).is_some();
+            assert_eq!(there, found, "{saved:?} then, {now:?} now");
+            drop(s);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// Saved conversations hold rows of the weights they were computed with.

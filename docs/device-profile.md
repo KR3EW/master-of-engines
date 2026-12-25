@@ -278,6 +278,10 @@ the list of kernels that was compared, after a short run on the device with the 
 without `RADV_DEBUG`, `RADV_PERFTEST` and `RADV_EXPERIMENTAL`. RADV with LLVM as its compiler reports
 another version and is refused.
 
+What `moe` keeps names the driver with its build, so two packages of one version count as two
+drivers. After a change conversations of `--disk-dir` are read again from their text, and `--tuned`
+asks for a new measurement.
+
 ## The kernel cache
 
 `moe` contains the [list](../crates/moe-cli/src/radeon-8060s.keys) of the SPIR-V modules

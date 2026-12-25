@@ -18,22 +18,43 @@ const FORMAT: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Key {
     pub device: String,
+    /// Name and version.
     pub driver: String,
+    /// Which build of it ([`moe_vk::drivers::Driver::build`]). Files of 0.2.2 do not say it.
+    #[serde(default)]
+    pub driver_build: Option<String>,
     /// Version, and the beginning of the digest of the list of kernels.
     pub program: String,
     pub power: String,
 }
 
 impl Key {
-    /// The key of this machine, with the device the profile is for: a server refuses any other.
-    pub fn here() -> Key {
-        let device = &moe_vk::device::WALK_DEVICES[0];
+    /// The key of this machine. Asks the driver, but opens no device.
+    pub fn here() -> Result<Key, String> {
+        let c = moe_vk::device::in_use().map_err(|e| format!("the driver cannot be read: {e}"))?;
+        Ok(Key::of(c.device_name.clone(), c.driver()))
+    }
+
+    fn of(device: String, driver: moe_vk::drivers::Driver) -> Key {
         Key {
-            device: device.device_name.into(),
-            driver: format!("{} {}", device.driver_name, device.driver_info),
+            device,
+            driver: format!("{} {}", driver.name, driver.info),
+            driver_build: Some(driver.build),
             program: program(),
             power: power(Path::new("/sys")),
         }
+    }
+
+    /// A key for tests: they run without a driver.
+    #[cfg(test)]
+    pub fn sample() -> Key {
+        let id = &moe_vk::device::WALK_DEVICES[0];
+        let driver = moe_vk::drivers::Driver {
+            name: id.driver_name.into(),
+            info: id.driver_info.into(),
+            build: "00aa".into(),
+        };
+        Key::of(id.device_name.into(), driver)
     }
 
     fn file(&self) -> String {
@@ -44,15 +65,22 @@ impl Key {
 
     /// The first part that is another one.
     fn differs(&self, other: &Key) -> Option<String> {
+        let build = |k: &Key| k.driver_build.clone().unwrap_or_else(|| "not named".into());
         let parts = [
             ("device", &self.device, &other.device),
             ("driver", &self.driver, &other.driver),
+            ("build of the driver", &build(self), &build(other)),
             ("version of moe", &self.program, &other.program),
             ("power setting", &self.power, &other.power),
         ];
         let (name, now, then) = parts.into_iter().find(|(_, a, b)| a != b)?;
         Some(format!("another {name}: `{then}` then, `{now}` now"))
     }
+}
+
+/// Something has changed since the measurement.
+fn again(why: String) -> String {
+    format!("{why}; measure again with `moe tune`")
 }
 
 fn program() -> String {
@@ -151,23 +179,31 @@ impl Tuned {
             let t = Tuned::open(&file).map_err(|e| format!("the file cannot be used: {e}"))?;
             return match key.differs(&t.key) {
                 None => Ok(t),
-                Some(why) => Err(why),
+                Some(why) => Err(again(why)),
             };
         }
         // One for something else says what has changed.
+        Err(Tuned::all(dir)
+            .into_iter()
+            .next()
+            .and_then(|t| key.differs(&t.key))
+            .map(again)
+            .unwrap_or_else(|| "nothing was measured on this machine yet".into()))
+    }
+
+    /// Every file that can be read, the latest first.
+    fn all(dir: &Path) -> Vec<Tuned> {
         let list = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        let mut others: Vec<PathBuf> = list
+        let mut files: Vec<PathBuf> = list
             .map(|e| e.path())
             .filter(|p| {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                 name.starts_with("tuned-") && name.ends_with(".json")
             })
             .collect();
-        others.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
-        let last = others.iter().rev().find_map(|p| Tuned::open(p).ok());
-        Err(last
-            .and_then(|t| key.differs(&t.key))
-            .unwrap_or_else(|| "nothing was measured on this machine yet".into()))
+        files.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+        let files = files.iter().rev();
+        files.filter_map(|p| Tuned::open(p).ok()).collect()
     }
 
     pub fn save(&self, dir: &Path) -> Result<PathBuf, String> {
@@ -190,8 +226,12 @@ impl Tuned {
     /// For an issue in the repository, if somebody wants to share it. Nothing sends it.
     pub fn text_to_share(&self) -> String {
         let mut out = format!(
-            "### moe tune\n\n- Device: {}\n- Driver: {}\n- moe: {}\n- Power setting: {}\n",
-            self.key.device, self.key.driver, self.key.program, self.key.power
+            "### moe tune\n\n- Device: {}\n- Driver: {}, build {}\n- moe: {}\n- Power setting: {}\n",
+            self.key.device,
+            self.key.driver,
+            self.key.driver_build.as_deref().unwrap_or("not named"),
+            self.key.program,
+            self.key.power
         );
         for (name, result) in &self.checks {
             // Only what happened: the details of an error may name a directory.
@@ -267,13 +307,13 @@ pub fn settings(names: &[&str]) -> BTreeMap<String, Value> {
 /// For `moe serve --tuned`: puts the profile and the options into the arguments. What was used,
 /// or why nothing was, for the log.
 pub fn use_in(args: &mut crate::serve::Args) -> Result<Value, String> {
-    use_from(args, crate::model::own_cache_dir(), &Key::here())
+    use_from(args, crate::model::own_cache_dir(), Key::here())
 }
 
 fn use_from(
     args: &mut crate::serve::Args,
     dir: Result<PathBuf, String>,
-    key: &Key,
+    key: Result<Key, String>,
 ) -> Result<Value, String> {
     let backend = &args.backend;
     if backend.device_profile.as_deref() != Some(crate::profile::NAME) {
@@ -288,7 +328,7 @@ fn use_from(
             "--accuracy close goes with the kernels of the profile only".into(),
         ));
     }
-    let found = dir.and_then(|dir| Tuned::find(&dir, key));
+    let found = dir.and_then(|dir| Tuned::find(&dir, &key?));
     let users = backend.users.unwrap_or(1);
     let chosen = found.and_then(|t| t.switches(users).map(<[String]>::to_vec));
     let names = match chosen {
@@ -310,14 +350,24 @@ fn use_from(
 
 /// Refuses `--accuracy close` where its kernels gave wrong numbers on this machine.
 pub fn allow_close() -> Result<(), String> {
-    let dir = crate::model::own_cache_dir()?;
-    let Ok(t) = Tuned::find(&dir, &Key::here()) else {
-        return Ok(());
-    };
-    match t.checks.get(FP8_WAVES) {
+    close_in(&crate::model::own_cache_dir()?, Key::here().ok().as_ref())
+}
+
+/// A measurement for exactly this key decides. Without one, wrong numbers with any driver lock it:
+/// that another driver does better has to be measured first.
+fn close_in(dir: &Path, key: Option<&Key>) -> Result<(), String> {
+    let result = |t: &Tuned| t.checks.get(FP8_WAVES).cloned();
+    let here = key.and_then(|k| Tuned::find(dir, k).ok());
+    let result = here.as_ref().and_then(result).or_else(|| {
+        let same =
+            |t: &Tuned| t.key.program == program() && key.is_none_or(|k| k.device == t.key.device);
+        let old = Tuned::all(dir).into_iter().filter(same);
+        old.filter_map(|t| result(&t)).find(|r| r != PASSED)
+    });
+    match result {
         Some(result) if result != PASSED => Err(format!(
             "--accuracy close is locked on this machine: `moe tune` found wrong numbers from its \
-             kernels ({result})"
+             kernels ({result}). After a change of the driver `moe tune` checks them again"
         )),
         _ => Ok(()),
     }
@@ -333,7 +383,7 @@ mod tests {
         d
     }
     fn sample() -> Tuned {
-        let mut t = Tuned::new(Key::here());
+        let mut t = Tuned::new(Key::sample());
         let found = |names: &[&str]| Found {
             switches: names.iter().map(|n| (*n).to_owned()).collect(),
             settings: settings(names),
@@ -354,6 +404,7 @@ mod tests {
         for (part, change) in [
             ("device", (|k| k.device = "x".into()) as fn(&mut Key)),
             ("driver", |k| k.driver = "x".into()),
+            ("build of the driver", |k| k.driver_build = Some("x".into())),
             ("version of moe", |k| k.program = "x".into()),
             ("power setting", |k| k.power = "x".into()),
         ] {
@@ -361,6 +412,7 @@ mod tests {
             change(&mut key);
             let why = Tuned::find(&d, &key).unwrap_err();
             assert!(why.contains(part) && why.contains("`x` now"), "{why}");
+            assert!(why.ends_with("measure again with `moe tune`"), "{why}");
         }
         std::fs::write(Tuned::path(&d, &t.key), "{}").unwrap();
         assert!(
@@ -368,6 +420,50 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot be used")
         );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Files of 0.2.2 name the version of the driver, but not its build: like another driver.
+    #[test]
+    fn a_file_that_does_not_name_the_build_is_not_used() {
+        let d = dir("build");
+        let mut t = sample();
+        t.key.driver_build = None;
+        let mut old = serde_json::to_value(&t).unwrap();
+        old["key"].as_object_mut().unwrap().remove("driver_build");
+        write(&d.join("tuned-0123456789abcdef.json"), &old.to_string()).unwrap();
+        let why = Tuned::find(&d, &Key::sample()).unwrap_err();
+        assert_eq!(
+            why,
+            "another build of the driver: `not named` then, `00aa` now; measure again with `moe tune`"
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Wrong numbers are not forgotten because the driver has changed since.
+    #[test]
+    fn close_stays_locked_until_it_is_measured_again() {
+        let d = dir("close");
+        let close = |key: Option<&Key>| close_in(&d, key);
+        let here = Key::sample();
+        assert_eq!(close(Some(&here)), Ok(()));
+        let mut t = sample();
+        t.checks.insert(FP8_WAVES.into(), "wrong".into());
+        t.save(&d).unwrap();
+        let mut next = here.clone();
+        next.driver_build = Some("bb".into());
+        for key in [Some(&here), Some(&next), None] {
+            assert!(close(key).unwrap_err().contains("locked"));
+        }
+        let mut device = here.clone();
+        device.device = "x".into();
+        assert_eq!(close(Some(&device)), Ok(()));
+        // Measured with the new one, and good there. The old one stays locked.
+        let mut t = Tuned::new(next.clone());
+        t.checks.insert(FP8_WAVES.into(), PASSED.into());
+        t.save(&d).unwrap();
+        assert_eq!(close(Some(&next)), Ok(()));
+        assert!(close(Some(&here)).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -392,7 +488,8 @@ mod tests {
         let d = dir("serve");
         let t = sample();
         t.save(&d).unwrap();
-        let go = |more: &str, key: &Key| {
+        let go = |more: &str, key: Result<&Key, &str>| {
+            let key = key.cloned().map_err(str::to_owned);
             let line = format!("moe --model m --tuned {more}");
             let mut args = Line::try_parse_from(line.split(' ')).unwrap().serve;
             let said = use_from(&mut args, Ok(d.clone()), key);
@@ -403,28 +500,29 @@ mod tests {
             })
         };
         let named = "--device-profile radeon-8060s";
-        let (said, used, profile) = go(named, &t.key).unwrap();
+        let (said, used, profile) = go(named, Ok(&t.key)).unwrap();
         assert!(said["used"] == true && used && profile.join, "{said}");
         // With other users only what was measured with them.
-        let (said, used, profile) = go(&format!("{named} --users 4"), &t.key).unwrap();
+        let (said, used, profile) = go(&format!("{named} --users 4"), Ok(&t.key)).unwrap();
         assert!(said["used"] == true && used && !profile.join, "{said}");
         assert_eq!(said["command_line_wins"], json!([]));
         let own = format!("{named} --users 4 --pass-rule count");
-        let (said, ..) = go(&own, &t.key).unwrap();
+        let (said, ..) = go(&own, Ok(&t.key)).unwrap();
         assert_eq!(said["command_line_wins"], json!(["pass_rule"]));
         let mut other = t.key.clone();
         other.driver = "x".into();
         for (more, key, why) in [
-            (" --users 8", &t.key, "--users 8"),
-            (" --accuracy close", &t.key, "--accuracy close"),
-            ("", &other, "another driver"),
+            (" --users 8", Ok(&t.key), "--users 8"),
+            (" --accuracy close", Ok(&t.key), "--accuracy close"),
+            ("", Ok(&other), "another driver"),
+            ("", Err("no driver"), "no driver"),
         ] {
             let (said, used, profile) = go(&format!("{named}{more}"), key).unwrap();
             assert!(said["used"] == false && !used && !profile.join, "{said}");
             assert!(said["reason"].as_str().unwrap().contains(why), "{said}");
         }
         assert!(
-            go("--users 1", &t.key)
+            go("--users 1", Ok(&t.key))
                 .unwrap_err()
                 .contains("--device-profile")
         );

@@ -253,7 +253,9 @@ a wrong token.
   was changed or damaged is noticed and not used.
 - **How much:** about 23 KB per token once, and about 32 MB per finished turn. Pages that are
   there already are not written again, and conversations with a common beginning share them.
-- **After an update** of the server, its settings or the weights the old files are not used.
+- **After an update** of the server, the graphics driver, its settings or the weights the old files are not
+  used, and the conversations are read again from their text. That holds for another package of the same
+  driver version too.
 
 `timings` and `/v1/moe/stats` never mix the two rates: `prompt_per_second` counts computed tokens
 only, `cache_n` the reused ones, `prompt_effective_per_second` both. The engine's `prompt_rates`

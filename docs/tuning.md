@@ -107,15 +107,17 @@ a comparison with the exact weights, and small losses would pass here.
 ## The file
 
 The result is `tuned-<key>.json` in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`: the switches, where each is set, and
-everything that was measured. It holds for one device, driver, version of `moe` and power setting (the platform
-profile and the power limit of the GPU). `moe serve` uses it only with `--tuned`, and only for a number of users that was
+everything that was measured. It holds for one device, build of the driver, version of `moe` and power setting (the
+platform profile and the power limit of the GPU). `moe serve` uses it only with `--tuned`, and only for a number of users that was
 measured. If something does not fit, the server starts without it, and the log says why:
 
 ```json
-{"event":"tuned","used":false,"reason":"another power setting: `performance, limit 120 W` then, `balanced, limit 90 W` now"}
+{"event":"tuned","used":false,"reason":"another power setting: `performance, limit 120 W` then, `balanced, limit 90 W` now; measure again with `moe tune`"}
 ```
 
-What you name on the command line wins over the file. Delete the file whenever you like.
+What you name on the command line wins over the file. Delete the file whenever you like. One exception: if `moe tune` found
+wrong numbers from the kernels of `--accuracy close`, that stays locked after a change of the driver until `moe tune` has
+checked them again.
 
 ## Stopping
 

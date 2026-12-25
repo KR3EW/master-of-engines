@@ -1538,7 +1538,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let minutes = args.minutes.unwrap_or(if args.quick { 15 } else { 45 });
     let deadline = begun + Duration::from_secs(u64::from(minutes) * 60);
     let dir = model::own_cache_dir()?;
-    let key = Key::here();
+    let key = Key::here()?;
     let mut progress = Progress::open(&dir, &key);
     if args.fresh {
         progress.users.remove(&args.users);
@@ -1827,7 +1827,7 @@ fn rehearse_steps(
         stop: &stop,
         deadline: Instant::now() + Duration::from_secs(3600),
         dir: scratch.0.clone(),
-        key: Key::here(),
+        key: Key::here()?,
         progress: Progress::default(),
         users,
         allow_rounding: true,
@@ -2139,7 +2139,7 @@ mod tests {
     #[test]
     fn what_ended_the_program_is_not_tried_again() {
         let dir = std::env::temp_dir().join(format!("moe-tune-{}", std::process::id()));
-        let key = Key::here();
+        let key = Key::sample();
         assert_eq!(Progress::open(&dir, &key), Progress::default());
         let mut p = Progress::default();
         let work = p.users.entry(1).or_default();
