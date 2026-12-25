@@ -2781,7 +2781,7 @@ impl VkBackend {
     }
 
     /// Whether the screened head draws with `top_k` and `top_p` too.
-    fn ranks(&self) -> bool {
+    pub fn ranks(&self) -> bool {
         self.screen.is_some() && self.kernels.fast.head_rank
     }
 

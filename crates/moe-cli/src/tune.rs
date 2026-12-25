@@ -44,6 +44,10 @@ pub struct Args {
     /// prompts and writing with one user.
     #[arg(long, default_value_t = 1, value_parser = model::parse_users)]
     users: u32,
+    /// Measure instead what helps only requests with `top_p` or `top_k`, by writing with `top_p`
+    /// 0.95 and with `top_k` 20. For one user; what earlier calls found stays.
+    #[arg(long, conflicts_with_all = ["users", "quick"])]
+    sampling: bool,
     /// Begin nothing new that would not be done after this many minutes, loading included.
     /// Default: 45, with --quick 15. The next call goes on with what is left.
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
@@ -342,6 +346,9 @@ enum Draw {
     Best,
     /// The same, with the log probabilities of the best [`LISTED`].
     BestAndList,
+    /// With chance, from a nucleus of 0.95 or the best 20 tokens.
+    TopP,
+    TopK,
 }
 
 fn answer(
@@ -352,9 +359,18 @@ fn answer(
     stop: &AtomicBool,
 ) -> Result<Answer, End> {
     let usual = engine.recommended_sampling().cloned();
+    let usual = usual.unwrap_or_else(SamplerParams::default);
+    let narrow = |top_p, top_k| SamplerParams {
+        temperature: 1.0,
+        top_p,
+        top_k,
+        ..usual.clone()
+    };
     let sampler = match draw {
-        Draw::Usual => usual.unwrap_or_else(SamplerParams::default),
-        _ => SamplerParams::greedy(),
+        Draw::Usual => usual,
+        Draw::TopP => narrow(0.95, 0),
+        Draw::TopK => narrow(1.0, 20),
+        Draw::Best | Draw::BestAndList => SamplerParams::greedy(),
     };
     let generation = engine
         .generate(Request {
@@ -516,9 +532,13 @@ enum Task {
     Prompts,
     Writing,
     Rounding,
-    Both,
-    /// Both and the tasks for other rounding.
-    All,
+    Sampling,
+    /// Prompts and writing, and the tasks for other rounding and for `--sampling` where one of
+    /// the switches needs them.
+    Both {
+        rounding: bool,
+        sampling: bool,
+    },
     Together,
 }
 
@@ -533,14 +553,18 @@ impl Machine {
         let engine = self.engine()?;
         let (mut out, mut texts) = (Reading::default(), Texts::new());
         let measured: Result<(), End> = (|| {
-            if matches!(task, Task::Prompts | Task::Both | Task::All) {
+            let both = matches!(task, Task::Both { .. });
+            if both || task == Task::Prompts {
                 self.read(&engine, p, how, &mut out, &mut texts)?;
             }
-            if matches!(task, Task::Writing | Task::Both | Task::All) {
+            if both || task == Task::Writing {
                 self.write(&engine, p, how, &mut out, &mut texts)?;
             }
-            if matches!(task, Task::Rounding | Task::All) {
+            if matches!(task, Task::Rounding | Task::Both { rounding: true, .. }) {
                 self.round(&engine, p, how, &mut out, &mut texts)?;
+            }
+            if matches!(task, Task::Sampling | Task::Both { sampling: true, .. }) {
+                self.sampled(&engine, p, how.1, &mut out)?;
             }
             if task == Task::Together {
                 self.together(&engine, p, how, &mut out, &mut texts)?;
@@ -643,6 +667,31 @@ impl Machine {
             texts.insert(name.clone(), (prompt.clone(), a.tokens));
         }
         for (measure, (tokens, seconds)) in sums {
+            if seconds > 0.0 {
+                out.put(measure, tokens / seconds);
+            }
+        }
+        Ok(())
+    }
+
+    /// The questions with a nucleus, then with the best 20 tokens. Always with chance, so these
+    /// answers have to repeat, but where they part from others says nothing ([`Texts`]).
+    fn sampled(
+        &self,
+        engine: &moe_engine::Engine,
+        p: &Prompts,
+        stop: &AtomicBool,
+        out: &mut Reading,
+    ) -> Result<(), End> {
+        for (measure, draw) in [(rules::TOP_P, Draw::TopP), (rules::TOP_K, Draw::TopK)] {
+            let (mut tokens, mut seconds) = (0.0, 0.0);
+            for (_, name, prompt) in p.write.iter().filter(|w| w.0 == rules::WRITE) {
+                let a = answer(engine, prompt.clone(), WRITE_TOKENS, draw, stop)?;
+                tokens += a.tokens.len() as f64;
+                seconds += a.summary.generation_time.as_secs_f64();
+                let name = format!("{name}-{measure}");
+                out.answers.insert(name, digest(&a.tokens));
+            }
             if seconds > 0.0 {
                 out.put(measure, tokens / seconds);
             }
@@ -839,7 +888,8 @@ fn check_device(cache: Option<PathBuf>) -> Result<BTreeMap<String, String>, Stri
 /// The switches of a call, in order.
 fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
     let here = |s: &&Switch| {
-        (s.part == Part::Together) == (users > 1)
+        s.part != Part::Sampling
+            && (s.part == Part::Together) == (users > 1)
             && (s.quick || !quick)
             && rules::asked_for(s.name, rounding)
     };
@@ -856,23 +906,31 @@ fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
     list
 }
 
+/// The switches of `--sampling`.
+fn sampling() -> Vec<&'static Switch> {
+    let here = |s: &&Switch| s.part == Part::Sampling;
+    rules::SWITCHES.iter().filter(here).collect()
+}
+
 fn task(s: &Switch) -> Task {
     match s.part {
         Part::Prompts => Task::Prompts,
         Part::Writing => Task::Writing,
         Part::Rounding => Task::Rounding,
+        Part::Sampling => Task::Sampling,
         Part::Together => Task::Together,
     }
 }
 
 /// What all winners together are measured with.
-fn task_of_all(users: u32, rounding: bool) -> Task {
+fn task_of_all(users: u32, names: &[&str]) -> Task {
     if users > 1 {
         Task::Together
-    } else if rounding {
-        Task::All
     } else {
-        Task::Both
+        Task::Both {
+            rounding: round_differently(names),
+            sampling: sampling().iter().any(|s| names.contains(&s.name)),
+        }
     }
 }
 
@@ -971,10 +1029,15 @@ impl Run<'_> {
         let work = self.progress.users.get(&users).unwrap_or(&none);
         let blocks: Vec<&Block> = work.blocks.values().collect();
         let mut out = BTreeMap::new();
-        for s in chosen(users, false, self.allow_rounding) {
+        let sampled = if users == 1 { sampling() } else { Vec::new() };
+        let list = chosen(users, false, self.allow_rounding);
+        for s in list.into_iter().chain(sampled) {
             let verdict = match (work.blocks.get(s.name), work.left_out.get(s.name)) {
                 (Some(b), _) => rules::judge(s, b, &blocks, self.allow_rounding),
                 (None, Some(why)) => Verdict::NotMeasured(why.clone()),
+                (None, None) if s.part == Part::Sampling => {
+                    Verdict::NotMeasured("only with --sampling".into())
+                }
                 (None, None) => Verdict::NotMeasured("not yet".into()),
             };
             out.insert(s.name.to_owned(), verdict);
@@ -1141,7 +1204,7 @@ impl Run<'_> {
                 say(&format!("all winners together: {list}"));
                 let from = Instant::now();
                 let rounds = round_differently(&names);
-                let block = self.tried(m, &names, task_of_all(self.users, rounds), None)?;
+                let block = self.tried(m, &names, task_of_all(self.users, &names), None)?;
                 self.longest = self.longest.max(from.elapsed());
                 let work = self.work();
                 let mut blocks: Vec<&Block> = work.blocks.values().collect();
@@ -1389,7 +1452,11 @@ pub fn run(args: &Args) -> Result<String, String> {
         longest: Duration::from_secs(60),
     };
     let watch = Watch::start(Path::new("/sys"));
-    let list = chosen(args.users, args.quick, args.allow_rounding);
+    let list = if args.sampling {
+        sampling()
+    } else {
+        chosen(args.users, args.quick, args.allow_rounding)
+    };
     let done = run
         .switches(&mut machine, &list)
         .and_then(|()| run.winners(&mut machine));
@@ -1608,8 +1675,30 @@ fn rehearse_steps(
     if blocks.len() != 2 || first.iter().any(|(n, b)| blocks.get(n) != Some(b)) {
         return Err("going on measured something again".into());
     }
-    let all = run.block(m, &two, task_of_all(users, false), None);
+    let all = run.block(m, &two, task_of_all(users, &two), None);
     let all = all.map_err(text)?;
+    if users == 1 {
+        // The part that is measured only on request, and its winner beside others.
+        for names in [
+            &["head_rank"][..],
+            &["join", "head_rank"],
+            &["head_rank", "mul_add"],
+        ] {
+            let task = match names {
+                [_] => Task::Sampling,
+                _ => task_of_all(1, names),
+            };
+            let b = run.block(m, names, task, None).map_err(text)?;
+            let values = &b.first.values;
+            let both = [rules::TOP_P, rules::TOP_K].map(|m| values.contains_key(m));
+            if both != [true, true] || values.contains_key(rules::WRITE) != (names.len() > 1) {
+                return Err(format!("{names:?}: measured {:?}", values.keys()));
+            }
+            if values.contains_key(rules::FILES) != names.contains(&"mul_add") {
+                return Err(format!("{names:?}: measured {:?}", values.keys()));
+            }
+        }
+    }
     // The same with other rounding, and the question where two answers part. What this driver
     // draws means nothing, so one word is changed here as well.
     let other = if users > 1 {
@@ -1712,6 +1801,19 @@ mod tests {
         let drafts = ["draft_group_together", "draft_group_kept"];
         assert!(drafts.iter().all(|n| names(2, true).contains(n)));
         assert!(names(2, true).contains(&"pass_rule"));
+        // What needs its own work is in none of these.
+        let own: Vec<&str> = sampling().iter().map(|s| s.name).collect();
+        assert_eq!(own, ["head_rank"]);
+        assert!(
+            [1, 4, 8]
+                .iter()
+                .all(|u| !names(*u, false).contains(&own[0]))
+        );
+        let both = |rounding, sampling| Task::Both { rounding, sampling };
+        assert!(task_of_all(1, &["join"]) == both(false, false));
+        assert!(task_of_all(1, &["join", "head_rank"]) == both(false, true));
+        assert!(task_of_all(1, &["half_gdp", "head_rank"]) == both(true, true));
+        assert!(task_of_all(8, &["mul_add_users"]) == Task::Together);
         // What rounds differently is measured when asked for only, and then in a short run too.
         for users in [1, 2, 4, 8] {
             for quick in [false, true] {
