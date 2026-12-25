@@ -23,6 +23,8 @@ pub const LEAST: f64 = 1.0;
 pub enum Part {
     Prompts,
     Writing,
+    /// Writing with `top_p` or `top_k`, measured only with `--sampling`.
+    Sampling,
     /// Only with several users.
     Together,
 }
@@ -85,6 +87,8 @@ pub const READ_MIDDLE: &str = "read_middle_ms";
 pub const READ_LONG: &str = "read_long_ms";
 pub const WRITE: &str = "write_tokens_per_s";
 pub const EDIT: &str = "edit_tokens_per_s";
+pub const TOP_P: &str = "top_p_tokens_per_s";
+pub const TOP_K: &str = "top_k_tokens_per_s";
 pub const PASS: [(&str, u64); 4] = [
     ("pass_1_row_ms", 1),
     ("pass_2_rows_ms", 2),
@@ -95,7 +99,7 @@ pub const TOGETHER: &str = "together_tokens_per_s";
 pub const LAST_FIRST: &str = "last_first_token_ms";
 
 use Need::{Amount, Percent};
-use Part::{Prompts, Together, Writing};
+use Part::{Prompts, Sampling, Together, Writing};
 use Set::{Option as Line, Prefill, Top, Write};
 
 /// All switches that are off in the profile and can change while the weights stay, in the order
@@ -224,6 +228,12 @@ pub const SWITCHES: &[Switch] = &[
         Write("mtp_context", "rows"),
         &[Amount(PASS[2].0, 0.3), Amount(PASS[3].0, 0.3)],
     ),
+    switch(
+        "head_rank",
+        Sampling,
+        Write("head_rank", "free"),
+        &[Percent(TOP_P, 1.0), Percent(TOP_K, 1.0)],
+    ),
 ];
 
 /// Switches that exclude each other: the one that gains more stays.
@@ -308,7 +318,7 @@ impl Block {
 }
 
 pub fn higher_is_better(measure: &str) -> bool {
-    [WRITE, EDIT, TOGETHER].contains(&measure)
+    [WRITE, EDIT, TOP_P, TOP_K, TOGETHER].contains(&measure)
 }
 
 /// How far equal measurements lie apart: standard deviation in percent of one, over all pairs

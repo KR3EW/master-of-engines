@@ -1392,16 +1392,18 @@ fn warm_up(
     let options = PassOptions {
         mtp_context: desc.mtp.is_some(),
     };
+    // Kernels of the head that only a draw with `top_k` or `top_p` uses run alone first too.
+    let ranks = vk.ranks();
     let draws = |at: usize, n: usize, vendor: bool| -> Vec<Option<SampleSpec>> {
         (0..n)
             .map(|i| {
                 Some(SampleSpec {
+                    top_k: if ranks && vendor && i == 0 { 40 } else { 0 },
                     position: (at + i + 1) as u64,
                     temperature: if vendor { 1.0 } else { 0.0 },
                     top_p: 1.0,
                     min_p: if vendor { 0.005 } else { 0.0 },
                     seed: 20261220,
-                    ..SampleSpec::greedy()
                 })
             })
             .collect()

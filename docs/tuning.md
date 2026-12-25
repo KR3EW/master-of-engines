@@ -16,6 +16,7 @@ everything else that runs makes the measurement less certain.
 |---|---|
 | `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
+| `--sampling` | only what helps requests with `top_p` or `top_k` (`head_rank`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
 | `--minutes N` | another time limit |
 | `--allow-rounding` | also switch on `small_experts`, which rounds differently: answers may have other tokens |
 | `--fresh` | forget what earlier calls measured for this number of users |
@@ -42,7 +43,7 @@ A switch is only on if all of this holds:
 - The gain reaches the threshold of the switch, and at least 1 %.
 - Both measurements with it are better than both without.
 - The gain is larger than the spread between equal measurements of the same run explains.
-- Prompts, writing or editing did not get slower.
+- Nothing else that was measured beside it got slower.
 
 A small real gain can fail this. That is intended: without the fourth rule, a switch without any effect would win in
 about one of six cases. With it, simulated switches without effect won in at most one of twenty.
