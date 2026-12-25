@@ -25,7 +25,7 @@ use serde_json::json;
 use crate::batch::{Shared, digest};
 use crate::model::{self, BackendArgs, Changed, Reproof};
 use crate::serve::{Sharing, share_passes};
-use crate::tune_rules::{self as rules, Block, Part, Reading, Set, Switch, Verdict};
+use crate::tune_rules::{self as rules, Block, Likeness, Part, Reading, Set, Switch, Verdict};
 use crate::tuned::{self, Found, Key, Tuned};
 
 /// Arguments of `moe tune`.
@@ -48,8 +48,9 @@ pub struct Args {
     /// Default: 45, with --quick 15. The next call goes on with what is left.
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
-    /// Also switch on what is faster but rounds differently (`small_experts`). Answers may then
-    /// have other tokens than without --tuned.
+    /// Also measure and switch on what is faster but rounds differently: `copy_blocks`,
+    /// `mul_add` and `small_experts`. Answers may then have other words than without --tuned,
+    /// where two words are nearly equally likely; the same request still gives the same answer.
     #[arg(long)]
     allow_rounding: bool,
     /// Forget what earlier calls measured for this number of users.
@@ -125,6 +126,26 @@ impl Work {
     }
 }
 
+/// What `--allow-rounding` permits, said before anything is measured.
+fn say_what_can_change(users: u32) {
+    say(
+        "--allow-rounding: switches that round differently are measured too. With one of them on, \
+         an answer can have another word than without it where two words are nearly equally \
+         likely, and from there on it can be another answer. The same request still gives the \
+         same answer. This command does not measure how close the answers are to the original \
+         model. What each switch changes:",
+    );
+    for (name, what) in rules::ASKED_FOR {
+        let together = rules::find(name).is_some_and(|s| s.part == Part::Together);
+        if together == (users > 1) {
+            say(&format!("  {name}: {what}"));
+        }
+    }
+    if users == 1 {
+        say("  small_experts: short groups of rows of a prompt go through other expert kernels");
+    }
+}
+
 fn say(text: &str) {
     eprintln!("tune: {text}");
 }
@@ -140,6 +161,8 @@ const PROMPTS: [(&str, usize, usize); 3] = [
     (rules::READ_LONG, 8000, 2),
 ];
 const WRITE_TOKENS: u32 = 256;
+/// Enough for the whole of a file that is given back.
+const FILE_TOKENS: u32 = 1000;
 
 /// The settings of a server for this command.
 fn backend_args(users: u32, cache: Option<&Path>) -> Result<BackendArgs, String> {
@@ -249,6 +272,10 @@ impl Machine {
 
     fn engine(&self) -> Result<moe_engine::Engine, String> {
         let mut config = self.config.clone();
+        // The memory for long chains is there in every measurement, their use only with it.
+        if !self.now.contains(&"copy_blocks") {
+            config.copy.blocks = 0;
+        }
         share_passes(&mut config, &Sharing::of(&self.now), self.users)?;
         // Nothing is read that was read before.
         config.max_held = 1;
@@ -273,19 +300,54 @@ impl Machine {
 struct Answer {
     tokens: Vec<u32>,
     at: Vec<Instant>,
+    /// With [`Draw::BestAndList`], for every token.
+    lists: Vec<Vec<(u32, f32)>>,
     summary: Summary,
+}
+
+/// Words in a list of [`Draw::BestAndList`].
+const LISTED: u32 = 20;
+/// Distance of a word that is not among them.
+const NOT_LISTED: f64 = 99.0;
+
+/// Prompt and tokens of every answer of a reading, by its name.
+type Texts = BTreeMap<String, (Vec<u32>, Vec<u32>)>;
+
+/// How far the less likely of two words lies behind the most likely one.
+fn distance(list: &[(u32, f32)], words: [u32; 2]) -> f64 {
+    let all = list.iter().map(|(_, l)| f64::from(*l));
+    let best = all.fold(f64::MIN, f64::max);
+    let behind = |word: u32| {
+        let of = list.iter().find(|(t, _)| *t == word);
+        of.map_or(NOT_LISTED, |(_, l)| best - f64::from(*l))
+    };
+    behind(words[0]).max(behind(words[1]))
+}
+
+/// How an answer is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Draw {
+    /// As a server does by default.
+    Usual,
+    /// Always the most likely word. Where rounding changes one of these, two words were nearly
+    /// equal; with chance in the draw that is harder to tell.
+    Best,
+    /// The same, with the log probabilities of the best [`LISTED`].
+    BestAndList,
 }
 
 fn answer(
     engine: &moe_engine::Engine,
     prompt: Vec<u32>,
     most: u32,
+    draw: Draw,
     stop: &AtomicBool,
 ) -> Result<Answer, End> {
-    let sampler = engine
-        .recommended_sampling()
-        .cloned()
-        .unwrap_or_else(SamplerParams::default);
+    let usual = engine.recommended_sampling().cloned();
+    let sampler = match draw {
+        Draw::Usual => usual.unwrap_or_else(SamplerParams::default),
+        _ => SamplerParams::greedy(),
+    };
     let generation = engine
         .generate(Request {
             prompt,
@@ -293,7 +355,7 @@ fn answer(
             seed: Some(20261224),
             max_tokens: most,
             stop_sequences: Vec::new(),
-            logprobs: None,
+            logprobs: (draw == Draw::BestAndList).then_some(LISTED),
             prediction: Vec::new(),
             cache_key: None,
             draft: None,
@@ -302,15 +364,16 @@ fn answer(
             pictures: Vec::new(),
         })
         .map_err(|e| e.to_string())?;
-    let (mut tokens, mut at) = (Vec::new(), Vec::new());
+    let (mut tokens, mut at, mut lists) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(event) = generation.recv() {
         if stop.load(Ordering::Relaxed) {
             generation.cancel();
         }
         match event {
             Event::Prompt { .. } => {}
-            Event::Token { id, .. } => {
+            Event::Token { id, logprob } => {
                 tokens.push(id);
+                lists.extend(logprob.map(|l| l.top));
                 at.push(Instant::now());
             }
             Event::End(summary) => {
@@ -320,6 +383,7 @@ fn answer(
                     _ => Ok(Answer {
                         tokens,
                         at,
+                        lists,
                         summary,
                     }),
                 };
@@ -334,6 +398,8 @@ struct Prompts {
     /// Measure, name and tokens.
     read: Vec<(&'static str, String, Vec<u32>)>,
     write: Vec<(&'static str, String, Vec<u32>)>,
+    /// The tasks of [`Part::Rounding`], each with its most tokens.
+    round: Vec<(&'static str, Vec<u32>, u32)>,
     /// Several users at the same time: measure and the prompt of each.
     users: Vec<(&'static str, Vec<Vec<u32>>)>,
 }
@@ -346,6 +412,20 @@ const QUESTIONS: [&str; 3] = [
 ];
 const EDIT: &str = "Rename the main type in this file to `Line` and give back the whole file \
                     without any other change:\n\n";
+/// The same for a longer file and for a German text, for [`Part::Rounding`].
+const FILES: [(&str, &str, &str); 2] = [
+    (
+        rules::FILE_EN,
+        EDIT,
+        include_str!("../../../eval/corpus/code/01-ring-buffer.rs"),
+    ),
+    (
+        rules::FILE_DE,
+        "Ersetze in diesem Text überall „Datensicherung“ durch „Sicherungskopie“ und gib den \
+         ganzen Text sonst unverändert zurück:\n\n",
+        include_str!("../../../eval/corpus/technical/02-datensicherung.txt"),
+    ),
+];
 const CODE: &str = include_str!("../../../eval/calibration/code-1-queue.rs");
 
 impl Prompts {
@@ -383,6 +463,16 @@ impl Prompts {
             write.push((rules::WRITE, format!("write-{i}"), chat((*q).to_owned())?));
         }
         write.push((rules::EDIT, "edit".into(), chat(format!("{EDIT}{CODE}"))?));
+        let mut round = Vec::new();
+        for (measure, ask, file) in FILES {
+            round.push((measure, chat(format!("{ask}{file}"))?, FILE_TOKENS));
+        }
+        for (measure, question) in [
+            (rules::PROSE_EN, QUESTIONS[0]),
+            (rules::PROSE_DE, QUESTIONS[1]),
+        ] {
+            round.push((measure, chat(question.to_owned())?, WRITE_TOKENS));
+        }
         // All users write one language, then all the other. Every prompt begins elsewhere.
         let mut together = Vec::new();
         for (measure, texts) in [
@@ -403,7 +493,12 @@ impl Prompts {
             together.push((measure, (0..users).map(prompt).collect()));
         }
         let users = together;
-        Ok(Prompts { read, write, users })
+        Ok(Prompts {
+            read,
+            write,
+            round,
+            users,
+        })
     }
 }
 
@@ -412,23 +507,35 @@ impl Prompts {
 enum Task {
     Prompts,
     Writing,
+    Rounding,
     Both,
+    /// Both and the tasks for other rounding.
+    All,
     Together,
 }
 
 impl Machine {
-    fn reading(&self, task: Task, p: &Prompts, stop: &AtomicBool) -> Result<Reading, End> {
+    /// The measurements of a task, and what was written.
+    fn reading(
+        &self,
+        task: Task,
+        p: &Prompts,
+        how: (Draw, &AtomicBool),
+    ) -> Result<(Reading, Texts), End> {
         let engine = self.engine()?;
-        let mut out = Reading::default();
+        let (mut out, mut texts) = (Reading::default(), Texts::new());
         let measured: Result<(), End> = (|| {
-            if matches!(task, Task::Prompts | Task::Both) {
-                self.read(&engine, p, stop, &mut out)?;
+            if matches!(task, Task::Prompts | Task::Both | Task::All) {
+                self.read(&engine, p, how, &mut out, &mut texts)?;
             }
-            if matches!(task, Task::Writing | Task::Both) {
-                self.write(&engine, p, stop, &mut out)?;
+            if matches!(task, Task::Writing | Task::Both | Task::All) {
+                self.write(&engine, p, how, &mut out, &mut texts)?;
+            }
+            if matches!(task, Task::Rounding | Task::All) {
+                self.round(&engine, p, how, &mut out, &mut texts)?;
             }
             if task == Task::Together {
-                self.together(&engine, p, stop, &mut out)?;
+                self.together(&engine, p, how, &mut out, &mut texts)?;
             }
             Ok(())
         })();
@@ -445,6 +552,42 @@ impl Machine {
                 }
             }
         }
+        Ok((out, texts))
+    }
+
+    /// Where the answers `with` a switch part from those `without`, asked of the settings that
+    /// are on now: how likely each of the two words was there.
+    fn likeness(&self, without: &Texts, with: &Texts, stop: &AtomicBool) -> Result<Likeness, End> {
+        let engine = self.engine()?;
+        let asked = without
+            .iter()
+            .try_fold(Likeness::default(), |mut out, (name, text)| {
+                let (prompt, a) = text;
+                let Some((_, b)) = with.get(name) else {
+                    return Err(End::Broken(format!("{name}: no answer")));
+                };
+                out.answers += 1;
+                let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+                out.compared += same;
+                if same == a.len() && same == b.len() {
+                    return Ok(out);
+                }
+                out.compared += 1;
+                // The end of an answer is a word as well, so both have one here.
+                let gap = match (a.get(same), b.get(same)) {
+                    (Some(x), Some(y)) => {
+                        let text = prompt.iter().chain(&a[..same]).copied().collect();
+                        let next = answer(&engine, text, 1, Draw::BestAndList, stop)?;
+                        distance(next.lists.first().map_or(&[][..], |l| l), [*x, *y])
+                    }
+                    _ => NOT_LISTED,
+                };
+                out.gaps.push((gap * 1e4).round() / 1e4);
+                Ok(out)
+            });
+        let ended = self.finish(engine);
+        let out = asked?;
+        ended?;
         Ok(out)
     }
 
@@ -452,18 +595,20 @@ impl Machine {
         &self,
         engine: &moe_engine::Engine,
         p: &Prompts,
-        stop: &AtomicBool,
+        (draw, stop): (Draw, &AtomicBool),
         out: &mut Reading,
+        texts: &mut Texts,
     ) -> Result<(), End> {
         let mut times: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
         for (measure, name, prompt) in &p.read {
-            let a = answer(engine, prompt.clone(), 8, stop)?;
+            let a = answer(engine, prompt.clone(), 8, draw, stop)?;
             if a.summary.cached_tokens > 0 {
                 return Err(End::Broken("a prompt was not read as a whole".into()));
             }
             let ms = a.summary.prompt_time.as_secs_f64() * 1e3;
             times.entry(measure).or_default().push(ms);
             out.answers.insert(name.clone(), digest(&a.tokens));
+            texts.insert(name.clone(), (prompt.clone(), a.tokens));
         }
         for (measure, list) in times {
             let mean = list.iter().sum::<f64>() / list.len() as f64;
@@ -476,16 +621,18 @@ impl Machine {
         &self,
         engine: &moe_engine::Engine,
         p: &Prompts,
-        stop: &AtomicBool,
+        (draw, stop): (Draw, &AtomicBool),
         out: &mut Reading,
+        texts: &mut Texts,
     ) -> Result<(), End> {
         let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
         for (measure, name, prompt) in &p.write {
-            let a = answer(engine, prompt.clone(), WRITE_TOKENS, stop)?;
+            let a = answer(engine, prompt.clone(), WRITE_TOKENS, draw, stop)?;
             let sum = sums.entry(measure).or_default();
             sum.0 += a.tokens.len() as f64;
             sum.1 += a.summary.generation_time.as_secs_f64();
             out.answers.insert(name.clone(), digest(&a.tokens));
+            texts.insert(name.clone(), (prompt.clone(), a.tokens));
         }
         for (measure, (tokens, seconds)) in sums {
             if seconds > 0.0 {
@@ -495,13 +642,44 @@ impl Machine {
         Ok(())
     }
 
+    /// Each task by itself, so that none can lose behind the gain of another.
+    fn round(
+        &self,
+        engine: &moe_engine::Engine,
+        p: &Prompts,
+        (draw, stop): (Draw, &AtomicBool),
+        out: &mut Reading,
+        texts: &mut Texts,
+    ) -> Result<(), End> {
+        let mut files = Vec::new();
+        for (measure, prompt, most) in &p.round {
+            let a = answer(engine, prompt.clone(), *most, draw, stop)?;
+            let seconds = a.summary.generation_time.as_secs_f64();
+            if seconds > 0.0 {
+                let rate = a.tokens.len() as f64 / seconds;
+                out.put(measure, rate);
+                if [rules::FILE_EN, rules::FILE_DE].contains(measure) {
+                    files.push(rate);
+                }
+            }
+            out.answers.insert((*measure).into(), digest(&a.tokens));
+            texts.insert((*measure).into(), (prompt.clone(), a.tokens));
+        }
+        if !files.is_empty() {
+            let mean = files.iter().sum::<f64>() / files.len() as f64;
+            out.put(rules::FILES, mean);
+        }
+        Ok(())
+    }
+
     /// All users ask at the same moment, twice in each language.
     fn together(
         &self,
         engine: &moe_engine::Engine,
         p: &Prompts,
-        stop: &AtomicBool,
+        (draw, stop): (Draw, &AtomicBool),
         out: &mut Reading,
+        texts: &mut Texts,
     ) -> Result<(), End> {
         let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
         let mut last_first = Vec::new();
@@ -513,7 +691,7 @@ impl Machine {
                 let all: Vec<_> = prompts
                     .iter()
                     .map(|prompt| {
-                        scope.spawn(|| answer(engine, prompt.clone(), WRITE_TOKENS, stop))
+                        scope.spawn(|| answer(engine, prompt.clone(), WRITE_TOKENS, draw, stop))
                     })
                     .collect();
                 let ended = |_| Err(End::Broken("a thread ended".into()));
@@ -535,9 +713,10 @@ impl Machine {
                 sum.1 += (*to - *from).as_secs_f64();
                 last_first.push((*from - asked).as_secs_f64() * 1e3);
             }
-            for (i, a) in answers.iter().enumerate() {
+            for (i, a) in answers.into_iter().enumerate() {
                 let name = format!("{measure}-user-{i}-{time}");
-                out.answers.insert(name, digest(&a.tokens));
+                out.answers.insert(name.clone(), digest(&a.tokens));
+                texts.insert(name, (prompts[i].clone(), a.tokens));
             }
         }
         for (measure, (tokens, seconds)) in sums {
@@ -650,8 +829,12 @@ fn check_device(cache: Option<PathBuf>) -> Result<BTreeMap<String, String>, Stri
 }
 
 /// The switches of a call, in order.
-fn chosen(users: u32, quick: bool) -> Vec<&'static Switch> {
-    let here = |s: &&Switch| (s.part == Part::Together) == (users > 1) && (s.quick || !quick);
+fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
+    let here = |s: &&Switch| {
+        (s.part == Part::Together) == (users > 1)
+            && (s.quick || !quick)
+            && rules::asked_for(s.name, rounding)
+    };
     // Passes of eight rows need eight users.
     // From four users on the rule of the profile drafts for nobody.
     let occurs = |s: &&Switch| {
@@ -669,17 +852,26 @@ fn task(s: &Switch) -> Task {
     match s.part {
         Part::Prompts => Task::Prompts,
         Part::Writing => Task::Writing,
+        Part::Rounding => Task::Rounding,
         Part::Together => Task::Together,
     }
 }
 
 /// What all winners together are measured with.
-fn task_of_all(users: u32) -> Task {
+fn task_of_all(users: u32, rounding: bool) -> Task {
     if users > 1 {
         Task::Together
+    } else if rounding {
+        Task::All
     } else {
         Task::Both
     }
+}
+
+/// Whether one of these switches rounds differently.
+fn round_differently(names: &[&str]) -> bool {
+    let mut list = names.iter().filter_map(|n| rules::find(n));
+    list.any(|s| s.rounds)
 }
 
 /// Everything one call needs beside the machine.
@@ -710,27 +902,35 @@ impl Run<'_> {
         base: Option<Reading>,
     ) -> Result<Block, End> {
         let writing = task != Task::Prompts;
+        let rounding = round_differently(names);
+        let draw = if rounding { Draw::Best } else { Draw::Usual };
         let reading = |m: &Machine| match self.stop.load(Ordering::Relaxed) {
             true => Err(End::Asked),
-            false => m.reading(task, &self.prompts, self.stop),
+            false => m.reading(task, &self.prompts, (draw, self.stop)),
         };
-        let before = match base {
+        // The measurement before was drawn with chance; these are not.
+        let before = match base.filter(|_| !rounding) {
             Some(r) => r,
             None => {
                 m.set(&[], writing)?;
-                reading(m)?
+                reading(m)?.0
             }
         };
         m.set(names, writing)?;
-        let first = reading(m)?;
-        let second = reading(m)?;
+        let (first, with) = reading(m)?;
+        let (second, _) = reading(m)?;
         m.set(&[], writing)?;
-        let after = reading(m)?;
+        let (after, without) = reading(m)?;
+        let likeness = match rounding {
+            true => Some(m.likeness(&without, &with, self.stop)?),
+            false => None,
+        };
         Ok(Block {
             before,
             first,
             second,
             after,
+            likeness,
         })
     }
 
@@ -762,7 +962,7 @@ impl Run<'_> {
         let work = self.progress.users.get(&users).unwrap_or(&none);
         let blocks: Vec<&Block> = work.blocks.values().collect();
         let mut out = BTreeMap::new();
-        for s in chosen(users, false) {
+        for s in chosen(users, false, self.allow_rounding) {
             let verdict = match (work.blocks.get(s.name), work.left_out.get(s.name)) {
                 (Some(b), _) => rules::judge(s, b, &blocks, self.allow_rounding),
                 (None, Some(why)) => Verdict::NotMeasured(why.clone()),
@@ -790,7 +990,10 @@ impl Run<'_> {
             let before = base.take().filter(|(t, _)| *t == task).map(|(_, r)| r);
             say(&format!("measuring {}", s.name));
             let block = self.tried(m, &[s.name], task, before)?;
-            base = Some((task, block.after.clone()));
+            base = (!s.rounds).then(|| (task, block.after.clone()));
+            if let Some(l) = &block.likeness {
+                say(&format!("{}: {}", s.name, l.text()));
+            }
             self.work().blocks.insert(s.name.into(), block);
             self.progress.save(&self.dir, &self.key)?;
             self.longest = self.longest.max(from.elapsed());
@@ -858,15 +1061,12 @@ impl Run<'_> {
                 }
                 say(&format!("all winners together: {list}"));
                 let from = Instant::now();
-                let block = self.tried(m, &names, task_of_all(self.users), None)?;
+                let rounds = round_differently(&names);
+                let block = self.tried(m, &names, task_of_all(self.users, rounds), None)?;
                 self.longest = self.longest.max(from.elapsed());
                 let work = self.work();
                 let mut blocks: Vec<&Block> = work.blocks.values().collect();
                 blocks.push(&block);
-                let rounds = names
-                    .iter()
-                    .filter_map(|n| rules::find(n))
-                    .any(|s| s.rounds);
                 let good = rules::judge_together(&block, &blocks, rounds);
                 match &good {
                     Ok(()) => work.together = Some((list, block.clone())),
@@ -901,12 +1101,20 @@ impl Run<'_> {
         let mut measured = BTreeMap::new();
         for (name, verdict) in self.verdicts() {
             let gains = blocks.and_then(|b| b.get(&name)).map(rules::table);
-            let entry = json!({"verdict": verdict.text(), "gains": gains});
+            let mut entry = json!({"verdict": verdict.text(), "gains": gains});
+            if let Some(l) = blocks.and_then(|b| b.get(&name)?.likeness.as_ref()) {
+                entry["verdict"] = format!("{}; {}", verdict.text(), l.text()).into();
+                entry["likeness"] = json!(l);
+            }
             measured.insert(name, entry);
         }
-        for (name, why) in rules::LEFT_ALONE.iter().filter(|_| self.users == 1) {
-            let entry = json!({"verdict": format!("left alone: {why}"), "gains": null});
-            measured.insert((*name).into(), entry);
+        for (name, _) in rules::ASKED_FOR.iter().filter(|_| !self.allow_rounding) {
+            let together = rules::find(name).is_some_and(|s| s.part == Part::Together);
+            if together == (self.users > 1) {
+                let why = "left alone: rounds differently, so answers may have other words \
+                           (--allow-rounding measures it)";
+                measured.insert((*name).into(), json!({"verdict": why, "gains": null}));
+            }
         }
         let found = Found {
             switches: names.iter().map(|n| (*n).to_owned()).collect(),
@@ -925,6 +1133,8 @@ impl Run<'_> {
 /// made now, and the weights have to be loaded with it.
 fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, String> {
     let mut backend = line.clone();
+    // Decided when the model is opened: the memory for it is there in every measurement.
+    backend.copy_blocks = args.allow_rounding && args.users == 1;
     backend.resolve_profile()?;
     let users = args.users;
     let screen = match backend.head_screen {
@@ -1063,6 +1273,9 @@ pub fn run(args: &Args) -> Result<String, String> {
                 .into(),
         );
     }
+    if args.allow_rounding {
+        say_what_can_change(args.users);
+    }
     say("loading the model; this takes minutes");
     let Some((mut machine, prompts)) = load(args, &line)? else {
         return again();
@@ -1081,7 +1294,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         longest: Duration::from_secs(60),
     };
     let watch = Watch::start(Path::new("/sys"));
-    let list = chosen(args.users, args.quick);
+    let list = chosen(args.users, args.quick, args.allow_rounding);
     let done = run
         .switches(&mut machine, &list)
         .and_then(|()| run.winners(&mut machine));
@@ -1091,6 +1304,14 @@ pub fn run(args: &Args) -> Result<String, String> {
             let t = run.found(&names, block.as_ref(), sensors);
             let file = t.save(&run.dir)?;
             say(&format!("written: {}", file.display()));
+            if let Some(l) = block.as_ref().and_then(|b| b.likeness.as_ref()) {
+                say(&format!(
+                    "a switch that rounds differently is on; with all of them, {}. The same \
+                     request still gives the same answer. A call without --allow-rounding takes \
+                     them out again",
+                    l.text()
+                ));
+            }
             let users = if args.users > 1 {
                 format!(" --users {}", args.users)
             } else {
@@ -1121,7 +1342,9 @@ pub fn run(args: &Args) -> Result<String, String> {
 /// each change the kernels in use have to be exactly those of a fresh start with that switch,
 /// each proven alone twice, and all of them in the list of the profile.
 pub fn rehearse(model: &Path, users: u32) -> Result<String, String> {
-    let line = backend_args(users, None)?;
+    let mut line = backend_args(users, None)?;
+    // As `--allow-rounding` opens the model.
+    line.copy_blocks = users == 1;
     let mut base = line.clone();
     base.kernel_cache = None;
     base.resolve_profile()?;
@@ -1245,7 +1468,7 @@ fn rehearse_steps(
         key: Key::here(),
         progress: Progress::default(),
         users,
-        allow_rounding: false,
+        allow_rounding: true,
         longest: Duration::ZERO,
     };
     let two = if users > 1 {
@@ -1279,8 +1502,33 @@ fn rehearse_steps(
     if blocks.len() != 2 || first.iter().any(|(n, b)| blocks.get(n) != Some(b)) {
         return Err("going on measured something again".into());
     }
-    let all = run.block(m, &two, task_of_all(users), None).map_err(text)?;
-    for b in blocks.values().chain([&all]) {
+    let all = run.block(m, &two, task_of_all(users, false), None);
+    let all = all.map_err(text)?;
+    // The same with other rounding, and the question where two answers part. What this driver
+    // draws means nothing, so one word is changed here as well.
+    let other = if users > 1 {
+        "mul_add_users"
+    } else {
+        "copy_blocks"
+    };
+    let task = rules::find(other).map(task).ok_or("no such switch")?;
+    let rounded = run.block(m, &[other], task, None).map_err(text)?;
+    let like = rounded.likeness.as_ref().ok_or("nothing was compared")?;
+    if like.answers == 0 || like.compared == 0 || like.gaps.len() > like.answers {
+        return Err(format!("{other}: {}", like.text()));
+    }
+    let how = (Draw::Best, &stop);
+    let (_, texts) = m.reading(task, &run.prompts, how).map_err(text)?;
+    let mut changed = texts.clone();
+    if let Some((_, words)) = changed.values_mut().next() {
+        let last = words.last_mut().ok_or("an empty answer")?;
+        *last = last.wrapping_add(1);
+    }
+    let like = m.likeness(&texts, &changed, &stop).map_err(text)?;
+    if like.gaps.len() != 1 || like.answers != texts.len() {
+        return Err("a changed word was not found".into());
+    }
+    for b in blocks.values().chain([&all, &rounded]) {
         let equal = b.before.answers == b.after.answers && b.first.answers == b.second.answers;
         if !equal || b.before.answers.is_empty() || b.before.values.is_empty() {
             return Err("a measurement is empty or not repeatable".into());
@@ -1295,7 +1543,7 @@ fn rehearse_steps(
     let measures = |b: &Block| b.before.values.keys().cloned().collect::<Vec<_>>();
     Ok(
         json!({"measured": blocks.iter().map(|(n, b)| (n.clone(), measures(b))).collect::<BTreeMap<_, _>>(),
-        "together": measures(&all)}),
+        "together": measures(&all), "rounded": measures(&rounded)}),
     )
 }
 
@@ -1315,11 +1563,13 @@ mod tests {
 
     #[test]
     fn quick_takes_three_for_each_part() {
-        let names = |users, quick| -> Vec<&str> {
-            chosen(users, quick).into_iter().map(|s| s.name).collect()
+        let of = |users, quick, rounding| -> Vec<&str> {
+            let list = chosen(users, quick, rounding);
+            list.into_iter().map(|s| s.name).collect()
         };
+        let names = |users, quick| of(users, quick, false);
         let part = |p: Part| {
-            let list = chosen(1, true);
+            let list = chosen(1, true, false);
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
@@ -1340,6 +1590,31 @@ mod tests {
         let drafts = ["draft_group_together", "draft_group_kept"];
         assert!(drafts.iter().all(|n| names(2, true).contains(n)));
         assert!(names(2, true).contains(&"pass_rule"));
+        // What rounds differently is measured when asked for only, and then in a short run too.
+        for users in [1, 2, 4, 8] {
+            let more: Vec<&str> = match users {
+                1 => vec!["copy_blocks", "mul_add"],
+                _ => vec!["mul_add_users"],
+            };
+            for quick in [false, true] {
+                let (without, with) = (names(users, quick), of(users, quick, true));
+                assert_eq!(with.len(), without.len() + more.len());
+                assert!(
+                    more.iter()
+                        .all(|n| with.contains(n) && !without.contains(n))
+                );
+            }
+        }
+    }
+
+    /// The less likely of the two words counts, and one that is not in the list is far away.
+    #[test]
+    fn the_distance_of_two_words() {
+        let list = [(5, -0.5), (9, -0.75), (7, -3.0)];
+        assert_eq!(distance(&list, [5, 9]), 0.25);
+        assert_eq!(distance(&list, [9, 7]), 2.5);
+        assert_eq!(distance(&list, [5, 8]), NOT_LISTED);
+        assert_eq!(distance(&[], [1, 2]), NOT_LISTED);
     }
 
     #[test]
