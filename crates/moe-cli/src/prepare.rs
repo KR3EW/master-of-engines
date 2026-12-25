@@ -5,7 +5,7 @@
 //! without the file starts at once and works without it. While nobody asks for anything it reads
 //! the texts below, one writing pass at a time, computes the file on a few cores and stores it
 //! for the next start. A request interrupts all of that. The texts are part of the evaluation
-//! corpus of this project (CC0); nothing a user wrote is ever used.
+//! corpus of this project and those of `--calibrate` (all CC0); nothing a user wrote is ever used.
 //!
 //! Nothing here ends a server: what cannot be done is a line in the log.
 
@@ -49,13 +49,20 @@ pub(crate) const TEXTS: &[&str] = corpus![
     "mixed/01-kickoff-mail.txt",
     "structured/02-tool-calls.json",
 ];
-/// Tokens read of each text, in passes of eight rows.
+/// Tokens read of each text above, in passes of eight rows.
 const TOKENS: usize = 256;
 const ROWS: usize = 8;
 
-/// The tokens of the texts; every second one stands as an answer in a conversation.
+/// The tokens of the texts; every second one of those above stands as an answer in a conversation.
+/// Behind them the texts of `--calibrate`, whole conversations and tool calls among them: a
+/// rotation from one kind of text alone is a bad one for the others.
 fn sequences(tokenizer: &moe_tokenizer::Tekken) -> Result<Vec<Vec<u32>>, String> {
     let format = PromptFormat::new(tokenizer).map_err(|e| format!("prompt format: {e}"))?;
+    let more = crate::calibrate::sequences(tokenizer)?;
+    let more = more.into_iter().map(|mut tokens| {
+        tokens.truncate(tokens.len() / ROWS * ROWS);
+        Ok(tokens)
+    });
     TEXTS
         .iter()
         .enumerate()
@@ -78,6 +85,8 @@ fn sequences(tokenizer: &moe_tokenizer::Tekken) -> Result<Vec<Vec<u32>>, String>
             }
             Ok(tokens)
         })
+        .chain(more)
+        .filter(|tokens| !matches!(tokens, Ok(t) if t.is_empty()))
         .collect()
 }
 
@@ -164,12 +173,15 @@ pub fn default_dir(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBu
 /// The file of a checkpoint and a recipe.
 pub struct Screen {
     file: PathBuf,
-    /// What a version before 0.2.2 called it. Its bounds leaned on how the driver treats
-    /// subnormal numbers, so it is not used any more.
-    earlier: PathBuf,
+    /// What a version before 0.2.2 called it, with its key. It is only used after
+    /// [`ScreenData::from_earlier`].
+    earlier: (PathBuf, moe_pack::Digest),
     key: moe_pack::Digest,
     recipe: moe_pack::Recipe,
 }
+
+/// Reads the bytes of a file.
+type Parse = fn(&[u8]) -> moe_vk::Result<ScreenData>;
 
 impl Screen {
     /// Names the file. Reads the headers and samples of the weight files.
@@ -199,7 +211,7 @@ impl Screen {
             moe_pack::Digest::of(text.as_bytes())
         };
         let file = |key: &moe_pack::Digest| place.join(format!("head-screen-{}.bin", key.short()));
-        let earlier = file(&key(1));
+        let earlier = (file(&key(1)), key(1));
         let key = key(2);
         Ok(Screen {
             file: file(&key),
@@ -217,36 +229,48 @@ impl Screen {
     /// Reads and checks the file: size, SHA-256, checkpoint and recipe. The matrix on the device
     /// is compared once more when it is loaded.
     pub fn open(&self) -> Result<Arc<ScreenData>, String> {
-        let named = |e: String| format!("{}: {e}", self.file.display());
-        let bytes = std::fs::read(&self.file).map_err(|e| named(e.to_string()))?;
-        let screen = ScreenData::from_bytes(&bytes).map_err(|e| named(e.to_string()))?;
-        if screen.key != self.key.0 {
-            return Err(named("made from another checkpoint or recipe".into()));
+        let read = |file: &Path, key: &moe_pack::Digest, parse: Parse| {
+            let named = |e: String| format!("{}: {e}", file.display());
+            let bytes = std::fs::read(file).map_err(|e| named(e.to_string()))?;
+            let screen = parse(&bytes).map_err(|e| named(e.to_string()))?;
+            if screen.key != key.0 {
+                return Err(named("made from another checkpoint or recipe".into()));
+            }
+            Ok(screen)
+        };
+        if self.is_earlier() {
+            let (file, key) = &self.earlier;
+            let mut screen = read(file, key, ScreenData::from_earlier)?;
+            screen.key = self.key.0;
+            return Ok(Arc::new(screen));
         }
-        Ok(Arc::new(screen))
+        read(&self.file, &self.key, ScreenData::from_bytes).map(Arc::new)
+    }
+
+    /// Whether there is only the file of an earlier version. [`Screen::open`] then gives that
+    /// one, made fit for this version.
+    pub fn is_earlier(&self) -> bool {
+        !self.file.exists() && self.earlier.0.exists()
     }
 
     /// The file if it can be used now. `Err`: why not; the server goes on without it.
     pub fn open_and_tidy(&self) -> Result<Arc<ScreenData>, String> {
         let clock = Instant::now();
-        if !self.file.exists() {
-            return Err(if self.earlier.exists() {
-                format!(
-                    "{} is from an earlier version and not used any more; a new one is made",
-                    self.earlier.display()
-                )
-            } else {
-                "there is none yet for this checkpoint and recipe".into()
-            });
+        let earlier = self.is_earlier();
+        let used = if earlier { &self.earlier.0 } else { &self.file };
+        if !used.exists() {
+            return Err("there is none yet for this checkpoint and recipe".into());
         }
         let screen = self.open()?;
         // The time of the file is the time of its last use.
-        if let Ok(file) = std::fs::File::options().append(true).open(&self.file) {
+        if let Ok(file) = std::fs::File::options().append(true).open(used) {
             let _ = file.set_modified(SystemTime::now());
         }
-        tidy(&self.file, KEEP_BYTES);
-        log(&json!({"event": "head_screen", "file": self.file,
-            "seconds": clock.elapsed().as_secs_f64()}));
+        tidy(used, KEEP_BYTES);
+        log(
+            &json!({"event": "head_screen", "file": used, "earlier_version": earlier,
+            "seconds": clock.elapsed().as_secs_f64()}),
+        );
         Ok(screen)
     }
 
@@ -324,7 +348,7 @@ impl Screen {
                     &json!({"event": "preparation", "state": "waiting", "file": self.file,
                     "reason": why,
                     "message": "The server is ready. When it is idle it prepares a file with which \
-                        it writes faster (--head-screen): about two minutes of idle time, once for \
+                        it writes faster (--head-screen): about three minutes of idle time, once for \
                         this model, 0.5 GB on the disk. It is used from the next start on; the \
                         answers are the same with and without it."}),
                 );
@@ -546,8 +570,9 @@ impl SpareWork for Reading {
             return Ok(());
         }
         // The text begins anew later; that is a second or two.
-        let width = self.states.len() / (self.text * TOKENS + self.at);
-        self.states.truncate(self.text * TOKENS * width);
+        let whole: usize = self.texts[..self.text].iter().map(Vec::len).sum();
+        let width = self.states.len() / (whole + self.at);
+        self.states.truncate(whole * width);
         self.at = 0;
         vk.close(CONVERSATION)
     }
@@ -576,7 +601,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("moe-screen-{}", std::process::id()));
         let screen = Screen {
             file: dir.join("head-screen-x.bin"),
-            earlier: dir.join("head-screen-w.bin"),
+            earlier: (dir.join("head-screen-w.bin"), moe_pack::Digest([4; 32])),
             key: moe_pack::Digest([5; 32]),
             recipe: moe_pack::Recipe::fast_v0(),
         };
@@ -653,18 +678,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(free_bytes(&dir).is_some_and(|n| n > 0));
         let screen = |file: PathBuf| Screen {
-            earlier: file.with_file_name("head-screen-w.bin"),
+            earlier: (
+                file.with_file_name("head-screen-w.bin"),
+                moe_pack::Digest([4; 32]),
+            ),
             file,
             key: moe_pack::Digest([5; 32]),
             recipe: moe_pack::Recipe::fast_v0(),
         };
         let good = screen(dir.join("new/head-screen-x.bin"));
         assert!(good.open_and_tidy().unwrap_err().contains("none yet"));
-        // The file of an earlier version is named and left alone.
-        store(&good.earlier, b"MOESCRD4").unwrap();
+        // The file of an earlier version is read as such, and left alone.
+        store(&good.earlier.0, b"MOESCRD4").unwrap();
         let why = good.open_and_tidy().unwrap_err();
-        assert!(why.contains("head-screen-w.bin is from an earlier version"));
-        assert!(!good.is_there() && good.earlier.exists());
+        assert!(
+            why.contains("head-screen-w.bin: ") && why.contains("damaged"),
+            "{why}"
+        );
+        assert!(good.is_earlier() && good.earlier.0.exists());
+        store(&good.file, b"MOESCRD5").unwrap();
+        assert!(!good.is_earlier());
+        std::fs::remove_file(&good.file).unwrap();
         good.writable(1).unwrap();
         assert!(good.writable(u64::MAX / 2).unwrap_err().contains("free"));
         // A file where the directory should be.

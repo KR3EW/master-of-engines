@@ -10,10 +10,20 @@
 
 ### Fixed
 
-- The bounds of the screened output matrix no longer lean on the driver to keep subnormal numbers. The driver this
-  release is made for, RADV of Mesa 26.3.2, keeps them, so 0.2.0 drew the right tokens with it. The file of
-  `--head-screen` has a new form: the server names the old file in its log, does not use it, and makes a new one in
-  idle time. Until then it writes without.
+- The bounds of the screened output matrix no longer lean on the driver to keep subnormal numbers or to round to the
+  nearest. The driver 0.2.0 is made for, RADV of Mesa 26.3.2, does both, so 0.2.0 drew the right tokens with it. The file
+  of `--head-screen` has a new form. That of 0.2.0 is converted at the start, which takes some seconds, and a new one is
+  made in idle time for the start after it.
+- `prefill.sieve`, on by default with the profile since 0.2.0: Vulkan promises no accuracy for the matrix instruction
+  that picks what is scored exactly. The margin of 0.2.0 was enough for the rounding AMD documents for this device and for
+  all we measured on it, but not for every rounding Vulkan allows for ordinary sums. Now it is, and it costs two to four
+  more exact scores per token and layer. We know of no case in which 0.2.0 chose wrong positions.
+
+### Changed
+
+- The rotation of the screened output matrix comes from 40 built-in texts instead of 16, conversations and tool calls
+  among them. On texts it has not seen, a third fewer tokens are left after the first step; the tokens drawn are the
+  same. Counted, not measured on a device. The program does not grow: the texts were in it for `--calibrate`.
 
 ## 0.2.1-rc.1
 

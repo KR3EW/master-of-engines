@@ -543,7 +543,13 @@ pub fn run(args: &Args) -> Result<String, String> {
     if backend.head_screen.is_some() {
         match crate::prepare::Screen::of(&args.model, &backend) {
             Ok(screen) => match screen.open_and_tidy() {
-                Ok(data) => backend.screen = Some(data),
+                Ok(data) => {
+                    backend.screen = Some(data);
+                    // Good for this start; the texts of this version give a better one.
+                    if screen.is_earlier() {
+                        missing = Some((screen, "it is from an earlier version".into()));
+                    }
+                }
                 Err(why) => missing = Some((screen, why)),
             },
             Err(why) => log(&json!({"event": "preparation", "state": "skipped", "reason": why})),
