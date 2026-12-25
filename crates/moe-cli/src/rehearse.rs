@@ -91,7 +91,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("head_screen=off", Line(&["--head-screen", "off"])),
     ("open_at", Line(&["--open-at", "8192"])),
     ("pass_rule=cost", Line(&["--pass-rule", "cost"])),
-    ("join_prompts", Line(&["--join-prompts", "2"])),
+    ("join_prompts", Line(&["--join-prompts", "8"])),
     ("background", Line(&["--background", "auto"])),
     (
         "grow=f32",

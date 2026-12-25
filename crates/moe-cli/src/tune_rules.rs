@@ -9,6 +9,12 @@
 //! 4. the gain is larger than what the spread between equal measurements explains, as measured
 //!    in this run ([`Noise`]);
 //! 5. nothing else that was measured beside it got slower by the same standard.
+//!
+//! A switch that rounds differently ([`Switch::rounds`], only with `--allow-rounding`) cannot
+//! keep the first rule. In its place: the answers repeat, and wherever one parts from the answer
+//! without the switch, the two words were nearly equal there and that happens seldom
+//! ([`Likeness`]). For the fifth: no task loses more than [`MOST_LOSS`] percent, since another
+//! text takes another time.
 
 use std::collections::BTreeMap;
 
@@ -18,11 +24,24 @@ use serde_json::{Value, json};
 /// Smallest gain in percent that counts, whatever the threshold of a switch says.
 pub const LEAST: f64 = 1.0;
 
+/// Percent a task may lose to a switch that rounds differently.
+pub const MOST_LOSS: f64 = 4.0;
+
+/// How far apart in log probability the best word and another one may be where a switch that
+/// rounds differently changed the choice, both without the switch, answers written without
+/// chance. Between the ways of one recipe to round, 0.4 was the most in 15,236 places of real text
+/// (99 of 100: 0.3).
+pub const NEAR: f64 = 0.5;
+/// Such places per hundred words, from three places on. Other rounding alone: 0.4 to 0.8.
+pub const OFTEN: f64 = 3.0;
+
 /// Which part of the work a switch changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part {
     Prompts,
     Writing,
+    /// Writing with one user, by the tasks for switches that round differently.
+    Rounding,
     /// Only with several users.
     Together,
 }
@@ -80,6 +99,10 @@ const fn quick(s: Switch) -> Switch {
     Switch { quick: true, ..s }
 }
 
+const fn rounds(s: Switch) -> Switch {
+    Switch { rounds: true, ..s }
+}
+
 pub const READ_SHORT: &str = "read_short_ms";
 pub const READ_MIDDLE: &str = "read_middle_ms";
 pub const READ_LONG: &str = "read_long_ms";
@@ -91,6 +114,14 @@ pub const PASS: [(&str, u64); 4] = [
     ("pass_4_rows_ms", 4),
     ("pass_8_rows_ms", 8),
 ];
+/// The tasks for switches that round differently: a file given back with a small change, and
+/// prose, where nothing is copied, as the check against losses.
+pub const FILE_EN: &str = "file_english_tokens_per_s";
+pub const FILE_DE: &str = "file_german_tokens_per_s";
+pub const PROSE_EN: &str = "prose_english_tokens_per_s";
+pub const PROSE_DE: &str = "prose_german_tokens_per_s";
+/// Mean of the two files.
+pub const FILES: &str = "files_tokens_per_s";
 /// Several users who all write English, and who all write German: drafts are accepted at other
 /// rates, so a switch can help one and not the other.
 pub const TOGETHER_EN: &str = "together_english_tokens_per_s";
@@ -98,7 +129,7 @@ pub const TOGETHER_DE: &str = "together_german_tokens_per_s";
 pub const LAST_FIRST: &str = "last_first_token_ms";
 
 use Need::{Amount, Percent};
-use Part::{Prompts, Together, Writing};
+use Part::{Prompts, Rounding, Together, Writing};
 use Set::{Option as Line, Prefill, Top, Write};
 
 /// All switches that are off in the profile and can change while the weights stay, in the order
@@ -210,10 +241,29 @@ pub const SWITCHES: &[Switch] = &[
         Write("gdp_waves", "w32"),
         &[Percent(WRITE, 1.0)],
     ),
+    quick(rounds(switch(
+        "copy_blocks",
+        Rounding,
+        Top("copy_blocks", Setting::On),
+        &[Percent(FILES, 10.0)],
+    ))),
+    quick(rounds(switch(
+        "mul_add",
+        Rounding,
+        Write("mul_add", "fma"),
+        &[Amount(PASS[1].0, 0.4), Amount(PASS[3].0, 3.0)],
+    ))),
+    quick(rounds(switch(
+        "mul_add_users",
+        Together,
+        Write("mul_add", "fma"),
+        &[Amount(PASS[2].0, 0.6), Amount(PASS[3].0, 3.0)],
+    ))),
+    // As many as there are users: the option takes no more than that.
     quick(switch(
         "join_prompts",
         Together,
-        Line("join_prompts", "2"),
+        Line("join_prompts", "8"),
         &[Percent(LAST_FIRST, 1.0)],
     )),
     quick(switch(
@@ -267,14 +317,27 @@ const EITHER: [[&str; 2]; 3] = [
     ["eight_rows_quad4", "eight_rows_quad8"],
 ];
 
-/// Switches of a profile that this command leaves alone, and why.
-pub const LEFT_ALONE: &[(&str, &str)] = &[
+/// Switches that are measured only with `--allow-rounding`, and what each may change.
+pub const ASKED_FOR: &[(&str, &str)] = &[
+    (
+        "copy_blocks",
+        "long passages that an answer copies are checked on the path that reads prompts, which \
+         rounds differently from the one that writes; only with one user who writes alone",
+    ),
     (
         "mul_add",
-        "gives other tokens; how close they are to the original model has to be measured first",
+        "the products of the write path round once per weight instead of twice, in every answer",
     ),
-    ("copy_blocks", "can change single tokens"),
+    (
+        "mul_add_users",
+        "the products of the write path round once per weight instead of twice, in every answer",
+    ),
 ];
+
+/// Whether this call measures the switch.
+pub fn asked_for(name: &str, allow_rounding: bool) -> bool {
+    allow_rounding || !ASKED_FOR.iter().any(|(n, _)| *n == name)
+}
 
 pub fn find(name: &str) -> Option<&'static Switch> {
     SWITCHES.iter().find(|s| s.name == name)
@@ -316,6 +379,53 @@ pub struct Block {
     pub first: Reading,
     pub second: Reading,
     pub after: Reading,
+    /// For switches that round differently: where the answers part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likeness: Option<Likeness>,
+}
+
+/// Answers without and with a switch, compared up to the first word that differs. Behind it they
+/// are answers to different texts, and a comparison says nothing about the switch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Likeness {
+    pub answers: usize,
+    /// Words compared, the differing ones included.
+    pub compared: usize,
+    /// For each differing word: how far the less likely of the two lies behind the most likely
+    /// one, in log probability without the switch.
+    pub gaps: Vec<f64>,
+}
+
+impl Likeness {
+    /// Whether other rounding explains the differences; if not, why.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(gap) = self.gaps.iter().copied().find(|g| *g > NEAR || g.is_nan()) {
+            return Err(format!(
+                "a clear choice came out differently (distance {gap:.2}, rounding explains {NEAR})"
+            ));
+        }
+        let places = self.gaps.len();
+        if places >= 3 && places as f64 * 100.0 > OFTEN * self.compared as f64 {
+            return Err(format!(
+                "{places} differences in {} words are more than rounding explains",
+                self.compared
+            ));
+        }
+        Ok(())
+    }
+
+    /// For people.
+    pub fn text(&self) -> String {
+        let far = self.gaps.iter().copied().fold(0.0, f64::max);
+        match self.gaps.len() {
+            0 => format!("all {} answers have the same words", self.answers),
+            n => format!(
+                "{n} of {} answers part from those without it, each between two words nearly as \
+                 likely (distance at most {far:.2})",
+                self.answers
+            ),
+        }
+    }
 }
 
 impl Block {
@@ -343,7 +453,7 @@ impl Block {
 }
 
 pub fn higher_is_better(measure: &str) -> bool {
-    [WRITE, EDIT, TOGETHER_EN, TOGETHER_DE].contains(&measure)
+    measure.ends_with("_per_s")
 }
 
 /// How far equal measurements lie apart: standard deviation in percent of one, over all pairs
@@ -393,6 +503,8 @@ pub enum Verdict {
     SlowerElsewhere(String),
     /// Answers with other tokens.
     OtherTokens,
+    /// A switch that rounds differently changed more than rounding explains.
+    MoreThanRounding(String),
     /// Faster, but rounds differently and nobody asked for that (`--allow-rounding`).
     RoundsDifferently(f64),
     NotMeasured(String),
@@ -407,6 +519,7 @@ impl Verdict {
             Verdict::WithinNoise => "unclear: within the spread of equal measurements".into(),
             Verdict::SlowerElsewhere(m) => format!("faster, but {m} got worse"),
             Verdict::OtherTokens => "LOCKED: other tokens".into(),
+            Verdict::MoreThanRounding(why) => format!("LOCKED: {why}"),
             Verdict::RoundsDifferently(g) => {
                 format!("faster by {g:.1} %, but rounds differently (--allow-rounding)")
             }
@@ -421,8 +534,15 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
     if !same(&block.before, &block.after) || !same(&block.first, &block.second) {
         return Verdict::OtherTokens;
     }
-    if !s.rounds && !same(&block.before, &block.first) {
-        return Verdict::OtherTokens;
+    if !same(&block.before, &block.first) {
+        match &block.likeness {
+            Some(l) if s.rounds => {
+                if let Err(why) = l.check() {
+                    return Verdict::MoreThanRounding(why);
+                }
+            }
+            _ => return Verdict::OtherTokens,
+        }
     }
     let noise = |m: &str| Noise::of(blocks.iter().copied(), m);
     let (mut best, mut unclear, mut seen) = (None::<f64>, false, false);
@@ -456,7 +576,7 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
             Verdict::NotFaster
         };
     };
-    if let Some(measure) = slower(block, blocks) {
+    if let Some(measure) = slower(block, blocks, s.rounds) {
         return Verdict::SlowerElsewhere(measure);
     }
     if s.rounds && !allow_rounding {
@@ -471,9 +591,12 @@ fn counts(measure: &str) -> bool {
     !measure.starts_with("pass_")
 }
 
-/// A measure that got clearly worse.
-fn slower(block: &Block, blocks: &[&Block]) -> Option<String> {
+/// A measure that got clearly worse; with other rounding, one that lost more than [`MOST_LOSS`].
+fn slower(block: &Block, blocks: &[&Block], rounds: bool) -> Option<String> {
     let clearly = |m: &&String| {
+        if rounds {
+            return block.gain(m).is_some_and(|(p, ..)| p < -MOST_LOSS);
+        }
         let noise = Noise::of(blocks.iter().copied(), m);
         matches!((block.gain(m), noise), (Some((percent, _, true)), Some(n))
             if -percent >= LEAST && -percent > n.bar(1))
@@ -531,10 +654,13 @@ pub fn judge_together(block: &Block, blocks: &[&Block], rounds: bool) -> Result<
     if block.before.answers != block.after.answers || block.first.answers != block.second.answers {
         return Err("answers are not repeatable".into());
     }
-    if !rounds && block.before.answers != block.first.answers {
-        return Err("other tokens than without them".into());
+    if block.before.answers != block.first.answers {
+        match &block.likeness {
+            Some(l) if rounds => l.check()?,
+            _ => return Err("other tokens than without them".into()),
+        }
     }
-    if let Some(measure) = slower(block, blocks) {
+    if let Some(measure) = slower(block, blocks, rounds) {
         return Err(format!("{measure} got worse"));
     }
     let faster = block.before.values.keys().filter(|m| counts(m)).any(|m| {
@@ -581,6 +707,7 @@ mod tests {
             first: reading(&[(measure, v)], "t"),
             second: reading(&[(measure, v + spread)], "t"),
             after: reading(&[(measure, 100.0 + spread)], "t"),
+            likeness: None,
         }
     }
     fn verdict(name: &str, b: &Block) -> Verdict {
@@ -643,6 +770,7 @@ mod tests {
             first: Reading::default(),
             second: Reading::default(),
             after: Reading::default(),
+            likeness: None,
         };
         assert_eq!(verdict("join", &empty), Verdict::OtherTokens);
     }
@@ -655,14 +783,78 @@ mod tests {
             r.answers.insert("a".into(), "x".into());
         }
         let s = find("small_experts").unwrap();
+        // Nobody looked where the answers part: that is no permission.
+        assert_eq!(judge(s, &b, &[&b], true), Verdict::OtherTokens);
+        b.likeness = Some(Likeness {
+            answers: 9,
+            compared: 400,
+            gaps: vec![0.02, 0.31],
+        });
         assert!(matches!(
             judge(s, &b, &[&b], false),
             Verdict::RoundsDifferently(_)
         ));
         assert!(matches!(judge(s, &b, &[&b], true), Verdict::Faster(_)));
+        // The same differences are none of a switch that keeps the bits.
+        let mut kept = block(WRITE, 120.0, 0.1);
+        kept.first.answers = b.first.answers.clone();
+        kept.second.answers = b.first.answers.clone();
+        kept.likeness = b.likeness.clone();
+        assert_eq!(verdict("join", &kept), Verdict::OtherTokens);
+        assert!(judge_together(&kept, &[&kept], false).is_err());
+        assert!(judge_together(&kept, &[&kept], true).is_ok());
         b.second.answers.insert("a".into(), "y".into());
         assert_eq!(judge(s, &b, &[&b], true), Verdict::OtherTokens);
-        assert_eq!(SWITCHES.iter().filter(|s| s.rounds).count(), 1);
+        let list: Vec<&str> = SWITCHES
+            .iter()
+            .filter(|s| s.rounds)
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(list.len(), 4);
+        for name in list {
+            assert_eq!(asked_for(name, false), name == "small_experts");
+            assert!(asked_for(name, true));
+        }
+    }
+
+    /// Other rounding changes a choice between two words that are nearly equal, and seldom.
+    #[test]
+    fn rounding_explains_near_and_seldom_only() {
+        let l = |compared, gaps: &[f64]| Likeness {
+            answers: 8,
+            compared,
+            gaps: gaps.to_vec(),
+        };
+        assert!(l(2000, &[]).check().is_ok());
+        assert!(l(900, &[0.01, 0.1, 0.37, 0.2]).check().is_ok());
+        assert!(l(2000, &[0.01, 0.6]).check().is_err());
+        assert!(l(2000, &[f64::NAN]).check().is_err());
+        // Two early ones are chance, eight are not.
+        assert!(l(20, &[0.1, 0.1]).check().is_ok());
+        assert!(l(120, &[0.1; 8]).check().is_err());
+        let mut b = block(FILES, 130.0, 0.1);
+        for r in [&mut b.first, &mut b.second] {
+            r.answers.insert("a".into(), "x".into());
+        }
+        b.likeness = Some(l(2000, &[0.9]));
+        let s = find("copy_blocks").unwrap();
+        assert!(matches!(
+            judge(s, &b, &[&b], true),
+            Verdict::MoreThanRounding(_)
+        ));
+        assert!(judge_together(&b, &[&b], true).is_err());
+        // It pays for no loss above four percent in another task.
+        b.likeness = Some(l(2000, &[0.1]));
+        for (lost, wins) in [(97.0, true), (95.0, false)] {
+            for r in [&mut b.before, &mut b.after] {
+                r.values.insert(PROSE_DE.into(), 100.0);
+            }
+            for r in [&mut b.first, &mut b.second] {
+                r.values.insert(PROSE_DE.into(), lost);
+            }
+            let v = judge(s, &b, &[&b], true);
+            assert_eq!(matches!(v, Verdict::Faster(_)), wins, "{v:?}");
+        }
     }
 
     #[test]
@@ -812,6 +1004,7 @@ mod tests {
                         first,
                         second,
                         after,
+                        likeness: None,
                     };
                     before = b.after.clone();
                     blocks.insert(s.name.to_owned(), b);
@@ -829,6 +1022,7 @@ mod tests {
                     first: v(gain),
                     second: v(gain),
                     after: v(0.0),
+                    likeness: None,
                 };
                 let all: Vec<&Block> = blocks.values().chain([&own]).collect();
                 let won = judge(&SMALL, &own, &all, false);
@@ -861,6 +1055,7 @@ mod tests {
                             first: v(),
                             second: v(),
                             after: v(),
+                            likeness: None,
                         }
                     })
                     .collect();

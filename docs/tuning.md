@@ -17,7 +17,7 @@ everything else that runs makes the measurement less certain.
 | `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
 | `--minutes N` | another time limit |
-| `--allow-rounding` | also switch on `small_experts`, which rounds differently: answers may have other tokens |
+| `--allow-rounding` | also measure and switch on what [rounds differently](#switches-that-round-differently): answers may have other words |
 | `--fresh` | forget what earlier calls measured for this number of users |
 
 The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the
@@ -57,7 +57,33 @@ about one of six cases. With it, simulated switches without effect won in at mos
 small ones as one. If they win, each of them is on, also one that does nothing by itself: which of them it was, the
 measurement does not say.
 
-`mul_add` and `copy_blocks` are left alone, because they can change tokens.
+## Switches that round differently
+
+`copy_blocks`, `mul_add` and `small_experts` can change words of an answer, so they stay off without `--allow-rounding`
+(the first two are not even measured). They compute the same sums with another rounding:
+
+| Switch | What it changes | Threshold |
+|---|---|---|
+| `copy_blocks` | long passages an answer copies are checked on the path that reads prompts; one user who writes alone | files 10 % faster on average |
+| `mul_add` | the products of the write path round once per weight instead of twice, in every answer | 0.4 ms per pass of two rows, 0.6 of four or 3 of eight |
+| `small_experts` | short groups of rows of a prompt go through other expert kernels | that of the switch |
+
+**What can change:** where two words are nearly equally likely, the other one can be chosen, and from there on it is
+another answer. The same request still gives the same answer every time.
+
+The rule of equal tokens cannot hold here. In its place, with answers written without chance:
+
+- Two runs with the switch give the same tokens, as do two without.
+- Where an answer parts from the one without the switch, the model is asked again without the switch, with the text up to
+  there. Both words have to be within 0.5 in log probability of the best one. Between two ways to round, no
+  difference in 15,236 places of real text was larger than 0.4.
+- Where there are three such places or more, they are at most three in a hundred words compared. Other rounding alone gave
+  0.4 to 0.8.
+- No task loses more than 4 %. Beside a code file and a German text that are given back with a small change, prose in both
+  languages is measured, where nothing is copied.
+
+This finds kernels that compute wrongly. It does **not** say how close the answers are to the original model: that takes
+a comparison with the exact weights, and small losses would pass here.
 
 ## The file
 
