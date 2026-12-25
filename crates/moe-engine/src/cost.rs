@@ -162,12 +162,14 @@ mod tests {
             .find(|p| p["name"] == cost.name)
             .unwrap()
             .clone();
-        with_list["draft_step_list_rel"] = serde_json::json!(0.104);
+        // Half the time of the step with the whole head.
+        let step = with_list["draft_step_rel"].as_f64().unwrap();
+        with_list["draft_step_list_rel"] = serde_json::json!(step / 2.0);
         let cost = parse(&with_list).unwrap();
         // When the profile names a draft step with a list, it pays unless a large share
         // of the generated tokens is missing from it, and never if it saves nothing.
         let max_miss = cost.shortlist_max_miss().unwrap();
-        assert!((0.2..0.8).contains(&max_miss), "{max_miss}");
+        assert!((0.1..0.8).contains(&max_miss), "{max_miss}");
         let same = DeviceCost {
             draft_step_list_s: Some(cost.draft_step_s),
             ..cost.clone()

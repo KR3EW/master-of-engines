@@ -1,9 +1,9 @@
 {
   "format": "moe-cost-profiles/2",
-  "about": "Relative pass times by row count per device and precision tier: pass_rel[r-1] is the time of a pass with r rows (each row's token drawn, MTP context on) in units of a pass with one row, and draft_step_rel the time of one MTP draft step with the whole output head in the same unit. The draft gate needs only these ratios: it starts from them (scaled by a modelled time of a one-row pass) and corrects the scale and every row count with each pass it observes. Rows are computed in stages of 1, 2, 4 and 8, so 5 to 8 rows cost far more than 4. max_rows: most rows a pass with drafts may have on the device (4 while passes of 5 to 8 rows run in the stage of 8).",
+  "about": "Relative pass times by row count per device and precision tier: pass_rel[r-1] is the time of a pass with r rows (each row's token drawn, MTP context on) in units of a pass with one row, and draft_step_rel the time of one MTP draft step in the same unit (fast-v0: as the device profile drafts, measured in 0.2.0; else with the whole output head). The draft gate needs only these ratios: it starts from them (scaled by a modelled time of a one-row pass) and corrects the scale and every row count with each pass it observes. Rows are computed in stages of 1, 2, 4 and 8, so 5 to 8 rows cost far more than 4. max_rows: most rows a pass with drafts may have on the device (4 while passes of 5 to 8 rows run in the stage of 8).",
   "profiles": [
     {
-      "name": "radeon-8060s-radv/fast-v0/2026-12-22",
+      "name": "radeon-8060s-radv/fast-v0/2026-12-24",
       "match": [
         "Radeon 8060S",
         "RADV"
@@ -17,9 +17,9 @@
         2.2,
         2.3,
         2.4,
-        2.46
+        2.69
       ],
-      "draft_step_rel": 0.213,
+      "draft_step_rel": 0.077,
       "max_rows": 4
     },
     {
