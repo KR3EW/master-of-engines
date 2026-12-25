@@ -68,6 +68,7 @@ pub mod pack;
 pub mod pictures;
 #[path = "prefill_mod.rs"]
 pub mod prefill;
+pub mod prompt_weights;
 pub mod pvariant;
 pub mod requires;
 mod router_free;

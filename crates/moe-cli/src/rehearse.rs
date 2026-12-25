@@ -90,6 +90,10 @@ const SWITCHES: &[(&str, Place)] = &[
     ),
     ("accuracy=fast", Line(&["--accuracy", "fast"])),
     ("accuracy=close", Line(&["--accuracy", "close"])),
+    (
+        "prompt_weights=original",
+        Line(&["--prompt-weights", "original"]),
+    ),
     ("head_screen=off", Line(&["--head-screen", "off"])),
     ("open_at", Line(&["--open-at", "8192"])),
     ("pass_rule=cost", Line(&["--pass-rule", "cost"])),
@@ -134,6 +138,9 @@ fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
     let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | Write(..)));
     if with.contains(&"accuracy=close") && with.iter().any(kernels) {
         return Some("--accuracy close goes with the kernels of the profile");
+    }
+    if has("grow") && has("prompt_weights") {
+        return Some("--prompt-weights original does not go with --grow-context");
     }
     if has("grow") && has("open_at") {
         return Some("--open-at");

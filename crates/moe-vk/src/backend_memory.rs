@@ -641,6 +641,11 @@ impl VkBackend {
                 bytes >> 20
             )));
         }
+        if self.opts.prompt_original {
+            return Err(Error::Plan(
+                "the original weights for prompts were given back".into(),
+            ));
+        }
         self.resident = Some(crate::prefill::f16::resident::Cache::build(
             &mut self.gpu,
             &self.model,

@@ -29,6 +29,11 @@ impl VkBackend {
         if to.prefill.half_gdp || to.prefill.half_streams {
             self.gpu.check_half_buffers()?;
         }
+        if self.opts.prompt_original {
+            return Err(Error::Plan(
+                "other kernels: not with the original weights for prompts".into(),
+            ));
+        }
         let tuning = to
             .kernels
             .clone()

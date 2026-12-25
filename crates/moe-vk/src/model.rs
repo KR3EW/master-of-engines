@@ -34,7 +34,7 @@ use moe_format::{MistralCheckpoint, WeightFormat as Stored, WeightView};
 use self::expert_load::{ExpertPacker, as_bytes};
 use crate::arena::{Arena, ArenaPlan, UploadMode};
 use crate::attn::{AttnPlacement, AttnShape, MatRef, matrix_from_view};
-use crate::device::Gpu;
+use crate::device::{BufferId, Gpu};
 use crate::error::{Error, Result};
 use crate::ffn::FfnParams;
 use crate::gdp::{GdpParams, GdpShape, neg_exp, stream_factors};
@@ -42,6 +42,8 @@ use crate::kernelgen::{ExpertShape, RowPlan, WeightFormat};
 use crate::kernels::Kernels;
 use crate::moe_block::{MoeMatrices, MoeParams, MoeShape};
 use crate::pack::{PackedMatrix, ScaleData};
+use crate::prefill::f16::resident;
+use crate::prompt_weights;
 use crate::trunk::MatrixRef;
 use crate::trunk_run::TrunkPlans;
 
@@ -220,6 +222,10 @@ pub struct LoadOptions {
     /// units, and with it the zero-column mask, does not change. Only the
     /// expert kernels made for a layout can read it.
     pub expert_layout: moe_twin::variant2::Layout,
+    /// Make the FP16 copies of the dense weights for prompts from the checkpoint while it is read
+    /// ([`crate::prompt_weights`]): `Some(true)` with the copies of `prefill.dense_blocks` in
+    /// blocks, `Some(false)` with all in strips. `None`: no copies here.
+    pub prompt_copies: Option<bool>,
 }
 
 impl Default for LoadOptions {
@@ -239,6 +245,7 @@ impl Default for LoadOptions {
             write_pack_cache: false,
             check_weights: None,
             expert_layout: moe_twin::variant2::Layout::STD,
+            prompt_copies: None,
         }
     }
 }
@@ -368,6 +375,11 @@ pub struct LoadReport {
     pub pack_cache_seconds: f64,
     /// Tensors taken from the cache.
     pub pack_cache_tensors: u64,
+    /// Bytes of the copies for prompts made from the checkpoint ([`LoadOptions::prompt_copies`]).
+    pub prompt_copy_bytes: u64,
+    /// Seconds for them: converting alone, and with the upload.
+    pub prompt_convert_seconds: f64,
+    pub prompt_copy_seconds: f64,
 }
 
 /// A model in the arena of a device.
@@ -404,6 +416,8 @@ pub struct DeviceModel {
     /// Vectors of pictures that stand for rows of the embedding table; `None`: the model takes
     /// no pictures, and the kernels know nothing of them.
     pub pictures: Option<crate::pictures::Held>,
+    /// The copies for prompts ([`LoadOptions::prompt_copies`]) until the backend takes them.
+    pub(crate) prompt_copies: Option<resident::Cache>,
 }
 
 fn floats(view: &WeightView<'_>) -> Result<Vec<f32>> {
@@ -1563,10 +1577,11 @@ fn run_job(
     report: &mut LoadReport,
     cache: Option<&moe_pack::PackCache>,
     gate: &Gate<'_>,
+    (copies, threads): (&Copies, usize),
 ) -> Result<()> {
     if let Job::Matrix { .. } = job {
         let t = Instant::now();
-        gate.wait(job_spans(job, cache.is_some()));
+        gate.wait(job_spans(job, cache.is_some(), copies));
         report.read_wait_seconds += t.elapsed().as_secs_f64();
     }
     match job {
@@ -1651,6 +1666,16 @@ fn run_job(
                 }
                 report.dense_bytes += (rows * row_bytes) as u64;
             }
+            if let Some((buffer, order)) = copies.get(placement) {
+                let t = Instant::now();
+                let views: Vec<&WeightView<'_>> = parts.iter().map(|p| p.view).collect();
+                let copy = prompt_weights::copy(&views, *order, threads)?;
+                report.prompt_convert_seconds += t.elapsed().as_secs_f64();
+                let bytes = prompt_weights::bytes(&copy);
+                arena.upload_buffer(gpu, *buffer, &bytes, mode)?;
+                report.prompt_copy_bytes += bytes.len() as u64;
+                report.prompt_copy_seconds += t.elapsed().as_secs_f64();
+            }
         }
         Job::Experts { placement, moe } => {
             let n = moe.expert_w1.len();
@@ -1668,12 +1693,21 @@ fn run_job(
     Ok(())
 }
 
+/// Buffers of the copies for prompts by placement, and how the values lie in each.
+type Copies = std::collections::BTreeMap<usize, (BufferId, prompt_weights::Order)>;
+
 /// The stored tensors `job` reads from the checkpoint, in the order of their use. Matrices that
 /// come from a `moe-pack` cache are left out.
-fn job_spans<'w>(job: &Job<'w>, cached: bool) -> Vec<&'w [u8]> {
+fn job_spans<'w>(job: &Job<'w>, cached: bool, copies: &Copies) -> Vec<&'w [u8]> {
     let mut spans = Vec::new();
     match job {
-        Job::Matrix { format, parts, .. } => {
+        Job::Matrix {
+            placement,
+            format,
+            parts,
+        } => {
+            // The copies for prompts need what is stored.
+            let cached = cached && !copies.contains_key(placement);
             for part in parts {
                 let view = part.view;
                 let packed = matches!(part.storage, Storage::Packed(..));
@@ -1853,9 +1887,27 @@ impl DeviceModel {
         // too tight for that gets a safety stop here and decides itself: a
         // limit of its own for the load, or `UploadMode::Direct`, where the
         // host writes the pages and the upload submits nothing.
+        // The buffers of the copies for prompts come after the arena; until then the places count.
+        let (matrices, tiled) = match opts.prompt_copies {
+            Some(blocks) => resident::matrices(&lay.blocks, blocks),
+            None => Default::default(),
+        };
+        let none = BufferId(u32::MAX);
+        let wanted: Copies = matrices
+            .iter()
+            .map(|m| {
+                let order = if tiled.contains(&m.placement) {
+                    prompt_weights::Order::Blocks
+                } else {
+                    prompt_weights::Order::Strips
+                };
+                (m.placement, (none, order))
+            })
+            .collect();
+        let mut copies = wanted.clone();
         let spans: Vec<&[u8]> = jobs
             .iter()
-            .flat_map(|job| job_spans(job, cache.is_some()))
+            .flat_map(|job| job_spans(job, cache.is_some(), &wanted))
             .collect();
         let files = checkpoint.catalog().files();
         let plan = lay.planner.plan.clone();
@@ -1876,6 +1928,14 @@ impl DeviceModel {
         };
         let load = |gate: &Gate<'_>| -> Result<()> {
             let arena = placed.insert(Arena::create(gpu, plan)?);
+            for m in &matrices {
+                if let Some((buffer, _)) = copies.get_mut(&m.placement)
+                    && *buffer == none
+                {
+                    let bytes = u64::from(m.rows) * u64::from(m.cols) * 2;
+                    *buffer = gpu.create_buffer_uninit(bytes)?;
+                }
+            }
             let up_start = Instant::now();
             let mut done = 0u64;
             for job in &jobs {
@@ -1892,6 +1952,7 @@ impl DeviceModel {
                     &mut report,
                     cache.as_ref().map(|(c, _)| &**c),
                     gate,
+                    (&copies, threads),
                 )?;
                 if gate.refused() {
                     let fault = check.as_ref().and_then(|c| c.fault());
@@ -1925,6 +1986,9 @@ impl DeviceModel {
             (result, placed) => {
                 if let Some(arena) = placed.filter(|_| !gpu.is_lost()) {
                     arena.free(gpu);
+                    for (buffer, _) in copies.values().filter(|c| c.0 != none) {
+                        gpu.destroy_buffer(*buffer);
+                    }
                 }
                 result?;
                 return Err(Error::Check("the load made no buffers".into()));
@@ -1950,11 +2014,68 @@ impl DeviceModel {
             memory,
             expert_layout: opts.expert_layout,
             pictures: None,
+            prompt_copies: opts
+                .prompt_copies
+                .map(|_| resident::Cache::of(copies.iter().map(|(p, c)| (*p, c.0)).collect())),
         })
+    }
+
+    /// The copies for prompts that a load with `opts` makes, one after the other, without a device:
+    /// name, matrices of the checkpoint, order, values, and the seconds the conversion took on
+    /// [`LoadOptions::threads`] threads. For checks and measurements.
+    pub fn each_prompt_copy(
+        dir: &Path,
+        opts: &LoadOptions,
+        take: &mut prompt_weights::Take<'_>,
+    ) -> Result<()> {
+        let bad = |e: &dyn std::fmt::Display| Error::Range(format!("checkpoint: {e}"));
+        let checkpoint = MistralCheckpoint::open(dir).map_err(|e| bad(&e))?;
+        let desc = ModelDesc::from_params(checkpoint.params()).map_err(|e| bad(&e))?;
+        let weights = ModelWeights::bind(&checkpoint, &desc).map_err(|e| bad(&e))?;
+        let plan = ArenaPlan::new(
+            opts.chunk_limit.unwrap_or(crate::device::BUFFER_LIMIT),
+            2 << 20,
+        )?;
+        let lay = layout(&checkpoint, &desc, &weights, opts, plan)?;
+        let (matrices, tiled) = resident::matrices(&lay.blocks, opts.prompt_copies == Some(true));
+        for m in &matrices {
+            let order = if tiled.contains(&m.placement) {
+                prompt_weights::Order::Blocks
+            } else {
+                prompt_weights::Order::Strips
+            };
+            let parts = lay.planner.jobs.iter().find_map(|j| match j {
+                Job::Matrix {
+                    placement, parts, ..
+                } if *placement == m.placement => Some(parts),
+                _ => None,
+            });
+            let parts = parts.ok_or_else(|| Error::Check("a copy without a matrix".into()))?;
+            let views: Vec<&WeightView<'_>> = parts.iter().map(|p| p.view).collect();
+            // Read it, so that the time is that of the conversion.
+            for v in &views {
+                std::hint::black_box(
+                    v.raw()
+                        .iter()
+                        .step_by(4096)
+                        .map(|b| u64::from(*b))
+                        .sum::<u64>(),
+                );
+            }
+            let start = Instant::now();
+            let copy = prompt_weights::copy(&views, order, opts.threads.max(1))?;
+            let seconds = start.elapsed().as_secs_f64();
+            let name = &lay.planner.plan.placement(m.placement)?.name;
+            take(name, &views, order, &copy, seconds);
+        }
+        Ok(())
     }
 
     /// Releases the arena.
     pub fn free(self, gpu: &mut Gpu) {
+        if let Some(c) = self.prompt_copies {
+            c.free(gpu);
+        }
         self.arena.free(gpu);
     }
 }

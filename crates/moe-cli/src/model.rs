@@ -27,6 +27,16 @@ pub enum BackendKind {
     Vulkan,
 }
 
+/// Which weights read prompts.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptWeights {
+    /// The packed ones, as for writing.
+    #[default]
+    Packed,
+    /// Those of the checkpoint.
+    Original,
+}
+
 /// Backend settings shared by `generate` and `serve`.
 #[derive(clap::Args, Clone, Debug)]
 pub struct BackendArgs {
@@ -141,6 +151,12 @@ pub struct BackendArgs {
     /// The rounding of `--accuracy` for the recipe of `--tier`, whatever it is.
     #[arg(long, hide = true, conflicts_with = "accuracy")]
     pub calibrate: bool,
+    /// Weights that read prompts. `packed` (the default): those that write the answers. `original`:
+    /// those of the published files, rounded once to FP16; answers get closer to the original model
+    /// at the same speed and memory (docs/accuracy.md), the start reads about 7 GB more. Changes
+    /// the answers. Needs `--device-profile`, not with `--grow-context`.
+    #[arg(long, value_enum, default_value = "packed")]
+    pub prompt_weights: PromptWeights,
     /// The weights chosen for `accuracy` or `calibrate`, in place of the recipe of the tier.
     #[arg(skip)]
     pub packed: Option<crate::calibrate::Packed>,
@@ -522,6 +538,7 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
         // Write passes of at most `--max-pass-rows` rows; prompts go through the prefill path in chunks of
         // `prefill_chunk` rows, and the engine keeps a few conversations.
         max_pass_rows: args.max_pass_rows,
+        prompt_original: args.prompt_weights == PromptWeights::Original,
         max_conversations: 8,
         max_checkpoints: args.max_checkpoints.max(1),
         prefill_trace: args.prefill_trace.clone(),
@@ -659,6 +676,11 @@ fn vulkan_plan(
     json["max_device_bytes"] = serde_json::json!(opts.load.max_device_bytes);
     json["fits_max_device_bytes"] =
         serde_json::json!(opts.load.max_device_bytes.map(|max| needed <= max));
+    json["prompt_weights"] = serde_json::json!(if opts.prompt_original {
+        "original"
+    } else {
+        "packed"
+    });
     json["max_context"] = serde_json::json!(opts.max_context);
     json["max_conversations"] = serde_json::json!(opts.max_conversations);
     json["held_conversations"] = serde_json::json!(held);

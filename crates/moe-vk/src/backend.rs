@@ -196,6 +196,10 @@ pub struct VkOptions {
     /// prefill path (`0`: never). Shorter bundles and trees stay on the
     /// write path.
     pub prefill_threshold: u32,
+    /// The FP16 copies of the dense weights the prompt path reads come from the weights of the
+    /// checkpoint, not from the packed ones ([`crate::prompt_weights`]). Needs
+    /// [`PrefillOptions::pdense_resident`]. Changes the values of the rows of prompts.
+    pub prompt_original: bool,
     /// Rows per chunk of the prefill path (its buffers are sized for it).
     pub prefill_chunk: u32,
     /// Plan and rates of the prefill path (`max_rows` and `max_context`
@@ -290,6 +294,7 @@ impl Default for VkOptions {
             device_counters: true,
             cost: CostModel::default(),
             prefill_threshold: 32,
+            prompt_original: false,
             prefill_chunk: 2048,
             prefill: crate::prefill::run::PrefillOptions::default(),
             draft_shortlist: DRAFT_SHORTLIST_DEFAULT,
@@ -1039,6 +1044,16 @@ impl VkBackend {
             &gpu.caps().limits(),
         )?
         .expert_layout()?;
+        if opts.prompt_original {
+            if !opts.prefill.pdense_resident || opts.grow.is_some() {
+                // Copies that are given back when idle would have to be read from disk again.
+                return Err(Error::Plan(
+                    "original weights for prompts need the resident copies, and memory that does not grow"
+                        .into(),
+                ));
+            }
+            load.prompt_copies = Some(opts.prefill.pdense_blocks);
+        }
         if opts.prefill.pair == Some(crate::prefill::f16::pair::Choice::H128v) {
             crate::prefill::f16::pair::vector::check_device(&gpu)?;
         }
@@ -1082,7 +1097,7 @@ impl VkBackend {
     pub fn with_model(
         mut gpu: Gpu,
         mut kernels: Kernels,
-        model: DeviceModel,
+        mut model: DeviceModel,
         opts: VkOptions,
     ) -> Result<VkBackend> {
         // The weights are there; again before the state and the working buffers, which are
@@ -1125,7 +1140,7 @@ impl VkBackend {
         // With growing memory these buffers follow the context in use and come with the first
         // prompt.
         let (resident, prefill) = if opts.prefill_first && opts.grow.is_none() {
-            let resident = build_resident(&mut gpu, &model, &mut kernels, &opts)?;
+            let resident = build_resident(&mut gpu, &mut model, &mut kernels, &opts)?;
             let prefill =
                 new_prefill(&mut gpu, &model, &opts, opts.max_context, resident.as_ref())?;
             (Some(resident), Some(prefill))
@@ -1405,7 +1420,7 @@ impl VkBackend {
         };
         let resident = match resident {
             Some(resident) => resident,
-            None => build_resident(&mut gpu, &model, &mut kernels, &opts)?,
+            None => build_resident(&mut gpu, &mut model, &mut kernels, &opts)?,
         };
         let screen = match opts.head_screen.take() {
             None => None,
@@ -5318,7 +5333,7 @@ pub fn submission_estimates(plan: &crate::seq::Plan) -> Vec<SubmissionEstimate> 
 /// The FP16 copies of dense weights the prompt path keeps on the device, if asked for.
 fn build_resident(
     gpu: &mut Gpu,
-    model: &DeviceModel,
+    model: &mut DeviceModel,
     kernels: &mut Kernels,
     opts: &VkOptions,
 ) -> Result<Option<crate::prefill::f16::resident::Cache>> {
@@ -5327,6 +5342,14 @@ fn build_resident(
     }
     if opts.prefill.rounding != crate::prefill::f16::PrefillRounding::DeviceF16 {
         return Err(Error::Plan("resident copies require device-f16".into()));
+    }
+    if opts.prompt_original {
+        // Never the packed ones in their place: rows would change without a word.
+        return model
+            .prompt_copies
+            .take()
+            .map(Some)
+            .ok_or_else(|| Error::Plan("the original weights for prompts were not loaded".into()));
     }
     let blocks = opts.prefill.pdense_blocks;
     crate::prefill::f16::resident::Cache::build(gpu, model, kernels, blocks).map(Some)

@@ -73,9 +73,14 @@ impl DiskArgs {
 /// The weights in use, for [`disk_origin`]: every bit of a packed matrix follows from its recipe
 /// and the weight files.
 fn weights_of(args: &model::BackendArgs) -> String {
-    match &args.packed {
+    let written = match &args.packed {
         Some(p) => format!("\n{}", p.recipe.hash()),
         None => format!("\n{}", args.tier),
+    };
+    // Rows of a prompt read with the original weights never go on with others.
+    match args.prompt_weights {
+        model::PromptWeights::Packed => written,
+        model::PromptWeights::Original => format!("{written}\nprompts: original weights"),
     }
 }
 
@@ -752,9 +757,14 @@ mod tests {
             });
             seen.push(weights_of(&args));
         }
+        // The same three with the original weights for prompts.
+        args.prompt_weights = model::PromptWeights::Original;
+        seen.push(weights_of(&args));
+        args.packed = None;
+        seen.push(weights_of(&args));
         seen.sort();
         seen.dedup();
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 5);
         assert_eq!(chains_of(&args), "");
         args.copy_blocks = true;
         // Without copied chains there are no blocks.
