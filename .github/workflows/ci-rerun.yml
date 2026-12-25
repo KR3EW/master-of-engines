@@ -51,11 +51,12 @@ jobs:
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
-          # A job that never got a runner is cancelled, has no runner and no steps.
+          # A job that never got a runner is cancelled, has no runner and no steps. One that is
+          # skipped only waited for such a job, and is started again together with it.
           jobs="$(gh api "$RUNS/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100")"
           verdict="$(jq -r '
             (.total_count == (.jobs | length)) as $complete
-            | [.jobs[] | select(.name != "ci" and .conclusion != "success")]
+            | [.jobs[] | select(.name != "ci" and .conclusion != "success" and .conclusion != "skipped")]
             | if $complete and length > 0 and all(.[];
                 .conclusion == "cancelled" and (.runner_id // 0) == 0 and (.steps | length) == 0)
               then "restart" else "keep" end' <<< "$jobs")"

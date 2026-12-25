@@ -31,6 +31,10 @@ pub struct Args {
     /// Only the settings whose name contains this text (for a quick look; not the full set).
     #[arg(long)]
     only: Option<String>,
+    /// Only part K of N of all settings: every Nth, beginning with the Kth. The parts have no
+    /// setting in common and are together the full set.
+    #[arg(long, value_name = "K/N", value_parser = parse_part, conflicts_with = "only")]
+    part: Option<Part>,
     /// Goes through all rounds of the warm-up for this many users and fails if the last one uses
     /// a kernel that the first two did not both run alone.
     #[arg(long, value_name = "USERS")]
@@ -45,6 +49,28 @@ pub struct Args {
     /// in builds with debug assertions, or with `MOE_VK_CHECK_BARRIERS=1`.
     #[arg(long, value_name = "DIR")]
     modules: Option<PathBuf>,
+}
+
+/// Part `k` of `n`, counted from 1.
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    k: usize,
+    n: usize,
+}
+
+impl Part {
+    fn has(self, setting: usize) -> bool {
+        setting % self.n == self.k - 1
+    }
+}
+
+fn parse_part(text: &str) -> Result<Part, String> {
+    let numbers = text.split_once('/');
+    let numbers = numbers.and_then(|(k, n)| Some((k.parse().ok()?, n.parse().ok()?)));
+    match numbers {
+        Some((k, n)) if (1..=n).contains(&k) => Ok(Part { k, n }),
+        _ => Err("expected K/N with K from 1 to N".into()),
+    }
 }
 
 #[derive(clap::Parser)]
@@ -105,6 +131,11 @@ pub fn run(args: &Args) -> Result<String, String> {
     });
     if settings.is_empty() {
         return Err("--only: no setting has this in its name".into());
+    }
+    let in_all = settings.len();
+    if let Some(part) = args.part {
+        let mut i = 0..;
+        settings.retain(|_| i.next().is_some_and(|i| part.has(i)));
     }
     // Every setting is a backend of its own; the results are merged in the order of the list.
     let next = AtomicUsize::new(0);
@@ -222,6 +253,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         "profile": profile::NAME,
         "moe_version": env!("CARGO_PKG_VERSION"),
         "settings": walked,
+        "settings_in_all": in_all,
         "kernels": list,
     });
     let file = args.out.join("kernels.json");
@@ -359,4 +391,23 @@ fn numbers(ranges: &str) -> Option<Vec<u64>> {
         out.extend(a.parse::<u64>().ok()?..=b.parse::<u64>().ok()?);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_setting_is_in_exactly_one_part() {
+        for n in 1..=5 {
+            for setting in 0..100 {
+                let parts = (1..=n).filter(|k| Part { k: *k, n }.has(setting));
+                assert_eq!(parts.count(), 1);
+            }
+        }
+        for wrong in ["", "1", "0/4", "5/4", "1/0", "a/b", "1/4/2"] {
+            assert!(parse_part(wrong).is_err(), "{wrong}");
+        }
+        assert!(parse_part("4/4").is_ok_and(|p| (p.k, p.n) == (4, 4)));
+    }
 }

@@ -3,6 +3,10 @@
 //! origins must name exactly these. A module without an origin, one the code does not ask for
 //! and one whose source has changed since fail here. Needs no GPU, no shader compiler and no
 //! model.
+//!
+//! The walk over all settings takes long. `MOE_KERNEL_PART=K/N` goes through one of N parts of
+//! them (CI has a job for each) and prints what it made; `.github/scripts/join-kernel-parts.sh`
+//! says whether the parts are together the whole walk. Without it the test does all of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -106,21 +110,49 @@ fn moe_kernels_without(omitted: Option<usize>, out: &Path, more: &[&str]) -> (bo
     (done.status.success(), text)
 }
 
-fn generate(out: &Path) -> BTreeMap<String, Source> {
-    moe_kernels(out, &[]);
+/// The report of `moe kernels`, and what it generated.
+fn generate(out: &Path, more: &[&str]) -> (Value, BTreeMap<String, Source>) {
+    moe_kernels(out, more);
     let report: Value =
         serde_json::from_slice(&std::fs::read(out.join("kernels.json")).unwrap()).unwrap();
-    report["kernels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|k| {
-            let name = k["module"].as_str().unwrap().to_owned();
-            let source = std::fs::read(out.join(format!("{name}.glsl"))).unwrap();
-            let digest = Digest::of(&source).to_string();
-            (name, (digest, keys(&k["generator_keys"])))
-        })
-        .collect()
+    let kernels = report["kernels"].as_array().unwrap().iter().map(|k| {
+        let name = k["module"].as_str().unwrap().to_owned();
+        let source = std::fs::read(out.join(format!("{name}.glsl"))).unwrap();
+        let digest = Digest::of(&source).to_string();
+        (name, (digest, keys(&k["generator_keys"])))
+    });
+    let kernels = kernels.collect();
+    (report, kernels)
+}
+
+/// Part `part` of the walk. Whatever it makes has to be as listed. What it does not make another
+/// part has to: for that it prints one digit for every generator key of every listed module.
+fn one_part(part: &str) {
+    let dir = TempDir::new("kernel-part").unwrap();
+    let (report, made) = generate(&dir.path().join("sources"), &["--part", part]);
+    let origin: Value = serde_json::from_str(ORIGIN).unwrap();
+    let mut digits = String::new();
+    let mut whole = made.clone();
+    for (name, o) in origin["modules"].as_object().unwrap() {
+        let listed = keys(&o["generator_keys"]);
+        let here = made.get(name).map_or(&[][..], |(_, names)| names);
+        digits.extend(
+            listed
+                .iter()
+                .map(|k| if here.contains(k) { '1' } else { '0' }),
+        );
+        // The names this part has no setting for.
+        if here.iter().all(|k| listed.contains(k)) {
+            let digest = o["source_sha256"].as_str().unwrap().to_owned();
+            whole.entry(name.clone()).or_insert((digest, Vec::new())).1 = listed;
+        }
+    }
+    let found = faults(LIST, ORIGIN, &whole);
+    assert!(found.is_empty(), "part {part}: {}", found.join("\n"));
+    println!(
+        "kernel part {part}: {} of {} settings, made {digits}",
+        report["settings"], report["settings_in_all"]
+    );
 }
 
 /// The walks of this file check the barriers with what the listed modules read and write. A
@@ -169,8 +201,11 @@ fn a_setting_alone_needs_no_other_kernels() {
 
 #[test]
 fn every_module_comes_from_the_generator() {
+    if let Ok(part) = std::env::var("MOE_KERNEL_PART") {
+        return one_part(&part);
+    }
     let dir = TempDir::new("kernel-sources").unwrap();
-    let generated = generate(&dir.path().join("sources"));
+    let (_, generated) = generate(&dir.path().join("sources"), &[]);
     let found = faults(LIST, ORIGIN, &generated);
     assert!(
         found.is_empty(),

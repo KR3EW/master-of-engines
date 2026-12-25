@@ -69,9 +69,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
+        include:
+          # Tests other jobs run on the same system: the walk over all kernels in `kernels`,
+          # the starts in `starts` (Ubuntu only).
+          - os: ubuntu-latest
+            elsewhere: >-
+              every_module_comes_from_the_generator
+              every_start_gets_as_far_as_its_first_request
+              switching_gives_the_kernels_of_a_fresh_start
+          - os: macos-latest
+            elsewhere: every_module_comes_from_the_generator
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,13 +123,25 @@ jobs:
       # `glslc`, runs the same tests and refuses that line. --no-fail-fast shows every
       # broken test target in one run.
       #
-      # moe-cli/tests/kernel_sources.rs generates the sources of all kernels of the device
-      # profile and refuses a module of the kernel cache that does not come from them.
+      # A few long tests run in jobs of their own (matrix.elsewhere). They are left out by
+      # their exact names, and each name has to belong to exactly one test, so nothing else
+      # goes with them. A new or renamed test runs here.
       - name: cargo test (a test that skips itself fails the job)
         env:
+          ELSEWHERE: ${{ matrix.elsewhere }}
           ALLOW_MISSING: MOE_NANO_HEADERS_DIR MOE_VK_CACHE_DIR MOE_TINY_X32_MODEL_DIR MOE_NANO_SYNTH_DIR
           FORBID: "SKIPPED: python3 is not available"
-        run: bash .github/scripts/test-no-skips.sh cargo test --workspace --locked --no-fail-fast -- --show-output
+        run: |
+          left_out=()
+          for name in $ELSEWHERE; do
+            count="$(grep -rhE --include='*.rs' "fn $name\(" crates | wc -l || true)"
+            if [ "$count" -ne 1 ]; then
+              echo "::error::$name: $((count)) tests of this name, expected one"
+              exit 1
+            fi
+            left_out+=(--skip "$name")
+          done
+          bash .github/scripts/test-no-skips.sh cargo test --workspace --locked --no-fail-fast -- --show-output --exact "${left_out[@]}"
 
       # The accuracy tool's bindings to the reference backend sit behind a feature so that
       # the crate builds without them; lint and test that feature here.
@@ -206,9 +225,81 @@ jobs:
       - name: cargo test -p moe-format --test real_headers
         run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-format --test real_headers -- --show-output
 
+  # moe-cli/tests/kernel_sources.rs generates the sources of all kernels of the device profile
+  # and refuses a module of the kernel cache that does not come from them. The walk over all
+  # settings runs in four parts; the job behind them requires that they are the whole walk.
+  # The other tests of that file run in the job `test`.
+  kernels:
+    name: kernels of the device profile (${{ matrix.os }}, part ${{ matrix.part }} of 4)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+        part: [1, 2, 3, 4]
+    permissions:
+      contents: read
+    # Every part sets the one that has its name.
+    outputs:
+      ubuntu-latest-1: ${{ steps.walk.outputs.ubuntu-latest-1 }}
+      ubuntu-latest-2: ${{ steps.walk.outputs.ubuntu-latest-2 }}
+      ubuntu-latest-3: ${{ steps.walk.outputs.ubuntu-latest-3 }}
+      ubuntu-latest-4: ${{ steps.walk.outputs.ubuntu-latest-4 }}
+      macos-latest-1: ${{ steps.walk.outputs.macos-latest-1 }}
+      macos-latest-2: ${{ steps.walk.outputs.macos-latest-2 }}
+      macos-latest-3: ${{ steps.walk.outputs.macos-latest-3 }}
+      macos-latest-4: ${{ steps.walk.outputs.macos-latest-4 }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$version" --profile minimal --no-self-update
+
+      - name: cargo test
+        id: walk
+        env:
+          MOE_KERNEL_PART: ${{ matrix.part }}/4
+          OUTPUT: ${{ matrix.os }}-${{ matrix.part }}
+        run: |
+          bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-cli --test kernel_sources -- \
+            --show-output --exact every_module_comes_from_the_generator | tee "$RUNNER_TEMP/walk.log"
+          line="$(grep -E '^kernel part [0-9]+/[0-9]+: ' "$RUNNER_TEMP/walk.log")"
+          printf '%s=%s\n' "$OUTPUT" "$line" >> "$GITHUB_OUTPUT"
+
+  kernels-whole:
+    name: kernels of the device profile (whole)
+    needs: kernels
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The parts are together the whole walk
+        env:
+          PARTS: ${{ toJSON(needs.kernels.outputs) }}
+        run: |
+          for os in ubuntu-latest macos-latest; do
+            echo "$os"
+            jq -r --arg os "$os-" 'to_entries[] | select(.key | startswith($os)) | .value' <<< "$PARTS" \
+              | bash .github/scripts/join-kernel-parts.sh 4 crates/moe-cli/src/radeon-8060s.keys
+          done
+
   # The start of a server with the device profile, on a driver that computes nothing: every
   # switch of the profile and every pair of them, one process each, once per number of users.
-  # The job `test` goes through the switches alone.
+  # On macOS the job `test` goes through the switches alone.
   starts:
     name: starts with the device profile (${{ matrix.users }} users)
     runs-on: ubuntu-latest
@@ -399,6 +490,8 @@ jobs:
       - build-linux-x86_64
       - msrv
       - deny
+      - kernels
+      - kernels-whole
       - starts
       - vulkan
     runs-on: ubuntu-latest
