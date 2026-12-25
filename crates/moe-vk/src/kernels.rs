@@ -69,6 +69,17 @@ impl Kernels {
         out
     }
 
+    /// Switches [`crate::fuse`] on or off and forgets every pipeline kept by the name of its
+    /// kernel: the products have the same names either way. What is recorded has to be dropped
+    /// by the caller.
+    pub fn set_fuse(&mut self, on: bool) {
+        if self.compiler.fuse() != on {
+            self.compiler.set_fuse(on);
+            self.ids.clear();
+            self.made.clear();
+        }
+    }
+
     /// Returns the pipeline of `key`, building it on first use.
     pub fn pipeline(&mut self, gpu: &mut Gpu, key: &KernelKey) -> Result<PipelineId> {
         if let Some(id) = self.ids.get(key) {

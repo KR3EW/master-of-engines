@@ -270,16 +270,22 @@ fn check_checkpoint(checkpoint: Checkpoint, fma: bool) {
     let choice = |t: KernelTuning| if fma { with_fma(t) } else { t };
     let tokens = Golden::open(checkpoint).tokens("s64");
     assert_eq!(tokens.len(), 64);
-    let mut plain = None;
+    let (mut plain, mut switched) = (None, None);
     if fma {
         let opts = options(KernelTuning::standard());
         let Some(mut b) = backend_support::backend(checkpoint, test, opts) else {
             return;
         };
-        plain = Some(run(&mut b, &tokens));
-        // Pipelines are kept by name: no change once there are some.
-        let e = b.set_kernel_tuning(with_fma(KernelTuning::standard()));
-        assert!(e.unwrap_err().to_string().contains("mul_add"));
+        let first = run(&mut b, &tokens);
+        // The names of the pipelines stay, the modules do not: a change while the model is open
+        // has to give the bits of an opening with the switch, and back those from before.
+        b.set_kernel_tuning(with_fma(KernelTuning::standard()))
+            .unwrap();
+        switched = Some(run(&mut b, &tokens));
+        b.set_kernel_tuning(KernelTuning::standard()).unwrap();
+        let back = compare("back without fma", &first, &run(&mut b, &tokens));
+        assert!(back.is_empty(), "{back:#?}");
+        plain = Some(first);
     }
     let opts = options(choice(KernelTuning::standard()));
     let Some(mut b) = backend_support::backend(checkpoint, test, opts) else {
@@ -287,6 +293,10 @@ fn check_checkpoint(checkpoint: Checkpoint, fma: bool) {
     };
     let base = run(&mut b, &tokens);
     against_golden(checkpoint, &base);
+    if let Some(switched) = switched {
+        let bad = compare("fma switched on later", &base, &switched);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
     // Row by row, in every layer: what a layer adds can be so small that the sum hides a
     // difference, so equal hidden states say little.
     let single = run_in(&mut b, &tokens, &[1; 64]);
