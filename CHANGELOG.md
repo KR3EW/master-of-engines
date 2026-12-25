@@ -6,7 +6,14 @@
 
 - `write.fast.head_rank` = `free` in a profile, off by default: `top_k` and `top_p` draw from the screened output matrix,
   by the same proven bounds ([docs/device-profile.md](docs/device-profile.md#screening-the-output-matrix)).
-  It has not run on a device. The kernel list grows from 1323 to 1338 modules.
+  It has not run on a device. The kernel list grows from 1323 to 1338 modules. `moe tune --sampling` measures it.
+
+### Fixed
+
+- The bounds of the screened output matrix no longer lean on the driver to keep subnormal numbers. The driver this
+  release is made for, RADV of Mesa 26.3.2, keeps them, so 0.2.0 drew the right tokens with it. The file of
+  `--head-screen` has a new form: the server names the old file in its log, does not use it, and makes a new one in
+  idle time. Until then it writes without.
 
 ## 0.2.1-rc.1
 

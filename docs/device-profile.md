@@ -382,13 +382,15 @@ The profile runs one active request at a time unless `--users` says otherwise.
 
 `--head-screen [DIR]` reads about half of the bytes of the output matrix in most write passes.
 On with the profile (`head_screen`), `--head-screen off` switches it off. The matrix is stored a second time in rotated coordinates with two and four
-bits; an upper bound of every logit then rules out the tokens that cannot win. What is left is
+bits; an upper bound of every logit then rules out the tokens that cannot win. The bound holds for every state,
+with all rounding counted in, whether the driver keeps subnormal numbers or not. What is left is
 computed with the ordinary weights and drawn as always, so the tokens are the same with and
 without it. Rows whose list becomes too long use the full matrix.
 
 - **The file.** It is made on this machine from the checkpoint and is not part of a release:
   `head-screen-<key>.bin`, 535 MB, in `DIR`, or without `DIR` in `$XDG_CACHE_HOME/moe` or
-  `~/.cache/moe`. The key names the checkpoint and the recipe.
+  `~/.cache/moe`. The key names the checkpoint, the recipe and the version of the form. A file of an earlier version is
+  not used: the log names it, and a new one is made the same way.
 - **First start.** Nothing takes longer: the server starts without the file and is ready as
   always. When no request has come for 20 seconds it reads 16 short built-in texts, one writing
   pass at a time, then computes the file on four cores. A request interrupts both. The log says

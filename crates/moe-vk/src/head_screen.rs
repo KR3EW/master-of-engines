@@ -12,6 +12,11 @@
 //! of `I - A^T B`. Rounding of every kernel is added to the last slot. All norms are formed in
 //! binary64 and rounded up. The rotation only decides how tight the bound is, never whether it
 //! holds.
+//!
+//! What the bound asks of a driver: binary32 sums and products rounded to a neighbour, and
+//! nothing about subnormal numbers. `B` holds no subnormal FP16 number (what would be one is zero
+//! and part of `I - A^T B`), and the length of the state is taken `1e-12` too large, which is more
+//! than all binary32 results together lose if they are flushed to zero.
 use super::*;
 
 /// Model width the kernels are written for.
@@ -21,6 +26,8 @@ const FINE: usize = 1536;
 /// Steps of the two code grids relative to the root mean square of a row.
 const S4: f64 = 0.335;
 const S2: f64 = 0.28;
+/// Share of the radius of the first step that rounding may leave in the second (16 roundings).
+const BACK: f64 = 2e-6;
 /// Slots of a bound: nine bands, input rounding, everything relative to `|x|`, unused.
 const SLOTS: usize = 12;
 /// Words per token of the first step, and of the second.
@@ -77,6 +84,11 @@ fn half(h: u16) -> f64 {
         (1.0 + m) * 2f64.powi(e - 15)
     };
     if h >> 15 == 1 { -v } else { v }
+}
+
+/// Zero or a normal number: read alike by every driver.
+fn safe_half(h: u16) -> bool {
+    h & 0x7fff == 0 || (1..31).contains(&((h >> 10) & 31))
 }
 
 fn dot64(a: &[f32], b: &[f32]) -> f64 {
@@ -172,7 +184,7 @@ impl ScreenBasis {
     fn check(&self) -> Result<()> {
         let mut floats = self.a.iter().chain(&self.mu).chain(&self.weight);
         if floats.all(|v| v.is_finite())
-            && self.b.iter().all(|h| (h >> 10) & 31 != 31)
+            && self.b.iter().all(|h| safe_half(*h))
             && self.weight.iter().all(|v| *v > 1e-9)
         {
             Ok(())
@@ -240,6 +252,10 @@ fn band(i: usize) -> usize {
         _ => 8,
     }
 }
+
+/// Beginning of the file. A file of an earlier version (`MOESCRD4`) held subnormal numbers, so its
+/// bounds leaned on the driver; it is refused and made again.
+const MAGIC: &[u8; 8] = b"MOESCRD5";
 
 /// The stored forms of a matrix, ready for the device.
 #[derive(Debug, Clone, PartialEq)]
@@ -345,8 +361,10 @@ impl ScreenData {
                         + U * (n6 + muf)
                         // the exact kernel (27 rounded operations deep)
                         + 8e-6 * n6
-                        // rotation, sums and mean on the device
-                        + 400.0 * U * (q2[h].sqrt() * bf + muf);
+                        // Rotation, sums and mean on the device: 200 roundings of a chain in the
+                        // rotation, 160 of sums that reach at most `|Y| |x'|`. `|Y|` is
+                        // `s sqrt(DIM)`.
+                        + 400.0 * U * (q2[h].sqrt().max(s * (DIM as f64).sqrt()) * bf + muf);
                     for (b, z) in n[h].iter().enumerate() {
                         let bits = (z / s * (1.0 + 1e-6)).to_bits();
                         o[HEADER + MORE + 1 + (h * SLOTS + b) * 2] = bits as u32;
@@ -370,6 +388,11 @@ impl ScreenData {
         }
         for s in step.iter_mut().flatten() {
             *s = s.max(1e-30) * (1.0 + 1e-6);
+        }
+        // The second step takes the radius of the first back out of a rounded sum.
+        let (first, second) = step.split_at_mut(1);
+        for (one, two) in first[0].iter().zip(&mut second[0]) {
+            *two += BACK * one * 1.01;
         }
         let mut out = ScreenData {
             vocab: m.rows,
@@ -399,12 +422,21 @@ impl ScreenData {
             let bytes = |h: usize| {
                 let mut w = [0u32; 3];
                 for b in 0..SLOTS {
-                    let q = (norm(t, h, b) / step[h][b]).ceil().min(255.0) as u32;
-                    w[b / 4] |= q << (8 * (b % 4));
+                    let back = if h == 1 {
+                        BACK * 255.0 * step[0][b]
+                    } else {
+                        0.0
+                    };
+                    let q = ((norm(t, h, b) + back) / step[h][b]).ceil();
+                    // Not a number is refused too.
+                    if !(0.0..=255.0).contains(&q) {
+                        return Err(Error::Plan("screen: a norm does not fit".into()));
+                    }
+                    w[b / 4] |= (q as u32) << (8 * (b % 4));
                 }
-                w
+                Ok(w)
             };
-            let (one, two, scale) = (bytes(0), bytes(1), o[HEADER + MORE]);
+            let (one, two, scale) = (bytes(0)?, bytes(1)?, o[HEADER + MORE]);
             out.norms[t * 4] = scale;
             out.norms[t * 4 + 1..t * 4 + 4].copy_from_slice(&one);
             let r = &mut out.refine[t * REF..][..REF];
@@ -464,7 +496,7 @@ impl ScreenData {
     /// The cache file form: magic, tokens, check value, key, all parts as little-endian words, then the SHA-256 of
     /// everything before it.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = b"MOESCRD4".to_vec();
+        let mut out = MAGIC.to_vec();
         out.extend(self.vocab.to_le_bytes());
         out.extend(self.source.to_le_bytes());
         out.extend(self.key);
@@ -489,7 +521,7 @@ impl ScreenData {
         let sizes = [v * CODE, v * 4, v * REF, DIM * DIM / 2, 2 * DIM + 16];
         let mut key = [0; 32];
         key.copy_from_slice(&head[16..]);
-        if &head[..8] != b"MOESCRD4"
+        if &head[..8] != MAGIC
             || v == 0
             || v > 1 << 22
             || !v.is_multiple_of(4096)
@@ -505,6 +537,12 @@ impl ScreenData {
             .map(|b| u32::from_le_bytes(*b));
         let mut take = |n: usize| words.by_ref().take(n).collect::<Vec<u32>>();
         let [codes, norms, refine, rotate, fixed] = sizes.map(&mut take);
+        if !rotate
+            .iter()
+            .all(|w| safe_half(*w as u16) && safe_half((w >> 16) as u16))
+        {
+            return Err(bad());
+        }
         Ok(ScreenData {
             vocab,
             key,
@@ -543,7 +581,11 @@ impl ScreenData {
         let mut made = Vec::new();
         for words in [&self.codes, &self.norms, &self.refine, &self.rotate] {
             let b = gpu.create_buffer(words.len() as u64 * 4)?;
-            gpu.write_u32(b, 0, words)?;
+            // Nothing reads it in a walk over a kernel cache. Many of those run at once, and the
+            // zeros of a blank screen take memory only when they are read or written.
+            if gpu.cache_walk().is_none() {
+                gpu.write_u32(b, 0, words)?;
+            }
             made.push(b);
         }
         let fixed = gpu.create_buffer(self.fixed.len() as u64 * 4)?;
@@ -610,7 +652,8 @@ impl ScreenData {
         for z in &mut xi {
             *z = z.sqrt();
         }
-        xi[10] = norm64(x.iter().map(|v| f64::from(*v))) * f64::from(self.fixed[2 * DIM + 1]);
+        xi[10] =
+            (norm64(x.iter().map(|v| f64::from(*v))) + 1e-12) * f64::from(self.fixed[2 * DIM + 1]);
         (0..self.vocab as usize)
             .map(|t| {
                 let s = f64::from(f32::from_bits(self.norms[t * 4]));
@@ -786,6 +829,103 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_subnormal_numbers_is_refused() {
+        // Sealed like a good one: by an earlier version, or with one value a driver may flush.
+        let seal = |mut bytes: Vec<u8>| {
+            bytes.truncate(bytes.len() - 32);
+            let digest = moe_pack::Digest::of(&bytes);
+            bytes.extend(digest.0);
+            bytes
+        };
+        let mut s = ScreenData::blank(4096);
+        let bytes = s.to_bytes();
+        assert!(ScreenData::from_bytes(&seal(bytes.clone())).is_ok());
+        let mut old = bytes;
+        old[7] = b'4';
+        assert!(ScreenData::from_bytes(&seal(old)).is_err());
+        for (word, good) in [
+            (0x0000_8000, true),
+            (0x0400_fbff, true),
+            (0x0000_0001, false),
+            (0x83ff_0000, false),
+            (0x0000_7c00, false),
+        ] {
+            s.rotate[77] = word;
+            assert_eq!(
+                ScreenData::from_bytes(&s.to_bytes()).is_ok(),
+                good,
+                "{word:x}"
+            );
+        }
+        let mut b = ScreenBasis::identity();
+        assert!(b.check().is_ok());
+        b.b[5] = 0x03ff;
+        assert!(b.check().is_err());
+    }
+
+    #[test]
+    fn bounds_hold_with_what_became_zero() {
+        // A rotation with values over many powers of two: after the move into the range of FP16
+        // a part of them is still below it, and zero from then on.
+        let m = random_matrix(WeightFormat::int_e4m4(6), 4096, DIM as u32, 7);
+        let mut b = basis();
+        let mut wide: Vec<f64> = b.b.iter().map(|h| half(*h)).collect();
+        let mut a: Vec<f64> = b.a.iter().map(|v| f64::from(*v)).collect();
+        for i in 0..DIM {
+            // Rows of `B` from 1 down to 2^-20, those of `A` the other way.
+            let f = 2f64.powi(-((i / 154) as i32));
+            wide[i * DIM..][..DIM].iter_mut().for_each(|v| *v *= f);
+            a[i * DIM..][..DIM].iter_mut().for_each(|v| *v /= f);
+        }
+        fit::balance(&mut a, &mut wide);
+        b.a = a.iter().map(|v| *v as f32).collect();
+        b.b = wide.iter().map(|v| fit::to_half(*v)).collect();
+        let zero = wide
+            .iter()
+            .filter(|v| **v != 0.0 && fit::to_half(**v) & 0x7fff == 0);
+        assert!(zero.count() > 100_000);
+        let s = ScreenData::build(&m, &b).unwrap();
+        let mut xs: Vec<Vec<f32>> = (0..3).map(|i| random_vec(DIM, 2.0, 70 + i)).collect();
+        // The rows of `B` that lost most.
+        xs.push((0..DIM).map(|j| wide[(DIM - 1) * DIM + j] as f32).collect());
+        xs.push(random_vec(DIM, 1e-30, 74));
+        for x in &xs {
+            for (t, u) in s.bounds(&b, x).iter().enumerate() {
+                let y = f64::from(head_logit(&m, t, x));
+                assert!(u[0] >= y && u[1] >= y, "token {t}: {u:?} below {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn values_lost_behind_the_back_of_the_file_break_the_bound() {
+        // What a driver would do that reads small values as zero, had the file not made them zero
+        // itself: here the smaller part of a rotation.
+        let m = random_matrix(WeightFormat::int_e4m4(6), 4096, DIM as u32, 7);
+        let b = basis();
+        let s = ScreenData::build(&m, &b).unwrap();
+        let mut lost = b.clone();
+        let small = |h: &u16| half(*h).abs() < 1.0;
+        lost.b.iter_mut().filter(|h| small(h)).for_each(|h| *h = 0);
+        // A state in the direction of what is gone, for one token.
+        let row: Vec<f32> = (0..DIM)
+            .map(|j| m.element(9, j) * m.scale(9, j / 32) - b.mu[j])
+            .collect();
+        let mut x = vec![0f32; DIM];
+        for i in 0..DIM {
+            let y = dot64(&b.a[i * DIM..][..DIM], &row);
+            for (j, x) in x.iter_mut().enumerate() {
+                let gone = half(b.b[i * DIM + j]) - half(lost.b[i * DIM + j]);
+                *x += (y * gone) as f32;
+            }
+        }
+        let y = f64::from(head_logit(&m, 9, &x));
+        let kept = s.bounds(&b, &x)[9];
+        assert!(kept[0] >= y && kept[1] >= y);
+        assert!(s.bounds(&lost, &x)[9][1] < y);
+    }
+
+    #[test]
     fn two_rounds_draw_the_token_of_the_full_row() {
         use moe_sample::{SamplerParams, sample, steps::sample_two_step};
         let m = random_matrix(WeightFormat::int_e4m4(6), 4096, DIM as u32, 7);
@@ -882,8 +1022,8 @@ mod tests {
     #[test]
     fn damaged_files_are_refused() {
         assert!(ScreenBasis::parse(b"MOESCRN1").is_err());
-        assert!(ScreenData::from_bytes(b"MOESCRD4").is_err());
-        let mut v = b"MOESCRD4".to_vec();
+        assert!(ScreenData::from_bytes(MAGIC).is_err());
+        let mut v = MAGIC.to_vec();
         v.extend([0u8; 64]);
         assert!(ScreenData::from_bytes(&v).is_err());
         let mut b = ScreenBasis::identity();
