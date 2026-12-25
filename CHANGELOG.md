@@ -78,14 +78,14 @@ Closer to the original model, computed on the processor and not confirmed on a d
 
 - `--accuracy plain|fast|close` with the device profile. `plain`, the default, keeps the answers of 0.2.0. `fast` rounds the
   weights for the inputs they get and packs the two projections around the routed experts in 8 bits instead of 5. It reads
-  50 MB more per pass and takes 0.12 GB more memory; the divergence of the answers from the exact weights fell from 0.0151
-  to 0.0067. `close` reads 800 MB more per pass and stays closer still, at 0.0023; by the bytes alone it is 12 % slower for
-  one user. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated
+  50 MB more per pass and takes 0.12 GB more memory; the divergence from the exact weights while writing, measured
+  on text that is mostly reasoning, fell from 0.0151 to 0.0067. `close` reads 800 MB more per pass and stays closer
+  still, at 0.0023; by the bytes alone it is 12 % slower for one user. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated
   20 to 40 minutes; the start after that uses it. `fast` had 5 bits there in 0.2.1-rc.1: a file of that version is
   noticed, and a new one is made.
 - `--prompt-weights original` reads prompts with the published weights, rounded once to FP16, in place of the packed ones.
-  While reading, the divergence from the exact weights fell to 0.0008, from 0.0158 with `plain` and 0.0069 with `fast`; in
-  the answers after it by 15 % and 10 %. The kernels and the memory are the same, the start reads and converts more. It
+  While reading, the divergence from the exact weights fell to 0.0008, from 0.0158 with `plain` and 0.0069 with `fast`;
+  while writing after it by 15 % and 10 %. The kernels and the memory are the same, the start reads and converts more. It
   changes the answers. Not together with `--grow-context`.
 
 Longer and more conversations:
@@ -279,7 +279,8 @@ Without a switch:
   copied text in chains of up to four rows.
 
 **Measured** on the full model over HTTP, medians. One user: generating 77.6 tokens per second in
-English and 75.3 in German, reading English prompts of about 2k, 8k and 18k tokens at 1,343,
+English tasks and 75.3 in German tasks (nearly all of it reasoning, which is probably English in both),
+reading English prompts of about 2k, 8k and 18k tokens at 1,343,
 1,454 and 1,424. Two, four and eight users in English: 106.7, 119.0 and 122.1 tokens per second
 together while all of them write, 90.0, 107.9 and 116.0 over the whole round. How it was measured, and why
 the values cannot be set against those of 0.1.1: README.
@@ -357,7 +358,7 @@ the values cannot be set against those of 0.1.1: README.
   an integrated GPU buffers come from system memory instead of the small fixed part.
 
 **Measured** on the full model over HTTP, medians, one user (0.1.0 in brackets): generating
-68.6 tokens per second in English (65.9) and 68.4 in German (64.4), reading prompts of about
+68.6 tokens per second in English tasks (65.9) and 68.4 in German tasks (64.4), mostly reasoning, reading prompts of about
 2k, 8k and 18k tokens at 1,347 (1,347), 1,418 (1,426) and 1,403 (1,331). All values: README.
 
 ### Changed

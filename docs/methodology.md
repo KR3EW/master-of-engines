@@ -40,12 +40,13 @@ Every scenario is measured with English task texts, and **only the English serie
 engines**. Other engines measure and publish their speed with English prompts. The speed of an engine that drafts
 tokens depends on the text it writes, so only the same English texts make numbers comparable across engines.
 
-The same tasks also exist in German, written for this suite (`bench/tasks.json`, `bench/system/`). A session can run
-both (`moe-bench run --languages en,de`): all scenarios in English first, then all in German. The German results are
-an additional, named series (`german-additional` in `bench/suite.json`). They are in the result file next to the
-English ones, each scenario marked with its language, and the leaderboard page shows them per row, collapsed, with
-the difference to English. They never change the order and never replace a missing English series: the validator
-refuses a file without the English series of every mandatory scenario.
+The same tasks also exist in German, written for this suite (`bench/tasks.json`, `bench/system/`). A session can
+run both (`moe-bench run --languages en,de`): all scenarios in English first, then all in German. The German
+results are an additional, named series (`german-additional` in `bench/suite.json`). The language is that of the
+task: the model may reason in English about a German task, and short runs can end before the answer begins. They
+are in the result file next to the English ones, each scenario marked with its language, and the leaderboard page
+shows them per row, collapsed, with the difference to English. They never change the order and never replace a
+missing English series: the validator refuses a file without the English series of every mandatory scenario.
 
 ### Speed depends on the text
 

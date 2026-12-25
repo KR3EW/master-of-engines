@@ -98,8 +98,9 @@ The rule of equal tokens cannot hold here. In its place, with answers written wi
   difference in 15,236 places of real text was larger than 0.4.
 - Where there are three such places or more, they are at most three in a hundred words compared. Other rounding alone gave
   0.4 to 0.8.
-- No task loses more than 4 %. Beside a code file and a German text that are given back with a small change, prose in both
-  languages is measured, where nothing is copied.
+- No task loses more than 4 %. Beside a code file and a German text that are given back with a small change, one question in
+  English and one in German are answered, where nothing is copied. With both, the model probably still reasons in English
+  when the measurement ends, so German prose is not covered.
 
 This finds kernels that compute wrongly. It does **not** say how close the answers are to the original model: that takes
 a comparison with the exact weights, and small losses would pass here.

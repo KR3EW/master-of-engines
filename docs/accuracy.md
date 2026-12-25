@@ -245,7 +245,7 @@ the device round differently from this computation, and the speed of `close` is 
 What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`, in nats. `plain` is the packing of
 0.2.0 and of the series above.
 
-| `--accuracy` | `--prompt-weights` | Reading: KL divergence (95 %) | Answer: KL divergence (95 %) | Answer: loss per token | Same best token | Weights read per pass |
+| `--accuracy` | `--prompt-weights` | Reading: KL divergence (95 %) | Writing: KL divergence (95 %) | Writing: loss per token | Same best token | Weights read per pass |
 |---|---|---:|---:|---:|---:|---:|
 | `plain` | `packed` | 0.0158 (0.0125 to 0.0191) | 0.0151 (0.0127 to 0.0177) | 0.0130 | 95.9 % | 3.63 GB |
 | `plain` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0129 (0.0107 to 0.0152) | 0.0113 | 96.2 % | 3.63 GB |
@@ -254,8 +254,8 @@ What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`,
 | `close` | `packed` | 0.0024 (0.0018 to 0.0031) | 0.0023 (0.0019 to 0.0028) | 0.0022 | 98.3 % | 4.43 GB |
 | `close` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0021 (0.0016 to 0.0025) | 0.0018 | 98.4 % | 4.43 GB |
 
-**How to read it.** Smaller is closer to the original model, 0 is the same. The column "Answer" is what a user sees: there the
-choice of `--accuracy` matters most, and `--prompt-weights original` adds 10 to 15 %.
+**How to read it.** Smaller is closer to the original model, 0 is the same. The column "Writing" is for text the model
+writes itself: there the choice of `--accuracy` matters most, and `--prompt-weights original` adds 10 to 15 %.
 
 **Where the numbers come from.** Everything about closeness is computed on the processor. The bytes are counted from the
 sizes of the matrices, for one row without a draft. Nothing in this table is measured on the device, and it says nothing about
@@ -264,10 +264,13 @@ speed.
 - **Reading:** 574 positions in 24 texts, German and English prose, code and chats. The value is a lower bound from the
   20 most likely tokens, computed as for the other engines in the comparison. Over all 7,496 positions of these texts
   and the whole vocabulary it is higher: 0.0161, 0.0075 and 0.0029, and 0.0010 with the original weights.
-- **Answer:** 7,680 positions in 60 answers of 128 tokens, after prompts of 28 to 62 tokens. The divergence is over the whole
-  vocabulary. The loss is the logit of the best token minus that of the chosen one, both
+- **Writing:** 7,680 positions in 60 texts, after prompts of 28 to 62 tokens. The texts stop after 128 tokens, and 58 of them
+  are still reasoning there. About 95 % of the tokens are English. Finished answers and German text are not measured. The
+  divergence is over the whole vocabulary. The loss is the logit of the best token minus that of the chosen one, both
   by the exact weights. It hangs on few positions where the best token changes, so it scatters more than the divergence.
-- **Chats deviate most.** Reading them, `fast` has 0.0098 in German and 0.0078 in English, prose 0.0041 and 0.0048.
+- **Chats deviate most.** Reading them, `fast` has 0.0098 for chats with a German question and 0.0078 for English ones,
+  prose 0.0041 and 0.0048. Two thirds of the text of the German chats is English, because it includes the reasoning of
+  the model.
 - **None of these texts shaped the weights.** The texts for the rounding are others, in `eval/calibration`.
 - **How far the CPU can be trusted here.** `plain` on the CPU gave 0.0158 where version 0.1.2 gave 0.0156 on the device,
   and it chose the token of 0.1.2 at every position of its eight answers. That says nothing yet about the kernels that
@@ -298,9 +301,10 @@ eight questions: the loss of that engine, and ours at the same positions.
 The prompt path multiplies with FP16 copies of the dense weights. They can be made from the published weights instead of
 the packed ones: the same bytes on the device, the same kernels. The numbers are in the [table above](#computed-fast-and-close).
 
-- **What a user sees is the answer.** Without `--copy-blocks` no answer comes straight from the prompt path: the last token of
-  a prompt and every written token go through the packed weights. The conversation they continue is closer to the original.
-- **Paired, the divergence of the answer falls** by 0.0022 with `plain` (0.0016 to 0.0029), by 0.0007 with `fast` (0.0004 to
+- **What the model writes gains less than what it reads.** Without `--copy-blocks` no written token comes straight from the
+  prompt path: the last token of a prompt and every written token go through the packed weights. The conversation
+  they continue is closer to the original.
+- **Paired, the divergence while writing falls** by 0.0022 with `plain` (0.0016 to 0.0029), by 0.0007 with `fast` (0.0004 to
   0.0009) and by 0.0002 with `close` (0.0001 to 0.0003). With `fast` and `close` the loss falls too, but within its 95 % range.
 - **Reading is the same with every `--accuracy`,** because the prompt then never meets the packed matrices of the trunk.
 - **With `--copy-blocks`** long copied passages of an answer are checked on the prompt path, so with the original weights

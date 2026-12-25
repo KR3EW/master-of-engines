@@ -13,7 +13,7 @@ Tasks: [methodology](methodology.md).
 | GPU clock | 2,512 MHz while generating, 2,399 MHz while reading (medians) |
 | Program version | 0.1.2, commit `ef761402940c` |
 
-| Generation, tokens per second | English | German (additional series) |
+| Generation, tokens per second | English tasks | German tasks (additional series) |
 |---|---:|---:|
 | `decode-short` | 91.0 (75.9 to 96.2) | 91.8 (75.2 to 96.5) |
 | `decode-long` | 75.9 (73.5 to 81.7) | 74.2 (71.4 to 77.0) |
@@ -21,6 +21,12 @@ Tasks: [methodology](methodology.md).
 | `agent-code` | 73.0 (70.5 to 80.1) | 70.8 (68.7 to 81.3) |
 | `agent-extract` | 80.3 (73.2 to 86.9) | 75.1 (74.2 to 82.4) |
 | **Mean of the medians** | **77.6** | **75.3** |
+
+**Correction, December 26, 2026:** These rates are mostly for reasoning, not for answers. The model reasons first, and the
+runs stop after 128 to 2,048 tokens: 99.7 % of the tokens written in the English tasks and 93 % in the German tasks were
+reasoning. The texts of these runs were not kept. In other runs we did keep, the model reasoned about German questions
+mostly in English. So the second column is for German tasks, not for German text. Free German prose has not been measured
+on the device.
 
 | Reading a prompt, tokens per second | English | German (additional series) |
 |---|---:|---:|

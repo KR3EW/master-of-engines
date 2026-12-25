@@ -120,7 +120,8 @@ with one user. All 24 answers of each run had the same tokens.
   on. The authors have not checked them.
 - **Method:** one engine at a time, memory cleared and the machine cooled down in between, medians, English prompts,
   the same sampling settings per task. Every reading prompt is new, so that caches cannot help. The start includes
-  loading the model from hard disks.
+  loading the model from hard disks. Most of the tokens in the writing rows are reasoning, for every engine: the runs
+  stop before most answers begin.
 
 ## Repeat it
 
