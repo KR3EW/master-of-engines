@@ -819,3 +819,164 @@ fn a_block_waits_for_a_backend_that_takes_it() {
     }
     assert_eq!(all[0], all[1]);
 }
+
+/// Where a row was computed, and the most likely token after it.
+type Computed = std::collections::BTreeMap<u64, (bool, u32)>;
+
+/// `--prompt-weights original` with `--copy-blocks`: chains of 32 rows and more, those of prompts
+/// and the blocks of an answer, are computed with other weights than single rows. Both go on in one
+/// conversation.
+struct TwoWeights {
+    written: RefBackend,
+    prompts: RefBackend,
+    /// The rows of the pass under way: conversation, whether by `prompts`, position and best token.
+    pass: (u64, bool, Vec<(u64, u32)>),
+    kept: std::sync::Arc<std::sync::Mutex<Computed>>,
+}
+
+impl Backend for TwoWeights {
+    type Error = <RefBackend as Backend>::Error;
+    type Checkpoint = <RefBackend as Backend>::Checkpoint;
+
+    fn desc(&self) -> &moe_core::ModelDesc {
+        self.written.desc()
+    }
+    fn open(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.prompts.open(c)?;
+        self.written.open(c)
+    }
+    fn close(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.prompts.close(c)?;
+        self.written.close(c)
+    }
+    fn committed_len(&self, c: u64) -> Option<u64> {
+        self.written.committed_len(c)
+    }
+    fn forward(
+        &mut self,
+        rows: &[RowRequest],
+        options: &PassOptions,
+    ) -> Result<moe_core::PassOutput, Self::Error> {
+        let c = rows[0].row.conversation;
+        let long = rows.len() >= 32;
+        // The tokens of every row are wanted here, also where the engine does not ask.
+        let all: Vec<RowRequest> = rows
+            .iter()
+            .map(|r| RowRequest { logits: true, ..*r })
+            .collect();
+        let out = if long {
+            self.prompts
+                .import_state(c, self.written.export_state(c)?)?;
+            self.prompts.forward(&all, options)?
+        } else {
+            self.written.forward(&all, options)?
+        };
+        let best = |i: usize| {
+            let l = out.logits(i).unwrap();
+            (0..l.len()).fold(0, |b, t| if l[t] > l[b] { t } else { b }) as u32
+        };
+        let seen = rows.iter().enumerate();
+        self.pass = (
+            c,
+            long,
+            seen.map(|(i, r)| (r.row.position, best(i))).collect(),
+        );
+        Ok(out)
+    }
+    fn commit(&mut self, rows: &[u32]) -> Result<(), Self::Error> {
+        let (c, long, seen) = &self.pass;
+        if *long {
+            self.prompts.commit(rows)?;
+            self.written
+                .import_state(*c, self.prompts.export_state(*c)?)?;
+        } else {
+            self.written.commit(rows)?;
+        }
+        let mut kept = self.kept.lock().unwrap();
+        for r in rows {
+            let (position, best) = seen[*r as usize];
+            kept.insert(position, (*long, best));
+        }
+        Ok(())
+    }
+    fn checkpoint(&mut self, c: u64) -> Result<Self::Checkpoint, Self::Error> {
+        self.written.checkpoint(c)
+    }
+    fn rollback(&mut self, c: u64, point: &Self::Checkpoint) -> Result<(), Self::Error> {
+        self.written.rollback(c, point)
+    }
+    fn export_state(&self, c: u64) -> Result<ConversationState, Self::Error> {
+        self.written.export_state(c)
+    }
+    fn import_state(&mut self, c: u64, state: ConversationState) -> Result<(), Self::Error> {
+        self.written.import_state(c, state)
+    }
+    fn mtp_draft(
+        &mut self,
+        c: u64,
+        first: u32,
+        steps: usize,
+    ) -> Result<moe_core::MtpDraft, Self::Error> {
+        self.written.mtp_draft(c, first, steps)
+    }
+    fn takes_chain(&mut self, _: usize) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+/// Prompts read with other weights than those that write, and long copied passages checked where
+/// prompts are read: every token is the best one of the row before it, whichever weights computed
+/// that row; without blocks no row of the answer is computed with the weights for prompts; and the
+/// same request gives the same answer.
+#[test]
+fn blocks_are_checked_with_the_weights_that_read_prompts() {
+    let Some(tiny) = Tiny::open() else { return };
+    let prompt = tiny.user(REPETITIVE);
+    let answer = |blocks: usize| {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Computed::new()));
+        let load = |mode| RefBackend::new(RefModel::load(&tiny.dir, mode).unwrap());
+        let engine = Engine::start(
+            TwoWeights {
+                written: load(WeightMode::Bf16),
+                prompts: load(WeightMode::Fp8),
+                pass: Default::default(),
+                kept: kept.clone(),
+            },
+            EngineConfig {
+                draft: Policy::FixedDepth(1),
+                copy: CopyConfig {
+                    blocks,
+                    ..CopyConfig::up_to(8)
+                },
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let ask = request(&prompt, 1200, SamplerParams::greedy(), 31);
+        let (tokens, _) = run(&engine, ask);
+        drop(engine);
+        let kept = kept.lock().unwrap().clone();
+        (tokens, kept)
+    };
+    let last = prompt.len() as u64 - 1;
+    for blocks in [0, 128] {
+        let (tokens, rows) = answer(blocks);
+        for (i, t) in tokens.iter().enumerate() {
+            let (_, best) = rows[&(last + i as u64)];
+            assert_eq!(*t, best, "{blocks}: token {i}");
+        }
+        let long = |from: u64, to: u64| rows.range(from..to).filter(|(_, r)| r.0).count();
+        assert!(long(0, last) >= 32, "the prompt was read by the other path");
+        let checked = long(last + 1, u64::MAX);
+        assert_eq!(checked > 0, blocks > 0, "{checked} rows in blocks");
+        eprintln!("blocks {blocks}: {checked} of {} rows", tokens.len());
+        // Which rows are computed where must not depend on how fast the passes were.
+        for _ in 0..3 {
+            let again = answer(blocks);
+            assert!(
+                tokens == again.0 && rows == again.1,
+                "{blocks}: not repeatable"
+            );
+        }
+    }
+}

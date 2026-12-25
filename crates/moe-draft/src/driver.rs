@@ -585,6 +585,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         let copy_room = |n: usize| cfg.copy.most_rows(running).saturating_sub(n);
         let drafts = |conv: &Conversation| {
             policy != Policy::Off
+                && !conv.copy.as_ref().is_some_and(|c| c.single)
                 && conv.draft.unwrap_or(
                     by_cost
                         || running <= cfg.draft_conversations.max(1)

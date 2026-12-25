@@ -66,6 +66,15 @@ const KEEP: f64 = 0.99;
 const LOSS: f64 = 0.9;
 const LOSS_SHARE: f64 = 0.02;
 
+/// Passes per token for that share, in a chain and elsewhere. By token and not by pass: how many
+/// rows a pass has can depend on measured times, and where blocks begin must not.
+const IN_CHAIN: f64 = 1.0 / 8.0;
+const ELSEWHERE: f64 = 1.0 / 2.0;
+
+/// Tokens a run has carried chains for before its first block. More than a pass without a chain
+/// brings, so that every such pass ends before the first place where a block can begin.
+const SETTLED: usize = 8;
+
 impl Default for CopyConfig {
     fn default() -> Self {
         Self {
@@ -180,6 +189,10 @@ pub(crate) struct CopyState {
     at: Option<usize>,
     /// Tokens the run has been confirmed for.
     confirmed: usize,
+    /// Of those, the tokens since the run can carry chains.
+    carried: usize,
+    /// Where in the source the run is, counted by its tokens: edits do not move it.
+    place: usize,
     /// Output tokens since the last wrong prediction (or the start of the output).
     since: usize,
     /// Where the last run of [`CopyConfig::start`] tokens or more broke: the token expected.
@@ -193,7 +206,7 @@ pub(crate) struct CopyState {
     block: usize,
     /// What the blocks so far won against passes of eight rows, in such passes.
     won: f64,
-    /// Passes of eight rows so far, or what blocks were worth in them.
+    /// Passes so far by [`IN_CHAIN`] and [`ELSEWHERE`], or what blocks were worth in them.
     passes: f64,
     /// Tokens of the prompt.
     prompt: usize,
@@ -204,6 +217,9 @@ pub(crate) struct CopyState {
     from: usize,
     /// First output token (as an index of the source) behind the break of `broke`.
     changed: usize,
+    /// A block begins behind the mandatory row: the next pass has no drafts of any kind, which
+    /// could go past that place.
+    pub(crate) single: bool,
     /// Tokens for the next pass after the mandatory row.
     pub(crate) chain: Vec<Token>,
 }
@@ -216,6 +232,8 @@ impl CopyState {
             index,
             at: None,
             confirmed: 0,
+            carried: 0,
+            place: 0,
             since: 0,
             broke: None,
             resumed: false,
@@ -229,13 +247,15 @@ impl CopyState {
             inside: None,
             from: usize::MAX,
             changed: 0,
+            single: false,
             chain: Vec::new(),
         }
     }
 
     /// Takes the tokens committed by a pass.
     pub(crate) fn observe(&mut self, cfg: &CopyConfig, tokens: &[Token]) {
-        self.settle(tokens.len());
+        let block = self.settle(tokens.len());
+        self.single = false;
         self.chain.clear();
         for &t in tokens {
             let source = self.index.tokens();
@@ -243,6 +263,10 @@ impl CopyState {
             let next = self
                 .at
                 .and_then(|at| self.edits.next(source, at, self.inside));
+            let chained = self.at.is_some() && self.chained(cfg);
+            if !block {
+                self.passes += if chained { IN_CHAIN } else { ELSEWHERE };
+            }
             match (self.at, next) {
                 (Some(at), Some(step)) if step.token == t => {
                     if cfg.edits {
@@ -251,14 +275,11 @@ impl CopyState {
                     }
                     self.at = Some(step.at);
                     self.inside = step.inside;
-                    self.confirmed += 1;
+                    self.carried += usize::from(chained);
+                    self.place += 1;
                     self.since += 1;
-                    if self.confirmed == cfg.start {
-                        self.held += cfg.start as f64;
-                    } else if self.confirmed > cfg.start || self.resumed {
-                        self.held = self.held * KEEP + 1.0;
-                        self.broken *= KEEP;
-                    }
+                    let counts = (self.confirmed, self.held, self.broken);
+                    (self.confirmed, self.held, self.broken) = self.right(cfg, counts);
                 }
                 // An edit was proposed, and the output went on copying.
                 (Some(at), _) if self.inside.is_none() && source.get(at + 1) == Some(&t) => {
@@ -266,6 +287,7 @@ impl CopyState {
                     self.held *= KEEP;
                     self.broken = self.broken * KEEP + 1.0;
                     self.at = Some(at + 1);
+                    (self.carried, self.place) = (0, at + 1);
                     self.confirmed = cfg.min_match;
                     self.since += 1;
                     self.resumed = true;
@@ -292,6 +314,7 @@ impl CopyState {
                     };
                     self.resumed = false;
                     self.at = None;
+                    self.carried = 0;
                     self.confirmed = 0;
                     self.since = 0;
                 }
@@ -310,6 +333,7 @@ impl CopyState {
                         self.learn(end, cfg.min_match.max(1));
                     }
                     self.at = Some(end);
+                    (self.carried, self.place) = (0, end);
                     self.confirmed = cfg.min_match;
                     self.resumed = true;
                     continue;
@@ -321,6 +345,7 @@ impl CopyState {
                 {
                     self.resumed &= self.at == Some(m.end);
                     self.at = Some(m.end);
+                    (self.carried, self.place) = (0, m.end);
                     self.confirmed = m.len;
                 }
             }
@@ -357,43 +382,69 @@ impl CopyState {
             .find(|&end| tokens[end + 1 - n..=end] == *newest)
     }
 
+    /// Whether the run is long enough for chains.
+    fn chained(&self, cfg: &CopyConfig) -> bool {
+        let start = if self.resumed { cfg.resume } else { cfg.start };
+        cfg.rows_from(self.confirmed, start) > 0
+    }
+
+    /// Confirmed tokens and the right and wrong predictions after one more right token.
+    fn right(&self, cfg: &CopyConfig, (n, held, broken): (usize, f64, f64)) -> (usize, f64, f64) {
+        let n = n + 1;
+        if n == cfg.start {
+            (n, held + cfg.start as f64, broken)
+        } else if n > cfg.start || self.resumed {
+            (n, held * KEEP + 1.0, broken * KEEP)
+        } else {
+            (n, held, broken)
+        }
+    }
+
     /// Chance that the next copied token is right, by the runs so far.
     fn hold(&self) -> f64 {
         (self.held + 1.0) / (self.held + self.broken + 2.0)
     }
 
-    /// Books the pass that brought `tokens` tokens: a block against the passes of eight rows
-    /// that would have brought them.
-    fn settle(&mut self, tokens: usize) {
+    /// Books the pass that brought `tokens` tokens if it was a block, against the passes of
+    /// eight rows that would have brought them. Whether it was one.
+    fn settle(&mut self, tokens: usize) -> bool {
         let rows = std::mem::take(&mut self.block);
         if rows == 0 {
-            self.passes += 1.0;
-            return;
+            return false;
         }
         let broken = if tokens < rows { BLOCK_BROKEN } else { 0.0 };
         let instead = tokens.div_ceil(8) as f64;
         self.passes += instead;
         self.won += instead - (BLOCK + BLOCK_ROW * rows as f64 + broken);
+        true
     }
 
-    /// Passes the next block may lose: what the blocks won, and a small part of all passes of
-    /// this text. How long it will be is taken from what is left of the source.
-    fn purse(&self, at: usize) -> f64 {
-        let left = self.prompt.saturating_sub(at) as f64 / 8.0;
-        self.won + LOSS + LOSS_SHARE * (self.passes + left)
-    }
-
-    /// [`CopyState::hold`] once `ahead` more tokens were right.
-    fn hold_after(&self, ahead: usize) -> f64 {
-        let keep = KEEP.powi(ahead as i32);
-        let held = self.held * keep + (1.0 - keep) / (1.0 - KEEP);
-        (held + 1.0) / (held + self.broken * keep + 2.0)
+    /// Rows of the block that may begin once `ahead` more tokens were right, with at most `most`
+    /// rows; 0: none. Computed as [`CopyState::observe`] will, so that it does not matter where
+    /// the passes in front of it end.
+    fn block_after(&self, cfg: &CopyConfig, ahead: usize, most: usize) -> usize {
+        if !self.chained(cfg) || self.carried + ahead < SETTLED {
+            return 0;
+        }
+        let mut counts = (self.confirmed, self.held, self.broken);
+        for _ in 0..ahead {
+            counts = self.right(cfg, counts);
+        }
+        let (confirmed, held, broken) = counts;
+        let hold = (held + 1.0) / (held + broken + 2.0);
+        // What the block may lose: what the blocks won, and a small part of all passes of this
+        // text. How long it will be is taken from what is left of the source.
+        let left = self.prompt.saturating_sub(self.place + ahead) as f64 / 8.0;
+        let passes = self.passes + ahead as f64 * IN_CHAIN;
+        let purse = self.won + LOSS + LOSS_SHARE * (passes + left);
+        cfg.block_rows(confirmed, hold, purse, most)
     }
 
     /// Prepares the chain of the next pass, at most `budget` tokens. `price`: what a pass of
     /// [`CopyConfig::wide_rows`] costs in passes of [`CopyConfig::max_rows`].
     pub(crate) fn plan(&mut self, cfg: &CopyConfig, budget: usize, price: f64) {
         self.block = 0;
+        self.single = false;
         self.chain.clear();
         let Some(at) = self.at else { return };
         let start = if self.resumed { cfg.resume } else { cfg.start };
@@ -406,12 +457,9 @@ impl CopyState {
         };
         // A block begins at the first token that allows one: a chain in front of it ends there,
         // however many rows the times of the passes have made it.
-        let purse = self.purse(at);
         let block = |ahead: usize| match (budget + 1).checked_sub(ahead) {
-            Some(most) if rows > 0 => {
-                cfg.block_rows(self.confirmed + ahead, self.hold_after(ahead), purse, most)
-            }
-            _ => 0,
+            Some(most) => self.block_after(cfg, ahead, most),
+            None => 0,
         };
         let short = (1..rows).find(|&k| block(k) > 0).unwrap_or(rows);
         let block = block(0);
@@ -441,6 +489,7 @@ impl CopyState {
         } else if block > 0 {
             self.block = self.chain.len() + 1;
         }
+        self.single = self.chain.is_empty() && short == 1;
     }
 }
 
@@ -590,6 +639,65 @@ mod tests {
         assert_eq!(first, blocks(8, 5.0, 128));
         assert_eq!(first, blocks(0, 1.0, 128));
         assert!(blocks(8, 1.2, 0).is_empty());
+    }
+
+    /// The same for many texts, with names that change and changes that are learned, whatever the
+    /// passes have cost at each moment and however many drafts were right between the chains.
+    #[test]
+    fn times_that_change_move_no_block() {
+        let mut seed = 7u64;
+        let mut random = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let (mut moved, mut all) = (0, 0);
+        for text in 0..200 {
+            let prompt: Vec<Token> = (0..1500).map(|_| 100 + random(400) as Token).collect();
+            let mut output = prompt.clone();
+            let mean = [15, 40, 90, 250][text % 4];
+            for (i, t) in output.iter_mut().enumerate() {
+                if random(mean) == 0 {
+                    *t = 7 + (i % 2) as Token;
+                }
+            }
+            let cfg = CopyConfig {
+                blocks: 128,
+                edits: text % 2 == 1,
+                ..CopyConfig::up_to(8)
+            };
+            let mut blocks = |prices: [f64; 2]| {
+                let mut s = CopyState::new(&cfg, &prompt);
+                let (mut at, mut seen) = (0, Vec::new());
+                while at < output.len() {
+                    let price = prices[random(2) as usize];
+                    s.plan(&cfg, output.len() - at - 1, price);
+                    if s.block > 0 {
+                        seen.push((at, s.block));
+                    }
+                    let pairs = s.chain.iter().zip(&output[at..]);
+                    let right = pairs.take_while(|(a, b)| a == b).count();
+                    // Without a chain a pass has drafts, whose number can depend on times too.
+                    let drafts = if s.chain.is_empty() && !s.single {
+                        random(3) as usize
+                    } else {
+                        0
+                    };
+                    let n = (right + 1 + drafts).min(output.len() - at);
+                    s.observe(&cfg, &output[at..at + n]);
+                    at += n;
+                }
+                seen
+            };
+            let first = blocks([1.2, 1.2]);
+            all += first.len();
+            for prices in [[5.0, 5.0], [1.2, 5.0]] {
+                moved += usize::from(blocks(prices) != first);
+            }
+        }
+        assert!(all > 1000, "{all} blocks");
+        assert_eq!(moved, 0, "of 400 runs, {all} blocks");
     }
 
     /// Blocks that keep breaking stop before they cost more than the text may lose; what blocks
