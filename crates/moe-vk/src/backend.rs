@@ -1096,7 +1096,7 @@ impl VkBackend {
         )?;
         let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
         kernels.fast = tuning.fast_choice()?;
-        kernels.compiler.set_fuse(kernels.fast.mul_add)?;
+        kernels.set_fuse(kernels.fast.mul_add);
         kernels.compiler.set_even_rows(opts.prefill.even_rows);
         let prefill_blocked = prefill_block(&generations, model.expert_layout);
         if prefill_blocked.is_some() {
@@ -1733,7 +1733,14 @@ impl VkBackend {
             ));
         }
         let fast = tuning.fast_choice()?;
-        self.kernels.compiler.set_fuse(fast.mul_add)?;
+        // The draft block holds its products from the start.
+        let held = match &self.mtp {
+            Some(m) if self.kernels.compiler.fuse() != fast.mul_add => {
+                Some(m.op.products(&mut self.gpu, &mut self.kernels)?)
+            }
+            _ => None,
+        };
+        self.kernels.set_fuse(fast.mul_add);
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu);
         }
@@ -1750,6 +1757,9 @@ impl VkBackend {
                 p.free(&mut self.gpu);
             }
             m.op.set_expert_variant(tuning.expert_at(MAX_STAGE)?);
+            if let Some(old) = held {
+                m.op.renew_products(&mut self.gpu, &mut self.kernels, &old, &self.cost)?;
+            }
         }
         if let Some(eb) = self.eb.take() {
             let layers = eb.layers();

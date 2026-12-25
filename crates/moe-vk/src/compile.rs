@@ -72,8 +72,6 @@ pub struct Compiler {
     access: std::sync::Arc<AccessTable>,
     /// Products of the write path with one rounding per weight ([`crate::fuse`]).
     fuse: bool,
-    /// Whether such a kernel was asked for already.
-    products: bool,
     /// Even row distances for kernels with matrix instructions ([`crate::even_rows`]).
     even_rows: bool,
 }
@@ -114,7 +112,6 @@ impl Compiler {
             recorded: None,
             access: Default::default(),
             fuse: false,
-            products: false,
             even_rows: false,
         }
     }
@@ -239,17 +236,17 @@ impl Compiler {
                 .ok_or_else(|| Error::Compile(format!("unplanned replay module: {name}"))),
         )
     }
-    /// Switches [`crate::fuse`] on or off, before the first product is asked for: pipelines are
-    /// kept by name, so a later change would leave old ones beside new ones.
-    pub fn set_fuse(&mut self, on: bool) -> Result<()> {
-        if on != self.fuse && self.products {
-            return Err(Error::Plan(
-                "kernel tuning: `mul_add` is chosen when the model is opened".into(),
-            ));
-        }
+    /// Switches [`crate::fuse`] on or off. Every product has to be asked for again after a
+    /// change ([`crate::kernels::Kernels::set_fuse`]).
+    pub(crate) fn set_fuse(&mut self, on: bool) {
         self.fuse = on;
-        Ok(())
     }
+
+    /// Whether [`crate::fuse`] is on.
+    pub(crate) fn fuse(&self) -> bool {
+        self.fuse
+    }
+
     /// Switches [`crate::even_rows`] on or off. No output bit depends on it. Pipelines are kept by
     /// name, so [`crate::prefill::f16::pipeline`] gives the changed ones a name of their own.
     pub fn set_even_rows(&mut self, on: bool) {
@@ -271,7 +268,6 @@ impl Compiler {
 
     /// Returns SPIR-V for a compute shader source.
     pub fn spirv(&mut self, glsl: &str) -> Result<Vec<u32>> {
-        self.products |= crate::fuse::covers(glsl);
         let fused = match self.fuse {
             true => crate::fuse::fused(glsl)?,
             false => None,

@@ -1353,6 +1353,8 @@ pub struct Gpu {
     bufs: Vec<Option<Buf>>,
     pipes: Vec<vk::Pipeline>,
     pipe_keys: HashMap<String, PipelineId>,
+    /// Digest of the module each pipeline was made from.
+    pipe_modules: Vec<u64>,
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
     admitted: std::collections::BTreeMap<u32, u8>,
     /// The same for a further proof at longer contexts, which starts from nothing: what ran
@@ -1403,6 +1405,13 @@ const GUARD_START: u64 = 2;
 
 fn guard_word(submission: usize, which: u64) -> u64 {
     submission as u64 * GUARD_WORDS + which
+}
+
+/// FNV-1a over the words of a module: tells two modules of one name apart.
+fn module_digest(spirv: &[u32]) -> u64 {
+    spirv.iter().fold(0xcbf2_9ce4_8422_2325, |h, w| {
+        (h ^ u64::from(*w)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 impl Gpu {
@@ -1466,6 +1475,7 @@ impl Gpu {
                     bufs: Vec::new(),
                     pipes: Vec::new(),
                     pipe_keys: HashMap::new(),
+                    pipe_modules: Vec::new(),
                     pipe_access: Vec::new(),
                     admitted: Default::default(),
                     proving: None,
@@ -2293,10 +2303,24 @@ impl Gpu {
         self.pipe_keys.get(key).copied()
     }
 
-    /// Returns the pipeline for `key`, creating it from `spirv` on first use.
-    /// The key must identify the SPIR-V uniquely.
+    /// The name a pipeline of `key` is kept under: the key itself, or one with the digest behind
+    /// it if the key is taken by another module. `mul_add` changes the products of a loaded
+    /// model and leaves their names.
+    fn name_for<'a>(&self, key: &'a str, digest: u64) -> std::borrow::Cow<'a, str> {
+        match self.pipe_keys.get(key) {
+            Some(id) if self.pipe_modules.get(id.0 as usize) != Some(&digest) => {
+                format!("{key}#{digest:016x}").into()
+            }
+            _ => key.into(),
+        }
+    }
+
+    /// Returns the pipeline for `key` and `spirv`, creating it on first use.
     pub fn pipeline(&mut self, key: &str, spirv: &[u32]) -> Result<PipelineId> {
-        if let Some(id) = self.pipe_keys.get(key) {
+        if let Some(id) = self
+            .pipe_keys
+            .get(&*self.name_for(key, module_digest(spirv)))
+        {
             return Ok(*id);
         }
         if self.cache_walk.is_some() {
@@ -2393,6 +2417,14 @@ impl Gpu {
     }
 
     /// Keeps the number and the key of a pipeline for the report of a walk.
+    fn keep_name(&mut self, key: &str, spirv: &[u32], id: PipelineId) {
+        let digest = module_digest(spirv);
+        let name = self.name_for(key, digest).into_owned();
+        self.pipe_modules.resize(id.0 as usize, 0);
+        self.pipe_modules.push(digest);
+        self.pipe_keys.insert(name, id);
+    }
+
     fn note_pipeline(&mut self, key: &str, spirv: &[u32]) {
         if let (Some(walk), Some(number)) = (&mut self.cache_walk, spirv.get(2)) {
             walk.pipelines.push((*number, key.to_string()));
@@ -2453,7 +2485,7 @@ impl Gpu {
         self.pipes.push(pipe);
         self.pipe_access.push(crate::hazard::spirv_access(spirv));
         let id = PipelineId(self.pipes.len() as u32 - 1);
-        self.pipe_keys.insert(key.to_string(), id);
+        self.keep_name(key, spirv, id);
         Ok(id)
     }
 
@@ -2518,7 +2550,10 @@ impl Gpu {
         spirv: &[u32],
         size: u32,
     ) -> Result<PipelineId> {
-        if let Some(id) = self.pipe_keys.get(key) {
+        if let Some(id) = self
+            .pipe_keys
+            .get(&*self.name_for(key, module_digest(spirv)))
+        {
             return Ok(*id);
         }
         if audit::active()
@@ -2561,7 +2596,7 @@ impl Gpu {
         self.pipes.push(pipe);
         self.pipe_access.push(crate::hazard::spirv_access(spirv));
         let id = PipelineId(self.pipes.len() as u32 - 1);
-        self.pipe_keys.insert(key.to_string(), id);
+        self.keep_name(key, spirv, id);
         Ok(id)
     }
 

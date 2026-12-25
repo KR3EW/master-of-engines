@@ -510,6 +510,58 @@ impl MtpOp {
         self.expert_variant = v;
     }
 
+    /// Pipelines of the block's dense products at its row stage.
+    pub(crate) fn products(&self, gpu: &mut Gpu, kernels: &mut Kernels) -> Result<Vec<PipelineId>> {
+        use crate::kernelgen::{DenseKey, KernelKey};
+        let w = self.spec.weights;
+        [w.linear, w.gate, w.down, w.up, w.shared_w1, w.shared_w2]
+            .iter()
+            .map(|m| {
+                let key = DenseKey {
+                    format: m.format,
+                    cols: m.cols,
+                    rows: self.spec.stage,
+                    plan: RowPlan::WIDE,
+                    strict: self.spec.strict,
+                };
+                kernels.pipeline(gpu, &KernelKey::Dense(key))
+            })
+            .collect()
+    }
+
+    /// Takes the products as `kernels` makes them now in place of `old`
+    /// ([`MtpOp::products`] from before a change of their rounding). What is composed of the
+    /// stages of the block has to be dropped by the caller.
+    pub(crate) fn renew_products(
+        &mut self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        old: &[PipelineId],
+        cost: &CostModel,
+    ) -> Result<()> {
+        let new = self.products(gpu, kernels)?;
+        for st in self.lists.iter_mut().flatten() {
+            if let Stage::Work(work) = st
+                && let Some(i) = old.iter().position(|p| *p == work.pipeline)
+            {
+                work.pipeline = new[i];
+            }
+        }
+        let [a, b, mid, post] = &self.lists;
+        let programs = [
+            (&mut self.pre[0], a),
+            (&mut self.mid, mid),
+            (&mut self.post, post),
+        ];
+        for (program, stages) in programs {
+            let made = Program::build_write(gpu, stages, cost.seconds_per_dispatch)?;
+            std::mem::replace(program, made).free(gpu);
+        }
+        let made = Program::build_write(gpu, b, cost.seconds_per_dispatch)?;
+        std::mem::replace(&mut self.pre[1], made).free(gpu);
+        Ok(())
+    }
+
     /// The expert kernel variant of the pass stages.
     pub fn expert_variant(&self) -> crate::kernel_choice::ExpertKernel {
         self.expert_variant
