@@ -61,14 +61,15 @@ measurement does not say.
 
 ## Switches that round differently
 
-`copy_blocks`, `mul_add` and `small_experts` can change words of an answer, so they stay off without `--allow-rounding`
-(the first two are not even measured). They compute the same sums with another rounding:
+These switches can change words of an answer, so they stay off without `--allow-rounding`, and all but `small_experts` are
+not even measured. They compute the same sums with another rounding:
 
 | Switch | What it changes | Threshold |
 |---|---|---|
 | `copy_blocks` | long passages an answer copies are checked on the path that reads prompts; one user who writes alone | files 10 % faster on average |
 | `mul_add` | the products of the write path round once per weight instead of twice, in every answer | 0.4 ms per pass of two rows, 0.6 of four or 3 of eight |
-| `small_experts` | short groups of rows of a prompt go through other expert kernels | that of the switch |
+| `small_experts` | short groups of rows of a prompt go through other expert kernels; not together with `expert_space` | 25 ms per prompt of 500 tokens |
+| `half_gdp`, `half_streams`, `half_experts` | what one kernel that reads prompts leaves for the next is rounded to 16 bits | long prompts 1 % faster |
 
 **What can change:** where two words are nearly equally likely, the other one can be chosen, and from there on it is
 another answer. The same request still gives the same answer every time.

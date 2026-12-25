@@ -1,130 +1,140 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
-- `write.fast.wave_load = ahead`: seven dense products of passes of three rows ask for the weights of several matrix rows
-  at once. The same words when run on a processor; not measured.
-- `moe tune` also measures the switches for writing that are too small to win alone, all of them as one.
-- `prefill.half_gdp` and `prefill.half_streams` keep what one kernel of the prompt path leaves for the next in FP16 instead
-  of FP32, so half the bytes move. Both are off by default. They round once more; on the processor, over 7,496 positions, the
-  divergence from the exact weights did not grow. The kernels gave the expected words when they ran on a processor, with
-  values of the real model. `moe tune` measures them and switches them on only with `--allow-rounding`. No speed is
-  measured.
-- `prefill.half_experts` does the same for the outputs of the routed experts.
-- `--prompt-weights original` reads prompts with the published weights, rounded once to FP16, in place of the packed ones.
-  Same speed and memory by construction, the start reads and converts more. On the processor the divergence of the answers
-  from the exact weights fell from 0.0090 to 0.0079 ([docs/accuracy.md](docs/accuracy.md)). Off by default; it changes the
-  answers. Not together with `--grow-context`. `moe tune` takes the option too.
-- `--copy-blocks`: the same request now really gives the same answer. Where a block of a copied passage began could
-  depend on how long earlier passes had taken, and blocks round differently from single rows, so an answer could change from
-  one run to the next.
-- The kernel cache of 0.2.1-rc.1 does not fit; the list has 1396 modules.
-- `write.fast.head_rank` = `free` in a profile, off by default: `top_k` and `top_p` draw from the screened output matrix,
-  by the same proven bounds ([docs/device-profile.md](docs/device-profile.md#screening-the-output-matrix)).
-  It has not run on a device. The kernel list grows from 1323 to 1338 modules. `moe tune --sampling` measures it.
+What is new since 0.2.0. There is no final 0.2.1: everything in the preview 0.2.1-rc.1 is part of this version and listed
+here.
 
-### Fixed
+**Read this before you update from 0.2.0:**
 
-- The bounds of the screened output matrix no longer lean on the driver to keep subnormal numbers or to round to the
-  nearest. The driver 0.2.0 is made for, RADV of Mesa 26.3.2, does both, so 0.2.0 drew the right tokens with it. The file
-  of `--head-screen` has a new form. That of 0.2.0 is converted at the start, which takes some seconds, and a new one is
-  made in idle time for the start after it.
-- `prefill.sieve`, on by default with the profile since 0.2.0: Vulkan promises no accuracy for the matrix instruction
-  that picks what is scored exactly. The margin of 0.2.0 was enough for the rounding AMD documents for this device and for
-  all we measured on it, but not for every rounding Vulkan allows for ordinary sums. Now it is, and it costs two to four
-  more exact scores per token and layer. We know of no case in which 0.2.0 chose wrong positions.
-
-### Changed
-
-- The rotation of the screened output matrix comes from 40 built-in texts instead of 16, conversations and tool calls
-  among them. On texts it has not seen, a third fewer tokens are left after the first step; the tokens drawn are the
-  same. Counted, not measured on a device. The program does not grow: the texts were in it for `--calibrate`.
-- A request that offers no tools, or has `tool_choice: "none"`, never gets `tool_calls` any more. If the model writes a
-  call all the same, it is text in `content` and `finish_reason` is `stop`. Before, a client could take it for a call to
-  one of its tools. A call without arguments has `"{}"` instead of an empty string, which is not JSON. Versions 0.1.0 to
-  0.2.1-rc.1 are affected.
-- In 15 kernels that read prompts through the experts, a barrier was missing: the lanes of a subgroup could overwrite
-  weights in workgroup memory that others of the same subgroup had not read yet. No wrong result is known; on the
-  processor the outputs have the same bits with and without the barrier. Version 0.2.0 has four of these kernels. The
-  kernel list changes, so a kernel cache of an earlier version does not fit.
-
-## 0.2.1-rc.1
-
-A preview for people who want to measure. **Nothing in this section has run on the device yet, so it says nothing about
-speed.** Where bits are
-said to be the same, they were compared on a software Vulkan driver or on the processor, as noted. Everything new is off
-by default unless it stands under "Without a switch". The kernel cache of 0.2.0 does not fit; the list has 1323 modules.
+- **Nothing here has run on the device, so nothing here says how fast it is.** We have no machine for tests at the moment.
+  Bits were compared on a software Vulkan driver or by running the kernels on a processor. The new switches are therefore
+  off, and the device profile has the settings of 0.2.0. `moe tune` measures on your machine what helps there.
+- **On without asking are repairs, a more careful start and better texts for one file,** all under "Without a switch" and
+  "Fixed". The tokens of an answer stay those of 0.2.0, except where a repair says otherwise.
+- **The kernel cache of 0.2.0 or 0.2.1-rc.1 does not fit.** Download the archive attached to this release together with the
+  program. It has 1446 modules.
+- **The file of `--head-screen` is made again,** once, while the server is idle. Until then that of 0.2.0 is converted at
+  each start, which takes some seconds.
+- Conversations that 0.2.1-rc.1 kept with `--disk-dir` are read again from their text.
 
 ### Added
 
-- `moe tune` measures on your machine which of the switches below make it faster, and `moe serve --tuned` uses the ones
-  that do ([docs/tuning.md](docs/tuning.md)). It loads the model once and changes only kernels in between. A switch wins only
-  with the same tokens, at least 1 % and more than the spread of equal measurements. Nothing is sent, and nothing is
-  used unasked. The command itself has only run on a driver that computes nothing.
+Finding out what helps:
+
+- `moe tune` measures on your machine which switches make it faster, and `moe serve --tuned` uses the ones that do
+  ([docs/tuning.md](docs/tuning.md)). It loads the model once and changes only kernels in between. A switch wins only with the
+  same tokens, at least 1 % and more than the spread of equal measurements. Switches for writing that are too small to win
+  alone are measured once more as one. Several users are measured in English and in German, each alone. `--sampling` measures
+  writing with `top_p` and `top_k`. `--allow-rounding` also takes switches that round differently, with a rule of its own in
+  place of equal tokens. Nothing is sent, and nothing is used unasked. The command itself has only run on a driver that
+  computes nothing.
+
+Closer to the original model, computed on the processor and not confirmed on a device ([docs/accuracy.md](docs/accuracy.md)):
+
+- `--accuracy plain|fast|close` with the device profile. `plain`, the default, keeps the answers of 0.2.0. `fast` has the
+  same bytes and kernels, but weights rounded for the inputs they get. `close` reads 800 MB more per pass and stays closer
+  still. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated 20
+  to 40 minutes; the start after that uses it. `close` is slower, by the bytes alone 12 % for one user.
+- `--prompt-weights original` reads prompts with the published weights, rounded once to FP16, in place of the packed ones.
+  The divergence from the exact weights fell from 0.0082 to 0.0008 while reading and from 0.0090 to 0.0079 in the answers
+  after it. The kernels and the memory are the same, the start reads and converts more. It changes the answers. Not together
+  with `--grow-context`.
+
+Longer and more conversations:
+
 - `moe serve --grow-context`, one user at a time: conversations take memory as they get longer, up to a million tokens of
   context, instead of a fixed place each. `--conversation-format f16|fp8` keeps them in a half or about a quarter of the
   memory; both round, so answers can differ. `--draft-window N` shortens what the draft block keeps. `--disk-dir DIR`
   keeps finished conversations on disk, encrypted and readable by their owner only.
-- `--accuracy plain|fast|close` with the device profile. `plain`, the default, keeps the answers of 0.2.0. `fast` has the
-  same bytes and kernels, but weights rounded for the inputs they get. `close` reads 800 MB more per pass and stays closer
-  still. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated 20
-  to 40 minutes; the start after that uses it. The numbers in docs/accuracy.md are computed on the processor and not
-  confirmed on the device yet. `close` is slower, by the bytes alone 12 % for one user; it has kernels of its own for two
-  and more rows, whose bits were compared on the processor. Its speed is not measured.
-- `--check-weights` compares the weight files with their checksums while they load; `moe check DIR` does it without a device.
+- `--join-prompts N` reads short prompts that wait at the same time in one chunk. Same bits on the software driver.
+- `--pass-rule cost` shares the rows of a pass by the times measured so far. `--long-answer-after SECONDS` gives the oldest
+  long answer a row in every pass.
+- `--background auto`: requests with `service_tier: "flex"` give way to all others.
 - `--read-first FILE` reads the beginning of chats before the server opens. It helps only where the prompt of the client
   begins with the same words; a date in the system prompt ends the match there.
 - `--open-at N` opens the server once conversations of N tokens are proven and proves longer ones later.
-- `--join-prompts N` reads short prompts that wait at the same time in one chunk. Same bits on the software driver.
-- `--background auto`: requests with `service_tier: "flex"` give way to all others.
-- `--long-answer-after SECONDS` gives the oldest long answer a row in every pass.
-- `--pass-rule cost` shares the rows of a pass by the times measured so far.
-- `--copy-blocks` verifies long copies in blocks. It can change single tokens.
+
+Other options:
+
+- `--check-weights` compares the weight files with their checksums while they load; `moe check DIR` does it without a device.
 - `--pack-cache` checks, renews and tidies its files.
-- Switches in a device profile that leave the bits as they are: `join`, `final_stretch_us`, `prefill.pdense_live`,
-  `prefill.moe_beside`, `prefill.gdp_beside`, and in `write.fast` `head_scan`, `attn_uniform`, `eight_rows` and
-  `mtp_context`. `join`, `pdense_live` and `mtp_context` were compared on the software driver. `mul_add = fma` there gives
-  other bits, the same in every form of a kernel.
-- `prefill.even_rows` puts the rows of the matrix operands in workgroup memory a multiple of 16 bytes apart, as Vulkan
-  asks (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). `prefill.expert_space` keeps the inner rows of the experts
-  out of each other's places in the cache. Both gave the same words when the kernels ran on a processor.
-- `prefill.small_experts` computes expert tiles of at most eight rows without the matrix instructions. It rounds in
-  another order; on the processor the divergence from the exact weights did not grow. Not together with `expert_space`.
-- `write.fast.draft_order = chains` and `write.fast.moe_up = first` order the stages of a pass so that there are fewer
-  steps. The sums are the same.
-- `prefill.expert_lean`, `prefill.dense_blocks` and `write.fast.attn_fetch`: kernels with fewer instructions, fewer trips
-  through workgroup memory and fewer waits. The same words when run on a processor. `expert_lean` needs a driver that
-  keeps subnormal FP16 numbers and is refused elsewhere.
 - `--vision` reads pictures. Its kernels give the values of the reference when they run on a processor; on a Vulkan driver
   the repaired kernels have not run yet, and on the device never. They are not in the kernel cache of the device profile.
+
+Switches in a device profile, all off ([docs/device-profile.md](docs/device-profile.md)). These keep every bit or every token:
+
+- Reading prompts, in `prefill`: `pdense_live`, `moe_beside`, `gdp_beside`, `expert_lean`, `expert_space`, `dense_blocks` and
+  `even_rows`. The last one puts the rows of the matrix operands in workgroup memory a multiple of 16 bytes apart, as Vulkan
+  asks (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). `expert_lean` needs a driver that keeps subnormal FP16
+  numbers and is refused elsewhere.
+- Writing, in `write.fast`: `head_scan`, `head_rank`, `attn_uniform`, `attn_fetch`, `eight_rows`, `mtp_context`, `draft_order`,
+  `moe_up`, `wave_load`, `gdp_waves` and `draft_group`, and at the top `join` and `final_stretch_us`. `head_rank` draws with
+  `top_k` and `top_p` from the screened output matrix, by the same proven bounds. `draft_group` makes the drafts of up to
+  four conversations in one step.
+
+These round differently, so single words of an answer can change:
+
+- `--copy-blocks` verifies long copies in blocks on the path that reads prompts.
+- `write.fast.mul_add` = `fma` rounds once per weight instead of twice, the same in every form of a kernel.
+- `prefill.small_experts` computes expert tiles of at most eight rows without the matrix instructions. Not together with
+  `expert_space`.
+- `prefill.half_gdp`, `half_streams` and `half_experts` keep what one kernel of the prompt path leaves for the next in FP16
+  instead of FP32. On the processor the divergence from the exact weights did not grow.
 
 ### Changed
 
 Without a switch:
 
 - The file of the screened output matrix is made while the server is idle, no longer before the first start. The first
-  start is not held up; the file counts from the next one on.
+  start is not held up; the file counts from the next one on. Its rotation comes from 40 built-in texts instead of 16,
+  conversations and tool calls among them. On texts it has not seen, a third fewer tokens are left after the first step;
+  the tokens drawn are the same. Counted, not measured.
 - The warm-up reads the long prompt as a whole once instead of three times. Every kernel still runs alone twice before it
   is used. The first bundles of prompt work are planned shorter.
 - While the weights load, threads have the driver translate the kernels, and the readers of the weight files start before
   the buffers are made. Expert weights are written once instead of three times on their way to the device.
+- The draft gate starts from the times of 0.2.0, not from older ones. It corrected them within the first drafts of a
+  server, so only those are chosen better.
 
 ### Fixed
 
+In 0.2.0 as well:
+
+- A request that offers no tools, or has `tool_choice: "none"`, never gets `tool_calls` any more. If the model writes a
+  call all the same, it is text in `content` and `finish_reason` is `stop`. Before, a client could take it for a call to
+  one of its tools. A call without arguments has `"{}"` instead of an empty string, which is not JSON. All versions from
+  0.1.0 on are affected.
+- In kernels that read prompts through the experts, a barrier was missing: the lanes of a subgroup could overwrite weights
+  in workgroup memory that others of the same subgroup had not read yet. No wrong result is known; on the processor the
+  outputs have the same bits with and without the barrier. Four kernels of 0.2.0 have the fault.
+- `prefill.sieve`, on by default with the profile since 0.2.0: Vulkan promises no accuracy for the matrix instruction
+  that picks what is scored exactly. The margin of 0.2.0 was enough for the rounding AMD documents for this device and for
+  all we measured on it, but not for every rounding Vulkan allows for ordinary sums. Now it is, and it costs two to four
+  more exact scores per token and layer. We know of no case in which 0.2.0 chose wrong positions.
+- The bounds of the screened output matrix no longer lean on the driver to keep subnormal numbers or to round to the
+  nearest. The driver 0.2.0 is made for, RADV of Mesa 26.3.2, does both, so 0.2.0 drew the right tokens with it.
 - A file of the screened output matrix that was made for another matrix no longer ends the start.
-- The check for missing barriers did not see loads and stores of the matrix instructions, and in the walk over all kernels
-  it saw nothing, because stand-ins take the place of the kernels there. It now knows what each listed module reads and
-  writes, and the walk checks every setting on any machine, without a GPU.
-- Kernels were missing in the list for some switches used together, which would have ended the start: `head_scan` with the
-  screened output matrix of the profile, `attn_uniform` or `even_rows` with growing memory, `moe_up` with `mul_add` or
-  `quad4`. A test now goes through the start of a server for every switch and every pair, for 1, 2, 4 and 8 users,
-  without a GPU.
-- `moe kernels` and the rehearsals failed on a machine with little free memory, although they allocate nothing. One place
-  now asks for the free memory, and without a device its answer is a fixed number. On macOS it took more than
-  40 GB of memory itself; over 28 settings the peak is now 3.9 GB.
 - `--prefill-rounding device-f16` without a device profile took devices whose subgroups cannot have 32 lanes, and read
   prompts wrong there without a word. They are refused now, before the weights are read. The profile was never affected:
   it checks the device. Nor is the default without a profile, which does not use the matrix instructions.
+- The check for missing barriers between kernels did not see loads and stores of the matrix instructions, and in the walk
+  over all kernels it saw nothing. It now knows what each listed module reads and writes, and the walk checks every setting
+  on any machine, without a GPU. A test also goes through the start of a server for every switch, every pair and the sets
+  that are meant to be on together, for 1, 2, 4 and 8 users.
+- `docs/server.md` named a route `/metrics` that does not exist. The rates are in `/v1/moe/stats`.
+
+Only in 0.2.1-rc.1:
+
+- `--copy-blocks`: the same request now really gives the same answer. Where a block of a copied passage began could
+  depend on how long earlier passes had taken, and blocks round differently from single rows.
+- Conversations on disk know whether long copies went through the prompt path, and which switches that round differently
+  read their prompts (`small_experts`), and go on only with the same settings.
+- Eleven more kernels had the missing barrier described above.
+
+## 0.2.1-rc.1
+
+A preview for people who want to measure, replaced by 0.2.2. What it brought is listed there.
 
 ## 0.2.0
 
