@@ -2,18 +2,47 @@
 
 ## 0.2.3
 
-Not released yet.
+What is new since 0.2.2. Which versions are released is on the
+[page of the releases](https://github.com/KR3EW/master-of-engines/releases).
+
+**Read this before you update from 0.2.2:**
+
+- **Nothing here has run on a device,** as in 0.2.2. The device profile and its kernels are those of 0.2.2, and every
+  switch stays off unless `moe tune` finds a gain and `--tuned` is given.
+- **Run `moe tune` again if you use `--tuned`.** Results of 0.2.2 are not used, and until then the server starts without them.
+  An unfinished measurement begins anew as well.
+- **Conversations of `--disk-dir` with `--disk-keep restarts` are read again from their text,** once each. The old files
+  stay until `--disk-bytes` needs their space.
+- **Everything else stays as it is.** The kernel cache of 0.2.2 fits, its 1494 modules are the same. The files of
+  `--head-screen` and `--accuracy`, those in `--pack-cache` and the checksums of the weights are used as before.
+- If you come from an earlier version, read the same list of 0.2.2 below too.
 
 ### Added
 
+- `moe doctor` says what is known about the version of Linux: 7.3 to 7.3.10 and the release candidates of 7.4 can hang
+  the GPU of the Radeon 8060S ([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)), 7.3.11 and 7.4 repair it. It
+  goes by the number alone, and a distribution can have the repair under an older one. It opens no device. `moe serve`
+  with the device profile writes the same warning to its log and starts all the same.
 - `moe tune --users 2`, `4` and `8` also measure `attn_fetch` and `attn_uniform`. Until now only one user did.
 - `moe tune --allow-rounding` also measures `mul_add` and `gdp_waves` at once, for one user and for several, without
-  `--quick`. What gains most stays: one of them, or both. Neither this nor the line above needs a kernel that 0.2.2 does
-  not have.
+  `--quick`. What gains most stays: one of them, or both.
 - `moe tune` measures first what promises most for the number of users. It says before loading the model which switches it has
   time for, and at the end which are still open.
 
-Nothing here has run on a device. Everything is off unless `moe tune` finds a gain and `--tuned` is given.
+### Changed
+
+- Saved conversations and the results of `moe tune` name the driver they were made with: name, version and build. With
+  another one they are not used, and files of earlier versions, which do not name the build, count as made with another one.
+  `--tuned` then says what has changed and that it has to be measured again.
+- Files in `--disk-dir` that another version or driver made stay until `--disk-bytes` needs their space, and then go
+  before all that can be used. Until now they counted like the others and could displace newer conversations.
+- If `moe tune` found wrong numbers from the kernels of `--accuracy close`, that stays locked after a change of the driver
+  until `moe tune` has checked them again.
+- The device profile has a list of checked versions of the driver in place of a single one, and an error that names
+  them ([docs/device-profile.md](docs/device-profile.md#versions-of-the-driver)). Mesa 26.3.2 is still the only one accepted.
+  26.3.3 is prepared: it makes the same machine code of all kernels, but has not run on the device.
+- `top_p` sorts the whole ranking where it needs most of the vocabulary, which took a fraction of a second per token. The
+  ranking is the same.
 
 ## 0.2.2
 
