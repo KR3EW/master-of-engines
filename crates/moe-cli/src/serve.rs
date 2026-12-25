@@ -70,13 +70,18 @@ impl DiskArgs {
     }
 }
 
-/// The weights that read prompts, for [`disk_origin`]: rows read with the original ones never go on
-/// with others.
-fn prompts_of(args: &model::BackendArgs) -> &'static str {
-    match args.prompt_weights {
-        model::PromptWeights::Packed => "",
-        model::PromptWeights::Original => "\nprompts: original weights",
+/// How prompts are read, for [`disk_origin`]: rows read with the original weights, or with kernels
+/// that round differently, never go on with others. The kernels that write are in the plan.
+pub(crate) fn prompts_of(args: &model::BackendArgs) -> String {
+    let mut out = String::new();
+    if args.prompt_weights == model::PromptWeights::Original {
+        out.push_str("\nprompts: original weights");
     }
+    for name in args.profile.iter().flat_map(|p| p.rounding_prompts()) {
+        out.push_str("\nprompts: ");
+        out.push_str(name);
+    }
+    out
 }
 
 /// The weights in use, for [`disk_origin`]: every bit of a packed matrix follows from its recipe
@@ -633,7 +638,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     if args.disk.disk_dir.is_some() {
         let mut origin = disk_origin(&args.model, loaded.memory_plan.as_ref())?;
         origin.push_str(backend.conversation_format());
-        origin.push_str(prompts_of(&backend));
+        origin.push_str(&prompts_of(&backend));
         // Rows computed with other weights are other rows.
         origin.push_str(&weights_of(&backend));
         origin.push_str(chains_of(&backend));

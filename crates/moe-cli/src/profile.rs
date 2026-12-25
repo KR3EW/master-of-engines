@@ -716,6 +716,19 @@ impl Profile {
         self.final_stretch_us
     }
 
+    /// The switches of the prompt path that are on and round differently: rows read with one of
+    /// them are other rows.
+    pub fn rounding_prompts(&self) -> Vec<&'static str> {
+        let p = &self.prefill;
+        let all = [
+            ("small_experts", p.small_experts),
+            ("half_gdp", p.half_gdp),
+            ("half_streams", p.half_streams),
+            ("half_experts", p.half_experts),
+        ];
+        all.iter().filter(|s| s.1).map(|s| s.0).collect()
+    }
+
     /// The draft policy of the profile, by its name.
     pub fn policy(&self) -> String {
         if self.one_or_two {

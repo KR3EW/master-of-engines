@@ -1881,6 +1881,24 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Conversations on disk go on only with prompts read by the same sums. The kernels that write
+    /// and the long chains are told apart elsewhere.
+    #[test]
+    fn saved_conversations_know_what_rounded_their_prompts() {
+        let line = backend_args(1, None).unwrap();
+        let of = |names: &[&str]| crate::serve::prompts_of(&with(&line, &line, names).unwrap());
+        assert_eq!(of(&[]), "");
+        let mut seen = BTreeSet::new();
+        for s in rules::SWITCHES {
+            if let Set::Prefill(_) = s.set {
+                assert_eq!(s.rounds, !of(&[s.name]).is_empty(), "{}", s.name);
+                assert!(!s.rounds || seen.insert(of(&[s.name])), "{}", s.name);
+            }
+        }
+        assert_eq!(seen.len(), 4);
+        assert!(seen.insert(of(&["half_gdp", "half_streams"])));
+    }
+
     #[test]
     fn the_settings_of_every_switch_can_be_made() {
         let line = backend_args(1, None).unwrap();
