@@ -13,7 +13,7 @@ here.
 - **On without asking are repairs, a more careful start and better texts for one file,** all under "Without a switch" and
   "Fixed". The tokens of an answer stay those of 0.2.0, except where a repair says otherwise.
 - **The kernel cache of 0.2.0 or 0.2.1-rc.1 does not fit.** Download the archive attached to this release together with the
-  program. It has 1446 modules.
+  program. It has 1494 modules.
 - **The file of `--head-screen` is made again,** once, while the server is idle. Until then that of 0.2.0 is converted at
   each start, which takes some seconds.
 - Conversations that 0.2.1-rc.1 kept with `--disk-dir` are read again from their text.
@@ -32,14 +32,17 @@ Finding out what helps:
 
 Closer to the original model, computed on the processor and not confirmed on a device ([docs/accuracy.md](docs/accuracy.md)):
 
-- `--accuracy plain|fast|close` with the device profile. `plain`, the default, keeps the answers of 0.2.0. `fast` has the
-  same bytes and kernels, but weights rounded for the inputs they get. `close` reads 800 MB more per pass and stays closer
-  still. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated 20
-  to 40 minutes; the start after that uses it. `close` is slower, by the bytes alone 12 % for one user.
+- `--accuracy plain|fast|close` with the device profile. `plain`, the default, keeps the answers of 0.2.0. `fast` rounds the
+  weights for the inputs they get and packs the two projections around the routed experts in 8 bits instead of 5. It reads
+  50 MB more per pass and takes 0.12 GB more memory; the divergence of the answers from the exact weights fell from 0.0151
+  to 0.0067. `close` reads 800 MB more per pass and stays closer still, at 0.0023; by the bytes alone it is 12 % slower for
+  one user. Both change the answers and need a file that `moe serve` makes itself while it is idle, once, in an estimated
+  20 to 40 minutes; the start after that uses it. `fast` had 5 bits there in 0.2.1-rc.1: a file of that version is
+  noticed, and a new one is made.
 - `--prompt-weights original` reads prompts with the published weights, rounded once to FP16, in place of the packed ones.
-  The divergence from the exact weights fell from 0.0082 to 0.0008 while reading and from 0.0090 to 0.0079 in the answers
-  after it. The kernels and the memory are the same, the start reads and converts more. It changes the answers. Not together
-  with `--grow-context`.
+  While reading, the divergence from the exact weights fell to 0.0008, from 0.0158 with `plain` and 0.0069 with `fast`; in
+  the answers after it by 15 % and 10 %. The kernels and the memory are the same, the start reads and converts more. It
+  changes the answers. Not together with `--grow-context`.
 
 Longer and more conversations:
 
@@ -135,6 +138,12 @@ Only in 0.2.1-rc.1:
 ## 0.2.1-rc.1
 
 A preview for people who want to measure, replaced by 0.2.2. What it brought is listed there.
+
+### Known problems
+
+- With `--copy-blocks` the same request can get different answers from one run to the next, because where a block begins
+  depends on measured times. Without the switch, the default, this does not happen. Leave it off if answers have to repeat;
+  the next version fixes it.
 
 ## 0.2.0
 

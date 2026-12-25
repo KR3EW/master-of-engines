@@ -140,8 +140,9 @@ pub struct BackendArgs {
     #[arg(long)]
     pub check_weights: bool,
     /// How close the answers are to the original model. `plain` (the default): rounded without
-    /// looking at inputs, the answers of 0.2.0. `fast`: the same bytes and kernels, weights rounded
-    /// for the inputs they get. `close`: closer still, for about an eighth more bytes per token.
+    /// looking at inputs, the answers of 0.2.0. `fast`: rounded for the inputs they get, with more
+    /// bits for the two matrices around the experts, 50 MB more per pass. `close`: closer still,
+    /// for about an eighth more bytes per token.
     /// Both change the answers (docs/accuracy.md) and need `--device-profile` and a file of 3 to
     /// 4 GB, made once on this machine: `moe serve` starts at once, makes it while it is idle and
     /// uses it from the next start on; other commands make it first. It stays in the directory of

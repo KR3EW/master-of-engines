@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use crate::cache::PackCache;
 use crate::error::Result;
 
-/// Bytes all caches of a directory may take together: room for those of `fast-v0` (2.8 GB) and
+/// Bytes all caches of a directory may take together: room for those of `fast-v1` (2.8 GB) and
 /// `close-v0` (3.6 GB), so that going back and forth packs nothing anew.
 pub const KEEP_BYTES: u64 = 8_000_000_000;
 

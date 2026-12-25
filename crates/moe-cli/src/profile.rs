@@ -96,6 +96,9 @@ pub const SEEING: &str = "vision-";
 
 /// Beginning of the names of the settings that [`settings`] lists for `--accuracy close`.
 pub const CLOSE: &str = "close";
+/// Names of the settings with the weights of `--accuracy fast` begin with this, and go on with the
+/// name of the setting they repeat.
+pub const FAST: &str = "accurate-";
 
 /// Everything the profile accepts, as name, profile text, context and chunk capacity: what the
 /// list of modules must cover (`moe kernels`). The preset with every context and chunk, and every
@@ -584,6 +587,25 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             }
         }
     }
+    // `--accuracy fast`: two small matrices have another format, whose kernels depend on the
+    // switches but not on the context, the chunk or the format of the memory. So every profile
+    // above once.
+    let mut seen = std::collections::BTreeSet::new();
+    let own = [CLOSE, SCREENED, SEEING];
+    let twins: Vec<_> = out
+        .iter()
+        .filter(|(name, ..)| !own.iter().any(|p| name.starts_with(p)))
+        .filter(|(_, text, ..)| seen.insert(text.clone()))
+        .map(|(name, text, ..)| {
+            (
+                format!("{FAST}{name}"),
+                text.clone(),
+                CONTEXTS[3],
+                CHUNKS[0],
+            )
+        })
+        .collect();
+    out.extend(twins);
     Ok(out)
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -956,6 +978,13 @@ const FP8_FORMS: [(&str, &str); 4] = [
     ("fp8-e8m0/c12288/m3072", "mirror"),
 ];
 
+/// The two projections around the routed experts in 8 bits, as `--accuracy fast` and `close` have
+/// them, by the kernels their forms in 5 bits have. The usual weights have no such matrix.
+const LATENT_FORMS: [(&str, [&str; 4]); 2] = [
+    ("i8-e4m4/c3072/m768", ["std", "wave2", "wave2", "wave2"]),
+    ("i8-e4m4/c768/m3072", ["mirror", "wave2", "wave4", "wave2"]),
+];
+
 impl BackendArgs {
     pub fn resolve_profile(&mut self) -> Result<(), String> {
         let named = self.head_screen.take();
@@ -993,6 +1022,13 @@ impl BackendArgs {
             for (form, one) in FP8_FORMS {
                 profile.write["dense_by_form"][form] =
                     serde_json::json!({"1": one, "2": "wave2", "4": "wave2", "8": "wave2"});
+            }
+        }
+        use crate::calibrate::Accuracy::{Close, Fast};
+        if matches!(self.accuracy, Some(Fast | Close)) {
+            for (form, [one, two, four, eight]) in LATENT_FORMS {
+                profile.write["dense_by_form"][form] =
+                    serde_json::json!({"1": one, "2": two, "4": four, "8": eight});
             }
         }
         if self.tier != "fast-v0"

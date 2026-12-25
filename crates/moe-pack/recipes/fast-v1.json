@@ -1,0 +1,85 @@
+{
+  "name": "fast-v1",
+  "description": "What `--accuracy fast` packs: fast-v0 with 8 bits for the two latent projections around the routed experts, about 2 % more bytes per token; the draft head as in fast-v0. Deviation from `exact`: see docs/accuracy.md.",
+  "scale_search": "mse",
+  "rules": [
+    {
+      "select": {
+        "name": "mtp_layers.*routed_expert_*_proj.weight"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "class": "routed-expert"
+      },
+      "format": "keep"
+    },
+    {
+      "select": {
+        "class": "embedding"
+      },
+      "format": "keep"
+    },
+    {
+      "select": {
+        "class": "gdp-input"
+      },
+      "format": "int4"
+    },
+    {
+      "select": {
+        "class": "dense-ffn"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "class": "shared-expert"
+      },
+      "format": "int5"
+    },
+    {
+      "select": {
+        "class": "latent-projection"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "gdp-output"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "attention"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "output-head"
+      },
+      "format": "int6"
+    },
+    {
+      "select": {
+        "class": "router"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "indexer"
+      },
+      "format": "int8"
+    },
+    {
+      "select": {
+        "class": "mtp-linear"
+      },
+      "format": "int8"
+    }
+  ]
+}

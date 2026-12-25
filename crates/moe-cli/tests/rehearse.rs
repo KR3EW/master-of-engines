@@ -71,10 +71,12 @@ fn fault(users: &str, with: &str, refused: &str, tekken: &str) -> Option<String>
             .iter()
             .any(|s| with.contains(s))
         && !with.contains("head_screen=off")
-        // These two take less memory; `half_experts` does not.
-        && !["half_gdp", "half_streams"]
-            .iter()
-            .any(|s| with.contains(s))
+        // These two take less memory, the second too little beside what takes more;
+        // `half_experts` takes as much as without.
+        && !with.contains("half_gdp")
+        && (!with.contains("half_streams")
+            || with.contains("accuracy=fast")
+            || with.contains("draft_group=together"))
     {
         // Documented in docs/several-users.md.
         contexts.pop();

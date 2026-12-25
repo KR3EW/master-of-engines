@@ -4,7 +4,7 @@
 //! What an engine rounds while packing is lost; which part of it hurts depends on what the
 //! matrices read. The texts below go through the exact model on the CPU, and every matrix is
 //! packed for the inputs it really gets (`moe_ref::calibrate`). The result is an ordinary pack
-//! cache: the same bytes per token, the same kernels, and later starts only read the file.
+//! cache, and later starts only read the file.
 //! The texts were written for this purpose (CC0) and are not part of the evaluation corpus:
 //! accuracy is never measured on a text that shaped the weights.
 //!
@@ -30,7 +30,8 @@ use crate::prepare::Screen;
 /// `--accuracy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Accuracy {
-    /// The bytes and the speed of the usual weights, rounded for the inputs they get.
+    /// About the bytes and the speed of the usual weights: rounded for the inputs they get, with
+    /// more bits for the two small matrices around the experts.
     Fast,
     /// More bits where rounding hurts most: about an eighth more bytes per token.
     Close,
@@ -84,7 +85,7 @@ fn wanted(args: &BackendArgs) -> Result<Option<Wanted>, String> {
             named: true,
         }));
     }
-    let fast = for_inputs(Recipe::fast_v0());
+    let fast = for_inputs(Recipe::builtin("fast-v1").ok_or("no recipe fast-v1")?);
     let Some((accuracy, named)) = chosen(args, DEFAULT) else {
         return Ok(None);
     };
@@ -258,6 +259,15 @@ fn open(
     Ok(Some(Arc::new(cache)))
 }
 
+/// Whether the directory has what 0.2.1-rc.1 made for `--accuracy fast`. It is not used: its
+/// weights are others. It goes when the files of all recipes become too large ([`moe_pack::tidy`]).
+fn earlier(checkpoint: &MistralCheckpoint, dir: &Path) -> bool {
+    let recipe = for_inputs(Recipe::fast_v0());
+    CacheKey::for_checkpoint(checkpoint, &recipe, FingerprintMode::Quick)
+        .and_then(|key| PackCache::find(dir, &recipe, &key))
+        .is_ok_and(|found| found.is_some())
+}
+
 /// Known before the work, not after it: whether the file can be written and has room.
 fn writable(checkpoint: &MistralCheckpoint, recipe: &Recipe, dir: &Path) -> Result<(), String> {
     let probe = dir.join(format!(".calibrate-{}", std::process::id()));
@@ -343,6 +353,10 @@ pub fn choose(
                 "message": "The weights are rounded for the inputs they get."}),
             );
             return Ok(None);
+        }
+        Ok(None) if name == "fast-v1" && earlier(&checkpoint, &dir) => {
+            "the file here is that of an earlier `--accuracy fast`, which had other weights"
+                .to_owned()
         }
         Ok(None) => "there is no file for this checkpoint, recipe and version yet".to_owned(),
         Err(e) => e,
@@ -720,10 +734,10 @@ mod tests {
         assert_eq!(name(&start), None);
         let mut run = args(base.path(), &["--accuracy", "fast"]);
         choose(&model, &mut run, false).unwrap();
-        assert_eq!(name(&run).as_deref(), Some("fast-v0"));
+        assert_eq!(name(&run).as_deref(), Some("fast-v1"));
         let mut start = args(base.path(), &["--accuracy", "close"]);
         let work = choose(&model, &mut start, true).unwrap().unwrap();
-        assert_eq!(name(&start).as_deref(), Some("fast-v0"));
+        assert_eq!(name(&start).as_deref(), Some("fast-v1"));
         work.run().unwrap();
         let mut start = args(base.path(), &["--accuracy", "close"]);
         assert!(choose(&model, &mut start, true).unwrap().is_none());
@@ -731,7 +745,7 @@ mod tests {
         // Both files stay, and `plain` looks at neither.
         let mut start = args(base.path(), &["--accuracy", "fast"]);
         assert!(choose(&model, &mut start, true).unwrap().is_none());
-        assert_eq!(name(&start).as_deref(), Some("fast-v0"));
+        assert_eq!(name(&start).as_deref(), Some("fast-v1"));
         let mut start = args(base.path(), &["--accuracy", "plain"]);
         assert!(choose(&model, &mut start, true).unwrap().is_none());
         assert_eq!(name(&start), None);
@@ -741,7 +755,26 @@ mod tests {
             &["--accuracy", "close", "--max-gpu-bytes", "1M"],
         );
         assert!(choose(&model, &mut start, true).unwrap().is_none());
-        assert_eq!(name(&start).as_deref(), Some("fast-v0"));
+        assert_eq!(name(&start).as_deref(), Some("fast-v1"));
+    }
+
+    /// The file of 0.2.1-rc.1 is known as such, not used, and a new one is made beside it.
+    #[test]
+    fn the_file_of_an_earlier_fast_is_made_anew() {
+        let Some(model) = tiny() else { return };
+        let base = moe_format::testing::TempDir::new("moe-earlier").unwrap();
+        let checkpoint = MistralCheckpoint::open(&model).unwrap();
+        assert!(!earlier(&checkpoint, base.path()));
+        let old = for_inputs(Recipe::fast_v0());
+        make(&model, &checkpoint, &old, base.path(), &Instant::now(), 100).unwrap();
+        assert!(earlier(&checkpoint, base.path()));
+        let mut start = args(base.path(), &["--accuracy", "fast"]);
+        let work = choose(&model, &mut start, true).unwrap().unwrap();
+        assert!(start.packed.is_none());
+        work.run().unwrap();
+        let mut start = args(base.path(), &["--accuracy", "fast"]);
+        assert!(choose(&model, &mut start, true).unwrap().is_none());
+        assert_eq!(start.packed.unwrap().recipe.name, "fast-v1");
     }
 
     #[test]
@@ -768,6 +801,8 @@ mod tests {
         };
         let close = Recipe::builtin("close-v0").unwrap();
         assert_eq!(head(close), head(Recipe::fast_v0()));
+        let fast = Recipe::builtin("fast-v1").unwrap();
+        assert_eq!(head(fast), head(Recipe::fast_v0()));
     }
 
     #[test]

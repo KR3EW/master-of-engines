@@ -198,7 +198,10 @@ const ROUNDING: [&str; 2] = ["copy_blocks", "mul_add"];
 /// with the options of a server that go with it.
 fn combinations() -> Vec<Vec<&'static str>> {
     let with = |more: &[&'static str]| [&EQUAL[..], more].concat();
+    // Two memory plans that do not fit where the pair in front does (docs/several-users.md).
+    let tight = |more| vec!["copy_blocks", "half_streams", more];
     let mut out = vec![with(&[]), with(&ROUNDING)];
+    out.extend(["accuracy=fast", "draft_group=together"].map(tight));
     let rounds = |name: &str| {
         let of = name.split('=').next().unwrap_or(name);
         crate::tune_rules::SWITCHES
@@ -430,9 +433,18 @@ mod tests {
             let keys: std::collections::BTreeSet<String> = set.iter().map(of).collect();
             assert_eq!(keys.len(), set.len(), "{set:?}");
         }
-        // Every second one has a switch that rounds differently, the others have none.
+        // Which of them round differently.
         let changes = |s: &Vec<&str>| s.contains(&"copy_blocks");
         let changes: Vec<bool> = combinations().iter().map(changes).collect();
-        assert_eq!(changes, [false, true, false, true, false, true]);
+        assert_eq!(changes, [false, true, true, true, false, true, false, true]);
+        // The weights of `--accuracy fast` meet every way to shape the products of a pass:
+        // loading ahead does nothing beside `mul_add`, so it takes a set without.
+        for (a, b) in [("wave_load", true), ("mul_add", false)] {
+            let meets = |s: &Vec<&str>| {
+                let has = |n: &str| s.contains(&n);
+                has("accuracy=fast") && has(a) && has("gdp_waves") && !(b && has("mul_add"))
+            };
+            assert!(combinations().iter().any(meets), "{a}");
+        }
     }
 }
