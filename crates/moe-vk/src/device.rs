@@ -365,6 +365,8 @@ pub struct Capabilities {
     pub driver_name: String,
     /// Driver info string (for example the Mesa version).
     pub driver_info: String,
+    /// Build of the driver ([`crate::drivers::Driver::build`]).
+    pub driver_build: String,
     /// `maxStorageBufferRange`.
     pub max_storage_buffer_range: u64,
     /// `maxMemoryAllocationSize`.
@@ -612,6 +614,16 @@ impl Capabilities {
             .filter(|c| c.required && !c.ok)
             .map(|c| format!("{}: {}", c.name, c.detail))
             .collect()
+    }
+
+    /// The driver. In a walk for another device ([`WalkDevice::Named`]) its name and version are
+    /// those of that device, the build is that of the driver in use.
+    pub fn driver(&self) -> crate::drivers::Driver {
+        crate::drivers::Driver {
+            name: self.driver_name.clone(),
+            info: self.driver_info.clone(),
+            build: self.driver_build.clone(),
+        }
     }
 
     /// Key for stored tuning results: device, driver and driver version.
@@ -1064,6 +1076,11 @@ fn query_caps(instance: &Instance, pd: vk::PhysicalDevice) -> Result<Capabilitie
         driver_version: props.driver_version,
         driver_name: cstr(&driver.driver_name),
         driver_info: cstr(&driver.driver_info),
+        driver_build: props
+            .pipeline_cache_uuid
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
         max_storage_buffer_range: u64::from(l.max_storage_buffer_range),
         max_memory_allocation_size: if maint3.max_memory_allocation_size == 0 {
             1 << 30
@@ -1161,6 +1178,44 @@ pub fn probe() -> Result<Vec<Capabilities>> {
     // SAFETY: nothing created from the instance is alive.
     unsafe { instance.destroy_instance(None) };
     out
+}
+
+/// What the device a backend would open reports, without opening it.
+pub fn in_use() -> Result<Capabilities> {
+    let index = DeviceConfig::default().device_index;
+    let entry = load_entry()?;
+    let instance = make_instance(&entry)?;
+    let out = choose(&instance, index).and_then(|pd| query_caps(&instance, pd));
+    // SAFETY: nothing created from the instance is alive.
+    unsafe { instance.destroy_instance(None) };
+    out
+}
+
+/// The device with this number, or the first that is not a processor.
+fn choose(instance: &Instance, index: Option<usize>) -> Result<vk::PhysicalDevice> {
+    // SAFETY: instance is valid.
+    let pds =
+        unsafe { instance.enumerate_physical_devices() }.map_err(vk_err("enumerate devices"))?;
+    if pds.is_empty() {
+        return Err(Error::NoDevice(
+            "the loader lists no physical device".into(),
+        ));
+    }
+    match index {
+        Some(i) => pds
+            .get(i)
+            .copied()
+            .ok_or_else(|| Error::NoDevice(format!("no device with index {i}"))),
+        None => Ok(pds
+            .iter()
+            .copied()
+            .find(|pd| {
+                // SAFETY: handle from the enumeration above.
+                unsafe { instance.get_physical_device_properties(*pd) }.device_type
+                    != vk::PhysicalDeviceType::CPU
+            })
+            .unwrap_or(pds[0])),
+    }
 }
 
 #[path = "device_sparse.rs"]
@@ -1557,28 +1612,7 @@ impl Gpu {
         bool,
         sparse::Sparse,
     )> {
-        // SAFETY: instance is valid.
-        let pds = unsafe { instance.enumerate_physical_devices() }
-            .map_err(vk_err("enumerate devices"))?;
-        if pds.is_empty() {
-            return Err(Error::NoDevice(
-                "the loader lists no physical device".into(),
-            ));
-        }
-        let pd = match cfg.device_index {
-            Some(i) => *pds
-                .get(i)
-                .ok_or_else(|| Error::NoDevice(format!("no device with index {i}")))?,
-            None => pds
-                .iter()
-                .copied()
-                .find(|pd| {
-                    // SAFETY: handle from the enumeration above.
-                    unsafe { instance.get_physical_device_properties(*pd) }.device_type
-                        != vk::PhysicalDeviceType::CPU
-                })
-                .unwrap_or(pds[0]),
-        };
+        let pd = choose(instance, cfg.device_index)?;
         let caps = walk_caps(query_caps(instance, pd)?, cfg.cache_walk.as_ref())?;
         let missing = caps.missing_required_for(cfg.min_buffer_bytes);
         if !missing.is_empty() {

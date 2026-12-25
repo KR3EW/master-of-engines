@@ -1002,12 +1002,13 @@ impl VkBackend {
             opts.prefill.half_gdp || opts.prefill.half_streams || opts.prefill.half_experts;
         opts.device.half_buffers |= halves;
         let mut gpu = Gpu::new(opts.device.clone())?;
-        if replay.is_some() {
+        if let Some(keys) = replay {
             let c = gpu.caps();
             let target = &crate::device::WALK_DEVICES[0];
+            let list = moe_pack::Digest::of(keys.as_bytes()).to_string();
+            crate::drivers::accept(&c.driver(), &list)
+                .map_err(|why| Error::Compile(format!("replay cache: {why}")))?;
             if c.device_name != target.device_name
-                || c.driver_name != target.driver_name
-                || c.driver_info != target.driver_info
                 || c.subgroup_size != target.subgroup_size
                 || c.max_shared_memory_size != target.shared_bytes
                 || !c.cooperative_matrix

@@ -43,6 +43,7 @@ pub mod counters;
 pub mod decode_order;
 pub mod dense;
 pub mod device;
+pub mod drivers;
 pub mod error;
 pub mod even_rows;
 pub mod expert;

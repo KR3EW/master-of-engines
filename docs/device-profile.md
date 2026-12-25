@@ -2,7 +2,8 @@
 
 The optional `radeon-8060s` profile selects both prompt processing and generation
 for Mistral 5 Nano on RADV (Mesa 26.3.2). It needs the kernel cache of exactly this
-version of `moe`; see [The kernel cache](#the-kernel-cache) for where it comes from.
+version of `moe`; see [The kernel cache](#the-kernel-cache) for where it comes from, and
+[Versions of the driver](#versions-of-the-driver) for why no other version of Mesa is accepted.
 From a writable directory:
 
 ```sh
@@ -259,6 +260,23 @@ change these settings; the output bits are the same with each:
   `radeon-8060s.rows3.json`. Take all entries of that file or none.
 - `"draft": 2` proposes two draft rows; `"one_or_two": true` with it chooses between one
   and two in every pass, from the confidence of the draft head and the measured times.
+
+## Versions of the driver
+
+What a kernel computes and how long it takes depends on what the driver makes of it. The profile
+therefore starts only on versions it was checked with, to the letter; there is no "or later".
+
+| Driver | State |
+|---|---|
+| RADV of Mesa 26.3.2 | accepted: measured on the device |
+| RADV of Mesa 26.3.3 | **not accepted yet.** It gives all 1494 kernels of 0.2.2 the same machine code as 26.3.2, but its run on the device is missing |
+| every other | refused |
+
+The list is in [`drivers.rs`](../crates/moe-vk/src/drivers.rs). A version with the same machine code
+needs less proof, not none: barriers and submissions are the driver's own work. It is accepted for
+the list of kernels that was compared, after a short run on the device with the same tokens, and only
+without `RADV_DEBUG`, `RADV_PERFTEST` and `RADV_EXPERIMENTAL`. RADV with LLVM as its compiler reports
+another version and is refused.
 
 ## The kernel cache
 
