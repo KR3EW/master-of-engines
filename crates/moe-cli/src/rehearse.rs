@@ -61,6 +61,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("even_rows", Prefill("even_rows")),
     ("half_gdp", Prefill("half_gdp")),
     ("half_streams", Prefill("half_streams")),
+    ("half_experts", Prefill("half_experts")),
     ("eight_rows=quad4", Write("eight_rows", "quad4")),
     ("eight_rows=quad8", Write("eight_rows", "quad8")),
     ("gdp_waves", Write("gdp_waves", "w32")),

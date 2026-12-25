@@ -691,7 +691,7 @@ fn halves(enabled: bool, keeps: bool) -> Result<()> {
         return Ok(());
     }
     Err(Error::Missing(
-        "`half_gdp` and `half_streams` need 16-bit values in buffers and a driver that keeps subnormal FP16 numbers (storageBuffer16BitAccess, shaderDenormPreserveFloat16)"
+        "`half_gdp`, `half_streams` and `half_experts` need 16-bit values in buffers and a driver that keeps subnormal FP16 numbers (storageBuffer16BitAccess, shaderDenormPreserveFloat16)"
             .into(),
     ))
 }

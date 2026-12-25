@@ -186,6 +186,11 @@ numbers, and the start is refused without. The outputs of the few dense layers s
 too: they are the only ones that come near the largest FP16 number. On the processor, over 7,496 positions of 24
 texts, the divergence from the exact weights did not grow. No speed is measured.
 
+`prefill.half_experts`, off by default, does the same for the outputs of the routed experts, one row for
+every expert a token chose, until they are weighted and added in FP32. It needs `h128v` and what the two
+above need. On the same texts the divergence did not grow either, and the largest of these outputs was 259.
+No speed is measured.
+
 `prefill.expert_space` leaves 384 spare values between the packed inner rows of the experts, which
 otherwise lie 8 KiB apart and compete for the same places of the cache. It needs `h128v`, takes no
 more memory and keeps every output bit. It is off by default and does not go together with
@@ -435,6 +440,13 @@ without it. Rows whose list becomes too long use the full matrix.
   1: these need every logit.
 
 ## Accuracy
+
+`--prompt-weights original` reads prompts with the published weights instead of the packed ones;
+answers are still written with the packed ones. Speed and memory stay, answers change; what it gives is in
+[accuracy.md](accuracy.md#prompts-read-with-the-original-weights). The start converts 6.9 GB of the published files,
+which takes a few seconds of computing. With `--pack-cache` they have to be read for it as well: about 11 seconds more
+from hard disks at 0.65 GB/s, less from an SSD. It goes with `--accuracy`, not with `--grow-context`.
+Conversations saved with `--disk-dir` are kept apart: those of another choice are not continued.
 
 `--accuracy` chooses how close the answers are to the original model. It goes with the profile and
 is the only switch for it: weights, kernels and memory plan follow. Without it nothing changes: the

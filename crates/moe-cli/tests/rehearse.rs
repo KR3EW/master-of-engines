@@ -71,8 +71,10 @@ fn fault(users: &str, with: &str, refused: &str, tekken: &str) -> Option<String>
             .iter()
             .any(|s| with.contains(s))
         && !with.contains("head_screen=off")
-        // Halves between the kernels of the prompt path take less memory.
-        && !with.contains("half_")
+        // These two take less memory; `half_experts` does not.
+        && !["half_gdp", "half_streams"]
+            .iter()
+            .any(|s| with.contains(s))
     {
         // Documented in docs/several-users.md.
         contexts.pop();

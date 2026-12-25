@@ -49,9 +49,9 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
     /// Also measure and switch on what is faster but rounds differently: `copy_blocks`,
-    /// `mul_add`, `small_experts`, `half_gdp` and `half_streams`. Answers may then have other
-    /// words than without --tuned, where two words are nearly equally likely; the same request
-    /// still gives the same answer.
+    /// `mul_add`, `small_experts`, `half_gdp`, `half_streams` and `half_experts`. Answers may
+    /// then have other words than without --tuned, where two words are nearly equally likely;
+    /// the same request still gives the same answer.
     #[arg(long)]
     allow_rounding: bool,
     /// Forget what earlier calls measured for this number of users.
@@ -1703,7 +1703,13 @@ mod tests {
             for quick in [false, true] {
                 let more: &[&str] = match (users, quick) {
                     (1, true) => &["copy_blocks", "mul_add"],
-                    (1, false) => &["copy_blocks", "mul_add", "half_gdp", "half_streams"],
+                    (1, false) => &[
+                        "copy_blocks",
+                        "mul_add",
+                        "half_gdp",
+                        "half_streams",
+                        "half_experts",
+                    ],
                     _ => &["mul_add_users"],
                 };
                 let (without, with) = (names(users, quick), of(users, quick, true));

@@ -65,6 +65,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("pgdp8", "GDP eight: Nano only"),
     ("half_gdp", "halves between kernels need the packed"),
     ("half_streams", "halves between kernels need the packed"),
+    ("half_experts", "halves between kernels need the packed"),
 ];
 
 /// Switches that are taken here and change neither a kernel nor the number of starts: they are
@@ -159,6 +160,7 @@ fn switches() -> Vec<(&'static str, Set)> {
         even_rows: _,
         half_gdp: _,
         half_streams: _,
+        half_experts: _,
     } = PrefillOptions::default();
     fn union(o: &mut PrefillOptions, text: &str) {
         o.attn_union = Some(UnionOptions::parse(text).unwrap());
@@ -252,6 +254,7 @@ fn switches() -> Vec<(&'static str, Set)> {
         ("even_rows", |o| o.even_rows = true),
         ("half_gdp", |o| o.half_gdp = true),
         ("half_streams", |o| o.half_streams = true),
+        ("half_experts", |o| o.half_experts = true),
     ]
 }
 

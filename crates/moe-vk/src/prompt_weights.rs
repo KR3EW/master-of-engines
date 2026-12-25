@@ -58,131 +58,139 @@ impl Table {
     }
 }
 
-/// The tables of a tensor and, with block scales, the table of every block.
-struct Tables {
+/// Makes the copies one after the other. Keeps the tables, since the same few scales occur in all
+/// matrices, and the memory of the last copy.
+#[derive(Default)]
+pub struct Converter {
+    known: BTreeMap<Option<u32>, usize>,
     tables: Vec<Table>,
-    of_block: Vec<u16>,
+    out: Vec<u16>,
 }
+
+/// Most tables: more scales than a real checkpoint has by far.
+const MOST_TABLES: usize = 1024;
 
 /// Values per block scale.
 const BLOCK: usize = 32;
 
-impl Tables {
-    fn new(view: &WeightView<'_>) -> Result<Tables> {
-        let refuse = |why: &str| Error::Range(format!("`{}`: {why}", view.name()));
-        let scales = match (view.format(), view.scales()) {
-            (Stored::Bf16, None) => {
-                return Ok(Tables {
-                    tables: vec![Table::new(None)?],
-                    of_block: Vec::new(),
-                });
+impl Converter {
+    /// The table for a block scale, by its place.
+    fn table(&mut self, scale: Option<f32>) -> Result<u16> {
+        let key = scale.map(f32::to_bits);
+        if let Some(at) = self.known.get(&key) {
+            return Ok(*at as u16);
+        }
+        let at = self.tables.len();
+        if at == MOST_TABLES {
+            return Err(Error::Range("too many different block scales".into()));
+        }
+        self.tables.push(Table::new(scale)?);
+        self.known.insert(key, at);
+        Ok(at as u16)
+    }
+
+    /// The table of every block of a tensor; one for all without block scales.
+    fn blocks(&mut self, view: &WeightView<'_>) -> Result<Vec<u16>> {
+        match (view.format(), view.scales()) {
+            (Stored::Bf16, None) => Ok(vec![self.table(None)?]),
+            (Stored::Bf16Fp8Grid { block: BLOCK }, Some(scales)) => {
+                let scales = scales.decode_f32();
+                scales.into_iter().map(|s| self.table(Some(s))).collect()
             }
-            (Stored::Bf16Fp8Grid { block: BLOCK }, Some(scales)) => scales.decode_f32(),
-            _ => return Err(refuse("no BF16 weights with scales for 32 values or none")),
-        };
-        let mut known = BTreeMap::new();
-        let mut tables = Vec::new();
-        let mut of_block = Vec::with_capacity(scales.len());
-        for scale in scales {
-            let at = match known.get(&scale.to_bits()) {
-                Some(at) => *at,
-                None => {
-                    let at = u16::try_from(tables.len())
-                        .ok()
-                        .filter(|at| *at < 1024)
-                        .ok_or_else(|| refuse("too many different block scales"))?;
-                    tables.push(Table::new(Some(scale))?);
-                    known.insert(scale.to_bits(), at);
-                    at
-                }
+            _ => Err(Error::Range(format!(
+                "`{}`: no BF16 weights with scales for 32 values or none",
+                view.name()
+            ))),
+        }
+    }
+
+    /// The copy of matrices of the checkpoint stacked on top of each other, on `threads` threads.
+    pub fn copy(
+        &mut self,
+        parts: &[&WeightView<'_>],
+        order: Order,
+        threads: usize,
+    ) -> Result<&[u16]> {
+        let bad = || Error::Range("a copy for prompts needs matrices of one width".into());
+        let mut rows = 0;
+        let mut cols = None;
+        let mut list = Vec::new();
+        for view in parts {
+            let [r, c] = view.shape() else {
+                return Err(bad());
             };
-            of_block.push(at);
+            if cols.is_some_and(|k| k != *c) || view.raw().len() != r * c * 2 {
+                return Err(bad());
+            }
+            cols = Some(*c);
+            list.push((rows, *r, view.raw(), self.blocks(view)?));
+            rows += r;
         }
-        Ok(Tables { tables, of_block })
-    }
-
-    /// The table of the block of value `at`.
-    fn of(&self, at: usize) -> &[u16] {
-        let table = self.of_block.get(at / BLOCK).copied().unwrap_or(0);
-        &self.tables[usize::from(table)].0
-    }
-}
-
-/// The copy of matrices of the checkpoint stacked on top of each other, on `threads` threads.
-pub fn copy(parts: &[&WeightView<'_>], order: Order, threads: usize) -> Result<Vec<u16>> {
-    let bad = || Error::Range("a copy for prompts needs matrices of one width".into());
-    let mut rows = 0;
-    let mut cols = None;
-    let mut list = Vec::new();
-    for view in parts {
-        let [r, c] = view.shape() else {
+        let cols = cols.filter(|c| c.is_multiple_of(64)).ok_or_else(bad)?;
+        if order == Order::Blocks && !rows.is_multiple_of(16) {
             return Err(bad());
+        }
+        // Every value is written below; what the last copy left does not matter.
+        self.out.resize(rows * cols, 0);
+        let (out, tables) = (&mut self.out, &self.tables);
+        // What lies together: a strip, or the blocks of 16 rows.
+        let piece = match order {
+            Order::Strips => rows * 64,
+            Order::Blocks => 16 * cols,
         };
-        if cols.is_some_and(|k| k != *c) || view.raw().len() != r * c * 2 {
-            return Err(bad());
-        }
-        cols = Some(*c);
-        list.push((rows, *r, view.raw(), Tables::new(view)?));
-        rows += r;
-    }
-    let cols = cols.filter(|c| c.is_multiple_of(64)).ok_or_else(bad)?;
-    if order == Order::Blocks && !rows.is_multiple_of(16) {
-        return Err(bad());
-    }
-    let mut out = vec![0u16; rows * cols];
-    // What lies together: a strip, or the blocks of 16 rows.
-    let piece = match order {
-        Order::Strips => rows * 64,
-        Order::Blocks => 16 * cols,
-    };
-    let per = (rows * cols / piece).div_ceil(threads.max(1)).max(1);
-    let list = &list;
-    std::thread::scope(|scope| {
-        for (t, chunk) in out.chunks_mut(per * piece).enumerate() {
-            scope.spawn(move || {
-                for (i, out) in chunk.chunks_exact_mut(piece).enumerate() {
-                    let i = t * per + i;
-                    // Rows and columns of the piece.
-                    let (r0, rn, c0, cn) = match order {
-                        Order::Strips => (0, rows, i * 64, 64),
-                        Order::Blocks => (i * 16, 16, 0, cols),
-                    };
-                    for (first, n, raw, tables) in list {
-                        for r in r0.max(*first)..(r0 + rn).min(first + n) {
-                            let from = (r - first) * cols + c0;
-                            let row = &raw[from * 2..(from + cn) * 2];
-                            for (b, stored) in row.as_chunks::<{ BLOCK * 2 }>().0.iter().enumerate()
-                            {
-                                let table = tables.of(from + b * BLOCK);
-                                let value =
-                                    |s: &[u8; 2]| table[usize::from(u16::from_le_bytes(*s))];
-                                let stored = stored.as_chunks::<2>().0;
-                                match order {
-                                    Order::Strips => {
-                                        let at = r * 64 + b * BLOCK;
-                                        let to = &mut out[at..at + BLOCK];
-                                        to.iter_mut().zip(stored).for_each(|(o, s)| *o = value(s));
-                                    }
-                                    Order::Blocks => {
-                                        for (k, stored) in
-                                            stored.as_chunks::<16>().0.iter().enumerate()
-                                        {
-                                            let at = (b * 2 + k) * 256 + (r - r0) * 16;
-                                            let to = &mut out[at..at + 16];
+        let per = (rows * cols / piece).div_ceil(threads.max(1)).max(1);
+        let list = &list;
+        std::thread::scope(|scope| {
+            for (t, chunk) in out.chunks_mut(per * piece).enumerate() {
+                scope.spawn(move || {
+                    for (i, out) in chunk.chunks_exact_mut(piece).enumerate() {
+                        let i = t * per + i;
+                        // Rows and columns of the piece.
+                        let (r0, rn, c0, cn) = match order {
+                            Order::Strips => (0, rows, i * 64, 64),
+                            Order::Blocks => (i * 16, 16, 0, cols),
+                        };
+                        for (first, n, raw, blocks) in list {
+                            for r in r0.max(*first)..(r0 + rn).min(first + n) {
+                                let from = (r - first) * cols + c0;
+                                let row = &raw[from * 2..(from + cn) * 2];
+                                for (b, stored) in
+                                    row.as_chunks::<{ BLOCK * 2 }>().0.iter().enumerate()
+                                {
+                                    let of = blocks.get(from / BLOCK + b).unwrap_or(&blocks[0]);
+                                    let table = &tables[usize::from(*of)].0;
+                                    let value =
+                                        |s: &[u8; 2]| table[usize::from(u16::from_le_bytes(*s))];
+                                    let stored = stored.as_chunks::<2>().0;
+                                    match order {
+                                        Order::Strips => {
+                                            let at = r * 64 + b * BLOCK;
+                                            let to = &mut out[at..at + BLOCK];
                                             to.iter_mut()
                                                 .zip(stored)
                                                 .for_each(|(o, s)| *o = value(s));
+                                        }
+                                        Order::Blocks => {
+                                            for (k, stored) in
+                                                stored.as_chunks::<16>().0.iter().enumerate()
+                                            {
+                                                let at = (b * 2 + k) * 256 + (r - r0) * 16;
+                                                let to = &mut out[at..at + 16];
+                                                to.iter_mut()
+                                                    .zip(stored)
+                                                    .for_each(|(o, s)| *o = value(s));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            });
-        }
-    });
-    Ok(out)
+                });
+            }
+        });
+        Ok(&self.out)
+    }
 }
 
 /// A copy with where it comes from: name, matrices of the checkpoint, order, values, and the seconds

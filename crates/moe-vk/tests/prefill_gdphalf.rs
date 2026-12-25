@@ -1,10 +1,11 @@
-//! The kernels that keep FP16 between them (`prefill.half_gdp`, `prefill.half_streams`) against
+//! The kernels that keep FP16 between them (`prefill.half_gdp`, `half_streams`, `half_experts`) against
 //! those that keep FP32: from the same halves the same words, rounded once where they are stored.
 
 mod common;
 
 use common::random_vec;
 use moe_vk::device::{BufferId, Cmd, Gpu, GridSrc};
+use moe_vk::kernelgen::{ExpertShape, KernelKey};
 use moe_vk::kernels::Kernels;
 use moe_vk::prefill::f16::direct_x;
 use moe_vk::prefill::gdpconv::ConvStages;
@@ -384,4 +385,62 @@ fn streams_of_halves_give_the_words_of_whole_ones() {
     }
     let whole: Vec<f32> = out[0].iter().map(|w| f32::from_bits(*w)).collect();
     assert_eq!(differ(&bits(&unpack(&out[1])), &bits(&round(&whole))), 0);
+}
+
+#[test]
+fn expert_outputs_of_halves_add_up_to_the_same_sums() {
+    let name = "expert_outputs_of_halves_add_up_to_the_same_sums";
+    let Some((mut gpu, mut kernels)) = common::gpu_with_halves(name) else {
+        return;
+    };
+    const LATENT: usize = 768;
+    let (pairs, rows) = (70usize, 7usize);
+    let shape = ExpertShape {
+        latent: LATENT as u32,
+        hidden: 4096,
+        top_k: 10,
+    };
+    let key = KernelKey::ExpertMix {
+        shape,
+        local_size: 64,
+        strict: true,
+    };
+    let outputs = values(pairs * LATENT, 6.0, 71);
+    let shares = random_vec(rows * 10, 1.0, 72);
+    // Per row: how many experts, a free word, then the output and the share of each.
+    let mut table = Vec::new();
+    for r in 0..rows {
+        table.extend([if r == 0 { 4 } else { 10 }, 0]);
+        for k in 0..10 {
+            table.extend([
+                ((r * 31 + k * 17) % pairs) as u32,
+                shares[r * 10 + k].to_bits(),
+            ]);
+        }
+    }
+    let buffer = |gpu: &mut Gpu, words: usize| gpu.create_buffer(words as u64 * 4).unwrap();
+    let (ctl, mix) = (buffer(&mut gpu, 16), buffer(&mut gpu, table.len()));
+    let z = buffer(&mut gpu, pairs * LATENT);
+    let y = buffer(&mut gpu, rows * LATENT);
+    gpu.write_u32(ctl, 0, &[1, 1, 1, 0, 1, rows as u32, 0, 0])
+        .unwrap();
+    gpu.write_u32(mix, 0, &table).unwrap();
+    let mut out = Vec::new();
+    for halves in [false, true] {
+        let mut code = (key.id(), key.glsl().unwrap());
+        let mut words = bits(&unpack(&pack(&outputs)));
+        if halves {
+            code = half::expert_mix(code).unwrap();
+            words = pack(&outputs);
+        }
+        gpu.write_u32(z, 0, &words).unwrap();
+        gpu.write_u32(y, 0, &vec![0x7fc0_1234; rows * LATENT])
+            .unwrap();
+        let grid = [LATENT.div_ceil(64) as u32, rows as u32, 1];
+        let buffers = [ctl, mix, z, y, y, y];
+        run(&mut gpu, &mut kernels, code, buffers, [0; 16], grid);
+        out.push(gpu.read_u32(y, 0, rows * LATENT).unwrap());
+    }
+    assert!(out[0].iter().all(|w| *w != 0x7fc0_1234));
+    assert_eq!(differ(&out[0], &out[1]), 0);
 }

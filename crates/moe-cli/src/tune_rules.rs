@@ -246,6 +246,15 @@ pub const SWITCHES: &[Switch] = &[
             &[Percent(READ_LONG, 1.0)],
         )
     },
+    Switch {
+        rounds: true,
+        ..switch(
+            "half_experts",
+            Prompts,
+            Prefill("half_experts"),
+            &[Percent(READ_LONG, 1.0)],
+        )
+    },
     switch(
         "attn_uniform",
         Writing,
@@ -357,6 +366,10 @@ pub const ASKED_FOR: &[(&str, &str)] = &[
     (
         "half_streams",
         "the residual streams are rounded to 16 bits between two kernels that read prompts",
+    ),
+    (
+        "half_experts",
+        "the outputs of the experts are rounded to 16 bits between two kernels that read prompts",
     ),
 ];
 
@@ -836,7 +849,7 @@ mod tests {
             .filter(|s| s.rounds)
             .map(|s| s.name)
             .collect();
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 7);
         for name in list {
             assert_eq!(asked_for(name, false), name == "small_experts");
             assert!(asked_for(name, true));

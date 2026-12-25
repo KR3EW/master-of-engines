@@ -278,6 +278,29 @@ eight questions: the loss of that engine, and ours at the same positions.
 - When reading, `fast` (0.0082) is ahead of Crucible (0.0138), outside the range.
 - Eight questions are few. The texts of the others were written on the device, our values are computed.
 
+## Prompts read with the original weights
+
+***Computed on the CPU, not yet confirmed on the device. Off by default (`--prompt-weights original`).***
+
+The prompt path multiplies with FP16 copies of the dense weights. They can be made from the published weights instead of
+the packed ones: the same bytes on the device, the same kernels. The packed weights here are those of `--accuracy fast`.
+
+| | `packed` | `original` |
+|---|---:|---:|
+| Reading, KL divergence, 574 positions, weights as FP16 like on the device | 0.0082 (0.0065 to 0.0102) | 0.0008 (0.0007 to 0.0010) |
+| Writing after such a prompt, KL divergence, 7,680 positions | 0.0090 (0.0075 to 0.0106) | 0.0079 (0.0065 to 0.0093) |
+| Writing, loss per token | 0.0076 (0.0055 to 0.0098) | 0.0052 (0.0039 to 0.0067) |
+
+- **What a user sees is the writing row.** No answer comes straight from the prompt path: the last token of a prompt and
+  every written token go through the packed weights. The conversation they continue is closer to the original.
+- **Writing, paired:** the divergence falls by 0.0012 (0.0008 to 0.0015), the loss by 0.0023 (0.0010 to 0.0038).
+  Measured over 128 tokens after prompts of 28 to 62 tokens. In this run the original weights were not rounded
+  to FP16, as they are on the device; in reading that rounding costs 0.0003.
+- **Short prompts gain nothing.** A conversation with fewer than 32 tokens before the last one is read by the write path.
+  Every later message of it is read by the prompt path, with all that came before.
+- **Not read through the copies:** the routed experts, which are never packed and have their published values on both
+  paths; norms, convolutions and the embedding, as published; the output matrix and the draft block, packed.
+
 ## The corpus
 
 `eval/corpus/` holds 48 texts written for this project and dedicated to the public domain
