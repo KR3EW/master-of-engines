@@ -13,8 +13,14 @@
 //!
 //! The bound, per head with query `q` and key `k` and their rounded values `q'`, `k'`:
 //! `|q.k - q'.k'| <= |q| |k - k'| + |q - q'| |k'|` (Cauchy-Schwarz), plus the rounding of
-//! both sums. A rounded value below the normal range counts as lost, so the bound also holds
-//! where a device flushes it.
+//! both sums ([`SUMS`]). A rounded value below the normal range counts as lost, so the bound also
+//! holds where a device flushes it.
+//!
+//! Vulkan promises nothing about the matrix instruction: its order and its internal precision are
+//! left to the driver. The maker of the device documents it: products and sums in binary32,
+//! rounded to the nearest (RDNA3.5 instruction set architecture, 7.9 and `V_DOT2_F32_F16`).
+//! The bound takes the worst case of binary32: any order of the 128 products, and every single
+//! step rounded to either neighbour.
 
 use super::attn::{PfAttnKernel, PfAttnKey};
 use crate::error::{Error, Result};
@@ -29,7 +35,14 @@ pub const BLOCK: u32 = 16;
 /// Positions per row that may be scored again; more take the exact path.
 pub const BAND: u32 = 1024;
 /// Rounding of both sums of 128 products, relative to the product of the norms.
-pub const SUMS: f32 = 1.2e-5;
+///
+/// With `u = 2^-23`, the distance to the farther neighbour: the coarse sum has 128 products and
+/// at most 128 additions in one chain, 129 `u` in any order; the exact one 33 in a lane and two
+/// between them; weights and heads take 5 on either side, the ends of the band 2. That is 176 `u`,
+/// `2.1e-5`.
+pub const SUMS: f32 = 2.2e-5;
+/// Added to the norms: more than what a square below the range of binary32 can take from them.
+const TINY: f32 = 1e-17;
 /// Rounds the norms and the bound itself up.
 const UP: f32 = 1.0001;
 const UP_EPS: f32 = 1.001;
@@ -181,7 +194,7 @@ void main() {
             e = max(e, ne[r * 64u]);
         }
         // The norm of the rounded key: at most the norm plus the error.
-        float en = sqrt(e) * UP;
+        float en = sqrt(e) * UP + TINY;
         KH.h[NORMS + UNIT * 2u] = floatBitsToUint(sqrt(n) * UP + en);
         KH.h[NORMS + UNIT * 2u + 1u] = floatBitsToUint(en);
     }
@@ -194,7 +207,7 @@ pub fn pack_source(k: &PfAttnKey) -> Result<(String, String)> {
     let id = format!("pf16/index-pack/l{}", k.context);
     let mut o = header(64, true, &id);
     defs(&mut o, k, k.context);
-    o.push_str(&format!("#define UP {UP:?}\n"));
+    o.push_str(&format!("#define UP {UP:?}\n#define TINY {TINY:?}\n"));
     o.push_str(HALF);
     o.push_str(UNIT);
     o.push_str(PACK);
@@ -374,8 +387,8 @@ float bound(uint row, uint cnt) {
     barrier();
     float eps = 0.0;
     for (uint h = 0u; h < IH; h++) {
-        float nq = sqrt(n[h]) * UP;
-        float eq = sqrt(e[h]) * UP;
+        float nq = sqrt(n[h]) * UP + TINY;
+        float eq = sqrt(e[h]) * UP + TINY;
         float w = abs(uintBitsToFloat(AWU.u[pc.p[7] + row * 8u + h]));
         eps += w * (nq * k.y + eq * k.x + SUMS * nq * k.x);
     }
@@ -499,7 +512,7 @@ pub fn select_source(k: &PfAttnKey, stats: Option<u32>, long: u32) -> Result<(St
     change(
         "shared uint hist[256];\n",
         &format!(
-            "#define BAND {BAND}u\n#define LARGEST {largest}u\n#define SCAP {scap}u\n#define UP {UP:?}\n#define UP_EPS {UP_EPS:?}\n#define SUMS {SUMS:?}\n#define STAT {stat}\n{HALF}{BAND_SHARED}shared uint hist[256];\n"
+            "#define BAND {BAND}u\n#define LARGEST {largest}u\n#define SCAP {scap}u\n#define UP {UP:?}\n#define UP_EPS {UP_EPS:?}\n#define SUMS {SUMS:?}\n#define TINY {TINY:?}\n#define STAT {stat}\n{HALF}{BAND_SHARED}shared uint hist[256];\n"
         ),
     )?;
     change("\nvoid main() {\n", &format!("{EXACT}\nvoid main() {{\n"))?;
@@ -583,8 +596,8 @@ void main() {
         if (lane == 0u) {
             vec2 s = vec2(0.0);
             for (uint i = 0u; i < LS; i++) s += part[i];
-            float nq = sqrt(s.x) * UP;
-            float eq = sqrt(s.y) * UP;
+            float nq = sqrt(s.x) * UP + TINY;
+            float eq = sqrt(s.y) * UP + TINY;
             eps += abs(AW.a[pc.p[7] + row * 8u + h]) * (nq * ke + eq * kn + SUMS * nq * kn);
         }
         barrier();
@@ -613,7 +626,7 @@ pub fn lower_source(k: &PfAttnKey, again: bool) -> Result<(String, String)> {
         def(&mut o, "AGAIN", super::index_pick::GROUP);
     }
     o.push_str(&format!(
-        "#define UP {UP:?}\n#define UP_EPS {UP_EPS:?}\n#define SUMS {SUMS:?}\n"
+        "#define UP {UP:?}\n#define UP_EPS {UP_EPS:?}\n#define SUMS {SUMS:?}\n#define TINY {TINY:?}\n"
     ));
     o.push_str(HALF);
     o.push_str(UNIT);
@@ -687,7 +700,7 @@ pub fn mask_source(k: &PfAttnKey, again: bool) -> Result<(String, String)> {
 
 /// The same steps on the host, for tests and for judging captured keys and queries.
 pub mod twin {
-    use super::{BAND, BLOCK, SUMS, UP, UP_EPS};
+    use super::{BAND, BLOCK, SUMS, TINY, UP, UP_EPS};
     use crate::prefill::f16::attn::{f2h, h2f};
     use moe_twin::attn::{score_ref, select_reference};
 
@@ -701,7 +714,7 @@ pub mod twin {
     }
 
     fn norm(v: impl Iterator<Item = f32>) -> f32 {
-        v.map(|x| x * x).sum::<f32>().sqrt() * UP
+        v.map(|x| x * x).sum::<f32>().sqrt() * UP + TINY
     }
 
     /// What a device may use for a value: the nearest, small ones kept or lost.
@@ -871,6 +884,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The next number towards minus or plus infinity: the worst a driver may do for a step.
+    fn worst(exact: f64, up: bool) -> f32 {
+        let near = exact as f32;
+        match (f64::from(near).total_cmp(&exact), up) {
+            (std::cmp::Ordering::Less, true) => near.next_up(),
+            (std::cmp::Ordering::Greater, false) => near.next_down(),
+            _ => near,
+        }
+    }
+
+    /// A scalar product with every step rounded the same way, one term after the other or in
+    /// pairs.
+    fn dot_worst(q: &[f32], k: &[f32], up: bool, pairs: bool) -> f32 {
+        let add = |a: f32, b: f32| worst(f64::from(a) + f64::from(b), up);
+        let product = |(x, y): (&f32, &f32)| worst(f64::from(*x) * f64::from(*y), up);
+        let mut terms: Vec<f32> = q.iter().zip(k).map(product).collect();
+        if !pairs {
+            return terms.into_iter().fold(0.0, add);
+        }
+        while terms.len() > 1 {
+            terms = terms.chunks(2).map(|c| add(c[0], c[1])).collect();
+        }
+        terms[0]
+    }
+
+    #[test]
+    fn the_bound_covers_the_worst_rounding_in_any_order() {
+        let mut most = 0f64;
+        for seed in 0..60u64 {
+            // All terms of one sign, large ones first: rounding errors that all add up.
+            let mut q = crate::synth::random_vec(512, 2.0, 10 + seed);
+            let mut keys = crate::synth::random_vec(16 * 128, 1.0, 900 + seed);
+            if seed % 2 == 0 {
+                q.iter_mut().chain(&mut keys).for_each(|v| *v = v.abs());
+            }
+            if seed % 3 == 0 {
+                q.chunks_mut(128).chain(keys.chunks_mut(128)).for_each(|c| {
+                    c.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
+                });
+            }
+            let w = [1.0, 0.5, 2.0, 0.25];
+            let eps = f64::from(twin::bound(&q, &w, &keys));
+            for k in keys.chunks(128) {
+                let round = |v: &[f32]| -> Vec<f32> {
+                    v.iter().map(|x| twin::coarse_value(*x, true)).collect()
+                };
+                for (up, pairs) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let score = |q: &[f32], k: &[f32], up: bool| -> f64 {
+                        let heads = q.chunks(128).zip(w).map(|(q, w)| {
+                            let d = dot_worst(q, k, up, pairs).max(0.0);
+                            worst(f64::from(w) * f64::from(d), up)
+                        });
+                        f64::from(heads.fold(0.0, |a, b| worst(f64::from(a) + f64::from(b), up)))
+                    };
+                    // The other path with the errors the other way.
+                    let far = (score(&round(&q), &round(k), up) - score(&q, k, !up)).abs();
+                    assert!(far <= eps, "{seed} {up} {pairs}: {far} above {eps}");
+                    most = most.max(far / eps);
+                }
+            }
+        }
+        println!("worst rounding uses {most:.3} of the bound");
+        assert!(most > 0.05);
     }
 
     #[test]
