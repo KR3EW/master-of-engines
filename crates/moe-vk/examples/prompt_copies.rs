@@ -3,6 +3,9 @@
 //! `prompt_copies MODEL check` compares every value of every copy with the rounded value of the
 //! checkpoint, in both orders. `prompt_copies MODEL time THREADS [ROUNDS]` measures the conversion.
 
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use moe_format::WeightView;
 use moe_pack::{PackFormat, Recipe, ScaleSearch, effective_weights};
 use moe_vk::model::{DeviceModel, LoadOptions};
@@ -46,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             DeviceModel::each_prompt_copy(
                 dir.as_ref(),
                 &options(true, threads),
+                false,
                 &mut |_, v, _, c, t| {
                     n += c.len();
                     s += t;
@@ -53,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scaled.0 += c.len();
                         scaled.1 += t;
                     }
+                    Ok(())
                 },
             )?;
             println!(
@@ -71,7 +76,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DeviceModel::each_prompt_copy(
             dir.as_ref(),
             &options(blocks, 4),
-            &mut |name, views, order, copy, _| {
+            false,
+            &mut |(_, name), views, order, copy, _| {
                 let cols = views[0].shape()[1];
                 let rows = copy.len() / cols;
                 let mut first = 0;
@@ -79,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let v: &WeightView<'_> = v;
                     let want = match effective_weights(v, PackFormat::Keep, ScaleSearch::Max) {
                         Ok(w) => w,
-                        Err(e) => return fault = Some(e.to_string()),
+                        Err(e) => return Err(moe_vk::Error::Check(e.to_string())),
                     };
                     for (i, w) in want.iter().enumerate() {
                         let at = order.place(rows, cols, first + i / cols, i % cols);
@@ -95,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if first != rows || (order == Order::Blocks && !blocks) {
                     fault = Some(format!("{name}: {first} of {rows} rows"));
                 }
+                Ok(())
             },
         )?;
         if let Some(e) = fault {
@@ -105,6 +112,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         if wrong > 0 {
             return Err("a copy differs from the rounded weights".into());
+        }
+    }
+    // Changing `prefill.dense_blocks` writes some copies again; with the others as they were these
+    // have to be the copies of a start with it.
+    let sums = |blocks, reordered| -> Result<BTreeMap<usize, u64>, moe_vk::Error> {
+        let mut out = BTreeMap::new();
+        DeviceModel::each_prompt_copy(
+            dir.as_ref(),
+            &options(blocks, 4),
+            reordered,
+            &mut |(at, _), _, _, copy, _| {
+                let mut h = DefaultHasher::new();
+                copy.hash(&mut h);
+                out.insert(at, h.finish());
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    };
+    let (strips, blocks) = (sums(false, false)?, sums(true, false)?);
+    for (from, to, blocks) in [(&strips, &blocks, true), (&blocks, &strips, false)] {
+        let again = sums(blocks, true)?;
+        let mut now = from.clone();
+        now.extend(&again);
+        let other = from.iter().filter(|(k, v)| to[k] != **v).count();
+        println!(
+            "to blocks {blocks}: {} written again, {other} differ before, equal to a start: {}",
+            again.len(),
+            now == *to
+        );
+        if now != *to || other == 0 {
+            return Err("a change of the order leaves other copies than a start".into());
         }
     }
     Ok(())

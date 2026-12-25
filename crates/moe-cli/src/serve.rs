@@ -70,17 +70,21 @@ impl DiskArgs {
     }
 }
 
+/// The weights that read prompts, for [`disk_origin`]: rows read with the original ones never go on
+/// with others.
+fn prompts_of(args: &model::BackendArgs) -> &'static str {
+    match args.prompt_weights {
+        model::PromptWeights::Packed => "",
+        model::PromptWeights::Original => "\nprompts: original weights",
+    }
+}
+
 /// The weights in use, for [`disk_origin`]: every bit of a packed matrix follows from its recipe
 /// and the weight files.
 fn weights_of(args: &model::BackendArgs) -> String {
-    let written = match &args.packed {
+    match &args.packed {
         Some(p) => format!("\n{}", p.recipe.hash()),
         None => format!("\n{}", args.tier),
-    };
-    // Rows of a prompt read with the original weights never go on with others.
-    match args.prompt_weights {
-        model::PromptWeights::Packed => written,
-        model::PromptWeights::Original => format!("{written}\nprompts: original weights"),
     }
 }
 
@@ -613,6 +617,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     if args.disk.disk_dir.is_some() {
         let mut origin = disk_origin(&args.model, loaded.memory_plan.as_ref())?;
         origin.push_str(backend.conversation_format());
+        origin.push_str(prompts_of(&backend));
         // Rows computed with other weights are other rows.
         origin.push_str(&weights_of(&backend));
         engine_config.disk = args.disk.options(origin)?;
@@ -723,6 +728,27 @@ pub fn run(args: &Args) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// Saved conversations hold rows of the weights their prompts were read with, whatever else
+    /// they depend on.
+    #[test]
+    fn original_weights_for_prompts_are_another_origin() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: model::BackendArgs,
+        }
+        let of = |line: &[&str]| {
+            let args = Line::try_parse_from(line).unwrap().backend;
+            (prompts_of(&args), weights_of(&args))
+        };
+        let (usual, original) = (of(&["moe"]), of(&["moe", "--prompt-weights", "original"]));
+        // Conversations saved before the option existed stay valid.
+        assert_eq!(usual.0, "");
+        assert_ne!(original.0, "");
+        assert_eq!(usual.1, original.1);
+    }
+
     /// Saved conversations hold rows of the weights they were computed with.
     #[test]
     fn other_weights_are_another_origin() {
@@ -746,14 +772,9 @@ mod tests {
             });
             seen.push(weights_of(&args));
         }
-        // The same three with the original weights for prompts.
-        args.prompt_weights = model::PromptWeights::Original;
-        seen.push(weights_of(&args));
-        args.packed = None;
-        seen.push(weights_of(&args));
         seen.sort();
         seen.dedup();
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 3);
     }
     use clap::Parser;
 

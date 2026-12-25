@@ -2023,10 +2023,12 @@ impl DeviceModel {
 
     /// The copies for prompts that a load with `opts` makes, one after the other, without a device:
     /// name, matrices of the checkpoint, order, values, and the seconds the conversion took on
-    /// [`LoadOptions::threads`] threads. For checks and measurements.
+    /// [`LoadOptions::threads`] threads. `reordered`: only those whose order depends on
+    /// `prefill.dense_blocks`.
     pub fn each_prompt_copy(
         dir: &Path,
         opts: &LoadOptions,
+        reordered: bool,
         take: &mut prompt_weights::Take<'_>,
     ) -> Result<()> {
         let bad = |e: &dyn std::fmt::Display| Error::Range(format!("checkpoint: {e}"));
@@ -2038,7 +2040,12 @@ impl DeviceModel {
             2 << 20,
         )?;
         let lay = layout(&checkpoint, &desc, &weights, opts, plan)?;
-        let (matrices, tiled) = resident::matrices(&lay.blocks, opts.prompt_copies == Some(true));
+        let (mut matrices, tiled) =
+            resident::matrices(&lay.blocks, opts.prompt_copies == Some(true));
+        if reordered {
+            let (_, other) = resident::matrices(&lay.blocks, true);
+            matrices.retain(|m| other.contains(&m.placement));
+        }
         let mut converter = prompt_weights::Converter::default();
         for m in &matrices {
             let order = if tiled.contains(&m.placement) {
@@ -2068,7 +2075,7 @@ impl DeviceModel {
             let copy = converter.copy(&views, order, opts.threads.max(1))?;
             let seconds = start.elapsed().as_secs_f64();
             let name = &lay.planner.plan.placement(m.placement)?.name;
-            take(name, &views, order, copy, seconds);
+            take((m.placement, name), &views, order, copy, seconds)?;
         }
         Ok(())
     }

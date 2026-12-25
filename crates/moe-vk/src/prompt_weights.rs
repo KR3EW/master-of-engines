@@ -193,9 +193,10 @@ impl Converter {
     }
 }
 
-/// A copy with where it comes from: name, matrices of the checkpoint, order, values, and the seconds
-/// of the conversion.
-pub type Take<'t> = dyn FnMut(&str, &[&WeightView<'_>], Order, &[u16], f64) + 't;
+/// A copy with where it comes from: placement and name of the matrix, its parts in the checkpoint,
+/// order, values, and the seconds of the conversion.
+pub type Take<'t> =
+    dyn FnMut((usize, &str), &[&WeightView<'_>], Order, &[u16], f64) -> Result<()> + 't;
 
 /// The bytes of a copy as they lie in a buffer.
 pub fn bytes(copy: &[u16]) -> std::borrow::Cow<'_, [u8]> {

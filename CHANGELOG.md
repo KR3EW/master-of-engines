@@ -13,7 +13,10 @@
 - `--prompt-weights original` reads prompts with the published weights, rounded once to FP16, in place of the packed ones.
   Same speed and memory by construction, the start reads and converts more. On the processor the divergence of the answers
   from the exact weights fell from 0.0090 to 0.0079 ([docs/accuracy.md](docs/accuracy.md)). Off by default; it changes the
-  answers. Not together with `--grow-context`.
+  answers. Not together with `--grow-context`. `moe tune` takes the option too.
+- `--copy-blocks`: the same request now really gives the same answer. Where a block of a copied passage began could
+  depend on how long earlier passes had taken, and blocks round differently from single rows, so an answer could change from
+  one run to the next.
 - The kernel cache of 0.2.1-rc.1 does not fit; the list has 1396 modules.
 
 ## 0.2.1-rc.1

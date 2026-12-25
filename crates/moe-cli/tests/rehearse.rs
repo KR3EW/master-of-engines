@@ -151,11 +151,24 @@ fn switching_gives_the_kernels_of_a_fresh_start() {
         None if pairs => vec!["1", "2", "4", "8"],
         None => vec!["2"],
     };
-    for users in users {
-        let done = moe(&["--tune", "--users", users, "--tekken", tekken]);
+    // With original weights for prompts too: every switch, `dense_blocks` among them.
+    let mut calls: Vec<(&str, &str)> = users.iter().map(|u| (*u, "packed")).collect();
+    if users.contains(&"1") {
+        calls.push(("1", "original"));
+    }
+    for (users, weights) in calls {
+        let done = moe(&[
+            "--tune",
+            "--users",
+            users,
+            "--prompt-weights",
+            weights,
+            "--tekken",
+            tekken,
+        ]);
         let log = String::from_utf8_lossy(&done.stderr);
         let end: Vec<&str> = log.lines().rev().take(4).collect();
-        assert!(done.status.success(), "{users} users: {end:#?}");
+        assert!(done.status.success(), "{users} users, {weights}: {end:#?}");
         let said: Value = serde_json::from_slice(&done.stdout).unwrap();
         assert!(said["sets"].as_array().unwrap().len() >= 3, "{said}");
         println!("{said}");

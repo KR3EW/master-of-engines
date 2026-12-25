@@ -291,11 +291,13 @@ the packed ones: the same bytes on the device, the same kernels. The packed weig
 | Writing after such a prompt, KL divergence, 7,680 positions | 0.0090 (0.0075 to 0.0106) | 0.0079 (0.0065 to 0.0093) |
 | Writing, loss per token | 0.0076 (0.0055 to 0.0098) | 0.0052 (0.0039 to 0.0067) |
 
-- **What a user sees is the writing row.** No answer comes straight from the prompt path: the last token of a prompt and
+- **What a user sees is the writing row.** Without `--copy-blocks` no answer comes straight from the prompt path: the last token of a prompt and
   every written token go through the packed weights. The conversation they continue is closer to the original.
 - **Writing, paired:** the divergence falls by 0.0012 (0.0008 to 0.0015), the loss by 0.0023 (0.0010 to 0.0038).
   Measured over 128 tokens after prompts of 28 to 62 tokens. In this run the original weights were not rounded
   to FP16, as they are on the device; in reading that rounding costs 0.0003.
+- **With `--copy-blocks`** long copied passages of an answer are checked on the prompt path, so with the original weights
+  too. The same request still gives the same answer. Not measured together.
 - **Short prompts gain nothing.** A conversation with fewer than 32 tokens before the last one is read by the write path.
   Every later message of it is read by the prompt path, with all that came before.
 - **Not read through the copies:** the routed experts, which are never packed and have their published values on both
