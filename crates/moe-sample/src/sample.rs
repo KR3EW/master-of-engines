@@ -247,6 +247,9 @@ pub(crate) fn top_n(eff: &[f32], n: usize) -> Vec<Ranked> {
 }
 
 fn top_n_chunks(eff: &[f32], chunk_max: &[f32], n: usize) -> Vec<Ranked> {
+    if n >= eff.len() {
+        return whole_ranking(eff);
+    }
     let mut heap: BinaryHeap<Ranked> = BinaryHeap::with_capacity(n.min(eff.len()) + 1);
     let mut kth = f32::NEG_INFINITY;
     for (c, (chunk, &chunk_max)) in eff.chunks(CHUNK).zip(chunk_max).enumerate() {
@@ -272,6 +275,19 @@ fn top_n_chunks(eff: &[f32], chunk_max: &[f32], n: usize) -> Vec<Ranked> {
         }
     }
     heap.into_sorted_vec()
+}
+
+/// The ranking of all valid tokens of a dense row. top_p needs it when the distribution is so flat
+/// that the nucleus takes in most tokens. The order is total, so sorting gives what a heap would,
+/// in a fraction of the time.
+fn whole_ranking(eff: &[f32]) -> Vec<Ranked> {
+    let valid = eff.iter().zip(0..).filter(|(l, _)| **l > f32::NEG_INFINITY);
+    // Adding 0.0: as in `top_n_chunks`.
+    let mut all: Vec<Ranked> = valid
+        .map(|(&l, token)| Ranked { e: l + 0.0, token })
+        .collect();
+    all.sort_unstable();
+    all
 }
 
 /// The kept set after all filters (steps 5 to 7).
@@ -357,7 +373,8 @@ pub(crate) fn survivors(row: &Row<'_>, plan: &Plan) -> Survivors {
         if let Some(kept) = filter_ranked(&ranked, complete, Some(total), plan) {
             return Survivors::Ranked(kept);
         }
-        n = n.saturating_mul(16);
+        // One more try, then all of them: a heap of tens of thousands costs more than sorting.
+        n = if n == 256 { 4096 } else { eff.len() };
     }
 }
 
@@ -557,6 +574,34 @@ mod tests {
                 .token,
             1
         );
+    }
+
+    /// Sorted at once or kept in a heap: the same ranking, bit by bit, for flat rows, equal and
+    /// opposite zeros, banned tokens and NaN.
+    #[test]
+    fn the_whole_ranking_is_that_of_the_heap() {
+        let tokens = 3 * CHUNK + 5;
+        let flat = vec![0.0f32; tokens];
+        let few = |i: usize| ((i * 7919) % 23) as f32 - 11.0;
+        let mixed: Vec<f32> = (0..tokens)
+            .map(|i| match i % 9 {
+                0 => f32::NEG_INFINITY,
+                1 => -0.0,
+                2 => 0.0,
+                3 => f32::NAN,
+                _ => few(i),
+            })
+            .collect();
+        for row in [&flat, &mixed] {
+            let bits = |r: &Ranked| (r.e.to_bits(), r.token);
+            let whole: Vec<_> = top_n(row, tokens).iter().map(bits).collect();
+            let valid = row.iter().filter(|l| **l > f32::NEG_INFINITY).count();
+            assert_eq!(whole.len(), valid);
+            for n in [1, 256, valid.min(tokens - 1)] {
+                let heap: Vec<_> = top_n(row, n).iter().map(bits).collect();
+                assert_eq!(heap, whole[..n]);
+            }
+        }
     }
 
     #[test]
