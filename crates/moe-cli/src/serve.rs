@@ -30,7 +30,8 @@ struct DiskArgs {
     /// in the directory, so whoever can read your files can read the conversations.
     #[arg(long, value_name = "KEEP", default_value = "run", value_parser = ["run", "restarts"], requires = "disk_dir")]
     disk_keep: String,
-    /// Most bytes on disk (suffix K, M, G, T); what was used longest ago goes first.
+    /// Most bytes on disk (suffix K, M, G, T). Files of another version or driver go first, then
+    /// what was used longest ago.
     #[arg(long, value_name = "BYTES", value_parser = model::parse_bytes, default_value = "100G", requires = "disk_dir")]
     disk_bytes: u64,
     /// Most bytes written per day (UTC), to spare the disk; above it nothing more is written

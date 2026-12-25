@@ -144,7 +144,7 @@ fn files_outlive_the_process_only_if_asked_to() {
             assert_eq!(take(&mut s, &long).unwrap().unwrap(), 200);
         }
     }
-    // Other kernels or another model: not used, and gone.
+    // Other kernels or another model: not used.
     let other = ShelfConfig {
         origin: "other".into(),
         ..config(&dir.0, Keep::Restarts)
@@ -317,6 +317,69 @@ fn the_limits_hold_and_the_oldest_goes_first() {
     // A restart does not begin a new day.
     let s = Shelf::open(limits).unwrap();
     assert_eq!(s.written_today(), written);
+}
+
+/// After a change of the driver, say. What cannot be used makes room first, whatever its age, but
+/// not before room is needed: somebody may go back.
+#[test]
+fn records_of_another_origin_stay_until_room_is_needed_and_go_first() {
+    let dir = Dir::new("origin");
+    let (ours, theirs) = (text(1, 100), text(2, 100));
+    let of = |origin: &str, max_bytes: u64| ShelfConfig {
+        origin: origin.into(),
+        max_bytes,
+        ..config(&dir.0, Keep::Restarts)
+    };
+    let plenty = 1 << 30;
+    let mut s = Shelf::open(of("old driver", plenty)).unwrap();
+    put(&mut s, &ours).unwrap();
+    let one = s.bytes();
+    drop(s);
+    // Those of the other origin are younger.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut s = Shelf::open(of("new driver", plenty)).unwrap();
+    assert!(s.best(&ours, 100).is_none());
+    put(&mut s, &theirs).unwrap();
+    // The same text again, under its own name.
+    assert_eq!(put(&mut s, &ours).unwrap(), 6);
+    drop(s);
+    // Back again: nothing was lost.
+    let mut s = Shelf::open(of("old driver", plenty)).unwrap();
+    assert_eq!(s.bytes(), 3 * one);
+    assert_eq!(take(&mut s, &ours).unwrap().unwrap(), 100);
+    assert!(s.best(&theirs, 100).is_none());
+    drop(s);
+    // Room for two: a new one takes the place of theirs, not of the oldest, which is ours.
+    let mut s = Shelf::open(of("old driver", 2 * one)).unwrap();
+    assert_eq!(s.bytes(), 2 * one, "one of theirs went at the start");
+    let new = text(3, 100);
+    put(&mut s, &new).unwrap();
+    for tokens in [&ours, &new] {
+        assert_eq!(take(&mut s, tokens).unwrap().unwrap(), 100);
+    }
+    // None of theirs is left; now the oldest goes.
+    put(&mut s, &text(4, 100)).unwrap();
+    assert!(s.best(&ours, 100).is_none());
+    assert_eq!(take(&mut s, &new).unwrap().unwrap(), 100);
+}
+
+/// What the documentation says about getting rid of the files.
+#[test]
+fn an_emptied_directory_is_a_new_one() {
+    let dir = Dir::new("emptied");
+    let long = text(1, 100);
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    put(&mut s, &long).unwrap();
+    drop(s);
+    let key = fs::read(dir.0.join("shelf.key")).unwrap();
+    for file in fs::read_dir(&dir.0).unwrap() {
+        fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert!(s.is_empty() && s.bytes() == 0 && s.best(&long, 100).is_none());
+    assert_ne!(fs::read(dir.0.join("shelf.key")).unwrap(), key);
+    put(&mut s, &long).unwrap();
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
 }
 
 #[test]

@@ -12,8 +12,11 @@
 //! * **The key** lives in memory only ([`Keep::Run`]: the files are useless after the process
 //!   ends, and the next start removes them) or in a file only its owner can read
 //!   ([`Keep::Restarts`]).
-//! * **Limits**: bytes on disk (the state used longest ago goes first, with the pages nobody
-//!   else needs) and bytes written per day. At the daily limit nothing more is written.
+//! * **Records of another origin** (another model, version or driver) are not used. They stay, for
+//!   whoever goes back to it, until their space is needed: then they go before all others.
+//! * **Limits**: bytes on disk (after those of another origin the state used longest ago goes
+//!   first, with the pages nobody else needs) and bytes written per day. At the daily limit
+//!   nothing more is written.
 //!
 //! This module knows files. When to write and what to read is up to the worker.
 
@@ -30,6 +33,8 @@ use sha2::{Digest, Sha256};
 const MAGIC: &[u8; 8] = b"moeshlf1";
 const NONCE: usize = 12;
 const TAG: usize = 16;
+/// Bytes behind the words of a state that say its origin ([`Shelf::mark`]).
+const MARK: usize = 32;
 /// Plain bytes in front of the sealed part: magic, nonce.
 const HEAD: usize = MAGIC.len() + NONCE;
 const KEY_FILE: &str = "shelf.key";
@@ -59,7 +64,7 @@ pub struct ShelfConfig {
     /// Tokens of a page.
     pub page: usize,
     /// What the rows depend on besides the tokens: model, number formats, kernels. Files made
-    /// under another one are not used.
+    /// under another one are not used, and are the first to go when space is needed.
     pub origin: String,
 }
 
@@ -115,6 +120,8 @@ struct Entry {
     point: Point,
     bytes: u64,
     last_used: u64,
+    /// Made under another origin, or before states said theirs.
+    foreign: bool,
 }
 
 /// The index of a directory of records. All calls block on the disk; see [`crate::shelf`].
@@ -196,8 +203,9 @@ fn make_dir(dir: &Path) -> io::Result<()> {
 }
 
 impl Shelf {
-    /// Opens the directory. Records of another key or origin and what an interrupted write
-    /// left are removed; other files are not touched.
+    /// Opens the directory. Records of another key and what an interrupted write left are
+    /// removed. Those of another origin stay until their space is needed. Other files are not
+    /// touched.
     pub fn open(config: ShelfConfig) -> Result<Shelf> {
         if config.page == 0 {
             return Err(ShelfError::Setup("pages without tokens".into()));
@@ -328,7 +336,7 @@ impl Shelf {
         points.sort_unstable();
         for (_, name, bytes) in points {
             self.bytes += bytes;
-            // Of another key, another model, or damaged: `get` removes it.
+            // Of another key, or damaged: `get` removes it.
             let Ok(body) = self.get('s', &name, bytes) else {
                 continue;
             };
@@ -336,6 +344,7 @@ impl Shelf {
                 self.remove('s', &name, bytes);
                 continue;
             };
+            let foreign = !body.ends_with(&self.mark());
             self.clock += 1;
             self.points.insert(
                 name,
@@ -343,6 +352,7 @@ impl Shelf {
                     point,
                     bytes,
                     last_used: self.clock,
+                    foreign,
                 },
             );
         }
@@ -379,6 +389,19 @@ impl Shelf {
     /// Whether nothing is there.
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
+    }
+
+    /// What a state ends with: which origin it was made under, to be told with the key only. The
+    /// names depend on the origin too, but on the tokens as well, and those are not in the files.
+    /// Earlier versions wrote no mark; to them this one is a part of the words, so they keep the
+    /// file.
+    fn mark(&self) -> [u8; MARK] {
+        let mut h = Sha256::new();
+        h.update(self.names);
+        h.update(b"origin");
+        h.update((self.config.page as u64).to_le_bytes());
+        h.update(self.config.origin.as_bytes());
+        h.finalize().into()
     }
 
     fn chain(&self, before: Option<&Name>, tokens: &[u32]) -> Name {
@@ -451,6 +474,7 @@ impl Shelf {
     pub fn has_point(&self, name: &Name) -> bool {
         self.points
             .get(name)
+            .filter(|e| !e.foreign)
             .is_some_and(|e| e.point.pages.iter().all(|p| self.pages.contains_key(p)))
     }
 
@@ -493,20 +517,30 @@ impl Shelf {
     /// `false`: it was there.
     pub fn put_point(&mut self, point: &Point, words: &[u32]) -> Result<bool> {
         self.clock += 1;
-        if let Some(e) = self.points.get_mut(&point.name) {
-            e.last_used = self.clock;
-            return Ok(false);
+        match self.points.get_mut(&point.name) {
+            Some(e) if !e.foreign => {
+                e.last_used = self.clock;
+                return Ok(false);
+            }
+            // The same name without the mark.
+            Some(e) => {
+                let bytes = e.bytes;
+                self.remove('s', &point.name, bytes);
+            }
+            None => {}
         }
         if !point.pages.iter().all(|p| self.pages.contains_key(p)) {
             return Err(ShelfError::Setup("a page of the state is missing".into()));
         }
-        let mut body = Vec::with_capacity(16 + point.pages.len() * 32 + words.len() * 4 + TAG);
+        let mut body =
+            Vec::with_capacity(16 + point.pages.len() * 32 + words.len() * 4 + MARK + TAG);
         body.extend((point.len as u64).to_le_bytes());
         body.extend((point.pages.len() as u64).to_le_bytes());
         for p in &point.pages {
             body.extend(p);
         }
         body.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        body.extend(self.mark());
         self.hold(point);
         let written = self.put('s', &point.name, body);
         self.release(&point.name);
@@ -517,6 +551,7 @@ impl Shelf {
                 point: point.clone(),
                 bytes,
                 last_used: self.clock,
+                foreign: false,
             },
         );
         Ok(true)
@@ -536,7 +571,8 @@ impl Shelf {
         let bytes = e.bytes;
         let body = self.get('s', name, bytes)?;
         let (_, rest) = split_state(*name, &body).ok_or(ShelfError::Damaged)?;
-        words(rest).ok_or(ShelfError::Damaged)
+        let rest = rest.strip_suffix(&self.mark());
+        rest.and_then(words).ok_or(ShelfError::Damaged)
     }
 
     fn put(&mut self, kind: char, name: &Name, mut body: Vec<u8>) -> Result<u64> {
@@ -651,8 +687,8 @@ impl Shelf {
         }
     }
 
-    /// Removes pages without a state, then the states used longest ago, until at most `bytes`
-    /// are left. What is held stays.
+    /// Removes pages without a state, then the states of another origin, then the others, each
+    /// from the one used longest ago, until at most `bytes` are left. What is held stays.
     fn shrink_to(&mut self, bytes: u64) {
         if self.bytes > bytes {
             self.drop_loose_pages();
@@ -662,7 +698,7 @@ impl Shelf {
                 .points
                 .iter()
                 .filter(|(n, _)| self.held.iter().all(|h| h.name != **n))
-                .min_by_key(|(_, e)| e.last_used)
+                .min_by_key(|(_, e)| (!e.foreign, e.last_used))
                 .map(|(n, e)| (*n, e.bytes));
             let Some((name, size)) = oldest else {
                 return;
@@ -693,4 +729,52 @@ fn words(body: &[u8]) -> Option<Vec<u32>> {
     let (words, rest) = body.as_chunks::<4>();
     rest.is_empty()
         .then(|| words.iter().map(|w| u32::from_le_bytes(*w)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// States of 0.2.2 have no mark. They are of another origin at best: kept, not used, and
+    /// replaced where a new one has the same name.
+    #[test]
+    fn a_state_without_a_mark_is_foreign() {
+        let dir = std::env::temp_dir().join(format!("moe-shelf-mark-{}", std::process::id()));
+        let open = || {
+            Shelf::open(ShelfConfig {
+                dir: dir.clone(),
+                keep: Keep::Restarts,
+                max_bytes: 1 << 20,
+                max_bytes_per_day: 1 << 20,
+                page: 2,
+                origin: "here".into(),
+            })
+            .unwrap()
+        };
+        let tokens = [1, 2, 3];
+        let mut s = open();
+        let point = s.point(&tokens);
+        s.put_page(&point.pages[0], &[7, 8]).unwrap();
+        let mut body = Vec::new();
+        body.extend(3u64.to_le_bytes());
+        body.extend(1u64.to_le_bytes());
+        body.extend(point.pages[0]);
+        body.extend([9u8; 40]);
+        s.put('s', &point.name, body).unwrap();
+        drop(s);
+        let mut s = open();
+        assert!(!s.is_empty() && s.best(&tokens, 3).is_none() && !s.has_point(&point.name));
+        assert!(s.put_point(&point, &[5, 6]).unwrap());
+        assert_eq!(s.best(&tokens, 3), Some(point.clone()));
+        assert_eq!(s.state(&point.name).unwrap(), [5, 6]);
+        let files = fs::read_dir(&dir).unwrap().flatten();
+        let records = files.filter(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            name.starts_with("p-") || name.starts_with("s-")
+        });
+        let on_disk: u64 = records.map(|f| f.metadata().unwrap().len()).sum();
+        assert_eq!(s.bytes(), on_disk);
+        drop(s);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

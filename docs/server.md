@@ -244,7 +244,7 @@ a wrong token.
 | `--disk-dir DIR` | none | A directory of its own, for one server at a time. It is created with access for you only; one that others can read is refused. |
 | `--disk-keep run` | yes | The files are of use until the server stops. The key is only in memory; what is left over cannot be read, and the next start removes it. |
 | `--disk-keep restarts` | | Conversations outlive a restart. The key is in `DIR/shelf.key`, readable by you only: whoever can read your files, or a backup of them, can read the conversations. |
-| `--disk-bytes SIZE` | `100G` | Most space used. What was used longest ago goes first. |
+| `--disk-bytes SIZE` | `100G` | Most space used. Files that can no longer be used go first, then what was used longest ago. |
 | `--disk-bytes-per-day SIZE` | `200G` | Most bytes written per day (UTC), to spare an SSD. Above it nothing is written until the next day. |
 | `--disk-min-tokens N` | `8192` | Shorter conversations are read again instead. |
 
@@ -255,7 +255,10 @@ a wrong token.
   there already are not written again, and conversations with a common beginning share them.
 - **After an update** of the server, the graphics driver, its settings or the weights the old files are not
   used, and the conversations are read again from their text. That holds for another package of the same
-  driver version too.
+  driver version too. With `--disk-keep restarts` such files stay, encrypted, with the key beside them, until
+  `--disk-bytes` needs their space: whoever goes back to the earlier version can use them again.
+- **To get rid of all files,** stop the server and empty the directory, `shelf.key` included. The next start
+  makes a new key.
 
 `timings` and `/v1/moe/stats` never mix the two rates: `prompt_per_second` counts computed tokens
 only, `cache_n` the reused ones, `prompt_effective_per_second` both. The engine's `prompt_rates`
