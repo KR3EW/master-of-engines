@@ -1504,14 +1504,52 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
 }
 
+/// The switches [`rehearse`] goes through: every one with kernels of its own, then all that can be
+/// on together, from both sides of every choice.
+fn rehearsed_sets(users: u32) -> Vec<Vec<&'static str>> {
+    let here = |s: &&Switch| new_kernels(s) && (s.part == Part::Together) == (users > 1);
+    let list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).collect();
+    let mut sets: Vec<Vec<&'static str>> = list.iter().map(|s| vec![s.name]).collect();
+    for first in [true, false] {
+        let verdicts = list.iter().zip(1..).map(|(s, i)| {
+            let gain = if first {
+                f64::from(i)
+            } else {
+                100.0 - f64::from(i)
+            };
+            (s.name.to_owned(), Verdict::Faster(gain))
+        });
+        sets.push(rules::together(&verdicts.collect()));
+    }
+    sets
+}
+
+/// What comes after the sets: [`rehearse_steps`].
+const STEPS: &str = "measuring, stopping, going on";
+
+/// Everything [`rehearse`] goes through, by name and in this order.
+pub fn rehearsed(users: u32) -> Vec<String> {
+    let sets = rehearsed_sets(users);
+    let names = sets.iter().map(|s| s.join("+"));
+    names.chain([STEPS.to_owned()]).collect()
+}
+
 /// For `moe rehearse --tune`: goes through all switches on a driver that computes nothing. After
 /// each change the kernels in use have to be exactly those of a fresh start with that switch,
-/// each proven alone twice, and all of them in the list of the profile.
+/// each proven alone twice, and all of them in the list of the profile. With `part` only through
+/// this piece of [`rehearsed`]; between two sets everything is off again, as at the beginning.
 pub fn rehearse(
     model: &Path,
     users: u32,
     prompt_weights: model::PromptWeights,
+    part: Option<crate::kernels::Part>,
 ) -> Result<String, String> {
+    let sets = rehearsed_sets(users);
+    let in_all = sets.len() + 1;
+    let piece = part.map_or(0..in_all, |p| p.piece(in_all));
+    if piece.is_empty() {
+        return Err("--part: nothing in this piece".into());
+    }
     let mut line = backend_args(users, None)?;
     // As `--allow-rounding` opens the model.
     line.copy_blocks = users == 1;
@@ -1550,23 +1588,10 @@ pub fn rehearse(
         return Err("no kernels were recorded".into());
     }
     let mut m = machine(*vk, &line, base.clone(), config, CONTEXT as usize);
-    let here = |s: &&Switch| new_kernels(s) && (s.part == Part::Together) == (users > 1);
-    let list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).collect();
-    let mut sets: Vec<Vec<&'static str>> = list.iter().map(|s| vec![s.name]).collect();
-    // All that can be on together, from both sides of every choice.
-    for first in [true, false] {
-        let verdicts = list.iter().zip(1..).map(|(s, i)| {
-            let gain = if first {
-                f64::from(i)
-            } else {
-                100.0 - f64::from(i)
-            };
-            (s.name.to_owned(), Verdict::Faster(gain))
-        });
-        sets.push(rules::together(&verdicts.collect()));
-    }
     let mut out = Vec::new();
-    for names in &sets {
+    // What was gone through, noted when it is done.
+    let mut done = Vec::new();
+    for (i, names) in sets.iter().enumerate().filter(|(i, _)| piece.contains(i)) {
         for (names, want) in [(&names[..], fresh(names)?), (&[][..], plain.clone())] {
             let before = {
                 let mut vk = m.shared.lock();
@@ -1614,9 +1639,20 @@ pub fn rehearse(
                 out.push(json!({"with": names, "kernels": got.len(), "other_kernels": new}));
             }
         }
+        done.push(i);
     }
-    let steps = rehearse_steps(&mut m, prompts, users)?;
-    Ok(json!({"event": "rehearsed_tune", "users": users, "sets": out, "steps": steps}).to_string())
+    let steps = if piece.contains(&sets.len()) {
+        let steps = rehearse_steps(&mut m, prompts, users)?;
+        done.push(sets.len());
+        steps
+    } else {
+        serde_json::Value::Null
+    };
+    Ok(
+        json!({"event": "rehearsed_tune", "users": users, "sets": out, "steps": steps,
+        "done": done, "in_all": in_all})
+        .to_string(),
+    )
 }
 
 /// Measuring, stopping, going on and writing the file, with two switches. The times are those of

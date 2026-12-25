@@ -1777,13 +1777,16 @@ impl DeviceModel {
     /// The memory plan of a load, from the tensor headers alone: nothing is
     /// allocated and no weight is read (small vectors such as norm gains
     /// excepted). `chunk_limit` is the buffer size limit of the arena.
-    pub fn plan(dir: &Path, opts: &LoadOptions, chunk_limit: u64) -> Result<MemoryPlan> {
+    pub fn plan(
+        checkpoint: &MistralCheckpoint,
+        opts: &LoadOptions,
+        chunk_limit: u64,
+    ) -> Result<MemoryPlan> {
         let bad = |e: &dyn std::fmt::Display| Error::Range(format!("checkpoint: {e}"));
-        let checkpoint = MistralCheckpoint::open(dir).map_err(|e| bad(&e))?;
         let desc = ModelDesc::from_params(checkpoint.params()).map_err(|e| bad(&e))?;
-        let weights = ModelWeights::bind(&checkpoint, &desc).map_err(|e| bad(&e))?;
+        let weights = ModelWeights::bind(checkpoint, &desc).map_err(|e| bad(&e))?;
         let plan = ArenaPlan::new(opts.chunk_limit.unwrap_or(chunk_limit), 2 << 20)?;
-        Ok(layout(&checkpoint, &desc, &weights, opts, plan)?.memory_plan())
+        Ok(layout(checkpoint, &desc, &weights, opts, plan)?.memory_plan())
     }
 
     /// Loads the checkpoint in `dir` onto the device and reports progress.

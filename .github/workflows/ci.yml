@@ -227,19 +227,23 @@ jobs:
 
   # moe-cli/tests/kernel_sources.rs generates the sources of all kernels of the device profile
   # and refuses a module of the kernel cache that does not come from them. The walk over all
-  # settings runs in four parts; the job behind them requires that they are the whole walk.
-  # The other tests of that file run in the job `test`.
+  # settings runs in parts; the job behind them requires that they are the whole walk on each
+  # system. Two parts on macOS, because GitHub often has no free machine there. The other tests
+  # of that file run in the job `test`.
   kernels:
-    name: kernels of the device profile (${{ matrix.os }}, part ${{ matrix.part }} of 4)
+    name: kernels of the device profile (${{ matrix.os }}, part ${{ matrix.part }} of ${{ matrix.parts }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-        part: [1, 2, 3, 4]
+        include:
+          - { os: ubuntu-latest, part: 1, parts: 4 }
+          - { os: ubuntu-latest, part: 2, parts: 4 }
+          - { os: ubuntu-latest, part: 3, parts: 4 }
+          - { os: ubuntu-latest, part: 4, parts: 4 }
+          - { os: macos-latest, part: 1, parts: 2 }
+          - { os: macos-latest, part: 2, parts: 2 }
     permissions:
       contents: read
     # Every part sets the one that has its name.
@@ -250,8 +254,6 @@ jobs:
       ubuntu-latest-4: ${{ steps.walk.outputs.ubuntu-latest-4 }}
       macos-latest-1: ${{ steps.walk.outputs.macos-latest-1 }}
       macos-latest-2: ${{ steps.walk.outputs.macos-latest-2 }}
-      macos-latest-3: ${{ steps.walk.outputs.macos-latest-3 }}
-      macos-latest-4: ${{ steps.walk.outputs.macos-latest-4 }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -266,7 +268,7 @@ jobs:
       - name: cargo test
         id: walk
         env:
-          MOE_KERNEL_PART: ${{ matrix.part }}/4
+          MOE_KERNEL_PART: ${{ matrix.part }}/${{ matrix.parts }}
           OUTPUT: ${{ matrix.os }}-${{ matrix.part }}
         run: |
           bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-cli --test kernel_sources -- \
@@ -291,25 +293,42 @@ jobs:
         env:
           PARTS: ${{ toJSON(needs.kernels.outputs) }}
         run: |
-          for os in ubuntu-latest macos-latest; do
-            echo "$os"
-            jq -r --arg os "$os-" 'to_entries[] | select(.key | startswith($os)) | .value' <<< "$PARTS" \
-              | bash .github/scripts/join-kernel-parts.sh 4 crates/moe-cli/src/radeon-8060s.keys
+          for os in ubuntu-latest:4 macos-latest:2; do
+            echo "$os parts"
+            jq -r --arg os "${os%:*}-" 'to_entries[] | select(.key | startswith($os)) | .value' <<< "$PARTS" \
+              | bash .github/scripts/join-kernel-parts.sh "${os#*:}" crates/moe-cli/src/radeon-8060s.keys
           done
 
   # The start of a server with the device profile, on a driver that computes nothing: every
-  # switch of the profile and every pair of them, one process each, once per number of users.
-  # On macOS the job `test` goes through the switches alone.
+  # switch of the profile and every pair of them, one process each, once per number of users;
+  # and what `moe tune` does when it switches in a running process. Three parts for each number
+  # of users; the job behind them requires that every start was gone through by exactly one. On
+  # macOS the job `test` goes through the switches alone.
   starts:
-    name: starts with the device profile (${{ matrix.users }} users)
+    name: starts with the device profile (${{ matrix.users }} users, part ${{ matrix.part }} of 3)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         users: [1, 2, 4, 8]
+        part: [1, 2, 3]
     permissions:
       contents: read
+    # Every part sets the one that has its name.
+    outputs:
+      users-1-1: ${{ steps.walk.outputs.users-1-1 }}
+      users-1-2: ${{ steps.walk.outputs.users-1-2 }}
+      users-1-3: ${{ steps.walk.outputs.users-1-3 }}
+      users-2-1: ${{ steps.walk.outputs.users-2-1 }}
+      users-2-2: ${{ steps.walk.outputs.users-2-2 }}
+      users-2-3: ${{ steps.walk.outputs.users-2-3 }}
+      users-4-1: ${{ steps.walk.outputs.users-4-1 }}
+      users-4-2: ${{ steps.walk.outputs.users-4-2 }}
+      users-4-3: ${{ steps.walk.outputs.users-4-3 }}
+      users-8-1: ${{ steps.walk.outputs.users-8-1 }}
+      users-8-2: ${{ steps.walk.outputs.users-8-2 }}
+      users-8-3: ${{ steps.walk.outputs.users-8-3 }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -333,10 +352,36 @@ jobs:
           echo "MOE_TINY_MODEL_DIR=$HOME/.cache/moe-tiny-model" >> "$GITHUB_ENV"
 
       - name: cargo test
+        id: walk
         env:
           MOE_REHEARSE_PAIRS: "1"
           MOE_REHEARSE_USERS: ${{ matrix.users }}
-        run: bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-cli --test rehearse -- --show-output
+          MOE_REHEARSE_PART: ${{ matrix.part }}/3
+          OUTPUT: users-${{ matrix.users }}-${{ matrix.part }}
+        run: |
+          bash .github/scripts/test-no-skips.sh cargo test --locked -p moe-cli --test rehearse -- \
+            --show-output | tee "$RUNNER_TEMP/walk.log"
+          lines="$(grep -E '^rehearsed [0-9]+/[0-9]+, ' "$RUNNER_TEMP/walk.log" | paste -s -d ';' -)"
+          printf '%s=%s\n' "$OUTPUT" "$lines" >> "$GITHUB_OUTPUT"
+
+  starts-whole:
+    name: starts with the device profile (whole)
+    needs: starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Every start was gone through by exactly one part
+        env:
+          PARTS: ${{ toJSON(needs.starts.outputs) }}
+        run: |
+          jq -r '.[] | split(";")[]' <<< "$PARTS" | bash .github/scripts/join-start-parts.sh 3 1 2 4 8
 
   # Vulkan tests on a software device (lavapipe) with the tiny test models: the kernels
   # against their scalar twins and the golden values, and the backend end to end. Part of
@@ -493,6 +538,7 @@ jobs:
       - kernels
       - kernels-whole
       - starts
+      - starts-whole
       - vulkan
     runs-on: ubuntu-latest
     timeout-minutes: 5

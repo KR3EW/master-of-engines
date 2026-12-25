@@ -20,7 +20,7 @@ use crate::profile;
 #[derive(clap::Args)]
 pub struct Args {
     /// Print the starts to go through, one per line: users, switches joined by `+`, and what a
-    /// start that has to be refused says.
+    /// start that has to be refused says. With `--tune`: what it goes through, one per line.
     #[arg(long)]
     list: bool,
     /// Names of the switches of this start, joined by `+`; none: the profile as it is.
@@ -32,6 +32,10 @@ pub struct Args {
     /// Go through what `moe tune` does between its measurements instead.
     #[arg(long, conflicts_with = "with")]
     tune: bool,
+    /// With `--tune`: only piece K of N of what it goes through. The pieces have nothing in
+    /// common and are together all of it.
+    #[arg(long, value_name = "K/N", value_parser = crate::kernels::parse_part, requires = "tune")]
+    part: Option<crate::kernels::Part>,
     /// With `--tune`: the weights that read prompts.
     #[arg(long, value_enum, default_value = "packed", requires = "tune")]
     prompt_weights: crate::model::PromptWeights,
@@ -307,6 +311,9 @@ fn arguments(
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
+    if args.list && args.tune {
+        return Ok(crate::tune::rehearsed(args.users).join("\n"));
+    }
     if args.list {
         let line = |(users, with): &(u32, Vec<&str>)| {
             let refused = refusal(*users, with).unwrap_or_default();
@@ -324,7 +331,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     std::fs::copy(tekken, model.join("tekken.json"))
         .map_err(|e| format!("{}: {e}", tekken.display()))?;
     if args.tune {
-        return crate::tune::rehearse(&model, args.users, args.prompt_weights);
+        return crate::tune::rehearse(&model, args.users, args.prompt_weights, args.part);
     }
     let file = scratch.0.join("profile.json");
     let serve = arguments(&model, &file, args.users, &with)?;
@@ -343,13 +350,14 @@ fn contexts_that_fit(serve: crate::serve::Args) -> Result<Vec<u32>, String> {
     if serve.backend.grow_context {
         return Ok(fit);
     }
+    let checkpoint = crate::model::open_headers(serve.model())?;
     for context in profile::CONTEXTS {
         let mut b = serve.backend.clone();
         b.max_context = context;
         b.hold = Some(1);
         b.resolve_profile()?;
         b.packed = crate::calibrate::planned(&b)?;
-        let plan = crate::model::plan_only(serve.model(), &b)?;
+        let plan = crate::model::plan_with(serve.model(), &checkpoint, &b)?;
         if plan["fits_max_device_bytes"] == true {
             fit.push(context);
         }

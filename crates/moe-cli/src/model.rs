@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use moe_engine::{Engine, EngineConfig, Policy};
+use moe_format::MistralCheckpoint;
 use moe_ref::{RefBackend, RefModel, WeightMode, WeightSource};
 use moe_tokenizer::Tekken;
 use moe_vk::backend::{VkBackend, VkOptions};
@@ -633,12 +634,10 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
 /// `opts.load.reserve_bytes` to the runtime estimate, so that the load checks the total
 /// against `--max-gpu-bytes` and the room of the device before it allocates anything.
 fn vulkan_plan(
-    dir: &Path,
+    checkpoint: &MistralCheckpoint,
     opts: &mut VkOptions,
     held: Option<u32>,
 ) -> Result<serde_json::Value, String> {
-    let checkpoint =
-        moe_format::MistralCheckpoint::open(dir).map_err(|e| format!("model directory: {e}"))?;
     let desc = moe_core::ModelDesc::from_params(checkpoint.params())
         .map_err(|e| format!("model directory: {e}"))?;
     if opts.prefill.pair.is_some()
@@ -661,7 +660,7 @@ fn vulkan_plan(
     let reserve: u64 = runtime.iter().map(|(_, b)| b).sum();
     opts.load.reserve_bytes = reserve;
     let limit = moe_vk::device::BUFFER_LIMIT & !0xFFFF;
-    let plan = moe_vk::model::DeviceModel::plan(dir, &opts.load, limit)
+    let plan = moe_vk::model::DeviceModel::plan(checkpoint, &opts.load, limit)
         .map_err(|e| format!("memory plan: {e}"))?;
     let gib = |b: u64| (b as f64 / f64::from(1u32 << 30) * 1000.0).round() / 1000.0;
     let needed = plan.weight_bytes + reserve;
@@ -731,13 +730,14 @@ pub fn held_that_fit(
     let context = context_length(dir).min(args.max_context);
     let users = u64::from(args.users.unwrap_or(1));
     let args = &planned(dir, args)?;
+    let checkpoint = open_headers(dir)?;
     let need = |held: u32| -> Result<(u64, u64, u64), String> {
         let sized = BackendArgs {
             hold: Some(held),
             ..args.clone()
         };
         let mut opts = vulkan_options(&sized, context)?;
-        let plan = vulkan_plan(dir, &mut opts, sized.hold)?;
+        let plan = vulkan_plan(&checkpoint, &mut opts, sized.hold)?;
         let bytes = |key: &str| plan[key].as_u64().ok_or("memory plan: no size");
         let states = plan["runtime_estimate_bytes"]["gdp_state_pool"]
             .as_u64()
@@ -779,9 +779,24 @@ pub fn free_for_a_load() -> Option<u64> {
 /// these arguments, from the headers alone, without a device.
 pub fn plan_only(dir: &Path, args: &BackendArgs) -> Result<serde_json::Value, String> {
     check_dir(dir)?;
+    plan_with(dir, &open_headers(dir)?, args)
+}
+
+/// [`plan_only`] with the checkpoint of `dir` already open: its table of tensors is long, and
+/// several plans need it only once.
+pub fn plan_with(
+    dir: &Path,
+    checkpoint: &MistralCheckpoint,
+    args: &BackendArgs,
+) -> Result<serde_json::Value, String> {
     let context = context_length(dir).min(args.max_context);
     let mut opts = vulkan_options(&planned(dir, args)?, context)?;
-    vulkan_plan(dir, &mut opts, args.hold)
+    vulkan_plan(checkpoint, &mut opts, args.hold)
+}
+
+/// Opens the checkpoint in `dir`. No weight is read.
+pub fn open_headers(dir: &Path) -> Result<MistralCheckpoint, String> {
+    MistralCheckpoint::open(dir).map_err(|e| format!("model directory: {e}"))
 }
 
 /// Conversations the rounds of [`LaterRounds`] have open at the same time: the long one and a
@@ -838,7 +853,7 @@ pub fn load_vulkan(
     }
     let mut opts = vulkan_options(args, context)?;
     opts.device.half_buffers |= args.half_buffers;
-    let mut plan = vulkan_plan(dir, &mut opts, args.hold)?;
+    let mut plan = vulkan_plan(&open_headers(dir)?, &mut opts, args.hold)?;
     let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
         return Err("device profile exceeds the memory limit".into());

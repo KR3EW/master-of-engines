@@ -7,17 +7,78 @@
 //! Nothing here takes memory, so every start runs on a machine that says it has 1 MB free: a
 //! place that asks the machine nevertheless fails here, not on the first small computer.
 //!
-//! Every start is a process of its own. Without `MOE_REHEARSE_PAIRS=1` the pairs are left out;
-//! CI has a job for them. `MOE_REHEARSE_USERS` keeps to one number of users.
+//! Every start is a process of its own: some things happen once per process, and what the
+//! prompt path and the pacing remember for a whole process must not pass from one start to the
+//! next. Without `MOE_REHEARSE_PAIRS=1` the pairs are left out; CI has jobs for them.
+//! `MOE_REHEARSE_USERS` keeps to one number of users, and `MOE_REHEARSE_PART=K/N` to one of N
+//! parts of that. A part prints what it went through; `.github/scripts/join-start-parts.sh` says
+//! whether every start was gone through by exactly one part.
 
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use serde_json::{Value, json};
 
+/// Processes at the same time, by all tests of this file together.
+fn at_once() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
+/// Calls `work` with every number below `count`, several at a time.
+fn side_by_side(count: usize, work: impl Fn(usize) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..at_once() {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    work(i);
+                }
+            });
+        }
+    });
+}
+
+/// `MOE_REHEARSE_PART`: this part and how many there are.
+fn part() -> (usize, usize) {
+    let Ok(text) = std::env::var("MOE_REHEARSE_PART") else {
+        return (1, 1);
+    };
+    let numbers = text.split_once('/');
+    let numbers = numbers.and_then(|(k, n)| Some((k.parse().ok()?, n.parse().ok()?)));
+    let (k, n): (usize, usize) = numbers.expect("MOE_REHEARSE_PART: expected K/N");
+    assert!(
+        (1..=n).contains(&k),
+        "MOE_REHEARSE_PART: no part {k} of {n}"
+    );
+    // The parts are those of one number of users.
+    assert!(std::env::var_os("MOE_REHEARSE_USERS").is_some());
+    (k, n)
+}
+
+/// Ends a test that went through `all`: without parts through each of it, else through what it
+/// prints, one digit each.
+fn account(what: &str, all: &[String], done: &[AtomicBool]) {
+    let (k, n) = part();
+    assert_eq!(all.len(), done.len());
+    let digit = |d: &AtomicBool| if d.load(Ordering::Relaxed) { '1' } else { '0' };
+    let digits: String = done.iter().map(digit).collect();
+    if n == 1 {
+        assert!(!digits.contains('0'), "{what}: {digits}");
+        return;
+    }
+    let users = std::env::var("MOE_REHEARSE_USERS").unwrap();
+    let list = moe_pack::Digest::of(all.join("\n").as_bytes());
+    println!("rehearsed {k}/{n}, users {users}, {what} {list}: {digits}");
+}
+
 fn moe(args: &[&str]) -> Output {
+    static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
     static NUMBER: AtomicUsize = AtomicUsize::new(0);
     // A released program does not look at the variable below.
     const { assert!(cfg!(debug_assertions)) };
@@ -25,6 +86,12 @@ fn moe(args: &[&str]) -> Output {
     let small = format!("moe-1mb-{}-{number}", std::process::id());
     let small = std::env::temp_dir().join(small);
     std::fs::write(&small, "MemTotal: 1024 kB\nMemAvailable: 1024 kB\n").unwrap();
+    let (running, ended) = &RUNNING;
+    let mut count = ended
+        .wait_while(running.lock().unwrap(), |n| *n >= at_once())
+        .unwrap();
+    *count += 1;
+    drop(count);
     let done = Command::new(env!("CARGO_BIN_EXE_moe"))
         .arg("rehearse")
         .args(args)
@@ -33,10 +100,11 @@ fn moe(args: &[&str]) -> Output {
         .env("MOE_VK_CHECK_BARRIERS", "1")
         .env("MallocLargeCache", "0")
         .env("MOE_TEST_MEMINFO", &small)
-        .output()
-        .unwrap();
+        .output();
+    *running.lock().unwrap() -= 1;
+    ended.notify_one();
     std::fs::remove_file(&small).unwrap();
-    done
+    done.unwrap()
 }
 
 /// What is wrong with a start, if anything.
@@ -110,39 +178,40 @@ fn every_start_gets_as_far_as_its_first_request() {
             .any(|s| s[2].contains("unplanned replay module"))
     );
 
-    let next = AtomicUsize::new(0);
+    let (k, n) = part();
+    let mine: Vec<usize> = (0..starts.len()).filter(|i| i % n == k - 1).collect();
+    let done: Vec<AtomicBool> = starts.iter().map(|_| AtomicBool::new(false)).collect();
     let faults = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                while let Some(s) = starts.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Some(what) = fault(s[0], s[1], s[2], tekken) {
-                        let start = format!("users {}, `{}`: {what}", s[0], s[1]);
-                        // At once: a run takes long, and what ends it must not hide this.
-                        println!("{start}");
-                        faults.lock().unwrap().push(start);
-                    }
-                }
-            });
+    side_by_side(mine.len(), |i| {
+        let s = &starts[mine[i]];
+        if let Some(what) = fault(s[0], s[1], s[2], tekken) {
+            let start = format!("users {}, `{}`: {what}", s[0], s[1]);
+            // At once: a run takes long, and what ends it must not hide this.
+            println!("{start}");
+            faults.lock().unwrap().push(start);
         }
+        let twice = done[mine[i]].swap(true, Ordering::Relaxed);
+        assert!(!twice, "{s:?} twice");
     });
     let mut faults = faults.into_inner().unwrap();
     faults.sort();
-    println!("{} starts", starts.len());
+    println!("{} of {} starts", mine.len(), starts.len());
     assert!(
         faults.is_empty(),
         "{} of {} starts:\n{}",
         faults.len(),
-        starts.len(),
+        mine.len(),
         faults.join("\n")
     );
+    let all: Vec<String> = starts.iter().map(|s| s.join("\t")).collect();
+    account("starts", &all, &done);
 }
 
 /// What `moe tune` does between its measurements: after every change of the switches the running
 /// process has to use exactly the kernels of a fresh start with them, each proven alone twice, and
 /// after the change back those from before. Then measuring, stopping, going on and the file.
-/// Takes minutes, so without `MOE_REHEARSE_PAIRS=1` only for two users, who have few switches.
+/// A process goes through a few of these in their order, and several run side by side: with one
+/// user there are many. Takes minutes, so without `MOE_REHEARSE_PAIRS=1` only for two users, who have few switches.
 #[test]
 fn switching_gives_the_kernels_of_a_fresh_start() {
     let Some(model) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
@@ -163,23 +232,50 @@ fn switching_gives_the_kernels_of_a_fresh_start() {
     if users.contains(&"1") {
         calls.push(("1", "original"));
     }
+    // What there is to go through, and the pieces: the call, `K/N`, and where its numbers begin.
+    let mut all: Vec<String> = Vec::new();
+    let mut pieces = Vec::new();
     for (users, weights) in calls {
-        let done = moe(&[
+        let list = moe(&["--list", "--tune", "--users", users]);
+        let list = String::from_utf8(list.stdout).unwrap();
+        let names: Vec<&str> = list.lines().collect();
+        assert!(names.len() >= 4, "{list}");
+        let of = names.len().div_ceil(3);
+        pieces.extend(
+            (1..=of).map(|k| (users, weights, format!("{k}/{of}"), all.len(), names.len())),
+        );
+        all.extend(names.iter().map(|name| format!("{users} {weights} {name}")));
+    }
+    let (k, n) = part();
+    let mine: Vec<_> = pieces.iter().skip(k - 1).step_by(n).collect();
+    let done: Vec<AtomicBool> = all.iter().map(|_| AtomicBool::new(false)).collect();
+    side_by_side(mine.len(), |i| {
+        let (users, weights, piece, first, count) = mine[i];
+        let out = moe(&[
             "--tune",
             "--users",
             users,
             "--prompt-weights",
             weights,
+            "--part",
+            piece,
             "--tekken",
             tekken,
         ]);
-        let log = String::from_utf8_lossy(&done.stderr);
+        let log = String::from_utf8_lossy(&out.stderr);
         let end: Vec<&str> = log.lines().rev().take(4).collect();
-        assert!(done.status.success(), "{users} users, {weights}: {end:#?}");
-        let said: Value = serde_json::from_slice(&done.stdout).unwrap();
-        assert!(said["sets"].as_array().unwrap().len() >= 3, "{said}");
+        let what = format!("{users} users, {weights}, piece {piece}");
+        assert!(out.status.success(), "{what}: {end:#?}");
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
         println!("{said}");
-    }
+        assert_eq!(said["in_all"], *count, "{what}");
+        // What the process says it did, not what it was asked for.
+        for at in said["done"].as_array().unwrap() {
+            let at = first + at.as_u64().unwrap() as usize;
+            assert!(!done[at].swap(true, Ordering::Relaxed), "{what}: twice");
+        }
+    });
+    account("switching", &all, &done);
 }
 
 /// One place asks the system for its memory, because that place knows whether anything computes.

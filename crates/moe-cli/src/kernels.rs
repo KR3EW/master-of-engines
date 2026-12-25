@@ -53,7 +53,7 @@ pub struct Args {
 
 /// Part `k` of `n`, counted from 1.
 #[derive(Clone, Copy, Debug)]
-struct Part {
+pub(crate) struct Part {
     k: usize,
     n: usize,
 }
@@ -62,9 +62,14 @@ impl Part {
     fn has(self, setting: usize) -> bool {
         setting % self.n == self.k - 1
     }
+
+    /// The same for what has an order that counts: this part of `len` in one piece.
+    pub(crate) fn piece(self, len: usize) -> std::ops::Range<usize> {
+        (self.k - 1) * len / self.n..self.k * len / self.n
+    }
 }
 
-fn parse_part(text: &str) -> Result<Part, String> {
+pub(crate) fn parse_part(text: &str) -> Result<Part, String> {
     let numbers = text.split_once('/');
     let numbers = numbers.and_then(|(k, n)| Some((k.parse().ok()?, n.parse().ok()?)));
     match numbers {
@@ -403,6 +408,10 @@ mod tests {
             for setting in 0..100 {
                 let parts = (1..=n).filter(|k| Part { k: *k, n }.has(setting));
                 assert_eq!(parts.count(), 1);
+            }
+            for len in 0..20 {
+                let pieces = (1..=n).flat_map(|k| Part { k, n }.piece(len));
+                assert!(pieces.eq(0..len));
             }
         }
         for wrong in ["", "1", "0/4", "5/4", "1/0", "a/b", "1/4/2"] {
