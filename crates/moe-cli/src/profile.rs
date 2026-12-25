@@ -237,6 +237,22 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let name = format!("half-cross-{bits:04b}");
         add(name, &v, &CONTEXTS[3..4], &CHUNKS)?;
     }
+    // The same for the outputs of the experts, with everything that shapes their second product.
+    for (i, more) in experts.iter().enumerate() {
+        let mut v = preset.clone();
+        for key in more.iter().chain(&["half_experts"]) {
+            v["prefill"][key] = true.into();
+        }
+        add(
+            format!("half-experts-{i}"),
+            &v,
+            &CONTEXTS[3..4],
+            &CHUNKS[..1],
+        )?;
+        v["prefill"]["even_rows"] = true.into();
+        let name = format!("half-experts-{i}-even");
+        add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    }
     // Then the products of the write path.
     for eight in [None, Some("quad4"), Some("quad8")] {
         for bits in 0..8 {
@@ -627,6 +643,9 @@ struct Prompt {
     /// The residual streams and what is added to them as FP16. Rounds differently.
     #[serde(default)]
     half_streams: bool,
+    /// The outputs of the routed experts as FP16 until they are added. Rounds differently.
+    #[serde(default)]
+    half_experts: bool,
 }
 /// See [`moe_vk::stir::Stir`].
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -683,6 +702,7 @@ impl Profile {
             || (p.small_experts && !p.pdense_x)
             || (p.half_gdp && !(p.pdense_wide && p.gdp_fold))
             || (p.half_streams && !p.pdense_x)
+            || (p.half_experts && !(p.pdense_x && p.pair == "h128v" && !p.pmix))
         {
             return Err("unsupported device profile".into());
         }
@@ -834,6 +854,7 @@ impl Profile {
         p.even_rows = self.prefill.even_rows;
         p.half_gdp = self.prefill.half_gdp;
         p.half_streams = self.prefill.half_streams;
+        p.half_experts = self.prefill.half_experts;
         p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };
         p.pdense_x = self.prefill.pdense_x;
         p.pair = Some(match self.prefill.pair.as_str() {

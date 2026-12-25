@@ -49,7 +49,7 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
     /// Also switch on what is faster but rounds differently (`small_experts`, `half_gdp`,
-    /// `half_streams`). Answers may then have other tokens than without --tuned.
+    /// `half_streams`, `half_experts`). Answers may then have other tokens than without --tuned.
     #[arg(long)]
     allow_rounding: bool,
     /// Forget what earlier calls measured for this number of users.
@@ -1297,7 +1297,7 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 17);
+        assert_eq!(names(1, false).len(), 18);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
         assert_eq!(names(8, false).len(), 5);

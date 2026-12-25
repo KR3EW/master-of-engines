@@ -206,6 +206,15 @@ pub const SWITCHES: &[Switch] = &[
             &[Percent(READ_LONG, 1.0)],
         )
     },
+    Switch {
+        rounds: true,
+        ..switch(
+            "half_experts",
+            Prompts,
+            Prefill("half_experts"),
+            &[Percent(READ_LONG, 1.0)],
+        )
+    },
     switch(
         "attn_uniform",
         Writing,
@@ -618,7 +627,7 @@ mod tests {
         assert!(matches!(judge(s, &b, &[&b], true), Verdict::Faster(_)));
         b.second.answers.insert("a".into(), "y".into());
         assert_eq!(judge(s, &b, &[&b], true), Verdict::OtherTokens);
-        assert_eq!(SWITCHES.iter().filter(|s| s.rounds).count(), 3);
+        assert_eq!(SWITCHES.iter().filter(|s| s.rounds).count(), 4);
     }
 
     #[test]

@@ -1577,7 +1577,7 @@ fn run_job(
     report: &mut LoadReport,
     cache: Option<&moe_pack::PackCache>,
     gate: &Gate<'_>,
-    (copies, threads): (&Copies, usize),
+    (copies, threads, converter): (&Copies, usize, &mut prompt_weights::Converter),
 ) -> Result<()> {
     if let Job::Matrix { .. } = job {
         let t = Instant::now();
@@ -1669,9 +1669,9 @@ fn run_job(
             if let Some((buffer, order)) = copies.get(placement) {
                 let t = Instant::now();
                 let views: Vec<&WeightView<'_>> = parts.iter().map(|p| p.view).collect();
-                let copy = prompt_weights::copy(&views, *order, threads)?;
+                let copy = converter.copy(&views, *order, threads)?;
                 report.prompt_convert_seconds += t.elapsed().as_secs_f64();
-                let bytes = prompt_weights::bytes(&copy);
+                let bytes = prompt_weights::bytes(copy);
                 arena.upload_buffer(gpu, *buffer, &bytes, mode)?;
                 report.prompt_copy_bytes += bytes.len() as u64;
                 report.prompt_copy_seconds += t.elapsed().as_secs_f64();
@@ -1936,6 +1936,7 @@ impl DeviceModel {
                     *buffer = gpu.create_buffer_uninit(bytes)?;
                 }
             }
+            let mut converter = prompt_weights::Converter::default();
             let up_start = Instant::now();
             let mut done = 0u64;
             for job in &jobs {
@@ -1952,7 +1953,7 @@ impl DeviceModel {
                     &mut report,
                     cache.as_ref().map(|(c, _)| &**c),
                     gate,
-                    (&copies, threads),
+                    (&copies, threads, &mut converter),
                 )?;
                 if gate.refused() {
                     let fault = check.as_ref().and_then(|c| c.fault());
@@ -2038,6 +2039,7 @@ impl DeviceModel {
         )?;
         let lay = layout(&checkpoint, &desc, &weights, opts, plan)?;
         let (matrices, tiled) = resident::matrices(&lay.blocks, opts.prompt_copies == Some(true));
+        let mut converter = prompt_weights::Converter::default();
         for m in &matrices {
             let order = if tiled.contains(&m.placement) {
                 prompt_weights::Order::Blocks
@@ -2063,10 +2065,10 @@ impl DeviceModel {
                 );
             }
             let start = Instant::now();
-            let copy = prompt_weights::copy(&views, order, opts.threads.max(1))?;
+            let copy = converter.copy(&views, order, opts.threads.max(1))?;
             let seconds = start.elapsed().as_secs_f64();
             let name = &lay.planner.plan.placement(m.placement)?.name;
-            take(name, &views, order, &copy, seconds);
+            take(name, &views, order, copy, seconds);
         }
         Ok(())
     }

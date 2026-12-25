@@ -17,7 +17,7 @@ everything else that runs makes the measurement less certain.
 | `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
 | `--minutes N` | another time limit |
-| `--allow-rounding` | also switch on `small_experts`, `half_gdp` and `half_streams`, which round differently: answers may have other tokens |
+| `--allow-rounding` | also switch on `small_experts`, `half_gdp`, `half_streams` and `half_experts`, which round differently: answers may have other tokens |
 | `--fresh` | forget what earlier calls measured for this number of users |
 
 The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the

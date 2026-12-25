@@ -215,6 +215,9 @@ pub struct PrefillOptions {
     /// Store the residual streams and the outputs of the sublayers as FP16 ([`super::half`]).
     /// With `pdense_x`. Rounds differently.
     pub half_streams: bool,
+    /// Store the outputs of the routed experts as FP16 until they are added ([`super::half`]).
+    /// With `pair` = `H128v` and the record of the profile. Rounds differently.
+    pub half_experts: bool,
 }
 
 impl Default for PrefillOptions {
@@ -284,6 +287,7 @@ impl Default for PrefillOptions {
             even_rows: false,
             half_gdp: false,
             half_streams: false,
+            half_experts: false,
             expert_slice: None,
         }
     }
@@ -990,12 +994,20 @@ impl Prefill {
                 || model.gdp != moe_twin::trunk::GdpShape::NANO)
             || opts.half_streams
                 && (watched || !(opts.pdense_x && opts.pstream && opts.pdense_next))
+            || opts.half_experts
+                && (watched
+                    || generation.is_standard()
+                    || !opts.pdense_x
+                    || opts.pmix
+                    || opts.expert_listed
+                    || opts.pair != Some(super::f16::pair::Choice::H128v))
         {
             return Err(region_err(
                 "halves between kernels need the packed operands of the profile, and no copies for checks",
             ));
         }
-        if (opts.half_gdp || opts.half_streams) && !super::f16::compile_only() {
+        if (opts.half_gdp || opts.half_streams || opts.half_experts) && !super::f16::compile_only()
+        {
             gpu.check_half_buffers()?;
         }
         let regions = PfRegions::new(model, rows, opts.half_gdp, opts.half_streams)?;
@@ -4488,6 +4500,7 @@ impl Prefill {
                             es,
                             vector,
                             o.expert_lean,
+                            o.half_experts,
                         )?)
                     } else {
                         None
@@ -4542,6 +4555,7 @@ impl Prefill {
                                         vector,
                                         space,
                                         o.expert_lean,
+                                        o.half_experts,
                                     )?
                                 }
                             } else if !generation.is_standard() {
@@ -4846,14 +4860,18 @@ impl Prefill {
                             Live::Rows,
                         ));
                     } else {
-                        let mix = kernels.pipeline(
-                            gpu,
-                            &KernelKey::ExpertMix {
-                                shape: es,
-                                local_size: 64,
-                                strict: o.strict,
-                            },
-                        )?;
+                        let key = KernelKey::ExpertMix {
+                            shape: es,
+                            local_size: 64,
+                            strict: o.strict,
+                        };
+                        let mix = if o.half_experts {
+                            super::half::pipeline(gpu, kernels, format_args!("{key:?}"), || {
+                                super::half::expert_mix((key.id(), key.glsl()?))
+                            })?
+                        } else {
+                            kernels.pipeline(gpu, &key)?
+                        };
                         let mut pc = [0u32; PC_WORDS];
                         pc[1] = rt.mix();
                         pc[2] = 0;
@@ -4866,7 +4884,10 @@ impl Prefill {
                                 pc,
                                 es.latent.div_ceil(64),
                                 o.max_rows,
-                                o.cost.bytes(f64::from(es.latent * es.top_k) * 4.0),
+                                o.cost.bytes(
+                                    f64::from(es.latent * es.top_k)
+                                        * if o.half_experts { 2.0 } else { 4.0 },
+                                ),
                                 true,
                             ),
                             Live::Rows,

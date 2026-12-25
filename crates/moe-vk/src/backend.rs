@@ -988,7 +988,8 @@ impl VkBackend {
             opts.device.cooperative = true;
             opts.device.half_buffers = true;
         }
-        let halves = opts.prefill.half_gdp || opts.prefill.half_streams;
+        let halves =
+            opts.prefill.half_gdp || opts.prefill.half_streams || opts.prefill.half_experts;
         opts.device.half_buffers |= halves;
         let mut gpu = Gpu::new(opts.device.clone())?;
         if replay.is_some() {

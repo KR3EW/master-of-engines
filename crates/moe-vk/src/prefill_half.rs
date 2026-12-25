@@ -10,6 +10,8 @@
 //!   forget nothing.
 //! * `half_streams`: the residual streams, and the outputs of the sublayers added to
 //!   them.
+//! * `half_experts`: the outputs of the routed experts, one row per expert a token chose, until
+//!   they are weighted and added.
 //!
 //! The kernels are those of the FP32 path with other loads and stores, rewritten in their source,
 //! so that the sources without the switches stay as they are.
@@ -375,6 +377,61 @@ pub fn embed(code: (String, String)) -> Result<(String, String)> {
     Ok((id, s))
 }
 
+/// The second product of the expert pair ([`super::f16::record::pair_pipelines`]): its outputs as
+/// halves, two to a word. Whole fragments go through workgroup memory too, where `x16` rounds them.
+pub fn expert_down((id, s): (String, String)) -> Result<(String, String)> {
+    let new = format!("{id}{MARK}");
+    let s = swaps(
+        s.replacen(&id, &new, 1),
+        &[
+            ("\nvoid main() {", &format!("\n{ROUND}\nvoid main() {{")),
+            (
+                "                if (tok + 16u <= nrows && row + 16u <= MROWS) {\n                    coopMatStore(c, Y.f, ob, MROWS, gl_CooperativeMatrixLayoutRowMajor);\n                } else if (row < MROWS) {",
+                "                if (row < MROWS) {",
+            ),
+            (
+                "if (tok + t_ < nrows && row + r_ < MROWS) Y.f[ob + t_ * MROWS + r_] = scr_s[slot + e_];",
+                "if ((r_ & 1u) == 0u && tok + t_ < nrows && row + r_ < MROWS) YU.u[(ob + t_ * MROWS + r_) >> 1u] = xpack(vec2(scr_s[slot + e_], scr_s[slot + e_ + 1u]));",
+            ),
+        ],
+    )?;
+    Ok((new, s))
+}
+
+/// The same for tiles of few rows ([`super::f16::small::source`]).
+pub fn small_down((id, s): (String, String)) -> Result<(String, String)> {
+    let new = format!("{id}{MARK}");
+    let first = "#define HALVES(u) vec2(unpackFloat2x16(u))\n";
+    let s = swaps(
+        s.replacen(&id, &new, 1),
+        &[(first, &format!("{first}{ROUND}"))],
+    )?;
+    // Once in the version for each number of rows.
+    let store = "            for (uint k = 0u; k < 4u; k++) {\n                Y.f[zb + k] = lo[n][k];\n                Y.f[zb + 4u + k] = hi[n][k];\n            }\n";
+    let halves = "            uint zh = zb >> 1u;\n            YU.u[zh] = xpack(lo[n].xy);\n            YU.u[zh + 1u] = xpack(lo[n].zw);\n            YU.u[zh + 2u] = xpack(hi[n].xy);\n            YU.u[zh + 3u] = xpack(hi[n].zw);\n";
+    let s = swap(&s, store, halves, 4)?;
+    Ok((new, s))
+}
+
+/// The sum of the expert outputs over halves. The sum is FP32.
+pub fn expert_mix(code: (String, String)) -> Result<(String, String)> {
+    let (id, s) = marked(code, STORAGE)?;
+    let s = swaps(
+        s,
+        &[
+            (
+                "readonly buffer B2 { float z[]; } Z;",
+                "readonly buffer B2 { float16_t z[]; } Z;",
+            ),
+            (
+                "* Z.z[pc.p[2] + T.t[mb + 2u + 2u * k] * LATENT + i];",
+                "* float(Z.z[2u * pc.p[2] + T.t[mb + 2u + 2u * k] * LATENT + i]);",
+            ),
+        ],
+    )?;
+    Ok((id, s))
+}
+
 /// The pipeline of a rewritten kernel.
 pub fn pipeline(
     gpu: &mut Gpu,
@@ -448,6 +505,36 @@ mod tests {
         for update in [Update::One, Update::Two, Update::Whole] {
             add(&format!("last-{update:?}"), last(1e-5, update));
         }
+        let e = crate::kernelgen::ExpertShape {
+            latent: 768,
+            hidden: 4096,
+            top_k: 10,
+        };
+        let record = || super::super::f16::record::vector_source(e, false).unwrap();
+        let shape = super::super::f16::pair::shape::lean(false);
+        let lean = |c| super::super::f16::pair::shape::shaped(c, false, shape).unwrap();
+        let spaced = |c| super::super::f16::record::spaced(c, false).unwrap();
+        let over = |c| super::super::f16::small::without_small(c).unwrap();
+        for (name, code) in [
+            ("experts", record()),
+            ("experts-spaced", spaced(record())),
+            ("experts-lean", lean(record())),
+            ("experts-lean-spaced", lean(spaced(record()))),
+            ("experts-over", over(record())),
+            ("experts-lean-over", over(lean(record()))),
+        ] {
+            add(name, expert_down(code));
+        }
+        add(
+            "experts-small",
+            small_down(super::super::f16::small::source(e, false).unwrap()),
+        );
+        let k = crate::kernelgen::KernelKey::ExpertMix {
+            shape: e,
+            local_size: 64,
+            strict: true,
+        };
+        add("mix", expert_mix((k.id(), k.glsl().unwrap())));
         for pictures in [false, true] {
             let k = TrunkKey::Embed {
                 d: 3072,

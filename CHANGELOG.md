@@ -8,7 +8,13 @@
   of FP32, so half the bytes move. Both are off by default. They round once more; on the processor, over 7,496 positions, the
   divergence from the exact weights did not grow. The kernels gave the expected words when they ran on a processor, with
   values of the real model. `moe tune` measures them and switches them on only with `--allow-rounding`. No speed is
-  measured. The kernel cache of 0.2.1-rc.1 does not fit; the list has 1382 modules.
+  measured.
+- `prefill.half_experts` does the same for the outputs of the routed experts.
+- `--prompt-weights original` reads prompts with the published weights, rounded once to FP16, in place of the packed ones.
+  Same speed and memory by construction, the start reads and converts more. On the processor the divergence of the answers
+  from the exact weights fell from 0.0090 to 0.0079 ([docs/accuracy.md](docs/accuracy.md)). Off by default; it changes the
+  answers. Not together with `--grow-context`.
+- The kernel cache of 0.2.1-rc.1 does not fit; the list has 1396 modules.
 
 ## 0.2.1-rc.1
 
