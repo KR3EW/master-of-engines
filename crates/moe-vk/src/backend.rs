@@ -825,6 +825,8 @@ pub struct VkBackend {
     kernels: Kernels,
     cost: CostModel,
     model: DeviceModel,
+    /// With [`VkOptions::prompt_original`]: where the copies for prompts come from.
+    prompt_source: Option<(std::path::PathBuf, LoadOptions)>,
     regions: Regions,
     work: BufferId,
     /// Hidden states of a short pass, copied where the host reads fast
@@ -1068,6 +1070,7 @@ impl VkBackend {
             }
         }
         let mut model = DeviceModel::load(&mut gpu, &mut kernels, dir, &load)?;
+        let prompt_source = opts.prompt_original.then(|| (dir.to_path_buf(), load));
         // Before the first use of a kernel, so that nothing else runs beside its proof.
         model.report.kernels_ahead = gpu.finish_ahead(true);
         let mut vision = None;
@@ -1091,6 +1094,7 @@ impl VkBackend {
         }
         let mut backend = Self::with_model(gpu, kernels, model, opts)?;
         backend.vision = vision;
+        backend.prompt_source = prompt_source;
         Ok(backend)
     }
 
@@ -1439,6 +1443,7 @@ impl VkBackend {
         };
         let picture_rows = crate::pictures::buffer(&mut gpu, model.pictures.as_ref(), MAX_STAGE)?;
         let mut backend = VkBackend {
+            prompt_source: None,
             resident,
             gpu,
             kernels,
@@ -5370,6 +5375,12 @@ fn new_prefill(
     context: u32,
     resident: Option<&crate::prefill::f16::resident::Cache>,
 ) -> Result<Prefill> {
+    if opts.prompt_original && resident.is_none() {
+        // Never the packed ones in their place: rows would change without a word.
+        return Err(Error::Plan(
+            "the original weights for prompts are not on the device".into(),
+        ));
+    }
     let rows = prefill_rows(opts);
     let po = PrefillOptions {
         store: opts.store_precision,

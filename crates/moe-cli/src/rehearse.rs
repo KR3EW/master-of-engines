@@ -32,6 +32,9 @@ pub struct Args {
     /// Go through what `moe tune` does between its measurements instead.
     #[arg(long, conflicts_with = "with")]
     tune: bool,
+    /// With `--tune`: the weights that read prompts.
+    #[arg(long, value_enum, default_value = "packed", requires = "tune")]
+    prompt_weights: crate::model::PromptWeights,
     /// A `tekken.json`, of any model.
     #[arg(long)]
     tekken: Option<PathBuf>,
@@ -271,7 +274,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     std::fs::copy(tekken, model.join("tekken.json"))
         .map_err(|e| format!("{}: {e}", tekken.display()))?;
     if args.tune {
-        return crate::tune::rehearse(&model, args.users);
+        return crate::tune::rehearse(&model, args.users, args.prompt_weights);
     }
     let file = scratch.0.join("profile.json");
     let serve = arguments(&model, &file, args.users, &with)?;

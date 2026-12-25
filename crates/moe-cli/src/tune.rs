@@ -54,6 +54,10 @@ pub struct Args {
     /// the same request still gives the same answer.
     #[arg(long)]
     allow_rounding: bool,
+    /// Weights that read prompts, as for `moe serve`. What is found holds for both; every switch
+    /// can be measured with either.
+    #[arg(long, value_enum, default_value = "packed")]
+    prompt_weights: model::PromptWeights,
     /// Forget what earlier calls measured for this number of users.
     #[arg(long)]
     fresh: bool,
@@ -1349,7 +1353,8 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     // Written now, so that a directory that cannot be used is known before minutes of loading.
     progress.save(&dir, &key)?;
-    let line = backend_args(args.users, args.kernel_cache.as_deref())?;
+    let mut line = backend_args(args.users, args.kernel_cache.as_deref())?;
+    line.prompt_weights = args.prompt_weights;
     if progress.checks.is_empty() {
         progress.checks = check_device(line.kernel_cache_dir())?;
         progress.save(&dir, &key)?;
@@ -1407,8 +1412,12 @@ pub fn run(args: &Args) -> Result<String, String> {
             } else {
                 String::new()
             };
+            let prompts = match args.prompt_weights {
+                model::PromptWeights::Packed => "",
+                model::PromptWeights::Original => " --prompt-weights original",
+            };
             say(&format!(
-                "use it with: moe serve --device-profile {}{users} --tuned",
+                "use it with: moe serve --device-profile {}{users}{prompts} --tuned",
                 crate::profile::NAME
             ));
             say(
@@ -1431,10 +1440,15 @@ pub fn run(args: &Args) -> Result<String, String> {
 /// For `moe rehearse --tune`: goes through all switches on a driver that computes nothing. After
 /// each change the kernels in use have to be exactly those of a fresh start with that switch,
 /// each proven alone twice, and all of them in the list of the profile.
-pub fn rehearse(model: &Path, users: u32) -> Result<String, String> {
+pub fn rehearse(
+    model: &Path,
+    users: u32,
+    prompt_weights: model::PromptWeights,
+) -> Result<String, String> {
     let mut line = backend_args(users, None)?;
     // As `--allow-rounding` opens the model.
     line.copy_blocks = users == 1;
+    line.prompt_weights = prompt_weights;
     let mut base = line.clone();
     base.kernel_cache = None;
     base.resolve_profile()?;

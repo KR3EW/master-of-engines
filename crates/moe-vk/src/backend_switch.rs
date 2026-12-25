@@ -6,12 +6,14 @@
 
 use super::{VkBackend, VkOptions};
 use crate::error::{Error, Result};
+use crate::model::DeviceModel;
 
 impl VkBackend {
     /// Takes the kernels of the write path and the switches of the prompt path that keep the
     /// weights as they are from `to`. The conversations have to be closed. Returns whether the
     /// FP16 copies of the weights are made in another order from now on: both rounds of the
-    /// proof have to make them ([`VkBackend::drop_prompt_path`]).
+    /// proof have to make them ([`VkBackend::drop_prompt_path`]). Copies of the original weights
+    /// ([`VkOptions::prompt_original`]) are written again here instead, from the weight files.
     pub fn switch_to(&mut self, to: &VkOptions) -> Result<bool> {
         if self.pending.is_some() || !self.convs.is_empty() || self.reads_prompt() {
             return Err(Error::Plan(
@@ -28,11 +30,6 @@ impl VkBackend {
         }
         if to.prefill.half_gdp || to.prefill.half_streams || to.prefill.half_experts {
             self.gpu.check_half_buffers()?;
-        }
-        if self.opts.prompt_original {
-            return Err(Error::Plan(
-                "other kernels: not with the original weights for prompts".into(),
-            ));
         }
         let tuning = to
             .kernels
@@ -64,16 +61,54 @@ impl VkBackend {
         // Heads, chains and the prompt path keep pipelines too.
         self.warm_mode(false);
         self.drop_prompt_path(copies);
+        if copies && self.opts.prompt_original {
+            self.reorder_originals()?;
+            return Ok(false);
+        }
         Ok(copies)
     }
 
+    /// Writes the copies of the original weights whose order changed again, into the same buffers.
+    /// If that fails there are no copies, and prompts are refused from then on.
+    fn reorder_originals(&mut self) -> Result<()> {
+        let gone = || Error::Plan("the original weights for prompts are gone".into());
+        let (dir, mut load) = self.prompt_source.clone().ok_or_else(gone)?;
+        let copies = self.resident.take().ok_or_else(gone)?;
+        load.prompt_copies = Some(self.opts.prefill.pdense_blocks);
+        if load.threads == 0 {
+            load.threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        }
+        let (gpu, arena) = (&mut self.gpu, &mut self.model.arena);
+        // Without a device that computes, the checkpoint may be headers alone.
+        let done = if crate::null_driver::enabled() {
+            Ok(())
+        } else {
+            DeviceModel::each_prompt_copy(&dir, &load, true, &mut |(at, name), _, _, copy, _| {
+                let same = arena.plan().placement(at)?.name == name;
+                let to = copies.get(at).filter(|_| same).ok_or_else(gone)?;
+                arena.upload_buffer(gpu, to, &crate::prompt_weights::bytes(copy), load.upload)?;
+                Ok(())
+            })
+        };
+        if let Err(e) = done {
+            copies.free(gpu);
+            return Err(e);
+        }
+        self.resident = Some(copies);
+        Ok(())
+    }
+
     /// Drops what is recorded for prompts, and with `copies` the FP16 copies of the weights. The
-    /// next prompt makes them again.
+    /// next prompt makes them again. Copies of the original weights stay: they are not made from
+    /// what is on the device.
     pub fn drop_prompt_path(&mut self, copies: bool) {
         if let Some(p) = self.prefill.take() {
             p.free(&mut self.gpu);
         }
-        if copies && let Some(r) = self.resident.take() {
+        if copies
+            && !self.opts.prompt_original
+            && let Some(r) = self.resident.take()
+        {
             r.free(&mut self.gpu);
         }
     }
