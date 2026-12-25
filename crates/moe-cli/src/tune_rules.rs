@@ -354,6 +354,12 @@ const EITHER: [[&str; 2]; 3] = [
     ["eight_rows_quad4", "eight_rows_quad8"],
 ];
 
+/// Whether only one of the two can be on.
+#[cfg(test)]
+pub fn exclude_each_other(a: &str, b: &str) -> bool {
+    EITHER.iter().any(|p| p.contains(&a) && p.contains(&b))
+}
+
 /// Switches that are measured only with `--allow-rounding`, and what each may change.
 pub const ASKED_FOR: &[(&str, &str)] = &[
     (

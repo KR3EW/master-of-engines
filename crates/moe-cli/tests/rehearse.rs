@@ -95,7 +95,8 @@ fn every_start_gets_as_far_as_its_first_request() {
     let only = std::env::var("MOE_REHEARSE_USERS").ok();
     let starts: Vec<Vec<&str>> = list
         .lines()
-        .map(|l| l.split('\t').collect())
+        // The last line may have lost its empty end.
+        .map(|l| l.split('\t').chain([""]).take(3).collect())
         .filter(|s: &Vec<&str>| pairs || s[1].matches('+').count() != 1)
         .filter(|s| only.as_ref().is_none_or(|u| u == s[0]))
         .collect();
@@ -116,6 +117,8 @@ fn every_start_gets_as_far_as_its_first_request() {
                 while let Some(s) = starts.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if let Some(what) = fault(s[0], s[1], s[2], tekken) {
                         let start = format!("users {}, `{}`: {what}", s[0], s[1]);
+                        // At once: a run takes long, and what ends it must not hide this.
+                        println!("{start}");
                         faults.lock().unwrap().push(start);
                     }
                 }

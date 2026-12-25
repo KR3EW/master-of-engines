@@ -1899,6 +1899,29 @@ mod tests {
         assert!(seen.insert(of(&["half_gdp", "half_streams"])));
     }
 
+    /// What the profile refuses, and two values of one setting, must be known to the rules: the
+    /// winners are switched on at once.
+    #[test]
+    fn two_winners_can_be_on_together_or_are_known_not_to() {
+        let line = backend_args(1, None).unwrap();
+        for (i, a) in rules::SWITCHES.iter().enumerate() {
+            for b in &rules::SWITCHES[i + 1..] {
+                let two_values = match (a.set, b.set) {
+                    (Set::Write(k, v), Set::Write(l, w)) => k == l && v != w,
+                    _ => false,
+                };
+                let refused = with(&line, &line, &[a.name, b.name]).is_err();
+                assert_eq!(
+                    refused || two_values,
+                    rules::exclude_each_other(a.name, b.name),
+                    "{} and {}",
+                    a.name,
+                    b.name
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_settings_of_every_switch_can_be_made() {
         let line = backend_args(1, None).unwrap();

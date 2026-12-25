@@ -744,6 +744,13 @@ impl Profile {
     fn parse(text: &str) -> Result<Self, String> {
         let v: Self = serde_json::from_str(text).map_err(|e| format!("device profile: {e}"))?;
         let p = &v.prefill;
+        if p.small_experts && p.expert_space {
+            return Err(
+                "device profile: small_experts does not go with expert_space: the small \
+                        expert kernels read the rows without the spare values"
+                    .into(),
+            );
+        }
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
@@ -762,7 +769,7 @@ impl Profile {
             || (p.dense_blocks && !p.pdense_wide)
             || (p.expert_lean && p.pair != "h128v")
             || (p.moe_beside && !p.pdense_x)
-            || (p.expert_space && (p.pair != "h128v" || p.small_experts))
+            || (p.expert_space && p.pair != "h128v")
             || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
             || (p.small_experts && !p.pdense_x)
             || (p.half_gdp && !(p.pdense_wide && p.gdp_fold))

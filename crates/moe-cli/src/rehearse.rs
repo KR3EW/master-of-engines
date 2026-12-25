@@ -138,7 +138,7 @@ fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
         return Some("unplanned replay module");
     }
     if has("small_experts") && has("expert_space") {
-        return Some("unsupported device profile");
+        return Some("small_experts does not go with expert_space");
     }
     let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | Write(..)));
     if with.contains(&"accuracy=close") && with.iter().any(kernels) {
@@ -157,12 +157,13 @@ fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
 /// what all of them do.
 fn whole_sets() -> Vec<Vec<&'static str>> {
     let mut out: Vec<Vec<&str>> = Vec::new();
-    for bits in 0..8 {
+    for bits in 0..16 {
         let one = |i: u32, a: &'static str, b: &'static str| if bits >> i & 1 == 0 { b } else { a };
         let left_out = [
             one(0, "small_experts", "expert_space"),
             one(1, "eight_rows=quad4", "eight_rows=quad8"),
             one(2, "mul_add", "-"),
+            one(3, "draft_group=together", "draft_group=kept"),
         ];
         out.push(
             SWITCHES
@@ -182,7 +183,51 @@ fn whole_sets() -> Vec<Vec<&'static str>> {
     out
 }
 
-/// All starts: the preset, every switch, every pair and [`whole_sets`], for each number of users.
+/// What several switches are worth together was computed for these: first those that keep every
+/// token, then also those that round differently (`moe tune --allow-rounding`).
+const EQUAL: [&str; 5] = [
+    "eight_rows=quad8",
+    "mtp_context",
+    "draft_group=together",
+    "pass_rule=cost",
+    "join_prompts",
+];
+const ROUNDING: [&str; 2] = ["copy_blocks", "mul_add"];
+
+/// [`EQUAL`] alone and with [`ROUNDING`], and then everything `moe tune` can switch on at once
+/// with the options of a server that go with it.
+fn combinations() -> Vec<Vec<&'static str>> {
+    let with = |more: &[&'static str]| [&EQUAL[..], more].concat();
+    let mut out = vec![with(&[]), with(&ROUNDING)];
+    let rounds = |name: &str| {
+        let of = name.split('=').next().unwrap_or(name);
+        crate::tune_rules::SWITCHES
+            .iter()
+            .any(|s| s.rounds && s.name == of)
+    };
+    let whole = whole_sets();
+    for set in [&whole[0], &whole[15]] {
+        let equal = set.iter().copied().filter(|n| !rounds(n));
+        for (names, lines) in [
+            (equal.collect::<Vec<_>>(), &EQUAL[3..]),
+            (
+                set.clone(),
+                &[
+                    "pass_rule=cost",
+                    "join_prompts",
+                    "accuracy=fast",
+                    "prompt_weights=original",
+                ][..],
+            ),
+        ] {
+            out.push([&names[..], lines].concat());
+        }
+    }
+    out
+}
+
+/// All starts: the preset, every switch, every pair, [`whole_sets`] and [`combinations`], for each
+/// number of users.
 fn starts() -> Vec<(u32, Vec<&'static str>)> {
     let names: Vec<&str> = SWITCHES.iter().map(|s| s.0).collect();
     let mut sets = vec![Vec::new()];
@@ -196,6 +241,7 @@ fn starts() -> Vec<(u32, Vec<&'static str>)> {
         }
     }
     sets.extend(whole_sets());
+    sets.extend(combinations());
     let mut out = Vec::new();
     for users in [1, 2, 4, 8] {
         out.extend(sets.iter().map(|s| (users, s.clone())));
@@ -372,11 +418,21 @@ mod tests {
                 .any(|s| s.1 == ["eight_rows=quad4", "eight_rows=quad8"])
         );
         let whole = whole_sets();
-        assert_eq!(whole.len(), 11);
+        assert_eq!(whole.len(), 19);
         let kernels = |s: &&(&str, Place)| !matches!(s.1, Line(_)) && refusal(1, &[s.0]).is_none();
         for s in SWITCHES.iter().filter(kernels) {
             assert!(whole.iter().any(|w| w.contains(&s.0)), "{}", s.0);
         }
-        assert!(whole[..8].iter().all(|w| refusal(8, w).is_none()));
+        assert!(whole[..16].iter().all(|w| refusal(8, w).is_none()));
+        // No set has two values of one switch.
+        for set in whole.iter().chain(&combinations()) {
+            let of = |n: &&str| n.split('=').next().unwrap().to_owned();
+            let keys: std::collections::BTreeSet<String> = set.iter().map(of).collect();
+            assert_eq!(keys.len(), set.len(), "{set:?}");
+        }
+        // Every second one has a switch that rounds differently, the others have none.
+        let changes = |s: &Vec<&str>| s.contains(&"copy_blocks");
+        let changes: Vec<bool> = combinations().iter().map(changes).collect();
+        assert_eq!(changes, [false, true, false, true, false, true]);
     }
 }
