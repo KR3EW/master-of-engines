@@ -4,6 +4,7 @@ The optional `radeon-8060s` profile selects both prompt processing and generatio
 for Mistral 5 Nano on RADV (Mesa 26.3.2). It needs the kernel cache of exactly this
 version of `moe`; see [The kernel cache](#the-kernel-cache) for where it comes from, and
 [Versions of the driver](#versions-of-the-driver) for why no other version of Mesa is accepted.
+`moe doctor` says whether the version of Linux is known to hang this GPU.
 From a writable directory:
 
 ```sh

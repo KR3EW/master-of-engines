@@ -94,7 +94,8 @@ start is long: with the model files not in memory the server of 0.1.2 was ready 
 starts we measured. With the device profile it reads text only, no images.
 
 **Linux 7.3 to 7.3.10 and the release candidates of 7.4 can hang the GPU of this chip**
-([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)). Use 7.3.11 or later, or 7.4; `uname -r` shows your version.
+([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)). Use 7.3.11 or later, or 7.4; `uname -r` shows your version, and
+from 0.2.3 on `moe doctor` says what is known about it.
 We know of no such report with MoE, but cannot rule it out.
 
 ## Install and run

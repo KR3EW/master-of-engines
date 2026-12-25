@@ -536,6 +536,12 @@ pub fn run(args: &Args) -> Result<String, String> {
         let plan = model::plan_only(&args.model, &backend)?;
         return Ok(plan.to_string());
     }
+    if backend.profile.is_some()
+        && !backend.rehearsal
+        && let Some(warning) = crate::doctor::warning_here()
+    {
+        log(&json!({"event": "linux", "warning": warning}));
+    }
     // Before the model is loaded, like everything that can be wrong with the arguments.
     if args.read_first.len() > crate::begin::MOST {
         return Err(format!(

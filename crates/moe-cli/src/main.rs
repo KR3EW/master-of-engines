@@ -4,6 +4,7 @@ mod batch;
 mod begin;
 mod calibrate;
 mod check;
+mod doctor;
 mod generate;
 mod inspect;
 mod kernels;
@@ -74,6 +75,9 @@ enum Command {
     /// Compare the weight files with their checksums: the published ones if they lie beside the
     /// files, and those of an earlier check. Reads everything; needs no device.
     Check(check::Args),
+    /// Say what is known about the version of Linux this machine runs: some can hang the GPU.
+    /// Opens no device and changes nothing.
+    Doctor,
 }
 
 fn main() -> ExitCode {
@@ -87,6 +91,7 @@ fn main() -> ExitCode {
         Command::Rehearse(args) => rehearse::run(args),
         Command::Tune(args) => tune::run(args),
         Command::Check(args) => check::run(args),
+        Command::Doctor => Ok(doctor::run()),
     };
     match result {
         Ok(text) => {
