@@ -75,6 +75,12 @@ pub struct EngineStats {
     pub byte_evictions: u64,
     /// Idle conversations closed because the machine had no memory for more tokens.
     pub room_evictions: u64,
+    /// Times an answer paused because others had been promised the rest of the memory.
+    pub room_pauses: u64,
+    /// Requests that gave their memory to older ones and were computed once more.
+    pub room_restarts: u64,
+    /// Answers that ended because even alone they had no more room.
+    pub room_stops: u64,
     /// Times the buffers for reading prompts went back to make room.
     pub buffers_spared: u64,
     /// Times memory kept for the rest of the machine was opened to spare a long conversation.
@@ -321,6 +327,9 @@ impl EngineStats {
                 "evictions": self.evictions,
                 "byte_evictions": self.byte_evictions,
                 "room_evictions": self.room_evictions,
+                "room_pauses": self.room_pauses,
+                "room_restarts": self.room_restarts,
+                "room_stops": self.room_stops,
                 "buffers_spared": self.buffers_spared,
                 "reserve_opened": self.reserve_opened,
                 "disk_saved": self.disk_saved,

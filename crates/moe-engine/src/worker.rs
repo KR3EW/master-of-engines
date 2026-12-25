@@ -18,6 +18,7 @@ use moe_draft::{
 };
 use moe_sample::{LogprobSpace, SamplerParams};
 
+use crate::again::Again;
 use crate::disk::{Answer, Disk, DiskCounters, Fetching, OnDisk, Order, Saving};
 use crate::pictures::PictureShelf;
 use crate::reuse::{Lot, Parked, worth_parking};
@@ -32,6 +33,14 @@ pub(crate) trait Sink: Send {
     fn send(&mut self, event: Event) -> bool;
     /// `true` once the receiver asked to stop or went away.
     fn cancelled(&self) -> bool;
+    /// Tokens the receiver has of an answer that is computed once more ([`Again`]).
+    fn written(&self) -> u32 {
+        0
+    }
+    /// The answer begins once more after `written`; `false`: this sink cannot hold them back.
+    fn rewind(&mut self, _written: &[u32]) -> bool {
+        false
+    }
 }
 
 /// What the handle sends to the worker.
@@ -138,8 +147,12 @@ pub(crate) struct Counters {
     /// Times the buffers for reading prompts went back to make room.
     buffers_spared: u64,
     reserve_opened: u64,
-    /// Answers ended early for the same reason.
+    /// Answers ended early because even alone they had no more room.
     room_stops: u64,
+    /// Times an answer paused until others had ended.
+    room_pauses: u64,
+    /// Requests that gave their memory to older ones and began once more.
+    room_restarts: u64,
     logit_rows_read: u64,
     picked_rows: u64,
     head_shortcuts: u64,
@@ -976,6 +989,8 @@ struct Job {
     /// Answer tokens the machine has promised room for; extended in pieces of
     /// [`ANSWER_ROOM`] while there is room.
     promised: u32,
+    /// Writes no tokens until there is room for more ([`Worker::keep_promises`]).
+    halted: bool,
     /// Pictures still to compute before the prompt can be read; `None`: not looked at yet.
     due: Option<VecDeque<usize>>,
     /// The prefill of the prompt, while it runs.
@@ -1476,6 +1491,12 @@ enum Room {
 /// Tokens of an answer a request must have room for when it begins, and by which its room is
 /// extended.
 const ANSWER_ROOM: u32 = 1024;
+/// Tokens the answer to a request must have room for when it begins; `written` of them are
+/// computed once more.
+fn answer_room(request: &Request, written: u32) -> u32 {
+    request.max_tokens.min(written.saturating_add(ANSWER_ROOM))
+}
+
 /// Tokens a pass may add to a conversation, drafts included.
 const PASS_ROOM: u32 = 16;
 
@@ -1859,9 +1880,77 @@ impl<B: Backend> Worker<B> {
         if self.jobs.len() == 1 && self.waiting.is_empty() {
             return false;
         }
-        let message = "the request in the background made room for another one";
-        self.finish_job(index, Finish::Error(message.to_owned()), false);
+        if self.joint.contains(&self.jobs[index].conv) {
+            return false;
+        }
+        self.put_back(index);
         true
+    }
+
+    /// Takes a request out as if it had not been let in: its conversation is idle, so that its
+    /// memory can go, and it is computed once more when there is room. The same seed gives the
+    /// same tokens; those that were sent are not sent again ([`Again`]).
+    fn put_back(&mut self, index: usize) {
+        let mut job = self.jobs.remove(index);
+        let written = self.driver.remove(job.conv).unwrap_or_default();
+        self.shared.picks.borrow_mut().remove(&job.conv);
+        self.shared.predictions.borrow_mut().remove(&job.conv);
+        self.shared.shortlist.borrow_mut().forget(job.conv);
+        self.clock += 1;
+        let known = self.stop_reading(&mut job);
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        core.counters.room_restarts += 1;
+        if known {
+            if let Some(rec) = core.convs.get_mut(&job.conv) {
+                rec.busy = false;
+                rec.last_used = self.clock;
+            }
+        } else {
+            core.convs.remove(&job.conv);
+            let _ = core
+                .backend
+                .close(job.conv)
+                .inspect_err(|e| audit_failure(e));
+        }
+        drop(guard);
+        self.totals.requests -= 1;
+        self.totals.prompt_tokens -= job.request.prompt.len() as u64;
+        self.totals.cached_tokens -= u64::from(job.cached);
+        job.request.seed = Some(job.seed);
+        if !job.sink.rewind(&written) && !written.is_empty() {
+            job.sink = Box::new(Again::new(job.sink, written, job.first_token, job.cached));
+        }
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let waiting = (job.request, job.sink, job.submitted);
+        if job.background {
+            self.background_cached = None;
+            self.background.push_front(waiting);
+        } else {
+            self.waiting.push_front(waiting);
+            // Not before one of the others has ended.
+            self.blocked = Some(self.jobs.len());
+        }
+    }
+
+    /// The request that came last gives its memory to the others and begins once more later. The
+    /// oldest one never does, so that there is always one that ends. `false`: there is no other.
+    fn give_up_room(&mut self) -> bool {
+        let others = || {
+            let jobs = self.jobs.iter().enumerate();
+            jobs.filter(|(_, j)| !j.background)
+        };
+        let Some((oldest, _)) = others().min_by_key(|(i, j)| (j.submitted, *i)) else {
+            return false;
+        };
+        let last = others()
+            .filter(|(i, j)| *i != oldest && !self.joint.contains(&j.conv))
+            .max_by_key(|(i, j)| (j.submitted, *i))
+            .map(|(i, _)| i);
+        if let Some(index) = last {
+            self.put_back(index);
+        }
+        last.is_some()
     }
 
     /// A writing pass; while others take long, now and then one for the background alone, so
@@ -1886,7 +1975,7 @@ impl<B: Backend> Worker<B> {
         let others: Vec<u64> = self
             .jobs
             .iter()
-            .filter(|j| !j.background && j.writing_since.is_some())
+            .filter(|j| !j.background && !j.halted && j.writing_since.is_some())
             .map(|j| j.conv)
             .collect();
         for &other in &others {
@@ -2136,11 +2225,10 @@ impl<B: Backend> Worker<B> {
     /// Whether the machine can take this prompt and the beginning of its answer. Closes idle
     /// conversations first. While other requests hold room that would be enough, this one
     /// waits; only what does not fit alone is refused.
-    fn room_for(&mut self, request: &Request, reuse: usize) -> Room {
+    fn room_for(&mut self, request: &Request, reuse: usize, written: u32) -> Room {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        let need =
-            (request.prompt.len() - reuse) as u64 + u64::from(request.max_tokens.min(ANSWER_ROOM));
+        let need = (request.prompt.len() - reuse) as u64 + u64::from(answer_room(request, written));
         // The full reserve again, unless it is still needed.
         core.backend.dip_into_reserve(false);
         let (held, promised) = promises(&self.jobs, core);
@@ -2610,7 +2698,7 @@ impl<B: Backend> Worker<B> {
                         None => cached,
                     };
                     self.totals.cached_tokens += u64::from(cached);
-                    let refused = match self.room_for(&request, reuse) {
+                    let refused = match self.room_for(&request, reuse, sink.written()) {
                         Room::Now => None,
                         Room::Never(message) => Some(message),
                         Room::Later => {
@@ -2636,8 +2724,9 @@ impl<B: Backend> Worker<B> {
                             cached,
                         });
                     }
-                    let promised = request.max_tokens.min(ANSWER_ROOM);
+                    let promised = answer_room(&request, sink.written());
                     self.jobs.push(Job {
+                        halted: false,
                         background,
                         conv,
                         promised,
@@ -3019,6 +3108,10 @@ impl<B: Backend> Worker<B> {
         match step {
             Ok(None) => {}
             Ok(Some(reason)) => self.finish(index, finish_of(reason), true),
+            // Nothing was read: with the memory of a request that came later it goes on.
+            Err(message)
+                if message.starts_with(NO_ROOM) && self.joint.is_empty() && self.give_up_room() => {
+            }
             Err(message) => self.finish(index, Finish::Error(message), false),
         }
     }
@@ -3527,59 +3620,61 @@ impl<B: Backend> Worker<B> {
         !self.waiting.is_empty() || self.jobs.iter().any(|j| j.writing_since.is_none())
     }
 
-    /// Extends the room of answers that reach the end of theirs, and ends answers beyond it
-    /// before they take what others were promised. Nothing without a backend that counts.
+    /// Extends the room of answers that reach the end of theirs, the oldest first. One that gets
+    /// no more pauses, so that it does not take what others were promised, and goes on when they
+    /// have ended. If all of them pause, the last one gives its memory up. Nothing without a
+    /// backend that counts.
     fn keep_promises(&mut self) {
+        if !self.core.borrow().backend.tends_memory() {
+            return;
+        }
         let reading = self.reading();
         loop {
-            let beyond = {
+            let mut order: Vec<usize> = (0..self.jobs.len()).collect();
+            order.sort_by_key(|&i| (self.jobs[i].submitted, i));
+            for i in order {
+                let j = &self.jobs[i];
+                // A pass can add a few tokens; the next piece is asked for before.
+                if j.writing_since.is_none()
+                    || j.promised >= j.request.max_tokens
+                    || j.sent + PASS_ROOM < j.promised
+                {
+                    continue;
+                }
                 let mut guard = self.core.borrow_mut();
                 let core = &mut *guard;
-                if !core.backend.tends_memory() {
-                    return;
-                }
-                for i in 0..self.jobs.len() {
-                    let j = &self.jobs[i];
-                    // A pass can add a few tokens; the next piece is asked for before.
-                    if j.writing_since.is_none()
-                        || j.promised >= j.request.max_tokens
-                        || j.sent + PASS_ROOM < j.promised
-                    {
-                        continue;
-                    }
-                    let piece = ANSWER_ROOM.min(j.request.max_tokens - j.promised);
-                    let (_, open) = promises(&self.jobs, core);
-                    let need = open + u64::from(piece);
-                    while core.backend.tokens_left() < need
-                        && free_one(core, &mut self.lot, self.clock, reading, false)
-                    {
-                    }
-                    if core.backend.tokens_left() >= need {
-                        self.jobs[i].promised += piece;
-                    }
-                }
+                let piece = ANSWER_ROOM.min(j.request.max_tokens - j.promised);
                 let (_, open) = promises(&self.jobs, core);
-                if core.backend.tokens_left() >= open + u64::from(PASS_ROOM) {
-                    return;
+                let need = open + u64::from(piece);
+                while core.backend.tokens_left() < need
+                    && free_one(core, &mut self.lot, self.clock, reading, false)
+                {}
+                let fits = core.backend.tokens_left() >= need;
+                let job = &mut self.jobs[i];
+                if fits {
+                    job.promised += piece;
+                } else if !job.halted {
+                    core.counters.room_pauses += 1;
                 }
-                let beyond = |j: &Job| (j.sent + PASS_ROOM).saturating_sub(j.promised);
-                self.jobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, j)| {
-                        j.writing_since.is_some()
-                            && j.promised < j.request.max_tokens
-                            && beyond(j) > 0
-                    })
-                    .max_by_key(|(i, j)| (beyond(j), *i))
-                    .map(|(i, _)| i)
-            };
-            let Some(index) = beyond else {
+                if job.halted == fits {
+                    job.halted = !fits;
+                    drop(guard);
+                    if !self.jobs[i].background {
+                        self.driver.set_paused(self.jobs[i].conv, !fits);
+                    }
+                }
+            }
+            let goes_on = |j: &Job| !j.background && !j.halted;
+            if !self.jobs.iter().any(|j| j.halted) || self.jobs.iter().any(goes_on) {
                 return;
-            };
-            if self.drop_background() {
+            }
+            if self.drop_background() || self.give_up_room() {
                 continue;
             }
+            // One answer has all the memory there is: it ends as if its length were reached.
+            let Some(index) = self.jobs.iter().position(|j| j.halted) else {
+                return;
+            };
             self.core.borrow_mut().counters.room_stops += 1;
             self.finish(index, Finish::Length, true);
         }
@@ -3593,7 +3688,7 @@ impl<B: Backend> Worker<B> {
         }
         self.jobs
             .iter()
-            .filter(|j| j.writing_since.is_some() && !j.background)
+            .filter(|j| j.writing_since.is_some() && !j.background && !j.halted)
             .filter(|j| j.admitted.elapsed() >= after)
             .min_by_key(|j| j.admitted)
             .map(|j| j.conv)
@@ -3605,9 +3700,9 @@ impl<B: Backend> Worker<B> {
         if self.driver.active() == 0 {
             return;
         }
-        // Every writing conversation may take a few rows. Without memory for them the answer
-        // farthest beyond the room it was admitted with ends here, as if its length had been
-        // reached; if none is beyond it, the one that began last.
+        // Every writing conversation may take a few rows. If the rest of the machine took what
+        // they were promised, the request that came last makes room; an answer that is alone
+        // ends as if its length had been reached.
         let reading_now = self.reading();
         loop {
             let rows = 16 * self.driver.active() as u64;
@@ -3621,27 +3716,19 @@ impl<B: Backend> Worker<B> {
             );
             match fits {
                 Ok(true) => break,
-                Ok(false) if self.drop_background() => {
+                Ok(false) if self.drop_background() || self.give_up_room() => {
                     if self.driver.active() == 0 {
                         return;
                     }
                 }
                 Ok(false) => {
-                    let beyond = |j: &Job| j.sent.saturating_sub(j.promised);
-                    let Some((index, _)) = self
-                        .jobs
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, j)| j.writing_since.is_some())
-                        .max_by_key(|(i, j)| (beyond(j), *i))
-                    else {
+                    let writes = |j: &Job| j.writing_since.is_some();
+                    let Some(index) = self.jobs.iter().position(writes) else {
                         return;
                     };
                     self.core.borrow_mut().counters.room_stops += 1;
                     self.finish(index, Finish::Length, true);
-                    if self.driver.active() == 0 {
-                        return;
-                    }
+                    return;
                 }
                 Err(message) => {
                     for index in (0..self.jobs.len()).rev() {
@@ -3710,7 +3797,7 @@ impl<B: Backend> Worker<B> {
             self.shared.shortlist.borrow_mut().record(conv, token);
             let logprob = self.shared.logprobs.borrow_mut().remove(&(conv, position));
             job.sent += 1;
-            if job.first_token.is_none() {
+            if job.first_token.is_none() && job.sink.written() == 0 {
                 let waited = job.submitted.elapsed();
                 job.first_token = Some(waited);
                 let counters = &mut self.core.borrow_mut().counters;
@@ -3834,6 +3921,9 @@ impl<B: Backend> Worker<B> {
             max_held_bytes: self.config.max_held_bytes,
             byte_evictions: core.counters.byte_evictions,
             room_evictions: core.counters.room_evictions,
+            room_pauses: core.counters.room_pauses,
+            room_restarts: core.counters.room_restarts,
+            room_stops: core.counters.room_stops,
             buffers_spared: core.counters.buffers_spared,
             reserve_opened: core.counters.reserve_opened,
             disk_saved: disk.saved,

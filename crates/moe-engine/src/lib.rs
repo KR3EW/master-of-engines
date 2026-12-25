@@ -27,6 +27,7 @@
 //!
 //! The feature `server` (on by default) adds the implementation of `moe_server::Engine`.
 
+mod again;
 pub mod cost;
 mod disk;
 mod engine;

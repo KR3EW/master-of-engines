@@ -1,7 +1,8 @@
 //! What the engine does when the machine has no memory for more tokens: idle
 //! conversations go first, a prompt that cannot fit is refused with a
-//! message, an answer that runs out ends as if its length were reached. The
-//! engine keeps working and unread memory is never touched.
+//! message, an answer waits for others to end or gives its memory to them and
+//! is computed once more. Only one that is alone and has all the memory ends
+//! as if its length were reached. Unread memory is never touched.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -254,7 +255,7 @@ fn a_prompt_waits_while_another_request_holds_the_room() {
 }
 
 #[test]
-fn the_answer_beyond_its_room_ends_first() {
+fn the_answer_beyond_its_room_pauses_and_goes_on() {
     let (e, _, _) = engine_for(3700, 2);
     let long = start(&e, text(1, 100), 30_000);
     let mut seen = 0;
@@ -274,6 +275,73 @@ fn the_answer_beyond_its_room_ends_first() {
         summary.finish
     );
     assert!(seen + rest.len() > 1024, "{}", rest.len());
+    let stats = e.stats();
+    assert!(stats.room_pauses > 0, "{stats:?}");
+}
+
+/// Several users with prompts and answers of any length, far more together than there is room
+/// for: everybody gets the whole answer, and the one written alone.
+#[test]
+fn nobody_loses_an_answer_when_the_room_runs_out() {
+    let mut mixed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: u64| {
+        mixed ^= mixed << 13;
+        mixed ^= mixed >> 7;
+        mixed ^= mixed << 17;
+        (mixed % n) as usize
+    };
+    let (alone, _, _) = engine(1_000_000);
+    let (mut pauses, mut restarts) = (0, 0);
+    for round in 0..40u32 {
+        let users = [2, 4, 8][round as usize % 3];
+        // Every request fits alone.
+        let room = 5200 + next(3000) as u64;
+        let (e, _, _) = engine_with(room, users, 64);
+        let asked: Vec<(u32, usize, u32)> = (0..users as u32 + 3)
+            .map(|i| (100 * round + i, 50 + next(2000), 1 + next(3000) as u32))
+            .collect();
+        let runs: Vec<_> = asked
+            .iter()
+            .map(|&(seed, len, max)| start(&e, text(seed, len), max))
+            .collect();
+        for (run, &(seed, len, max)) in runs.into_iter().zip(&asked) {
+            let (got, summary) = run.collect().unwrap();
+            let (want, whole) = start(&alone, text(seed, len), max).collect().unwrap();
+            assert!(
+                got == want && summary.finish == whole.finish,
+                "round {round}, {users} users, room {room}, {len} + {max}: {} of {} {:?}",
+                got.len(),
+                want.len(),
+                summary.finish
+            );
+            assert_eq!(summary.completion_tokens as usize, want.len());
+            assert_eq!(summary.prompt_tokens as usize, len);
+        }
+        let stats = e.stats();
+        assert_eq!((stats.room_stops, stats.failed, stats.queued), (0, 0, 0));
+        assert_eq!(stats.completed, asked.len() as u64);
+        (pauses, restarts) = (pauses + stats.room_pauses, restarts + stats.room_restarts);
+    }
+    println!("{pauses} pauses, {restarts} restarts");
+    assert!(pauses > 5 && restarts > 2, "{pauses}, {restarts}");
+}
+
+/// Who leaves while the answer waits to be computed once more takes nothing along.
+#[test]
+fn a_client_may_leave_while_its_answer_waits() {
+    let (e, _, _) = engine_for(4200, 2);
+    let first = start(&e, text(1, 1000), 3000);
+    let second = start(&e, text(2, 1000), 3000);
+    let end = Instant::now() + Duration::from_secs(60);
+    while e.stats().room_restarts == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(e.stats().room_restarts > 0);
+    drop(second);
+    let (tokens, summary) = first.collect().unwrap();
+    assert_eq!((tokens.len(), summary.finish), (3000, Finish::Length));
+    let (n, _) = ask(&e, text(3, 500), 10);
+    assert_eq!(n, 10);
 }
 
 #[test]
