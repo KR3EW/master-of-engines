@@ -23,7 +23,9 @@ everything else that runs makes the measurement less certain.
 | `--fresh` | forget what earlier calls measured for this number of users |
 
 The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the
-next call goes on with what is left. If the file of `--head-screen` is missing, `moe tune` makes it first, once, and
+next call goes on with what is left. One call should do for everything without `--allow-rounding`, except with eight users:
+there `mtp_context` waits for a second one. With `--allow-rounding`, one user may need a second call and eight users do.
+`--quick` with eight users has time for one switch only, so leave it out there. If the file of `--head-screen` is missing, `moe tune` makes it first, once, and
 loads the model again; that takes some minutes and is not part of the limit.
 
 ## What it does
@@ -52,7 +54,9 @@ A switch is only on if all of this holds:
 
 With `--users`, everybody writes English first and then everybody German, and both are measured and shown apart, because
 drafts are accepted at other rates. A switch such as `--pass-rule cost` wins if one language reaches the threshold and the
-other does not get clearly slower.
+other does not get clearly slower. `attn_fetch` and `attn_uniform` are measured again with several users
+(`attn_fetch_users`, `attn_uniform_users`), because passes of four and eight rows spend more time in the attention. They
+need 1 % in one of the two languages.
 
 A small real gain can fail this. That is intended: without the fourth rule, a switch without any effect would win in
 about one of six cases. With it, simulated switches without effect won in at most one of twenty. The same holds for the
@@ -68,8 +72,13 @@ not even measured. They compute the same sums with another rounding:
 |---|---|---|
 | `copy_blocks` | long passages an answer copies are checked on the path that reads prompts; one user who writes alone | files 10 % faster on average |
 | `mul_add` | the products of the write path round once per weight instead of twice, in every answer | 0.4 ms per pass of two rows, 0.6 of four or 3 of eight |
+| `mul_add_waves` | `mul_add` and `gdp_waves` at once; the waves themselves change no bit | that of `mul_add` |
 | `small_experts` | short groups of rows of a prompt go through other expert kernels; not together with `expert_space` | 25 ms per prompt of 500 tokens |
 | `half_gdp`, `half_streams`, `half_experts` | what one kernel that reads prompts leaves for the next is rounded to 16 bits | long prompts 1 % faster |
+
+`mul_add` and `gdp_waves` shorten the same kernel, so their gains do not add up. Each is measured alone and both at once
+(`mul_add_waves`, not with `--quick`), and what gained most stays. If both at once are not the best, only the better one of
+the two is on.
 
 **What can change:** where two words are nearly equally likely, the other one can be chosen, and from there on it is
 another answer. The same request still gives the same answer every time.

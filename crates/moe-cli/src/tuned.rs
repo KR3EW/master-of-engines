@@ -252,16 +252,16 @@ pub fn write(file: &Path, text: &str) -> Result<(), String> {
 pub fn settings(names: &[&str]) -> BTreeMap<String, Value> {
     let mut plain = json!({"prefill": {}, "write": {"fast": {}}});
     rules::apply(&mut plain, names);
-    let place = |n: &&str| {
-        let (path, value) = match rules::find(n)?.set {
-            Set::Prefill(k) => (format!("prefill.{k}"), plain["prefill"][k].clone()),
-            Set::Write(k, _) => (format!("write.fast.{k}"), plain["write"]["fast"][k].clone()),
-            Set::Top(k, _) => (k.to_owned(), plain[k].clone()),
-            Set::Option(k, v) => (format!("--{}", k.replace('_', "-")), v.into()),
-        };
-        Some((path, value))
+    let fast = |k: &str| (format!("write.fast.{k}"), plain["write"]["fast"][k].clone());
+    let place = |n: &&str| match rules::find(n).map(|s| s.set) {
+        None => Vec::new(),
+        Some(Set::Prefill(k)) => vec![(format!("prefill.{k}"), plain["prefill"][k].clone())],
+        Some(Set::Write(k, _)) => vec![fast(k)],
+        Some(Set::Writes(list)) => list.iter().map(|(k, _)| fast(k)).collect(),
+        Some(Set::Top(k, _)) => vec![(k.to_owned(), plain[k].clone())],
+        Some(Set::Option(k, v)) => vec![(format!("--{}", k.replace('_', "-")), v.into())],
     };
-    names.iter().filter_map(place).collect()
+    names.iter().flat_map(place).collect()
 }
 
 /// For `moe serve --tuned`: puts the profile and the options into the arguments. What was used,
@@ -438,7 +438,11 @@ mod tests {
             let mut v = crate::profile::preset().unwrap();
             rules::apply(&mut v, &[s.name]);
             let settings = settings(&[s.name]);
-            assert_eq!(settings.len(), 1);
+            let several = match s.set {
+                Set::Writes(list) => list.len(),
+                _ => 1,
+            };
+            assert_eq!(settings.len(), several);
             if !matches!(s.set, Set::Option(..)) {
                 assert_ne!(v, crate::profile::preset().unwrap(), "{}", s.name);
                 assert!(

@@ -419,6 +419,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["write"]["fast"]["mul_add"] = "fma".into();
     add("switches-fma".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The same modules of the GDP input in waves of 32 lanes.
+    let mut waves = v.clone();
+    waves["write"]["fast"]["gdp_waves"] = "w32".into();
+    add("fma-waves".into(), &waves, &CONTEXTS[3..4], &CHUNKS[..1])?;
     v["write"]["fast"]["mtp_context"] = "rows".into();
     add("fma-context".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     for name in ["quad4", "quad8"] {

@@ -57,6 +57,8 @@ pub enum Set {
     Write(&'static str, &'static str),
     /// At the top of the profile.
     Top(&'static str, Setting),
+    /// Several of them as one switch.
+    Writes(&'static [(&'static str, &'static str)]),
     /// An option of `moe serve`.
     Option(&'static str, &'static str),
 }
@@ -134,7 +136,7 @@ pub const LAST_FIRST: &str = "last_first_token_ms";
 
 use Need::{Amount, Percent};
 use Part::{Prompts, Rounding, Sampling, Together, Writing};
-use Set::{Option as Line, Prefill, Top, Write};
+use Set::{Option as Line, Prefill, Top, Write, Writes};
 
 /// All switches that are off in the profile and can change while the weights stay, in the order
 /// they are measured: by the gain counted or computed for them, not measured.
@@ -284,6 +286,14 @@ pub const SWITCHES: &[Switch] = &[
         Write("mul_add", "fma"),
         &[Amount(PASS[1].0, 0.4), Amount(PASS[3].0, 3.0)],
     ))),
+    // Both shorten the arithmetic of the GDP input, and what is left of it with one depends on the
+    // other.
+    rounds(switch(
+        "mul_add_waves",
+        Rounding,
+        Writes(MUL_ADD_WAVES),
+        &[Amount(PASS[1].0, 0.4), Amount(PASS[3].0, 3.0)],
+    )),
     quick(rounds(switch(
         "mul_add_users",
         Together,
@@ -322,6 +332,18 @@ pub const SWITCHES: &[Switch] = &[
         &[Amount(PASS[3].0, 1.0)],
     )),
     switch(
+        "attn_fetch_users",
+        Together,
+        Write("attn_fetch", "together"),
+        &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
+    ),
+    switch(
+        "attn_uniform_users",
+        Together,
+        Write("attn_uniform", "cast"),
+        &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
+    ),
+    switch(
         "eight_rows_quad4",
         Together,
         Write("eight_rows", "quad4"),
@@ -339,12 +361,27 @@ pub const SWITCHES: &[Switch] = &[
         Write("mtp_context", "rows"),
         &[Amount(PASS[2].0, 0.3), Amount(PASS[3].0, 0.3)],
     ),
+    // Behind the others: what rounds differently shares no measurement with its neighbours.
+    rounds(switch(
+        "mul_add_waves_users",
+        Together,
+        Writes(MUL_ADD_WAVES),
+        &[Amount(PASS[2].0, 0.6), Amount(PASS[3].0, 3.0)],
+    )),
     switch(
         "head_rank",
         Sampling,
         Write("head_rank", "free"),
         &[Percent(TOP_P, 1.0), Percent(TOP_K, 1.0)],
     ),
+];
+
+const MUL_ADD_WAVES: &[(&str, &str)] = &[("mul_add", "fma"), ("gdp_waves", "w32")];
+
+/// Switches that are two others at once, and those two.
+const BOTH: [(&str, [&str; 2]); 2] = [
+    ("mul_add_waves", ["mul_add", "gdp_waves"]),
+    ("mul_add_waves_users", ["mul_add_users", "gdp_waves_users"]),
 ];
 
 /// Switches that exclude each other: the one that gains more stays.
@@ -357,7 +394,8 @@ const EITHER: [[&str; 2]; 3] = [
 /// Whether only one of the two can be on.
 #[cfg(test)]
 pub fn exclude_each_other(a: &str, b: &str) -> bool {
-    EITHER.iter().any(|p| p.contains(&a) && p.contains(&b))
+    let in_it = |both: &str, one: &str| BOTH.iter().any(|(b, of)| *b == both && of.contains(&one));
+    EITHER.iter().any(|p| p.contains(&a) && p.contains(&b)) || in_it(a, b) || in_it(b, a)
 }
 
 /// Switches that are measured only with `--allow-rounding`, and what each may change.
@@ -374,6 +412,14 @@ pub const ASKED_FOR: &[(&str, &str)] = &[
     (
         "mul_add_users",
         "the products of the write path round once per weight instead of twice, in every answer",
+    ),
+    (
+        "mul_add_waves",
+        "the same as mul_add; the waves of the GDP input change no bit",
+    ),
+    (
+        "mul_add_waves_users",
+        "the same as mul_add_users; the waves of the GDP input change no bit",
     ),
     (
         "half_gdp",
@@ -404,6 +450,11 @@ pub fn apply(profile: &mut Value, names: &[&str]) {
         match s.set {
             Prefill(key) => profile["prefill"][key] = true.into(),
             Write(key, value) => profile["write"]["fast"][key] = value.into(),
+            Writes(list) => {
+                for (key, value) in list {
+                    profile["write"]["fast"][key] = (*value).into();
+                }
+            }
             Top(key, Setting::On) => profile[key] = true.into(),
             Top(key, Setting::Number(n)) => profile[key] = n.into(),
             Line(..) => {}
@@ -687,7 +738,9 @@ pub fn small(
     if names.len() > 1 { names } else { Vec::new() }
 }
 
-/// The winners that can be on together.
+/// The winners that can be on together. Of a switch that is two others at once and of those two,
+/// what gained most stays: where both at once were measured and are not the best, the better one
+/// of the two is on alone.
 pub fn together(verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
     let gain = |name: &str| match verdicts.get(name) {
         Some(Verdict::Faster(g)) => Some(*g),
@@ -699,8 +752,22 @@ pub fn together(verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
             name == pair[if a >= b { 1 } else { 0 }] && a.min(b) > f64::MIN
         })
     };
+    let beaten = |name: &str| {
+        BOTH.iter().any(|(both, [a, b])| {
+            let of = |n: &str| gain(n).unwrap_or(f64::MIN);
+            let (one, better) = if of(a) >= of(b) { (b, a) } else { (a, b) };
+            let measured = !matches!(verdicts.get(*both), None | Some(Verdict::NotMeasured(_)));
+            if of(both) > of(better) {
+                name == *a || name == *b
+            } else {
+                name == *both || measured && name == *one
+            }
+        })
+    };
     let names = SWITCHES.iter().map(|s| s.name);
-    names.filter(|n| gain(n).is_some() && !loses(n)).collect()
+    names
+        .filter(|n| gain(n).is_some() && !loses(n) && !beaten(n))
+        .collect()
 }
 
 /// Whether all winners at once are as good as they were one by one: the same tokens, nothing
@@ -865,7 +932,7 @@ mod tests {
             .filter(|s| s.rounds)
             .map(|s| s.name)
             .collect();
-        assert_eq!(list.len(), 7);
+        assert_eq!(list.len(), 9);
         for name in list {
             assert_eq!(asked_for(name, false), name == "small_experts");
             assert!(asked_for(name, true));
@@ -975,6 +1042,31 @@ mod tests {
         let mut one = verdicts(2.0, 5.0);
         one.insert("expert_space".into(), Verdict::NotFaster);
         assert_eq!(together(&one), ["small_experts", "join"]);
+    }
+
+    /// Two switches and both at once: whatever gained most, and never two of them that were
+    /// measured to be worse together.
+    #[test]
+    fn of_two_switches_and_both_at_once_the_best_stays() {
+        for (both, [a, b]) in BOTH {
+            let of = |x: Option<f64>, y: Option<f64>, z: Verdict| {
+                let one = |g: Option<f64>| g.map_or(Verdict::NotFaster, Verdict::Faster);
+                let list = [(a, one(x)), (b, one(y)), (both, z)];
+                together(&list.map(|(n, v)| (n.to_owned(), v)).into())
+            };
+            let not_yet = || Verdict::NotMeasured("not yet".into());
+            let set = |names: &[&str]| -> Vec<&str> {
+                let list = SWITCHES.iter().map(|s| s.name);
+                list.filter(|n| names.contains(n)).collect()
+            };
+            assert_eq!(of(Some(4.0), Some(3.0), Verdict::Faster(6.0)), [both]);
+            assert_eq!(of(None, None, Verdict::Faster(1.5)), [both]);
+            assert_eq!(of(Some(4.0), Some(3.0), Verdict::Faster(3.5)), [a]);
+            assert_eq!(of(Some(3.0), Some(4.0), Verdict::WithinNoise), [b]);
+            assert_eq!(of(None, Some(4.0), Verdict::OtherTokens), [b]);
+            // Nobody knows yet: the winners are measured together anyway.
+            assert_eq!(of(Some(4.0), Some(3.0), not_yet()), set(&[a, b]));
+        }
     }
 
     /// Normal numbers, the same in every run.

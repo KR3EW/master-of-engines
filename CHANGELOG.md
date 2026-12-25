@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.3
+
+Not released yet.
+
+### Added
+
+- `moe tune --users 2`, `4` and `8` also measure `attn_fetch` and `attn_uniform`. Until now only one user did.
+- `moe tune --allow-rounding` also measures `mul_add` and `gdp_waves` at once, for one user and for several, without
+  `--quick`. What gains most stays: one of them, or both. Neither this nor the line above needs a kernel that 0.2.2 does
+  not have.
+
+Nothing here has run on a device. Everything is off unless `moe tune` finds a gain and `--tuned` is given.
+
 ## 0.2.2
 
 What is new since 0.2.0. There is no final 0.2.1: everything in the preview 0.2.1-rc.1 is part of this version and listed

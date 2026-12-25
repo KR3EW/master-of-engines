@@ -53,7 +53,7 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
     /// Also measure and switch on what is faster but rounds differently: `copy_blocks`,
-    /// `mul_add`, `small_experts`, `half_gdp`, `half_streams` and `half_experts`. Answers may
+    /// `mul_add` (alone and with `gdp_waves`), `small_experts`, `half_gdp`, `half_streams` and `half_experts`. Answers may
     /// then have other words than without --tuned, where two words are nearly equally likely;
     /// the same request still gives the same answer.
     #[arg(long)]
@@ -239,7 +239,7 @@ struct Machine {
 fn new_kernels(s: &Switch) -> bool {
     matches!(
         s.set,
-        Set::Prefill(_) | Set::Write(..) | Set::Top("join", _)
+        Set::Prefill(_) | Set::Write(..) | Set::Writes(_) | Set::Top("join", _)
     )
 }
 
@@ -1823,12 +1823,14 @@ mod tests {
         assert_eq!(names(1, false).len(), 17);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
-        assert_eq!(names(8, false).len(), 6);
+        assert_eq!(names(8, false).len(), 8);
         assert_eq!(
             names(4, false),
             [
                 "join_prompts",
                 "pass_rule",
+                "attn_fetch_users",
+                "attn_uniform_users",
                 "gdp_waves_users",
                 "mtp_context"
             ]
@@ -1858,11 +1860,13 @@ mod tests {
                     (1, false) => &[
                         "copy_blocks",
                         "mul_add",
+                        "mul_add_waves",
                         "half_gdp",
                         "half_streams",
                         "half_experts",
                     ],
-                    _ => &["mul_add_users"],
+                    (_, true) => &["mul_add_users"],
+                    (_, false) => &["mul_add_users", "mul_add_waves_users"],
                 };
                 let (without, with) = (names(users, quick), of(users, quick, true));
                 assert_eq!(with.len(), without.len() + more.len());
@@ -1946,9 +1950,14 @@ mod tests {
                     (Set::Write(k, v), Set::Write(l, w)) => k == l && v != w,
                     _ => false,
                 };
+                // One of them is the other and more, for the same number of users.
+                let part_of = |a: &Switch, b: &Switch| {
+                    matches!((a.set, b.set), (Set::Writes(l), Set::Write(k, v)) if l.contains(&(k, v)))
+                        && (a.part == Part::Together) == (b.part == Part::Together)
+                };
                 let refused = with(&line, &line, &[a.name, b.name]).is_err();
                 assert_eq!(
-                    refused || two_values,
+                    refused || two_values || part_of(a, b) || part_of(b, a),
                     rules::exclude_each_other(a.name, b.name),
                     "{} and {}",
                     a.name,
