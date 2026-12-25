@@ -2,13 +2,16 @@
 
 An inference engine built for one thing: running Mixture-of-Experts language models as fast as the hardware allows.
 
-> **Status: 0.2.0, an early version.** It runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
+> **Status: 0.2.2, an early version. Nothing new in it has ever run on a device, and its speed is not measured.** The last
+> version with measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0); every speed value
+> of MoE on this page is of 0.2.0 or older. MoE runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one to eight users at the same time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
 ## How it compares
 
 Seven engines on the same machine with the same model and prompts, each with its own packing of the weights, on December
 23, 2026. Tokens per second, higher is better, unless the row says otherwise. **Bold** is the best ranked value of a row.
+**0.2.2 is not in this table: its speed is not measured.**
 
 | | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -27,8 +30,8 @@ Seven engines on the same machine with the same model and prompts, each with its
   17 % on long prompts. On the long answer that puts it level with the best.
 - **† The values of 0.2.0 are calculated, not measured here.** It did not run in this comparison. We measured its gain
   over 0.1.2 on the same day and machine, both on the same texts, and applied it to the value of 0.1.2 in this table.
-  A new measurement has to confirm them. The measured values are [below](#measurements). The release build itself has
-  not run on the device yet.
+  A new measurement has to confirm them. The measured values are [below](#measurements). The release build of
+  0.2.0 itself has not run on the device yet.
 - **The others have moved on too.** Crucible was measured in version 0.52.0. Its author reports 13 to 27 % faster writing
   since 0.53.0; we have not measured that.
 - **Where 0.1.2 stands:** level with the leaders when one or two users write and when it copies, clearly behind when
@@ -58,7 +61,7 @@ published, with numbers you can check yourself.**
   layer is skipped, for drafted tokens either.
   What the fast mode does approximate is named: every weight matrix except the routed experts and the token embedding
   in 4 to 8 bits, FP16 products when reading, and another order of sums in the experts when generating. The faster
-  kernels added since 0.1.0 change no output bit.
+  kernels added since 0.1.0 change no output bit, unless you turn on a switch that says so.
   [All values, method and limits](docs/accuracy.md#measured-the-fast-mode).
 - **No repacked download.** You load the files the model vendor published. Nobody has to wait for a converted version,
   trust one, or host one. The conversion happens on your machine: while loading, the fast profile turns every weight
@@ -67,12 +70,12 @@ published, with numbers you can check yourself.**
 - **Drafting never decides.** The engine guesses tokens ahead to be faster, but the model itself verifies every single
   one before you see it. A wrong guess costs a little time, not a wrong word.
 - **Numbers you can repeat.** The figures below come from the benchmark tool and the rules in this repository. Each
-  table says which program it was measured with; the program attached to 0.2.0 has not run on the device yet. We
-  publish medians, not best runs, and we name what is not measured yet. On the [leaderboard](leaderboard/README.md) a
-  result counts as confirmed only after two other people have reproduced it. The GPU kernels can be repeated too:
-  every kernel source comes from the generator in this repository, CI checks the sources (not yet the translated
-  bytes), and [one command](docs/device-profile.md#building-the-modules-yourself) builds all modules from source code
-  and compares them with the list, byte by byte.
+  table says which program it was measured with; the programs attached to 0.2.0 and 0.2.2 have not run on the device
+  yet. We publish medians, not best runs, and we name what is not measured yet. On the
+  [leaderboard](leaderboard/README.md) a result counts as confirmed only after two other people have reproduced it. The
+  GPU kernels can be repeated too: every kernel source comes from the generator in this repository, CI checks the
+  sources (not yet the translated bytes), and [one command](docs/device-profile.md#building-the-modules-yourself) builds
+  all modules from source code and compares them with the list, byte by byte.
 - **Careful with your machine.** The memory plan is checked before any weights are uploaded. With the device profile
   every kernel is checked by SHA-256 before the GPU is opened. Work is cut into submissions planned far below 0.3
   seconds, and one that takes longer stops the engine. If something does not fit, the engine says so and stops instead
@@ -88,15 +91,24 @@ the goal, and the leaderboard is where it has to be shown, under the same rules 
 18k tokens are read at about 1,680 tokens per second with one user, and in 0.1.2 eight users together got hardly more
 than four (122.1 against 119.0 tokens per second while writing); 0.2.0 is not measured with several users. The first
 start is long: with the model files not in memory the server of 0.1.2 was ready after 3.1 and 5.0 minutes in the two
-starts we measured. It reads text only, no images.
+starts we measured. With the device profile it reads text only, no images.
+
+**Linux 7.3 to 7.3.10 and the release candidates of 7.4 can hang the GPU of this chip**
+([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)). Use 7.3.11 or later, or 7.4; `uname -r` shows your version.
+We know of no such report with MoE, but cannot rule it out.
 
 ## Install and run
+
+> **Which version?** `v0.2.2` has the repairs and the new options, but nothing new in it has run on a device. **If you only
+> want what was measured on the device, take [v0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0).** Its speed was
+> measured with the build before its last changes. The last version whose attached program itself was measured is
+> [v0.1.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.1.2). Follow the README of the version you take.
 
 You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the Vulkan driver RADV of Mesa 26.3.2,
 about 75 GB of memory the GPU can use, and the published checkpoint
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (63 GB).
 
-Download the attachments of the [release](https://github.com/KR3EW/master-of-engines/releases) `v0.2.0` into one
+Download all attachments of the release [`v0.2.2`](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.2) into one
 directory (the kernel cache of an earlier version does not fit), then:
 
 ```sh
@@ -128,6 +140,8 @@ time it makes a file with which it writes faster from the next start on; `--head
 
 The device for all speed values: Ryzen AI Max+ 395, Radeon 8060S, 128 GB, about 90 W, RADV (Mesa 26.3.2).
 
+**0.2.2 is not measured.** All values below are of 0.2.0 and 0.1.2.
+
 ### 0.2.0: old and new defaults
 
 One program with the defaults of 0.1.2 and with those of 0.2.0, on December 23, 2026, one user, one start after the
@@ -149,6 +163,10 @@ These are texts of their own, so the values cannot be set against the comparison
 Every task of 0.1.2 with its spread, for one to eight users: [measurements of 0.1.2](docs/measurements-0.1.2.md).
 
 ### Accuracy
+
+`--accuracy fast` and `close` and `--prompt-weights original`, new in 0.2.2 and off by default, come closer to the original
+weights. That is [computed on the processor](docs/accuracy.md#computed-fast-and-close), not confirmed on a device. The values
+here are those of the default.
 
 Deviation of the fast mode from our own exact mode, mean `KL(exact ‖ fast)` in nats with 95 % intervals, all from our
 own measurements:

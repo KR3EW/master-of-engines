@@ -11,6 +11,9 @@ It is clearly behind when reading prompts, with four or more users, and at the f
 own column, but it did not run in this comparison: its values (†) are calculated from the gain we measured.
 The section on 0.2.0 below shows how.
 
+**MoE 0.2.2, the current version, is not in this comparison.** Nothing new in it has run on a device, so its speed is not
+known. All values here are of 0.1.2 and 0.2.0.
+
 ## Speed
 
 Tokens per second, higher is better, unless the row says otherwise. **Bold** is the best ranked value of a row.

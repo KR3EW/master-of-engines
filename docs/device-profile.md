@@ -275,7 +275,7 @@ attachment, or that has no release, cannot use the profile; run `moe` without
 and the check refuses them.
 
 ```sh
-sha256sum --check moe-kernel-cache-radeon-8060s-*.tar.xz.sha256
+sha256sum --check --ignore-missing SHA256SUMS
 tar -xf moe-kernel-cache-radeon-8060s-*.tar.xz
 CACHE="$PWD/moe-kernel-cache-radeon-8060s/kernel-cache"
 moe batch --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --runs runs.json --out results.jsonl --verify-cache-only

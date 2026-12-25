@@ -223,7 +223,8 @@ Prompts of 411, 640, 1,024 and 2,048 tokens on the device of the profile.
 
 **Which versions.** 0.1.0, 0.1.1, 0.1.2 and 0.2.0 use the same recipe. Their prompt kernels are the ones of series 2 or
 gave the same bits on the full model in every prompt compared; for the new prompt path of 0.2.0 (`sieve`) the tokens of
-all 24 answers were compared, not the logits.
+all 24 answers were compared, not the logits. 0.2.2 uses the same recipe by default (`plain`); it has not run on a device,
+so nothing was compared there.
 
 **What the profile approximates.** The recipe `fast-v0` stores every weight matrix except the routed experts and the
 token embedding in 4 to 8 bits; those two keep the published format. Reading a prompt uses FP16 operands, so its results are not bit-identical to generating the same

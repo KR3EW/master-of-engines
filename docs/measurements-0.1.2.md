@@ -1,7 +1,7 @@
 # MoE 0.1.2: all measured tasks
 
 These are the values of an earlier version, kept because the [comparison with other engines](comparison.md) was made
-with it. For the current version see the [README](../README.md#measurements).
+with it. For newer measurements see the [README](../README.md#measurements).
 
 Measured over HTTP with `moe-bench` on December 23, 2026, with the `moe` and the kernel cache attached to release 0.1.2.
 Tasks: [methodology](methodology.md).
