@@ -79,6 +79,16 @@ fn weights_of(args: &model::BackendArgs) -> String {
     }
 }
 
+/// The way of long chains in answers, for [`disk_origin`]: with `--copy-blocks` they are computed
+/// on the path of prompts, which rounds differently.
+fn chains_of(args: &model::BackendArgs) -> &'static str {
+    if model::copy_blocks(args) {
+        "\nanswers: long chains as prompts"
+    } else {
+        ""
+    }
+}
+
 /// What the rows of a conversation depend on besides its tokens: this version, the weight
 /// files, the kernels and how they are used.
 fn disk_origin(
@@ -610,6 +620,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         origin.push_str(backend.conversation_format());
         // Rows computed with other weights are other rows.
         origin.push_str(&weights_of(&backend));
+        origin.push_str(chains_of(&backend));
         engine_config.disk = args.disk.options(origin)?;
     }
     let (held_limit, held_source) = match args.max_held_bytes {
@@ -744,6 +755,12 @@ mod tests {
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), 3);
+        assert_eq!(chains_of(&args), "");
+        args.copy_blocks = true;
+        // Without copied chains there are no blocks.
+        assert_eq!(chains_of(&args), "");
+        args.copy_rows = Some(8);
+        assert_ne!(chains_of(&args), "");
     }
     use clap::Parser;
 
