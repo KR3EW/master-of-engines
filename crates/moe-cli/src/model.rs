@@ -2117,7 +2117,7 @@ fn copy_rows(args: &BackendArgs) -> usize {
 }
 
 /// `--copy-blocks` or the device profile, where chains are copied at all.
-fn copy_blocks(args: &BackendArgs) -> bool {
+pub fn copy_blocks(args: &BackendArgs) -> bool {
     copy_rows(args) > 0
         && (args.copy_blocks || args.profile.as_ref().is_some_and(|p| p.copy_blocks))
 }
