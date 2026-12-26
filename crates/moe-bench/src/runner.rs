@@ -14,6 +14,7 @@ use crate::origin::{EngineCounters, LookupSetting, Origin};
 use crate::stats::{Summary, median, summarise};
 use crate::suite::{Corpus, Kind, Lang, ScenarioDef, Suite};
 use crate::users::{SHORT_WINDOW_S, parallel_metrics};
+use crate::written::Written;
 
 /// Settings of a session that are not part of the suite definition.
 #[derive(Debug, Clone)]
@@ -43,6 +44,9 @@ pub struct RunRecord {
     pub metrics: BTreeMap<String, f64>,
     /// Remarks such as `no-usage` or `foreign-load-at-start`.
     pub flags: Vec<String>,
+    /// What was generated, one entry per request (turn or user). Not part of the reports;
+    /// they count its words. Written to a file only with `--keep-texts`.
+    pub written: Vec<Written>,
 }
 
 /// All runs of one scenario in one language for one endpoint.
@@ -623,6 +627,7 @@ impl<'a> Session<'a> {
             outcome: "complete".into(),
             metrics: BTreeMap::new(),
             flags: vec![],
+            written: vec![],
         };
         let (mut ttfts, mut cold, mut effective, mut shares) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -667,6 +672,7 @@ impl<'a> Session<'a> {
             if timing.usage.is_none() && !record.flags.iter().any(|flag| flag == "no-usage") {
                 record.flags.push("no-usage".into());
             }
+            record.written.push(written(&timing));
             let answer = if timing.text.is_empty() {
                 ".".to_owned()
             } else {
@@ -742,6 +748,7 @@ impl<'a> Session<'a> {
             outcome: "complete".into(),
             metrics: BTreeMap::new(),
             flags: vec![],
+            written: vec![],
         };
         if results.len() != count {
             record.ok = false;
@@ -754,6 +761,7 @@ impl<'a> Session<'a> {
             return record;
         }
         (record.metrics, record.flags) = parallel_metrics(&results);
+        record.written = results.iter().map(|(_, timing)| written(timing)).collect();
         record
     }
 
@@ -767,6 +775,7 @@ impl<'a> Session<'a> {
             outcome: "complete".into(),
             metrics: BTreeMap::new(),
             flags: vec![],
+            written: vec![],
         };
         if aborted.outcome != Outcome::Aborted {
             record.ok = false;
@@ -967,6 +976,14 @@ pub fn record_of(timing: &StreamTiming, max_tokens: u64) -> RunRecord {
         outcome: timing.outcome.label(),
         metrics,
         flags,
+        written: vec![written(timing)],
+    }
+}
+
+fn written(timing: &StreamTiming) -> Written {
+    Written {
+        reasoning: timing.reasoning_text.clone(),
+        answer: timing.text.clone(),
     }
 }
 

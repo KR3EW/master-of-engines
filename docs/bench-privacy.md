@@ -58,12 +58,21 @@ into such a file.
 | Kernel command line, kernel log, process list, names of other running programs | The base load is recorded as one number. |
 | Time zone, system language, keyboard layout | Time is recorded in UTC only. The language in a result file is the language of the benchmark's own task texts, chosen with `--languages`, not a setting of your machine. |
 | The exact time | Truncated to the hour. |
-| Prompts or outputs other than the fixed public corpus | Of the deterministic run only a hash, and the token ids if the engine sends them. Generated text is kept in memory during the run and never written. |
+| Prompts or outputs other than the fixed public corpus | Of the deterministic run only a hash, and the token ids if the engine sends them. Generated text is kept in memory during the run and written only with `--keep-texts`, to a file of its own (below). |
 | Mail address, Git identity | |
 | A random device identifier | Deliberately not: it would be a new way to recognise a machine, and anyone who wants to cheat would simply delete it. |
 
 Two machines with the same equipment produce files that differ in the measurements and in nothing else. A result
 cannot be traced to a device.
+
+### The generated text, only with `--keep-texts`
+
+The detail report counts the words of the generated text and how many of them are common English or German words. It
+never has the text itself, and neither has a result file. If you want to read what the engine wrote, `--keep-texts`
+writes it to `moe-bench-texts-<label>.json` beside the report. That works only for the tasks of the suite: with
+`messages` in `--extra-body` the tool stops before it sends anything. This one file does **not** go through the
+self-check, because an answer about networks or files has addresses and paths of its own. Nothing is sent, and the
+validator refuses the file. Read it before you give it to anybody.
 
 ## What the tool reads but never keeps: host name and user name
 

@@ -147,9 +147,10 @@ pub struct StreamTiming {
     pub usage: Option<Usage>,
     /// Finish reason of the first choice.
     pub finish_reason: Option<String>,
-    /// Generated content (kept in memory for follow-up turns and hashing, never written).
+    /// Generated content (kept in memory for follow-up turns, hashing and counting words; written only
+    /// with `--keep-texts`).
     pub text: String,
-    /// Generated reasoning text (kept in memory for hashing, never written).
+    /// Generated reasoning text (as [`Self::text`]).
     pub reasoning_text: String,
     /// Number of reasoning characters received.
     pub reasoning_chars: usize,

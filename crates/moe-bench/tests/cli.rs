@@ -522,6 +522,78 @@ fn an_incomplete_session_or_manifest_gets_no_leaderboard_file() {
     );
 }
 
+/// The report says in which language the engine wrote, and has no text. The text is in a file of
+/// its own, only on request, and only for the tasks of the suite.
+#[test]
+fn texts_are_kept_on_request_only() {
+    let _serial = serial();
+    let toy = ToyServer::start(
+        ToyConfig {
+            tok_per_s: 4000.0,
+            reasoning_tokens: 3,
+            ..ToyConfig::default()
+        },
+        0,
+    )
+    .expect("toy server");
+    let url = toy.base_url();
+    let run_with = |dir: &Path, more: &[&str]| {
+        let dir = dir.to_str().expect("path");
+        let arguments = [
+            &["run", "--url", &url, "--label", "kept", "--remote"][..],
+            &["--scenarios", "decode-short,followup,parallel-2"],
+            &["--runs", "2", "--no-determinism", "--out-dir", dir],
+            more,
+        ];
+        run(&arguments.concat())
+    };
+    let read = |dir: &Path, name: &str| -> Value {
+        let text = std::fs::read_to_string(dir.join(name)).expect("file");
+        serde_json::from_str(&text).expect("json")
+    };
+    let plain = scratch("texts-not-kept");
+    let output = run_with(&plain, &[]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(files(&plain).len(), 1, "only the report");
+    let report = &files(&plain)[0].1;
+    assert!(!report.contains("w5 "), "the report has generated text");
+    let report = read(&plain, "moe-bench-report-kept.json");
+    assert_eq!(report["format_version"], "0.3");
+    let short = &report["scenarios"][0];
+    assert_eq!(short["id"], "decode-short");
+    // The toy writes "w0 w1 ...", 128 words in each of two runs, three of them as reasoning.
+    let written = &short["written_language"];
+    assert_eq!(written["reasoning"]["words"], 6);
+    assert_eq!(written["answer"]["words"], 2 * 125);
+    assert_eq!(written["answer"]["language"], "unclear");
+
+    let kept = scratch("texts-kept");
+    let output = run_with(&kept, &["--keep-texts"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let file = read(&kept, "moe-bench-texts-kept.json");
+    assert_eq!(file["format"], "moe-bench-texts");
+    let texts = file["texts"].as_array().expect("texts");
+    let of = |id: &str| texts.iter().filter(|t| t["scenario"] == id).count();
+    let report = read(&kept, "moe-bench-report-kept.json");
+    assert_eq!(report["scenarios"].as_array().map(Vec::len), Some(3));
+    assert_eq!((of("decode-short"), of("parallel-2")), (2, 4));
+    assert!(of("followup") > 2, "one entry per turn");
+    let (reasoning, answer) = toy_text(3, 128);
+    assert_eq!(texts[0]["reasoning"], reasoning);
+    assert_eq!(texts[0]["answer"], answer);
+    // No leaderboard file: the validator refuses it.
+    if let Some(check) = validate(&kept.join("moe-bench-texts-kept.json")) {
+        assert!(!check.status.success(), "{}", text(&check));
+    }
+
+    let other = scratch("texts-of-others");
+    let body = r#"{"messages":[{"role":"user","content":"mine"}]}"#;
+    let output = run_with(&other, &["--keep-texts", "--extra-body", body]);
+    assert!(!output.status.success());
+    assert!(text(&output).contains("tasks of the suite only"));
+    assert!(files(&other).is_empty());
+}
+
 /// The words the toy server writes: the first `reasoning` ones as reasoning.
 fn toy_text(reasoning: u64, total: u64) -> (String, String) {
     (

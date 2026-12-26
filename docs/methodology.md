@@ -42,11 +42,16 @@ tokens depends on the text it writes, so only the same English texts make number
 
 The same tasks also exist in German, written for this suite (`bench/tasks.json`, `bench/system/`). A session can
 run both (`moe-bench run --languages en,de`): all scenarios in English first, then all in German. The German
-results are an additional, named series (`german-additional` in `bench/suite.json`). The language is that of the
-task: the model may reason in English about a German task, and short runs can end before the answer begins. They
+results are an additional, named series (`german-additional` in `bench/suite.json`). They
 are in the result file next to the English ones, each scenario marked with its language, and the leaderboard page
 shows them per row, collapsed, with the difference to English. They never change the order and never replace a
 missing English series: the validator refuses a file without the English series of every mandatory scenario.
+
+The language is that of the task. The model may reason in English about a German task, and short runs can end before
+the answer begins. So the detail report has `written_language` for every scenario: the words of the reasoning and of
+the answer, and how many of them are common in English or German only. From 90 % on, a text counts as `en` or `de`,
+otherwise it is `mixed`, or `unclear` with fewer than five such words. `--keep-texts` also keeps the texts, in a
+[file of its own](bench-privacy.md#the-generated-text-only-with---keep-texts).
 
 ### Speed depends on the text
 

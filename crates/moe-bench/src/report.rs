@@ -276,6 +276,7 @@ pub fn detail_report(
                 "counted_runs": result.runs.len(),
                 "origin": origin_json(result),
                 "writing": writing_json(result, suite),
+                "written_language": crate::written::language_json(&result.runs),
                 "reading": reading_json(result, suite),
                 "metrics": metrics,
                 "warmup": result.warmup.iter().map(record_json).collect::<Vec<_>>(),
@@ -334,7 +335,7 @@ pub fn detail_report(
     });
     json!({
         "format": "moe-bench-report",
-        "format_version": "0.2",
+        "format_version": "0.3",
         "created_utc": created,
         "tool": {"name": "moe-bench", "version": TOOL_VERSION, "commit": TOOL_COMMIT, "suite_version": suite.suite_version},
         "label": output.session.label,
@@ -363,6 +364,35 @@ pub fn detail_report(
         "scenarios": scenarios,
         "determinism": output.determinism.map_or(Value::Null, Determinism::to_report),
         "accuracy": {"status": "not-measured", "reason": "accuracy is measured by the engine itself and passed in through the manifest"},
+    })
+}
+
+/// The generated texts of the counted runs. Only for tasks of the suite: with other messages in
+/// the request (`--extra-body`) the tool refuses `--keep-texts`.
+#[must_use]
+pub fn texts_document(output: &SessionOutput<'_>, suite: &Suite, created: &str) -> Value {
+    let mut texts = Vec::new();
+    for result in output.results {
+        for (run, record) in result.runs.iter().enumerate() {
+            for (request, text) in record.written.iter().enumerate() {
+                texts.push(json!({
+                    "scenario": result.def.id,
+                    "language": result.lang.code(),
+                    "run": run,
+                    "request": request,
+                    "reasoning": text.reasoning,
+                    "answer": text.answer,
+                }));
+            }
+        }
+    }
+    json!({
+        "format": "moe-bench-texts",
+        "format_version": "0.1",
+        "created_utc": created,
+        "tool": {"name": "moe-bench", "version": TOOL_VERSION, "commit": TOOL_COMMIT, "suite_version": suite.suite_version},
+        "label": output.session.label,
+        "texts": texts,
     })
 }
 

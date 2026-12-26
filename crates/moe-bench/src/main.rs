@@ -14,7 +14,7 @@ use moe_bench::mean::writing_mean;
 use moe_bench::privacy::{OwnNames, ensure_clean};
 use moe_bench::report::{
     Determinism, Manifest, SessionOutput, Submission, created_utc_now, detail_report,
-    leaderboard_result, omitted_additional_series, result_file_name, sha256_hex,
+    leaderboard_result, omitted_additional_series, result_file_name, sha256_hex, texts_document,
 };
 use moe_bench::runner::{
     RunConfig, ScenarioResult, Session, higher_is_better, run_languages, unit_of,
@@ -78,6 +78,11 @@ SCENARIO SETS (--scenarios takes sets and ids, comma-separated; see `moe-bench l
 
 FILES (written to --out-dir; only file names are printed, never directories)
   moe-bench-report-<label>.json   everything that was measured
+                                  Of the generated text it has the number of words and of
+                                  common English and German ones, for reasoning and answer
+                                  apart (`written_language`). The language of a series is
+                                  that of its tasks, not of what was written
+  moe-bench-texts-<label>.json    the generated texts, only with --keep-texts
   <YYYYMMDD>-<result_id>.json     leaderboard result (format 0.4); only with --manifest,
                                   --github-user, --challenge and the leaderboard set in
                                   English (German series are added if complete). The
@@ -241,6 +246,11 @@ struct CommonArgs {
     /// Send nothing and write nothing: show the plan and what would be recorded.
     #[arg(long)]
     dry_run: bool,
+    /// Also write what the engine generated in the counted runs to a file of its own. It stays
+    /// with you: no other file has the text, and the leaderboard does not take it. Only for the
+    /// tasks of this suite, so not with `messages` in the extra request fields.
+    #[arg(long)]
+    keep_texts: bool,
     /// No progress lines.
     #[arg(long)]
     quiet: bool,
@@ -364,6 +374,19 @@ fn read_text(path: &Path, what: &'static str) -> Result<String, Error> {
     std::fs::read_to_string(path).map_err(io_error(what))
 }
 
+/// The extra request fields of an endpoint. With `keep_texts` they must not replace the task.
+fn extra_fields(text: Option<&str>, keep_texts: bool) -> Result<Map<String, Value>, Error> {
+    let fields = parse_extra(text)?;
+    if keep_texts && fields.contains_key("messages") {
+        return Err(Error::Input {
+            what: "extra body",
+            problem: "--keep-texts is for the tasks of the suite only, not for other messages"
+                .into(),
+        });
+    }
+    Ok(fields)
+}
+
 fn parse_extra(text: Option<&str>) -> Result<Map<String, Value>, Error> {
     match text {
         None => Ok(Map::new()),
@@ -392,6 +415,10 @@ fn write_document(
     exempt: &[&str],
 ) -> Result<(), Error> {
     ensure_clean(document, own, exempt)?;
+    write_file(dir, name, document)
+}
+
+fn write_file(dir: &Path, name: &str, document: &Value) -> Result<(), Error> {
     let text = serde_json::to_string_pretty(document).map_err(|error| Error::Input {
         what: "document",
         problem: error.to_string(),
@@ -579,8 +606,11 @@ fn dry_run(prepared: &Prepared, common: &CommonArgs) -> Result<(), Error> {
         ),
     }
     println!(
-        "\nPer run the report keeps: outcome, flags and the metrics listed under --help. No prompt, no output text, no address."
+        "\nPer run the report keeps: outcome, flags and the metrics listed under --help. No prompt, no output text (only counts of its words), no address."
     );
+    if common.keep_texts {
+        println!("The output text goes to a file of its own (--keep-texts).");
+    }
     Ok(())
 }
 
@@ -615,6 +645,13 @@ fn write_outputs(
     );
     let name = format!("moe-bench-report-{}.json", session.label);
     write_document(&common.out_dir, &name, &report, &prepared.own, &[])?;
+    if common.keep_texts {
+        // Without the check for private data: an answer about networks or files has addresses
+        // and paths of its own.
+        let name = format!("moe-bench-texts-{}.json", session.label);
+        let texts = texts_document(&output, &prepared.suite, created);
+        write_file(&common.out_dir, &name, &texts)?;
+    }
     let Some(manifest) = manifest else {
         println!(
             "no leaderboard file for {}: no --manifest given",
@@ -806,6 +843,14 @@ fn detail_lines(result: &ScenarioResult, suite: &Suite) -> Vec<String> {
                 _ => "reasoning and answer: not reported by the endpoint".to_owned(),
             },
         );
+        let (reasoning, answer) = moe_bench::written::words(&result.runs);
+        lines.push(format!(
+            "language written: reasoning {} ({} words), answer {} ({} words)",
+            reasoning.language(),
+            reasoning.all,
+            answer.language(),
+            answer.all
+        ));
     }
     if matches!(result.def.kind, Kind::Prefill | Kind::Agent) {
         lines.push(
@@ -893,7 +938,7 @@ fn run(args: &RunArgs) -> Result<(), Error> {
         base_url,
         model: args.endpoint.model.clone(),
         api_key: prepared.api_key.clone(),
-        extra_body: parse_extra(args.endpoint.extra_body.as_deref())?,
+        extra_body: extra_fields(args.endpoint.extra_body.as_deref(), common.keep_texts)?,
     };
     let scenarios = prepared.suite.select(&common.scenarios)?;
     let created = created_utc_now();
@@ -980,7 +1025,7 @@ fn compare(args: &CompareArgs) -> Result<(), Error> {
             base_url: url.to_owned(),
             model: model.to_owned(),
             api_key: prepared.api_key.clone(),
-            extra_body: parse_extra(extra)?,
+            extra_body: extra_fields(extra, common.keep_texts)?,
         })
     };
     let (label_a, mut label_b) = (

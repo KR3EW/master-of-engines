@@ -35,8 +35,11 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
 - **`--priority asked`:** an answer with `service_tier: "priority"` or `"fast"` begins sooner while others write, for the one a
   person waits for beside agents. `--priority auto` does the same for short conversations beside very long ones.
 - `write.fast.draft_group` = `together` also with `--grow-context`.
+- **`moe-bench` says in which language the engine really wrote,** in the detail report, for reasoning and answer apart
+  (`written_language`, format 0.3 of the report). It counts common words of English and German. `--keep-texts` also writes the
+  generated texts to a file of its own, for the tasks of the suite only. The format of the leaderboard is unchanged.
 
-The tokens are the same with every one of them. `docs/server.md` has an example for agents with long conversations, and says
+The tokens are the same with every switch of the server. `docs/server.md` has an example for agents with long conversations, and says
 what to look at in the log and in `/v1/moe/stats`.
 
 ### When you update
