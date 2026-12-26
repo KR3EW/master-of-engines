@@ -73,6 +73,7 @@ impl DiskArgs {
             shelf,
             min_tokens: self.disk_min_tokens as usize,
             rest: DISK_REST,
+            under_way: moe_engine::UnderWay::default(),
         }))
     }
 }

@@ -38,11 +38,13 @@ mod reuse;
 mod serve;
 pub mod shelf;
 pub mod shortlist;
+#[doc(hidden)]
+pub mod stage;
 mod stats;
 pub mod toy;
 mod types;
 mod worker;
-pub use disk::DiskOptions;
+pub use disk::{DiskOptions, UnderWay};
 pub use worker::{HOLD_ALL, LONG_PLACES, enable_audit};
 pub mod write;
 

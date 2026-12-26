@@ -14,19 +14,36 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::json;
 
 use crate::shelf::{Point, Shelf, ShelfConfig, ShelfError, Traffic};
+use crate::stage::{self, Instant};
 
-/// Most bytes on their way from the disk. In bytes, not pages: a page has 6 MB with one number
-/// format and 1.5 MB with another, and the worker looks after them only between two submissions.
-const AHEAD: u64 = 128 << 20;
-/// Most bytes on their way to the disk.
-pub(crate) const BEHIND: u64 = 32 << 20;
+/// Most bytes on their way between the worker and the disk. In bytes, not pages: a page has 6 MB
+/// with one number format and 1.5 MB with another, and the worker looks after them only between
+/// two submissions. A backend with much smaller pages needs less, or a whole conversation is on
+/// its way at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnderWay {
+    /// From the disk.
+    pub back: u64,
+    /// To the disk.
+    pub away: u64,
+}
+
+impl Default for UnderWay {
+    fn default() -> Self {
+        UnderWay {
+            back: 128 << 20,
+            away: 32 << 20,
+        }
+    }
+}
+
 /// How long the time a disk takes is not judged by its rate.
 const RATE_AFTER: Duration = Duration::from_secs(10);
 
@@ -52,38 +69,78 @@ impl Patience {
 }
 
 /// What is on its way from the disk, in bytes. The thread waits while it is too much.
-#[derive(Default)]
 struct Gate {
-    state: Mutex<(u64, bool)>,
+    state: Mutex<Way>,
     changed: Condvar,
+    most: u64,
+}
+
+#[derive(Default)]
+struct Way {
+    bytes: u64,
+    /// Nobody wants more.
+    stopped: bool,
+    /// The thread waits for room for so many bytes.
+    wants: Option<u64>,
+    /// The thread waits for the next order.
+    idle: bool,
 }
 
 impl Gate {
+    fn new(most: u64) -> Self {
+        Gate {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            most,
+        }
+    }
+
+    /// Changes the state. The thread goes on if there is room now, or nobody wants more.
+    fn change(&self, how: impl FnOnce(&mut Way)) {
+        let mut way = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        how(&mut way);
+        if let Some(bytes) = way.wants
+            && (way.stopped || way.bytes == 0 || way.bytes + bytes <= self.most)
+        {
+            way.wants = None;
+        }
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, on: impl Fn(&Way) -> bool) -> MutexGuard<'_, Way> {
+        let way = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed
+            .wait_while(way, |way| on(way))
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Waits for room for `bytes`; a single record always has it. `false`: nobody wants more.
     fn enter(&self, bytes: u64) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let full = |s: &mut (u64, bool)| !s.1 && s.0 > 0 && s.0 + bytes > AHEAD;
-        let mut state = self
-            .changed
-            .wait_while(state, full)
-            .unwrap_or_else(PoisonError::into_inner);
-        if !state.1 {
-            state.0 += bytes;
+        self.change(|way| way.wants = Some(bytes));
+        let mut way = self.wait(|way| way.wants.is_some());
+        if !way.stopped {
+            way.bytes += bytes;
         }
-        !state.1
+        !way.stopped
     }
 
     fn leave(&self, bytes: u64) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.0 = state.0.saturating_sub(bytes);
-        self.changed.notify_all();
+        self.change(|way| way.bytes = way.bytes.saturating_sub(bytes));
     }
 
     /// Ends the reading that is under way, or allows the next one.
     fn stop(&self, stop: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.1 = stop;
-        self.changed.notify_all();
+        self.change(|way| way.stopped = stop);
+    }
+
+    /// The thread waits for an order, or gets one.
+    fn idle(&self, idle: bool) {
+        self.change(|way| way.idle = idle);
+    }
+
+    /// On a [`stage`]: waits until the thread has done all it can do now.
+    fn quiet(&self) {
+        drop(self.wait(|way| !way.idle && way.wants.is_none()));
     }
 }
 
@@ -102,6 +159,8 @@ pub struct DiskOptions {
     /// How long nobody has gone on with a conversation before it is written, unless its memory is
     /// about to be needed. Whoever goes on sooner leaves a state behind that is worth nothing.
     pub rest: Duration,
+    /// How much may be on its way at once.
+    pub under_way: UnderWay,
 }
 
 pub(crate) enum Order {
@@ -189,9 +248,9 @@ impl Saving {
     }
 
     /// Whether so much is on its way that the next page has to wait.
-    pub(crate) fn full(&self) -> bool {
+    pub(crate) fn full(&self, most: u64) -> bool {
         let bytes: u64 = self.under_way.iter().sum();
-        bytes > 0 && bytes + self.under_way[0] > BEHIND
+        bytes > 0 && bytes + self.under_way[0] > most
     }
 }
 
@@ -249,7 +308,12 @@ pub(crate) struct DiskCounters {
 }
 
 pub(crate) struct Disk<R> {
-    orders: Option<Sender<Order>>,
+    /// What is sent at once lies there at once.
+    orders: Option<Sender<Vec<Order>>>,
+    /// On a [`stage`]: orders the thread has not been given yet.
+    kept: VecDeque<Order>,
+    /// Most bytes on their way to the disk.
+    pub(crate) away: u64,
     answers: Receiver<Answer>,
     thread: Option<JoinHandle<()>>,
     pub(crate) saving: Option<Saving>,
@@ -348,18 +412,29 @@ impl OnDisk {
 
 impl<R> Disk<R> {
     /// Opens the shelf and starts its thread.
-    pub(crate) fn start(mut config: ShelfConfig, page: usize) -> Result<Self, ShelfError> {
+    pub(crate) fn start(
+        mut config: ShelfConfig,
+        page: usize,
+        under_way: UnderWay,
+    ) -> Result<Self, ShelfError> {
         config.page = page;
         let shelf = Shelf::open(config)?;
         let (orders, inbox) = channel();
         let (outbox, answers) = channel();
-        let gate = Arc::new(Gate::default());
+        let gate = Arc::new(Gate::new(under_way.back));
         let theirs = Arc::clone(&gate);
+        let stage = stage::current();
         let thread = std::thread::Builder::new()
             .name("moe-shelf".into())
-            .spawn(move || serve(shelf, &inbox, &outbox, &theirs))?;
+            .spawn(move || {
+                stage::enter(stage);
+                serve(shelf, &inbox, &outbox, &theirs);
+                theirs.idle(true);
+            })?;
         Ok(Disk {
             orders: Some(orders),
+            kept: VecDeque::new(),
+            away: under_way.away,
             answers,
             thread: Some(thread),
             saving: None,
@@ -375,6 +450,9 @@ impl<R> Disk<R> {
 
     /// The next answer, if there is one.
     pub(crate) fn answer(&mut self) -> Option<Answer> {
+        if let Some(stage) = stage::current() {
+            self.play(&stage);
+        }
         let answer = self.answers.try_recv().ok()?;
         self.heard = Instant::now();
         if let Answer::Page(_, words) = &answer {
@@ -426,9 +504,26 @@ impl<R> Disk<R> {
         if !self.owes() {
             self.heard = Instant::now();
         }
-        if let Some(orders) = &self.orders {
+        if stage::current().is_some() {
+            self.kept.push_back(order);
+        } else if let Some(orders) = &self.orders {
             // A thread that is gone answers nothing: `answers` reports it.
-            let _ = orders.send(order);
+            let _ = orders.send(vec![order]);
+        }
+    }
+
+    /// On a [`stage`]: gives the thread as many orders as the test allows, and lets it work until
+    /// it waits again. What it answers then does not depend on how fast it is.
+    fn play(&mut self, stage: &stage::Stage) {
+        self.gate.quiet();
+        let takes = stage.disk_takes(self.kept.len());
+        if takes > 0
+            && let Some(orders) = &self.orders
+        {
+            self.gate.idle(false);
+            if orders.send(self.kept.drain(..takes).collect()).is_ok() {
+                self.gate.quiet();
+            }
         }
     }
 
@@ -450,15 +545,26 @@ impl<R> Drop for Disk<R> {
     /// What is whole stays, what is not is given up. A disk that does not answer is not waited
     /// for: its thread ends with the process.
     fn drop(&mut self) {
-        /// For the files under way, [`BEHIND`] at most.
+        /// For the files under way, [`UnderWay::away`] at most.
         const LAST_FILES: Duration = Duration::from_millis(1500);
         let patience = LAST_FILES.saturating_sub(self.silent_for());
         let until = Instant::now() + patience.max(Duration::from_millis(100));
         self.leave();
-        self.orders = None;
         self.gate.stop(true);
+        let staged = stage::current();
+        if let Some(stage) = &staged {
+            self.play(stage);
+            if !self.kept.is_empty() {
+                // It hangs. Its thread has nothing to do and ends all the same.
+                stage.advance(patience);
+            }
+        }
+        self.orders = None;
         loop {
-            let left = until.saturating_duration_since(Instant::now());
+            let left = match staged {
+                Some(_) => Duration::from_secs(60),
+                None => until.saturating_duration_since(Instant::now()),
+            };
             match self.answers.recv_timeout(left) {
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return,
@@ -504,7 +610,7 @@ fn wrote(before: Traffic, now: Traffic) -> Traffic {
     }
 }
 
-fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, gate: &Gate) {
+fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answer>, gate: &Gate) {
     let mut reports = Reports::default();
     let mut writing: Option<(Point, Vec<u32>)> = None;
     let mut found: Option<Point> = None;
@@ -515,10 +621,14 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
     loop {
         let order = match waiting.pop_front() {
             Some(order) => order,
-            None => match orders.recv() {
-                Ok(order) => order,
-                Err(_) => return,
-            },
+            None => {
+                gate.idle(true);
+                match orders.recv() {
+                    Ok(list) => waiting.extend(list),
+                    Err(_) => return,
+                }
+                continue;
+            }
         };
         let answer = match order {
             Order::Plan {
@@ -673,7 +783,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
         }
         // Someone waits for what is asked; writing can wait. What is asked stays in its order, and
         // `Forget` belongs to it: behind the next question it would take away its answer.
-        waiting.extend(orders.try_iter());
+        waiting.extend(orders.try_iter().flatten());
         if let Some(i) = waiting
             .iter()
             .position(|o| matches!(o, Order::Find { .. } | Order::Fetch { .. } | Order::Forget))
@@ -687,6 +797,8 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AHEAD: u64 = 1 << 20;
 
     #[test]
     fn a_disk_is_waited_for_as_long_as_reading_takes_longer() {
@@ -760,7 +872,7 @@ mod tests {
 
     #[test]
     fn the_gate_counts_bytes_and_lets_one_record_through() {
-        let gate = Arc::new(Gate::default());
+        let gate = Arc::new(Gate::new(AHEAD));
         // Larger than all there is room for, but alone.
         assert!(gate.enter(2 * AHEAD));
         let theirs = Arc::clone(&gate);
@@ -807,14 +919,14 @@ mod tests {
         let (outbox, answers) = channel();
         // The thread was busy while these came.
         for order in [find([1, 2, 3]), Order::Forget, find([4, 5, 6])] {
-            orders.send(order).unwrap();
+            orders.send(vec![order]).unwrap();
         }
-        let thread = std::thread::spawn(move || serve(shelf, &inbox, &outbox, &Gate::default()));
+        let thread = std::thread::spawn(move || serve(shelf, &inbox, &outbox, &Gate::new(AHEAD)));
         let next = || answers.recv_timeout(Duration::from_secs(5)).ok();
         assert!(matches!(next(), Some(Answer::Found(3))));
         assert!(matches!(next(), Some(Answer::Found(3))));
         std::thread::sleep(Duration::from_millis(50));
-        orders.send(Order::Fetch { conv: 1 }).unwrap();
+        orders.send(vec![Order::Fetch { conv: 1 }]).unwrap();
         let page = next();
         assert!(
             matches!(&page, Some(Answer::Page(0, words)) if words[..] == [9, 10]),
@@ -822,7 +934,7 @@ mod tests {
         );
         assert!(matches!(next(), Some(Answer::State(..))));
         // Nothing was found for this one: that has to be said, for somebody waits.
-        orders.send(Order::Fetch { conv: 2 }).unwrap();
+        orders.send(vec![Order::Fetch { conv: 2 }]).unwrap();
         assert!(matches!(next(), Some(Answer::Failed)));
         drop(orders);
         thread.join().unwrap();
