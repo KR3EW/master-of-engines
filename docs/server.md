@@ -347,7 +347,7 @@ All numbers here are computed for Mistral 5 Nano, from the number formats and fr
 over three and a half busy days. Nothing of it has been measured on a device.
 
 - **It pays as soon as you go back and forth between more long conversations than fit into memory.** The start log says
-  how many fit (`conversation_room`). Without a disk every change to one that does not fit reads it again from its text.
+  how many fit (`conversation_room`), and warns if they are fewer than ten and `--disk-dir` is not given. Without a disk every change to one that does not fit reads it again from its text.
   With one conversation at a time, or with short ones, you do not need it.
 - **What is written is only what is new:** every page once, and a state of about 32 MB per finished turn.
 

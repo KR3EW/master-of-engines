@@ -511,6 +511,24 @@ fn room_message(
     )
 }
 
+/// What to know without `--disk-dir` if fewer conversations stay in memory than a person with
+/// several agents goes back and forth between. `None`: enough of them do, or not even one, which a
+/// disk does not change.
+fn no_disk_message(conversations: u64, context: u32, format: &str) -> Option<String> {
+    if conversations == 0 || conversations >= KEPT_PER_USER {
+        return None;
+    }
+    let stay = match conversations {
+        1 => format!("Only one conversation of {context} tokens stays"),
+        n => format!("Only {n} conversations of {context} tokens stay"),
+    };
+    Some(format!(
+        "{stay} in memory ({format}). Any other one is read again from its text when you go back to \
+         it, which takes minutes. With --disk-dir DIR they are kept on disk instead; a hard disk is \
+         enough (computed, not measured)."
+    ))
+}
+
 /// How `users` conversations share the passes and the reading of prompts.
 pub(crate) fn share_passes(
     config: &mut moe_engine::EngineConfig,
@@ -785,11 +803,17 @@ pub fn run(args: &Args) -> Result<String, String> {
         let context = backend.max_context;
         if let Some(room) = vk.conversation_room(users, context) {
             let format = backend.conversation_format();
-            log(
-                &json!({"event": "conversation_room", "conversations": room.conversations,
+            let mut line = json!({"event": "conversation_room", "conversations": room.conversations,
                 "tokens": context, "users": users, "tokens_each": room.tokens_each,
-                "format": format, "message": room_message(room, users, context, format)}),
-            );
+                "format": format, "message": room_message(room, users, context, format)});
+            if args.disk.disk_dir.is_none()
+                && let Some(more) = no_disk_message(room.conversations, context, format)
+            {
+                line["level"] = "warn".into();
+                let message = room_message(room, users, context, format);
+                line["message"] = format!("{message} {more}").into();
+            }
+            log(&line);
         }
         if args.disk.disk_dir.is_some()
             && let Some(per_token) = vk.conversation_bytes_per_token()
@@ -902,6 +926,20 @@ mod tests {
         assert_eq!(usual.0, "");
         assert_ne!(original.0, "");
         assert_eq!(usual.1, original.1);
+    }
+
+    /// Without a disk the ones that do not stay are read again, and nobody would know why.
+    #[test]
+    fn few_long_conversations_without_a_disk_are_a_warning() {
+        let text = no_disk_message(2, 524_288, "f32").unwrap();
+        assert!(text.starts_with("Only 2 conversations of 524288 tokens stay in memory (f32)."));
+        assert!(text.contains("--disk-dir") && text.contains("computed, not measured"));
+        let one = no_disk_message(1, 1_048_576, "f32").unwrap();
+        assert!(one.starts_with("Only one conversation of 1048576 tokens stays in memory"));
+        assert!(no_disk_message(9, 524_288, "fp8").is_some());
+        // Enough of them, or not even one.
+        assert!(no_disk_message(10, 524_288, "fp8").is_none());
+        assert!(no_disk_message(0, 1_048_576, "f32").is_none());
     }
 
     /// The limits stay as they are; who needs more is told, with numbers to use.
