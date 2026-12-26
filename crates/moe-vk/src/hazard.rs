@@ -713,6 +713,12 @@ impl Checker {
                 if matches!((&mine, &t.cmd), (Some(a), Some(b)) if pieces(a, b)) {
                     continue;
                 }
+                // Fills and copies of two submissions: the barrier in front of every submission is
+                // between them. Kernels are compared all the same, because where a program is cut
+                // into submissions depends on the budget.
+                if mine.is_none() && t.cmd.is_none() && t.by.submission != sub {
+                    continue;
+                }
                 let meets = range.meets(&t.range);
                 if meets == Some(false) || excuse(t).is_some() {
                     continue;
@@ -1139,6 +1145,33 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
         assert_eq!(check(ACT, 382_208 + 7 * 1280 + 767), (1, 0));
         assert_eq!(check(ACT, 382_208 + 7 * 1280 + 768), (0, 0));
         assert_eq!(check("other", 258_816), (0, 1));
+    }
+
+    /// The same fill twice: in one submission nothing orders the two, in two the barrier in front
+    /// of the second does. A kernel that writes there is refused in both.
+    #[test]
+    fn fills_of_two_submissions_are_ordered() {
+        let acc = |_: PipelineId| {
+            let mut a = [Access::default(); BINDINGS];
+            a[3].write = true;
+            a
+        };
+        let name = |_: PipelineId| "gdp-quad/r8/e3727c5ac".to_string();
+        let fill = Cmd::Fill {
+            buffer: BufferId(8),
+            offset: 0,
+            bytes: 4096,
+            value: 0,
+        };
+        let count = |second: &Cmd, submission: usize| {
+            let mut k = Checker::new(true);
+            k.command(0, 0, &fill, &acc, &name);
+            k.command(submission, 1, second, &acc, &name);
+            k.overwrites.len()
+        };
+        assert_eq!((count(&fill, 0), count(&fill, 1)), (1, 0));
+        let kernel = dispatch(1, [8; BINDINGS]);
+        assert_eq!((count(&kernel, 0), count(&kernel, 1)), (1, 1));
     }
 
     /// The small tiles of the prompt path beside the pair that leaves them out.
