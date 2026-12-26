@@ -101,6 +101,7 @@ fn start(vk: VkBackend, users: usize, shelf: Option<(&Shelf, Keep)>) -> Engine {
             max_active: users,
             max_held: HOLD_ALL,
             serial_prompts: true,
+            read_in_turns: true,
             context_length: CONTEXT,
             disk: shelf.map(|(shelf, keep)| DiskOptions {
                 shelf: ShelfConfig {
@@ -345,5 +346,41 @@ fn conversations_outlive_a_restart_if_asked_to() {
             Keep::Restarts => assert!(read.iter().all(|n| *n < 600), "{read:?}"),
             Keep::Run => assert!(read.iter().all(|n| *n > 4000), "{read:?}"),
         }
+    }
+}
+
+/// A long prompt is read while others ask with little memory: it stops for them, what was read
+/// may go to disk meanwhile and comes back, and a conversation is fetched while it is read.
+#[test]
+fn a_prompt_that_stopped_may_go_to_disk() {
+    let Some((dir, segment)) = segment(StorePrecision::F32) else {
+        return;
+    };
+    for room in [60, 38, 30, 26] {
+        let shelf = Shelf::new(&format!("turns-{room}"));
+        let vk = open(&dir, StorePrecision::F32, RESERVE + room * segment);
+        let engine = start(vk, 4, Some((&shelf, Keep::Run)));
+        let mut chats: Vec<Vec<u32>> = (0..4).map(|c| words(c, 4000)).collect();
+        for chat in &mut chats {
+            turn(&engine, chat);
+        }
+        wait("all are on disk", || engine.stats().disk_saved >= 4);
+        let long = Request {
+            seed: Some(3),
+            sampler: SamplerParams::greedy(),
+            ..Request::new(words(50, 14_000), 4)
+        };
+        let answer = engine.generate(long).unwrap();
+        let read: Vec<usize> = chats.iter_mut().map(|chat| turn(&engine, chat)).collect();
+        let (_, end) = answer.collect().unwrap();
+        let stats = engine.stats();
+        println!(
+            "room {room}: {} stops, {} saved, {} fetched, read again {read:?}",
+            stats.read_pauses, stats.disk_saved, stats.disk_fetched
+        );
+        assert_eq!((end.finish, end.cached_tokens), (Finish::Length, 0));
+        assert_eq!((stats.failed, stats.room_stops), (0, 0));
+        assert!(read.iter().all(|n| *n < 600), "{read:?}");
+        assert!(stats.read_pauses > 0 || room < 60, "{stats:?}");
     }
 }

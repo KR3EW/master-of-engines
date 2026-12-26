@@ -258,6 +258,12 @@ pub struct Args {
     /// are the same either way.
     #[arg(long, default_value = "off", value_parser = ["off", "auto"])]
     background: String,
+    /// With several users: a long prompt lets requests pass that have at most a quarter of its
+    /// tokens left to read, so that nobody waits minutes for one that reads hundreds of thousands
+    /// of tokens. It stops at the end of a chunk, goes on from there, and ends about a fifth
+    /// later. The answers are the same. `off`: one prompt after the other, to the end.
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    read_in_turns: String,
     /// Whose answer begins sooner while others write: `off` (default): nobody's. `asked`: requests
     /// with `service_tier: "priority"` (or `"fast"`), for the one a person waits for beside agents.
     /// `auto`: these, and short conversations beside one of 100,000 tokens or more. It counts for
@@ -700,6 +706,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         _ => moe_engine::Priority::Off,
     };
     config.priority = engine_config.priority != moe_engine::Priority::Off;
+    engine_config.read_in_turns = args.read_in_turns == "on";
     if engine_config.background && engine_config.max_held < 2 {
         return Err(
             "--background auto needs room for two finished conversations (--hold 2 or more)".into(),

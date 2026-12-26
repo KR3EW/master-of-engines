@@ -391,6 +391,24 @@ A client marks such a request itself, with one more field in the body:
 { "service_tier": "flex" }
 ```
 
+### Long prompts beside others
+
+Reading 500,000 tokens takes about eight minutes. With `--users 2` or more nobody waits that long for somebody else: at the
+end of a chunk (10,240 tokens, 6 to 12 seconds) the reading stops for a request that has at most a quarter of its tokens left
+to read, or that asks for `priority`, and then goes on from there. The tokens are the same for everybody, and hardly
+anything is read twice. Of two long prompts the one with much less left goes first.
+
+- **Price:** a long prompt ends about a fifth later (computed), mostly because the others write meanwhile. It lets others
+  pass for at most half as long as it was read itself, and ten seconds; `priority` is not limited, but at least one chunk is
+  read between two stops.
+- **Memory:** what was read stays in memory like any finished conversation. If memory runs short it goes to disk with
+  `--disk-dir` and comes back; without it, it is read again. If there is no room for both, the reading does not stop.
+- **Writing goes on while a prompt is read:** by default about 0.1 s of reading, then a token or two for everybody.
+  `--read-pause-ms` sets how long: with 400 a long prompt beside three long conversations takes about 40 % less time, and
+  they write at a third of the speed (computed).
+- `--read-in-turns off` reads one prompt after the other, to the end. `prefill.read_pauses` in `/v1/moe/stats` counts the
+  stops.
+
 ### Answers somebody waits for
 
 When you write while agents work, everybody gets the same speed, and one agent with a very long conversation slows all
@@ -418,7 +436,8 @@ Computed, not measured, 480 tokens beside agents with 500,000 tokens each:
 - **Mark only what a person waits for.** If every request asks for it, all are equal again. The server does not guess from
   the messages: agents send most of theirs as `user` too.
 - **There must be a free place.** Priority does not end another answer. With `--users 2` and two agents a third request waits
-  until one of them is done, so give it one more user than you have agents. A prompt that is being read is not stopped.
+  until one of them is done, so give it one more user than you have agents. A long prompt being read stops for it, see
+  "Long prompts beside others".
 - **With the other settings:** `flex` gives way to everybody. An answer past `--long-answer-after` keeps its row in every pass.
   All others follow the rule above. `prefill.priority_passes` in `/v1/moe/stats` counts the passes.
 

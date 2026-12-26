@@ -154,6 +154,11 @@ pub struct EngineConfig {
     pub background: bool,
     /// Whose answer begins sooner while others write.
     pub priority: Priority,
+    /// With more than one user and [`EngineConfig::exact_reuse`]: a long prompt lets requests
+    /// pass that are read much sooner. It stops at the end of a chunk and goes on from there, and
+    /// how long it lets others pass is limited by how long it was read. The tokens are the same.
+    /// Needs [`EngineConfig::max_held`] of two or more. Off: one prompt after the other.
+    pub read_in_turns: bool,
     /// While others are computed for longer than this, the answer in the background gets a
     /// pass of its own, so that its client sees that it goes on.
     pub background_pass_after: Duration,
@@ -269,6 +274,7 @@ impl Default for EngineConfig {
             draft_conversations: usize::MAX,
             background: false,
             priority: Priority::Off,
+            read_in_turns: false,
             background_pass_after: Duration::from_secs(10),
             serial_prompts: false,
             join_prompts: 1,

@@ -12,7 +12,10 @@ use moe_core::{
     RowRequest, StateImage,
 };
 use moe_engine::toy::{ToyBackend, ToyError};
-use moe_engine::{Engine, EngineConfig, Event, ExactReuse, Finish, Policy, Request, SamplerParams};
+use moe_engine::{
+    Engine, EngineConfig, Event, ExactReuse, Finish, Generation, Policy, Priority, Request,
+    SamplerParams,
+};
 
 const VOCAB: usize = 64;
 /// Tokens of a page on disk.
@@ -240,8 +243,9 @@ impl Backend for Rounding {
         let from = self.read.unwrap_or(0);
         let to = (from + chunk).min(request.tokens.len());
         let reach = base + from..base + to;
-        if self.counters.slow.load(Relaxed) > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let slow = self.counters.slow.load(Relaxed);
+        if slow > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(slow));
         }
         if from == 0 {
             self.last = None;
@@ -296,8 +300,9 @@ impl Backend for Rounding {
     ) -> Result<Vec<PrefillStep<Point>>, ToyError> {
         let members: Vec<u64> = tasks.iter().map(PrefillTask::conversation).collect();
         assert_eq!(members, self.together.0);
-        if self.counters.slow.load(Relaxed) > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let slow = self.counters.slow.load(Relaxed);
+        if slow > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(slow));
         }
         self.together.1 -= 1;
         if self.together.1 > 0 {
@@ -1476,4 +1481,171 @@ fn a_summary_broken_off_while_read_goes_on_at_a_checkpoint() {
         s.engine.shutdown();
     }
     assert!(stops >= 8, "hardly ever broken off: {stops}");
+}
+
+/// Four users, reading in small chunks; long prompts let others pass, or not.
+fn setup_turns(on: bool, more: impl FnOnce(&mut EngineConfig)) -> Setup {
+    let counters = Arc::new(Counters::default());
+    counters.slow.store(8, Relaxed);
+    let mut config = EngineConfig {
+        draft: Policy::Off,
+        prefill_chunk: 512,
+        context_length: 49_152,
+        max_active: 4,
+        max_held: 6,
+        serial_prompts: true,
+        conversations_per_pass: 4,
+        exact_reuse: Some(exact()),
+        read_in_turns: on,
+        ..EngineConfig::default()
+    };
+    more(&mut config);
+    let engine = Engine::start(Rounding::new(counters.clone(), 10, 40), config).unwrap();
+    Setup { engine, counters }
+}
+
+fn begin(s: &Setup, prompt: &[u32], more: impl FnOnce(&mut Request)) -> Generation {
+    let mut request = Request {
+        seed: Some(5),
+        sampler: SamplerParams::greedy(),
+        ..Request::new(prompt.to_vec(), 24)
+    };
+    more(&mut request);
+    s.engine.generate(request).unwrap()
+}
+
+/// Waits until `tokens` of its prompt are read; `false`: it writes already.
+fn read_up_to(answer: &Generation, tokens: usize) -> bool {
+    loop {
+        match answer.recv() {
+            Some(Event::Prompt { processed, .. }) if processed as usize >= tokens => return true,
+            Some(Event::Prompt { .. }) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Questions beside a prompt that is read for long are answered in between, one after the other,
+/// everybody gets the tokens of a cold read, and nothing is read twice.
+#[test]
+fn a_long_prompt_lets_short_ones_pass() {
+    let long = text(900, 40_000);
+    let want = cold(&long);
+    let questions: Vec<_> = (0..5u64)
+        .map(|n| text(910 + n, 300 + 100 * n as usize))
+        .map(|question| (cold(&question), question))
+        .collect();
+    for on in [false, true] {
+        let s = setup_turns(on, |_| {});
+        let answer = begin(&s, &long, |_| {});
+        let mut asked = 0;
+        for (n, (want, question)) in questions.iter().enumerate() {
+            assert!(read_up_to(&answer, 1000 + n * 6000) || !on, "{n}");
+            asked += question.len();
+            let (got, ..) = s.ask_for(question, 2);
+            assert_eq!(got, want[..2], "question {n}");
+        }
+        let (got, end) = answer.collect().unwrap();
+        assert_eq!(got, want);
+        assert_eq!((end.finish, end.cached_tokens), (Finish::Length, 0));
+        let stats = s.engine.stats();
+        assert_eq!(stats.read_pauses >= 5, on, "{}", stats.read_pauses);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.prompt_tokens as usize, long.len() + asked);
+        let rows = s.counters.prompt_rows.load(Relaxed) as usize;
+        println!("{on}: {} stops, {rows} rows", stats.read_pauses);
+        assert!(rows <= long.len() + asked + 512, "{rows} rows");
+    }
+}
+
+/// A request that begins like the prompt that stopped goes on in a copy and leaves it alone.
+#[test]
+fn a_prompt_that_stopped_is_not_taken_over() {
+    let s = setup_turns(true, |_| {});
+    let long = text(920, 40_000);
+    let answer = begin(&s, &long, |_| {});
+    assert!(read_up_to(&answer, 6000));
+    let mut like_it = long[..6500].to_vec();
+    like_it.extend(text(921, 200));
+    assert_eq!(s.ask(&like_it).0, cold(&like_it));
+    assert_eq!(answer.collect().unwrap().0, cold(&long));
+    assert!(s.engine.stats().read_pauses > 0);
+    let rows = s.counters.prompt_rows.load(Relaxed) as usize;
+    assert!(rows < long.len() + like_it.len() + 512, "{rows} rows");
+}
+
+/// Of two long prompts the one with much less left goes first, and one of the same size waits.
+#[test]
+fn the_shorter_of_two_long_prompts_goes_first() {
+    for (len, first) in [(6_000, true), (30_000, false)] {
+        let s = setup_turns(true, |_| {});
+        let (long, other) = (text(930, 40_000), text(931, len));
+        let answer = begin(&s, &long, |_| {});
+        assert!(read_up_to(&answer, 2000));
+        let (got, _) = begin(&s, &other, |_| {}).collect().unwrap();
+        assert_eq!(got, cold(&other));
+        assert_eq!(s.engine.stats().read_pauses > 0, first, "{len}");
+        assert_eq!(answer.collect().unwrap().0, cold(&long));
+    }
+}
+
+/// Clients go away: the one whose prompt stopped, the one it stopped for, and the server ends.
+#[test]
+fn clients_may_leave_while_a_prompt_waits() {
+    let (long, other) = (text(940, 40_000), text(941, 8_000));
+    for case in 0..3 {
+        let s = setup_turns(true, |_| {});
+        let answer = begin(&s, &long, |_| {});
+        assert!(read_up_to(&answer, 2000));
+        let passes = begin(&s, &other, |_| {});
+        assert!(read_up_to(&passes, 1000));
+        assert_eq!(s.engine.stats().read_pauses, 1);
+        match case {
+            0 => {
+                drop(answer);
+                assert_eq!(passes.collect().unwrap().0, cold(&other));
+                // What was read of it helps whoever asks the same again.
+                assert_eq!(s.ask(&long).0, cold(&long));
+            }
+            1 => {
+                drop(passes);
+                assert_eq!(answer.collect().unwrap().0, cold(&long));
+            }
+            _ => {
+                s.engine.shutdown();
+                for left in [answer, passes] {
+                    let end = left.collect();
+                    let failed = |f: &Finish| matches!(f, Finish::Error(_) | Finish::Cancelled);
+                    assert!(end.is_none_or(|(_, e)| failed(&e.finish)));
+                }
+                continue;
+            }
+        }
+        assert_eq!(s.engine.stats().failed, 0);
+    }
+}
+
+/// Together with a request in the background, one somebody waits for, and an answer with a row in
+/// every pass.
+#[test]
+fn turns_go_together_with_the_other_rules() {
+    let s = setup_turns(true, |c| {
+        c.background = true;
+        c.priority = Priority::Asked;
+        c.long_answer_after = std::time::Duration::from_nanos(1);
+    });
+    let (long, summary) = (text(950, 40_000), text(951, 9_000));
+    let (question, urgent) = (text(952, 700), text(953, 15_000));
+    let last = begin(&s, &summary, |r| r.background = true);
+    let answer = begin(&s, &long, |_| {});
+    assert!(read_up_to(&answer, 2000));
+    let asked = begin(&s, &question, |r| r.max_tokens = 400);
+    // More than a quarter of the long one: it passes only because somebody waits for it.
+    let waited_for = begin(&s, &urgent, |r| r.urgent = true);
+    assert_eq!(waited_for.collect().unwrap().0, cold(&urgent));
+    assert_eq!(asked.collect().unwrap().0[..24], cold(&question));
+    assert_eq!(answer.collect().unwrap().0, cold(&long));
+    assert_eq!(last.collect().unwrap().0, cold(&summary));
+    let stats = s.engine.stats();
+    assert!(stats.read_pauses >= 1 && stats.failed == 0, "{stats:?}");
 }

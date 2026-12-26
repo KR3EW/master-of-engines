@@ -926,6 +926,10 @@ impl VkBackend {
         if class <= m.prefill {
             return Ok(());
         }
+        if self.class_has_room(class).is_err() {
+            // Pages of closed conversations are kept for the next ones; here they are needed.
+            self.give_back(0)?;
+        }
         self.class_has_room(class)?;
         self.set_prefill_class(class)
     }

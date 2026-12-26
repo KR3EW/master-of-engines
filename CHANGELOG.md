@@ -16,6 +16,8 @@ Not released yet.
   `--oom-first off` switches it off. Conversations that are on disk already give their memory back first and at once.
 - `moe serve --priority asked`: an answer with `service_tier: "priority"` or `"fast"` begins sooner while others write, and
   with `auto` also short conversations beside very long ones. Off by default; the tokens are the same.
+- With several users a long prompt lets requests pass that are read much sooner, and goes on where it stopped. On by default;
+  `--read-in-turns off` switches it off. The tokens are the same.
 - Streams that wait for memory or for their turn get a comment line every ten seconds.
 
 ### Fixed
@@ -24,6 +26,8 @@ Not released yet.
   again, that answer kept its memory until the server stopped.
 - With `--disk-dir` an idle conversation was closed without being written when a prompt under way needed its memory, and
   `--keep-free` was lowered to 8 GB for a while although the disk would have kept the conversation.
+- `--grow-context`: a prompt longer than any before could end with "out of conversation memory" although idle conversations
+  could have made room for the memory it is read with.
 - A request in the background that had to make room ended with an error. Now it is computed later.
 
 None of this has run on a device.

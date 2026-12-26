@@ -568,7 +568,8 @@ three the one draft row goes to the user who copies. From four on there is no ro
 `"pass_rule"` in a request replaces the setting while every writing request carries the same
 value.
 
-Prompts are read one at a time in the order of arrival. While others write, reading goes on
+Prompts are read one at a time in the order of arrival, but with several users a long one lets those pass that
+have at most a quarter of its tokens left to read (`--read-in-turns off`: it does not). While others write, reading goes on
 for up to `--read-pause-ms` milliseconds (default 200, half of it for a prompt above 2048
 tokens); then each of them gets a token. A longer pause shortens the wait for the first
 token and makes the gaps of the writing users longer. 0 writes a pass after every
