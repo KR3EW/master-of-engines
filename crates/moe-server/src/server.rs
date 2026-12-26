@@ -34,6 +34,9 @@ use crate::paced::{self, Paced};
 /// Receives finished log lines (JSON objects without a newline).
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// How long a client has for the end of its answer if the server is to end at once.
+const LAST_WORDS: Duration = Duration::from_millis(500);
+
 /// Header a client may set to name its request; echoed as `X-Request-Id`.
 const CLIENT_REQUEST_ID: &str = "x-client-request-id";
 
@@ -222,6 +225,18 @@ impl Server {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
+        self.serve_until(listener, shutdown, std::future::pending())
+            .await
+    }
+
+    /// [`Server::serve`] with an end that waits for nobody: once `at_once` completes after
+    /// `shutdown`, whoever is still connected has [`LAST_WORDS`] to take what is there.
+    pub async fn serve_until(
+        self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+        at_once: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
         let inner = &self.inner;
         let config = &inner.config;
         let address = listener.local_addr()?;
@@ -292,14 +307,23 @@ impl Server {
         inner.log(json!({"event": "stopping", "active": inner.active(),
             "connections": connections.len(),
             "grace_s": config.shutdown_grace.as_secs_f64()}));
-        let drained = tokio::time::timeout(config.shutdown_grace, async {
-            while connections.join_next().await.is_some() {}
-        })
-        .await;
-        if drained.is_err() {
+        let too_long = async {
+            tokio::select! {
+                () = tokio::time::sleep(config.shutdown_grace) => {}
+                () = async {
+                    at_once.await;
+                    tokio::time::sleep(LAST_WORDS).await;
+                } => {}
+            }
+        };
+        let drained = tokio::select! {
+            () = async { while connections.join_next().await.is_some() {} } => true,
+            () = too_long => false,
+        };
+        if !drained {
             inner.log(json!({"event": "shutdown_timeout", "level": "warn",
                 "connections": connections.len(),
-                "message": "answers still running after the grace period were cut off"}));
+                "message": "answers still running were cut off"}));
             connections.abort_all();
             while connections.join_next().await.is_some() {}
         }
