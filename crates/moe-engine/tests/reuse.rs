@@ -104,6 +104,7 @@ struct Rounding {
     last: Option<usize>,
     /// Tokens all conversations have room for.
     room: u64,
+    tends: bool,
     /// Conversations that are being filled, and the tokens they will have.
     filling: HashMap<u64, usize>,
     /// Prompts read together: their conversations, and the steps left. Their pages are being
@@ -123,6 +124,7 @@ impl Rounding {
             read: None,
             last: None,
             room: u64::MAX,
+            tends: false,
             filling: HashMap::new(),
             together: (Vec::new(), 0),
         }
@@ -371,6 +373,9 @@ impl Backend for Rounding {
     }
     fn make_room(&mut self, tokens: u64) -> Result<bool, ToyError> {
         Ok(self.tokens_left() >= tokens)
+    }
+    fn tends_memory(&self) -> bool {
+        self.tends
     }
     fn memory_urgent(&self) -> bool {
         self.counters.short.load(Relaxed) > 1
@@ -1829,6 +1834,8 @@ struct Limits {
     /// Prompts read in one go (0: one after the other).
     join: usize,
     background: bool,
+    /// Answers get their memory piece by piece.
+    pieces: bool,
 }
 
 impl Default for Limits {
@@ -1844,6 +1851,7 @@ impl Default for Limits {
             chunk: 0,
             join: 0,
             background: false,
+            pieces: false,
         }
     }
 }
@@ -1853,6 +1861,7 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
     let counters = Arc::new(Counters::default());
     let mut backend = Rounding::new(counters.clone(), 32, CAPACITY * limits.users);
     backend.room = room;
+    backend.tends = limits.pieces;
     let disk = dir.map(|dir| moe_engine::DiskOptions {
         shelf: moe_engine::shelf::ShelfConfig {
             dir: dir.0.clone(),
@@ -2653,10 +2662,25 @@ fn a_text_that_was_replaced_is_not_written_under_the_old_name() {
 /// The tokens of an answer that has to come within `seconds`. An engine that never answers would
 /// not end either, so it is left behind before the test fails.
 fn answered(s: Setup, answer: Generation, seconds: u64, what: &str) -> (Setup, Vec<u32>) {
+    let (s, (tokens, _)) = whole(s, answer, seconds, what);
+    (s, tokens)
+}
+
+fn ended(s: Setup, answer: Generation, seconds: u64, what: &str) -> (Setup, moe_engine::Summary) {
+    let (s, (_, end)) = whole(s, answer, seconds, what);
+    (s, end)
+}
+
+fn whole(
+    s: Setup,
+    answer: Generation,
+    seconds: u64,
+    what: &str,
+) -> (Setup, (Vec<u32>, moe_engine::Summary)) {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(answer.collect().map(|a| a.0)));
+    std::thread::spawn(move || tx.send(answer.collect()));
     match rx.recv_timeout(std::time::Duration::from_secs(seconds)) {
-        Ok(tokens) => (s, tokens.unwrap()),
+        Ok(all) => (s, all.unwrap()),
         Err(_) => {
             let e = s.engine.stats();
             std::mem::forget(s);
@@ -2784,4 +2808,32 @@ fn the_background_gives_its_memory_to_a_request_that_needs_it() {
     assert_eq!(tokens, cold(&other));
     let (_s, tokens) = answered(s, behind, 20, "the background");
     assert_eq!(tokens, cold(&long));
+}
+
+/// An answer in the background needs the memory of an idle conversation, which is written to disk
+/// first. It waits for that like any other answer, and is then written to its end.
+#[cfg(unix)]
+#[test]
+fn an_answer_in_the_background_is_not_cut_off_when_there_is_memory() {
+    for n in 0..6 {
+        let dir = Shelved::new(&format!("background-{n}"));
+        let limits = Limits {
+            background: true,
+            pieces: true,
+            ..outliving()
+        };
+        let s = setup_disk(3300, Some(&dir), &limits);
+        let slow = SlowDisk::new(&dir.0, 100 + 60 * n);
+        s.ask(&text(960, 800));
+        let long = text(961 + n, 500);
+        let behind = begin(&s, &long, |r| {
+            r.background = true;
+            r.max_tokens = 2600;
+        });
+        let (s, end) = ended(s, behind, 20, &format!("round {n}"));
+        assert_eq!(end.finish, Finish::Length, "round {n}");
+        assert_eq!(end.completion_tokens, 2600, "round {n}");
+        assert_eq!(s.engine.stats().room_stops, 0);
+        drop(slow);
+    }
 }

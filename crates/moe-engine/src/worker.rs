@@ -2119,7 +2119,8 @@ impl<B: Backend> Worker<B> {
             looked_for || !self.waiting.is_empty() || self.jobs.iter().any(|j| !j.background);
         match self.background_job() {
             Some(index) if self.jobs[index].writing_since.is_some() => {
-                self.driver.set_paused(self.jobs[index].conv, others);
+                let job = &self.jobs[index];
+                self.driver.set_paused(job.conv, others || job.halted);
             }
             Some(index) if others => self.break_off(index),
             None if !others => self.waiting.extend(self.background.pop_front()),
@@ -2414,7 +2415,7 @@ impl<B: Backend> Worker<B> {
         let due = self
             .background_job()
             .map(|i| &self.jobs[i])
-            .filter(|j| j.writing_since.is_some())
+            .filter(|j| j.writing_since.is_some() && !j.halted)
             .map(|j| j.conv);
         let Some(conv) = due else {
             return self.write_one();
@@ -4543,7 +4544,9 @@ impl<B: Backend> Worker<B> {
                 if job.halted == fits {
                     job.halted = !fits;
                     drop(guard);
-                    if !self.jobs[i].background {
+                    // The one in the background goes on when nobody else writes either
+                    // ([`Worker::give_way`]).
+                    if !self.jobs[i].background || !fits {
                         self.driver.set_paused(self.jobs[i].conv, !fits);
                     }
                 }
