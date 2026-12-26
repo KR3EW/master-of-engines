@@ -620,6 +620,13 @@ pub fn run(args: &Args) -> Result<String, String> {
         args
     };
     let mut backend = args.backend.clone();
+    // Tests serve with a driver that computes nothing; a released program does not look.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOE_TEST_NULL_DRIVER").is_some() {
+        let device = moe_vk::device::WALK_DEVICES[0];
+        moe_vk::null_driver::enable(device);
+        backend.cache_walk = Some(moe_vk::device::WalkDevice::Named(device.name.to_owned()));
+    }
     if backend.accuracy == Some(crate::calibrate::Accuracy::Close) && !backend.rehearsal {
         crate::tuned::allow_close()?;
     }
