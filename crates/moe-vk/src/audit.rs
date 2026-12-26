@@ -103,6 +103,10 @@ pub(crate) fn phase() -> u8 {
 pub fn in_bundled_warmup() -> bool {
     PHASE.load(Ordering::SeqCst) == 3
 }
+/// The whole warm-up, its rounds of single kernels included.
+pub(crate) fn in_warmup() -> bool {
+    matches!(phase(), 1..=3)
+}
 pub(crate) fn single() -> bool {
     matches!(PHASE.load(Ordering::SeqCst), 1 | 2)
 }

@@ -74,6 +74,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("gdp_waves", &["w32"]),
     ("head_scan", &["copy"]),
     ("head_rank", &["free"]),
+    ("index_sieve", &["coarse"]),
     ("attn_uniform", &["cast"]),
     ("attn_fetch", &["together"]),
     ("mtp_context", &["rows"]),
@@ -299,6 +300,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     add("wave-load".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     v["write"]["fast"]["moe_up"] = "first".into();
     add("wave-load-up".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The sieve of the indexer, which only long contexts in F32 have.
+    let mut v = preset.clone();
+    v["long_conversation_format"] = "f32".into();
+    v["write"]["fast"]["index_sieve"] = "coarse".into();
+    add("grow-f32-sieve".into(), &v, &GROWN, &CHUNKS[..1])?;
     // And the attention, whose kernels depend on the context and on the format of growing
     // memory as well.
     for (uniform, fetch) in [(true, false), (false, true), (true, true)] {

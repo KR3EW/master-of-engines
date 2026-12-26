@@ -57,7 +57,7 @@ mod decode_one;
 #[path = "backend_memory.rs"]
 pub mod memory;
 use crate::arena::Arena;
-use crate::attn::{AttnOp, AttnSources, AttnSpec, MatRef};
+use crate::attn::{AttnOp, AttnShape, AttnSources, AttnSpec, MatRef};
 use crate::block_head::{self, BlockHead};
 use crate::counters::PassStats;
 use crate::device::{BINDINGS, BufferId, DeviceConfig, Gpu, PC_WORDS, RunMode};
@@ -1298,10 +1298,13 @@ impl VkBackend {
         let mut attn = Vec::new();
         for (position, at, norms, read_base, write_base) in attn_specs {
             let mut store = new_store(&mut gpu, store_shape(&desc.attn))?;
+            let shape = attn_shape(&desc, &desc.attn);
+            if sieves(&opts) && shape == AttnShape::NANO {
+                store.keep_coarse(&mut gpu, crate::attn::sieve::FROM)?;
+            }
             if grow.is_none() {
                 store.reserve(&mut gpu, reserved)?;
             }
-            let shape = attn_shape(&desc, &desc.attn);
             let op = AttnOp::new(
                 &mut gpu,
                 &mut kernels,
@@ -1760,6 +1763,11 @@ impl VkBackend {
             ));
         }
         let fast = tuning.fast_choice()?;
+        if fast.index_sieve != self.kernels.fast.index_sieve {
+            return Err(Error::Plan(
+                "kernel tuning: `index_sieve` is chosen when the backend starts".into(),
+            ));
+        }
         // The draft block holds its products from the start.
         let held = match &self.mtp {
             Some(m) if self.kernels.compiler.fuse() != fast.mul_add => {
@@ -2923,11 +2931,13 @@ impl VkBackend {
             }
         }
         let mut selecting = false;
+        let mut coarse_keys = Vec::new();
         for (a, (src, base, tab)) in self.attn.iter_mut().zip(&prog.attn) {
             let prep =
                 a.op.prepare(&mut self.gpu, &mut a.store, &store_rows, src, *tab)?;
             counts[*base..*base + src.sources].copy_from_slice(&prep.counts);
             selecting |= prep.selecting > 0;
+            coarse_keys.push(prep.coarse_keys);
             counters.indexer_bytes_expected += prep.indexer_bytes_expected;
             if prep.selecting > 0 {
                 let q = &a.idx_q;
@@ -2990,8 +3000,11 @@ impl VkBackend {
                 .or_insert(0.0) += 1.0;
             self.write_gpu_totals();
         }
-        for a in &mut self.attn {
+        for (a, keys) in self.attn.iter_mut().zip(coarse_keys) {
             a.deferred.clear();
+            let sieved = a.op.sieved(&self.gpu, &mut a.store, keys)?;
+            counters.indexer_bytes += sieved;
+            counters.indexer_bytes_expected += sieved;
         }
         if let Some(m) = &mut self.mtp {
             m.deferred.clear();
@@ -5461,6 +5474,21 @@ fn state_slots(opts: &VkOptions) -> u32 {
     let inside = if opts.blocks { block_head::STATES } else { 0 };
     opts.max_conversations + opts.max_pass_rows + opts.max_checkpoints + 1 + inside
 }
+/// Whether the stores of the attention layers keep coarse copies of their indexer keys: with the
+/// switch, for contexts that can get long enough.
+fn sieves(opts: &VkOptions) -> bool {
+    let on = opts
+        .kernels
+        .as_ref()
+        .is_some_and(|k| k.fast.get("index_sieve").is_some_and(|n| n == "coarse"));
+    let longest = (opts.grow.as_ref())
+        .and_then(|g| g.classes.last().copied())
+        .unwrap_or(opts.max_context);
+    on && opts.store_precision == StorePrecision::F32
+        && opts.page_tokens == 256
+        && longest > crate::attn::sieve::FROM
+}
+
 /// Most recurrent states of a growing pool.
 const MOST_STATES: u32 = 1024;
 
@@ -5501,13 +5529,20 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     let per_page = u64::from(shape.kv_page_words() + shape.idx_page_words()) * 4;
     let kv = memory::first_bytes(opts, per_page, stores)
         .unwrap_or(stores * (pages * per_page + 2 * per_page));
+    let copies = if sieves(opts) {
+        let per_page = KvStore::coarse_page_bytes(opts.page_tokens);
+        let stores = stores - u64::from(desc.mtp.is_some());
+        memory::first_bytes(opts, per_page, stores).unwrap_or(stores * pages * per_page)
+    } else {
+        0
+    };
     let d = desc.dim as u64;
     let stage = if opts.reuse { image::STAGE_BYTES } else { 0 };
     let other = (512u64 << 20) + stage;
     let head = u64::from(MAX_STAGE) * desc.vocab as u64 * 4 * 4 + d * 4 * 64;
     let mut parts = vec![
         ("gdp_state_pool", pool),
-        ("kv_and_indexer_stores", kv),
+        ("kv_and_indexer_stores", kv + copies),
         ("head_buffers", head),
         ("work_and_other", other),
         ("prefill_buffers", prefill_glue::prefill_bytes(desc, opts)),

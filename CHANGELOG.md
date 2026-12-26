@@ -36,6 +36,12 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
 - **`--priority asked`:** an answer with `service_tier: "priority"` or `"fast"` begins sooner while others write, for the one a
   person waits for beside agents. `--priority auto` does the same for short conversations beside very long ones.
 - `write.fast.draft_group` = `together` also with `--grow-context`.
+- **`write.fast.index_sieve` = `coarse`: writing in long conversations reads less.** The attention looks for its 2048 best
+  positions, and for that every pass reads the index keys of the whole conversation. With the switch it reads a copy in
+  8 bits and scores exactly only what can be among the best. The bound holds for every input and is no estimate. Only with
+  `--grow-context`, conversations kept in `f32`, and from 65,536 tokens on. It takes 109 MB for each 100,000 tokens. Counted
+  on recorded keys: at 500,000 tokens a quarter of the bytes
+  ([docs/device-profile.md](docs/device-profile.md#the-index-of-long-conversations)).
 - **`moe-bench` says in which language the engine really wrote,** in the detail report, for reasoning and answer apart
   (`written_language`, format 0.3 of the report). It counts common words of English and German. `--keep-texts` also writes the
   generated texts to a file of its own, for the tasks of the suite only. The format of the leaderboard is unchanged.
@@ -50,7 +56,6 @@ and says what to look at in the log and in `/v1/moe/stats`.
   reasoning, mostly in English, when the measurement ended. The values do not compare with those of 0.2.3.
 - Conversations that 0.2.3 saved with `--disk-keep restarts` are read again from their text, once each. If you go back,
   0.2.3 does not use those of 0.2.4 and removes most of their files.
-
 - After a crash, or if the container is killed before the server has written everything, the last turns of a conversation have to
   be read again, and a new one from the start: it is written after two minutes of rest while the server has nothing else to do,
   or when it has to go. For very long conversations give the end more time: `docker stop -t 60` and `--save-on-stop 50`.

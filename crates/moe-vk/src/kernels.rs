@@ -32,6 +32,8 @@ pub struct Kernels {
     pub up_first_blocks: u32,
     /// What [`crate::prefill::f16::ensure_deterministic`] found with these kernels.
     pub(crate) matrix_test: Option<bool>,
+    /// What `same_bits` of the sieve of the indexer found, by kernel.
+    pub(crate) sieve_checked: HashMap<String, bool>,
     ids: HashMap<KernelKey, PipelineId>,
     /// Pipelines by what their source is made from ([`Kernels::made`]).
     made: HashMap<String, PipelineId>,
@@ -48,6 +50,7 @@ impl Kernels {
             ordered_drafts: 0,
             up_first_blocks: 0,
             matrix_test: None,
+            sieve_checked: HashMap::new(),
             ids: HashMap::new(),
             made: HashMap::new(),
         }

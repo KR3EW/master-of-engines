@@ -131,7 +131,8 @@ fn kind(s: &Stage) -> Kind {
         "attn-prep" => return Kind::AttnPrep,
         "attn-post" => return Kind::AttnPost,
         "idx-score" | "idx-score pending" => return Kind::Score,
-        "idx-hist" | "idx-count" | "idx-compact" => return Kind::Select,
+        // Each of these keeps a barrier of its own, those of the sieve too.
+        "idx-sieve" | "idx-hist" | "idx-count" | "idx-compact" => return Kind::Select,
         "attn-address" => return Kind::Address,
         "attn-chunk" => return Kind::Chunk,
         "attn-sum" => return Kind::Sum,

@@ -27,6 +27,8 @@ use crate::device::sparse::SegmentPart;
 use crate::device::{BufferId, Cmd, Gpu};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
+#[path = "kvstore_coarse.rs"]
+pub mod coarse;
 #[path = "prefill_kv.rs"]
 pub(crate) mod prefill_kv;
 
@@ -289,6 +291,8 @@ pub struct KvStore {
     stage_idx: BufferId,
     convs: HashMap<u64, Conv>,
     pass: PassLayout,
+    /// Coarse copies of the indexer keys ([`coarse`]).
+    coarse: Option<coarse::Coarse>,
     /// Counters.
     pub stats: StoreStats,
 }
@@ -316,6 +320,7 @@ impl KvStore {
             stage_idx,
             convs: HashMap::new(),
             pass: PassLayout::default(),
+            coarse: None,
             stats: StoreStats::default(),
         })
     }
@@ -346,16 +351,19 @@ impl KvStore {
     }
 
     /// The ranges of the pool buffers that hold `count` pages from `first`.
-    pub fn page_parts(&self, first: PageId, count: u32) -> [SegmentPart; 2] {
+    pub fn page_parts(&self, first: PageId, count: u32) -> Vec<SegmentPart> {
         let part = |buffer, words: u32| SegmentPart {
             buffer,
             offset: u64::from(first) * u64::from(words) * 4,
             bytes: u64::from(count) * u64::from(words) * 4,
         };
-        [
+        let mut parts = vec![
             part(self.idx_bufs[0], self.shape.idx_page_words()),
             part(self.kv_bufs[0], self.shape.kv_page_words()),
-        ]
+        ];
+        let coarse = self.shape.page_tokens * coarse::COARSE_WORDS;
+        parts.extend(self.coarse_buffer(0).map(|b| part(b, coarse)));
+        parts
     }
 
     /// Hands out `count` pages from `first`, which have memory now.
@@ -393,6 +401,7 @@ impl KvStore {
             self.free.remove(to);
             self.refs[*to as usize] = std::mem::take(&mut self.refs[*from as usize]);
             self.free.insert(*from);
+            self.touch(*to);
         }
         for c in self.convs.values_mut() {
             for p in &mut c.pages {
@@ -687,7 +696,7 @@ impl KvStore {
         self.kv_bufs.push(kv);
         self.refs.resize(self.refs.len() + ppb as usize, 0);
         self.free.extend(first..first + ppb);
-        Ok(())
+        self.add_coarse_pool(gpu)
     }
 
     fn alloc_page(&mut self, gpu: &mut Gpu) -> Result<PageId> {
@@ -704,6 +713,7 @@ impl KvStore {
             .pop_first()
             .ok_or_else(|| Error::Plan("store: no page".into()))?;
         self.refs[page as usize] = 1;
+        self.touch(page);
         self.stats.pages_allocated += 1;
         Ok(page)
     }
@@ -883,6 +893,7 @@ impl KvStore {
                     self.stats.pages_copied += 1;
                     new
                 } else {
+                    self.touch(old);
                     old
                 }
             };
@@ -1029,12 +1040,14 @@ impl KvStore {
 
     /// Releases every buffer.
     pub fn free(self, gpu: &mut Gpu) {
-        for b in self.idx_bufs.into_iter().chain(self.kv_bufs).chain([
-            self.pend_kv,
-            self.pend_idx,
-            self.stage_kv,
-            self.stage_idx,
-        ]) {
+        let coarse: Vec<BufferId> = self.coarse.iter().flat_map(|c| c.buffers()).collect();
+        for b in self
+            .idx_bufs
+            .into_iter()
+            .chain(self.kv_bufs)
+            .chain(coarse)
+            .chain([self.pend_kv, self.pend_idx, self.stage_kv, self.stage_idx])
+        {
             gpu.destroy_buffer(b);
         }
     }

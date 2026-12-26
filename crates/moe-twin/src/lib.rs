@@ -29,6 +29,7 @@ pub mod expert;
 pub mod format;
 pub mod gdp_seq;
 pub mod head;
+pub mod index_sieve;
 pub mod kvfp8;
 pub mod mathfn;
 pub mod moe;

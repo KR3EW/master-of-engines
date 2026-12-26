@@ -486,7 +486,7 @@ jobs:
               moe-engine/*) part=none ;;
               moe-vk/variant3* | moe-vk/variant4*) part=variants-trunk ;;
               moe-vk/vision*) part=pictures ;;
-              moe-vk/grow | moe-vk/draft_window | moe-vk/joined_draft | moe-vk/index_coop) part=long ;;
+              moe-vk/grow | moe-vk/draft_window | moe-vk/joined_draft | moe-vk/index_coop | moe-vk/index_sieve) part=long ;;
               moe-vk/v*) part=variants-expert ;;
               moe-vk/k*) part=choice ;;
               moe-vk/prefill_gdp* | moe-vk/prefill_f16* | moe-vk/pvariant*) part=prefill-kernels ;;

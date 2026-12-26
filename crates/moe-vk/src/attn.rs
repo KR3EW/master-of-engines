@@ -9,7 +9,8 @@
 //! dense         indexer.wq_b . LayerNorm(a)            only if a row selects
 //! attn-post     indexer key (LayerNorm), key and value into the pending
 //!               slot of the row, scaled head weights
-//! idx-score ... idx-compact                           only if a row selects
+//! idx-score ... idx-compact                           only if a row selects; [`sieve`] in
+//!                                                     between for long contexts
 //! attn-gather   copies the selected key/value records into a compact
 //!               block (one dispatch per pool buffer plus one for the
 //!               pending slots)
@@ -47,6 +48,8 @@ use std::collections::BTreeMap;
 
 #[path = "attn_direct.rs"]
 pub mod direct;
+#[path = "attn_sieve.rs"]
+pub mod sieve;
 #[path = "attn_tile.rs"]
 pub mod tile;
 
@@ -1086,6 +1089,8 @@ pub struct AttnSources {
     tile_cap: u32,
     chunk_cap: u32,
     src_tiles: Vec<usize>,
+    /// The sieve in front of the exact scores, if the store keeps coarse copies.
+    sieve: Option<sieve::SieveSources>,
     /// Number of sources.
     pub sources: usize,
 }
@@ -1099,6 +1104,8 @@ pub struct AttnPrepared {
     pub selecting: u32,
     /// Bytes of indexer keys the page tables say have to be read.
     pub indexer_bytes_expected: u64,
+    /// Keys of them read as coarse copies ([`sieve`]).
+    pub coarse_keys: u64,
     /// Bytes of key/value records gathered.
     pub gather_bytes: u64,
 }
@@ -1226,6 +1233,17 @@ impl AttnOp {
     pub fn table_words(&self, store: &KvStore) -> u32 {
         self.layout.tl()
             + (store.buffers() as u32 * self.capped(store.shape().pages_per_buffer) + RMAX) * 4
+            + if self.sieves(store) {
+                let tiles = self.capped(store.shape().pages_per_buffer);
+                sieve::table_words(store.buffers() as u32, tiles)
+            } else {
+                0
+            }
+    }
+
+    /// Whether long rows go through the sieve ([`sieve`]).
+    fn sieves(&self, store: &KvStore) -> bool {
+        store.has_coarse() && sieve::fits(&self.layout)
     }
 
     /// Builds the stages of the sublayer up to the combination of the
@@ -1472,6 +1490,94 @@ impl AttnOp {
                 0.0,
                 src_pending,
             ));
+            let on = self.sieves(store) && sieve::same_bits(gpu, kernels, &l, stage, strict)?;
+            let sieve = if on {
+                let first = sources;
+                sources += 1 + 2 * nbuf as u32;
+                let at = |i: usize| first as usize + 1 + i;
+                Some(sieve::SieveSources {
+                    table: l.tl() + (nbuf as u32 * ppb + RMAX) * 4,
+                    src_rows: first as usize,
+                    src_pack: (0..nbuf).map(at).collect(),
+                    src_tiles: (nbuf..2 * nbuf).map(at).collect(),
+                })
+            } else {
+                None
+            };
+            if let Some(v) = &sieve {
+                use sieve::SieveKernel::{Coarse, Fine, Pack, Range, Threshold};
+                let missing = || Error::Plan("attention: the store has no coarse copies".into());
+                let most = store.coarse_state().ok_or_else(missing)?;
+                let groups = l.page / IDX_LS;
+                let mut add = |gpu: &mut Gpu,
+                               kernel: sieve::SieveKernel,
+                               buffers: [BufferId; 5],
+                               p1: u32,
+                               (x_groups, units, spu): (u32, u32, f64),
+                               source: usize|
+                 -> Result<()> {
+                    let (id, glsl) = kernel.source(&l, stage, strict);
+                    let p = build(gpu, kernels, &id, &glsl)?;
+                    let pc = pcs(&[(1, p1)]);
+                    stages.push(work(
+                        "idx-sieve",
+                        p,
+                        buffers,
+                        pc,
+                        x_groups,
+                        units,
+                        spu,
+                        source,
+                    ));
+                    Ok(())
+                };
+                let lists = v.table + nbuf as u32 * ppb * 4;
+                let copies: Vec<BufferId> = (0..nbuf)
+                    .map(|b| store.coarse_buffer(b).ok_or_else(missing))
+                    .collect::<Result<_>>()?;
+                for (b, copy) in copies.iter().enumerate() {
+                    add(
+                        gpu,
+                        Pack,
+                        [store.idx_buffer(b), *copy, most, tab, tab],
+                        lists + b as u32 * sieve::PACK_CAP,
+                        (groups, sieve::PACK_CAP.min(ppb), cost.seconds(page_bytes)),
+                        v.src_pack[b],
+                    )?;
+                }
+                let row = (1, stage, 0.0);
+                add(gpu, Range, [act, hist, most, tab, tab], 0, row, v.src_rows)?;
+                for (b, copy) in copies.iter().enumerate() {
+                    add(
+                        gpu,
+                        Coarse,
+                        [*copy, act, sc, hist, tab],
+                        v.table + b as u32 * ppb * 4,
+                        (groups, ppb, cost.seconds(sieve::copy_bytes(&l))),
+                        v.src_tiles[b],
+                    )?;
+                }
+                add(
+                    gpu,
+                    Threshold,
+                    [hist, tab, tab, tab, tab],
+                    0,
+                    row,
+                    v.src_rows,
+                )?;
+                // A page is read exactly here or by `idx-score`, never by both: its time is
+                // allowed for there.
+                for b in 0..nbuf {
+                    add(
+                        gpu,
+                        Fine,
+                        [store.idx_buffer(b), act, sc, hist, tab],
+                        v.table + b as u32 * ppb * 4,
+                        (1, ppb, 0.0),
+                        v.src_tiles[b],
+                    )?;
+                }
+            }
             let chunk_s = cost.seconds(u64::from(l.page * block_pages) * 4 * u64::from(stage));
             for level in [2u32, 3] {
                 stages.push(work(
@@ -1580,6 +1686,7 @@ impl AttnOp {
                     tile_cap: ppb,
                     chunk_cap: chunks,
                     src_tiles,
+                    sieve,
                     sources: sources as usize,
                 },
             ))
@@ -1690,12 +1797,13 @@ impl AttnOp {
         let stats = built.program.run(gpu, &prep.counts, live, mode)?;
         let keys_scored = self.keys_scored(gpu)?;
         let key_bytes = u64::from(self.layout.irec()) * 4;
+        let sieved = self.sieved(gpu, store, prep.coarse_keys)?;
         Ok(AttnPass {
             stats,
             selecting: prep.selecting,
             keys_scored,
-            indexer_bytes: keys_scored * key_bytes,
-            indexer_bytes_expected: prep.indexer_bytes_expected,
+            indexer_bytes: keys_scored * key_bytes + sieved,
+            indexer_bytes_expected: prep.indexer_bytes_expected + sieved,
             gather_bytes: prep.gather_bytes,
         })
     }
@@ -1705,6 +1813,21 @@ impl AttnOp {
         Ok(u64::from(
             gpu.read_u32(self.hist, u64::from(self.layout.stat()), 1)?[0],
         ))
+    }
+
+    /// Tells the store that the last pass has succeeded, with `coarse_keys` of
+    /// [`AttnPrepared`]. Returns the bytes the sieve read: the copies, and the keys whose exact
+    /// score was needed.
+    pub fn sieved(&self, gpu: &Gpu, store: &mut KvStore, coarse_keys: u64) -> Result<u64> {
+        let fine = if coarse_keys > 0 {
+            gpu.read_u32(self.hist, u64::from(self.layout.stat()) + 1, 1)?[0]
+        } else {
+            0
+        };
+        store.coarse_ran(gpu, coarse_keys, fine.into())?;
+        let l = &self.layout;
+        Ok(coarse_keys * sieve::copy_bytes(l) / u64::from(l.page)
+            + u64::from(fine) * u64::from(l.irec()) * 4)
     }
 
     /// The attention output (`A * Da` words per row, before the output
@@ -1783,8 +1906,11 @@ impl AttnOp {
         // Page tables and tiles. A page that several conversations share at
         // the same place becomes one tile for all their rows.
         let mut tiles: Vec<BTreeMap<(u32, u32, u32), u32>> = vec![BTreeMap::new(); src.buffers];
+        let mut sieved = sieve::Sieved::new(src.sieve.is_some(), store, src.buffers);
         for (g, group) in pass.groups.iter().enumerate() {
             let mut list = Vec::with_capacity(group.pages.len() * 2);
+            let through =
+                select_mask[g] != 0 && sieved.takes(store, &group.pages, group.committed, s.topk);
             for (p, page) in group.pages.iter().enumerate() {
                 let first = p as u32 * l.page;
                 if first >= group.committed {
@@ -1794,6 +1920,13 @@ impl AttnOp {
                 list.extend([buf, slot * store.shape().kv_page_words()]);
                 if select_mask[g] != 0 {
                     let count = l.page.min(group.committed - first);
+                    if count == l.page {
+                        if through && sieved.tile(store, *page, first, select_mask[g]) {
+                            store.check_copied(gpu, *page)?;
+                            continue;
+                        }
+                        sieved.want(store, *page, group.committed);
+                    }
                     *tiles[buf as usize].entry((slot, first, count)).or_insert(0) |= select_mask[g];
                 }
             }
@@ -1809,7 +1942,8 @@ impl AttnOp {
         for (source, units) in &src.dense_qi {
             counts[*source] = if selecting > 0 { *units } else { 0 };
         }
-        if chunks > src.chunk_cap || tiles.iter().any(|t| t.len() > src.tile_cap as usize) {
+        let most = tiles.iter().map(BTreeMap::len).max().unwrap_or(0);
+        if chunks > src.chunk_cap || most.max(sieved.most_tiles()) > src.tile_cap as usize {
             return Err(Error::Plan(
                 "attention: the stages were built for a shorter context".into(),
             ));
@@ -1834,6 +1968,10 @@ impl AttnOp {
             }
         }
         parts.push((l.tl() + src.buffers as u32 * ppb * 4, pending));
+        let coarse_keys = sieved.keys;
+        if let Some(v) = &src.sieve {
+            parts.extend(sieved.finish(v, ppb, live, &mut counts));
+        }
         gpu.write_u32(tab, 0, &table)?;
         for (at, words) in &parts {
             gpu.write_u32(tab, u64::from(*at), words)?;
@@ -1843,6 +1981,7 @@ impl AttnOp {
             counts,
             selecting,
             indexer_bytes_expected: expected * key_bytes,
+            coarse_keys,
             gather_bytes,
         })
     }

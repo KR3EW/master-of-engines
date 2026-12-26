@@ -96,6 +96,8 @@ pub struct FastChoice {
     pub head_copy: bool,
     /// The screened head draws with `top_k` and `top_p` too ([`crate::head::HeadSpec::rank`]).
     pub head_rank: bool,
+    /// Long contexts go through a coarse copy of the indexer keys first ([`crate::attn::sieve`]).
+    pub index_sieve: bool,
     /// The four-head attention kernel broadcasts queries and weights.
     pub attn_cast: bool,
     /// The four-head attention kernel reads four records at a time.
@@ -165,6 +167,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("mul_add", vec!["std".into(), "fma".into()]),
         ("head_scan", vec!["std".into(), "copy".into()]),
         ("head_rank", vec!["std".into(), "free".into()]),
+        ("index_sieve", vec!["std".into(), "coarse".into()]),
         ("attn_uniform", vec!["std".into(), "cast".into()]),
         ("attn_fetch", vec!["std".into(), "together".into()]),
         (
@@ -214,6 +217,7 @@ impl FastChoice {
                 ("mul_add", n) => c.mul_add = n == "fma",
                 ("head_scan", n) => c.head_copy = n == "copy",
                 ("head_rank", n) => c.head_rank = n == "free",
+                ("index_sieve", n) => c.index_sieve = n == "coarse",
                 ("attn_uniform", n) => c.attn_cast = n == "cast",
                 ("attn_fetch", n) => c.attn_together = n == "together",
                 ("dattn_wide", n) => {
@@ -292,6 +296,7 @@ impl FastChoice {
             (self.mul_add, "mul_add", "fma"),
             (self.head_copy, "head_scan", "copy"),
             (self.head_rank, "head_rank", "free"),
+            (self.index_sieve, "index_sieve", "coarse"),
             (self.attn_cast, "attn_uniform", "cast"),
             (self.attn_together, "attn_fetch", "together"),
             (self.router_free, "router_next", "free"),

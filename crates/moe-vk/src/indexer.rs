@@ -84,7 +84,7 @@ impl IdxKernel {
 }
 
 /// Order-preserving key of a score and the histogram scan.
-const SKEY: &str = r#"
+pub(crate) const SKEY: &str = r#"
 // Unsigned key with the order of the float values (the caller has turned
 // -0 into +0).
 uint skey(float f) {

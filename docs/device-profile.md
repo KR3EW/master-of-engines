@@ -104,6 +104,8 @@ Three more switches with the same output either way; the preset has the second:
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.head_rank` = `free` lets the [screened output matrix](#screening-the-output-matrix) serve `top_k` and `top_p`.
+- `write.fast.index_sieve` = `coarse` makes writing in long conversations read less: see
+  [the index of long conversations](#the-index-of-long-conversations).
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a
   cached buffer and skips the counters of the kernels.
 
@@ -437,6 +439,31 @@ The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 workspace and resident panels. At 24576 it requires at least 71.4 GB plus 4 GB of
 free device headroom, and up to 85 GB where that much is free, for finished conversations. The live heap budget is checked before weight upload.
 The profile runs one active request at a time unless `--users` says otherwise.
+
+## The index of long conversations
+
+The attention keeps the 2048 best positions of a conversation. To find them, each write pass reads
+the index keys of **all** positions, 4 KiB for every token of the conversation. At 500,000 tokens that
+is 2 GB in every pass.
+
+`write.fast.index_sieve` = `coarse` (off by default, never run on a device) keeps a copy of these keys
+in 8 bits. A pass reads the copies, computes for every position between which two numbers its score
+lies, and scores exactly only what can be among the best. The answers have the same tokens: the two
+numbers hold for every input, with the worst rounding Vulkan allows, and are no estimate. What is left
+is scored by a second kernel with the same operations. Vulkan does not promise that two kernels then give
+the same bits, so before the first use the device scores the same keys with both, for each number of rows. If
+one bit differs, the log says `index_sieve_off` and the passes stay as they are without the switch.
+
+- **When.** Only with `--grow-context` and conversations kept in `f32`, and only for conversations of at
+  least 65,536 tokens. Below that the copies are not even made.
+- **What it reads.** In recorded conversations of up to 97,626 tokens, about 3,500 positions were left for
+  the exact score, whatever the length. At 500,000 tokens that is a quarter of the bytes. Counted, not
+  timed.
+- **Memory.** 109 MB for each 100,000 tokens, 5 % more than the conversation takes without it.
+- **Copies.** A copy is made when 256 tokens are complete, in the pass after it. After a long prompt the
+  first passes make them in portions, so the sieve starts after some passes.
+- **If it does not pay.** A conversation in which nearly every position could be among the best would be read
+  twice. Then the sieve pauses for 256 passes.
 
 ## Screening the output matrix
 

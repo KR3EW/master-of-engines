@@ -133,6 +133,8 @@ impl KvStore {
                 let last = c.pages.len() - 1;
                 c.pages[last] = new;
                 self.stats.pages_copied += 1;
+            } else {
+                self.touch(old);
             }
         }
         self.append_after(gpu, conversation, end)
