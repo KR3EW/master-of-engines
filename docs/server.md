@@ -285,9 +285,9 @@ moe serve --model "$MODEL" --device-profile radeon-8060s \
 - **`--disk-keep restarts`** is for agents: after a restart or a crash every conversation goes on from the last state that was
   written. When the server is stopped it writes what is missing (`--save-on-stop`, see "When the server stops").
   After a crash the last turns may be missing, or a new conversation as a whole: they are written after two minutes of rest
-  while the server has nothing else to do, or when they have to go. With `run`, the default, all of them are read again from their text. The price is that the key lies beside the
-  files, readable by you only, so keep the directory out of backups that others can read. After an update of the server or
-  the graphics driver they are read again in either case.
+  while the server has nothing else to do, or when they have to go. With `run`, the default, all of them are read again
+  from their text. The price is that the key lies beside the files, readable by you only, so keep the directory out of
+  backups that others can read. After an update of the server or the graphics driver they are read again in either case.
 - **`--users` is how many write at the same time,** not how many conversations there are. Everybody who writes gets the same
   speed: a short conversation beside one of 500,000 tokens writes at about half of what it does alone.
 

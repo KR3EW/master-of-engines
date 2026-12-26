@@ -668,11 +668,6 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     // Before the model is loaded: that takes minutes and most of the memory.
     if !backend.rehearsal {
-        if args.oom_first == "on" {
-            log(&crate::oom::go_first(std::path::Path::new(
-                crate::oom::FILE,
-            )));
-        }
         Server::check_address(&config)
             .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
     }
@@ -723,7 +718,14 @@ pub fn run(args: &Args) -> Result<String, String> {
         backend.profile.as_ref().is_some_and(|p| p.direct),
     )?;
     moe_engine::enable_audit();
+    // Before the model takes the memory. Said once it is there: who mistyped its path wants to read
+    // that and nothing else.
+    let oom = (!backend.rehearsal && args.oom_first == "on")
+        .then(|| crate::oom::go_first(std::path::Path::new(crate::oom::FILE)));
     let mut loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
+    if let Some(line) = &oom {
+        log(line);
+    }
     if let model::AnyBackend::Vulkan(vk) = &mut loaded.backend {
         let work = match (calibration, missing) {
             // One pass over texts makes both files.

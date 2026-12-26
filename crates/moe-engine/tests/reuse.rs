@@ -79,6 +79,9 @@ struct Counters {
     slow: AtomicU64,
     /// Not 0: other programs need memory.
     short: AtomicU64,
+    /// How long the conversation will be after each prompt that was begun, in this order. Who
+    /// collects an answer first says nothing: that is up to the scheduler of the system.
+    begun: std::sync::Mutex<Vec<usize>>,
     prompt_rows: AtomicU64,
     loads: AtomicU64,
     live: Arc<AtomicUsize>,
@@ -226,6 +229,11 @@ impl Backend for Rounding {
     fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask, ToyError> {
         let base = self.conv(request.conversation)?.tokens.len();
         request.check(base as u64).map_err(ToyError::Rows)?;
+        self.counters
+            .begun
+            .lock()
+            .unwrap()
+            .push(base + request.tokens.len());
         let native = base + request.tokens.len() >= MIN;
         let chunk = request.chunk;
         Ok(if native {
@@ -552,6 +560,20 @@ fn setup_background(held: usize, chunk: usize) -> Setup {
 }
 
 impl Setup {
+    /// In which order the engine began to read these prompts, which have different lengths. The
+    /// last token of a prompt is the input of the first written one.
+    fn order_of(&self, prompts: &[&[u32]]) -> Vec<usize> {
+        let mut order = Vec::new();
+        for end in self.counters.begun.lock().unwrap().iter() {
+            if let Some(i) = prompts.iter().position(|p| p.len() - 1 == *end)
+                && !order.contains(&i)
+            {
+                order.push(i);
+            }
+        }
+        order
+    }
+
     /// The answer, the reused and the computed prompt tokens.
     fn ask(&self, prompt: &[u32]) -> (Vec<u32>, usize, u64) {
         self.ask_for(prompt, 24)
@@ -1907,7 +1929,9 @@ fn a_disk_that_takes_no_more_costs_reading_again_and_nothing_else() {
         let used: u64 = ["p-", "s-", "h-"]
             .iter()
             .flat_map(|kind| dir.records(kind))
-            .map(|f| std::fs::metadata(f).unwrap().len())
+            // The shelf may still be tidying up.
+            .filter_map(|f| std::fs::metadata(f).ok())
+            .map(|f| f.len())
             .sum();
         assert!(used <= bytes, "{name}: {used}");
     }
@@ -2146,28 +2170,24 @@ fn those_that_waited_for_the_disk_keep_their_order() {
         silence: 300,
         ..Limits::default()
     };
-    let s = setup_disk(3500, Some(&dir), &limits);
+    let s = setup_disk(3900, Some(&dir), &limits);
     let chats: Vec<Vec<u32>> = (0..4).map(|c| text(740 + c, 3000)).collect();
     let next: Vec<Vec<u32>> = (chats.iter().enumerate())
-        .map(|(c, chat)| turn(chat, &s.ask(chat).0, c as u64, 300))
+        .map(|(c, chat)| turn(chat, &s.ask(chat).0, c as u64, 300 + 100 * c))
         .collect();
     until(&s, "they are written", |e| {
         e.disk_saved >= 3 && e.room_evictions >= 3
     });
     let pipes = Pipes::instead_of(dir.records("p-"));
-    let order = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for (c, prompt) in next.iter().enumerate().take(3) {
-            let answer = begin(&s, prompt, |_| {});
-            let order = &order;
-            scope.spawn(move || {
-                let (got, _) = answer.collect().unwrap();
-                order.lock().unwrap().push(c);
-                assert_eq!(got, cold(prompt)[..got.len()], "{c}");
-            });
-        }
-    });
-    assert_eq!(order.into_inner().unwrap(), [0, 1, 2]);
+    s.counters.begun.lock().unwrap().clear();
+    let answers: Vec<_> = (next.iter().take(3))
+        .map(|prompt| begin(&s, prompt, |_| {}))
+        .collect();
+    for (answer, prompt) in answers.into_iter().zip(&next) {
+        let (got, end) = answer.collect().unwrap();
+        assert_eq!((got, end.finish), (cold(prompt), Finish::Length));
+    }
+    assert_eq!(s.order_of(&[&next[0], &next[1], &next[2]]), [0, 1, 2]);
     assert!(s.engine.stats().disk_fetch_slow > 0);
     drop(pipes);
 }
@@ -2483,4 +2503,28 @@ fn conversations_are_written_beside_the_last_answers() {
     let mut again = busy;
     again.extend(text(832, 20));
     assert!(after_restart(&dir, &again) >= 2900);
+}
+
+/// While one is served, the request somebody waits for passes the one that came before it.
+#[test]
+fn an_urgent_request_passes_others_that_wait() {
+    for (priority, order) in [(Priority::Off, [0, 1]), (Priority::Asked, [1, 0])] {
+        let s = setup_turns(true, |c| {
+            c.max_active = 1;
+            c.priority = priority;
+        });
+        let served = begin(&s, &text(850, 600), |r| r.max_tokens = 40_000);
+        while !matches!(served.recv(), Some(Event::Token { .. })) {}
+        let (first, urgent) = (text(851, 700), text(852, 800));
+        let answers = [
+            begin(&s, &first, |_| {}),
+            begin(&s, &urgent, |r| r.urgent = true),
+        ];
+        until(&s, "both wait", |e| e.queued == 2);
+        drop(served);
+        for (answer, prompt) in answers.into_iter().zip([&first, &urgent]) {
+            assert_eq!(answer.collect().unwrap().0, cold(prompt));
+        }
+        assert_eq!(s.order_of(&[&first, &urgent]), order, "{priority:?}");
+    }
 }

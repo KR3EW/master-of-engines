@@ -584,3 +584,22 @@ fn opening_does_not_read_the_states() {
     assert_eq!((s.len(), s.bytes()), (6, bytes));
     assert!(s.traffic().read < 10_000, "{} bytes read", s.traffic().read);
 }
+
+/// The one before may still be ending: its directory is waited for a moment, not for ever.
+#[test]
+fn a_directory_that_is_just_being_left_is_waited_for() {
+    let dir = Dir::new("lock");
+    let first = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    let begun = std::time::Instant::now();
+    let Err(e) = Shelf::open(config(&dir.0, Keep::Restarts)) else {
+        panic!("two at a time");
+    };
+    assert!(e.to_string().contains("used by another process"), "{e}");
+    assert!(begun.elapsed().as_secs() < 20);
+    let leaves = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(first);
+    });
+    Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    leaves.join().unwrap();
+}

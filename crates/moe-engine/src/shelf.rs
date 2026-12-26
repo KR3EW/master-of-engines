@@ -45,6 +45,8 @@ const MARK: usize = 32;
 const HEAD: usize = MAGIC.len() + NONCE;
 const KEY_FILE: &str = "shelf.key";
 const DAY_FILE: &str = "written-today";
+/// How long a directory that is in use is waited for.
+const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long the files are of use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -293,7 +295,15 @@ impl Shelf {
             .truncate(false)
             .write(true)
             .open(config.dir.join("shelf.lock"))?;
-        if lock.try_lock().is_err() {
+        // The server before this one may be about to end, and a program that is just being started
+        // holds what its parent had open for a moment.
+        let begun = std::time::Instant::now();
+        let mut locked = lock.try_lock().is_ok();
+        while !locked && begun.elapsed() < LOCK_PATIENCE {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            locked = lock.try_lock().is_ok();
+        }
+        if !locked {
             return Err(ShelfError::Setup(format!(
                 "{} is used by another process",
                 config.dir.display()
