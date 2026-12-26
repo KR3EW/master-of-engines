@@ -72,6 +72,17 @@ and says what to look at in the log and in `/v1/moe/stats`.
 
 ### Fixed
 
+- **`--grow-context --disk-dir` could, in very rare cases, lead to a wrong answer.** If a request put another text in the place of
+  a conversation that was being written to disk, and both ended at the same length, the file held parts of both under the name of
+  the first one. Reproduced on a processor with a test model, for an answer of one step to a prompt read in one step; no prompt
+  that we measured on a device was read in fewer than 15. Also in 0.2.1-rc.1, 0.2.2 and 0.2.3. This version does not use the
+  files of those.
+- `--grow-context --disk-dir`: with little memory, a request that begins like a held conversation could be tried again and again
+  without ever starting, and nobody else was answered either. Also in 0.2.1-rc.1, 0.2.2 and 0.2.3.
+- `--disk-dir`: if several requests looked for their conversations at the same time, the answer to one could get lost. It waited
+  for ever, and so did all that looked on disk after it. Also in 0.2.1-rc.1, 0.2.2 and 0.2.3.
+- `--grow-context`: a request was refused with "out of conversation memory" although only a `flex` request that had been
+  interrupted held the memory. Also in 0.2.1-rc.1, 0.2.2 and 0.2.3.
 - `--disk-dir`: if the disk stopped answering, a request that needed it waited for ever, and so did stopping the server. Now the
   prompt is read again after 30 seconds of silence, and the server ends in time. Also in 0.2.1-rc.1, 0.2.2 and 0.2.3.
 - `--grow-context`: a prompt longer than any before could end with "out of conversation memory" although finished
