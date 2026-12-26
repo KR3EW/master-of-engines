@@ -54,6 +54,8 @@ and says what to look at in the log and in `/v1/moe/stats`.
 - **Run `moe tune` again if you use `--tuned`.** With one user it now continues an English and a German text to measure prose, as
   it already did with several users. Until now it asked a question in each language, and the model was probably still
   reasoning, mostly in English, when the measurement ended. The values do not compare with those of 0.2.3.
+- **Take the kernel cache of this version,** which comes with the release. That of 0.2.3 does not fit, and the device profile
+  does not start with it.
 - Conversations that 0.2.3 saved with `--disk-keep restarts` are read again from their text, once each. If you go back,
   0.2.3 does not use those of 0.2.4 and removes most of their files.
 - After a crash, or if the container is killed before the server has written everything, the last turns of a conversation have to

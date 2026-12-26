@@ -187,9 +187,11 @@ fn no_switch_counts_units_nothing_was_recorded_for() {
     let mut wrong = Vec::new();
     let all = tunings();
     for fast in &all {
-        // One rounding per weight is chosen when the model is opened.
+        // One rounding per weight and the copies of the index keys are chosen when the model is
+        // opened.
         let mut other = None;
-        let b = if fast.get("mul_add").is_some_and(|v| v != "std") {
+        let at_start = |key: &str| fast.get(key).is_some_and(|v| v != "std");
+        let b = if at_start("mul_add") || at_start("index_sieve") {
             other.insert(open(fast).unwrap())
         } else {
             usual.set_kernel_tuning(tuning(fast)).unwrap();
