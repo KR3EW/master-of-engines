@@ -2,9 +2,28 @@
 
 ## 0.2.4
 
-Not released yet. **Nothing here has run on a device,** and all times are computed.
+Not released yet.
 
-### What changes without a new switch
+**Read this before you update from 0.2.3:**
+
+- **Nothing here has run on a device,** as in 0.2.2 and 0.2.3. All times and amounts below are computed, and the speed of this
+  version is not measured. The last version with measured speed is 0.2.0.
+- **Take the kernel cache of this version,** which comes with the release. That of 0.2.3 does not fit, and the device profile
+  does not start with it.
+- **Run `moe tune` again if you use `--tuned`.** Until then the server starts without the results of 0.2.3. With one user it now
+  continues an English and a German text to measure prose, as it already did with several users. Until now it asked a question
+  in each language, and the model was probably still reasoning, mostly in English, when the measurement ended.
+- **Conversations that 0.2.3 saved with `--disk-keep restarts` are read again from their text,** once each. If you go back, 0.2.3
+  does not use those of 0.2.4 and removes most of their files.
+- The files of `--head-screen` and `--accuracy`, those in `--pack-cache` and the checksums of the weights are used as before.
+- **If you stop the server in a container,** give it more than the usual 10 seconds when conversations are very long:
+  `docker stop -t 60` and `--save-on-stop 50`. After a crash, or if it is killed before it has written everything, the last turns
+  of a conversation have to be read again, and a new one from the start.
+- **Without `--users`, `--grow-context` and `--disk-dir` hardly anything changes:** the server only makes itself the first program
+  to go if memory runs out, and twenty-two kernels got the order Vulkan asks for.
+- If you come from an earlier version, read the same list of 0.2.3 and 0.2.2 below too.
+
+### What changes by itself
 
 - **A long prompt lets short ones pass** (with `--users 2` or more). Until now a request waited until the prompt before it was
   read to its end, up to eight minutes with 500,000 tokens. Now the reading stops at the end of a chunk for a request that is
@@ -49,23 +68,10 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
 The tokens are the same with every switch of the server. `docs/server.md` has an example for agents with long conversations,
 and says what to look at in the log and in `/v1/moe/stats`.
 
-### When you update
-
-- **Run `moe tune` again if you use `--tuned`.** With one user it now continues an English and a German text to measure prose, as
-  it already did with several users. Until now it asked a question in each language, and the model was probably still
-  reasoning, mostly in English, when the measurement ended. The values do not compare with those of 0.2.3.
-- **Take the kernel cache of this version,** which comes with the release. That of 0.2.3 does not fit, and the device profile
-  does not start with it.
-- Conversations that 0.2.3 saved with `--disk-keep restarts` are read again from their text, once each. If you go back,
-  0.2.3 does not use those of 0.2.4 and removes most of their files.
-- After a crash, or if the container is killed before the server has written everything, the last turns of a conversation have to
-  be read again, and a new one from the start: it is written after two minutes of rest while the server has nothing else to do,
-  or when it has to go. For very long conversations give the end more time: `docker stop -t 60` and `--save-on-stop 50`.
-
 ### Fixed
 
 - `--disk-dir`: if the disk stopped answering, a request that needed it waited for ever, and so did stopping the server. Now the
-  prompt is read again after 30 seconds of silence, and the server ends in time. Also in 0.2.2 and 0.2.3.
+  prompt is read again after 30 seconds of silence, and the server ends in time. Also in 0.2.1-rc.1, 0.2.2 and 0.2.3.
 - `--grow-context`: a prompt longer than any before could end with "out of conversation memory" although finished
   conversations could have made room. Also in 0.2.2 and 0.2.3, with one user too.
 - Without `--grow-context` a very long prompt could take finished conversations their last point to go on from, and their next
@@ -75,6 +81,8 @@ and says what to look at in the log and in `/v1/moe/stats`.
 - `--grow-context --disk-dir`: an idle conversation was closed without being written when a prompt under way needed its memory,
   and `--keep-free` was lowered to 8 GB for a while although the disk would have kept the conversation.
 - A request in the background that had to make room ended with an error. Now it is computed later.
+- `--disk-dir`: a server that started while the one before it was still ending went on without a disk until its next start. Now it
+  waits for the directory, two seconds at most.
 - Twenty-two kernels relied on an order that Vulkan does not promise: one lane of a workgroup read a place in a buffer
   and another one wrote it, or the other way round, with no barrier in between, with one that orders shared memory only,
   or with one that names buffers on one side only. **We have never seen a wrong result.**
@@ -84,7 +92,7 @@ and says what to look at in the log and in `/v1/moe/stats`.
   - The keys and the state of the GDP mixers in every prompt: from 0.2.0 on. Rounding with `--conversation-format fp8`:
     from 0.2.1-rc.1 on. The check of `top_k` and `top_p` in the screened output matrix: from 0.2.2 on. What these write
     depends on everything that was read before, so we expect no effect on a device.
-  - Computed on a processor, old and new kernels give the same bits. The kernel cache of 0.2.3 does not fit.
+  - Computed on a processor, old and new kernels give the same bits.
 
 ## 0.2.3
 
