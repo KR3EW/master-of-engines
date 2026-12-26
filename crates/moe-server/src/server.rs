@@ -2,9 +2,10 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use moe_tokenizer::OutputEvent;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::api::{ApiError, ChatParams, ParseContext, RawBody};
@@ -28,6 +29,7 @@ use crate::engine::{
     Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest, ModelInfo,
     SamplingParams,
 };
+use crate::paced::{self, Paced};
 
 /// Receives finished log lines (JSON objects without a newline).
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -56,6 +58,8 @@ struct Inner {
     log: LogSink,
     stats: Stats,
     slots: Arc<Semaphore>,
+    /// Kilobytes left for finished answers that nobody has fetched yet.
+    unread: Arc<Semaphore>,
     /// The slot of the one request in the background.
     background: Arc<Semaphore>,
     queued: AtomicUsize,
@@ -139,6 +143,7 @@ impl Server {
             inner: Arc::new(Inner {
                 engine,
                 codec,
+                unread: Arc::new(Semaphore::new(config.max_unread_bytes / 1024)),
                 config,
                 log,
                 stats: Stats::default(),
@@ -188,7 +193,18 @@ impl Server {
     /// (`MOE_ALLOW_UNAUTHENTICATED=1`).
     pub async fn bind(&self) -> std::io::Result<TcpListener> {
         check_bind(&self.inner.config, self.inner.config.host)?;
-        let listener = TcpListener::bind((self.inner.config.host, self.inner.config.port)).await?;
+        let address = SocketAddr::new(self.inner.config.host, self.inner.config.port);
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        // As `TcpListener::bind` does it: a new server need not wait for old connections.
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        // Accepted connections inherit it.
+        socket.set_send_buffer_size(paced::SEND_BUFFER)?;
+        socket.bind(address)?;
+        let listener = socket.listen(1024)?;
         self.inner.warn_unauthenticated(self.inner.config.host);
         Ok(listener)
     }
@@ -238,6 +254,7 @@ impl Server {
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
             "read_timeout_s": config.read_timeout.map(|d| d.as_secs_f64()),
+            "write_timeout_s": config.write_timeout.map(|d| d.as_secs_f64()),
             "shutdown_grace_s": config.shutdown_grace.as_secs_f64(),
             "defaults": defaults_json(inner),
             "engine": inner.engine.describe(),
@@ -263,7 +280,7 @@ impl Server {
                     connections.spawn(serve_connection(
                         stream,
                         router.clone(),
-                        config.read_timeout,
+                        Arc::clone(inner),
                         stop_rx.clone(),
                     ));
                 }
@@ -296,7 +313,7 @@ impl Server {
 async fn serve_connection(
     stream: tokio::net::TcpStream,
     router: Router,
-    read_timeout: Option<Duration>,
+    inner: Arc<Inner>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     use tower_service::Service as _;
@@ -306,7 +323,9 @@ async fn serve_connection(
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder.timer(hyper_util::rt::TokioTimer::new());
-    builder.header_read_timeout(read_timeout);
+    builder.header_read_timeout(inner.config.read_timeout);
+    let stalled = Arc::new(AtomicBool::new(false));
+    let stream = Paced::new(stream, inner.config.write_timeout, Arc::clone(&stalled));
     let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
     let mut connection = std::pin::pin!(connection);
     let mut stopping = *stop.borrow();
@@ -315,7 +334,14 @@ async fn serve_connection(
     }
     loop {
         tokio::select! {
-            _ = connection.as_mut() => return,
+            _ = connection.as_mut() => {
+                if stalled.load(Ordering::Relaxed) {
+                    let limit = inner.config.write_timeout.map(|d| d.as_secs_f64());
+                    inner.log(json!({"event": "write_timeout", "level": "warn", "limit_s": limit,
+                        "message": "a client took nothing of its answer for so long; its connection was closed"}));
+                }
+                return;
+            }
             changed = stop.changed(), if !stopping => {
                 if changed.is_err() || *stop.borrow() {
                     stopping = true;
@@ -619,6 +645,7 @@ async fn health(State(inner): State<Arc<Inner>>) -> Response {
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
             "read_timeout_s": config.read_timeout.map(|d| d.as_secs_f64()),
+            "write_timeout_s": config.write_timeout.map(|d| d.as_secs_f64()),
             "shutdown_grace_s": config.shutdown_grace.as_secs_f64(),
         },
         "engine": inner.engine.describe(),
@@ -1039,7 +1066,25 @@ struct Job {
     ends_in_thinking: bool,
     /// The prompt offered tools. Without them a call the model writes anyway is text.
     offers_tools: bool,
-    _permit: OwnedSemaphorePermit,
+    _held: Held,
+}
+
+/// The slot of a request; once the engine is done with it, its share of [`Inner::unread`].
+type Held = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
+
+/// Gives the slot back as soon as the engine is done, not when the client has fetched everything:
+/// one that stopped reading would keep others out. What it has not fetched stays in the channel.
+fn hold(inner: &Inner, slot: OwnedSemaphorePermit, events: &EventStream, top: u32) -> Held {
+    let held = Held::default();
+    let (unread, keep) = (Arc::clone(&inner.unread), Arc::clone(&held));
+    let each = size_of::<Event>() + top as usize * size_of::<(u32, f32)>();
+    events.at_end(move |events| {
+        let kilobytes = u32::try_from(events * each / 1024 + 1).unwrap_or(u32::MAX);
+        // Without room for it the slot stays taken, which limits the memory for these answers.
+        let share = unread.try_acquire_many_owned(kilobytes);
+        *keep.lock().unwrap_or_else(PoisonError::into_inner) = Some(share.unwrap_or(slot));
+    });
+    held
 }
 
 /// A piece of the answer.
@@ -1857,6 +1902,7 @@ async fn chat_inner(
         })
         .map_err(engine_error)?;
 
+    let held = hold(inner, permit, &events, params.logprobs.unwrap_or(0));
     let chat_id = format!("chatcmpl-{}", tool_call_id(inner));
     let created = unix_now().as_secs();
     let mut job = Job {
@@ -1869,7 +1915,7 @@ async fn chat_inner(
         ends_in_thinking: prompt.ends_in_thinking,
         offers_tools: !params.chat.tools.is_empty(),
         params,
-        _permit: permit,
+        _held: held,
     };
 
     if job.params.stream {

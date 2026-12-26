@@ -685,6 +685,15 @@ A client has `MOE_READ_TIMEOUT_S` to send the head of a request (the connection 
 otherwise, also an idle kept-alive connection) and again as long to send the body (408
 `request_timeout` otherwise).
 
+**A client that does not read its answer** takes no slot once the engine is done with it: the rest
+waits in memory, 64 MB for all such answers together, and others get their turn. Beyond that an
+answer keeps its slot until it is fetched. If a client takes nothing at all for
+`MOE_WRITE_TIMEOUT_S`, its connection is closed, the engine stops writing for it if it still does,
+and the log has `write_timeout`. Any byte it takes begins the time anew, so a slow line is not cut
+off. A computer that goes to sleep in the middle of an answer and wakes up within that time gets all
+of it. Later it finds the connection closed and no `[DONE]`: ask again; what was read before is
+reused as after any other stop.
+
 ## Stopping
 
 `Server::serve` stops when its shutdown future completes; `moe serve` completes it on SIGINT or
@@ -716,6 +725,7 @@ request. Values in a request always win over defaults.
 | `MOE_QUEUE_TIMEOUT_S` | `60` | no | Longest wait for a slot, in seconds |
 | `MOE_IDLE_TIMEOUT_S` | `0` | no | Longest silence of the engine between two events; `0` = no limit |
 | `MOE_READ_TIMEOUT_S` | `30` | no | Longest time a client may take to send the head of a request, and again its body; `0` = no limit |
+| `MOE_WRITE_TIMEOUT_S` | `120` | no | Longest time a client may take nothing of what is to be sent to it, then its connection is closed; `0` = no limit |
 | `MOE_SHUTDOWN_GRACE_S` | `30` | no | After the shutdown signal, running answers may finish for this long |
 | `MOE_LOG` | `on` | no | `on` or `off`: JSON log lines on stderr |
 | `MOE_DEFAULT_TEMPERATURE` | model vendor, else `1.0` | **yes** | `temperature` for requests without one |
