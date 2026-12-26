@@ -241,6 +241,20 @@ pub fn run(args: &Args) -> Result<String, String> {
         }
         eprintln!("{text}");
     }
+    // Writes beside other work of which nobody knows whether they meet it: a kernel is missing in
+    // `hazard_ranges`.
+    let unknown = moe_vk::hazard::unknown_pairs();
+    if !unknown.is_empty() {
+        let text = format!(
+            "barriers: {} pairs of kernels write one buffer without a barrier, ranges unknown:\n{}",
+            unknown.len(),
+            unknown.join("\n")
+        );
+        if std::env::var_os(moe_vk::hazard::CHECK_ENV).is_some() {
+            return Err(text);
+        }
+        eprintln!("{text}");
+    }
     let mut list = Vec::new();
     for (module, k) in &mut all {
         k.keys.sort();

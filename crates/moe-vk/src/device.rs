@@ -2874,8 +2874,8 @@ impl Gpu {
         Ok(rec)
     }
 
-    /// Refuses a command list in which a command reads what an earlier one
-    /// wrote without a barrier in between (see [`crate::hazard`]).
+    /// Refuses a command list in which a command reads what an earlier one wrote, or writes what
+    /// an earlier one used, without a barrier in between (see [`crate::hazard`]).
     fn check_barriers(&self, submissions: &[Vec<Cmd>], waited: bool) -> Result<()> {
         let all = [crate::hazard::Access {
             read: true,
@@ -2914,6 +2914,7 @@ impl Gpu {
                 checker.submission_waited();
             }
         }
+        crate::hazard::note_unknown(std::mem::take(&mut checker.unknown));
         if crate::hazard::report_only() {
             for f in &checker.found {
                 eprintln!("BARRIER {f}");
@@ -2926,11 +2927,11 @@ impl Gpu {
             }
             return Ok(());
         }
-        match checker.found.first() {
+        let missing = checker.found.len() + checker.overwrites.len();
+        match checker.found.first().or(checker.overwrites.first()) {
             None => Ok(()),
             Some(first) => Err(Error::Plan(format!(
-                "missing barrier ({} in this sequence), first: {first}",
-                checker.found.len()
+                "missing barrier ({missing} in this sequence), first: {first}"
             ))),
         }
     }

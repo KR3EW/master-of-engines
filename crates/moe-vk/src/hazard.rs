@@ -18,6 +18,11 @@
 //! therefore reported even when the two ranges happen not to overlap; such
 //! a pair needs a barrier anyway or a reason it does not.
 //!
+//! A write into what an earlier command read or wrote is as wrong as that. There one work buffer
+//! with many regions is the rule, so these pairs are compared by their ranges
+//! ([`crate::hazard_ranges`]): two that meet are refused, and a pair with a kernel of unknown
+//! ranges is listed ([`Checker::unknown`]). `moe kernels` fails if any such pair is left.
+//!
 //! Two dispatches of the same kernel are parts of one stage, and not
 //! reported against each other, in two cases only ([`same_stage`]): pieces of
 //! a stage the planner cut along its units (everything equal but the control
@@ -36,9 +41,12 @@
 //! submits them back to back), unless the caller waits after each one
 //! ([`Checker::submission_waited`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+use std::sync::Mutex;
 
 use crate::device::{BINDINGS, BufferId, Cmd, GridSrc, PC_WORDS, PipelineId};
+use crate::hazard_ranges::{self, Span};
 
 /// How a shader uses one binding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,6 +75,24 @@ pub fn enabled() -> bool {
         Ok(v) => v.trim() != "0",
         Err(_) => cfg!(debug_assertions),
     }
+}
+
+/// The pairs of kernels of all sequences so far whose writes nobody could judge.
+static UNKNOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Notes pairs for [`unknown_pairs`].
+pub(crate) fn note_unknown(pairs: BTreeSet<String>) {
+    if !pairs.is_empty() {
+        let mut all = UNKNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        all.extend(pairs);
+    }
+}
+
+/// Pairs of kernels without a barrier between them, one of which writes a buffer the other uses,
+/// and whose ranges are not known: over all sequences this process has checked.
+pub fn unknown_pairs() -> Vec<String> {
+    let all = UNKNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().cloned().collect()
 }
 
 const OP_VARIABLE: u32 = 59;
@@ -219,6 +245,43 @@ struct Touch {
     hi: u64,
     by: By,
     cmd: Option<DispatchKey>,
+    range: Range,
+}
+
+/// The words of a touch.
+#[derive(Debug, Clone)]
+enum Range {
+    /// From the push constants, or the bytes of a fill or copy.
+    Words(Rc<[Span]>),
+    /// A listed kernel that uses the whole buffer.
+    Whole,
+    /// A kernel [`crate::hazard_ranges`] does not list.
+    Unknown,
+}
+
+impl Range {
+    fn of(spans: Option<Vec<Span>>) -> Range {
+        spans.map_or(Range::Whole, |s| Range::Words(s.into()))
+    }
+
+    /// Whether two touches of one buffer meet; `None` if that is not known.
+    fn meets(&self, o: &Range) -> Option<bool> {
+        match (self, o) {
+            (Range::Words(a), Range::Words(b)) => {
+                Some(a.iter().any(|x| b.iter().any(|y| x.meets(y))))
+            }
+            (Range::Unknown, _) | (_, Range::Unknown) => None,
+            _ => Some(true),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Range::Words(s) => format!("{s:?}"),
+            Range::Whole => "all of it".into(),
+            Range::Unknown => "unknown words".into(),
+        }
+    }
 }
 
 /// A command for reports. Its text is made when something is found.
@@ -414,6 +477,19 @@ fn experts_apart(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
     e.1[2] != work || read.1 <= written.0 || written.1 <= read.0
 }
 
+/// The two kernels for expert tiles of the prompt path ([`crate::prefill`]): the pair leaves out
+/// the tiles with few rows, the other one does only those. A tile belongs to one of them, and both
+/// write the rows of their tiles. Everything that says where these are must be the same.
+fn tiles_shared_out(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
+    let small = |n: &str| n.starts_with("pf16/small8/");
+    let pair = |n: &str| n.starts_with("pf16/pair/") && n.split('/').any(|p| p == "over8");
+    let half = |n: &str| ["/up/", "/down/"].map(|h| n.contains(h));
+    ((small(names[0]) && pair(names[1])) || (pair(names[0]) && small(names[1])))
+        && half(names[0]) == half(names[1])
+        && a.1 == b.1
+        && (1..UNIT_OFFSET_WORD).all(|i| a.2[i] == b.2[i])
+}
+
 /// The activation of the shared expert and the norm of the routed sum in the draft block
 /// ([`crate::mtp`]): modes 3 and 4 of one kernel, each in regions of its own.
 fn draft_vectors_apart(a: &DispatchKey, b: &DispatchKey, name: &str) -> bool {
@@ -471,15 +547,16 @@ pub struct Checker {
     /// Hazards found: a read of what an earlier command wrote, with no
     /// barrier in between.
     pub found: Vec<String>,
-    /// Writes into what an earlier command read or wrote, with no barrier in
-    /// between (reported, not refused: at whole-buffer granularity two
-    /// dispatches into different ranges of one buffer look the same).
+    /// Writes into words an earlier command read or wrote, with no barrier in between.
     pub overwrites: Vec<String>,
+    /// Pairs of kernels of which one writes a buffer the other uses, with no barrier in between
+    /// and unknown ranges.
+    pub unknown: BTreeSet<String>,
     /// Reads of what an earlier dispatch of the same stage wrote, excused by
     /// [`same_stage`] (listed for reports).
     pub excused: Vec<String>,
-    /// Looks for `found` only. The other two lists stay empty; they have millions of entries
-    /// over all settings, and refusing does not need them.
+    /// Leaves `excused` empty: it has millions of entries over all settings, and refusing does not
+    /// need it.
     pub quiet: bool,
 }
 
@@ -525,8 +602,9 @@ impl Checker {
         access: &dyn Fn(PipelineId) -> [Access; BINDINGS],
         name: &dyn Fn(PipelineId) -> String,
     ) {
-        let mut reads: Vec<(BufferId, u64, u64)> = Vec::new();
-        let mut writes: Vec<(BufferId, u64, u64)> = Vec::new();
+        let mut reads: Vec<(BufferId, u64, u64, Range)> = Vec::new();
+        let mut writes: Vec<(BufferId, u64, u64, Range)> = Vec::new();
+        let bytes = |from: u64, size: u64| Range::Words([Span::bytes(from, from + size)].into());
         let mine = key_of(cmd);
         let what = match cmd {
             Cmd::Barrier => {
@@ -540,43 +618,50 @@ impl Checker {
                 pipeline,
                 buffers,
                 grid,
-                ..
+                pc,
             } => {
                 let acc = access(*pipeline);
-                for (b, a) in buffers.iter().zip(acc) {
+                let mut ranges = hazard_ranges::of(&name(*pipeline), pc);
+                for (i, (b, a)) in buffers.iter().zip(acc).enumerate() {
+                    let used = ranges.as_mut().map(|r| std::mem::take(&mut r[i]));
+                    let (read, written) = match used {
+                        Some(u) => (Range::of(u.read), Range::of(u.written)),
+                        None => (Range::Unknown, Range::Unknown),
+                    };
                     if a.read {
-                        reads.push((*b, 0, u64::MAX));
+                        reads.push((*b, 0, u64::MAX, read));
                     }
                     if a.write {
-                        writes.push((*b, 0, u64::MAX));
+                        writes.push((*b, 0, u64::MAX, written));
                     }
                 }
                 if let GridSrc::Indirect { buffer, offset } = grid {
-                    reads.push((*buffer, *offset, offset + 12));
+                    reads.push((*buffer, *offset, offset + 12, bytes(*offset, 12)));
                 }
                 What::Dispatch(*pipeline)
             }
             Cmd::Fill {
                 buffer,
                 offset,
-                bytes,
+                bytes: size,
                 ..
             } => {
-                writes.push((*buffer, *offset, offset + bytes));
-                What::Other(format!("fill of buffer {} [{offset}+{bytes}]", buffer.0).into())
+                writes.push((*buffer, *offset, offset + size, bytes(*offset, *size)));
+                What::Other(format!("fill of buffer {} [{offset}+{size}]", buffer.0).into())
             }
             Cmd::Copy {
                 src,
                 src_offset,
                 dst,
                 dst_offset,
-                bytes,
+                bytes: size,
             } => {
-                reads.push((*src, *src_offset, src_offset + bytes));
-                writes.push((*dst, *dst_offset, dst_offset + bytes));
+                let (from, to) = (bytes(*src_offset, *size), bytes(*dst_offset, *size));
+                reads.push((*src, *src_offset, src_offset + size, from));
+                writes.push((*dst, *dst_offset, dst_offset + size, to));
                 What::Other(
                     format!(
-                        "copy of buffer {} [{src_offset}+{bytes}] to buffer {} [{dst_offset}]",
+                        "copy of buffer {} [{src_offset}+{size}] to buffer {} [{dst_offset}]",
                         src.0, dst.0
                     )
                     .into(),
@@ -591,13 +676,14 @@ impl Checker {
                 (disjoint_products(a, b, names)
                     || products_apart(a, b, names)
                     || experts_apart(a, b, names)
+                    || tiles_shared_out(a, b, names)
                     || draft_vectors_apart(a, b, names[0])
                     || crate::prefill::gdplag::apart(a, b, names))
                 .then_some(SameStage::Disjoint)
             }),
             _ => None,
         };
-        for (b, lo, hi) in &reads {
+        for (b, lo, hi, _) in &reads {
             for t in self.written.iter().filter(|t| overlaps(t, *b, *lo, *hi)) {
                 match excuse(t) {
                     None => {
@@ -619,20 +705,36 @@ impl Checker {
                 }
             }
         }
-        for (b, lo, hi) in writes.iter().filter(|_| !self.quiet) {
-            let earlier = self
-                .read
-                .iter()
-                .map(|t| (t, "read"))
-                .chain(self.written.iter().map(|t| (t, "written")))
-                .find(|(t, _)| overlaps(t, *b, *lo, *hi) && excuse(t).is_none());
-            if let Some((t, how)) = earlier {
+        for (b, lo, hi, range) in &writes {
+            let earlier = self.read.iter().map(|t| (t, "read"));
+            let earlier = earlier.chain(self.written.iter().map(|t| (t, "written")));
+            for (t, how) in earlier.filter(|(t, _)| overlaps(t, *b, *lo, *hi)) {
+                // By far the most frequent case first: it needs no names.
+                if matches!((&mine, &t.cmd), (Some(a), Some(b)) if pieces(a, b)) {
+                    continue;
+                }
+                let meets = range.meets(&t.range);
+                if meets == Some(false) || excuse(t).is_some() {
+                    continue;
+                }
+                if meets.is_none() {
+                    let of = |w: &What| match w {
+                        What::Dispatch(p) => name(*p),
+                        What::Other(_) => "a fill or copy".into(),
+                    };
+                    self.unknown
+                        .insert(format!("{} behind {}", of(&what), of(&t.by.what)));
+                    continue;
+                }
                 self.overwrites.push(format!(
-                    "submission {sub}, command {idx}: {} writes buffer {} {how} by {} without a barrier in between",
+                    "submission {sub}, command {idx}: {} writes buffer {} ({}) {how} by {} ({}) without a barrier in between",
                     what.text(name),
                     b.0,
-                    t.by.text(name)
+                    range.text(),
+                    t.by.text(name),
+                    t.range.text()
                 ));
+                break;
             }
         }
         let by = By {
@@ -640,22 +742,24 @@ impl Checker {
             command: idx,
             what,
         };
-        for (buffer, lo, hi) in reads {
+        for (buffer, lo, hi, range) in reads {
             self.read.push(Touch {
                 buffer,
                 lo,
                 hi,
                 by: by.clone(),
                 cmd: mine,
+                range,
             });
         }
-        for (buffer, lo, hi) in writes {
+        for (buffer, lo, hi, range) in writes {
             self.written.push(Touch {
                 buffer,
                 lo,
                 hi,
                 by: by.clone(),
                 cmd: mine,
+                range,
             });
         }
     }
@@ -991,6 +1095,68 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
             k.command(0, 1, &seg(8, 64, 4096), &acc, &name);
             assert!(!k.found.is_empty(), "{kernel}");
         }
+    }
+
+    /// A write into words an earlier command uses is refused, one beside them is not, and a kernel
+    /// nobody listed is named.
+    #[test]
+    fn writes_are_judged_by_their_ranges() {
+        const EXPERTS: &str = "expert-pair/128/prefetch/dg2/r4/live-4/x2";
+        const ACT: &str = "trunk-prod/i5-e4m4/c3072/r8/x/strict/act-41800000/tile";
+        let access = |p: PipelineId| {
+            let mut a = [Access::default(); BINDINGS];
+            // The experts read the work buffer, the product writes it.
+            (a[2].read, a[3].write) = (p.0 == 1, p.0 != 1);
+            a
+        };
+        let work = |p: u32, words: &[(usize, u32)]| {
+            let mut pc = [0u32; PC_WORDS];
+            for (i, w) in words {
+                pc[*i] = *w;
+            }
+            Cmd::Dispatch {
+                pipeline: PipelineId(p),
+                buffers: [BufferId(7); BINDINGS],
+                pc,
+                grid: GridSrc::Fixed([1, 1, 1]),
+            }
+        };
+        // As in a pass of eight rows: latent inputs from word 382208, 512 of 1280 words before each.
+        let experts = work(1, &[(4, 382_208), (5, 1280)]);
+        let check = |second: &str, base: u32| {
+            let name = |p: PipelineId| [EXPERTS, second][p.0 as usize - 1].to_string();
+            let mut k = Checker::new(true);
+            k.command(0, 0, &experts, &access, &name);
+            let act = work(2, &[(1, 512), (6, base), (7, 1280)]);
+            k.command(0, 1, &act, &access, &name);
+            assert!(k.found.is_empty());
+            (k.overwrites.len(), k.unknown.len())
+        };
+        assert_eq!(check(ACT, 258_816), (0, 0));
+        assert_eq!(check(ACT, 382_208 - 512), (0, 0));
+        assert_eq!(check(ACT, 382_208 - 511), (1, 0));
+        // The last word of the last row.
+        assert_eq!(check(ACT, 382_208 + 7 * 1280 + 767), (1, 0));
+        assert_eq!(check(ACT, 382_208 + 7 * 1280 + 768), (0, 0));
+        assert_eq!(check("other", 258_816), (0, 1));
+    }
+
+    /// The small tiles of the prompt path beside the pair that leaves them out.
+    #[test]
+    fn small_tiles_go_with_a_pair_that_leaves_them_out() {
+        let key = |p: u32, word: usize| -> DispatchKey {
+            let mut pc = [5u32; PC_WORDS];
+            (pc[0], pc[UNIT_OFFSET_WORD]) = (p, 9 * p);
+            pc[word] += p;
+            (PipelineId(p), [BufferId(7); BINDINGS], pc)
+        };
+        let small = "pf16/small8/up/t64-dg2";
+        let pair = "pf16/pair/h128v/up/t64-dg2/over8";
+        let ok = |names, word| tiles_shared_out(&key(0, word), &key(1, word), names);
+        assert!(ok([small, pair], 0) && ok([pair, small], 0));
+        assert!(!ok([small, pair], 3), "other tiles");
+        assert!(!ok([small, "pf16/pair/h128v/up/t64-dg2"], 0));
+        assert!(!ok([small, "pf16/pair/h128v/down/t64-dg2/over8"], 0));
     }
 
     /// Gate and latent input of one block: neighbouring ranges of the same

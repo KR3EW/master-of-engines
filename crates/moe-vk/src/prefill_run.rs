@@ -5270,6 +5270,8 @@ impl Prefill {
                 let mut pc = [0u32; PC_WORDS];
                 [pc[1], pc[2], pc[5], pc[6]] = [word as u32, u32::from(kv), row as u32, kv_off];
                 let count = run.count as u32;
+                // No kernel reads this word: the check for barriers does.
+                pc[7] = count;
                 let words = values + crate::store_format::record_words(format, values);
                 out.push(units_piece(
                     work(

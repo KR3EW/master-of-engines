@@ -184,6 +184,65 @@ impl AttnLayout {
         record_words(self.store, self.shape.idx_dim)
     }
 
+    /// Words of the rows `attn-prep` writes, from the start of its buffer.
+    pub(crate) fn query_words(&self) -> u64 {
+        u64::from(self.p1())
+    }
+
+    /// All that `attn-post` writes, as first word and number: pending keys and values, pending
+    /// indexer keys, head weights.
+    pub(crate) fn post_words(&self) -> [(u64, u64); 3] {
+        let (mut kv, mut idx) = (self.kvw(), self.shape.idx_dim);
+        if self.store.packed() {
+            kv += self.krec();
+            idx += self.irec();
+        }
+        [
+            (0, u64::from(RMAX * kv)),
+            (0, u64::from(RMAX * idx)),
+            (u64::from(self.omh()), u64::from(RMAX * 8)),
+        ]
+    }
+
+    /// The layout with this [`AttnLayout::name`].
+    pub(crate) fn from_name(name: &str) -> Option<AttnLayout> {
+        let mut parts = name.split('-');
+        let mut next = |letter: &str| parts.next()?.strip_prefix(letter);
+        let two = |s: &str| {
+            let (a, b) = s.split_once('x')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        };
+        let dim = next("d")?.parse().ok()?;
+        let (heads, head_dim) = two(next("a")?)?;
+        let (idx_heads, idx_dim) = two(next("i")?)?;
+        let topk = next("k")?.parse().ok()?;
+        let idx_eps = f32::from_bits(u32::from_str_radix(next("e")?, 16).ok()?);
+        let (page, max_pages) = two(next("p")?)?;
+        let layout = |store| AttnLayout {
+            shape: AttnShape {
+                dim,
+                heads,
+                head_dim,
+                idx_heads,
+                idx_dim,
+                topk,
+                idx_eps,
+            },
+            page,
+            max_pages,
+            stage: RMAX,
+            store,
+        };
+        [
+            StorePrecision::F32,
+            StorePrecision::F16,
+            StorePrecision::Fp8,
+        ]
+        .map(layout)
+        .into_iter()
+        .find(|l| l.name() == name)
+    }
+
     /// Short name for kernel keys.
     pub fn name(&self) -> String {
         let s = &self.shape;

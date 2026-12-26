@@ -52,6 +52,7 @@ pub mod fuse;
 pub mod gdp;
 pub mod guard;
 pub mod hazard;
+pub mod hazard_ranges;
 pub mod head;
 pub mod headroom;
 pub mod indexer;

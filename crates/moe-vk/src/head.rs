@@ -1555,11 +1555,19 @@ impl Head {
     /// the stages in front of it wrote).
     pub fn pass_stages(&self) -> (Vec<Stage>, usize) {
         // A program may hold both methods: a pass gives live units to one of them.
-        let mut stages = self
-            .screened
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.stages.clone());
-        stages.extend(self.full_stages.iter().cloned());
+        let mut stages = Vec::new();
+        let mut full = self.full_stages.clone();
+        if let Some(s) = &self.screened {
+            stages.clone_from(&s.stages);
+            // The full method clears the counts of candidates in every pass, also in one that does
+            // not run it. The rank of a token is the last step of the screened one and reads them.
+            if s.sources.ranked.is_some()
+                && let Some(Stage::Work(w)) = full.first_mut()
+            {
+                w.barrier_before = true;
+            }
+        }
+        stages.extend(full);
         if let Some(Stage::Work(w)) = stages.first_mut() {
             w.barrier_before = true;
         }
