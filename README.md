@@ -82,6 +82,11 @@ published, with numbers you can check yourself.**
   of trying its luck.
 - **Follow-up questions are cheap.** The server keeps the state of a conversation, so the next turn reads only what is
   new. The device profile keeps finished conversations until their place is needed.
+- **Made for very long conversations too,** for example of several agents. With `--grow-context` a conversation takes memory
+  only as it gets longer, and with `--disk-dir` those that do not fit go to disk and come back. Computed, not measured: two
+  conversations of 500,000 tokens fit into 128 GB with 16 GB left for everything else, and one comes back from a hard disk
+  in about 40 seconds instead of about 8 minutes of reading. New, off by default, and never run on a device:
+  [an example](docs/server.md#example-agents-with-long-conversations).
 - **Open and written from scratch.** Apache-2.0, no code taken from other engines.
 
 What we do not claim: that MoE is the fastest engine today. It is not: see the [comparison](docs/comparison.md). That is
