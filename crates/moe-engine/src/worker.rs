@@ -4842,7 +4842,10 @@ impl<B: Backend> Worker<B> {
         }
         self.told = Instant::now();
         let queued = self.waiting.iter_mut().chain(&mut self.background);
-        let on_disk = self.disk.iter_mut().flat_map(|d| &mut d.queue);
+        let on_disk = self.disk.iter_mut().flat_map(|d| {
+            let fetched = d.fetching.as_mut().map(|f| &mut f.request);
+            fetched.into_iter().chain(&mut d.queue)
+        });
         for (_, sink, _) in queued.chain(on_disk) {
             sink.waiting();
         }
@@ -5191,6 +5194,8 @@ pub(crate) fn run<B: Backend>(
                                 // A request has its conversation back.
                                 continue 'serve;
                             }
+                            // Or still waits for it, and nobody else is here.
+                            worker.tell_waiting();
                             if pause.as_millis() > 1 {
                                 worker.tend_memory();
                             }

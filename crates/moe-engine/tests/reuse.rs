@@ -1836,6 +1836,8 @@ struct Limits {
     background: bool,
     /// Answers get their memory piece by piece.
     pieces: bool,
+    /// Milliseconds between two signs of life for those who wait.
+    tell: u64,
 }
 
 impl Default for Limits {
@@ -1852,6 +1854,7 @@ impl Default for Limits {
             join: 0,
             background: false,
             pieces: false,
+            tell: 10_000,
         }
     }
 }
@@ -1884,6 +1887,7 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
             join_prompts: limits.join,
             join_wait: std::time::Duration::from_millis(200),
             background: limits.background,
+            waiting_every: std::time::Duration::from_millis(limits.tell),
             serial_prompts: limits.users > 1,
             read_in_turns: true,
             max_held: moe_engine::HOLD_ALL,
@@ -2871,4 +2875,68 @@ fn the_background_gives_its_memory_to_a_conversation_from_disk() {
         assert_eq!(end.completion_tokens, 2500, "round {n}");
         assert!(s.engine.stats().disk_fetched >= 1, "round {n}");
     }
+}
+
+/// Whoever waits for the disk hears that it is not forgotten, like everybody who waits: also the
+/// one whose conversation is being fetched, and also if it is the only one.
+#[cfg(unix)]
+#[test]
+fn who_waits_for_the_disk_gets_a_sign_of_life() {
+    let dir = Shelved::new("sign");
+    let limits = Limits {
+        tell: 50,
+        ..Limits::default()
+    };
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    let first = text(990, 3000);
+    let (said, ..) = s.ask(&first);
+    s.ask(&text(991, 600));
+    until(&s, "both are written", |e| e.disk_saved == 2);
+    s.counters.short.store(1, Relaxed);
+    until(&s, "the first one goes", |e| e.room_evictions == 1);
+    s.counters.short.store(0, Relaxed);
+    let pipes = Pipes::instead_of(dir.records("p-"));
+    let request = moe_server::GenerateRequest {
+        model: s.engine.config().model_id.clone(),
+        prompt: turn(&first, &said, 1, 20),
+        sampling: moe_server::SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            seed: Some(5),
+            max_tokens: 24,
+            stop: Vec::new(),
+        },
+        conversation: None,
+        logprobs: None,
+        grammar: None,
+        prediction: Vec::new(),
+        draft: None,
+        pass_rule: None,
+        background: false,
+        urgent: false,
+        pictures: Vec::new(),
+    };
+    let mut stream = moe_server::Engine::generate(&s.engine, request).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut pipes = Some(pipes);
+    let (mut signs, mut tokens) = (0, 0);
+    runtime.block_on(async {
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next());
+            match next.await.expect("silent for five seconds") {
+                Some(moe_server::Event::Waiting) => signs += 1,
+                Some(moe_server::Event::Token { .. }) => tokens += 1,
+                Some(_) => {}
+                None => break,
+            }
+            if signs == 5 {
+                // The disk goes on; what it gives is damaged, so the prompt is read.
+                pipes.take();
+            }
+        }
+    });
+    assert!(signs >= 5, "{signs}");
+    assert_eq!(tokens, 24);
 }
