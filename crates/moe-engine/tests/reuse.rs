@@ -1826,6 +1826,9 @@ struct Limits {
     users: usize,
     /// Tokens read at a time (0: as the engine chooses).
     chunk: usize,
+    /// Prompts read in one go (0: one after the other).
+    join: usize,
+    background: bool,
 }
 
 impl Default for Limits {
@@ -1839,6 +1842,8 @@ impl Default for Limits {
             rest: 0,
             users: 1,
             chunk: 0,
+            join: 0,
+            background: false,
         }
     }
 }
@@ -1867,6 +1872,9 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
             context_length: 49_152,
             max_active: limits.users,
             prefill_chunk: limits.chunk,
+            join_prompts: limits.join,
+            join_wait: std::time::Duration::from_millis(200),
+            background: limits.background,
             serial_prompts: limits.users > 1,
             read_in_turns: true,
             max_held: moe_engine::HOLD_ALL,
@@ -2712,4 +2720,45 @@ fn a_copy_does_not_stay_when_its_request_waits() {
     let e = s.engine.stats();
     assert!(e.forks < 20, "{} copies", e.forks);
     assert!(e.held <= 5, "{} conversations", e.held);
+}
+
+/// Two prompts read in one go with an idle conversation that has to be written first: memory for
+/// all of them is made before the reading, and what was read is kept.
+#[cfg(unix)]
+#[test]
+fn prompts_read_together_wait_for_memory_before_and_not_after() {
+    let mut fresh = 0;
+    for n in 0..8 {
+        let dir = Shelved::new(&format!("together-{n}"));
+        let limits = Limits {
+            users: 2,
+            chunk: 4096,
+            join: 2,
+            ..outliving()
+        };
+        // Enough for both and their answers, and less than another part of the same length. Too
+        // short to be looked for on the disk, which would let them come one after the other.
+        let mut s = setup_disk(3580 + 40 * n, Some(&dir), &limits);
+        let slow = SlowDisk::new(&dir.0, 60);
+        s.ask(&text(940, 2500));
+        let prompts = [text(941, 500), text(942, 510)];
+        let before = s.engine.stats();
+        let running = [0, 1].map(|i| begin(&s, &prompts[i], |_| {}));
+        for (answer, prompt) in running.into_iter().zip(&prompts) {
+            let tokens;
+            (s, tokens) = answered(s, answer, 20, &format!("room {n}"));
+            assert_eq!(tokens, cold(prompt), "room {n}");
+        }
+        let after = s.engine.stats();
+        assert_eq!(after.failed, 0);
+        assert_eq!(
+            after.prefill_rows - before.prefill_rows,
+            499 + 509,
+            "room {n}"
+        );
+        fresh += u32::from(after.joint_reads > before.joint_reads);
+        drop(slow);
+    }
+    println!("{fresh} of 8 read together");
+    assert!(fresh > 2);
 }

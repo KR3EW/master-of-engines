@@ -4023,6 +4023,12 @@ impl<B: Backend> Worker<B> {
         if requests.len() < 2 {
             return false;
         }
+        // Memory for all of it before anything is read. What does not fit is read one after the
+        // other, and that way waits for the disk or says what is missing.
+        let need = requests.iter().map(|r| r.tokens.len() as u64).sum();
+        if !matches!(self.joint_room(need), Ok(true)) {
+            return false;
+        }
         let begun = self
             .core
             .borrow_mut()
@@ -4043,9 +4049,28 @@ impl<B: Backend> Worker<B> {
         true
     }
 
+    /// Makes memory for `tokens` more of the prompts that are read together.
+    fn joint_room(&mut self, tokens: u64) -> Result<bool, String> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let can_wait = !core.urgent;
+        make_room(core, &mut self.lot, tokens, self.clock, true, can_wait)
+    }
+
     /// One step of the prompts read together.
     fn joint_step(&mut self) {
         let place = |jobs: &[Job], conv: u64| jobs.iter().position(|j| j.conv == conv);
+        // An answer may have taken what was free at the beginning. It is made again before the
+        // step: what the step has read is there, and nothing may ask for memory after it.
+        let left = |j: &Job| (j.request.prompt.len() - 1).saturating_sub(j.read) as u64;
+        let members = self.jobs.iter().filter(|j| self.joint.contains(&j.conv));
+        let need = members.map(left).sum();
+        if !matches!(self.joint_room(need), Ok(true))
+            && waits_to_be_saved(&self.core.borrow()).is_some()
+        {
+            // An idle conversation goes to disk first; then the reading goes on.
+            return;
+        }
         let mut tasks = Vec::with_capacity(self.joint.len());
         for &conv in &self.joint {
             if let Some(index) = place(&self.jobs, conv) {
@@ -4269,7 +4294,9 @@ impl<B: Backend> Worker<B> {
             if matches!(turn, Turn::Ask { .. }) {
                 return Ok(None);
             }
-            if job.prefill.is_some() {
+            // A step that is given has its memory already ([`Worker::joint_step`]). To wait here
+            // would lose what it has read.
+            if job.prefill.is_some() && !matches!(turn, Turn::Given { .. }) {
                 let next = (target - job.read.min(target)).min(chunk) as u64;
                 let can_wait = !core.urgent;
                 if !make_room(core, lot, next, *clock, true, can_wait)? {
