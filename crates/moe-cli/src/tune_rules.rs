@@ -46,6 +46,8 @@ pub enum Part {
     Sampling,
     /// Only with several users.
     Together,
+    /// Writing in very long conversations, measured only with `--long`.
+    Long,
 }
 
 /// Where a switch is set.
@@ -133,9 +135,12 @@ pub const FILES: &str = "files_tokens_per_s";
 pub const TOGETHER_EN: &str = "together_english_tokens_per_s";
 pub const TOGETHER_DE: &str = "together_german_tokens_per_s";
 pub const LAST_FIRST: &str = "last_first_token_ms";
+/// Writing behind so many tokens.
+pub const LONG_250: &str = "write_at_250k_tokens_per_s";
+pub const LONG_500: &str = "write_at_500k_tokens_per_s";
 
 use Need::{Amount, Percent};
-use Part::{Prompts, Rounding, Sampling, Together, Writing};
+use Part::{Long, Prompts, Rounding, Sampling, Together, Writing};
 use Set::{Option as Line, Prefill, Top, Write, Writes};
 
 /// All switches that are off in the profile and can change while the weights stay, in the order
@@ -373,6 +378,12 @@ pub const SWITCHES: &[Switch] = &[
         Sampling,
         Write("head_rank", "free"),
         &[Percent(TOP_P, 1.0), Percent(TOP_K, 1.0)],
+    ),
+    switch(
+        "index_sieve",
+        Long,
+        Write("index_sieve", "coarse"),
+        &[Percent(LONG_250, 1.0), Percent(LONG_500, 1.0)],
     ),
 ];
 

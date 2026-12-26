@@ -1325,6 +1325,7 @@ pub struct Reproof {
     abort_after: f64,
     shortlist: bool,
     fold: bool,
+    beside: bool,
 }
 
 /// First round of a [`Reproof`] as a walk counts them.
@@ -1346,7 +1347,16 @@ impl Reproof {
             abort_after: args.abort_after,
             shortlist: shortlist_on(&args.draft_shortlist, &args.tier)?,
             fold: one && !moe_vk::null_driver::enabled(),
+            beside: false,
         })
+    }
+
+    /// While conversations of an engine are open.
+    pub fn beside_others(self) -> Reproof {
+        Reproof {
+            beside: true,
+            ..self
+        }
     }
 
     /// Kernels that are `new` run alone twice first. Without, they did before, and only the
@@ -1367,7 +1377,7 @@ impl Reproof {
             keep: true,
             // Longer than the indexer takes without choosing, so that it chooses once.
             context: context.max(topk + 600).min(vk.max_context() as usize),
-            beside: false,
+            beside: self.beside,
         };
         let how = WarmUse {
             write: changed == Changed::Writing,

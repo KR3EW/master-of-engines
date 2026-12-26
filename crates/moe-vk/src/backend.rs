@@ -1764,9 +1764,13 @@ impl VkBackend {
         }
         let fast = tuning.fast_choice()?;
         if fast.index_sieve != self.kernels.fast.index_sieve {
-            return Err(Error::Plan(
-                "kernel tuning: `index_sieve` is chosen when the backend starts".into(),
-            ));
+            // Off and on again: the copies are there from the start or never.
+            let mut stores = self.attn.iter_mut().map(|a| &mut a.store);
+            if !stores.all(|s| s.use_coarse(fast.index_sieve)) {
+                return Err(Error::Plan(
+                    "kernel tuning: `index_sieve` is chosen when the backend starts".into(),
+                ));
+            }
         }
         // The draft block holds its products from the start.
         let held = match &self.mtp {

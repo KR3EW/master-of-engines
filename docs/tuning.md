@@ -17,6 +17,8 @@ everything else that runs makes the measurement less certain.
 | `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes; with `--users` those that matter most there |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
 | `--sampling` | only what helps requests with `top_p` or `top_k` (`head_rank`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
+| `--long` | only what helps very long conversations (`index_sieve`), at 250,000 and 500,000 tokens; [see below](#very-long-conversations) |
+| `--long-text FILE` | a text of yours for `--long` instead of those of this program |
 | `--minutes N` | another time limit |
 | `--allow-rounding` | also measure and switch on what [rounds differently](#switches-that-round-differently): answers may have other words |
 | `--prompt-weights original` | measure with the published weights for prompts, as `moe serve` with this option. All switches can be measured; for `dense_blocks` some copies are written again from the model files, a few seconds each time |
@@ -34,6 +36,25 @@ switches it has time for and which have to wait, and at the end which are still 
 
 If the file of `--head-screen` is missing, `moe tune` makes it first, once, and loads the model again; that takes some
 minutes and is not part of the limit.
+
+## Very long conversations
+
+`moe tune --long` measures `write.fast.index_sieve`, which matters only to `moe serve --grow-context
+--conversation-format f32` and from 65,536 tokens on. It reads one text up to 250,000 tokens, writes answers there without,
+with, with and without the switch, reads on to 500,000 and does the same. The text is read once.
+
+- **About a quarter of an hour, computed,** up to eight minutes of it reading. The command says how long before it loads the
+  model.
+- **Ctrl-C stops at any time.** A length that is not done as a whole counts for nothing, one that is done stays, and the next
+  call goes on.
+- **If the free memory is not enough** for 500,000 tokens, it measures 250,000 only. If not for that either, it says how many
+  fit and measures nothing.
+- Switches that earlier calls found for one user are on in all four measurements, except those that round differently.
+  `moe serve --tuned` then uses all of them.
+- The texts of this program repeat after a while. The switch helps less with such a text than with one that does not:
+  `--long-text` takes a file of yours, at best 2 MB. Nothing of it is written down or sent.
+
+The switch wins by the same rules as all others.
 
 ## What it does
 

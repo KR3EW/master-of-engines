@@ -61,6 +61,8 @@ Not released yet.
   `--grow-context`, conversations kept in `f32`, and from 65,536 tokens on. It takes 109 MB for each 100,000 tokens. Counted
   on recorded keys: at 500,000 tokens a quarter of the bytes
   ([docs/device-profile.md](docs/device-profile.md#the-index-of-long-conversations)).
+- **`moe tune --long`** measures it at 250,000 and 500,000 tokens. Computed, that takes about a quarter of an hour, and the text
+  is read once ([docs/tuning.md](docs/tuning.md#very-long-conversations)).
 - **`moe-bench` says in which language the engine really wrote,** in the detail report, for reasoning and answer apart
   (`written_language`, format 0.3 of the report). It counts common words of English and German. `--keep-texts` also writes the
   generated texts to a file of its own, for the tasks of the suite only. The format of the leaderboard is unchanged.

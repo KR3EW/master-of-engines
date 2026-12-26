@@ -35,6 +35,8 @@ pub(super) struct Coarse {
     keys: std::collections::HashMap<PageId, u64>,
     from: u32,
     pause: u32,
+    /// Whether passes read them ([`KvStore::use_coarse`]).
+    used: bool,
 }
 
 impl Coarse {
@@ -69,6 +71,7 @@ impl KvStore {
             keys: Default::default(),
             from,
             pause: 0,
+            used: true,
         });
         if self.virtual_pools {
             self.add_coarse_pool(gpu)?;
@@ -106,8 +109,18 @@ impl KvStore {
         }
     }
 
-    /// Whether the store keeps coarse copies.
+    /// Whether passes may read coarse copies.
     pub fn has_coarse(&self) -> bool {
+        self.coarse.as_ref().is_some_and(|c| c.used)
+    }
+
+    /// Passes recorded from now on read the copies, or none of them. The copies stay, and what
+    /// is written meanwhile makes them old as always. `false`: the store keeps none.
+    pub fn use_coarse(&mut self, on: bool) -> bool {
+        if let Some(c) = &mut self.coarse {
+            c.used = on;
+            c.pause = 0;
+        }
         self.coarse.is_some()
     }
 
@@ -133,6 +146,9 @@ impl KvStore {
     pub fn coarse_begin(&mut self) -> Option<u32> {
         let c = self.coarse.as_mut()?;
         c.under_way.clear();
+        if !c.used {
+            return None;
+        }
         if c.pause > 0 {
             c.pause -= 1;
             return None;

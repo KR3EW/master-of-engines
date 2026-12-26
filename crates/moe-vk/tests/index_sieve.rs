@@ -27,6 +27,7 @@ const FROM: u32 = 1500;
 struct Side {
     store: KvStore,
     op: AttnOp,
+    spec: AttnSpec,
 }
 
 struct Rig {
@@ -121,8 +122,8 @@ fn rig_of(test: &str, stage: u32, pages_per_buffer: u32, alike: bool) -> Option<
             y_base: 0,
         };
         let cost = CostModel::default();
-        let op = AttnOp::new(&mut gpu, &mut kernels, &arena, &store, spec, &cost).unwrap();
-        Side { store, op }
+        let op = AttnOp::new(&mut gpu, &mut kernels, &arena, &store, spec.clone(), &cost).unwrap();
+        Side { store, op, spec }
     });
     Some(Rig {
         gpu,
@@ -432,7 +433,7 @@ fn a_write_that_does_not_touch_its_page_is_noticed() {
         sides,
         ..
     } = &mut rig;
-    let Side { store, op } = &mut sides[1];
+    let Side { store, op, .. } = &mut sides[1];
     let run = store.page_runs(1, 300, 301).unwrap()[0];
     gpu.write_f32(run.idx.0, run.idx.1, &[0.5; 128]).unwrap();
     let rows = chain(1, 1);
@@ -532,5 +533,48 @@ fn a_key_that_needs_the_whole_bound_is_kept() {
     assert!(chosen.contains(&(AT as u32)));
     let better = chosen.iter().filter(|p| **p % 10 == 3).count();
     assert_eq!(better, 255, "the key is not the last of the best");
+    rig.free();
+}
+
+/// The switch goes off and on while the conversation is there, as `moe tune --long` does it. What
+/// was written without the sieve, also into pages that had copies, is not read from old ones.
+#[test]
+fn switched_off_and_on_with_a_conversation() {
+    let Some(mut rig) = rig("index_sieve switched", 2, 20) else {
+        return;
+    };
+    let data = conversation(2700, 160);
+    rig.both(|gpu, store| {
+        store.open(1).unwrap();
+        store.import(gpu, 1, &data).unwrap();
+    });
+    rig.pass(&chain(1, 2), 800, &[0, 1]);
+    assert!(sieved(&rig.pass(&chain(1, 2), 801, &[0, 1])));
+    for (on, seed) in [(false, 810), (true, 820), (false, 830), (true, 840)] {
+        let Rig {
+            gpu,
+            kernels,
+            arena,
+            sides,
+            ..
+        } = &mut rig;
+        let side = &mut sides[1];
+        assert!(side.store.use_coarse(on));
+        let cost = CostModel::default();
+        let spec = side.spec.clone();
+        let op = AttnOp::new(gpu, kernels, arena, &side.store, spec, &cost).unwrap();
+        std::mem::replace(&mut side.op, op).free(gpu);
+        if !on {
+            // Back into the middle of a page with a copy, and on from there.
+            rig.both(|_, store| store.truncate(1, 1900).unwrap());
+        }
+        for i in 0..90 {
+            let p = rig.pass(&chain(1, 2), seed * 100 + i, &[0, 1]);
+            if on && i > 0 {
+                assert!(sieved(&p), "pass {i}: {} keys", p.keys_scored);
+            }
+            assert!(on || !sieved(&p));
+        }
+    }
     rig.free();
 }

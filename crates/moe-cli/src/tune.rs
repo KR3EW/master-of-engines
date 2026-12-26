@@ -28,6 +28,9 @@ use crate::serve::{Sharing, share_passes};
 use crate::tune_rules::{self as rules, Block, Likeness, Part, Reading, Set, Switch, Verdict};
 use crate::tuned::{self, Found, Key, Tuned};
 
+#[path = "tune_long.rs"]
+mod long;
+
 /// Arguments of `moe tune`.
 #[derive(clap::Args)]
 pub struct Args {
@@ -48,6 +51,15 @@ pub struct Args {
     /// 0.95 and with `top_k` 20. For one user; what earlier calls found stays.
     #[arg(long, conflicts_with_all = ["users", "quick"])]
     sampling: bool,
+    /// Measure instead what helps only very long conversations (`index_sieve`): one text is read
+    /// up to 500,000 tokens, and answers are written at 250,000 and there. Takes about a quarter
+    /// of an hour. For one user and `--grow-context` with `f32`; what earlier calls found stays.
+    #[arg(long, conflicts_with_all = ["users", "quick", "sampling", "allow_rounding"])]
+    long: bool,
+    /// A text of yours for `--long`, at best of 500,000 tokens (2 MB). Without it texts of this
+    /// program are read in changing order. They repeat, which the switch helps less with.
+    #[arg(long, requires = "long", value_name = "FILE")]
+    long_text: Option<PathBuf>,
     /// Begin nothing new that would not be done after this many minutes, loading included.
     /// Default: 45, with --quick 15. The next call goes on with what is left.
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
@@ -100,6 +112,9 @@ struct Work {
     /// The switches for writing that did not win alone, joined by `+`, measured as one.
     #[serde(default)]
     small: Option<(String, Block)>,
+    /// Of `--long`, by length.
+    #[serde(default)]
+    long: BTreeMap<u32, Block>,
 }
 
 impl Progress {
@@ -178,13 +193,22 @@ const FILE_TOKENS: u32 = 1000;
 
 /// The settings of a server for this command.
 fn backend_args(users: u32, cache: Option<&Path>) -> Result<BackendArgs, String> {
+    backend_args_with(users, cache, CONTEXT, &[])
+}
+
+fn backend_args_with(
+    users: u32,
+    cache: Option<&Path>,
+    context: u32,
+    more: &[&str],
+) -> Result<BackendArgs, String> {
     use clap::Parser as _;
     #[derive(clap::Parser)]
     struct Line {
         #[command(flatten)]
         backend: BackendArgs,
     }
-    let (context, users) = (CONTEXT.to_string(), users.to_string());
+    let (context, users) = (context.to_string(), users.to_string());
     let mut line: Vec<&std::ffi::OsStr> = [
         "tune",
         "--device-profile",
@@ -196,6 +220,7 @@ fn backend_args(users: u32, cache: Option<&Path>) -> Result<BackendArgs, String>
     ]
     .map(AsRef::as_ref)
     .to_vec();
+    line.extend(more.iter().map(|m| std::ffi::OsStr::new(*m)));
     if let Some(dir) = cache {
         line.extend(["--kernel-cache".as_ref(), dir.as_os_str()]);
     }
@@ -427,6 +452,8 @@ struct Prompts {
     round: Vec<(&'static str, Vec<u32>, u32)>,
     /// Several users at the same time: measure and the prompt of each.
     users: Vec<(&'static str, Vec<Vec<u32>>)>,
+    /// With `--long`: the text that is read.
+    long: Vec<u32>,
 }
 
 /// Asked in the chat format, so most of what is measured is reasoning.
@@ -527,6 +554,7 @@ impl Prompts {
             write,
             round,
             users,
+            long: Vec::new(),
         })
     }
 }
@@ -893,7 +921,7 @@ fn check_device(cache: Option<PathBuf>) -> Result<BTreeMap<String, String>, Stri
 /// The switches of a call, in order.
 fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
     let here = |s: &&Switch| {
-        s.part != Part::Sampling
+        !matches!(s.part, Part::Sampling | Part::Long)
             && (s.part == Part::Together) == (users > 1)
             && (s.quick || !quick)
             && rules::asked_for(s.name, rounding)
@@ -1060,7 +1088,8 @@ fn sampling() -> Vec<&'static Switch> {
 fn task(s: &Switch) -> Task {
     match s.part {
         Part::Prompts => Task::Prompts,
-        Part::Writing => Task::Writing,
+        // `--long` has a way of its own ([`long`]).
+        Part::Writing | Part::Long => Task::Writing,
         Part::Rounding => Task::Rounding,
         Part::Sampling => Task::Sampling,
         Part::Together => Task::Together,
@@ -1174,12 +1203,21 @@ impl Run<'_> {
         let work = self.progress.users.get(&users).unwrap_or(&none);
         let blocks: Vec<&Block> = work.blocks.values().collect();
         let mut out = BTreeMap::new();
-        let sampled = if users == 1 { sampling() } else { Vec::new() };
+        let sampled = if users == 1 {
+            let long = rules::SWITCHES.iter().filter(|s| s.part == Part::Long);
+            sampling().into_iter().chain(long).collect()
+        } else {
+            Vec::new()
+        };
         let list = chosen(users, false, self.allow_rounding);
         for s in list.into_iter().chain(sampled) {
             let verdict = match (work.blocks.get(s.name), work.left_out.get(s.name)) {
                 (Some(b), _) => rules::judge(s, b, &blocks, self.allow_rounding),
                 (None, Some(why)) => Verdict::NotMeasured(why.clone()),
+                (None, None) if s.part == Part::Long => {
+                    let long = long::verdict(work).map(|(v, _)| v);
+                    long.unwrap_or_else(|| Verdict::NotMeasured("only with --long".into()))
+                }
                 (None, None) if s.part == Part::Sampling => {
                     Verdict::NotMeasured("only with --sampling".into())
                 }
@@ -1306,7 +1344,10 @@ impl Run<'_> {
         let mut verdicts = self.verdicts_of(1);
         verdicts.extend(self.verdicts());
         let mut names = self.prompts_won_alone();
-        names.extend(rules::together(&self.verdicts()));
+        // Of what is measured only on request with long conversations, nothing shows here.
+        let mut here = self.verdicts();
+        here.retain(|n, _| rules::find(n).is_some_and(|s| s.part != Part::Long));
+        names.extend(rules::together(&here));
         let small = self.small_ones(m)?;
         names.extend(&small);
         let of_small = match self.small_verdict() {
@@ -1423,6 +1464,10 @@ impl Run<'_> {
             watts,
             clock_mhz,
         };
+        let mut found = found;
+        if let Some(work) = self.progress.users.get(&1).filter(|_| self.users == 1) {
+            long::enter(work, &mut found);
+        }
         t.users.insert(self.users, found);
         t
     }
@@ -1433,7 +1478,7 @@ impl Run<'_> {
 fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, String> {
     let mut backend = line.clone();
     // Decided when the model is opened: the memory for it is there in every measurement.
-    backend.copy_blocks = args.allow_rounding && args.users == 1;
+    backend.copy_blocks = args.allow_rounding && args.users == 1 && !args.long;
     backend.half_buffers = true;
     backend.resolve_profile()?;
     let users = args.users;
@@ -1451,9 +1496,12 @@ fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, S
             }
         }
     }
-    let free = model::free_for_a_load();
-    let least = Some(model::proof_places(users) as u32 + 2);
-    backend.hold = Some(model::held_that_fit(&args.model, &backend, least, free)?);
+    // Conversations that grow stay as long as there is memory.
+    if !backend.grow_context {
+        let free = model::free_for_a_load();
+        let least = Some(model::proof_places(users) as u32 + 2);
+        backend.hold = Some(model::held_that_fit(&args.model, &backend, least, free)?);
+    }
     moe_vk::audit::start_guarded(None, backend.profile.as_ref().is_some_and(|p| p.direct))?;
     moe_engine::enable_audit();
     let mut loaded = model::load(&args.model, None, &backend)?;
@@ -1481,7 +1529,10 @@ fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, S
         }
         return Ok(None);
     }
-    let prompts = Prompts::new(&loaded.tokenizer, users as usize)?;
+    let mut prompts = Prompts::new(&loaded.tokenizer, users as usize)?;
+    if args.long {
+        prompts.long = long::text(&loaded.tokenizer, args.long_text.as_deref(), 500_000)?;
+    }
     let model::AnyBackend::Vulkan(vk) = loaded.backend else {
         return Err("moe tune needs the Vulkan backend".into());
     };
@@ -1494,7 +1545,11 @@ fn config(
 ) -> Result<moe_engine::EngineConfig, String> {
     let policy = backend.profile.as_ref().map(|p| p.policy());
     let draft = model::parse_draft(&policy.ok_or("no device profile")?)?;
-    Ok(model::engine_config(loaded, draft))
+    let mut config = model::engine_config(loaded, draft);
+    if backend.grow_context {
+        config.exact_reuse = Some(model::exact_reuse(loaded));
+    }
+    Ok(config)
 }
 
 fn machine(
@@ -1540,6 +1595,9 @@ fn again() -> Result<String, String> {
 }
 
 pub fn run(args: &Args) -> Result<String, String> {
+    if args.long {
+        return long::run(args);
+    }
     let begun = Instant::now();
     let minutes = args.minutes.unwrap_or(if args.quick { 15 } else { 45 });
     let deadline = begun + Duration::from_secs(u64::from(minutes) * 60);
@@ -1667,7 +1725,9 @@ pub fn run(args: &Args) -> Result<String, String> {
 /// The switches [`rehearse`] goes through: every one with kernels of its own, then all that can be
 /// on together, from both sides of every choice.
 fn rehearsed_sets(users: u32) -> Vec<Vec<&'static str>> {
-    let here = |s: &&Switch| new_kernels(s) && (s.part == Part::Together) == (users > 1);
+    let here = |s: &&Switch| {
+        new_kernels(s) && s.part != Part::Long && (s.part == Part::Together) == (users > 1)
+    };
     let list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).collect();
     let mut sets: Vec<Vec<&'static str>> = list.iter().map(|s| vec![s.name]).collect();
     for first in [true, false] {
@@ -1686,12 +1746,15 @@ fn rehearsed_sets(users: u32) -> Vec<Vec<&'static str>> {
 
 /// What comes after the sets: [`rehearse_steps`].
 const STEPS: &str = "measuring, stopping, going on";
+/// With one user: [`long::rehearse`].
+const LONG: &str = "long conversations";
 
 /// Everything [`rehearse`] goes through, by name and in this order.
 pub fn rehearsed(users: u32) -> Vec<String> {
     let sets = rehearsed_sets(users);
     let names = sets.iter().map(|s| s.join("+"));
-    names.chain([STEPS.to_owned()]).collect()
+    let long = (users == 1).then(|| LONG.to_owned());
+    names.chain([STEPS.to_owned()]).chain(long).collect()
 }
 
 /// For `moe rehearse --tune`: goes through all switches on a driver that computes nothing. After
@@ -1705,32 +1768,50 @@ pub fn rehearse(
     part: Option<crate::kernels::Part>,
 ) -> Result<String, String> {
     let sets = rehearsed_sets(users);
-    let in_all = sets.len() + 1;
+    let in_all = sets.len() + 1 + usize::from(users == 1);
     let piece = part.map_or(0..in_all, |p| p.piece(in_all));
     if piece.is_empty() {
         return Err("--part: nothing in this piece".into());
+    }
+    let blank = Arc::new(moe_vk::head::screen::ScreenData::blank(
+        crate::prepare::vocab(model)?,
+    ));
+    // With it the check for missing barriers sees what every kernel reads and writes.
+    let access = moe_vk::cache_list::parse_access(crate::profile::ACCESS);
+    let access = Arc::new(access.map_err(|e| e.to_string())?);
+    let ready = |base: &mut BackendArgs| -> Result<(), String> {
+        base.kernel_cache = None;
+        base.resolve_profile()?;
+        base.head_screen = None;
+        base.all_rounds = true;
+        base.half_buffers = true;
+        base.hold = Some(model::proof_places(users) as u32 + 2);
+        base.screen = Some(blank.clone());
+        base.cache_walk = Some(moe_vk::device::WalkDevice::Named(
+            moe_vk::device::WALK_DEVICES[0].name.to_owned(),
+        ));
+        base.kernel_access = access.clone();
+        Ok(())
+    };
+    let long = if users == 1 && piece.contains(&(sets.len() + 1)) {
+        long::rehearse(model, prompt_weights, ready)?
+    } else {
+        serde_json::Value::Null
+    };
+    if piece.start > sets.len() {
+        return Ok(
+            json!({"event": "rehearsed_tune", "users": users, "sets": [], "steps": null,
+            "long": long, "done": [sets.len() + 1], "in_all": in_all})
+            .to_string(),
+        );
     }
     let mut line = backend_args(users, None)?;
     // As `--allow-rounding` opens the model.
     line.copy_blocks = users == 1;
     line.prompt_weights = prompt_weights;
     let mut base = line.clone();
-    base.kernel_cache = None;
-    base.resolve_profile()?;
-    base.head_screen = None;
-    base.all_rounds = true;
-    base.half_buffers = true;
-    base.hold = Some(model::proof_places(users) as u32 + 2);
-    base.screen = Some(Arc::new(moe_vk::head::screen::ScreenData::blank(
-        crate::prepare::vocab(model)?,
-    )));
-    base.cache_walk = Some(moe_vk::device::WalkDevice::Named(
-        moe_vk::device::WALK_DEVICES[0].name.to_owned(),
-    ));
+    ready(&mut base)?;
     let known: BTreeSet<&str> = crate::profile::KEYS.split_whitespace().collect();
-    // With it the check for missing barriers sees what every kernel reads and writes.
-    let access = moe_vk::cache_list::parse_access(crate::profile::ACCESS);
-    base.kernel_access = Arc::new(access.map_err(|e| e.to_string())?);
     let fresh = |names: &[&str]| -> Result<BTreeSet<String>, String> {
         let mut args = with(&line, &base, names)?;
         args.all_rounds = true;
@@ -1808,9 +1889,12 @@ pub fn rehearse(
     } else {
         serde_json::Value::Null
     };
+    if !long.is_null() {
+        done.push(sets.len() + 1);
+    }
     Ok(
         json!({"event": "rehearsed_tune", "users": users, "sets": out, "steps": steps,
-        "done": done, "in_all": in_all})
+        "long": long, "done": done, "in_all": in_all})
         .to_string(),
     )
 }
