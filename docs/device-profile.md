@@ -271,7 +271,7 @@ therefore starts only on versions it was checked with, to the letter; there is n
 | Driver | State |
 |---|---|
 | RADV of Mesa 26.3.2 | accepted: measured on the device |
-| RADV of Mesa 26.3.3 | **not accepted yet.** It gives all 1494 kernels of 0.2.2 and 0.2.3 the same machine code as 26.3.2, but its run on the device is missing |
+| RADV of Mesa 26.3.3 | **not accepted yet.** It gives all 1494 kernels of 0.2.2 and 0.2.3 the same machine code as 26.3.2, but its run on the device is missing. The kernels that 0.2.4 changed or added are not compared yet |
 | every other | refused |
 
 The list is in [`drivers.rs`](../crates/moe-vk/src/drivers.rs). A version with the same machine code

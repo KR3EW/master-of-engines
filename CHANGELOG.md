@@ -2,7 +2,8 @@
 
 ## 0.2.4
 
-Not released yet.
+What is new since 0.2.3. Which versions are released is on the
+[page of the releases](https://github.com/KR3EW/master-of-engines/releases).
 
 **Read this before you update from 0.2.3:**
 
