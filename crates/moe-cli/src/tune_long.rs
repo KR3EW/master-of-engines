@@ -120,6 +120,20 @@ fn line(cache: Option<&Path>, names: &[&'static str]) -> Result<BackendArgs, Str
     Ok(line)
 }
 
+/// The switch works only with `--grow-context`, and that does not go with the original weights.
+/// Said before anything is opened or loaded, with what to do.
+pub(super) fn goes_with(weights: model::PromptWeights) -> Result<(), String> {
+    if weights == model::PromptWeights::Original {
+        return Err(
+            "--long does not go with --prompt-weights original: what it measures works only with \
+             --grow-context, and that needs the packed weights. Leave --prompt-weights out here; \
+             nothing was loaded or measured"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The conversation that stays, and what the switch is set to.
 struct Long<'a> {
     m: &'a Machine,
@@ -350,6 +364,7 @@ fn measure(
 }
 
 pub(super) fn run(args: &Args) -> Result<String, String> {
+    goes_with(args.prompt_weights)?;
     let begun = Instant::now();
     let minutes = args.minutes.unwrap_or(45);
     let deadline = begun + Duration::from_secs(u64::from(minutes) * 60);
@@ -419,8 +434,7 @@ pub(super) fn run(args: &Args) -> Result<String, String> {
     }
     let mut names = beside.clone();
     names.push(NAME);
-    let mut line = line(args.kernel_cache.as_deref(), &names)?;
-    line.prompt_weights = args.prompt_weights;
+    let line = line(args.kernel_cache.as_deref(), &names)?;
     say("loading the model; this takes minutes");
     let Some((machine, prompts)) = load(args, &line)? else {
         return again();
@@ -457,7 +471,6 @@ pub(super) fn run(args: &Args) -> Result<String, String> {
 /// kernels of each side, a stop in the middle, no time, and the file.
 pub(super) fn rehearse(
     model: &Path,
-    prompt_weights: model::PromptWeights,
     ready: impl Fn(&mut BackendArgs) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
     let text = |e: End| match e {
@@ -465,8 +478,7 @@ pub(super) fn rehearse(
         End::Broken(e) => e,
     };
     let lengths = [(70_000, rules::LONG_250), (90_000, rules::LONG_500)];
-    let mut line = line(None, &[NAME])?;
-    line.prompt_weights = prompt_weights;
+    let line = line(None, &[NAME])?;
     let mut base = line.clone();
     ready(&mut base)?;
     base.hold = None;

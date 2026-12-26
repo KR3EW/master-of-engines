@@ -49,6 +49,7 @@ with, with and without the switch, reads on to 500,000 and does the same. The te
   call goes on.
 - **If the free memory is not enough** for 500,000 tokens, it measures 250,000 only. If not for that either, it says how many
   fit and measures nothing.
+- It does not go with `--prompt-weights original`, as `--grow-context` does not, and says so before it loads anything.
 - Switches that earlier calls found for one user are on in all four measurements, except those that round differently.
   `moe serve --tuned` then uses all of them.
 - The texts of this program repeat after a while. The switch helps less with such a text than with one that does not:

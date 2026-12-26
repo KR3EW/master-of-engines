@@ -956,3 +956,23 @@ fn a_bad_address_is_reported_before_loading() {
     let text = serve("0", "127.0.0.1");
     assert!(!text.contains("cannot listen"), "{text}");
 }
+
+/// `moe tune --long` measures what works only with `--grow-context`, and that does not go with
+/// the original weights. Who asks for both is told so at once, in the words of the own call.
+#[test]
+fn tuning_for_long_conversations_says_that_it_needs_the_packed_weights() {
+    let begun = std::time::Instant::now();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_moe"))
+        .args(["tune", "--model", "/nonexistent/model", "--long"])
+        .args(["--prompt-weights", "original"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        said.contains("--long does not go with --prompt-weights original"),
+        "{said}"
+    );
+    assert!(said.contains("Leave --prompt-weights out"), "{said}");
+    assert!(begun.elapsed().as_secs() < 20);
+}

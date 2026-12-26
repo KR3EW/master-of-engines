@@ -53,7 +53,8 @@ pub struct Args {
     sampling: bool,
     /// Measure instead what helps only very long conversations (`index_sieve`): one text is read
     /// up to 500,000 tokens, and answers are written at 250,000 and there. Takes about a quarter
-    /// of an hour. For one user and `--grow-context` with `f32`; what earlier calls found stays.
+    /// of an hour. For one user and `--grow-context` with `f32`, so not with
+    /// `--prompt-weights original`; what earlier calls found stays.
     #[arg(long, conflicts_with_all = ["users", "quick", "sampling", "allow_rounding"])]
     long: bool,
     /// A text of yours for `--long`, at best of 500,000 tokens (2 MB). Without it texts of this
@@ -1794,7 +1795,11 @@ pub fn rehearse(
         Ok(())
     };
     let long = if users == 1 && piece.contains(&(sets.len() + 1)) {
-        long::rehearse(model, prompt_weights, ready)?
+        match long::goes_with(prompt_weights) {
+            Ok(()) => long::rehearse(model, ready)?,
+            // That is all a user gets there.
+            Err(why) => json!({"refused": why}),
+        }
     } else {
         serde_json::Value::Null
     };
