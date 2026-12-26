@@ -2357,8 +2357,10 @@ fn what_was_not_written_yet_is_before_the_end() {
     assert_eq!(s.engine.stats().disk_saved, 0);
 }
 
-/// One turn is on disk and a longer one is not: whatever ends the writing of it, the first one
-/// is still there, and never a half one.
+/// One turn is on disk and a longer one is not: whatever ends the writing of it, the next start
+/// finds the first one or the whole second one, never anything in between, and gives the tokens of
+/// a cold read. The second one is there if the files that were handed over when the time ended were
+/// all of it: they get a moment more.
 #[cfg(unix)]
 #[test]
 fn a_save_that_is_cut_off_leaves_the_state_before_it() {
@@ -2401,6 +2403,7 @@ fn a_save_that_is_cut_off_leaves_the_state_before_it() {
             asks.join().unwrap()
         });
         let (answer, took, _) = ended;
+        let whole = second.len() + answer.len();
         println!("{case}: {took} ms, {} saved", s.engine.stats().disk_saved);
         assert!(took < 3500, "{case}: it ends in time, {took} ms");
         assert_eq!(s.engine.stats().disk_saved, 1, "{case}");
@@ -2409,7 +2412,11 @@ fn a_save_that_is_cut_off_leaves_the_state_before_it() {
         drop(pipes);
         second = turn(&second, &answer, 2, 20);
         let there = after_restart(&dir, &second);
-        assert!((2900..3300).contains(&there), "{case}: {there}");
+        // The last token of an answer is not read any more.
+        let is_first = first.len() - 8 <= there && there <= first.len() + 24;
+        let is_second = whole - 24 - 8 <= there && there <= whole;
+        assert!(is_first || is_second, "{case}: {there}");
+        assert!(is_first || case != "no time" && case != "hangs", "{case}");
     }
 }
 

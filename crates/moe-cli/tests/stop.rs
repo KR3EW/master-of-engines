@@ -166,4 +166,27 @@ fn sigterm_saves_conversations_and_the_next_start_goes_on() {
     // All of it is there already.
     let saved = server.stop();
     assert_eq!(saved["tokens_to_read_again"], 0, "{saved}");
+
+    // The disk hangs while the server writes a longer turn: it ends in time all the same, and the
+    // turn before is still there.
+    let longer = format!("{} {}", texts[0], text(3));
+    let server = Server::start(model, &dir, "1");
+    let (_, before) = server.ask(&longer);
+    let day = dir.join("written-today");
+    let pipe = dir.join("pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    std::fs::rename(&pipe, &day).unwrap();
+    let begun = Instant::now();
+    let saved = server.stop();
+    let took = begun.elapsed();
+    println!("ended after {took:?} with a disk that hangs");
+    // One second to save, a moment for the last files, and the rest for a busy machine.
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(saved["not_saved"], 1, "{saved}");
+    std::fs::remove_file(&day).unwrap();
+    let server = Server::start(model, &dir, "0");
+    let (tokens, there) = server.ask(&longer);
+    println!("{there} of {tokens} tokens were there, {before} before");
+    assert!(there == before && there > 1024, "{there}, {before}");
 }

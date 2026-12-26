@@ -371,7 +371,8 @@ measured, with a fifth of the time kept in reserve:
 For more give both more time: `docker stop -t 60` (`stop_grace_period: 60s` in a compose file) and `--save-on-stop 50`.
 
 - **Whatever ends it, the state before stays valid.** If the time is over, the process is killed or the disk hangs, a
-  conversation goes on from its last whole state. A disk that does not answer delays the end by less than two seconds.
+  conversation goes on from its last whole state. What was handed to the disk when the time ended may still be finished, for less than two
+  seconds; a disk that does not answer delays the end by no more than that.
 - **`--disk-bytes` and `--disk-bytes-per-day` hold here too.** Above them nothing is written.
 - **Running answers may finish as before,** for `MOE_SHUTDOWN_GRACE_S` (30 s), and new connections are refused from the signal
   on. An answer that ends within `--save-on-stop` is saved with its conversation, a later one is not. If the container is killed
