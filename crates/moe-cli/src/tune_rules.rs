@@ -478,6 +478,15 @@ pub fn asked_for(name: &str, allow_rounding: bool) -> bool {
     allow_rounding || !ASKED_FOR.iter().any(|(n, _)| *n == name)
 }
 
+/// Whether a switch sets this key of `write.fast`, alone or with others.
+pub fn writes(switch: &str, key: &str) -> bool {
+    match find(switch).map(|s| s.set) {
+        Some(Write(k, _)) => k == key,
+        Some(Writes(list)) => list.iter().any(|(k, _)| *k == key),
+        _ => false,
+    }
+}
+
 pub fn find(name: &str) -> Option<&'static Switch> {
     SWITCHES.iter().find(|s| s.name == name)
 }
@@ -1117,6 +1126,13 @@ mod tests {
             (state >> 11) as f64 / (1u64 << 53) as f64
         };
         move || (-2.0 * (unit() + 1e-300).ln()).sqrt() * (std::f64::consts::TAU * unit()).cos()
+    }
+
+    #[test]
+    fn a_switch_says_which_keys_it_sets() {
+        assert!(writes("moe_up", "moe_up") && writes("small_ones_users", "moe_up"));
+        assert!(writes("expert_start", "expert_start"));
+        assert!(!writes("expert_start", "moe_up") && !writes("no such switch", "moe_up"));
     }
 
     #[test]

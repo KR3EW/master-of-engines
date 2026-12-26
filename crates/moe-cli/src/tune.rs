@@ -1842,7 +1842,7 @@ pub fn rehearse(
             let before = {
                 let mut vk = m.shared.lock();
                 vk.forget_walk_rounds();
-                vk.reordered()
+                (vk.reordered(), vk.early_blocks())
             };
             // Kernels that ran before go through the bundled round only; for this check all
             // rounds, so that there is evidence of the whole set.
@@ -1854,13 +1854,14 @@ pub fn rehearse(
             let round = model::REPROOF_ROUND;
             model::proven_alone(&vk, &what, round + 2, &[round])?;
             let got = vk.modules_of_round(round + 2);
-            // These two change the order as well, or nothing else.
-            let after = vk.reordered();
+            // These change the order as well, or nothing else.
+            let after = (vk.reordered(), vk.early_blocks());
             for (name, more) in [
-                ("draft_order", after.0 > before.0),
-                ("moe_up", after.1 > before.1),
+                ("draft_order", after.0.0 > before.0.0),
+                ("moe_up", after.0.1 > before.0.1),
+                ("expert_start", after.1 > before.1),
             ] {
-                if more != names.contains(&name) {
+                if more != names.iter().any(|n| rules::writes(n, name)) {
                     return Err(format!("{what}: the order of `{name}` is on: {more}"));
                 }
             }
