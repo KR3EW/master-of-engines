@@ -30,6 +30,8 @@ pub struct Kernels {
     pub ordered_drafts: u32,
     /// Blocks recorded with the routed product first (`moe_up` of a tuning).
     pub up_first_blocks: u32,
+    /// Blocks recorded with the experts beside the projections (`expert_start` of a tuning).
+    pub early_blocks: u32,
     /// What [`crate::prefill::f16::ensure_deterministic`] found with these kernels.
     pub(crate) matrix_test: Option<bool>,
     /// What `same_bits` of the sieve of the indexer found, by kernel.
@@ -49,6 +51,7 @@ impl Kernels {
             skip_update: false,
             ordered_drafts: 0,
             up_first_blocks: 0,
+            early_blocks: 0,
             matrix_test: None,
             sieve_checked: HashMap::new(),
             ids: HashMap::new(),

@@ -336,6 +336,13 @@ pub const SWITCHES: &[Switch] = &[
         Write("eight_rows", "quad8"),
         &[Amount(PASS[3].0, 1.0)],
     )),
+    // Only passes of five and more rows change.
+    switch(
+        "expert_start",
+        Together,
+        Write("expert_start", "early"),
+        &[Amount(PASS[3].0, 1.0)],
+    ),
     switch(
         "attn_fetch_users",
         Together,
@@ -346,6 +353,20 @@ pub const SWITCHES: &[Switch] = &[
         "attn_uniform_users",
         Together,
         Write("attn_uniform", "cast"),
+        &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
+    ),
+    // The time between two passes: waking up, and reading what the last one left.
+    switch(
+        "final_stretch_users",
+        Together,
+        Top("final_stretch_us", Setting::Number(300)),
+        &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
+    ),
+    // Too little each to be seen alone.
+    switch(
+        "small_ones_users",
+        Together,
+        Writes(SMALL_ONES),
         &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
     ),
     switch(
@@ -388,6 +409,12 @@ pub const SWITCHES: &[Switch] = &[
 ];
 
 const MUL_ADD_WAVES: &[(&str, &str)] = &[("mul_add", "fma"), ("gdp_waves", "w32")];
+
+const SMALL_ONES: &[(&str, &str)] = &[
+    ("host_read", "lean"),
+    ("head_scan", "copy"),
+    ("moe_up", "first"),
+];
 
 /// Switches that are two others at once, and those two.
 const BOTH: [(&str, [&str; 2]); 2] = [

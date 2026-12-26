@@ -930,7 +930,7 @@ fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
     // Passes of eight rows need eight users.
     // From four users on the rule of the profile drafts for nobody.
     let occurs = |s: &&Switch| {
-        (users == 8 || !s.name.starts_with("eight_rows"))
+        (users == 8 || !(s.name.starts_with("eight_rows") || s.name == "expert_start"))
             && (users < 4 || !s.name.starts_with("draft_group"))
     };
     let mut list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).filter(occurs).collect();
@@ -2072,7 +2072,7 @@ mod tests {
         assert_eq!(names(1, false).len(), 17);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
-        assert_eq!(names(8, false).len(), 8);
+        assert_eq!(names(8, false).len(), 11);
         assert_eq!(
             names(4, false),
             [
@@ -2080,10 +2080,13 @@ mod tests {
                 "pass_rule",
                 "attn_fetch_users",
                 "attn_uniform_users",
+                "final_stretch_users",
+                "small_ones_users",
                 "gdp_waves_users",
                 "mtp_context"
             ]
         );
+        assert_eq!(names(8, false)[3], "expert_start");
         assert_eq!(names(8, true).len(), 3);
         let drafts = ["draft_group_together", "draft_group_kept"];
         assert!(drafts.iter().all(|n| names(2, true).contains(n)));
@@ -2180,7 +2183,9 @@ mod tests {
             assert!(waiting.is_empty() && text.contains("45 minutes are enough"));
         }
         let (waiting, text) = of(8, false, false);
-        assert_eq!(waiting, ["mtp_context"]);
+        let late = ["small_ones_users", "eight_rows_quad4", "gdp_waves_users"];
+        assert_eq!(waiting[..3], late);
+        assert_eq!(waiting[3..], ["mtp_context"]);
         assert!(text.contains("The next call goes on"));
         assert!(of(8, false, true).0.contains(&"mul_add_waves_users"));
         let list = chosen(8, true, false);
@@ -2204,7 +2209,7 @@ mod tests {
         work.left_out.insert("mtp_context".into(), "why".into());
         let text = still_open(&work, &list, &all).unwrap();
         assert!(text.starts_with("not measured yet: eight_rows_quad8, pass_rule; the same"));
-        assert!(text.contains("only without --quick: attn_fetch_users"));
+        assert!(text.contains("only without --quick: expert_start, attn_fetch_users"));
         assert!(!text.contains("mtp_context") && !text.contains("join_prompts"));
         for s in &all {
             work.blocks.insert(s.name.into(), block.clone());

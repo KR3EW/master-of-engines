@@ -374,6 +374,46 @@ fn products_apart(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
     apart(oa, ob) && apart(oa, ib) && apart(ob, ia)
 }
 
+/// The routed experts of a block and the projections of the mixer in front of it
+/// ([`crate::decode_order::DecodeOrder::early`]). Both use the work buffer: the experts read the
+/// latent input of every row, the projections read their own input and write their rows. These
+/// ranges, from the push constants and up to the largest number of rows of a pass, must not meet.
+/// Whatever else one of the two writes, the other must not have at all.
+fn experts_apart(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
+    const ROWS: u64 = crate::trunk::MAX_STAGE as u64;
+    const LATENT: u64 = 768;
+    // The combined kernel, the only one whose source has these bindings.
+    let experts = |n: &str| n.starts_with("expert-pair/");
+    let projections = |n: &str| {
+        (n.starts_with("mixer-input/") && !n.contains("-joined"))
+            || (n.starts_with("trunk-prod/") && n.contains("/conv-"))
+    };
+    let (e, p) = if experts(names[0]) && projections(names[1]) {
+        (a, b)
+    } else if experts(names[1]) && projections(names[0]) {
+        (b, a)
+    } else {
+        return false;
+    };
+    // Experts: 1 weights, 2 latent input, 3 outputs, 4 masks, 5 tables; they write 3 and 4.
+    // Projections: 1 weights, 2 and 3 work buffer, 4 parameters, 5 state pool; they write 3 and 5.
+    let own = |o: &DispatchKey, buffer: BufferId| !o.1[1..].contains(&buffer);
+    if !(own(p, e.1[3]) && own(p, e.1[4]) && own(e, p.1[POOL_BINDING])) {
+        return false;
+    }
+    let work = p.1[3];
+    if [1, 3, 4, 5].iter().any(|i| e.1[*i] == work) {
+        return false;
+    }
+    let word = |k: &DispatchKey, i: usize| u64::from(k.2[i]);
+    let read = (word(e, 4), word(e, 4) + (ROWS - 1) * word(e, 5) + LATENT);
+    let written = (
+        word(p, 6),
+        word(p, 6) + (ROWS - 1) * word(p, 7) + word(p, 8) + word(p, 1),
+    );
+    e.1[2] != work || read.1 <= written.0 || written.1 <= read.0
+}
+
 /// The activation of the shared expert and the norm of the routed sum in the draft block
 /// ([`crate::mtp`]): modes 3 and 4 of one kernel, each in regions of its own.
 fn draft_vectors_apart(a: &DispatchKey, b: &DispatchKey, name: &str) -> bool {
@@ -550,6 +590,7 @@ impl Checker {
                 let names = [&*name(a.0), &*name(b.0)];
                 (disjoint_products(a, b, names)
                     || products_apart(a, b, names)
+                    || experts_apart(a, b, names)
                     || draft_vectors_apart(a, b, names[0])
                     || crate::prefill::gdplag::apart(a, b, names))
                 .then_some(SameStage::Disjoint)
@@ -1069,6 +1110,89 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
             &key(2, 18_528, input, behind, 18_528),
             two
         ));
+    }
+
+    /// The experts beside the projections of a mixer, in both orders: excused by ranges and
+    /// buffers, and by nothing less.
+    #[test]
+    fn experts_beside_projections_are_excused_by_their_ranges() {
+        let key = |p: u32, buffers: [u32; 5], words: &[(usize, u32)]| -> DispatchKey {
+            let mut b = [BufferId(0); BINDINGS];
+            for (to, id) in b[1..].iter_mut().zip(buffers) {
+                *to = BufferId(id);
+            }
+            let mut pc = [0; PC_WORDS];
+            for (i, w) in words {
+                pc[*i] = *w;
+            }
+            (PipelineId(p), b, pc)
+        };
+        // Work buffer 9. Projections write 8 rows of 18,528 words, the latent input lies behind.
+        let end = 8 * 18_528;
+        let conv = |out: u32| {
+            let words = [(1, 18_528), (4, 900_000), (5, 3072), (6, out), (7, 18_528)];
+            key(1, [1, 9, 9, 4, 5], &words)
+        };
+        let latent = |at: u32| key(2, [2, 9, 6, 7, 8], &[(4, at), (5, 1280)]);
+        let tile = "mixer-input/r8/g8-p4/stricttrue";
+        let expert = "expert-pair/128/prefetch/dg2/r4/live-4/x2";
+        let both = |c: &DispatchKey, e: &DispatchKey, names: [&str; 2]| {
+            let there = experts_apart(c, e, names);
+            assert_eq!(there, experts_apart(e, c, [names[1], names[0]]));
+            there
+        };
+        for name in [tile, "trunk-prod/i5-e4m4/c3072/r8/strict/conv-c16896-k4/x"] {
+            assert!(both(&conv(0), &latent(end), [name, expert]));
+            assert!(!both(&conv(0), &latent(end - 1), [name, expert]));
+            // The latent input in front: seven strides and one row of it.
+            let front = 7 * 1280 + 768;
+            assert!(both(&conv(front), &latent(0), [name, expert]));
+            assert!(!both(&conv(front - 1), &latent(0), [name, expert]));
+        }
+        // Other kernels have ranges this rule does not know.
+        let good = (conv(0), latent(end));
+        for names in [
+            ["mixer-input/r8/g8-p4-joined/stricttrue", expert],
+            [tile, "expert-down/l768-h4096-k10/r8/ls32/skip/strict"],
+            [tile, tile],
+            [expert, expert],
+        ] {
+            assert!(!both(&good.0, &good.1, names), "{names:?}");
+        }
+        // Outputs and masks of the experts nowhere in the projections, the state pool and the
+        // work buffer nowhere in the experts but as their input.
+        for (binding, theirs) in [
+            (3, 1),
+            (3, 4),
+            (4, 2),
+            (4, 5),
+            (1, 5),
+            (2, 5),
+            (5, 5),
+            (5, 3),
+        ] {
+            let mut e = good.1;
+            e.1[binding] = good.0.1[theirs];
+            assert!(!both(&good.0, &e, [tile, expert]), "{binding} {theirs}");
+        }
+    }
+
+    /// What the rule above takes for granted about the kernel of the experts.
+    #[test]
+    fn the_experts_write_their_outputs_and_masks_only() {
+        let shape = crate::kernelgen::ExpertShape {
+            latent: 768,
+            hidden: 4096,
+            top_k: 10,
+        };
+        let k = crate::choice_expert::pair::joined_wide(shape).unwrap();
+        assert!(k.id.starts_with("expert-pair/"));
+        for line in (k.glsl.lines()).filter(|l| l.contains("binding =") && l.contains("buffer")) {
+            let after = line.split("binding = ").nth(1).unwrap();
+            let binding: u32 = after.split(')').next().unwrap().trim().parse().unwrap();
+            let writes = !line.contains("readonly");
+            assert_eq!(writes, matches!(binding, 3 | 4), "{line}");
+        }
     }
 
     #[test]

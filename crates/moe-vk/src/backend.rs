@@ -105,7 +105,7 @@ const DRAFT_SHORTLIST_CAP: usize = 4096;
 const NO_SLOT: u32 = u32::MAX;
 
 /// Largest row stage whose hidden states are copied for the host ([`VkBackend`]).
-const HIDDEN_IO_ROWS: u32 = 4;
+const HIDDEN_IO_ROWS: u32 = MAX_STAGE;
 
 /// A commit that kept only part of a prefill chain.
 #[derive(Debug)]
@@ -1890,6 +1890,11 @@ impl VkBackend {
         (self.kernels.ordered_drafts, self.kernels.up_first_blocks)
     }
 
+    /// Blocks recorded with their experts beside the projections (`expert_start` of a tuning).
+    pub fn early_blocks(&self) -> u32 {
+        self.kernels.early_blocks
+    }
+
     /// Switches [`crate::DeviceConfig::all_barriers`]: the programs are built
     /// again on next use (as on [`VkBackend::set_kernel_tuning`]).
     pub fn set_all_barriers(&mut self, on: bool) -> Result<()> {
@@ -2038,6 +2043,16 @@ impl VkBackend {
         let w = regions.work;
         let mr = regions.moe();
         kernels.skip_update = kernels.fast.no_update && !trace;
+        // Whether the experts of recurrent blocks start beside the projections of the mixer.
+        let early = {
+            let order = kernels.fast.decode_order;
+            kernels.fast.expert_early
+                && stage > 4
+                && order.gdp
+                && order.at(stage)
+                && !trace
+                && !opts.gpu_timestamps_fine
+        };
         let mut counts = CountSources::new();
         let mut stages: Vec<Stage> = Vec::new();
         let mut attn_built = Vec::new();
@@ -2369,7 +2384,9 @@ impl VkBackend {
                             }));
                             paired_read = true;
                         }
+                        // With the experts beside the projections, gate and down come first.
                         if kernels.fast.gdp_joined
+                            && !early
                             && ctx.strict
                             && !kernels.plain_trunk
                             && (stage <= 4 || kernels.fast.gdp_joined_wide)
@@ -2677,11 +2694,16 @@ impl VkBackend {
         // One owner per block: the two chains take every block they know; the router
         // rule sees only the blocks left over, because a block of the chains has no
         // barrier behind its router any more.
-        let order = kernels.fast.decode_order;
+        let order = crate::decode_order::DecodeOrder {
+            early,
+            ..kernels.fast.decode_order
+        };
         let mut done = (0, 0, 0);
         if order.at(stage) && !trace && !opts.gpu_timestamps_fine {
             done = crate::decode_order::apply(order, &mut stages, &mut marks);
         }
+        let early_blocks = crate::decode_order::early_blocks(&stages);
+        kernels.early_blocks += early_blocks;
         let mut routers = 0;
         if kernels.fast.router_free
             && let Some(eb) = eb
@@ -2690,8 +2712,15 @@ impl VkBackend {
         }
         if order.any() || kernels.fast.router_free {
             eprintln!(
-                "pass-order R{stage} chains={}+{} head={} routers={routers}",
-                done.0, done.1, done.2
+                "pass-order R{stage} chains={}+{} head={} routers={routers}{}",
+                done.0,
+                done.1,
+                done.2,
+                if early {
+                    format!(" early={early_blocks}")
+                } else {
+                    String::new()
+                }
             );
         }
         // Behind everything else, inside the last fence; the copy brings its barrier.

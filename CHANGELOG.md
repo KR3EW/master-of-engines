@@ -14,6 +14,14 @@ Not released yet.
 - The start log says the memory limit of the container or service (cgroups, version 1 and 2), what it covers and whether the
   process may need more: event `memory_limit`. `moe doctor` says the limit too. Nothing follows it by itself.
 
+### New switches, off until you turn them on
+
+- `write.fast.expert_start` = `early`, for five to eight users who write at the same time: the routed experts start beside the
+  input projections of the GDP mixer. The bits are the same. **It has not run on a device.** `moe tune --users 8` measures it.
+- `write.fast.host_read` = `lean` now covers passes of five to eight rows too.
+- `moe tune --users` also measures `final_stretch_us`, and `host_read`, `head_scan` and `moe_up` as one switch
+  (`small_ones_users`).
+
 ### Fixed
 
 - A client that stopped reading a long streamed answer, for example a laptop that went to sleep, kept its place although the

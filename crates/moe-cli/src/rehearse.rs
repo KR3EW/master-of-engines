@@ -86,6 +86,8 @@ const SWITCHES: &[(&str, Place)] = &[
     ("draft_group=together", Write("draft_group", "together")),
     ("moe_up", Write("moe_up", "first")),
     ("wave_load", Write("wave_load", "ahead")),
+    ("expert_start", Write("expert_start", "early")),
+    ("host_read", Write("host_read", "lean")),
     ("mul_add", Write("mul_add", "fma")),
     ("join", Profile("join", || true.into())),
     (

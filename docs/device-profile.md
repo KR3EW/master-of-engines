@@ -97,6 +97,11 @@ Three more switches with the same output either way; the preset has the second:
 - `write.fast.moe_up` = `first` lets the product of the routed experts' sum run beside the first
   product of the shared expert in passes of two and more rows; the second one then writes the
   layer. One step less in each of the 28 layers with experts. The bits are the same.
+- `write.fast.expert_start` = `early` starts the routed experts of 20 layers beside the input
+  projections of the GDP mixer instead of behind them, in passes of five to eight rows. With so many
+  rows the projections mostly compute and the experts mostly read weights, so each uses what the
+  other leaves free. No new kernel, the same bits, and two steps more in each of these layers.
+  Needs `decode_order` = `wide`, as in the preset. Not measured on a device yet.
 - `write.fast.wave_load` = `ahead` lets a wave ask for the weights of all its matrix rows at once instead
   of waiting for each row, in the products with 5 and 6 bits of the shared experts, the dense layers and the
   attention in passes of three rows. The other kernels already load early enough, those of `mul_add` too. The bits
@@ -107,7 +112,9 @@ Three more switches with the same output either way; the preset has the second:
 - `write.fast.index_sieve` = `coarse` makes writing in long conversations read less: see
   [the index of long conversations](#the-index-of-long-conversations).
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a
-  cached buffer and skips the counters of the kernels.
+  cached buffer and skips the counters of the kernels, so the statistics have no number for the
+  bytes of the experts. Until 0.2.4 passes of five and more rows still read the hidden states from the memory of
+  the GPU.
 
 The preset proposes one or two draft rows per pass, whichever its confidence and the measured
 times make faster, with a shortlist, tiled GDP input and quad GDP state. The draft head scores a compact panel of 32768 frequent rows

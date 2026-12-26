@@ -163,6 +163,9 @@ fn tunings() -> Vec<serde_json::Value> {
             if key == "gdp_waves" {
                 fast["gdp_input"] = "tile-any".into();
             }
+            if key == "expert_start" {
+                fast["decode_order"] = "wide".into();
+            }
             fast[key] = name.clone().into();
             if fast["draft_rows"] != "one" {
                 fast = serde_json::json!({ key: name });

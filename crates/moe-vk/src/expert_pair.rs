@@ -83,7 +83,7 @@ void main(){
 /// The pair for up to eight rows of an expert, four at a time. With rows of
 /// different conversations most experts serve one or two rows; registers for
 /// eight would cost every one of them. A fifth row reads the record again.
-pub(super) fn joined_wide(shape: ExpertShape) -> Result<KernelSrc> {
+pub(crate) fn joined_wide(shape: ExpertShape) -> Result<KernelSrc> {
     let k = joined(shape, 4)?;
     let id = format!("{}/x2", k.id);
     let mut glsl = k.glsl.replace(&k.id, &id);

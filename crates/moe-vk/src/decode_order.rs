@@ -23,7 +23,21 @@
 //! The context rows of the draft block need the final hidden state only; its
 //! stages run beside pieces of the head.
 //!
-//! No kernel, unit range, push constant or buffer changes, so the bits stay.
+//! With [`DecodeOrder::early`] a recurrent block of a pass of five and more rows starts its
+//! experts beside the projections of the mixer. The arithmetic of so many rows keeps the
+//! projections busy while hardly anything is read, and the experts mostly read:
+//!
+//! ```text
+//!   read
+//!   gate, down
+//!   router | mask clear
+//!   first quarter of the projections | routed experts | the other projections
+//!   state
+//!   output
+//!   read | statistics | mix             from here on as above
+//! ```
+//!
+//! No push constant or buffer changes, and every unit runs once, so the bits stay.
 //! A block whose stages are not exactly the expected ones keeps its order.
 //! Stages that share a phase touch disjoint regions; the recording check
 //! ([`crate::hazard`]) follows every phase.
@@ -45,6 +59,9 @@ pub struct DecodeOrder {
     pub head: bool,
     /// Passes of three to eight rows too.
     pub wide: bool,
+    /// The experts of recurrent blocks beside the projections of the mixer. The caller sets it
+    /// for the passes it wants so, and records their products apart.
+    pub early: bool,
 }
 
 impl DecodeOrder {
@@ -59,6 +76,7 @@ impl DecodeOrder {
             attn: on,
             head: on,
             wide: name == "wide",
+            early: false,
         }
     }
 
@@ -353,6 +371,91 @@ fn gdp_phases(b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase>> {
     ])
 }
 
+/// One part in so many of the projections goes in front of the experts: enough that both are on
+/// the device from the start, not so much that it has no room left for the experts.
+const FRONT: u32 = 4;
+
+/// Cuts the units of consecutive stages behind the first `front` of them.
+fn cut(stages: &[Stage], mut front: u32) -> Option<(Vec<Stage>, Vec<Stage>)> {
+    let (mut before, mut behind) = (Vec::new(), Vec::new());
+    for s in stages {
+        let Stage::Work(w) = s else {
+            return None;
+        };
+        let n = front.min(w.max_units);
+        front -= n;
+        if n > 0 {
+            let mut work = w.clone();
+            work.max_units = n;
+            before.push(Stage::Piece { work, first: 0 });
+        }
+        if n < w.max_units {
+            let work = w.clone();
+            behind.push(Stage::Piece { work, first: n });
+        }
+    }
+    Some((before, behind))
+}
+
+/// A recurrent block whose products are apart, with its experts beside the projections
+/// ([`DecodeOrder::early`]).
+///
+/// The experts read the latent input, which `down` wrote, and the tables of the router, and
+/// write buffers of their own. The projections read the normed input of the mixer and write their
+/// own rows and the window of the convolution. What the two share is the work buffer, in ranges
+/// that do not meet; the recording check computes them ([`crate::hazard`]).
+fn early_phases(
+    stages: &[Stage],
+    b: &[(Kind, Range<usize>)],
+) -> Option<Vec<(&'static str, Vec<Stage>)>> {
+    let (head, tail) = b.split_at_checked(APART.len())?;
+    if !head.iter().map(|r| r.0).eq(APART) {
+        return None;
+    }
+    // Behind the router both forms go on as with the joined products.
+    let kinds = |list: &[Kind; 13]| tail.iter().map(|r| r.0).eq(list[3..].iter().copied());
+    let up_first = kinds(&GDP_BLOCK_UP_FIRST);
+    if !up_first && !kinds(&GDP_BLOCK) {
+        return None;
+    }
+    let all = |runs: &[&Range<usize>]| -> Vec<Stage> {
+        let runs = runs.iter().map(|r| stages[(*r).clone()].iter());
+        runs.flatten().cloned().collect()
+    };
+    let [read, gate, down, router, projections] = [0, 1, 2, 3, 4].map(|i| &head[i].1);
+    let of = |kind: Kind| tail.iter().find(|r| r.0 == kind).map(|r| &r.1);
+    let projections = &stages[projections.clone()];
+    let units: u32 = projections
+        .iter()
+        .filter_map(work_of)
+        .map(|w| w.max_units)
+        .sum();
+    let (mut beside, rest) = cut(projections, units / FRONT)?;
+    beside.extend(all(&[of(Kind::Experts)?]));
+    beside.extend(rest);
+    let mut out = vec![
+        ("moe_other", all(&[read])),
+        ("moe_other", all(&[gate, down])),
+        ("moe_other", all(&[router, of(Kind::Clear)?])),
+        ("experts", beside),
+        ("gdp", all(&[of(Kind::State)?])),
+        ("gdp", all(&[of(Kind::Output)?])),
+        (
+            "moe_other",
+            all(&[of(Kind::Read)?, of(Kind::Stats)?, of(Kind::Mix)?]),
+        ),
+    ];
+    if up_first {
+        out.push(("moe_other", all(&[of(Kind::W1)?, of(Kind::UpFirst)?])));
+        out.push(("moe_other", all(&[of(Kind::W2Write)?])));
+    } else {
+        for kind in [Kind::W1, Kind::W2, Kind::Up] {
+            out.push(("moe_other", all(&[of(kind)?])));
+        }
+    }
+    Some(out)
+}
+
 fn attn_phases(stages: &[Stage], b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase>> {
     let up_first = b.iter().map(|r| r.0).eq(ATTN_BLOCK_UP_FIRST);
     if !up_first
@@ -455,17 +558,36 @@ fn attn_phases(stages: &[Stage], b: &[(Kind, Range<usize>)]) -> Option<Vec<Phase
     Some(out)
 }
 
+/// Appends one phase: a barrier in front of its first kernel, none inside.
+fn push_phase(
+    part: &'static str,
+    phase: impl Iterator<Item = Stage>,
+    out: &mut Vec<Stage>,
+    marks: &mut Marks,
+) {
+    marks.push((out.len(), part));
+    let mut first = true;
+    for mut s in phase {
+        set_barrier(&mut s, first);
+        first &= matches!(s, Stage::Fill { .. });
+        out.push(s);
+    }
+}
+
 fn push_phases(stages: &[Stage], phases: &[Phase], out: &mut Vec<Stage>, marks: &mut Marks) {
     for (part, runs) in phases {
-        marks.push((out.len(), part));
-        let mut first = true;
-        for i in runs.iter().cloned().flatten() {
-            let mut s = stages[i].clone();
-            set_barrier(&mut s, first);
-            first &= matches!(s, Stage::Fill { .. });
-            out.push(s);
-        }
+        let phase = runs.iter().cloned().flatten().map(|i| stages[i].clone());
+        push_phase(part, phase, out, marks);
     }
+}
+
+/// How many blocks of an ordered list start their experts early.
+pub(crate) fn early_blocks(stages: &[Stage]) -> u32 {
+    let front = |s: &&Stage| {
+        matches!(s, Stage::Piece { work, first: 0 } if work.barrier_before
+            && work.label.contains(" projections rows "))
+    };
+    stages.iter().filter(front).count() as u32
 }
 
 /// The draft context beside the head: `[logits, scans.., context..]`
@@ -570,6 +692,17 @@ pub(crate) fn apply(
             && let Some(b) = block_at(stages, i)
         {
             let end = b.last().map_or(i, |r| r.1.end);
+            if order.gdp
+                && order.early
+                && let Some(list) = early_phases(stages, &b)
+            {
+                done.0 += 1;
+                for (part, phase) in list {
+                    push_phase(part, phase.into_iter(), &mut out, &mut new_marks);
+                }
+                i = end;
+                continue;
+            }
             if order.gdp
                 && let Some(p) = gdp_phases(&b)
             {
@@ -1021,6 +1154,115 @@ mod tests {
         let before = other.clone();
         assert_eq!(apply(on, &mut other, &mut Vec::new()), (0, 0, 0));
         assert_eq!(other, before);
+    }
+
+    /// With `early` the experts share the phase of the projections, every unit runs once, and what
+    /// reads a result still waits for it.
+    #[test]
+    fn experts_start_beside_the_projections() {
+        let on = DecodeOrder {
+            early: true,
+            ..DecodeOrder::from_name("wide")
+        };
+        let off = DecodeOrder::from_name("wide");
+        let mut up_first = gdp_apart();
+        up_first.truncate(up_first.len() - tail("").len());
+        for label in [
+            "read",
+            "shared w1 rows 0..",
+            "",
+            "experts up",
+            "experts statistics",
+            "experts mix and norm",
+            "up product rows 0..",
+            "shared w2 and write rows 0..",
+        ] {
+            up_first.push(match label {
+                "" => fill(),
+                l => work(&format!("layers.8 {l}"), true),
+            });
+        }
+        let (a, b) = (
+            "layers.7 projections rows 0..",
+            "layers.7 projections rows 9264..",
+        );
+        for (list, phases, last) in [
+            (
+                gdp_apart(),
+                10,
+                ["shared w1 rows 0..", "shared w2 rows 0..", "8 up rows 0.."],
+            ),
+            (
+                up_first,
+                9,
+                [
+                    "shared w1 rows 0..",
+                    "up product rows 0..",
+                    "shared w2 and write rows 0..",
+                ],
+            ),
+        ] {
+            let mut s = list.clone();
+            let mut marks = Vec::new();
+            assert_eq!(apply(on, &mut s, &mut marks), (1, 0, 0));
+            assert_eq!((barriers(&s), marks.len()), (phases, phases));
+            assert_eq!(early_blocks(&s), 1);
+            // Two stages of projections with 4096 units each: a quarter in front of the experts.
+            let mut pieces = Vec::new();
+            for (i, s) in s.iter().enumerate() {
+                if let Stage::Piece { work, first } = s {
+                    pieces.push((i, work.label.as_str(), *first, work.max_units));
+                }
+            }
+            let at = pieces[0].0;
+            let want = [
+                (at, a, 0, 2048),
+                (at + 2, a, 2048, 4096),
+                (at + 3, b, 0, 4096),
+            ];
+            assert_eq!(pieces, want);
+            assert_eq!(work_of(&s[at + 1]).unwrap().label, "layers.8 experts up");
+            let others = |s: &[Stage]| -> Vec<String> {
+                let mut l = labels(s);
+                l.retain(|l| !l.contains("projections"));
+                l
+            };
+            assert_eq!(others(&s), others(&list));
+            // The phase of the first and of the last stage with this label.
+            let phase = |l: &str| {
+                let mut at = (0..s.len())
+                    .filter(|i| work_of(&s[*i]).is_some_and(|w| w.label.ends_with(l)))
+                    .map(|i| barriers(&s[..=i]));
+                let first = at.next().unwrap();
+                assert!(at.all(|p| p == first));
+                first
+            };
+            for chain in [
+                &["8 paired read", "gate rows 0..", "router", "experts up"][..],
+                &["8 paired read", "down rows 0..", "experts up"],
+                &["experts up", "experts statistics"],
+                &["experts up", "experts mix and norm", last[1], last[2]],
+                &["projections rows 0..", "state", "output rows 0.."],
+                &["projections rows 9264..", "state"],
+                &["output rows 0..", "layers.8 read", last[0], last[2]],
+            ] {
+                assert!(
+                    chain.windows(2).all(|w| phase(w[0]) < phase(w[1])),
+                    "{chain:?}"
+                );
+            }
+            // Without the switch no kernel is cut.
+            let mut usual = list.clone();
+            assert_eq!(apply(off, &mut usual, &mut Vec::new()), (1, 0, 0));
+            assert_eq!(early_blocks(&usual), 0);
+        }
+        // Joined products and attention blocks keep their order.
+        for (list, done) in [(gdp(), (1, 0, 0)), (attention(), (0, 1, 0))] {
+            let (mut s, mut usual) = (list.clone(), list);
+            assert_eq!(apply(on, &mut s, &mut Vec::new()), done);
+            apply(off, &mut usual, &mut Vec::new());
+            assert_eq!(s, usual);
+        }
     }
 
     #[test]

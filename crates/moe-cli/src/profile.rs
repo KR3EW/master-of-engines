@@ -82,6 +82,8 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("draft_group", &["kept", "together"]),
     ("moe_up", &["first"]),
     ("wave_load", &["ahead"]),
+    ("expert_start", &["early"]),
+    ("host_read", &["lean"]),
     ("mul_add", &["fma"]),
 ];
 
@@ -293,6 +295,30 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             let name = format!("write-cross-{}-{bits:03b}", eight.unwrap_or("std"));
             add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
         }
+    }
+    // The experts beside the projections, which then have kernels of their own: with everything
+    // that shapes those.
+    for (i, more) in [
+        &[][..],
+        &[("eight_rows", "quad4")],
+        &[("eight_rows", "quad8"), ("moe_up", "first")],
+        &[("gdp_waves", "w32")],
+        &[("mul_add", "fma")],
+        &[("mul_add", "fma"), ("eight_rows", "quad4")],
+        &[("mul_add", "fma"), ("eight_rows", "quad8")],
+        &[("mul_add", "fma"), ("gdp_waves", "w32")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = preset.clone();
+        let fast = &mut v["write"]["fast"];
+        fast["expert_start"] = "early".into();
+        for (key, name) in more {
+            fast[*key] = (*name).into();
+        }
+        let name = format!("expert-start-{i}");
+        add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     }
     // The wave tiles that load ahead, with what else shapes them.
     let mut v = preset.clone();
@@ -876,9 +902,6 @@ impl Profile {
             {
                 allowed["fast"][key] = (*name).into();
             }
-        }
-        if fast.get("host_read").is_some_and(|o| o == "lean") {
-            allowed["fast"]["host_read"] = "lean".into();
         }
         // The kernels that hold the activations for two and three rows as well: all of them,
         // on top of those for up to eight.

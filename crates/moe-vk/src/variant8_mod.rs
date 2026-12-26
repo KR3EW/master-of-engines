@@ -30,6 +30,9 @@ pub const GATHER_GROUPS: [u32; 5] = [64, 32, 16, 8, 4];
 pub struct FastChoice {
     /// Independent stages of a two-row pass side by side.
     pub decode_order: crate::decode_order::DecodeOrder,
+    /// Passes of five and more rows start the routed experts beside the input projections of the
+    /// recurrent mixer ([`crate::decode_order::DecodeOrder::early`]).
+    pub expert_early: bool,
     /// Issue the independent shortcut and GDP products together.
     pub gdp_joined: bool,
     /// ... at eight rows too.
@@ -56,8 +59,8 @@ pub struct FastChoice {
     pub no_update: bool,
     /// No barrier between a router and the mixer behind it ([`crate::router_free`]).
     pub router_free: bool,
-    /// After a pass of one to four rows the host reads its results from a cached
-    /// buffer and leaves the kernels' own counters alone.
+    /// After a pass the host reads its results from a cached buffer and leaves the
+    /// kernels' own counters alone.
     pub host_lean: bool,
     /// Attention kernel with the key read once per lane.
     pub attn_kloop: bool,
@@ -117,6 +120,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
                 .map(str::to_string)
                 .to_vec(),
         ),
+        ("expert_start", vec!["std".into(), "early".into()]),
         (
             "gdp_input",
             vec![
@@ -203,6 +207,7 @@ impl FastChoice {
                     c.dattn_tile_wave = n == "wave";
                 }
                 ("head_rows", n) => c.head_keep = n == "keep",
+                ("expert_start", n) => c.expert_early = n == "early",
                 ("draft_order", n) => c.draft_chains = n == "chains",
                 ("moe_up", n) => c.up_first = n == "first",
                 ("eight_rows", n) => {
@@ -274,6 +279,11 @@ impl FastChoice {
                 "gdp_waves requires gdp_input=tile or tile-any".into(),
             ));
         }
+        if c.expert_early && !c.decode_order.wide {
+            return Err(Error::Plan(
+                "expert_start requires decode_order=wide".into(),
+            ));
+        }
         Ok(c)
     }
 
@@ -288,6 +298,7 @@ impl FastChoice {
             (self.head_keep, "head_rows", "keep"),
             (self.draft_chains, "draft_order", "chains"),
             (self.up_first, "moe_up", "first"),
+            (self.expert_early, "expert_start", "early"),
             (self.eight_quad == 4, "eight_rows", "quad4"),
             (self.eight_quad == 8, "eight_rows", "quad8"),
             (self.gdp_waves32, "gdp_waves", "w32"),
