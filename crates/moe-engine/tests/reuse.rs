@@ -1697,6 +1697,7 @@ fn a_prompt_that_stopped_goes_to_disk_and_comes_back() {
                     origin: "test".into(),
                 },
                 min_tokens: 512,
+                rest: std::time::Duration::ZERO,
             });
         });
         let answer = begin(&s, &long, |_| {});
@@ -1787,6 +1788,9 @@ struct Limits {
     origin: &'static str,
     /// Milliseconds without an answer after which the disk hangs.
     silence: u64,
+    /// Milliseconds a conversation rests before it is written.
+    rest: u64,
+    users: usize,
 }
 
 impl Default for Limits {
@@ -1797,14 +1801,16 @@ impl Default for Limits {
             per_day: 1 << 40,
             origin: "test",
             silence: 30_000,
+            rest: 0,
+            users: 1,
         }
     }
 }
 
-/// One user, memory for `room` tokens of all conversations, and a disk.
+/// Users, memory for `room` tokens of all conversations, and a disk.
 fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
     let counters = Arc::new(Counters::default());
-    let mut backend = Rounding::new(counters.clone(), 32, CAPACITY);
+    let mut backend = Rounding::new(counters.clone(), 32, CAPACITY * limits.users);
     backend.room = room;
     let disk = dir.map(|dir| moe_engine::DiskOptions {
         shelf: moe_engine::shelf::ShelfConfig {
@@ -1816,13 +1822,16 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
             origin: limits.origin.into(),
         },
         min_tokens: 512,
+        rest: std::time::Duration::from_millis(limits.rest),
     });
     let engine = Engine::start(
         backend,
         EngineConfig {
             draft: Policy::Off,
             context_length: 49_152,
-            max_active: 1,
+            max_active: limits.users,
+            serial_prompts: limits.users > 1,
+            read_in_turns: true,
             max_held: moe_engine::HOLD_ALL,
             exact_reuse: Some(exact()),
             disk,
@@ -1998,4 +2007,233 @@ fn a_disk_that_hangs_is_not_waited_for() {
             .open(pipe);
         drop(open);
     }
+}
+
+/// Files that nobody writes to or reads from: whoever opens one waits.
+#[cfg(unix)]
+struct Pipes(Vec<std::path::PathBuf>);
+
+#[cfg(unix)]
+impl Pipes {
+    fn instead_of(files: Vec<std::path::PathBuf>) -> Self {
+        for file in &files {
+            // In one step: the engine may be writing the same file.
+            let pipe = file.with_extension("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            std::fs::rename(&pipe, file).unwrap();
+        }
+        Pipes(files)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Pipes {
+    /// The disk is back: whoever waits goes on.
+    fn drop(&mut self) {
+        for pipe in &self.0 {
+            let mut both = std::fs::OpenOptions::new();
+            drop(both.read(true).write(true).open(pipe));
+            let _ = std::fs::remove_file(pipe);
+        }
+    }
+}
+
+fn until(s: &Setup, what: &str, done: impl Fn(&moe_engine::EngineStats) -> bool) {
+    let begun = std::time::Instant::now();
+    while !done(&s.engine.stats()) {
+        assert!(
+            begun.elapsed().as_secs() < 30,
+            "{what}: {:?}",
+            s.engine.stats()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Four users with eight chats and memory for three; in the middle the disk stops answering,
+/// whether it is asked to read or to write. Nobody waits for ever, and nobody gets a wrong token.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_hangs_holds_up_none_of_several_users() {
+    for (name, reads, writes) in [
+        ("reads", true, false),
+        ("writes", false, true),
+        ("both", true, true),
+    ] {
+        let dir = Shelved::new(&format!("hangs-{name}"));
+        let limits = Limits {
+            silence: 300,
+            users: 4,
+            ..Limits::default()
+        };
+        let s = setup_disk(10_000, Some(&dir), &limits);
+        let mut pipes = Vec::new();
+        let mut chats: Vec<Vec<u32>> = (0..8).map(|c| chat(&text(700 + c, 2500), c, 40)).collect();
+        for n in 0..4 {
+            if n == 2 {
+                let mut files = if reads { dir.records("p-") } else { Vec::new() };
+                files.extend(writes.then(|| dir.0.join("written-today")));
+                assert!(!files.is_empty(), "{name}");
+                pipes.push(Pipes::instead_of(files));
+            }
+            let begun = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for (c, prompt) in chats.iter_mut().enumerate() {
+                    let s = &s;
+                    scope.spawn(move || {
+                        let (answer, ..) = s.ask(prompt);
+                        assert_eq!(answer, cold(prompt), "{name}, chat {c}, turn {n}");
+                        *prompt = turn(prompt, &answer, 10 * n + c as u64, 300);
+                    });
+                }
+            });
+            assert!(begun.elapsed().as_secs() < 40, "{name}, turn {n}");
+        }
+        let stats = s.engine.stats();
+        println!(
+            "{name}: {} given up, {} errors, {} read again",
+            stats.disk_fetch_slow, stats.disk_errors, stats.read_again
+        );
+        assert_eq!(
+            (stats.failed, stats.active, stats.queued),
+            (0, 0, 0),
+            "{name}"
+        );
+        assert!(stats.disk_fetch_slow + stats.disk_errors > 0, "{name}");
+        drop(pipes);
+    }
+}
+
+/// The disk hangs on the last file of one conversation, and then the memory of another one is
+/// needed that is not written either.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_hangs_on_another_conversation_is_not_waited_for() {
+    let dir = Shelved::new("hangs-another");
+    let limits = Limits {
+        silence: 300,
+        ..Limits::default()
+    };
+    let s = setup_disk(10_500, Some(&dir), &limits);
+    let large = text(720, 6000);
+    let (answer, ..) = s.ask(&large);
+    until(&s, "it is written", |e| e.disk_saved == 1);
+    let pipes = Pipes::instead_of(vec![dir.0.join("written-today")]);
+    // No whole page more: all that is new is the state, and there it hangs.
+    let next = turn(&large, &answer, 1, 10);
+    assert_eq!(s.ask(&next).0, cold(&next));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for (seed, len) in [(721, 1500), (722, 700), (723, 2500)] {
+        let prompt = text(seed, len);
+        assert_eq!(s.ask(&prompt).0, cold(&prompt), "{seed}");
+    }
+    let stats = s.engine.stats();
+    assert!(
+        stats.room_evictions > 0 && stats.disk_errors > 0,
+        "{stats:?}"
+    );
+    assert_eq!((stats.failed, stats.disk_saved), (0, 1));
+    drop(pipes);
+}
+
+/// Three requests wait for the disk when it hangs: they are served in the order they came.
+#[cfg(unix)]
+#[test]
+fn those_that_waited_for_the_disk_keep_their_order() {
+    let dir = Shelved::new("order");
+    let limits = Limits {
+        silence: 300,
+        ..Limits::default()
+    };
+    let s = setup_disk(3500, Some(&dir), &limits);
+    let chats: Vec<Vec<u32>> = (0..4).map(|c| text(740 + c, 3000)).collect();
+    let next: Vec<Vec<u32>> = (chats.iter().enumerate())
+        .map(|(c, chat)| turn(chat, &s.ask(chat).0, c as u64, 300))
+        .collect();
+    until(&s, "they are written", |e| {
+        e.disk_saved >= 3 && e.room_evictions >= 3
+    });
+    let pipes = Pipes::instead_of(dir.records("p-"));
+    let order = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for (c, prompt) in next.iter().enumerate().take(3) {
+            let answer = begin(&s, prompt, |_| {});
+            let order = &order;
+            scope.spawn(move || {
+                let (got, _) = answer.collect().unwrap();
+                order.lock().unwrap().push(c);
+                assert_eq!(got, cold(prompt)[..got.len()], "{c}");
+            });
+        }
+    });
+    assert_eq!(order.into_inner().unwrap(), [0, 1, 2]);
+    assert!(s.engine.stats().disk_fetch_slow > 0);
+    drop(pipes);
+}
+
+/// Room on disk for one of two conversations: what had to go there is not taken for saved when
+/// its memory is needed, and the two do not push each other out while nothing happens.
+#[test]
+fn what_the_disk_dropped_is_written_again_only_when_it_has_to_go() {
+    let dir = Shelved::new("dropped");
+    let limits = Limits {
+        bytes: 40_000,
+        ..Limits::default()
+    };
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    let (one, two) = (text(760, 3000), text(761, 3000));
+    let (answer, ..) = s.ask(&one);
+    until(&s, "the first is written", |e| e.disk_saved == 1);
+    s.ask(&two);
+    until(&s, "the second is written", |e| e.disk_saved == 2);
+    let written = s.engine.stats().disk_bytes_written;
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(
+        s.engine.stats().disk_bytes_written,
+        written,
+        "nothing happens"
+    );
+    s.counters.short.store(1, Relaxed);
+    until(&s, "the first goes", |e| e.room_evictions == 1);
+    s.counters.short.store(0, Relaxed);
+    assert_eq!(s.engine.stats().disk_saved, 3, "written once more before");
+    let next = turn(&one, &answer, 1, 20);
+    let (got, cached, _) = s.ask(&next);
+    assert_eq!(got, cold(&next));
+    assert!(cached >= 2900, "{cached}");
+}
+
+/// A conversation rests before it is written, unless its memory is needed.
+#[test]
+fn a_conversation_is_written_after_a_rest_or_when_it_has_to_go() {
+    let (one, two) = (text(770, 3000), text(771, 3000));
+    let dir = Shelved::new("rests");
+    let limits = Limits {
+        rest: 1500,
+        ..Limits::default()
+    };
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    s.ask(&one);
+    let ended = std::time::Instant::now();
+    until(&s, "it is written", |e| e.disk_saved == 1);
+    let rested = ended.elapsed().as_millis();
+    assert!((1400..10_000).contains(&rested), "{rested} ms");
+    drop(s);
+    let dir = Shelved::new("goes");
+    let limits = Limits {
+        rest: 3_600_000,
+        ..Limits::default()
+    };
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    let (answer, ..) = s.ask(&one);
+    s.ask(&two);
+    s.counters.short.store(1, Relaxed);
+    until(&s, "the first goes", |e| e.room_evictions == 1);
+    s.counters.short.store(0, Relaxed);
+    assert_eq!(s.engine.stats().disk_saved, 1);
+    let next = turn(&one, &answer, 1, 20);
+    let (got, cached, _) = s.ask(&next);
+    assert_eq!(got, cold(&next));
+    assert!(cached >= 2900, "{cached}");
 }

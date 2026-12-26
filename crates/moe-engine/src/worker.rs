@@ -84,6 +84,8 @@ pub(crate) struct ConvRec<C> {
     pub(crate) busy: bool,
     /// Logical time of the last use.
     pub(crate) last_used: u64,
+    /// When its last request ended.
+    pub(crate) ended: Instant,
     /// The cache key of the request that used it last (`prompt_cache_key` or `user`).
     pub(crate) key: Option<u64>,
     /// Checkpoints a running prefill handed out beyond the committed length (a backend that
@@ -113,6 +115,7 @@ impl<C> ConvRec<C> {
             pinned: Vec::new(),
             asked: 0,
             begun: false,
+            ended: Instant::now(),
         }
     }
 }
@@ -1164,6 +1167,7 @@ fn note_saved<B: Backend>(
     if good {
         counters.saved += 1;
         on_disk.saved.insert(conv, len);
+        on_disk.gone.remove(&conv);
     } else {
         counters.save_errors += 1;
         on_disk.refused.insert(conv, len);
@@ -1175,21 +1179,26 @@ fn note_saved<B: Backend>(
     let convs = &core.convs;
     on_disk.saved.retain(|id, _| convs.contains_key(id));
     on_disk.refused.retain(|id, _| convs.contains_key(id));
+    on_disk.gone.retain(|id, _| convs.contains_key(id));
 }
 
 /// The request whose conversation was looked for on disk is placed next.
 fn release_fetched(
     disk: &mut Disk<Waiting>,
     waiting: &mut VecDeque<Waiting>,
-    looked_up: &mut bool,
+    looked_up: &mut Vec<Instant>,
     blocked: &mut Option<usize>,
 ) {
     if let Some(f) = disk.fetching.take() {
         let waited = f.since.elapsed().as_secs_f64();
         disk.counters.fetch_seconds += waited;
         disk.counters.fetch_longest_s = disk.counters.fetch_longest_s.max(waited);
-        waiting.push_front(f.request);
-        *looked_up = true;
+        // Back to its place: by the time it came, those somebody waits for first.
+        let order = |w: &Waiting| (!w.0.urgent, w.2);
+        let place = (waiting.iter()).position(|w| order(w) > order(&f.request));
+        looked_up.retain(|t| waiting.iter().any(|w| w.2 == *t));
+        looked_up.push(f.request.2);
+        waiting.insert(place.unwrap_or(waiting.len()), f.request);
         *blocked = None;
     }
 }
@@ -1229,7 +1238,7 @@ struct Worker<B: Backend> {
     /// Conversations on disk ([`EngineConfig::disk`]).
     disk: Option<Disk<Waiting>>,
     /// The first waiting request has been looked for there.
-    looked_up: bool,
+    looked_up: Vec<Instant>,
     /// The first waiting request found no room beside this many running ones; it is looked at
     /// again when one of them has ended.
     blocked: Option<usize>,
@@ -1772,6 +1781,7 @@ impl<B: Backend> Worker<B> {
             min_tokens: config.disk.as_ref().map_or(0, |o| o.min_tokens.max(1)),
             saved: HashMap::new(),
             refused: HashMap::new(),
+            gone: HashMap::new(),
             urgent: None,
         });
         let lot = Lot {
@@ -1875,7 +1885,7 @@ impl<B: Backend> Worker<B> {
             shared_pass: Instant::now(),
             blocked: None,
             disk,
-            looked_up: false,
+            looked_up: Vec::new(),
             short: false,
             jobs: Vec::new(),
             next_conv: 1,
@@ -1895,13 +1905,14 @@ impl<B: Backend> Worker<B> {
         self.jobs.is_empty() && self.waiting.is_empty() && self.background.is_empty()
     }
 
-    fn enqueue(&mut self, request: Request, sink: Box<dyn Sink>, at: Instant) {
+    fn enqueue(&mut self, mut request: Request, sink: Box<dyn Sink>, at: Instant) {
+        request.urgent &= self.config.priority != Priority::Off;
         if self.config.background && request.background {
             self.background.push_back((request, sink, at));
         } else if self.is_urgent(&request) {
             // Before those that nobody marked, but not before one that has waited long, nor
             // before the first one if it was looked at already.
-            let begun = usize::from(self.looked_up || self.blocked.is_some());
+            let begun = usize::from(self.first_looked_up() || self.blocked.is_some());
             let stays = |w: &Waiting| self.is_urgent(&w.0) || w.2.elapsed() > OVERTAKEN_FOR;
             let after = self.waiting.iter().rposition(stays).map_or(0, |i| i + 1);
             let place = after.max(begun).min(self.waiting.len());
@@ -1909,6 +1920,12 @@ impl<B: Backend> Worker<B> {
         } else {
             self.waiting.push_back((request, sink, at));
         }
+    }
+
+    /// Whether the first one that waits was looked for on disk: what came is not to go again
+    /// before it is used.
+    fn first_looked_up(&self) -> bool {
+        (self.waiting.front()).is_some_and(|w| self.looked_up.contains(&w.2))
     }
 
     /// Whether the request asks to go first and that counts here.
@@ -2151,6 +2168,7 @@ impl<B: Backend> Worker<B> {
             if let Some(rec) = core.convs.get_mut(&job.conv) {
                 rec.busy = false;
                 rec.last_used = self.clock;
+                rec.ended = Instant::now();
                 rec.begun = job.writing_since.is_none() && !job.background;
             }
         } else {
@@ -2263,13 +2281,11 @@ impl<B: Backend> Worker<B> {
         let Some(next) = next else {
             return;
         };
-        let looked_up = self.looked_up && next == 0;
         let first = self.waiting.remove(next);
         self.set_back(index);
         if let Some(first) = first {
             self.waiting.push_front(first);
         }
-        self.looked_up = looked_up;
         self.chunk_ended = None;
         self.core.borrow_mut().counters.read_pauses += 1;
     }
@@ -2277,10 +2293,12 @@ impl<B: Backend> Worker<B> {
     /// Sends those that wait behind a prompt being read to the disk, if their conversations may
     /// be there: they come back to the front of the queue.
     fn look_on_disk(&mut self) {
-        let mut at = usize::from(self.looked_up);
+        let mut at = 0;
         while at < self.waiting.len() {
             let waiting = &self.waiting[at];
-            let fetch = self.begun_for(waiting).is_none() && self.may_be_on_disk(&waiting.0.prompt);
+            let fetch = !self.looked_up.contains(&waiting.2)
+                && self.begun_for(waiting).is_none()
+                && self.may_be_on_disk(&waiting.0.prompt);
             match (fetch, &mut self.disk) {
                 (true, Some(disk)) => disk.queue.extend(self.waiting.remove(at)),
                 _ => at += 1,
@@ -2303,7 +2321,7 @@ impl<B: Backend> Worker<B> {
 
     /// Of those that wait, one that is read much sooner than the first goes before it.
     fn choose_next(&mut self) {
-        if !self.reads_in_turns() || self.waiting.len() < 2 || self.looked_up {
+        if !self.reads_in_turns() || self.waiting.len() < 2 || self.first_looked_up() {
             return;
         }
         let first = &self.waiting[0];
@@ -2555,6 +2573,7 @@ impl<B: Backend> Worker<B> {
                     pinned: Vec::new(),
                     asked: 0,
                     begun: false,
+                    ended: Instant::now(),
                 };
                 save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
                 core.convs.insert(id, copy);
@@ -2606,6 +2625,7 @@ impl<B: Backend> Worker<B> {
                 pinned: Vec::new(),
                 asked: 0,
                 begun: false,
+                ended: Instant::now(),
             },
         );
         Ok((id, 0))
@@ -2703,9 +2723,10 @@ impl<B: Backend> Worker<B> {
         self.disk.as_ref().is_some_and(Disk::busy) || self.next_to_save().is_some()
     }
 
-    /// The finished conversation to write next: the one whose memory is needed, else, while
-    /// nothing is asked of the engine, the one used longest ago. With requests all the time and
-    /// memory about to run short the one that would go next: then nobody waits for it.
+    /// The finished conversation to write next: the one whose memory is needed; else, when memory
+    /// is about to run short, the one that would go next, so that nobody waits for it; else, while
+    /// nothing is asked of the engine, the one used longest ago that has rested for a while
+    /// ([`crate::DiskOptions::rest`]).
     fn next_to_save(&self) -> Option<(u64, usize)> {
         let core = self.core.borrow();
         let on_disk = core.on_disk.as_ref()?;
@@ -2714,23 +2735,26 @@ impl<B: Backend> Worker<B> {
             let rec = core.convs.get(&id).filter(|rec| !rec.busy)?;
             return Some((id, end(rec)));
         }
-        let quiet = self.jobs.is_empty()
-            && self.waiting.is_empty()
-            && self.to_settle.is_none()
-            && self.settling.is_none();
-        if !quiet {
-            let longest = core.convs.values().map(|rec| rec.tokens.len()).max()?;
-            if self.settling.is_some() || core.backend.tokens_left() > longest as u64 {
-                return None;
-            }
-            let id = least_idle(&core, self.clock, true)?;
-            let rec = &core.convs[&id];
-            let goes = on_disk.wants(id, end(rec)) && !crate::pictures::any(&rec.tokens);
-            return goes.then(|| (id, end(rec)));
+        if self.settling.is_some() {
+            return None;
         }
+        let longest = core.convs.values().map(|rec| rec.tokens.len()).max()?;
+        if core.backend.tokens_left() <= longest as u64
+            && let Some(id) = least_idle(&core, self.clock, true)
+            && let Some(rec) = core.convs.get(&id)
+            && on_disk.wants(id, end(rec))
+            && !crate::pictures::any(&rec.tokens)
+        {
+            return Some((id, end(rec)));
+        }
+        if !self.jobs.is_empty() || !self.waiting.is_empty() || self.to_settle.is_some() {
+            return None;
+        }
+        let rest = self.config.disk.as_ref().map_or(Duration::ZERO, |d| d.rest);
         core.convs
             .iter()
-            .filter(|(id, rec)| !rec.busy && on_disk.wants(**id, end(rec)))
+            .filter(|(id, rec)| !rec.busy && on_disk.wants_early(**id, end(rec)))
+            .filter(|(_, rec)| rec.ended.elapsed() >= rest)
             .filter(|(_, rec)| !crate::pictures::any(&rec.tokens))
             .min_by_key(|(id, rec)| (rec.last_used, **id))
             .map(|(&id, rec)| (id, end(rec)))
@@ -2837,6 +2861,15 @@ impl<B: Backend> Worker<B> {
         }
         let urgent = core.on_disk.as_ref().and_then(|d| d.urgent);
         if let Some(s) = &disk.saving
+            && s.state_sent
+            && urgent.is_some_and(|u| u != s.conv)
+            && quiet > config.disk_silence
+        {
+            // The disk hangs on the last file of another one. Left alone, that would never end;
+            // the one that is needed goes without next ([`Worker::save_step`]).
+            disk.leave();
+        }
+        if let Some(s) = &disk.saving
             && urgent == Some(s.conv)
             && patience.ends(
                 s.pages as usize * page,
@@ -2897,7 +2930,7 @@ impl<B: Backend> Worker<B> {
                     f.conv = Some(conv);
                     f.begun = true;
                     f.asked = Some(Instant::now());
-                    disk.fetch();
+                    disk.fetch(conv);
                     return;
                 }
                 Ok(false) => {}
@@ -2932,6 +2965,8 @@ impl<B: Backend> Worker<B> {
                 return false;
             };
             disk.send(Order::Plan {
+                conv,
+                alive: core.convs.keys().copied().collect(),
                 tokens: rec.tokens[..len].to_vec(),
             });
             disk.saving = Some(Saving::new(conv, len));
@@ -2998,6 +3033,16 @@ impl<B: Backend> Worker<B> {
     fn disk_answer(&mut self, disk: &mut Disk<Waiting>, answer: Answer) {
         if let Answer::Wrote { written, .. } | Answer::Kept { written, .. } = &answer {
             disk.counters.bytes_written += written;
+        }
+        if let Answer::Gone(convs) = &answer {
+            if let Some(on_disk) = &mut self.core.borrow_mut().on_disk {
+                for conv in convs {
+                    if let Some(len) = on_disk.saved.remove(conv) {
+                        on_disk.gone.insert(*conv, len);
+                    }
+                }
+            }
+            return;
         }
         if disk.stale > 0
             && matches!(
@@ -3135,6 +3180,7 @@ impl<B: Backend> Worker<B> {
                 }
                 release_fetched(disk, waiting, looked_up, blocked);
             }
+            Answer::Gone(_) => {}
             Answer::Failed => {
                 disk.counters.fetch_errors += 1;
                 if let Some(conv) = disk.fetching.as_ref().and_then(|f| f.conv) {
@@ -3171,7 +3217,8 @@ impl<B: Backend> Worker<B> {
             // What ended since the last pass and is still to be moved out holds places the new
             // conversation may need.
             self.park_rest();
-            if !std::mem::take(&mut self.looked_up)
+            let looked_up = self.looked_up.iter().position(|t| *t == waiting.2);
+            if looked_up.map(|i| self.looked_up.swap_remove(i)).is_none()
                 && self.begun_for(&waiting).is_none()
                 && self.may_be_on_disk(&waiting.0.prompt)
             {
@@ -3410,6 +3457,7 @@ impl<B: Backend> Worker<B> {
                 if let Some(rec) = core.convs.get_mut(&job.conv) {
                     rec.busy = false;
                     rec.last_used = self.clock;
+                    rec.ended = Instant::now();
                     if job.background {
                         // Nobody goes on with it; the chat before it is the one to read again.
                         rec.last_used = 0;

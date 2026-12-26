@@ -99,11 +99,19 @@ pub struct DiskOptions {
     pub shelf: ShelfConfig,
     /// Conversations with fewer tokens are read again instead.
     pub min_tokens: usize,
+    /// How long nobody has gone on with a conversation before it is written, unless its memory is
+    /// about to be needed. Whoever goes on sooner leaves a state behind that is worth nothing.
+    pub rest: Duration,
 }
 
 pub(crate) enum Order {
     /// What of a conversation is missing on disk? Holds the state until `State` or `Leave`.
-    Plan { tokens: Vec<u32> },
+    /// `alive`: the conversations in memory; only of these [`Answer::Gone`] tells.
+    Plan {
+        conv: u64,
+        tokens: Vec<u32>,
+        alive: Vec<u64>,
+    },
     /// A page of the conversation planned last.
     Page { index: usize, words: Vec<u32> },
     /// Its state; ends the plan.
@@ -116,8 +124,8 @@ pub(crate) enum Order {
         limit: usize,
         above: usize,
     },
-    /// Sends what `Find` found.
-    Fetch,
+    /// Sends what `Find` found; it becomes this conversation.
+    Fetch { conv: u64 },
     /// Does not want it.
     Forget,
 }
@@ -137,6 +145,10 @@ pub(crate) enum Answer {
     State(Vec<u32>, Traffic),
     /// A record is damaged or gone.
     Failed,
+    /// The states of these conversations are not on disk any more: others needed the space, or a
+    /// longer conversation with the same beginning replaced them. Comes before the answer to the
+    /// order that did it.
+    Gone(Vec<u64>),
 }
 
 /// A finished conversation on its way to the disk.
@@ -253,6 +265,9 @@ pub(crate) struct OnDisk {
     pub(crate) saved: HashMap<u64, usize>,
     /// Lengths that could not be written; not tried again.
     pub(crate) refused: HashMap<u64, usize>,
+    /// Lengths that were on disk and had to go. They are written again only when their memory is
+    /// needed: ahead of time two conversations could push each other out for ever.
+    pub(crate) gone: HashMap<u64, usize>,
     /// The conversation whose memory is waited for.
     pub(crate) urgent: Option<u64>,
 }
@@ -263,6 +278,11 @@ impl OnDisk {
         len >= self.min_tokens
             && self.saved.get(&conv) != Some(&len)
             && self.refused.get(&conv) != Some(&len)
+    }
+
+    /// Whether to write it although nobody needs its memory yet.
+    pub(crate) fn wants_early(&self, conv: u64, len: usize) -> bool {
+        self.wants(conv, len) && self.gone.get(&conv) != Some(&len)
     }
 }
 
@@ -319,9 +339,9 @@ impl<R> Disk<R> {
     }
 
     /// Asks for the pages of what was found.
-    pub(crate) fn fetch(&mut self) {
+    pub(crate) fn fetch(&mut self, conv: u64) {
         self.gate.stop(false);
-        self.send(Order::Fetch);
+        self.send(Order::Fetch { conv });
     }
 
     /// Gives up what is being read; its last answer is still to come.
@@ -412,6 +432,9 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
     let mut writing: Option<(Point, Vec<u32>)> = None;
     let mut found: Option<Point> = None;
     let mut waiting: VecDeque<Order> = VecDeque::new();
+    // What the engine believes to be there: conversation and state.
+    let mut known: HashMap<u64, Point> = HashMap::new();
+    let mut planned = 0;
     loop {
         let order = match waiting.pop_front() {
             Some(order) => order,
@@ -421,13 +444,22 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
             },
         };
         let answer = match order {
-            Order::Plan { tokens } => {
+            Order::Plan {
+                conv,
+                tokens,
+                alive,
+            } => {
+                known.retain(|id, _| alive.contains(id));
+                planned = conv;
                 let point = shelf.point(&tokens);
                 let there = shelf.has_point(&point.name);
                 let missing = (0..point.pages.len())
                     .filter(|&i| !shelf.has_page(&point.pages[i]))
                     .collect();
                 shelf.hold(&point);
+                if there {
+                    known.insert(conv, point.clone());
+                }
                 writing = Some((point, tokens));
                 Answer::Plan { missing, there }
             }
@@ -458,6 +490,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                         shelf.release(&point.name);
                         if result.is_ok() {
                             shelf.drop_superseded(&point, &tokens);
+                            known.insert(planned, point);
                         }
                         result
                     }
@@ -494,7 +527,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                 }
                 continue;
             }
-            Order::Fetch => {
+            Order::Fetch { conv } => {
                 let Some(point) = found.take() else {
                     continue;
                 };
@@ -526,6 +559,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                 shelf.release(&point.name);
                 match state {
                     Ok(words) => {
+                        known.insert(conv, point);
                         let now = shelf.traffic();
                         let work = Traffic {
                             written: 0,
@@ -539,6 +573,19 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                 }
             }
         };
+        if matches!(answer, Answer::Wrote { .. } | Answer::Kept { .. }) {
+            let there = |point: &Point| shelf.has_point(&point.name);
+            let gone: Vec<u64> = (known.iter())
+                .filter(|(_, point)| !there(point))
+                .map(|(id, _)| *id)
+                .collect();
+            if !gone.is_empty() {
+                known.retain(|id, _| !gone.contains(id));
+                if answers.send(Answer::Gone(gone)).is_err() {
+                    return;
+                }
+            }
+        }
         if answers.send(answer).is_err() {
             return;
         }
@@ -546,7 +593,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
         waiting.extend(orders.try_iter());
         if let Some(i) = waiting
             .iter()
-            .position(|o| matches!(o, Order::Find { .. } | Order::Fetch))
+            .position(|o| matches!(o, Order::Find { .. } | Order::Fetch { .. }))
             && let Some(first) = waiting.remove(i)
         {
             waiting.push_front(first);

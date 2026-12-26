@@ -15,11 +15,13 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
 - **With `--grow-context` memory goes back to other programs sooner.** The free memory is looked at four times a second. What
   is on disk already goes first and at once, then idle conversations are written to disk, and answers give way only when a
   quarter of `--keep-free` is left. Memory also goes back while a long prompt is read.
-- **With `--disk-dir` the conversation that would go next is written while others are served,** so that nobody waits for it.
+- **With `--disk-dir` a conversation is written after two minutes of rest** and no longer after every turn, which saves many
+  states nobody needs. The one that would go next is written at once, also while others are served, so that nobody waits for it.
+  After a crash the last turns of a conversation may have to be read again.
 - **A directory of `--disk-dir` fills more slowly.** Earlier states of a conversation go when a longer one replaces them; until
   now every turn left about 32 MB. With `--disk-keep restarts` the start reads a small file per conversation instead of its
   whole state. Conversations in `fp8` and `f16` come back with as many bytes on their way as those in `f32`.
-- **A disk that hangs, or is slower than reading the prompt again, is not waited for.**
+- **A disk that hangs, or is slower than reading the prompt again, is not waited for,** also with several users.
 - **The start log says what the limits of `--disk-dir` are enough for,** and what to set if that is tight (event `disk_room`).
   With `--grow-context` and without a disk it warns if few long conversations stay in memory. The defaults stay.
 - **`/v1/moe/stats` says whether memory and disk are enough:** `cache.read_again_tokens` counts what was read again because its

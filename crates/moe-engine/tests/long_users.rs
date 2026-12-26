@@ -113,6 +113,7 @@ fn start(vk: VkBackend, users: usize, shelf: Option<(&Shelf, Keep)>) -> Engine {
                     origin: "test".into(),
                 },
                 min_tokens: 512,
+                rest: Duration::ZERO,
             }),
             exact_reuse: Some(ExactReuse {
                 step: 4,

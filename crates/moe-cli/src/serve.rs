@@ -67,9 +67,14 @@ impl DiskArgs {
         Ok(Some(moe_engine::DiskOptions {
             shelf,
             min_tokens: self.disk_min_tokens as usize,
+            rest: DISK_REST,
         }))
     }
 }
+
+/// How long a conversation rests before it is written although its memory is not needed. Agents go
+/// on within seconds, and every state written before that is 32 MB for nothing.
+const DISK_REST: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// What a person with several agents was counted to need (a client's log of three and a half busy
 /// days, numbers only): conversations in use within an hour, and how often a day the length of one

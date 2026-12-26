@@ -283,7 +283,7 @@ moe serve --model "$MODEL" --device-profile radeon-8060s \
 - **What to expect:** two conversations of 500,000 tokens stay in memory with `f32`, the others are on disk. Changing to one
   of them takes about 40 seconds from a disk with 0.3 GB/s, reading it again would take about eight minutes.
 - **`--disk-keep restarts`** is for agents: after a restart or a crash every conversation goes on from the last state that was
-  written. With `run`, the default, all of them are read again from their text. The price is that the key lies beside the
+  written, which may lack its last turns: only what has rested for two minutes is on disk, or had to go. With `run`, the default, all of them are read again from their text. The price is that the key lies beside the
   files, readable by you only, so keep the directory out of backups that others can read. After an update of the server or
   the graphics driver they are read again in either case.
 - **`--users` is how many write at the same time,** not how many conversations there are. Everybody who writes gets the same
@@ -298,6 +298,7 @@ What to look at:
 | log, `"what":"reserve opened"` | part of `--keep-free` is in use for a while | seldom, never with `--disk-dir` |
 | stats, `held_conversations`, `cache.room_evictions` | conversations in memory, and how many had to go | |
 | stats, `cache.disk_saved`, `cache.disk_fetched` | written to disk, and back from there | both grow |
+| stats, `cache.read_again_tokens` | read again because neither memory nor disk had the conversation | near 0 |
 | stats, `cache.disk_errors` | the disk or one of its limits refused | 0 |
 | stats, `cache.room_pauses`, `cache.room_restarts` | answers that waited for memory or were computed once more | small; else fewer `--users` |
 | stats, `cache.room_stops` | answers that ended early because even alone they had no room | 0 |
@@ -306,9 +307,9 @@ What to look at:
 
 A conversation of 500,000 tokens takes about 11.5 GB of memory with Mistral 5 Nano and many
 minutes to read again. With `--grow-context --disk-dir DIR` finished conversations are written
-to `DIR` while the server has nothing else to do, and while others are served if memory is about to run
-short. When their memory is needed they go, and the
-next request that continues one gets it back from disk, with the same bits. Only that request
+to `DIR` when nobody has gone on with them for two minutes and the server has nothing else to do, or at
+once if memory is about to run short, also while others are served. When their memory is needed they go,
+and the next request that continues one gets it back from disk, with the same bits. Only that request
 waits; the others go on. Whatever goes wrong with the disk costs reading the prompt again, never
 a wrong token.
 
@@ -349,13 +350,14 @@ over three and a half busy days. Nothing of it has been measured on a device.
 - **It pays as soon as you go back and forth between more long conversations than fit into memory.** The start log says
   how many fit (`conversation_room`), and warns if they are fewer than ten and `--disk-dir` is not given. Without a disk every change to one that does not fit reads it again from its text.
   With one conversation at a time, or with short ones, you do not need it.
-- **What is written is only what is new:** every page once, and a state of about 32 MB per finished turn.
+- **What is written is only what is new:** every page once, and a state of about 32 MB whenever a conversation has rested
+  for two minutes or has to go.
 
 | Format | One conversation of 500,000 tokens | Written on such a busy day | Back from several hard disks (0.65 GB/s) | From an SSD (1.7 GB/s) |
 |---|---:|---:|---:|---:|
-| `f32` | 11.5 GB | 860 to 920 GB | 18 s | 7 s |
-| `f16` | 5.8 GB | 370 to 510 GB | 9 s | 3 s |
-| `fp8` | 3.0 GB | 150 to 310 GB | 5 s | 2 s |
+| `f32` | 11.5 GB | 860 GB | 18 s | 7 s |
+| `f16` | 5.8 GB | 370 GB | 9 s | 3 s |
+| `fp8` | 3.0 GB | 150 GB | 5 s | 2 s |
 
 - **A hard disk is enough.** A single one gives about 0.2 GB/s and takes three times as long as the table says, still
   far less than reading again. While one conversation comes back others are computed, so with several of them the faster
