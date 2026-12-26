@@ -48,6 +48,51 @@ pub enum MemoryPreference {
     Host,
 }
 
+/// The order in which commands between two barriers are recorded, for checks.
+///
+/// Nothing orders these commands, so a program that is right gives the same bits either way. A
+/// driver that runs one after the other (a software device) hides a missing barrier in the usual
+/// order; in the other one a command that needs an earlier one of its group runs before it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Turned {
+    /// As planned.
+    #[default]
+    Off,
+    /// Every group between two barriers from its last command to its first.
+    Groups,
+    /// The same, with this barrier of every sequence left out (counted from zero): what a program
+    /// without it could do. The numbers have to differ if it is needed.
+    Without(usize),
+}
+
+/// The commands in the order of [`Turned`]. Time stamps stay where they are.
+fn turn(submissions: &[Vec<Cmd>], how: Turned) -> Vec<Vec<Cmd>> {
+    let mut barriers = 0;
+    let mut one = |cmds: &Vec<Cmd>| {
+        let (mut out, mut group) = (Vec::with_capacity(cmds.len()), Vec::new());
+        for c in cmds {
+            match c {
+                Cmd::Barrier => {
+                    barriers += 1;
+                    if how == Turned::Without(barriers - 1) {
+                        continue;
+                    }
+                }
+                Cmd::ResetTimestamps { .. } | Cmd::Timestamp { .. } => {}
+                _ => {
+                    group.push(c.clone());
+                    continue;
+                }
+            }
+            out.extend(group.drain(..).rev());
+            out.push(c.clone());
+        }
+        out.extend(group.drain(..).rev());
+        out
+    };
+    submissions.iter().map(&mut one).collect()
+}
+
 /// Options for [`Gpu::new`].
 #[derive(Debug, Clone)]
 pub struct DeviceConfig {
@@ -87,6 +132,8 @@ pub struct DeviceConfig {
     /// that overlap dispatches, unlike Metal under MoltenVK). Slower; for
     /// checks.
     pub all_barriers: bool,
+    /// For checks: runs what no barrier orders in the reverse order. See [`Turned`].
+    pub turned: Turned,
     /// Every submission ends with a guard word the host checks after the
     /// fence (see [`SUBMISSION_GUARD_ENV`]): a submission the driver reports
     /// as complete although it did not run to its end becomes an error
@@ -134,6 +181,7 @@ impl Default for DeviceConfig {
             fence_timeout_s: 20.0,
             min_buffer_bytes: MIN_BUFFER_BYTES,
             all_barriers: false,
+            turned: Turned::Off,
             submission_guard: std::env::var(SUBMISSION_GUARD_ENV).map_or(true, |v| v.trim() != "0"),
             cooperative: false,
             half_buffers: false,
@@ -1435,6 +1483,7 @@ pub struct Gpu {
     /// Digest of the module each pipeline was made from.
     pipe_modules: Vec<u64>,
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
+    around: Option<(usize, usize)>,
     admitted: std::collections::BTreeMap<u32, u8>,
     /// The same for a further proof at longer contexts, which starts from nothing: what ran
     /// alone with little work is no evidence for much ([`Gpu::begin_proof`]).
@@ -1556,6 +1605,7 @@ impl Gpu {
                     pipe_keys: HashMap::new(),
                     pipe_modules: Vec::new(),
                     pipe_access: Vec::new(),
+                    around: None,
                     admitted: Default::default(),
                     proving: None,
                     check_barriers: crate::hazard::enabled(),
@@ -2006,6 +2056,36 @@ impl Gpu {
     /// Sets [`DeviceConfig::all_barriers`] for programs built from now on.
     pub fn set_all_barriers(&mut self, on: bool) {
         self.cfg.all_barriers = on;
+    }
+
+    /// The barriers in front of and behind the first group that has the routed experts beside the
+    /// projections of a mixer, and their number in the sequence.
+    fn around_mixed_experts(&self, submissions: &[Vec<Cmd>]) -> Option<(usize, usize)> {
+        let named = |c: &Cmd, part: &str| match c {
+            Cmd::Dispatch { pipeline, .. } => {
+                let mut keys = self.pipe_keys.iter();
+                keys.any(|(k, id)| id == pipeline && k.contains(part))
+            }
+            _ => false,
+        };
+        let all = submissions.iter().flatten().collect::<Vec<_>>();
+        let groups = all.split(|c| matches!(c, Cmd::Barrier));
+        let at = groups.enumerate().find(|(_, g)| {
+            g.iter().any(|c| named(c, "expert-pair/")) && g.iter().any(|c| named(c, "/conv-"))
+        })?;
+        let barriers = all.iter().filter(|c| matches!(c, Cmd::Barrier)).count();
+        Some((at.0 - 1, barriers))
+    }
+
+    /// With [`DeviceConfig::turned`]: which barrier of its sequence is the one in front of a group
+    /// with the routed experts beside the projections of a mixer, and how many there are.
+    pub fn around(&self) -> Option<(usize, usize)> {
+        self.around
+    }
+
+    /// Sets [`DeviceConfig::turned`] for programs built from now on.
+    pub fn set_turned(&mut self, to: Turned) {
+        self.cfg.turned = to;
     }
 
     fn buf(&self, b: BufferId) -> Result<&Buf> {
@@ -2810,6 +2890,16 @@ impl Gpu {
         if self.check_barriers {
             self.check_barriers(submissions, waited)?;
         }
+        let turned;
+        let submissions = if self.cfg.turned == Turned::Off {
+            submissions
+        } else {
+            self.around = self
+                .around_mixed_experts(submissions)
+                .or(self.around.take());
+            turned = turn(submissions, self.cfg.turned);
+            turned.as_slice()
+        };
         let isolated;
         let unpriced = estimates.len() != submissions.len()
             || estimates

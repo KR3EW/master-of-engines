@@ -370,10 +370,16 @@ pub enum SameStage {
 /// output rows, bases and strides are push constants of the kernel.
 fn disjoint_products(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
     const ROWS: u32 = crate::trunk::MAX_STAGE;
-    const COLS: u32 = 3072;
-    let stores =
-        |n: &str| n.starts_with("trunk-prod/") && n.contains("/c3072/") && n.contains("/store");
-    if !names.iter().all(|n| stores(n)) {
+    // The columns of the matrix are in the name.
+    let cols = |n: &str| -> Option<u32> {
+        let stores = n.starts_with("trunk-prod/") && n.contains("/store");
+        let mut parts = n.split('/').filter(|_| stores);
+        parts.find_map(|p| p.strip_prefix('c').and_then(|c| c.parse().ok()))
+    };
+    let [Some(columns), Some(other)] = names.map(cols) else {
+        return false;
+    };
+    if columns != other {
         return false;
     }
     let (p, q) = (&a.2, &b.2);
@@ -386,7 +392,7 @@ fn disjoint_products(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool
     let row = p[6].min(q[6]);
     let side =
         apart(p[6], p[1], q[6], q[1]) && p[6] - row + p[1] <= p[7] && q[6] - row + q[1] <= p[7];
-    let input = (p[4], (ROWS - 1) * p[5] + COLS);
+    let input = (p[4], (ROWS - 1) * p[5] + columns);
     side && [p, q]
         .iter()
         .all(|w| apart(input.0, input.1, w[6], (ROWS - 1) * w[7] + w[1]))
@@ -1225,6 +1231,16 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
             &key(1, 768, 512),
             [names[0], "trunk-prod/i5-e4m4/c3072/r2/x/strict/write/tile2"]
         ));
+        // The width of the input counts: here only a wider one reaches into the output.
+        let wide = [
+            "trunk-prod/i8-e4m4/c4096/r2/x/strict/store/mirror",
+            "trunk-prod/i5-e4m4/c4096/r2/x/strict/store/tile2",
+        ];
+        let near = |y: u32| key(1, 768, 100_000 + 7 * 3072 + 3072 + y);
+        let first = key(0, 512, 100_000 + 7 * 3072 + 3072);
+        assert!(disjoint_products(&first, &near(512), names));
+        assert!(!disjoint_products(&first, &near(512), wide));
+        assert!(!disjoint_products(&first, &near(512), [names[0], wide[1]]));
     }
 
     /// Products with inputs and strides of their own, as in the draft block.

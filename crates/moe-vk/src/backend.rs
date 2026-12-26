@@ -1906,6 +1906,16 @@ impl VkBackend {
         self.set_kernel_tuning(tuning)
     }
 
+    /// Switches [`crate::DeviceConfig::turned`], as [`VkBackend::set_all_barriers`].
+    pub fn set_turned(&mut self, to: crate::device::Turned) -> Result<()> {
+        if self.gpu.config().turned == to {
+            return Ok(());
+        }
+        self.gpu.set_turned(to);
+        let tuning = self.tuning.clone();
+        self.set_kernel_tuning(tuning)
+    }
+
     /// The per-submission limits of the device in seconds: the planning
     /// target and the abort limit ([`VkBackend::set_submission_limits`]).
     pub fn submission_limits(&self) -> (f64, f64) {

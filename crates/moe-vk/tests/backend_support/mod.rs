@@ -16,6 +16,8 @@ pub enum Checkpoint {
     Tiny,
     /// The rescaled variant (`MOE_TINY_X32_MODEL_DIR`, or derived from the tiny one).
     TinyX32,
+    /// The rescaled variant with experts of the shape of the real model, derived from the tiny one.
+    RealExperts,
 }
 
 impl Checkpoint {
@@ -23,6 +25,7 @@ impl Checkpoint {
         match self {
             Checkpoint::Tiny => "tiny",
             Checkpoint::TinyX32 => "tiny-x32",
+            Checkpoint::RealExperts => "real-experts",
         }
     }
 
@@ -47,6 +50,14 @@ impl Checkpoint {
                 };
                 static DERIVED: OnceLock<PathBuf> = OnceLock::new();
                 Some(DERIVED.get_or_init(|| derive_x32(&tiny)).clone())
+            }
+            Checkpoint::RealExperts => {
+                let Some(tiny) = tiny else {
+                    eprintln!("SKIP: MOE_TINY_MODEL_DIR is not set");
+                    return None;
+                };
+                static DERIVED: OnceLock<PathBuf> = OnceLock::new();
+                Some(DERIVED.get_or_init(|| derive_real_experts(&tiny)).clone())
             }
         }
     }
@@ -132,6 +143,87 @@ fn derive_x32(tiny: &Path) -> PathBuf {
             std::fs::copy(staging.join("params.json"), target.join("params.json")).expect("copy");
             std::fs::copy(staging.join("consolidated.safetensors"), &done).expect("copy");
         }
+    }
+    target
+}
+
+/// Latent and inner values of the experts of the real model.
+const REAL_EXPERT: [usize; 2] = [768, 4096];
+
+/// The shape a tensor has with experts of the real shape. Bytes hold two weights of an expert, and
+/// scales belong to 32 of them.
+fn real_expert_shape(name: &str, shape: &[usize]) -> Vec<usize> {
+    let [latent, hidden] = REAL_EXPERT;
+    let routed = name.contains(".experts.");
+    let dim = |i: usize| shape[i];
+    if routed && name.ends_with("w1.weight") {
+        vec![hidden, latent / 2]
+    } else if routed && name.ends_with("w1.weight_scale") {
+        vec![hidden, latent / 32]
+    } else if routed && name.ends_with("w2.weight") {
+        vec![latent, hidden / 2]
+    } else if routed && name.ends_with("w2.weight_scale") {
+        vec![latent, hidden / 32]
+    } else if name.contains("shared_experts.w1.") {
+        vec![hidden, dim(1)]
+    } else if name.ends_with("shared_experts.w2.weight") {
+        vec![dim(0), hidden]
+    } else if name.ends_with("shared_experts.w2.qscale_weight") {
+        vec![dim(0), hidden / 32]
+    } else if name.ends_with("routed_expert_down_proj.weight") {
+        vec![latent, dim(1)]
+    } else if name.ends_with("routed_expert_up_proj.weight") {
+        vec![dim(0), latent]
+    } else if name.ends_with("routed_expert_norm.weight") {
+        vec![latent]
+    } else {
+        shape.to_vec()
+    }
+}
+
+/// Derives a checkpoint from the tiny one whose experts have the shape of the real model (once;
+/// later runs reuse the files). Values are those of the rescaled variant; a larger tensor draws
+/// its values from them.
+fn derive_real_experts(tiny: &Path) -> PathBuf {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vk-real-experts-1");
+    if target.join("params.json").exists() {
+        return target;
+    }
+    let source = tiny.join("consolidated.safetensors");
+    let file = SafetensorsFile::open(&source).expect("open tiny checkpoint");
+    let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
+    let mut rng = moe_vk::synth::Rng(1);
+    for info in file.tensors() {
+        let old = stress_transform(&info.name, info.dtype, file.data(info));
+        let shape = real_expert_shape(&info.name, &info.shape);
+        let begin = data.len();
+        if shape == info.shape {
+            data.extend_from_slice(&old);
+        } else {
+            let size = info.dtype.size();
+            for _ in 0..shape.iter().product::<usize>() {
+                let at = rng.below((old.len() / size) as u64) as usize * size;
+                data.extend_from_slice(&old[at..at + size]);
+            }
+        }
+        let entry = serde_json::json!({"dtype": info.dtype.name(), "shape": shape,
+            "data_offsets": [begin, data.len()]});
+        header.insert(info.name.clone(), entry);
+    }
+    let mut head = serde_json::to_vec(&header).expect("header");
+    head.resize(head.len().next_multiple_of(8), b' ');
+    let text = std::fs::read_to_string(tiny.join("params.json")).expect("read params");
+    let mut params: serde_json::Value = serde_json::from_str(&text).expect("params.json");
+    params["moe"]["expert_latent_dim"] = REAL_EXPERT[0].into();
+    params["moe"]["expert_hidden_dim"] = REAL_EXPERT[1].into();
+    let staging = target.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&staging).expect("create staging directory");
+    let out = [&(head.len() as u64).to_le_bytes()[..], &head, &data].concat();
+    std::fs::write(staging.join("consolidated.safetensors"), out).expect("write checkpoint");
+    std::fs::write(staging.join("params.json"), params.to_string()).expect("write params");
+    // Another process may have been faster; its files are the same.
+    if std::fs::rename(&staging, &target).is_err() {
+        assert!(target.join("params.json").exists(), "{}", target.display());
     }
     target
 }
