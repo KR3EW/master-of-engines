@@ -412,8 +412,6 @@ impl Play {
             Some(Finish::Cancelled) if left => {}
             Some(Finish::Error(_)) if self.stopped.is_some() => {}
             Some(Finish::Error(m)) if m.contains("out of conversation memory") && !fits => {}
-            // It was put back and computed again, and the second time there was memory for less.
-            Some(Finish::Error(m)) if m.contains("came out differently") && !fits => {}
             Some(other) => wrong.push(("refused", format!("{other:?}"))),
         }
         c.turns -= 1;

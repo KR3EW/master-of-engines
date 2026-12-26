@@ -53,7 +53,11 @@ impl Sink for Again {
             Event::Token { .. } => self.inner.send(event),
             Event::End(mut summary) => {
                 let ended = !matches!(summary.finish, Finish::Error(_) | Finish::Cancelled);
-                if self.broken || ended && self.at < self.sent.len() {
+                let shorter = self.at < self.sent.len();
+                if !self.broken && shorter && summary.finish == Finish::Length {
+                    // The same tokens, but this time there was memory for less of them.
+                    summary.completion_tokens = self.written();
+                } else if self.broken || ended && shorter {
                     summary.finish = Finish::Error(format!(
                         "an answer that made room for others came out differently after {} tokens",
                         self.at.saturating_sub(usize::from(self.broken))
@@ -147,6 +151,9 @@ mod tests {
         let (tokens, finish, stopped) = run(&[1, 2], &[1, 9, 3], Finish::Cancelled);
         assert!(tokens.is_empty() && stopped);
         assert!(matches!(finish, Finish::Error(m) if m.contains("differently after 1 tokens")));
+        // It ended for want of memory, earlier than the first time: no other answer.
+        let (_, finish, _) = run(&[1, 2], &[1], Finish::Length);
+        assert_eq!(finish, Finish::Length);
         // Shorter than what the client has.
         let (_, finish, _) = run(&[1, 2], &[1], Finish::Eos);
         assert!(matches!(finish, Finish::Error(_)));
