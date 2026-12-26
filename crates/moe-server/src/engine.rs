@@ -365,6 +365,14 @@ impl EventSender {
         self.tx.blocking_send(event).map_err(|_| Cancelled)
     }
 
+    /// Sends a sign of life, unless something lies there unread: who did not take that needs no
+    /// more of them, and they must not take the room of tokens. Never waits.
+    pub fn sign_of_life(&self) {
+        if self.tx.capacity() == self.tx.max_capacity() {
+            let _ = self.tx.try_send(Event::Waiting);
+        }
+    }
+
     /// `true` once the stream was dropped; the engine should stop.
     pub fn is_cancelled(&self) -> bool {
         self.tx.is_closed()

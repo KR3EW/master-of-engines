@@ -67,7 +67,7 @@ impl Sink for ServerSink {
 
     fn waiting(&mut self) {
         // Whoever has gone is found by `cancelled`.
-        let _ = self.0.blocking_send(moe_server::Event::Waiting);
+        self.0.sign_of_life();
     }
 }
 
@@ -218,5 +218,33 @@ impl moe_server::Engine for Engine {
                 SubmitError::Stopped => EngineError::Internal("the engine has stopped".to_owned()),
             })?;
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The worker serves everybody: a sign of life for a client that does not read must not hold
+    /// it up, however many there were before.
+    #[test]
+    fn a_sign_of_life_waits_for_nobody() {
+        let (tx, stream) = EventStream::channel(2);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = ServerSink(tx);
+            for _ in 0..5 {
+                sink.waiting();
+            }
+            // The room for what was asked for is still there.
+            sink.send(Event::Token {
+                id: 1,
+                logprob: None,
+            });
+            let _ = done.send(sink.cancelled());
+        });
+        let cancelled = finished.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(cancelled, Ok(false), "it waits");
+        drop(stream);
     }
 }
