@@ -2762,3 +2762,26 @@ fn prompts_read_together_wait_for_memory_before_and_not_after() {
     println!("{fresh} of 8 read together");
     assert!(fresh > 2);
 }
+
+/// A request in the background was broken off while it was read and holds memory. One that does
+/// not fit beside it is not refused: the background gives way and begins again later.
+#[test]
+fn the_background_gives_its_memory_to_a_request_that_needs_it() {
+    let limits = Limits {
+        chunk: 256,
+        background: true,
+        ..Limits::default()
+    };
+    let s = setup_disk(8000, None, &limits);
+    s.counters.slow.store(3, Relaxed);
+    let (long, other) = (text(950, 6000), text(951, 5000));
+    let behind = begin(&s, &long, |r| r.background = true);
+    while s.counters.prompt_rows.load(Relaxed) < 4500 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let first = begin(&s, &other, |_| {});
+    let (s, tokens) = answered(s, first, 20, "the request");
+    assert_eq!(tokens, cold(&other));
+    let (_s, tokens) = answered(s, behind, 20, "the background");
+    assert_eq!(tokens, cold(&long));
+}

@@ -2705,7 +2705,11 @@ impl<B: Backend> Worker<B> {
                 return Room::Later;
             }
             let left = core.backend.tokens_left_reading();
-            if left.saturating_add(held) >= need {
+            // The request in the background gives way ([`Worker::drop_background`]), also one that
+            // was broken off while it was read. Then this is asked again.
+            let gives_way = !request.background
+                && (self.broken_off.is_some() || self.jobs.iter().any(|j| j.background));
+            if gives_way || left.saturating_add(held) >= need {
                 return Room::Later;
             }
             return Room::Never(format!(
