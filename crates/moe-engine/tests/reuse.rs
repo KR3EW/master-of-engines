@@ -2684,3 +2684,32 @@ fn whoever_waits_for_a_conversation_goes_on_when_it_is_closed() {
         assert_eq!(tokens[..24], cold(&short));
     }
 }
+
+/// Requests with a common beginning get a copy of it. One that then has to wait for memory leaves
+/// no copy behind: it would hold memory, be the next to go, and be made again for ever.
+#[test]
+fn a_copy_does_not_stay_when_its_request_waits() {
+    let dir = Shelved::new("copies");
+    let limits = Limits {
+        chunk: 2048,
+        ..outliving()
+    };
+    let mut s = setup_disk(9000, Some(&dir), &limits);
+    let system = text(930, 1500);
+    for (seed, n) in [
+        (931, 2000),
+        (932, 2000),
+        (933, 2000),
+        (934, 2500),
+        (935, 3000),
+    ] {
+        let prompt = chat(&system, seed, n);
+        let answer = begin(&s, &prompt, |_| {});
+        let tokens;
+        (s, tokens) = answered(s, answer, 20, &format!("chat {seed}"));
+        assert_eq!(tokens, cold(&prompt));
+    }
+    let e = s.engine.stats();
+    assert!(e.forks < 20, "{} copies", e.forks);
+    assert!(e.held <= 5, "{} conversations", e.held);
+}

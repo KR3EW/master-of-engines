@@ -2733,14 +2733,17 @@ impl<B: Backend> Worker<B> {
     }
 
     /// Puts a request back to the front of the queue and leaves its conversation as it was.
-    fn wait_for_room(&mut self, conv: u64, waiting: (Request, Box<dyn Sink>, Instant)) {
+    ///
+    /// One that was `made` for the request, empty or as a copy of another one, is closed: it would
+    /// lie there as an idle conversation, be the next to go, and be made again at the next try.
+    fn wait_for_room(&mut self, conv: u64, made: bool, waiting: (Request, Box<dyn Sink>, Instant)) {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let empty = core.convs.get_mut(&conv).is_some_and(|rec| {
             rec.busy = false;
             rec.tokens.is_empty()
         });
-        if empty {
+        if made || empty {
             core.convs.remove(&conv);
             let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));
         }
@@ -3445,8 +3448,10 @@ impl<B: Backend> Worker<B> {
                 evict(&mut self.core.borrow_mut(), held, bytes, self.clock);
             }
             let common = self.longest_common(&request.prompt);
+            let first_new = self.next_conv;
             match self.place(&request.prompt, request.cache_key) {
                 Ok((conv, reuse)) => {
+                    let made = conv >= first_new;
                     if let Some(rec) = self.core.borrow_mut().convs.get_mut(&conv) {
                         rec.asked = request.prompt.len();
                     }
@@ -3488,7 +3493,7 @@ impl<B: Backend> Worker<B> {
                                 self.totals.seeds_chosen -= 1;
                             }
                             self.begun.extend(begun.map(|b| Begun { conv, ..b }));
-                            self.wait_for_room(conv, (request, sink, submitted));
+                            self.wait_for_room(conv, made, (request, sink, submitted));
                             if self.drop_background() {
                                 self.blocked = None;
                                 continue;
