@@ -1,0 +1,229 @@
+# Whether RADV takes machine code it did not make itself, without the device.
+#
+# Built like kernel-code.yml: the driver works for a graphics chip that is not there, and nothing
+# runs. The job has the driver make a kernel, takes the binary apart, puts other machine code in
+# and loads it again. Then it looks for that code in the memory of the device and for its registers
+# in the recorded commands. A second job offers the same binaries to other drivers, which have to
+# refuse them. It shows that code is taken over, not that it computes anything.
+#
+# It runs on its own branch only, when the probe itself changes.
+name: kernel-binary
+
+on:
+  push:
+    branches:
+      - pre/isa-probe
+    paths:
+      - .github/workflows/kernel-binary.yml
+      - .github/kernel-code/kernel_binary.c
+      - .github/kernel-code/kernel_layout.py
+      - .github/kernel-code/kernel_asm.py
+      - .github/kernel-code/build-driver.sh
+      - .github/kernel-code/binary/**
+
+permissions: {}
+
+concurrency:
+  group: kernel-binary
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TOOLS: >-
+    git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang
+    python3-mako python3-packaging python3-pyyaml python3-ply llvm llvm-devel
+    vulkan-headers vulkan-loader-devel spirv-tools-devel
+    libdrm-devel elfutils-libelf-devel expat-devel zlib-devel libzstd-devel systemd-devel
+
+jobs:
+  load:
+    name: other code (26.3.2)
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:44@sha256:b8670ec4ae7a81d1494fc7e40e1aa8a4fc6b26646441ec48a162857456b90d86
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Install the tools
+        run: |
+          read -ra tools <<< "$TOOLS"
+          dnf -y -q install --setopt=install_weak_deps=False "${tools[@]}"
+          rpm -q gcc llvm llvm-libs libdrm vulkan-loader
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the driver
+        id: driver
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/mesa
+          key: mesa-binary-26.3.2-${{ hashFiles('.github/kernel-code/build-driver.sh', '.github/kernel-code/kernel_layout.py', '.github/kernel-code/mesa-strix-halo.patch') }}
+
+      - name: Build RADV and the device that does nothing
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: bash .github/kernel-code/build-driver.sh 26.3.2 a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+
+      # The same text gives the same bytes: the sums come from LLVM 22.1.8 on another system.
+      - name: Assemble our own code
+        run: |
+          kc=.github/kernel-code
+          mkdir -p "$RUNNER_TEMP/result/own"
+          for k in mark32:32 long32:32 mark64:64; do
+            python3 $kc/kernel_asm.py assemble "$kc/binary/${k%:*}.s" "$RUNNER_TEMP/result/own/${k%:*}.code" --wave "${k#*:}"
+          done
+          llvm-mc --version | head -n 2
+          cd "$RUNNER_TEMP/result/own"
+          sha256sum --check "$GITHUB_WORKSPACE/$kc/binary/SHA256SUMS"
+
+      - name: Load it
+        run: |
+          kc="$PWD/.github/kernel-code"
+          cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_binary" "$kc/kernel_binary.c" -lvulkan
+          cd "$RUNNER_TEMP"
+          mkdir kernels
+          tar -xJf "$kc/binary-kernels.tar.xz" -C kernels --strip-components=1 --no-same-owner
+          cp /opt/mesa/layout.txt result/
+          shim="$(find /opt/mesa -name 'libamdgpu_noop_drm_shim.so')"
+          cp "$shim" result/
+          VK_DRIVER_FILES="$(find /opt/mesa -name 'radeon_icd*.json')"
+          export AMDGPU_GPU_ID=strix_halo VK_DRIVER_FILES MESA_SHADER_CACHE_DISABLE=true
+          ./kernel_binary self
+          own=(result/own/mark32.code result/own/long32.code result/own/mark64.code)
+          bad=0
+          for spv in kernels/*.spv; do
+            out="result/$(basename "$spv" .coop.spv)"
+            mkdir -p "$out/again"
+            # First without, to get the driver's code; then with the same code from the assembler.
+            LD_PRELOAD="$shim" ./kernel_binary full /opt/mesa/layout.txt "$out" "$spv" "${own[@]}" > "$out/first.tsv" 2>&1 || true
+            again=()
+            if [ -s "$out/driver.code" ]; then
+              python3 "$kc/kernel_asm.py" round "$out/driver.code" --out "$out/round.json" --write "$out/again" | tee "$out/round.txt" || bad=1
+              if [ -s "$out/again/driver.code" ]; then again=("$out/again/driver.code"); fi
+            fi
+            status=0
+            LD_PRELOAD="$shim" ./kernel_binary full /opt/mesa/layout.txt "$out" "$spv" "${own[@]}" "${again[@]}" > "$out/checks.tsv" 2> "$out/messages.txt" || status=$?
+            echo "$out: status $status, $(grep -c '^OK' "$out/checks.tsv") fine, $(grep -c '^FAIL' "$out/checks.tsv") not"
+            [ "$status" -eq 0 ] || bad=1
+          done
+          cat result/18a75f4cbf27bcce/checks.tsv
+          grep -h '^FAIL' result/*/checks.tsv || true
+          cp kernels/18a75f4cbf27bcce.coop.spv result/
+          # What happens is a result, not a condition.
+          status=0
+          LD_PRELOAD="$shim" ./kernel_binary broken /opt/mesa/layout.txt result/18a75f4cbf27bcce.coop.spv > result/broken.tsv 2>&1 || status=$?
+          echo "exit status $status" >> result/broken.tsv
+          cat result/broken.tsv
+          exit "$bad"
+
+      - name: Pack
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/result"
+          tar -cJf result.tar.xz -C "$RUNNER_TEMP" result
+
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-26.3.2
+          path: result.tar.xz
+          retention-days: 14
+
+  refuse:
+    name: another driver (${{ matrix.driver }})
+    needs: load
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:44@sha256:b8670ec4ae7a81d1494fc7e40e1aa8a4fc6b26646441ec48a162857456b90d86
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: "26.3.3"
+            proof: 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
+          - driver: "27.0-devel"
+            proof: commit:31ffcd5c6056fe6c07d7fca86ecef1ba7fc49183
+          # The package of the distribution: the driver people have, built by somebody else.
+          - driver: distribution
+            proof: ""
+    permissions:
+      contents: read
+    env:
+      DRIVER: ${{ matrix.driver }}
+      PROOF: ${{ matrix.proof }}
+    steps:
+      - name: Install the tools
+        run: |
+          read -ra tools <<< "$TOOLS"
+          [ -n "$PROOF" ] || tools+=(mesa-vulkan-drivers)
+          dnf -y -q install --setopt=install_weak_deps=False "${tools[@]}"
+          rpm -q llvm-libs vulkan-loader mesa-vulkan-drivers || true
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the driver
+        id: driver
+        if: matrix.proof != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/mesa
+          key: mesa-binary-${{ matrix.driver }}-${{ hashFiles('.github/kernel-code/build-driver.sh', '.github/kernel-code/kernel_layout.py', '.github/kernel-code/mesa-strix-halo.patch') }}
+
+      - name: Build RADV and the device that does nothing
+        if: matrix.proof != '' && steps.driver.outputs.cache-hit != 'true'
+        run: bash .github/kernel-code/build-driver.sh "$DRIVER" "$PROOF"
+
+      - name: Fetch the binaries of 26.3.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-26.3.2
+          path: first
+
+      - name: Offer them
+        run: |
+          cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_binary" .github/kernel-code/kernel_binary.c -lvulkan
+          tar -xJf first/result.tar.xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          shim=result/libamdgpu_noop_drm_shim.so
+          if [ -n "$PROOF" ]; then
+            VK_DRIVER_FILES="$(find /opt/mesa -name 'radeon_icd*.json')"
+            layout=/opt/mesa/layout.txt
+          else
+            VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'radeon_icd*x86_64*.json')"
+            layout=result/layout.txt
+          fi
+          export AMDGPU_GPU_ID=strix_halo VK_DRIVER_FILES MESA_SHADER_CACHE_DISABLE=true
+          mkdir -p other/full
+          bad=0
+          spv=result/18a75f4cbf27bcce.coop.spv
+          LD_PRELOAD="$PWD/$shim" ./kernel_binary foreign result/layout.txt result/18a75f4cbf27bcce "$spv" 2> other/messages.txt | tee other/foreign.tsv
+          [ "${PIPESTATUS[0]}" -eq 0 ] || bad=1
+          if diff result/layout.txt "$layout" > other/layout.diff; then echo "the same layout"; else cat other/layout.diff; fi
+          # Does the way itself work with this driver and its own layout? A result, not a condition.
+          LD_PRELOAD="$PWD/$shim" ./kernel_binary full "$layout" other/full "$spv" result/own/mark32.code result/own/long32.code result/own/mark64.code \
+            2>> other/messages.txt | tee other/full.tsv || true
+          exit "$bad"
+
+      - name: Pack
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/other"
+          tar -cJf other.tar.xz -C "$RUNNER_TEMP" other
+
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: other-${{ matrix.driver }}
+          path: other.tar.xz
+          retention-days: 14
