@@ -6,6 +6,7 @@ mod common;
 use moe_vk::attn::{AttnOp, AttnPass, AttnShape, AttnSpec, AttnWeights};
 use moe_vk::device::Cmd;
 use moe_vk::kvstore::{KvStore, StoreExport, StorePrecision, StoreRow, StoreShape};
+use moe_vk::pack::{PackedMatrix, ScaleData};
 use moe_vk::synth::{random_matrix, random_vec};
 use moe_vk::{
     Arena, ArenaPlan, BufferId, CostModel, Gpu, Kernels, RowPlan, RunMode, UploadMode, WeightFormat,
@@ -36,9 +37,32 @@ struct Rig {
     y: BufferId,
     /// Without and with the sieve.
     sides: [Side; 2],
+    /// The sieve may pause after a pass in which it read much. These conversations are so short that
+    /// it often would, and then a test would compare nothing.
+    may_pause: bool,
+}
+
+/// Random rows of a matrix, `times` times one after the other.
+fn repeated(format: WeightFormat, rows: u32, times: u32, seed: u64) -> (Vec<u16>, Vec<u8>) {
+    let n = (rows * SHAPE.dim) as usize;
+    let numbers = random_vec(n, 0.05, seed);
+    let codes: Vec<u16> = (numbers.iter())
+        .map(|x| match format {
+            // Every code but the two that are no number.
+            WeightFormat::FP8 => (x.to_bits() >> 9) as u16 % 126 + if *x < 0.0 { 128 } else { 0 },
+            _ => (x.to_bits() >> 16) as u16,
+        })
+        .collect();
+    let scales = vec![115; (rows * SHAPE.dim / 32) as usize];
+    (codes.repeat(times as usize), scales.repeat(times as usize))
 }
 
 fn rig(test: &str, stage: u32, pages_per_buffer: u32) -> Option<Rig> {
+    rig_of(test, stage, pages_per_buffer, false)
+}
+
+/// With `alike` the four heads of the indexer ask the same and count the same.
+fn rig_of(test: &str, stage: u32, pages_per_buffer: u32, alike: bool) -> Option<Rig> {
     let (mut gpu, mut kernels) = common::gpu(test)?;
     let s = SHAPE;
     let mut norms = Vec::new();
@@ -46,13 +70,23 @@ fn rig(test: &str, stage: u32, pages_per_buffer: u32) -> Option<Rig> {
         let v = random_vec(n as usize, 0.5, 90 + i as u64);
         norms.extend(v.iter().map(|x| if i % 2 == 0 { 1.0 + x } else { *x }));
     }
-    let w = AttnWeights {
+    let mut w = AttnWeights {
         qkv: random_matrix(WeightFormat::FP8, (s.heads + 2) * s.head_dim, s.dim, 5),
         idx_kw: random_matrix(WeightFormat::BF16, s.idx_dim + s.idx_heads, s.dim, 6),
         idx_q: random_matrix(WeightFormat::FP8, s.idx_heads * s.idx_dim, s.dim, 7),
         wo: random_matrix(WeightFormat::FP8, s.dim, s.heads * s.head_dim, 8),
         norms,
     };
+    if alike {
+        let (codes, scales) = repeated(WeightFormat::FP8, s.idx_dim, s.idx_heads, 7);
+        let (rows, scales) = (s.idx_heads * s.idx_dim, ScaleData::E8m0(scales));
+        w.idx_q = PackedMatrix::pack(WeightFormat::FP8, rows, s.dim, &codes, &scales).unwrap();
+        let (mut codes, _) = repeated(WeightFormat::BF16, s.idx_dim, 1, 6);
+        codes.extend(repeated(WeightFormat::BF16, 1, s.idx_heads, 9).0);
+        let rows = s.idx_dim + s.idx_heads;
+        let none = ScaleData::None;
+        w.idx_kw = PackedMatrix::pack(WeightFormat::BF16, rows, s.dim, &codes, &none).unwrap();
+    }
     let mut plan = ArenaPlan::for_device(gpu.caps()).unwrap();
     let at = w.place(&mut plan, "attn").unwrap();
     let mut arena = Arena::create(&mut gpu, plan).unwrap();
@@ -97,6 +131,7 @@ fn rig(test: &str, stage: u32, pages_per_buffer: u32) -> Option<Rig> {
         x,
         y,
         sides,
+        may_pause: false,
     })
 }
 
@@ -132,6 +167,7 @@ impl Rig {
         for side in &mut self.sides {
             let (gpu, kernels, arena) = (&mut self.gpu, &mut self.kernels, &self.arena);
             let store = &mut side.store;
+            while store.has_coarse() && !self.may_pause && store.coarse_begin().is_none() {}
             let pass = side
                 .op
                 .run(gpu, kernels, arena, store, rows, RunMode::Measured)
@@ -255,14 +291,16 @@ fn pages_that_change_and_pages_that_are_shared() {
     // page is shared, once when it is not.
     rig.both(|_, store| store.truncate(2, 1900).unwrap());
     for i in 0..60 {
-        rig.pass(&chain(2, 3), 60 + i, &[0, 1, 2]);
+        let p = rig.pass(&chain(2, 3), 60 + i, &[0, 1, 2]);
+        assert!(sieved(&p), "pass {i}: {} keys", p.keys_scored);
     }
     rig.both(|_, store| {
         store.close(2).unwrap();
         store.truncate(1, 2050).unwrap();
     });
     for i in 0..70 {
-        rig.pass(&chain(1, 4), 200 + i, &[0, 1, 2, 3]);
+        let p = rig.pass(&chain(1, 4), 200 + i, &[0, 1, 2, 3]);
+        assert!(sieved(&p), "pass {i}: {} keys", p.keys_scored);
     }
     assert!(sieved(&rig.pass(&chain(1, 4), 300, &[])));
     // The pages go to another conversation.
@@ -284,7 +322,7 @@ fn pages_that_move() {
     let Some(mut rig) = rig("index_sieve moves", 2, 40) else {
         return;
     };
-    let (first, second) = (conversation(2600, 100), conversation(2900, 110));
+    let (first, second) = (conversation(2900, 100), conversation(2600, 110));
     rig.both(|gpu, store| {
         store.open(1).unwrap();
         store.import(gpu, 1, &first).unwrap();
@@ -409,6 +447,7 @@ fn a_conversation_without_differences_pauses_the_sieve() {
     let Some(mut rig) = rig("index_sieve pause", 1, 20) else {
         return;
     };
+    rig.may_pause = true;
     // All keys the same: every position could be among the best.
     let mut data = conversation(2600, 80);
     let one = data.ki[..128].to_vec();
@@ -426,5 +465,72 @@ fn a_conversation_without_differences_pauses_the_sieve() {
         let p = rig.pass(&chain(1, 1), 83 + i, &[]);
         assert_eq!(p.keys_scored, 2601);
     }
+    rig.free();
+}
+
+/// The sharpest case of the bound: what rounding took from a key lies exactly in the direction of
+/// the query, so that its coarse score is too low by nearly all the bound allows. By its exact
+/// score it is the last of the best; the keys behind it have copies without any error. A bound a
+/// fifth too small loses it.
+#[test]
+fn a_key_that_needs_the_whole_bound_is_kept() {
+    const AT: usize = 777;
+    let Some(mut rig) = rig_of("index_sieve bound", 1, 20, true) else {
+        return;
+    };
+    let mut data = conversation(2600, 150);
+    let first = data.clone();
+    rig.both(|gpu, store| {
+        store.open(1).unwrap();
+        store.import(gpu, 1, &first).unwrap();
+        store.open(2).unwrap();
+    });
+    // The queries depend on the input alone. The heads have to count upwards.
+    let (seed, queries, weights) = (700..740)
+        .find_map(|seed| {
+            rig.pass(&chain(1, 1), seed, &[]);
+            let (q, w) = rig.sides[0].op.read_queries(&rig.gpu, 0).unwrap();
+            (w[0] > 0.0).then_some((seed, q, w))
+        })
+        .unwrap();
+    let q = &queries[..128];
+    for h in 1..4 {
+        assert!(queries[h * 128..][..128] == *q && weights[h] == weights[0]);
+    }
+    // One large number, which is a code without error, and small ones that all become zero.
+    let (peak, top) = (q.iter().copied().enumerate())
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    let others = |f: fn(f32, f32) -> f32| {
+        (q.iter().enumerate())
+            .filter(|(j, _)| *j != peak)
+            .fold(0.0, |a, (_, x)| f(a, *x))
+    };
+    let largest = others(|a, x| a.max(x.abs()));
+    let square = others(|a, x| a + x * x);
+    let step = 0.48 / 127.0 / largest;
+    let key = |peak_value: f32, rest: f32| -> Vec<f32> {
+        let mut k: Vec<f32> = q.iter().map(|x| x * rest).collect();
+        k[peak] = peak_value;
+        k
+    };
+    // Its score is `top + gain`, by its copy `top`; those behind it have a little less.
+    let gain = step * square;
+    let behind = 1.0 + 0.97 * gain / top;
+    for (row, k) in data.ki.chunks_mut(128).enumerate() {
+        k.copy_from_slice(&match row {
+            AT => key(1.0, step),
+            _ if row % 10 == 3 && row / 10 < 255 => key(1.3, 0.0),
+            _ if row % 4 == 0 => key(behind, 0.0),
+            _ => key(-1.0, 0.0),
+        });
+    }
+    rig.both(|gpu, store| store.import(gpu, 2, &data).unwrap());
+    assert!(!sieved(&rig.pass(&chain(2, 1), seed, &[])));
+    assert!(sieved(&rig.pass(&chain(2, 1), seed, &[])));
+    let chosen = rig.sides[1].op.read_selection(&rig.gpu, 0, 2601).unwrap();
+    assert!(chosen.contains(&(AT as u32)));
+    let better = chosen.iter().filter(|p| **p % 10 == 3).count();
+    assert_eq!(better, 255, "the key is not the last of the best");
     rig.free();
 }

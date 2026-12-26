@@ -1882,6 +1882,16 @@ impl AttnOp {
         )
     }
 
+    /// The queries of row `row` of the last pass to the indexer keys, head by head, and the weight
+    /// of each head (valid if the row selected).
+    pub fn read_queries(&self, gpu: &Gpu, row: u32) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (l, s) = (&self.layout, self.layout.shape);
+        let n = s.idx_heads * s.idx_dim;
+        let queries = gpu.read_f32(self.act, u64::from(l.qi() + row * n), n as usize)?;
+        let at = u64::from(l.omh() + row * 8);
+        Ok((queries, gpu.read_f32(self.hist, at, s.idx_heads as usize)?))
+    }
+
     /// The attention output of row `row` before the output projection.
     pub fn read_mixed(&self, gpu: &Gpu, row: u32) -> Result<Vec<f32>> {
         let s = self.layout.shape;
