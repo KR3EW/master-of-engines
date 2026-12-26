@@ -160,7 +160,11 @@ void main() {
             "{{ precise vec4 u0=vec4(v0_{q},v2_{q},v4_{q},v6_{q}); precise vec4 u1=vec4(v1_{q},v3_{q},v5_{q},v7_{q}); precise vec4 q0=u0*u0; precise vec4 q1=u1*u1; precise vec4 q2=q0+q1; sa[{q}u*64u+lane]=q2; }}"
         );
     }
-    o.push_str("barrier();\nif(lane<RB*8u){ uint m=(lane>>3u)*64u+(lane&7u);\n");
+    // Other lanes write the keys this one has read, at the places `place` gives them: the first
+    // barrier releases the buffer and the last one acquires it.
+    o.push_str(
+        "groupMemoryBarrier();\nbarrier();\nif(lane<RB*8u){ uint m=(lane>>3u)*64u+(lane&7u);\n",
+    );
     tree(&mut o, &|i| format!("sa[m+{}u]", 8 * i));
     o.push_str("sb[lane]=sum; }\nbarrier();\nif(lane<RB){ uint m=lane*8u;\n");
     tree(&mut o, &|i| format!("sb[m+{i}u]"));
@@ -170,6 +174,7 @@ precise float nq=det_rsqrt(t.w)*M_INV_SQRT_DK;
 sc[lane]=vec4(det_rsqrt(t.x),det_rsqrt(t.y),det_rsqrt(t.z),nq);
 }
 barrier();
+groupMemoryBarrier();
 "#,
     );
     for q in 0..r {

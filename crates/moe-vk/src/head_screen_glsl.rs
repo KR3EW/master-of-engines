@@ -458,6 +458,8 @@ void main() {
     PREC float last = (own - top) * inv_t;
     float kept = k == NONE ? known : above <= k ? high : before + det_exp(last);
     bool inside = p >= 1.0 || before * (1.0 + MARGIN) < p * kept * (1.0 - MARGIN);
+    // Every lane has read the two words lane 0 writes below. The group is one subgroup.
+    subgroupBarrier();
     if (l == 0u && !(total <= CAP && found == 1u && rank < k && inside)) {
         FL.f[o] = NONE;
         FL.f[o + 1u] = 1u;

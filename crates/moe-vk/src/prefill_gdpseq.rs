@@ -1930,6 +1930,7 @@ void main() {
         }
         sa[j * LS + lane] = a;
     }
+    groupMemoryBarrier();
     barrier();
     for (uint s = LS >> 1u; s > 0u; s >>= 1u) {
         if (lane < s) {
@@ -1937,6 +1938,7 @@ void main() {
         }
         barrier();
     }
+    groupMemoryBarrier();
     float nk[NJ + 1u];
     for (uint j = 0u; j < NJ; j++) {
         precise float t = sa[j * LS] + M_KEY_EPS;
@@ -1945,8 +1947,9 @@ void main() {
     precise float tq = sa[NJ * LS] + M_KEY_EPS;
     precise float nq = det_rsqrt(tq) * M_INV_SQRT_DK;
     nk[NJ] = nq;
-    // Every lane has read its values (before the first barrier); the
-    // normalised values go to their lane-major places.
+    // Every lane has read its values: before the first barrier, with buffers
+    // named in front of it and behind the last one. The normalised values go
+    // to their lane-major places.
     for (uint j = 0u; j <= NJ; j++) {
         uint b = j < NJ ? kb + j * DK : qb;
         for (uint t = 0u; t < PL; t++) {

@@ -161,7 +161,9 @@ shared float mxs[LS];
             barrier(); \
         } \
         int k_ = kv8_k(mxs[0]); \
+        groupMemoryBarrier(); \
         barrier(); \
+        groupMemoryBarrier(); \
         for (uint w_ = lane; w_ < 32u; w_ += LS) { \
             uint word_ = 0u; \
             for (uint q_ = 0u; q_ < 4u; q_++) { \

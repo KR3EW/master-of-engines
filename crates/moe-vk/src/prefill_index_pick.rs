@@ -97,6 +97,9 @@ pub fn pick_words() -> u32 {
     1 + 2 * CAP
 }
 
+// `barrier()` orders shared memory only. Where a lane reads a word of a buffer that another one
+// writes, or the other way round, a barrier between them needs `groupMemoryBarrier()` on both
+// sides: the release and the acquire have to name buffers, and the workgroup is far enough.
 const COMMON: &str = r#"
 layout(std430, set = 0, binding = 2) buffer B2u { uint u[]; } AWU;
 layout(std430, set = 0, binding = 3) readonly buffer B3v { vec4 v[]; } K;
@@ -194,8 +197,9 @@ layout(std430, set = 0, binding = 5) writeonly buffer B5 { uint s[]; } SET;
 void main() {
     uint lane = gl_LocalInvocationID.x;
     for (uint i = lane; i < LCAP / 32u; i += LS) MAP.m[i] = 0u;
+    groupMemoryBarrier();
     barrier();
-    memoryBarrierBuffer();
+    groupMemoryBarrier();
     for (uint i = lane; i < LISTS * TOPK; i += LS) {
         uint row = pc.p[11] + (i / TOPK) * STRIDE;
         uint s = AWU.u[pc.p[10] + row * TOPK + i % TOPK];
@@ -203,8 +207,9 @@ void main() {
         // from those of another conversation.
         if (s < pc.p[5] + pc.p[9]) atomicOr(MAP.m[s >> 5u], 1u << (s & 31u));
     }
+    groupMemoryBarrier();
     barrier();
-    memoryBarrierBuffer();
+    groupMemoryBarrier();
     uint n = 0u;
     for (uint w0 = 0u; w0 < LCAP / 32u; w0 += LS) {
         uint w = w0 + lane < LCAP / 32u ? MAP.m[w0 + lane] : 0u;
@@ -302,19 +307,24 @@ void main() {
                 uint k = i < n ? KEY(i) : 0u;
                 uint s = i < n ? POS(i) : 0u;
                 uint eq = (i < n && k == prefix) ? 1u : 0u;
+                // Another lane may write where this one has read: the sums below have the barriers
+                // in between.
+                groupMemoryBarrier();
                 uint before;
                 uint total;
                 SCAN_SUM(eq, before, total)
                 uint take = (i < n && k > prefix) || (eq == 1u && ties + before < want) ? 1u : 0u;
                 ties += total;
                 SCAN_SUM(take, before, total)
+                groupMemoryBarrier();
                 if (take == 1u) {
                     POS(done + before) = s;
                     KEY(done + before) = k;
                 }
                 done += total;
+                groupMemoryBarrier();
                 barrier();
-                memoryBarrierBuffer();
+                groupMemoryBarrier();
             }
             n = TOPK;
         }
@@ -332,11 +342,13 @@ void main() {
             POS(k++) = (w0 + lane) * 32u + uint(findLSB(w));
             w &= w - 1u;
         }
+        groupMemoryBarrier();
         barrier();
-        memoryBarrierBuffer();
+        groupMemoryBarrier();
         for (uint i = lane; i < total; i += LS) KEY(n + i) = exact(POS(n + i));
+        groupMemoryBarrier();
         barrier();
-        memoryBarrierBuffer();
+        groupMemoryBarrier();
         n += total;
         seen += total;
         w0 += LS;
@@ -392,12 +404,14 @@ void main() {
         }
         n += total;
     }
+    groupMemoryBarrier();
     barrier();
-    memoryBarrierBuffer();
+    groupMemoryBarrier();
     uint kept = (sum + step_ - 1u) / step_;
     for (uint i = lane; i < kept; i += LS) KEY(i) = exact(POS(i));
+    groupMemoryBarrier();
     barrier();
-    memoryBarrierBuffer();
+    groupMemoryBarrier();
     uint prefix;
     uint want;
     KTH(KEY, kept)

@@ -68,6 +68,16 @@ and says what to look at in the log and in `/v1/moe/stats`.
 - `--grow-context --disk-dir`: an idle conversation was closed without being written when a prompt under way needed its memory,
   and `--keep-free` was lowered to 8 GB for a while although the disk would have kept the conversation.
 - A request in the background that had to make room ended with an error. Now it is computed later.
+- Twenty-two kernels relied on an order that Vulkan does not promise: one lane of a workgroup read a place in a buffer
+  and another one wrote it, or the other way round, with no barrier in between, with one that orders shared memory only,
+  or with one that names buffers on one side only. **We have never seen a wrong result.**
+  - The choice of index positions in prompts of more than 131,072 tokens with `--grow-context`. Also in 0.2.1-rc.1, 0.2.2
+    and 0.2.3; 0.2.0 has neither the switch nor these kernels in its profile. Here the machine code of Mesa 26.3.2 lacks a
+    wait it needs. A lane could read a position before it is written, and the attention could then get other positions.
+  - The keys and the state of the GDP mixers in every prompt: from 0.2.0 on. Rounding with `--conversation-format fp8`:
+    from 0.2.1-rc.1 on. The check of `top_k` and `top_p` in the screened output matrix: from 0.2.2 on. What these write
+    depends on everything that was read before, so we expect no effect on a device.
+  - Computed on a processor, old and new kernels give the same bits. The kernel cache of 0.2.3 does not fit.
 
 ## 0.2.3
 
