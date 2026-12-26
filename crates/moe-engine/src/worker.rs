@@ -95,6 +95,9 @@ pub(crate) struct ConvRec<C> {
     pub(crate) pinned: Vec<usize>,
     /// Tokens of the last prompt read into it.
     pub(crate) asked: usize,
+    /// Its prompt is read in part and will be gone on with: the last checkpoint is all there is
+    /// of it, so it stays as long as the conversation.
+    pub(crate) begun: bool,
 }
 
 impl<C> ConvRec<C> {
@@ -109,6 +112,7 @@ impl<C> ConvRec<C> {
             ahead: Vec::new(),
             pinned: Vec::new(),
             asked: 0,
+            begun: false,
         }
     }
 }
@@ -299,7 +303,10 @@ impl<B: Backend> Core<B> {
             let victim = self
                 .convs
                 .iter()
-                .filter(|(id, r)| **id != keep && !r.busy && !r.checkpoints.is_empty())
+                .filter(|(id, r)| {
+                    let least = usize::from(r.begun);
+                    **id != keep && !r.busy && r.checkpoints.len() > least
+                })
                 .max_by_key(|(_, r)| r.checkpoints.len())
                 .map(|(id, _)| *id)
                 .or_else(|| {
@@ -2073,6 +2080,7 @@ impl<B: Backend> Worker<B> {
             if let Some(rec) = core.convs.get_mut(&job.conv) {
                 rec.busy = false;
                 rec.last_used = self.clock;
+                rec.begun = job.writing_since.is_none() && !job.background;
             }
         } else {
             core.convs.remove(&job.conv);
@@ -2475,6 +2483,7 @@ impl<B: Backend> Worker<B> {
                     ahead: Vec::new(),
                     pinned: Vec::new(),
                     asked: 0,
+                    begun: false,
                 };
                 save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
                 core.convs.insert(id, copy);
@@ -2525,6 +2534,7 @@ impl<B: Backend> Worker<B> {
                 ahead: Vec::new(),
                 pinned: Vec::new(),
                 asked: 0,
+                begun: false,
             },
         );
         Ok((id, 0))
@@ -2980,6 +2990,11 @@ impl<B: Backend> Worker<B> {
             let same = |b: &Begun| b.submitted == submitted && request.seed == Some(b.seed);
             let begun = self.begun.iter().position(same);
             let begun = begun.map(|i| self.begun.swap_remove(i));
+            if let Some(b) = &begun
+                && let Some(rec) = self.core.borrow_mut().convs.get_mut(&b.conv)
+            {
+                rec.begun = false;
+            }
             if sink.cancelled() {
                 self.totals.cancelled += 1;
                 continue;
@@ -3730,7 +3745,10 @@ impl<B: Backend> Worker<B> {
             }
             let pending = job.prefill.as_ref().map_or(0, |task| {
                 let at = &task.request().checkpoints_at;
-                at.iter().filter(|&&p| p > job.read as u64).count()
+                // Of the ends of chunks only the latest is kept ([`Job::resume`]).
+                let kept =
+                    |p: &&u64| **p > job.read as u64 && !job.resume.contains(&(**p as usize));
+                at.iter().filter(kept).count()
             });
             // A long prompt can be resumed at the latest end of a chunk; the one before it stays
             // until that is there.

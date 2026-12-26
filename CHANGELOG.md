@@ -2,35 +2,44 @@
 
 ## 0.2.4
 
-Not released yet.
+Not released yet. **Nothing here has run on a device,** and all times are computed.
 
-### Added
+### What changes without a new switch
 
-- `--grow-context` goes with `--users 2`, `4` and `8`. No answer ends because others need the memory: it pauses, or gives its
-  memory up and goes on later with the same tokens. The start log and `docs/server.md` say how many conversations fit.
-- `write.fast.draft_group` = `together` also with `--grow-context`.
-- With `--disk-dir` the conversation that would go next is written while others are served, so that nobody waits for it.
-- `--grow-context` gives memory back when other programs on the machine need it, also while a prompt is read, and before the
-  system would end programs. `docs/server.md` has an example for agents with long conversations.
-- If the memory of the machine runs out, the system ends this server before other programs (`oom_score_adj`);
-  `--oom-first off` switches it off. Conversations that are on disk already give their memory back first and at once.
-- `moe serve --priority asked`: an answer with `service_tier: "priority"` or `"fast"` begins sooner while others write, and
-  with `auto` also short conversations beside very long ones. Off by default; the tokens are the same.
-- With several users a long prompt lets requests pass that are read much sooner, and goes on where it stopped. On by default;
-  `--read-in-turns off` switches it off. The tokens are the same.
+- **A long prompt lets short ones pass** (with `--users 2` or more). Until now a request waited until the prompt before it was
+  read to its end, up to eight minutes with 500,000 tokens. Now the reading stops at the end of a chunk for a request that is
+  read much sooner, and goes on from there. Long prompts end about a fifth later. `--read-in-turns off` brings back the old order.
+- **If the memory of the machine runs out, the system ends this server first** and not some other program, because Linux does
+  not count GPU memory. The server raises its own `oom_score_adj` at the start and says so in the log, unless you have set a
+  score yourself. `--oom-first off` leaves it as it was.
+- **With `--grow-context` memory goes back to other programs sooner.** The free memory is looked at four times a second. What
+  is on disk already goes first and at once, then idle conversations are written to disk, and answers give way only when a
+  quarter of `--keep-free` is left. Memory also goes back while a long prompt is read.
+- **With `--disk-dir` the conversation that would go next is written while others are served,** so that nobody waits for it.
 - Streams that wait for memory or for their turn get a comment line every ten seconds.
+
+### New switches, off unless you set them
+
+- **`--grow-context` with `--users 2`, `4` and `8`.** No answer ends because others need the memory: it pauses, or gives its
+  memory up and goes on later with the same tokens. The start log says how many long conversations fit.
+- **`--priority asked`:** an answer with `service_tier: "priority"` or `"fast"` begins sooner while others write, for the one a
+  person waits for beside agents. `--priority auto` does the same for short conversations beside very long ones.
+- `write.fast.draft_group` = `together` also with `--grow-context`.
+
+The tokens are the same with every one of them. `docs/server.md` has an example for agents with long conversations, and says
+what to look at in the log and in `/v1/moe/stats`.
 
 ### Fixed
 
-- `--grow-context --disk-dir`, also with one user: when a conversation came back from disk while the last answer was read
-  again, that answer kept its memory until the server stopped.
-- With `--disk-dir` an idle conversation was closed without being written when a prompt under way needed its memory, and
-  `--keep-free` was lowered to 8 GB for a while although the disk would have kept the conversation.
-- `--grow-context`: a prompt longer than any before could end with "out of conversation memory" although idle conversations
-  could have made room for the memory it is read with.
+- `--grow-context`: a prompt longer than any before could end with "out of conversation memory" although finished
+  conversations could have made room. Also in 0.2.2 and 0.2.3, with one user too.
+- Without `--grow-context` a very long prompt could take finished conversations their last point to go on from, and their next
+  turn was read from the start. Also in 0.2.2 and 0.2.3.
+- `--grow-context --disk-dir`: when a conversation came back from disk while the last answer was read again, that answer kept
+  its memory until the server stopped. Also in 0.2.2 and 0.2.3, with one user too.
+- `--grow-context --disk-dir`: an idle conversation was closed without being written when a prompt under way needed its memory,
+  and `--keep-free` was lowered to 8 GB for a while although the disk would have kept the conversation.
 - A request in the background that had to make room ended with an error. Now it is computed later.
-
-None of this has run on a device.
 
 ## 0.2.3
 

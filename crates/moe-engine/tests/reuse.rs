@@ -77,6 +77,8 @@ impl Drop for Point {
 struct Counters {
     /// Not 0: a chunk takes a millisecond.
     slow: AtomicU64,
+    /// Not 0: other programs need memory.
+    short: AtomicU64,
     prompt_rows: AtomicU64,
     loads: AtomicU64,
     live: Arc<AtomicUsize>,
@@ -353,6 +355,9 @@ impl Backend for Rounding {
     }
     fn make_room(&mut self, tokens: u64) -> Result<bool, ToyError> {
         Ok(self.tokens_left() >= tokens)
+    }
+    fn tend_memory(&mut self, _: bool) -> Result<bool, ToyError> {
+        Ok(self.counters.short.load(Relaxed) > 0)
     }
     fn page_size(&self) -> Option<usize> {
         Some(PAGE)
@@ -1648,4 +1653,104 @@ fn turns_go_together_with_the_other_rules() {
     assert_eq!(last.collect().unwrap().0, cold(&summary));
     let stats = s.engine.stats();
     assert!(stats.read_pauses >= 1 && stats.failed == 0, "{stats:?}");
+}
+
+/// Other programs need memory while a prompt waits half read: what was read goes to disk and
+/// comes back, or its client leaves meanwhile, or the disk is full at once or in the middle.
+#[test]
+fn a_prompt_that_stopped_goes_to_disk_and_comes_back() {
+    let (long, urgent) = (text(960, 40_000), text(961, 20_000));
+    let (want, want_urgent) = (cold(&long), cold(&urgent));
+    let wait = |s: &Setup, what: &str, done: &dyn Fn(&moe_engine::EngineStats) -> bool| {
+        let begun = std::time::Instant::now();
+        while !done(&s.engine.stats()) {
+            assert!(
+                begun.elapsed().as_secs() < 30,
+                "{what}: {:?}",
+                s.engine.stats()
+            );
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    };
+    for (case, max_bytes, leaves) in [
+        ("comes back", 1u64 << 30, false),
+        ("client leaves", 1 << 30, true),
+        ("full at once", 100, false),
+        ("full in the middle", 20_000, false),
+    ] {
+        let dir = format!(
+            "moe-turns-{}-{}",
+            case.replace(' ', "-"),
+            std::process::id()
+        );
+        let dir = std::env::temp_dir().join(dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = setup_turns(true, |c| {
+            c.priority = Priority::Asked;
+            c.disk = Some(moe_engine::DiskOptions {
+                shelf: moe_engine::shelf::ShelfConfig {
+                    dir: dir.clone(),
+                    keep: moe_engine::shelf::Keep::Run,
+                    max_bytes,
+                    max_bytes_per_day: 1 << 40,
+                    page: PAGE,
+                    origin: "test".into(),
+                },
+                min_tokens: 512,
+            });
+        });
+        let answer = begin(&s, &long, |_| {});
+        assert!(read_up_to(&answer, 8000));
+        let passes = begin(&s, &urgent, |r| r.urgent = true);
+        wait(&s, "it stops", &|e| e.read_pauses == 1);
+        s.counters.short.store(1, Relaxed);
+        wait(&s, "it goes", &|e| e.room_evictions == 1);
+        s.counters.short.store(0, Relaxed);
+        let full = max_bytes < 1 << 30;
+        let stats = s.engine.stats();
+        assert_eq!(
+            (stats.disk_saved > 0, stats.disk_errors > 0),
+            (!full, full),
+            "{case}"
+        );
+        assert_eq!(stats.active, 1, "{case}: the other one is still being read");
+        if leaves {
+            drop(answer);
+            assert_eq!(passes.collect().unwrap().0, want_urgent);
+            wait(&s, "nothing is left", &|e| e.active + e.queued == 0);
+            // Whoever asks the same again has what was read.
+            let (got, cached, _) = s.ask(&long);
+            assert_eq!(got, want);
+            assert!(cached >= 8000 - 512, "{cached}");
+        } else {
+            assert_eq!(passes.collect().unwrap().0, want_urgent, "{case}");
+            let (got, end) = answer.collect().unwrap();
+            assert_eq!(got, want, "{case}");
+            assert_eq!((end.finish, end.cached_tokens), (Finish::Length, 0));
+        }
+        let stats = s.engine.stats();
+        let rows = s.counters.prompt_rows.load(Relaxed) as usize;
+        println!("{case}: {} fetched, {rows} rows", stats.disk_fetched);
+        assert_eq!((stats.failed, stats.disk_fetched > 0), (0, !full), "{case}");
+        let most = long.len() + urgent.len() + if full { 16_000 } else { 512 };
+        assert!(rows <= most, "{case}: {rows} rows read");
+        s.engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Reading a long prompt leaves finished conversations where they can be gone on with, however
+/// many chunks it has.
+#[test]
+fn a_long_prompt_leaves_finished_conversations_alone() {
+    let s = setup_turns(true, |c| c.max_active = 2);
+    let chats: Vec<Vec<u32>> = (0..3).map(|c| text(970 + c, 3000)).collect();
+    let answers: Vec<Vec<u32>> = chats.iter().map(|chat| s.ask(chat).0).collect();
+    s.ask(&text(980, 40_000));
+    for (chat, answer) in chats.iter().zip(&answers) {
+        let next = turn(chat, answer, 990, 20);
+        let (got, cached, _) = s.ask(&next);
+        assert_eq!(got, cold(&next));
+        assert!(cached + 8 >= chat.len(), "{cached} of {}", chat.len());
+    }
 }
