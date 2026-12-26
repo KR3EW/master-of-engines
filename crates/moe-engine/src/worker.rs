@@ -2802,6 +2802,13 @@ impl<B: Backend> Worker<B> {
         prompt.len() > min && prompt.len() > self.held_reuse(prompt) + min
     }
 
+    /// Whether a request waits until it is known what of its conversation is on disk, or until
+    /// that is here.
+    fn asks_the_disk(&self) -> bool {
+        let asks = |d: &Disk<Waiting>| d.fetching.is_some() || !d.queue.is_empty();
+        self.disk.as_ref().is_some_and(asks)
+    }
+
     /// Whether the disk needs the worker again soon.
     fn disk_active(&self) -> bool {
         self.disk.as_ref().is_some_and(Disk::busy) || self.next_to_save().is_some()
@@ -5128,12 +5135,14 @@ pub(crate) fn run<B: Backend>(
             }
             // A request that follows at once finds nothing begun.
             let early = match worker.to_settle {
-                Some(_) => match stage::recv_timeout(&rx, worker.config.settle_after) {
-                    Ok(command) => Some(Some(command)),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => Some(None),
-                },
-                None => None,
+                Some(_) if !worker.asks_the_disk() => {
+                    match stage::recv_timeout(&rx, worker.config.settle_after) {
+                        Ok(command) => Some(Some(command)),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => Some(None),
+                    }
+                }
+                _ => None,
             };
             let tends = worker.core.borrow().backend.tends_memory() || worker.disk.is_some();
             // Who waited for the server asks at once and should not meet a round of the proof.
@@ -5204,6 +5213,14 @@ pub(crate) fn run<B: Backend>(
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => break None,
+                    }
+                }
+                // Reading an answer again is for when nobody waits. A request whose conversation
+                // comes from the disk does, although it stands in another queue.
+                if worker.asks_the_disk() {
+                    worker.tend_disk();
+                    if !worker.idle() {
+                        continue 'serve;
                     }
                 }
                 match rx.try_recv() {
