@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.4
+
+Not released yet.
+
+### Added
+
+- `--grow-context` goes with `--users 2`, `4` and `8`. No answer ends because others need the memory: it pauses, or gives its
+  memory up and goes on later with the same tokens. The start log and `docs/server.md` say how many conversations fit.
+- `write.fast.draft_group` = `together` also with `--grow-context`.
+- With `--disk-dir` the conversation that would go next is written while others are served, so that nobody waits for it.
+- Streams that wait for memory or for their turn get a comment line every ten seconds.
+
+### Fixed
+
+- `--grow-context --disk-dir`, also with one user: when a conversation came back from disk while the last answer was read
+  again, that answer kept its memory until the server stopped.
+- A request in the background that had to make room ended with an error. Now it is computed later.
+
+None of this has run on a device.
+
 ## 0.2.3
 
 What is new since 0.2.2. Which versions are released is on the

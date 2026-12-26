@@ -217,6 +217,25 @@ The start log says in one sentence what fits (event `conversation_room`), and if
     The free memory is not enough for 8 conversations of 524288 tokens at the same time (fp8):
     2 of them fit, or 8 fit with up to 131000 tokens each.
 
+About so many conversations stay in memory on a machine with 128 GB, computed with 16 GB for everything else:
+
+| Tokens of each | `f32` | `f16` | `fp8` |
+|---:|---:|---:|---:|
+| 100,000 | 12 | 22 | 39 |
+| 250,000 | 4 | 9 | 17 |
+| 500,000 | 2 | 4 | 9 |
+| 1,000,000 | 1 | 2 | 4 |
+
+If you go back and forth between more of them than that, use `--disk-dir` (below). Without it the ones that do
+not fit are read again from their text, which takes minutes for a long one.
+
+`--users` may be more than one. When the memory is not enough for all answers being written, idle conversations
+go first, then the answer that began last pauses until another one has ended. If all of them wait, the one that
+began last gives its memory up and is computed once more: the client gets a pause, then the rest of the same
+answer. The oldest answer never gives way. Only an answer that is alone and has all the memory ends early, with
+`length`. Streams get a comment line every ten seconds while they wait. `cache.room_pauses`, `room_restarts` and
+`room_stops` in `/v1/moe/stats` count this. `--copy-blocks` does not go with it for more than one user.
+
 `--conversation-format` chooses how the keys and values of conversations are kept:
 
 | Format | Memory per 500,000 tokens | |
@@ -232,7 +251,8 @@ the device profile decides.
 
 A conversation of 500,000 tokens takes about 11.5 GB of memory with Mistral 5 Nano and many
 minutes to read again. With `--grow-context --disk-dir DIR` finished conversations are written
-to `DIR` while the server has nothing else to do. When their memory is needed they go, and the
+to `DIR` while the server has nothing else to do, and while others are served if memory is about to run
+short. When their memory is needed they go, and the
 next request that continues one gets it back from disk, with the same bits. Only that request
 waits; the others go on. Whatever goes wrong with the disk costs reading the prompt again, never
 a wrong token.
@@ -253,6 +273,8 @@ a wrong token.
   was changed or damaged is noticed and not used.
 - **How much:** about 23 KB per token once, and about 32 MB per finished turn. Pages that are
   there already are not written again, and conversations with a common beginning share them.
+  Several agents with long conversations need more than the defaults: when a limit is reached, what
+  no longer fits into memory is read again. Look at `disk_errors` in `/v1/moe/stats`.
 - **After an update** of the server, the graphics driver, its settings or the weights the old files are not
   used, and the conversations are read again from their text. That holds for another package of the same
   driver version too. With `--disk-keep restarts` such files stay, encrypted, with the key beside them, until

@@ -1330,6 +1330,11 @@ fn costly<C>(rec: &ConvRec<C>, clock: u64, from: usize) -> bool {
     rec.tokens.len() >= from && clock.saturating_sub(rec.last_used) <= 2 * COSTLY_REQUESTS
 }
 
+/// How much longer reading a long conversation again takes than getting it from a hard disk: about
+/// six minutes against forty seconds with 500,000 tokens. One the disk did not take, because of
+/// its daily limit, stays that much longer.
+const READ_AGAIN: f64 = 8.0;
+
 /// The least valuable idle conversation ([`keep_value`]), a [`costly`] one last. With `spare_last` the one that ended
 /// last stays while another can go: its next turn is the likeliest request.
 fn least_idle<B: Backend>(core: &Core<B>, clock: u64, spare_last: bool) -> Option<u64> {
@@ -1340,12 +1345,17 @@ fn least_idle<B: Backend>(core: &Core<B>, clock: u64, spare_last: bool) -> Optio
         .filter(|id| {
             spare_last && idle().any(|(other, rec)| other != id && !costly(rec, clock, core.costly))
         });
+    let value = |id: &u64, rec: &ConvRec<B::Checkpoint>| {
+        let end = rec.checkpoints.last().map_or(0, |c| c.0);
+        let lost = (core.on_disk.as_ref()).is_some_and(|d| d.refused.get(id) == Some(&end));
+        keep_value(rec, clock) * if lost { READ_AGAIN } else { 1.0 }
+    };
     idle()
         .filter(|(id, _)| Some(**id) != last)
         .min_by(|(a_id, a), (b_id, b)| {
             costly(a, clock, core.costly)
                 .cmp(&costly(b, clock, core.costly))
-                .then(keep_value(a, clock).total_cmp(&keep_value(b, clock)))
+                .then((value(a_id, a)).total_cmp(&value(b_id, b)))
                 .then(a.last_used.cmp(&b.last_used))
                 .then(a_id.cmp(b_id))
         })
@@ -2313,7 +2323,8 @@ impl<B: Backend> Worker<B> {
     }
 
     /// The finished conversation to write next: the one whose memory is needed, else, while
-    /// nothing is asked of the engine, the one used longest ago.
+    /// nothing is asked of the engine, the one used longest ago. With requests all the time and
+    /// memory about to run short the one that would go next: then nobody waits for it.
     fn next_to_save(&self) -> Option<(u64, usize)> {
         let core = self.core.borrow();
         let on_disk = core.on_disk.as_ref()?;
@@ -2326,9 +2337,19 @@ impl<B: Backend> Worker<B> {
             && self.waiting.is_empty()
             && self.to_settle.is_none()
             && self.settling.is_none();
+        if !quiet {
+            let longest = core.convs.values().map(|rec| rec.tokens.len()).max()?;
+            if self.settling.is_some() || core.backend.tokens_left() > longest as u64 {
+                return None;
+            }
+            let id = least_idle(&core, self.clock, true)?;
+            let rec = &core.convs[&id];
+            let goes = on_disk.wants(id, end(rec)) && !crate::pictures::any(&rec.tokens);
+            return goes.then(|| (id, end(rec)));
+        }
         core.convs
             .iter()
-            .filter(|(id, rec)| quiet && !rec.busy && on_disk.wants(**id, end(rec)))
+            .filter(|(id, rec)| !rec.busy && on_disk.wants(**id, end(rec)))
             .filter(|(_, rec)| !crate::pictures::any(&rec.tokens))
             .min_by_key(|(id, rec)| (rec.last_used, **id))
             .map(|(&id, rec)| (id, end(rec)))
