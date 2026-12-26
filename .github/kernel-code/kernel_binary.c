@@ -2,6 +2,8 @@
  *
  * usage: kernel_binary full    <layout> <out dir> <file.spv> <mark32.bin> <long32.bin> <mark64.bin> [<same kernel, other assembler>]
  *        kernel_binary foreign <layout of the other driver> <dir with its binaries> <file.spv>
+ *        kernel_binary arrive  <layout> <out dir> <file.spv> <expected.txt> [<own code> <vector registers> <shared bytes> <lanes a workgroup>]
+ *                              what a kernel finds in its registers when it starts
  *        kernel_binary broken  <layout> <file.spv>      a wrong length under a right checksum
  *
  * Works with a driver on a device that does nothing (drm-shim): commands are recorded, never
@@ -331,9 +333,9 @@ void *mmap64(void *at, size_t n, int prot, int flags, int fd, off_t offset) { re
 #endif
 
 /* Our view of `n` bytes at an address of the device, of which the commands give 40 bits. */
-static u8 *view(u64 address, size_t n, u32 *block, u64 *offset) {
+static u8 *look(u64 address, int bits, size_t n, u32 *block, u64 *offset) {
     for (u32 i = n_placed < 65536 ? n_placed : 65536; i-- > 0;) {
-        u64 d = (address - placed[i].at) & ((1ull << 40) - 1);
+        u64 d = (address - placed[i].at) & ((1ull << bits) - 1);
         if (d >= placed[i].size) continue;
         *block = placed[i].block, *offset = placed[i].offset + d;
         for (u32 k = n_mapped < 65536 ? n_mapped : 65536; k-- > 0;)
@@ -342,6 +344,8 @@ static u8 *view(u64 address, size_t n, u32 *block, u64 *offset) {
     }
     return NULL;
 }
+
+static u8 *view(u64 address, size_t n, u32 *block, u64 *offset) { return look(address, 40, n, block, offset); }
 
 /* Address of the bytes in memory of the device; *count: how often they are there. */
 static u8 *find(const u8 *what, size_t n, int *count, Region *in) {
@@ -357,7 +361,7 @@ static u8 *find(const u8 *what, size_t n, int *count, Region *in) {
     return found;
 }
 
-typedef struct { u32 lo, rsrc1, rsrc2, rsrc3, start; int seen; } Commands;
+typedef struct { u32 lo, rsrc1, rsrc2, rsrc3, start, user[16], threads[3]; int seen; } Commands;
 
 /* The last start of X x 5 x 3 workgroups in the recorded commands and the registers set before it. */
 static Commands commands(u32 x) {
@@ -374,7 +378,10 @@ static Commands commands(u32 x) {
                 u32 count = w[j] >> 16 & 0x3fff, reg = w[j + 1] & 0xffff;
                 for (u32 r = 0; r < count && j + 2 + r < k; r++) {
                     u32 v = w[j + 2 + r];
-                    switch (0xb000 + 4 * (reg + r)) {
+                    u32 at = 0xb000 + 4 * (reg + r);
+                    if (at >= 0xb900 && at < 0xb940) c.user[(at - 0xb900) / 4] = v;
+                    if (at >= 0xb81c && at < 0xb828) c.threads[(at - 0xb81c) / 4] = v;
+                    switch (at) {
                     case 0xb830: c.lo = v; break;
                     case 0xb848: c.rsrc1 = v; break;
                     case 0xb84c: c.rsrc2 = v; break;
@@ -400,6 +407,10 @@ static PFN_vkDestroyShaderEXT destroy;
 static PFN_vkGetShaderBinaryDataEXT data_of;
 static PFN_vkCmdBindShadersEXT bind_shaders;
 static u8 identity[16];
+static VkPhysicalDevice chip;
+
+/* As many as the engine binds. */
+enum { BINDINGS = 6 };
 
 static void open_device(void) {
     static const char *want[] = {"VK_EXT_shader_object", "VK_KHR_cooperative_matrix", "VK_KHR_workgroup_memory_explicit_layout"};
@@ -411,6 +422,7 @@ static void open_device(void) {
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkResult r = vkEnumeratePhysicalDevices(inst, &n, &pd);
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n == 0) { printf("FAIL\t\tdevice\tnone\n"); exit(1); }
+    chip = pd;
     VkPhysicalDeviceShaderObjectPropertiesEXT so = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT};
     VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = &so};
     VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
@@ -447,15 +459,15 @@ static void open_device(void) {
     data_of = (PFN_vkGetShaderBinaryDataEXT)vkGetDeviceProcAddr(dev, "vkGetShaderBinaryDataEXT");
     bind_shaders = (PFN_vkCmdBindShadersEXT)vkGetDeviceProcAddr(dev, "vkCmdBindShadersEXT");
 
-    VkDescriptorSetLayoutBinding b[8];
-    for (u32 i = 0; i < 8; i++)
+    VkDescriptorSetLayoutBinding b[BINDINGS];
+    for (u32 i = 0; i < BINDINGS; i++)
         b[i] = (VkDescriptorSetLayoutBinding){.binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
-    VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 8, .pBindings = b};
+    VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = BINDINGS, .pBindings = b};
     CHECK(vkCreateDescriptorSetLayout(dev, &li, NULL, &sets));
     VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 64};
     VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
     CHECK(vkCreatePipelineLayout(dev, &pi, NULL, &pipes));
-    VkDescriptorPoolSize ps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8};
+    VkDescriptorPoolSize ps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = BINDINGS};
     VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     VkDescriptorPool dpool;
     CHECK(vkCreateDescriptorPool(dev, &dp, NULL, &dpool));
@@ -487,6 +499,8 @@ static Bytes binary(VkShaderEXT s) {
 
 static int same(Bytes a, Bytes b) { return a.n == b.n && !memcmp(a.p, b.p, a.n); }
 
+enum { PUSH = 0x50430000, MARK = 0x42554600 };
+
 static Commands record(VkShaderEXT s, u32 x) {
     VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     VkCommandBuffer c;
@@ -496,7 +510,8 @@ static Commands record(VkShaderEXT s, u32 x) {
     VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
     bind_shaders(c, 1, &stage, &s);
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipes, 0, 1, &descriptors, 0, NULL);
-    u32 push[16] = {0};
+    u32 push[16];
+    for (u32 i = 0; i < 16; i++) push[i] = PUSH + i;
     vkCmdPushConstants(c, pipes, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, push);
     vkCmdDispatch(c, x, 5, 3);
     CHECK(vkEndCommandBuffer(c));
@@ -675,6 +690,160 @@ static int foreign(char **a) {
     return failed;
 }
 
+/* ---------------------------------------------------------------- what a kernel finds when it starts */
+
+static u32 size_of(u32 binding) { return 4096 + 256 * binding; }
+
+/* A buffer of its own size with its own mark behind every binding. */
+static void bind_buffers(void) {
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(chip, &mp);
+    for (u32 i = 0; i < BINDINGS; i++) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size_of(i), .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        VkBuffer b;
+        CHECK(vkCreateBuffer(dev, &bi, NULL, &b));
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(dev, b, &mr);
+        u32 t = 0;
+        while (t < mp.memoryTypeCount && !(mr.memoryTypeBits >> t & 1 && mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) t++;
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t};
+        VkDeviceMemory m;
+        CHECK(vkAllocateMemory(dev, &ai, NULL, &m));
+        CHECK(vkBindBufferMemory(dev, b, m, 0));
+        void *p;
+        CHECK(vkMapMemory(dev, m, 0, VK_WHOLE_SIZE, 0, &p));
+        put(p, 0, MARK + i);
+        VkDescriptorBufferInfo di = {.buffer = b, .range = size_of(i)};
+        VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptors, .dstBinding = i, .descriptorCount = 1,
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &di};
+        vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
+    }
+}
+
+static struct { char name[32]; u32 value; } wanted[32];
+static int wants;
+
+static u32 want_of(const char *name) {
+    for (int i = 0; i < wants; i++) if (!strcmp(wanted[i].name, name)) return wanted[i].value;
+    fprintf(stderr, "nothing expected for %s\n", name);
+    exit(1);
+}
+
+/* The registers a start sets, against what the kernel was written for. */
+static void arrives(const char *name, Bytes b, Commands c, u32 x) {
+    char what[96];
+#define SAY(t) (snprintf(what, sizeof what, "%s: %s", name, t), what)
+    u32 set0 = want_of("set0"), first = want_of("push_first"), mask = want_of("push_mask"), grid = want_of("grid"), at = first;
+    for (u32 i = 0; i < 16; i++)
+        if (mask >> i & 1) {
+            must(c.user[at] == PUSH + i, SAY("push constant"), "word %u in s%u: %08x", i, at, c.user[at]);
+            at++;
+        }
+    must(at == grid && c.user[grid] == x && c.user[grid + 1] == 5 && c.user[grid + 2] == 3, SAY("numbers of workgroups"), "s%u to s%u: %u %u %u", grid, grid + 2, c.user[grid], c.user[grid + 1], c.user[grid + 2]);
+    u32 r2 = field(b, "rsrc2");
+    must((r2 >> 1 & 31) == want_of("user") && (r2 >> 7 & 7) == want_of("ids") && (r2 >> 10 & 1) == 1, SAY("workgroup and wave after them"), "%u set by the start, then ids %u, then the wave: %08x", r2 >> 1 & 31, r2 >> 7 & 7, r2);
+    must((r2 >> 11 & 3) == want_of("lane_words") - 1, SAY("lane"), "field for v0 and up: %u", r2 >> 11 & 3);
+    /* The set: the start gives the lower half of its address, the code puts in the upper one. */
+    u64 set = (u64)want_of("upper") << 32 | c.user[set0], offset;
+    u32 block;
+    u8 *d = look(set, 48, 16 * BINDINGS, &block, &offset);
+    if (!must(d != NULL, SAY("descriptor set"), "s%u: %08x, with the upper half %08x", set0, c.user[set0], want_of("upper"))) return;
+    for (u32 i = 0; i < BINDINGS; i++) {
+        u32 w[4];
+        memcpy(w, d + 16 * i, 16);
+        u8 *p = look((u64)(w[1] & 0xffff) << 32 | w[0], 48, 4, &block, &offset);
+        must(p && get(p, 0) == MARK + i && w[2] == size_of(i), SAY("buffer"), "binding %u at byte %u: %08x %08x %08x %08x, bit 14 of the second word %u", i, 16 * i, w[0], w[1], w[2], w[3], w[1] >> 14 & 1);
+    }
+#undef SAY
+}
+
+/* The same module for another number of lanes a workgroup: a stand-in with the same interface. */
+static Bytes regroup(Bytes spv, u32 lanes) {
+    Bytes b = {aligned_alloc(16, (spv.n + 31) & ~(size_t)15), spv.n};
+    memcpy(b.p, spv.p, spv.n);
+    int done = 0;
+    for (size_t i = 20; i + 24 <= b.n; i += 4 * (size_t)(get(b.p, i) >> 16)) {
+        if (!(get(b.p, i) >> 16)) break;
+        if ((get(b.p, i) & 0xffff) == 16 && get(b.p, i + 8) == 17) put(b.p, i + 12, lanes), done++;
+    }
+    must(done == 1, "stand-in for another workgroup", "%d places", done);
+    return b;
+}
+
+static int arrive(char **a, int n) {
+    read_layout(a[0]);
+    FILE *f = fopen(a[3], "r");
+    if (!f) { perror(a[3]); return 1; }
+    char line[256];
+    while (wants < 32 && fgets(line, sizeof line, f))
+        if (line[0] != '#' && sscanf(line, "%31s %i", wanted[wants].name, (int *)&wanted[wants].value) == 2) wants++;
+    fclose(f);
+    open_device();
+    module_name = strrchr(a[2], '/') ? strrchr(a[2], '/') + 1 : a[2];
+    bind_buffers();
+    Bytes spv = load(a[2]);
+    VkShaderEXT made;
+    CHECK(shader(spv, VK_SHADER_CODE_TYPE_SPIRV_EXT, &made));
+    Bytes own = binary(made);
+    const char *bad = find_start(own) ? fits(own) : "no start";
+    if (!must(!bad, "layout fits the driver's kernel", "%s", bad ? bad : "all sums")) return 1;
+    save(a[1], "driver.bin", own.p, own.n);
+    save(a[1], "driver.code", code_of(own), field(own, "exec_size"));
+    user(own);
+    const u8 *h = own.p + START;
+    struct { const char *name; u32 is; } facts[] = {
+        {"vgprs", field(own, "num_vgprs")}, {"lds", field(own, "lds_size")}, {"lanes", h[where("wave_size")]}, {"whole_wgp", h[where("wgp_mode")]},
+        {"group", get(h, where("block_size"))}, {"group", field(own, "workgroup_size")}, {"push_mask", field(own, "inline_mask")},
+        {"set0", h[where("user_set0")]}, {"push_first", h[where("user_inline_push")]}, {"grid", h[where("user_grid")]},
+        {"fetched", field(own, "rsrc3") >> 4 & 63}, {"user", field(own, "rsrc2") >> 1 & 31},
+    };
+    for (size_t i = 0; i < sizeof facts / sizeof *facts; i++)
+        must(facts[i].is == want_of(facts[i].name), "stand-in: as expected", "%s %u, expected %u", facts[i].name, facts[i].is, want_of(facts[i].name));
+    note("stand-in: code", "%u bytes, register words %08x %08x %08x", field(own, "exec_size"), field(own, "rsrc1"), field(own, "rsrc2"), field(own, "rsrc3"));
+    /* s_movk_i32 s1, <lower half of the upper half>, extended by its sign */
+    u32 upper = 0xb0000000 | (want_of("set0") + 1) << 16 | (want_of("upper") & 0xffff), times = 0;
+    for (u32 i = 0; i < field(own, "exec_size"); i += 4) times += get(code_of(own), i) == upper;
+    must(times == 1, "stand-in: sets the upper half of the address", "%08x, %u times", upper, times);
+    Commands c = record(made, 137);
+    must(c.threads[0] == want_of("group") && c.threads[1] == 1 && c.threads[2] == 1, "stand-in: lanes a workgroup in the commands", "%u %u %u", c.threads[0], c.threads[1], c.threads[2]);
+    arrives("stand-in", own, c, 137);
+    if (n < 8) return failed;
+
+    /* Our kernel. Its workgroup may differ from that of the stand-in: the start takes the number
+     * from the header, so it has to go there as well. */
+    u32 group = (u32)atoi(a[7]);
+    Own k = {"own", load(a[4]), (u32)atoi(a[5]), (u32)atoi(a[6]), 32};
+    note("own kernel", "%zu bytes, vgprs %u, shared %u, lanes a workgroup %u", k.code.n, k.vgprs, k.lds, group);
+    CHECK(shader(regroup(spv, group), VK_SHADER_CODE_TYPE_SPIRV_EXT, &made));
+    Bytes other = binary(made);
+    bad = fits(other);
+    must(!bad, "stand-in for this workgroup: layout fits", "%s", bad ? bad : "all sums");
+    Bytes by_hand = build(own, k), by_driver = build(other, k);
+    put(by_hand.p + START, where("block_size"), group), set(by_hand, "workgroup_size", group);
+    seal(by_hand);
+    char where_not[512] = "";
+    for (u32 i = 0; i < (u32)where("header"); i++)
+        if (by_hand.p[START + i] != by_driver.p[START + i]) snprintf(where_not + strlen(where_not), sizeof where_not - strlen(where_not), " %u", i);
+    must(!where_not[0], "own: header by hand and from a stand-in of its size are the same", "%s", where_not[0] ? where_not : "every byte");
+    Bytes both[] = {by_hand, by_driver};
+    static const char *names[] = {"own, header by hand", "own, header from the driver"};
+    for (int i = 0; i < 2; i++) {
+        char what[96];
+        bad = fits(both[i]);
+        snprintf(what, sizeof what, "%s: record", names[i]);
+        must(!bad, what, "%s, register words %08x %08x %08x", bad ? bad : "sound", field(both[i], "rsrc1"), field(both[i], "rsrc2"), field(both[i], "rsrc3"));
+        prove(names[i], both[i], 139 + 2 * i);
+        VkShaderEXT s;
+        if (shader(both[i], VK_SHADER_CODE_TYPE_BINARY_EXT, &s) != VK_SUCCESS || !s) continue;
+        c = record(s, 149 + 2 * i);
+        snprintf(what, sizeof what, "%s: lanes a workgroup in the commands", names[i]);
+        must(c.threads[0] == group && c.threads[1] == 1 && c.threads[2] == 1, what, "%u %u %u", c.threads[0], c.threads[1], c.threads[2]);
+        arrives(names[i], both[i], c, 149 + 2 * i);
+    }
+    save(a[1], "own.bin", by_hand.p, by_hand.n);
+    return failed;
+}
+
 static int broken(char **a) {
     read_layout(a[0]);
     open_device();
@@ -732,6 +901,7 @@ int main(int argc, char **argv) {
     int r = 2;
     if (argc >= 8 && !strcmp(argv[1], "full")) r = full(argv + 2, argc - 2);
     else if (argc == 5 && !strcmp(argv[1], "foreign")) r = foreign(argv + 2);
+    else if ((argc == 6 || argc == 10) && !strcmp(argv[1], "arrive")) r = arrive(argv + 2, argc - 2);
     else if (argc == 4 && !strcmp(argv[1], "broken")) r = broken(argv + 2);
     else if (argc == 2 && !strcmp(argv[1], "self")) r = self();
     else fprintf(stderr, "usage: see the head of the source\n");

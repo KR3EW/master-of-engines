@@ -1,0 +1,18 @@
+# What the product at the input of a GDP layer (pf16-wide-t128x256) finds when it starts, as read
+# from an earlier listing of the driver. The probe holds the driver to it.
+user 13
+set0 0
+# Words 0, 1, 2, 4 to 8 and 15 of the push constants, in s1 to s9.
+push_mask 0x81f7
+push_first 1
+# Numbers of workgroups in s10 to s12, x and y of the workgroup in s13 and s14, the wave in s15.
+grid 10
+ids 3
+lane_words 1
+upper 0xffff8000
+group 512
+lanes 32
+vgprs 192
+lds 33792
+whole_wgp 0
+fetched 63

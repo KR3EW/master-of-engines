@@ -74,7 +74,7 @@ jobs:
         run: |
           kc=.github/kernel-code
           mkdir -p "$RUNNER_TEMP/result/own"
-          for k in mark32:32 long32:32 mark64:64; do
+          for k in mark32:32 long32:32 mark64:64 dense3072:32; do
             python3 $kc/kernel_asm.py assemble "$kc/binary/${k%:*}.s" "$RUNNER_TEMP/result/own/${k%:*}.code" --wave "${k#*:}"
           done
           llvm-mc --version | head -n 2
@@ -113,7 +113,13 @@ jobs:
           done
           cat result/18a75f4cbf27bcce/checks.tsv
           grep -h '^FAIL' result/*/checks.tsv || true
-          cp kernels/18a75f4cbf27bcce.coop.spv result/
+          cp kernels/18a75f4cbf27bcce.coop.spv kernels/d1d051159ca0b4b6.coop.spv result/
+          # What the product at the input of a GDP layer finds in its registers, and the first
+          # kernel of our own in its place: 240 vector registers, 36864 shared bytes, 256 lanes.
+          mkdir result/arrive
+          LD_PRELOAD="$shim" ./kernel_binary arrive /opt/mesa/layout.txt result/arrive result/d1d051159ca0b4b6.coop.spv \
+            "$kc/binary/d1d051159ca0b4b6.txt" result/own/dense3072.code 240 36864 256 2> result/arrive/messages.txt | tee result/arrive/checks.tsv
+          [ "${PIPESTATUS[0]}" -eq 0 ] || bad=1
           # What the driver does is a result, not a condition. Our own check has to stop it.
           status=0
           LD_PRELOAD="$shim" ./kernel_binary broken /opt/mesa/layout.txt result/18a75f4cbf27bcce.coop.spv > result/broken.tsv 2>&1 || status=$?
@@ -213,6 +219,10 @@ jobs:
           # Does the way itself work with this driver and its own layout? A result, not a condition.
           LD_PRELOAD="$PWD/$shim" ./kernel_binary full "$layout" other/full "$spv" result/own/mark32.code result/own/long32.code result/own/mark64.code \
             2>> other/messages.txt | tee other/full.tsv || true
+          mkdir other/arrive
+          LD_PRELOAD="$PWD/$shim" ./kernel_binary arrive "$layout" other/arrive result/d1d051159ca0b4b6.coop.spv \
+            "$GITHUB_WORKSPACE/.github/kernel-code/binary/d1d051159ca0b4b6.txt" result/own/dense3072.code 240 36864 256 \
+            2>> other/messages.txt | tee other/arrive.tsv || true
           exit "$bad"
 
       - name: Pack
