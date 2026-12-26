@@ -155,6 +155,8 @@ pub(crate) enum Answer {
 pub(crate) struct Saving {
     pub(crate) conv: u64,
     pub(crate) len: usize,
+    /// Of the conversation when it was planned: another one is another text.
+    pub(crate) edition: u64,
     /// Pages still to send; `None`: not planned yet.
     pub(crate) missing: Option<VecDeque<usize>>,
     /// Pages sent and not written yet, and their bytes.
@@ -167,10 +169,11 @@ pub(crate) struct Saving {
 }
 
 impl Saving {
-    pub(crate) fn new(conv: u64, len: usize) -> Self {
+    pub(crate) fn new(conv: u64, len: usize, edition: u64) -> Self {
         Saving {
             conv,
             len,
+            edition,
             missing: None,
             under_way: VecDeque::new(),
             state_sent: false,
@@ -178,6 +181,11 @@ impl Saving {
             pages: 0,
             bytes: 0,
         }
+    }
+
+    /// Which conversation, how far, and which text.
+    pub(crate) fn what(&self) -> (u64, usize, u64) {
+        (self.conv, self.len, self.edition)
     }
 
     /// Whether so much is on its way that the next page has to wait.
@@ -283,6 +291,16 @@ impl OnDisk {
         len >= self.min_tokens
             && self.saved.get(&conv) != Some(&len)
             && self.refused.get(&conv) != Some(&len)
+    }
+
+    /// The conversation was taken back to `len` tokens: what is known of a longer one is of
+    /// another text from now on.
+    pub(crate) fn cut(&mut self, conv: u64, len: usize) {
+        for known in [&mut self.saved, &mut self.refused, &mut self.gone] {
+            if known.get(&conv).is_some_and(|there| *there > len) {
+                known.remove(&conv);
+            }
+        }
     }
 
     /// The files of `pages` pages and a state, and the seconds to write them, on the safe side.

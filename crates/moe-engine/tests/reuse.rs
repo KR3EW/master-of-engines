@@ -1821,6 +1821,8 @@ struct Limits {
     /// Milliseconds a conversation rests before it is written.
     rest: u64,
     users: usize,
+    /// Tokens read at a time (0: as the engine chooses).
+    chunk: usize,
 }
 
 impl Default for Limits {
@@ -1833,6 +1835,7 @@ impl Default for Limits {
             silence: 30_000,
             rest: 0,
             users: 1,
+            chunk: 0,
         }
     }
 }
@@ -1860,6 +1863,7 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
             draft: Policy::Off,
             context_length: 49_152,
             max_active: limits.users,
+            prefill_chunk: limits.chunk,
             serial_prompts: limits.users > 1,
             read_in_turns: true,
             max_held: moe_engine::HOLD_ALL,
@@ -2576,4 +2580,61 @@ fn passes_do_not_count_what_has_not_changed() {
         with <= without + looks + 40,
         "{with} with a disk, {without} without"
     );
+}
+
+/// The answer was read again and is about to be written, and before the disk has said what it
+/// lacks another text takes its place and ends at the same length. What is on disk under the name
+/// of the first text has to be the first text, also for the next start.
+#[cfg(unix)]
+#[test]
+fn a_text_that_was_replaced_is_not_written_under_the_old_name() {
+    let mut replaced = 0;
+    for n in 97..101 {
+        let dir = Shelved::new(&format!("replaced-{n}"));
+        let limits = Limits {
+            rest: 0,
+            chunk: 4096,
+            ..outliving()
+        };
+        let s = setup_disk(u64::MAX, Some(&dir), &limits);
+        // Too short to be looked for on the disk before its answer is there.
+        let (other, first) = (text(900, 3000), text(901, 500));
+        let (said, ..) = s.ask(&other);
+        s.ask(&text(905, 600));
+        until(&s, "both are written", |e| e.disk_saved == 2);
+        s.counters.short.store(1, Relaxed);
+        until(&s, "the first one goes", |e| e.room_evictions == 1);
+        s.counters.short.store(0, Relaxed);
+        // Its pages do not come: the disk is busy with them, and what is asked of it waits.
+        let pipes = Pipes::instead_of(dir.records("p-"));
+        let next = turn(&other, &said, 1, 20);
+        let fetched = begin(&s, &next, |_| {});
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (answer, ..) = s.ask_for(&first, 100);
+        until(&s, "it is read again", |e| e.settled_tokens > 50);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Read and answered between two looks at the disk.
+        let mut second = first.clone();
+        second.extend(text(902, n));
+        let before = s.engine.stats().rollbacks;
+        let (got, ..) = s.ask_for(&second, 1);
+        assert_eq!(got, cold(&second)[..1]);
+        let after = s.engine.stats();
+        replaced += u32::from(after.rollbacks > before && after.disk_saved == 2);
+        drop(pipes);
+        assert_eq!(fetched.collect().unwrap().0, cold(&next));
+        until(&s, "all is written", |e| e.disk_saved >= 4 && e.active == 0);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(s);
+        let mut whole = first.clone();
+        whole.extend(&answer);
+        whole.push(INST);
+        whole.extend(text(903, 20));
+        after_restart(&dir, &whole);
+        second.extend(cold(&second)[..1].iter());
+        second.extend(text(904, 20));
+        after_restart(&dir, &second);
+    }
+    println!("{replaced} of 4 were replaced before they were written");
+    assert!(replaced > 0);
 }

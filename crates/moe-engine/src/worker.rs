@@ -80,6 +80,10 @@ const MTP_MIN_CONFIDENCE: f32 = 0.05;
 pub(crate) struct ConvRec<C> {
     /// The committed tokens; always as long as the backend's committed length.
     pub(crate) tokens: Vec<u32>,
+    /// Counts how often tokens were taken back ([`ConvRec::cut`]). As long as it is the same, what
+    /// was at a length is still there: tokens are only added. A length alone does not tell, for
+    /// another text may have grown as long since.
+    pub(crate) edition: u64,
     /// Checkpoints by committed length, ascending.
     pub(crate) checkpoints: Vec<(usize, C)>,
     /// A request is reading or writing it.
@@ -109,6 +113,7 @@ impl<C> ConvRec<C> {
     pub(crate) fn new(key: Option<u64>, clock: u64) -> Self {
         ConvRec {
             tokens: Vec::new(),
+            edition: 0,
             checkpoints: Vec::new(),
             busy: true,
             last_used: clock,
@@ -118,6 +123,18 @@ impl<C> ConvRec<C> {
             asked: 0,
             begun: false,
             ended: Instant::now(),
+        }
+    }
+
+    /// Takes the tokens from `len` on back, and with them what is known to be on disk of them.
+    /// The only way to make a conversation shorter.
+    fn cut(&mut self, conv: u64, len: usize, on_disk: &mut Option<OnDisk>) {
+        if len < self.tokens.len() {
+            self.tokens.truncate(len);
+            self.edition += 1;
+        }
+        if let Some(on_disk) = on_disk {
+            on_disk.cut(conv, len);
         }
     }
 }
@@ -1161,21 +1178,30 @@ struct Settling {
 fn note_saved<B: Backend>(
     core: &mut Core<B>,
     blocked: &mut Option<usize>,
-    conv: u64,
-    len: usize,
+    (conv, len, edition): (u64, usize, u64),
     good: bool,
     counters: &mut DiskCounters,
 ) {
     let Some(on_disk) = &mut core.on_disk else {
         return;
     };
+    // What was written is whole and has its own name. But it says nothing about a conversation
+    // that has another text at this length by now.
+    let same = core
+        .convs
+        .get(&conv)
+        .is_some_and(|rec| rec.edition == edition);
     if good {
         counters.saved += 1;
-        on_disk.saved.insert(conv, len);
-        on_disk.gone.remove(&conv);
+        if same {
+            on_disk.saved.insert(conv, len);
+            on_disk.gone.remove(&conv);
+        }
     } else {
         counters.save_errors += 1;
-        on_disk.refused.insert(conv, len);
+        if same {
+            on_disk.refused.insert(conv, len);
+        }
     }
     if on_disk.urgent == Some(conv) {
         on_disk.urgent = None;
@@ -2558,7 +2584,7 @@ impl<B: Backend> Worker<B> {
                 core.backend
                     .rollback(source, &rec.checkpoints[i].1)
                     .map_err(checked)?;
-                rec.tokens.truncate(reuse);
+                rec.cut(source, reuse, &mut core.on_disk);
                 rec.checkpoints.truncate(i + 1);
                 rec.busy = true;
                 rec.last_used = clock;
@@ -2583,6 +2609,7 @@ impl<B: Backend> Worker<B> {
                 rec.last_used = clock;
                 let mut copy = ConvRec {
                     tokens: rec.tokens[..reuse].to_vec(),
+                    edition: 0,
                     checkpoints: Vec::new(),
                     busy: true,
                     last_used: clock,
@@ -2616,7 +2643,7 @@ impl<B: Backend> Worker<B> {
                     .inspect_err(|e| audit_failure(e))
                     .is_ok()
                 {
-                    rec.tokens.truncate(reuse);
+                    rec.cut(source, reuse, &mut core.on_disk);
                     rec.checkpoints.truncate(i + 1);
                     rec.busy = true;
                     rec.last_used = clock;
@@ -2635,6 +2662,7 @@ impl<B: Backend> Worker<B> {
             id,
             ConvRec {
                 tokens: Vec::new(),
+                edition: 0,
                 checkpoints: Vec::new(),
                 busy: true,
                 last_used: clock,
@@ -2984,14 +3012,14 @@ impl<B: Backend> Worker<B> {
                 quiet,
             )
         {
-            let (conv, len) = (s.conv, s.len);
+            let (what, len) = (s.what(), s.len);
             note(
                 &serde_json::json!({"event": "conversation_not_saved", "level": "warn",
                 "tokens": len, "after_s": s.begun.elapsed().as_secs_f64(),
                 "reason": "the disk is slower than reading the prompt again"}),
             );
             disk.leave();
-            note_saved(core, blocked, conv, len, false, &mut disk.counters);
+            note_saved(core, blocked, what, false, &mut disk.counters);
         }
     }
 
@@ -3060,7 +3088,14 @@ impl<B: Backend> Worker<B> {
                     .as_ref()
                     .is_some_and(|d| d.urgent == Some(conv))
                 {
-                    note_saved(core, blocked, conv, len, false, &mut disk.counters);
+                    let edition = core.convs.get(&conv).map_or(0, |rec| rec.edition);
+                    note_saved(
+                        core,
+                        blocked,
+                        (conv, len, edition),
+                        false,
+                        &mut disk.counters,
+                    );
                 }
                 return false;
             }
@@ -3072,13 +3107,15 @@ impl<B: Backend> Worker<B> {
                 alive: core.convs.keys().copied().collect(),
                 tokens: rec.tokens[..len].to_vec(),
             });
-            disk.saving = Some(Saving::new(conv, len));
+            disk.saving = Some(Saving::new(conv, len, rec.edition));
             return false;
         };
         let conv = saving.conv;
         let urgent = core.on_disk.as_ref().and_then(|d| d.urgent);
         let same = core.convs.get(&conv).is_some_and(|rec| {
-            !rec.busy && rec.checkpoints.last().is_some_and(|c| c.0 == saving.len)
+            !rec.busy
+                && rec.edition == saving.edition
+                && rec.checkpoints.last().is_some_and(|c| c.0 == saving.len)
         });
         if !saving.state_sent && (!same || urgent.is_some_and(|u| u != conv)) {
             // It is in use again, or another one is waited for.
@@ -3131,9 +3168,9 @@ impl<B: Backend> Worker<B> {
                 true
             }
             _ => {
-                let len = saving.len;
+                let what = saving.what();
                 disk.leave();
-                note_saved(core, blocked, conv, len, false, &mut disk.counters);
+                note_saved(core, blocked, what, false, &mut disk.counters);
                 false
             }
         }
@@ -3195,9 +3232,9 @@ impl<B: Backend> Worker<B> {
                 if let Some(s) = &mut disk.saving {
                     s.missing = Some(missing.into());
                     if there {
-                        let (conv, len) = (s.conv, s.len);
+                        let what = s.what();
                         disk.leave();
-                        note_saved(core, blocked, conv, len, true, &mut disk.counters);
+                        note_saved(core, blocked, what, true, &mut disk.counters);
                     }
                 }
             }
@@ -3209,9 +3246,9 @@ impl<B: Backend> Worker<B> {
                         s.pages += 1;
                         disk.counters.pages_written += 1;
                     } else {
-                        let (conv, len) = (s.conv, s.len);
+                        let what = s.what();
                         disk.leave();
-                        note_saved(core, blocked, conv, len, false, &mut disk.counters);
+                        note_saved(core, blocked, what, false, &mut disk.counters);
                     }
                 }
             }
@@ -3224,7 +3261,7 @@ impl<B: Backend> Worker<B> {
                             "seconds": s.begun.elapsed().as_secs_f64()}),
                         );
                     }
-                    note_saved(core, blocked, s.conv, s.len, good, &mut disk.counters);
+                    note_saved(core, blocked, s.what(), good, &mut disk.counters);
                 }
             }
             Answer::Found(len) => {
@@ -3694,9 +3731,8 @@ impl<B: Backend> Worker<B> {
             return Ok(None);
         };
         core.backend.rollback(conv, last).map_err(checked)?;
-        let mut tokens = std::mem::take(&mut rec.tokens);
-        tokens.truncate(end);
-        rec.tokens = tokens[..from].to_vec();
+        let tokens = rec.tokens[..end].to_vec();
+        rec.cut(conv, from, &mut core.on_disk);
         rec.busy = true;
         let request = PrefillRequest {
             conversation: conv,
@@ -3743,7 +3779,9 @@ impl<B: Backend> Worker<B> {
             Ok(committed) => {
                 if let Some(rec) = core.convs.get_mut(&settling.conv) {
                     let committed = (committed as usize).min(settling.tokens.len());
-                    rec.tokens = settling.tokens[..committed].to_vec();
+                    rec.cut(settling.conv, committed, &mut core.on_disk);
+                    let there = rec.tokens.len();
+                    rec.tokens.extend(&settling.tokens[there..committed]);
                     rec.busy = false;
                 }
             }
