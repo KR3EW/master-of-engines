@@ -1553,6 +1553,13 @@ fn saved_idle<B: Backend>(core: &Core<B>, clock: u64) -> Option<u64> {
         .map(|(&id, _)| id)
 }
 
+/// The conversation somebody waits for until it is written ([`OnDisk::urgent`]), if it is still
+/// there and idle.
+fn waits_to_be_saved<B: Backend>(core: &Core<B>) -> Option<u64> {
+    let id = core.on_disk.as_ref()?.urgent?;
+    core.convs.get(&id).filter(|rec| !rec.busy).map(|_| id)
+}
+
 /// Gives memory back because it is needed, one step: what is parked goes first (it lies in the
 /// same memory), then the buffers for reading prompts unless a prompt is read or about to be
 /// (`reading`), then the least valuable idle conversation, which is not parked. `false`: only
@@ -2694,7 +2701,7 @@ impl<B: Backend> Worker<B> {
             if free_one(core, &mut self.lot, self.clock, true, true) {
                 continue;
             }
-            if fetching || core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+            if fetching || waits_to_be_saved(core).is_some() {
                 return Room::Later;
             }
             let left = core.backend.tokens_left_reading();
@@ -2706,6 +2713,23 @@ impl<B: Backend> Worker<B> {
             ));
         }
         Room::Now
+    }
+
+    /// Whoever waits for memory waits for somebody who gives it: a running request that ends, or
+    /// the disk, which has a time limit ([`Worker::give_up_on_disk`]). The conversation that was
+    /// to be written first may be gone meanwhile, or in use again. Nobody would tell the ones
+    /// that wait for it, so this looks before every pass.
+    fn stop_waiting_for_nobody(&mut self) {
+        let mut core = self.core.borrow_mut();
+        let waits = waits_to_be_saved(&core).is_some();
+        let left = match &mut core.on_disk {
+            Some(d) if !waits => d.urgent.take().is_some(),
+            _ => false,
+        };
+        drop(core);
+        if left || (self.jobs.is_empty() && !self.disk_makes_room()) {
+            self.blocked = None;
+        }
     }
 
     /// Puts a request back to the front of the queue and leaves its conversation as it was.
@@ -3046,7 +3070,7 @@ impl<B: Backend> Worker<B> {
         let (_, promised) = promises(jobs, core);
         let need = f.len as u64 + promised;
         let room = make_room(core, lot, need, *clock, true, true);
-        if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+        if waits_to_be_saved(core).is_some() {
             return;
         }
         if matches!(room, Ok(false)) && !jobs.is_empty() {
@@ -3342,6 +3366,7 @@ impl<B: Backend> Worker<B> {
 
     /// Moves waiting requests into free places.
     fn admit(&mut self) {
+        self.stop_waiting_for_nobody();
         while self.jobs.iter().filter(|j| !j.background).count() < self.config.max_active.max(1) {
             if self.blocked.is_some_and(|n| self.jobs.len() >= n) {
                 break;
@@ -4229,7 +4254,7 @@ impl<B: Backend> Worker<B> {
                     if message.starts_with(NO_ROOM) && free_one(core, lot, *clock, true, can_wait) {
                         continue;
                     }
-                    if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+                    if waits_to_be_saved(core).is_some() {
                         return Ok(None);
                     }
                     return Err(message);
@@ -4244,7 +4269,7 @@ impl<B: Backend> Worker<B> {
                 let can_wait = !core.urgent;
                 if !make_room(core, lot, next, *clock, true, can_wait)? {
                     // An idle conversation goes to disk first; then the reading goes on.
-                    if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+                    if waits_to_be_saved(core).is_some() {
                         return Ok(None);
                     }
                     return Err(format!(
@@ -4509,8 +4534,7 @@ impl<B: Backend> Worker<B> {
     /// Memory comes free by itself in a moment: an idle conversation is being written to disk,
     /// or one that came from there is about to be idle.
     fn disk_makes_room(&self) -> bool {
-        let core = self.core.borrow();
-        let written = core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some());
+        let written = waits_to_be_saved(&self.core.borrow()).is_some();
         let fetching = self.disk.as_ref().and_then(|d| d.fetching.as_ref());
         written || fetching.is_some_and(|f| f.conv.is_some())
     }

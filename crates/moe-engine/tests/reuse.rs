@@ -77,7 +77,7 @@ impl Drop for Point {
 struct Counters {
     /// Not 0: a chunk takes a millisecond.
     slow: AtomicU64,
-    /// Not 0: other programs need memory.
+    /// Not 0: other programs need memory; 2: at once.
     short: AtomicU64,
     /// How often the free memory and the size of a conversation were asked for.
     left: AtomicU64,
@@ -371,6 +371,9 @@ impl Backend for Rounding {
     }
     fn make_room(&mut self, tokens: u64) -> Result<bool, ToyError> {
         Ok(self.tokens_left() >= tokens)
+    }
+    fn memory_urgent(&self) -> bool {
+        self.counters.short.load(Relaxed) > 1
     }
     fn tend_memory(&mut self, _: bool) -> Result<bool, ToyError> {
         Ok(self.counters.short.load(Relaxed) > 0)
@@ -2637,4 +2640,47 @@ fn a_text_that_was_replaced_is_not_written_under_the_old_name() {
     }
     println!("{replaced} of 4 were replaced before they were written");
     assert!(replaced > 0);
+}
+
+/// The tokens of an answer that has to come within `seconds`. An engine that never answers would
+/// not end either, so it is left behind before the test fails.
+fn answered(s: Setup, answer: Generation, seconds: u64, what: &str) -> (Setup, Vec<u32>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(answer.collect().map(|a| a.0)));
+    match rx.recv_timeout(std::time::Duration::from_secs(seconds)) {
+        Ok(tokens) => (s, tokens.unwrap()),
+        Err(_) => {
+            let e = s.engine.stats();
+            std::mem::forget(s);
+            panic!(
+                "{what}: waits for ever, {} active, {} queued, {} held, {} copies",
+                e.active, e.queued, e.held, e.forks
+            );
+        }
+    }
+}
+
+/// A request waits until an idle conversation is written, and at that moment the machine needs
+/// memory at once, so that conversation is closed without being written. The request goes on.
+#[test]
+fn whoever_waits_for_a_conversation_goes_on_when_it_is_closed() {
+    for round in 0..10 {
+        let dir = Shelved::new(&format!("closed-{round}"));
+        let limits = Limits {
+            chunk: 4096,
+            ..outliving()
+        };
+        let s = setup_disk(6250, Some(&dir), &limits);
+        for seed in 1..=5 {
+            s.ask_for(&text(910 + seed, 1000), 10);
+        }
+        // Too short to be looked for on the disk; its answer needs the memory of one of them.
+        s.counters.short.store(2, Relaxed);
+        let short = text(920, 250);
+        let answer = begin(&s, &short, |r| r.max_tokens = 1500);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        s.counters.short.store(0, Relaxed);
+        let (_s, tokens) = answered(s, answer, 20, &format!("round {round}"));
+        assert_eq!(tokens[..24], cold(&short));
+    }
 }
