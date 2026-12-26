@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use moe_core::{
     Backend, ConversationState, ModelDesc, MtpDraft, PassOptions, PassOutput, RowRequest,
 };
+use moe_engine::stage::{Rounds, Stage};
 use moe_engine::toy::{ToyBackend, ToyError};
 use moe_engine::{Engine, EngineConfig, Finish, Policy, Request, SamplerParams};
 
@@ -130,7 +131,7 @@ fn engine_with(
 /// The same on a machine that can run out of memory.
 fn engine_urgent(room: u64, users: usize) -> (Engine, Arc<AtomicBool>, Arc<AtomicU64>) {
     let urgent = Arc::new(AtomicBool::new(false));
-    let (engine, _, held) = engine_made(room, 0, 65_536, users, 64, urgent.clone());
+    let (engine, _, held) = engine_made(room, 0, 65_536, users, 64, urgent.clone(), None);
     (engine, urgent, held)
 }
 
@@ -142,7 +143,15 @@ fn engine_full(
     prefill_chunk: usize,
 ) -> (Engine, Arc<AtomicBool>, Arc<AtomicU64>) {
     let never = Arc::default();
-    engine_made(room, reserve, context_length, users, prefill_chunk, never)
+    engine_made(
+        room,
+        reserve,
+        context_length,
+        users,
+        prefill_chunk,
+        never,
+        None,
+    )
 }
 
 fn engine_made(
@@ -152,6 +161,7 @@ fn engine_made(
     users: usize,
     prefill_chunk: usize,
     urgent: Arc<AtomicBool>,
+    stage: Option<Arc<Stage>>,
 ) -> (Engine, Arc<AtomicBool>, Arc<AtomicU64>) {
     let (short, held) = (
         Arc::new(AtomicBool::new(false)),
@@ -175,7 +185,11 @@ fn engine_made(
         max_held: 4,
         ..EngineConfig::default()
     };
-    (Engine::start(backend, config).unwrap(), short, held)
+    let engine = match stage {
+        Some(stage) => Engine::start_on_stage(backend, config, stage),
+        None => Engine::start(backend, config),
+    };
+    (engine.unwrap(), short, held)
 }
 
 fn text(seed: u32, len: usize) -> Vec<u32> {
@@ -232,23 +246,47 @@ fn an_answer_ends_where_the_memory_does() {
     assert!(n > 0 && !matches!(finish, Finish::Error(_)), "{finish:?}");
 }
 
+/// On a stage: an hour without a request passes in a moment, and the round in which the memory goes
+/// is known.
 #[test]
 fn conversations_stay_while_idle_and_go_when_the_machine_is_short() {
-    let (e, short, held) = engine(100_000);
+    let stage = Arc::new(Stage::default());
+    let paused = stage.rounds();
+    let (never, on) = (Arc::default(), Some(stage.clone()));
+    let (e, short, held) = engine_made(100_000, 0, 65_536, 1, 64, never, on);
+    // Goes before the engine does, also if something fails here.
+    let mut rounds = paused;
+    let ask = |rounds: &mut Rounds, seed| {
+        let request = Request {
+            seed: Some(1),
+            sampler: SamplerParams::greedy(),
+            ..Request::new(text(seed, 300), 5)
+        };
+        let done = e.stats().completed + 1;
+        let answer = e.generate(request).unwrap();
+        for _ in 0..1000 {
+            if e.stats().completed == done {
+                return answer.collect().unwrap().0.len();
+            }
+            rounds.go(Duration::from_millis(1));
+        }
+        panic!("no answer: {:?}", e.stats());
+    };
     for seed in 0..3 {
-        ask(&e, text(seed, 300), 5);
+        ask(&mut rounds, seed);
     }
-    std::thread::sleep(Duration::from_millis(2500));
+    let from = stage.time();
+    while stage.time() - from < Duration::from_secs(3600) {
+        rounds.go(Duration::from_secs(1));
+    }
     assert_eq!(held.load(Ordering::SeqCst), 3, "kept while idle");
     short.store(true, Ordering::SeqCst);
-    let end = Instant::now() + Duration::from_secs(20);
-    while held.load(Ordering::SeqCst) > 0 && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..10 {
+        rounds.go(Duration::from_millis(1));
     }
     assert_eq!(held.load(Ordering::SeqCst), 0);
     short.store(false, Ordering::SeqCst);
-    let (n, _) = ask(&e, text(9, 300), 5);
-    assert!(n > 0);
+    assert!(ask(&mut rounds, 9) > 0);
 }
 
 fn start(e: &Engine, prompt: Vec<u32>, max: u32) -> moe_engine::Generation {

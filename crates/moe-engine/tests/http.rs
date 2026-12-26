@@ -282,8 +282,8 @@ async fn a_second_signal_waits_for_nobody() {
             let mut client = client.take().unwrap();
             tokio::spawn(async move { rest(&mut client).await })
         });
-        // Long enough for the buffers to be full.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Some MB, so that the buffers are full. The log says below whether they were.
+        t.until("the buffers are full", |s| s.passes > 10_000).await;
         let begun = Instant::now();
         let _ = t.stop.take().unwrap().send(());
         let engine = t.engine.clone();
@@ -293,6 +293,8 @@ async fn a_second_signal_waits_for_nobody() {
         // The grace period is 30 seconds.
         let ended = tokio::time::timeout(Duration::from_secs(10), &mut t.task).await;
         assert!(ended.is_ok(), "reads {reads}: after {:?}", begun.elapsed());
+        // It was in the way until the end, or this says nothing.
+        assert!(reads || t.logged("\"shutdown_timeout\""));
         if let Some(reader) = reader {
             let text = reader.await.unwrap();
             assert!(text.contains("\"error\""), "it does not say why it ended");

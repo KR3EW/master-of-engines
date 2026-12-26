@@ -11,6 +11,7 @@ use moe_core::{
     Backend, ConversationState, ImagePoint, ModelDesc, MtpDraft, PassOptions, PassOutput,
     RowRequest, StateImage,
 };
+use moe_engine::stage::{Rounds, Stage};
 use moe_engine::toy::{ToyBackend, ToyError};
 use moe_engine::{
     Engine, EngineConfig, Event, ExactReuse, Finish, Generation, Policy, Priority, Request,
@@ -1863,6 +1864,15 @@ impl Default for Limits {
 
 /// Users, memory for `room` tokens of all conversations, and a disk.
 fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
+    setup_disk_on(room, dir, limits, None)
+}
+
+fn setup_disk_on(
+    room: u64,
+    dir: Option<&Shelved>,
+    limits: &Limits,
+    stage: Option<Arc<Stage>>,
+) -> Setup {
     let counters = Arc::new(Counters::default());
     let mut backend = Rounding::new(counters.clone(), 32, CAPACITY * limits.users);
     backend.room = room;
@@ -1880,29 +1890,92 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
         rest: std::time::Duration::from_millis(limits.rest),
         under_way: moe_engine::UnderWay::default(),
     });
-    let engine = Engine::start(
-        backend,
-        EngineConfig {
-            draft: Policy::Off,
-            context_length: 49_152,
-            max_active: limits.users,
-            prefill_chunk: limits.chunk,
-            join_prompts: limits.join,
-            // Ends as soon as everybody is there.
-            join_wait: std::time::Duration::from_secs(2),
-            background: limits.background,
-            waiting_every: std::time::Duration::from_millis(limits.tell),
-            serial_prompts: limits.users > 1,
-            read_in_turns: true,
-            max_held: moe_engine::HOLD_ALL,
-            exact_reuse: Some(exact()),
-            disk,
-            disk_silence: std::time::Duration::from_millis(limits.silence),
-            ..EngineConfig::default()
-        },
-    )
-    .unwrap();
+    let config = EngineConfig {
+        draft: Policy::Off,
+        context_length: 49_152,
+        max_active: limits.users,
+        prefill_chunk: limits.chunk,
+        join_prompts: limits.join,
+        // Ends as soon as everybody is there.
+        join_wait: std::time::Duration::from_secs(2),
+        background: limits.background,
+        waiting_every: std::time::Duration::from_millis(limits.tell),
+        serial_prompts: limits.users > 1,
+        read_in_turns: true,
+        max_held: moe_engine::HOLD_ALL,
+        exact_reuse: Some(exact()),
+        disk,
+        disk_silence: std::time::Duration::from_millis(limits.silence),
+        ..EngineConfig::default()
+    };
+    let engine = match stage {
+        Some(stage) => Engine::start_on_stage(backend, config, stage),
+        None => Engine::start(backend, config),
+    };
+    let engine = engine.unwrap();
     Setup { engine, counters }
+}
+
+/// The same on a stage: the worker does one round when it is told to, and the disk what it may.
+struct Played {
+    // Goes before the engine does.
+    rounds: Rounds,
+    stage: Arc<Stage>,
+    s: Setup,
+}
+
+fn play_disk(room: u64, dir: &Shelved, limits: &Limits) -> Played {
+    let stage = Arc::new(Stage::default());
+    Played {
+        rounds: stage.rounds(),
+        s: setup_disk_on(room, Some(dir), limits, Some(stage.clone())),
+        stage,
+    }
+}
+
+impl Played {
+    fn stats(&self) -> moe_engine::EngineStats {
+        self.s.engine.stats()
+    }
+
+    fn round(&mut self) {
+        self.rounds.go(std::time::Duration::from_millis(1));
+    }
+
+    /// Rounds until it is so. After ten minutes of the stage it never will be.
+    fn until(&mut self, what: &str, done: impl Fn(&Played) -> bool) {
+        for _ in 0..10_000 {
+            if done(self) {
+                return;
+            }
+            self.round();
+        }
+        panic!("{what}: {:?}", self.stats());
+    }
+
+    fn answer(&mut self, prompt: &[u32], max: u32) -> Vec<u32> {
+        let answer = begin(&self.s, prompt, |r| r.max_tokens = max);
+        self.rest_of(&answer, "an answer")
+    }
+
+    /// All tokens of it.
+    fn rest_of(&mut self, answer: &Generation, what: &str) -> Vec<u32> {
+        let mut tokens = Vec::new();
+        for _ in 0..10_000 {
+            while let Ok(event) = answer.try_recv() {
+                match event {
+                    Event::Token { id, .. } => tokens.push(id),
+                    Event::Prompt { .. } => {}
+                    Event::End(end) => {
+                        assert_eq!(end.finish, Finish::Length, "{what}");
+                        return tokens;
+                    }
+                }
+            }
+            self.round();
+        }
+        panic!("{what} never ends: {:?}", self.stats());
+    }
 }
 
 /// Three chats in turn with memory for one and a half: every answer is that of a cold read. `each`
@@ -2254,27 +2327,30 @@ fn what_the_disk_dropped_is_written_again_only_when_it_has_to_go() {
         bytes: 40_000,
         ..Limits::default()
     };
-    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    let mut p = play_disk(u64::MAX, &dir, &limits);
     let (one, two) = (text(760, 3000), text(761, 3000));
-    let (answer, ..) = s.ask(&one);
-    until(&s, "the first is written", |e| e.disk_saved == 1);
-    s.ask(&two);
-    until(&s, "the second is written", |e| e.disk_saved == 2);
-    let written = s.engine.stats().disk_bytes_written;
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    let answer = p.answer(&one, 24);
+    p.until("the first is written", |p| p.stats().disk_saved == 1);
+    p.answer(&two, 24);
+    p.until("the second is written", |p| p.stats().disk_saved == 2);
+    let written = p.stats().disk_bytes_written;
+    let from = p.stage.time();
+    while p.stage.time() - from < std::time::Duration::from_secs(3600) {
+        p.rounds.go(std::time::Duration::from_secs(1));
+    }
     assert_eq!(
-        s.engine.stats().disk_bytes_written,
-        written,
-        "nothing happens"
+        (p.stats().disk_bytes_written, p.stage.disk_owes()),
+        (written, 0),
+        "nothing happens in an hour"
     );
-    s.counters.short.store(1, Relaxed);
-    until(&s, "the first goes", |e| e.room_evictions == 1);
-    s.counters.short.store(0, Relaxed);
-    assert_eq!(s.engine.stats().disk_saved, 3, "written once more before");
+    p.s.counters.short.store(1, Relaxed);
+    p.until("the first goes", |p| p.stats().room_evictions == 1);
+    p.s.counters.short.store(0, Relaxed);
+    assert_eq!(p.stats().disk_saved, 3, "written once more before");
     let next = turn(&one, &answer, 1, 20);
-    let (got, cached, _) = s.ask(&next);
+    let got = p.answer(&next, 24);
     assert_eq!(got, cold(&next));
-    assert!(cached >= 2900, "{cached}");
+    assert!(p.stats().disk_fetched_tokens >= 2900, "{:?}", p.stats());
 }
 
 /// A conversation rests before it is written, unless its memory is needed.
@@ -2846,13 +2922,12 @@ fn passes_do_not_count_what_has_not_changed() {
     );
 }
 
-/// The answer was read again and is about to be written, and before the disk has said what it
-/// lacks another text takes its place and ends at the same length. What is on disk under the name
-/// of the first text has to be the first text, also for the next start.
-#[cfg(unix)]
+/// The answer was read again and is to be written, and before the disk has said what it lacks
+/// another text takes its place and ends at the same length. What is on disk under the name of the
+/// first text has to be the first text, also for the next start.
 #[test]
 fn a_text_that_was_replaced_is_not_written_under_the_old_name() {
-    let mut replaced = 0;
+    // With four lengths one after the other, one ends where the first text did.
     for n in 97..101 {
         let dir = Shelved::new(&format!("replaced-{n}"));
         let limits = Limits {
@@ -2860,36 +2935,32 @@ fn a_text_that_was_replaced_is_not_written_under_the_old_name() {
             chunk: 4096,
             ..outliving()
         };
-        let s = setup_disk(u64::MAX, Some(&dir), &limits);
-        // Too short to be looked for on the disk before its answer is there.
-        let (other, first) = (text(900, 3000), text(901, 500));
-        let (said, ..) = s.ask(&other);
-        s.ask(&text(905, 600));
-        until(&s, "both are written", |e| e.disk_saved == 2);
-        s.counters.short.store(1, Relaxed);
-        until(&s, "the first one goes", |e| e.room_evictions == 1);
-        s.counters.short.store(0, Relaxed);
-        // Its pages do not come: the disk is busy with them, and what is asked of it waits.
-        let pipes = Pipes::instead_of(dir.records("p-"));
-        let next = turn(&other, &said, 1, 20);
-        let fetched = begin(&s, &next, |_| {});
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let (answer, ..) = s.ask_for(&first, 100);
-        until(&s, "it is read again", |e| e.settled_tokens > 50);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        // Read and answered between two looks at the disk.
+        let mut p = play_disk(u64::MAX, &dir, &limits);
+        let first = text(901, 500);
+        p.stage.let_disk(0);
+        let answer = p.answer(&first, 100);
+        p.until("it is read again, and the disk is asked", |p| {
+            p.stats().settled_tokens > 50 && p.stage.disk_owes() > 0
+        });
         let mut second = first.clone();
         second.extend(text(902, n));
-        let before = s.engine.stats().rollbacks;
-        let (got, ..) = s.ask_for(&second, 1);
-        assert_eq!(got, cold(&second)[..1]);
-        let after = s.engine.stats();
-        replaced += u32::from(after.rollbacks > before && after.disk_saved == 2);
-        drop(pipes);
-        assert_eq!(fetched.collect().unwrap().0, cold(&next));
-        until(&s, "all is written", |e| e.disk_saved >= 4 && e.active == 0);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        drop(s);
+        let before = p.stats();
+        let other = begin(&p.s, &second, |r| r.max_tokens = 1);
+        // Read, answered and done between two looks at the disk, which still owes its answer.
+        p.round();
+        let after = p.stats();
+        assert_eq!(after.completed, before.completed + 1);
+        assert_eq!(after.rollbacks, before.rollbacks + 1);
+        assert!(p.stage.disk_owes() > 0 && after.disk_saved == 0);
+        assert_eq!(p.rest_of(&other, "the second one"), cold(&second)[..1]);
+        p.stage.let_disk(u64::MAX);
+        p.until("the second one is written", |p| {
+            p.stats().disk_saved > 0 && p.stage.disk_owes() == 0
+        });
+        for _ in 0..1000 {
+            p.round();
+        }
+        drop(p);
         let mut whole = first.clone();
         whole.extend(&answer);
         whole.push(INST);
@@ -2899,8 +2970,6 @@ fn a_text_that_was_replaced_is_not_written_under_the_old_name() {
         second.extend(text(904, 20));
         after_restart(&dir, &second);
     }
-    println!("{replaced} of 4 were replaced before they were written");
-    assert!(replaced > 0);
 }
 
 /// The tokens of an answer that has to come within `seconds`. An engine that never answers would
@@ -2936,29 +3005,33 @@ fn whole(
     }
 }
 
-/// A request waits until an idle conversation is written, and at that moment the machine needs
+/// A request waits until an idle conversation is written, and in the same round the machine needs
 /// memory at once, so that conversation is closed without being written. The request goes on.
 #[test]
 fn whoever_waits_for_a_conversation_goes_on_when_it_is_closed() {
-    for round in 0..10 {
-        let dir = Shelved::new(&format!("closed-{round}"));
-        let limits = Limits {
-            chunk: 4096,
-            ..outliving()
-        };
-        let s = setup_disk(6250, Some(&dir), &limits);
-        for seed in 1..=5 {
-            s.ask_for(&text(910 + seed, 1000), 10);
-        }
-        // Too short to be looked for on the disk; its answer needs the memory of one of them.
-        s.counters.short.store(2, Relaxed);
-        let short = text(920, 250);
-        let answer = begin(&s, &short, |r| r.max_tokens = 1500);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        s.counters.short.store(0, Relaxed);
-        let (_s, tokens) = answered(s, answer, 20, &format!("round {round}"));
-        assert_eq!(tokens[..24], cold(&short));
+    let dir = Shelved::new("closed");
+    let limits = Limits {
+        chunk: 4096,
+        ..outliving()
+    };
+    let mut p = play_disk(6250, &dir, &limits);
+    for seed in 1..=5 {
+        p.answer(&text(910 + seed, 1000), 10);
     }
+    p.stage.let_disk(0);
+    // Too short to be looked for on the disk; its answer needs the memory of one of them.
+    let short = text(920, 250);
+    let answer = begin(&p.s, &short, |r| r.max_tokens = 1500);
+    let before = p.stats();
+    p.s.counters.short.store(2, Relaxed);
+    p.round();
+    p.s.counters.short.store(0, Relaxed);
+    let after = p.stats();
+    assert_eq!((after.active, after.queued), (0, 1), "it waits");
+    assert_eq!(after.room_evictions, before.room_evictions + 1);
+    assert_eq!(after.disk_saved, before.disk_saved);
+    let tokens = p.rest_of(&answer, "the one that waits");
+    assert_eq!(tokens[..24], cold(&short));
 }
 
 /// Requests with a common beginning get a copy of it. One that then has to wait for memory leaves

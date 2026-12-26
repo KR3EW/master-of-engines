@@ -260,18 +260,25 @@ fn other_programs_get_the_memory_of_idle_conversations() {
     let begun = Instant::now();
     wait("the memory goes back", || machine.taken() <= 16 * segment);
     println!("after {:?}", begun.elapsed());
-    std::thread::sleep(Duration::from_secs(1));
+    // It looks again and again, and gives no more than was asked for: a conversation has four
+    // segments.
+    let looks_again = || {
+        let looks = machine.looks();
+        wait("it has looked", || machine.looks() >= looks + 4);
+    };
+    looks_again();
     let held = engine.stats().held;
     println!("{held} kept of 5");
-    assert!((3..5).contains(&held), "{held}");
+    assert_eq!(held, 4);
     machine.set(RESERVE + 8 * segment);
     wait("more goes back", || machine.taken() <= 8 * segment);
+    looks_again();
     let stats = engine.stats();
     println!(
         "{} kept, {} saved, {} errors",
         stats.held, stats.disk_saved, stats.disk_errors
     );
-    assert!(stats.held >= 1 && stats.disk_saved >= 3, "{stats:?}");
+    assert!(stats.held == 2 && stats.disk_saved >= 3, "{stats:?}");
     // Not even the part that may be used for a while was touched.
     assert_eq!(stats.reserve_opened, 0);
     machine.set(RESERVE + 30 * segment);

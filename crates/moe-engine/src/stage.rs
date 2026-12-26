@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::ops::{Add, AddAssign};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -65,6 +65,8 @@ pub struct Stage {
     director: Mutex<Option<Director>>,
     /// Orders the disk thread may still take.
     disk: AtomicU64,
+    /// Orders it has not been given yet.
+    kept: AtomicU64,
 }
 
 impl std::fmt::Debug for Stage {
@@ -83,6 +85,7 @@ impl Default for Stage {
             nanos: AtomicU64::new(0),
             director: Mutex::new(None),
             disk: AtomicU64::new(u64::MAX),
+            kept: AtomicU64::new(0),
         }
     }
 }
@@ -109,6 +112,27 @@ impl Stage {
     pub fn let_disk(&self, orders: u64) {
         self.disk.store(orders, Relaxed);
     }
+    /// Orders that lie there and that the disk has not done, as of the last look of the worker.
+    pub fn disk_owes(&self) -> u64 {
+        self.kept.load(Relaxed)
+    }
+    /// Stops the worker at the beginning of every round until [`Rounds::go`] lets it on.
+    pub fn rounds(self: &Arc<Self>) -> Rounds {
+        let (go, may) = sync_channel::<()>(0);
+        let (there, came) = sync_channel::<()>(0);
+        self.direct(move || {
+            // With nobody at the other end it runs freely, so that it can stop.
+            if there.send(()).is_ok() {
+                let _ = may.recv();
+            }
+        });
+        Rounds {
+            stage: Arc::clone(self),
+            go,
+            came,
+            begun: false,
+        }
+    }
     /// Of `waiting` orders those that may go now.
     pub(crate) fn disk_takes(&self, waiting: usize) -> usize {
         let may = self.disk.load(Relaxed);
@@ -116,6 +140,7 @@ impl Stage {
         if may != u64::MAX {
             self.disk.store(may - takes, Relaxed);
         }
+        self.kept.store(waiting as u64 - takes, Relaxed);
         takes as usize
     }
     fn step(&self) {
@@ -129,6 +154,36 @@ impl Stage {
             director();
             *self.director.lock().unwrap_or_else(PoisonError::into_inner) = Some(director);
         }
+    }
+}
+
+/// The worker, one round at a time. Between two rounds it stands still: what a test finds then is
+/// so, and what it sends is there at the beginning of the next round. Dropped, it lets the worker
+/// run, so it has to go before the engine does: declare it after the engine, or a test that fails
+/// hangs instead.
+#[derive(Debug)]
+pub struct Rounds {
+    stage: Arc<Stage>,
+    go: SyncSender<()>,
+    came: Receiver<()>,
+    begun: bool,
+}
+
+impl Rounds {
+    /// Lets the worker do one round, which takes `time`, and waits until the next one begins.
+    ///
+    /// # Panics
+    /// If the worker has ended or does not come back.
+    pub fn go(&mut self, time: Duration) {
+        /// Far more than a round takes anywhere.
+        const STUCK: Duration = Duration::from_secs(120);
+        if !self.begun {
+            self.came.recv_timeout(STUCK).expect("the worker begins");
+            self.begun = true;
+        }
+        self.stage.advance(time);
+        self.go.send(()).expect("the worker is there");
+        self.came.recv_timeout(STUCK).expect("the round ends");
     }
 }
 

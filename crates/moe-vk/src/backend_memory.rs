@@ -79,6 +79,7 @@ pub struct GrowOptions {
 pub struct Machine {
     has: std::sync::Arc<std::sync::atomic::AtomicU64>,
     taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    looks: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Machine {
@@ -89,6 +90,10 @@ impl Machine {
     /// Bytes of them that segments held when the backend last looked.
     pub fn taken(&self) -> u64 {
         self.taken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// How often the backend has looked whether others need memory.
+    pub fn looks(&self) -> u64 {
+        self.looks.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// From now on it has so many.
     pub fn set(&self, bytes: u64) {
@@ -101,6 +106,7 @@ impl From<u64> for Machine {
         Machine {
             has: std::sync::Arc::new(bytes.into()),
             taken: std::sync::Arc::default(),
+            looks: std::sync::Arc::default(),
         }
     }
 }
@@ -761,6 +767,10 @@ impl VkBackend {
             return Ok(false);
         }
         m.looked = Some(Instant::now());
+        if let Some(machine) = &m.opts.machine {
+            let one = std::sync::atomic::Ordering::SeqCst;
+            machine.looks.fetch_add(1, one);
+        }
         if self.memory.as_ref().is_some_and(|m| m.dipped) && !self.below_reserve() {
             self.dip(false);
         }
