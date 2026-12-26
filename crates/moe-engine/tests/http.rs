@@ -119,11 +119,24 @@ impl There {
         self.logs.lock().unwrap().iter().any(|l| l.contains(event))
     }
 
-    /// Asks for `tokens` tokens; the answer is not read. The window of the client is small, so
-    /// that little of it is on its way.
+    /// Asks for `tokens` tokens, for a client that reads the answer now or later.
     async fn ask(&self, tokens: u32, stream: bool) -> TcpStream {
+        self.ask_with(TcpSocket::new_v4().unwrap(), tokens, stream)
+            .await
+    }
+
+    /// The same with a small window, so that little of the answer is on its way.
+    ///
+    /// Not for a client that is to be quick: packets on loopback have up to 64 KB, and to a window
+    /// below that Linux sometimes sends only one piece whenever a timer of up to 200 ms runs out.
+    /// All of it arrives, but at 100 KB in a second.
+    async fn ask_small(&self, tokens: u32, stream: bool) -> TcpStream {
         let socket = TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(16 << 10).unwrap();
+        self.ask_with(socket, tokens, stream).await
+    }
+
+    async fn ask_with(&self, socket: TcpSocket, tokens: u32, stream: bool) -> TcpStream {
         let mut stream_ = socket.connect(self.addr).await.unwrap();
         let body = json!({"model": "toy", "messages": [{"role": "user", "content": "x"}],
             "max_tokens": tokens, "stream": stream, "temperature": 0})
@@ -142,7 +155,7 @@ impl There {
         let mut stream = TcpStream::connect(self.addr).await.unwrap();
         let ask = b"GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
         stream.write_all(ask).await.unwrap();
-        let text = rest(&mut stream).await;
+        let text = self.rest(&mut stream).await;
         let body = text.split("\r\n\r\n").nth(1).unwrap();
         let said: serde_json::Value = serde_json::from_str(body).unwrap();
         let count = |what: &str| said["requests"][what].as_u64().unwrap();
@@ -158,22 +171,78 @@ impl There {
         }
     }
 
+    /// Everything until the connection ends. If it does not, says who waits for whom.
+    async fn rest(&self, stream: &mut TcpStream) -> String {
+        match read_all(stream, QUIET).await {
+            Ok(text) => text,
+            Err(what) => {
+                let logs = self.logs.lock().unwrap();
+                let last = logs[logs.len().saturating_sub(12)..].join("\n  ");
+                panic!(
+                    "{what}\nengine: {:?}\nthe server said last:\n  {last}",
+                    self.engine.stats()
+                );
+            }
+        }
+    }
+
     /// The status of a short question.
     async fn status(&self) -> String {
-        let text = rest(&mut self.ask(5, false).await).await;
+        let text = self.rest(&mut self.ask(5, false).await).await;
         text.lines().next().unwrap_or_default().to_owned()
     }
 }
 
-/// Everything until the connection ends.
-async fn rest(stream: &mut TcpStream) -> String {
-    let mut all = Vec::new();
-    let read = stream.read_to_end(&mut all);
-    // An error is an end as well: a connection that was cut off.
-    let _ = tokio::time::timeout(Duration::from_secs(60), read)
-        .await
-        .expect("the connection stays open");
-    String::from_utf8_lossy(&all).into_owned()
+/// Longest time without a single byte. How long the whole takes says nothing: a slow connection is
+/// not one that was forgotten.
+const QUIET: Duration = Duration::from_secs(60);
+
+/// Everything until the connection ends, or what is known of it when nothing came for `quiet`.
+async fn read_all(stream: &mut TcpStream, quiet: Duration) -> Result<String, String> {
+    let (mut all, begun) = (Vec::new(), Instant::now());
+    let mut some = vec![0; 64 << 10];
+    loop {
+        match tokio::time::timeout(quiet, stream.read(&mut some)).await {
+            // An error is an end as well: a connection that was cut off.
+            Ok(Ok(0) | Err(_)) => return Ok(String::from_utf8_lossy(&all).into_owned()),
+            Ok(Ok(n)) => all.extend_from_slice(&some[..n]),
+            Err(_) => break,
+        }
+    }
+    let tail = String::from_utf8_lossy(&all[all.len().saturating_sub(300)..]).into_owned();
+    Err(format!(
+        "nothing for {quiet:?}, and the connection is open. Read {} bytes in {:?}, the last: \
+         {tail:?}\nsockets: {}",
+        all.len(),
+        begun.elapsed(),
+        sockets(stream)
+    ))
+}
+
+/// Both ends as Linux sees them. What the server has written is what was read and what lies in
+/// the two queues.
+fn sockets(stream: &TcpStream) -> String {
+    let (Ok(here), Ok(there)) = (stream.local_addr(), stream.peer_addr()) else {
+        return "it has no address any more".into();
+    };
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return "this system does not say".into();
+    };
+    let port = |a: SocketAddr| format!(":{:04X}", a.port());
+    let end = |from: SocketAddr, to: SocketAddr| {
+        let of = |l: &&str| {
+            let mut fields = l.split_whitespace().skip(1);
+            fields.next().is_some_and(|a| a.ends_with(&port(from)))
+                && fields.next().is_some_and(|a| a.ends_with(&port(to)))
+        };
+        let line = table.lines().find(of).unwrap_or("gone");
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    format!(
+        "(local remote state to-send:to-read timer:when retries)\n  client {}\n  server {}",
+        end(here, there),
+        end(there, here)
+    )
 }
 
 fn words(text: &str) -> usize {
@@ -188,7 +257,7 @@ async fn an_answer_that_nobody_fetches_takes_no_place() {
     let mut sleeps = t.ask(LONG, true).await;
     t.until("the engine is done", |s| s.completed == 1).await;
     assert_eq!(t.status().await, "HTTP/1.1 200 OK");
-    let text = rest(&mut sleeps).await;
+    let text = t.rest(&mut sleeps).await;
     assert_eq!(words(&text), LONG as usize);
     assert!(text.contains("[DONE]"));
 }
@@ -216,11 +285,11 @@ async fn answers_that_nobody_fetches_have_a_limit() {
 async fn a_client_that_takes_nothing_is_cut_off() {
     let limit = Duration::from_secs(1);
     let t = serve(Duration::from_micros(50), |c| c.write_timeout = Some(limit)).await;
-    let mut sleeps = t.ask(190_000, true).await;
+    let mut sleeps = t.ask_small(190_000, true).await;
     t.until("the engine stops", |s| s.cancelled == 1).await;
     assert!(t.logged("\"write_timeout\",\"level\""));
     // It wakes up: what was on its way, and then the end of the connection without `[DONE]`.
-    let text = rest(&mut sleeps).await;
+    let text = t.rest(&mut sleeps).await;
     assert!(words(&text) > 0 && !text.contains("[DONE]"));
     assert_eq!(t.status().await, "HTTP/1.1 200 OK");
 }
@@ -230,7 +299,7 @@ async fn a_client_that_takes_nothing_is_cut_off() {
 async fn a_slow_client_gets_everything() {
     let limit = Duration::from_secs(3);
     let t = serve(Duration::ZERO, |c| c.write_timeout = Some(limit)).await;
-    let mut slow = t.ask(8000, true).await;
+    let mut slow = t.ask_small(8000, true).await;
     let (mut all, begun) = (Vec::new(), Instant::now());
     let mut some = vec![0; 16 << 10];
     loop {
@@ -276,11 +345,11 @@ async fn who_leaves_the_queue_is_not_computed() {
 async fn a_second_signal_waits_for_nobody() {
     for reads in [false, true] {
         let mut t = serve(Duration::from_micros(50), |_| {}).await;
-        let mut client = Some(t.ask(190_000, true).await);
+        let mut client = Some(t.ask_small(190_000, true).await);
         t.until("it is there", |s| s.requests == 1).await;
         let reader = reads.then(|| {
             let mut client = client.take().unwrap();
-            tokio::spawn(async move { rest(&mut client).await })
+            tokio::spawn(async move { read_all(&mut client, QUIET).await })
         });
         // Some MB, so that the buffers are full. The log says below whether they were.
         t.until("the buffers are full", |s| s.passes > 10_000).await;
@@ -296,7 +365,7 @@ async fn a_second_signal_waits_for_nobody() {
         // It was in the way until the end, or this says nothing.
         assert!(reads || t.logged("\"shutdown_timeout\""));
         if let Some(reader) = reader {
-            let text = reader.await.unwrap();
+            let text = reader.await.unwrap().unwrap();
             assert!(text.contains("\"error\""), "it does not say why it ended");
         }
     }
@@ -312,7 +381,7 @@ async fn the_server_ends_when_the_answers_do() {
     t.until("it is there", |s| s.requests == 1).await;
     let begun = Instant::now();
     let _ = t.stop.take().unwrap().send(());
-    let text = rest(&mut reads).await;
+    let text = t.rest(&mut reads).await;
     assert_eq!(words(&text), 300);
     let ended = tokio::time::timeout(Duration::from_secs(20), &mut t.task).await;
     assert!(ended.is_ok(), "after {:?}", begun.elapsed());
@@ -335,17 +404,21 @@ async fn clients_of_every_kind_leave_nothing_behind() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         (seed >> 33) % n
     };
-    for _ in 0..12 {
+    for round in 0..12 {
         let mut clients = Vec::new();
-        for _ in 0..5 {
+        for client in 0..5 {
             let (kind, pause, stream) = (below(4), below(60), below(3) > 0);
             let tokens = [5, 300, 6000, LONG][below(4) as usize];
             let t = t.clone();
             clients.push(tokio::spawn(async move {
+                // Printed only if the test fails.
+                let who = format!("client {client} of round {round}");
+                let begun = Instant::now();
+                println!("{who}: kind {kind}, {tokens} tokens, stream {stream}");
                 let mut client = t.ask(tokens, stream).await;
                 match kind {
                     0 | 1 => {
-                        let text = rest(&mut client).await;
+                        let text = t.rest(&mut client).await;
                         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
                         if stream {
                             assert_eq!(words(&text), tokens as usize);
@@ -357,6 +430,7 @@ async fn clients_of_every_kind_leave_nothing_behind() {
                     }
                     _ => tokio::time::sleep(Duration::from_millis(pause)).await,
                 }
+                println!("{who}: done after {:?}", begun.elapsed());
             }));
         }
         for c in clients {
@@ -375,4 +449,30 @@ async fn clients_of_every_kind_leave_nothing_behind() {
     }
     let stats = t.engine.stats();
     assert_eq!((stats.active, stats.queued, stats.failed), (0, 0, 0));
+}
+
+/// The clients here wait as long as something comes, however long it takes, and no longer. Then
+/// they say how far it came.
+#[tokio::test]
+async fn a_client_waits_for_progress_and_not_for_the_end() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let quiet = Duration::from_secs(2);
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    let writes = tokio::spawn(async move {
+        for _ in 0..30 {
+            server.write_all(b"x").await.unwrap();
+            tokio::time::sleep(quiet / 20).await;
+        }
+        server
+    });
+    // It never ends the connection, but it was busy for longer than the limit.
+    let said = read_all(&mut client, quiet).await.unwrap_err();
+    assert!(said.contains("Read 30 bytes"), "{said}");
+    #[cfg(target_os = "linux")]
+    assert!(said.contains("server ") && !said.contains("gone"), "{said}");
+    drop(writes.await.unwrap());
+    assert_eq!(read_all(&mut client, quiet).await.unwrap(), "");
 }
