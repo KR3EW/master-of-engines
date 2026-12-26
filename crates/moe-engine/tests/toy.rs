@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use moe_engine::toy::ToyBackend;
 use moe_engine::{
-    Engine, EngineConfig, Event, Finish, PassRule, Policy, Request, SamplerParams, SubmitError,
-    Summary,
+    Engine, EngineConfig, Event, Finish, PassRule, Policy, Priority, Request, SamplerParams,
+    SubmitError, Summary,
 };
 
 const VOCAB: usize = 50;
@@ -36,6 +36,7 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         draft: None,
         pass_rule: None,
         background: false,
+        urgent: false,
         pictures: Vec::new(),
     }
 }
@@ -1969,5 +1970,192 @@ fn a_long_answer_is_not_slowed_down_by_the_others() {
         for (i, got) in rest.iter().enumerate() {
             assert_eq!(got, &alone[i + 1], "user {}", i + 1);
         }
+    }
+}
+
+/// The answers of all of them, written at the same time, and the stats.
+fn beside(config: EngineConfig, users: &[Request]) -> (Vec<Vec<u32>>, moe_engine::EngineStats) {
+    let shared = Engine::start(ToyBackend::new(VOCAB, 3), config).unwrap();
+    let running: Vec<_> = users
+        .iter()
+        .map(|r| shared.generate(r.clone()).unwrap())
+        .collect();
+    let got = running
+        .into_iter()
+        .map(|g| g.collect().unwrap().0)
+        .collect();
+    (got, shared.stats())
+}
+
+/// Somebody waits for one answer beside three others: it is written faster at the beginning, all
+/// of them have the tokens they have alone, and the others never stop.
+#[test]
+fn an_answer_somebody_waits_for_begins_sooner() {
+    let users: Vec<Request> = (0..4)
+        .map(|i| Request {
+            urgent: i == 3,
+            ..request(
+                &prompt(160 + i, 30),
+                3000,
+                SamplerParams::greedy(),
+                u64::from(i),
+            )
+        })
+        .collect();
+    let alone: Vec<Vec<u32>> = users
+        .iter()
+        .map(|r| run(&engine(Policy::Off), r.clone()).0)
+        .collect();
+    let config = |priority| EngineConfig {
+        draft: Policy::Off,
+        max_active: 4,
+        conversations_per_pass: 8,
+        serial_prompts: true,
+        priority,
+        ..EngineConfig::default()
+    };
+    let (got, stats) = beside(config(Priority::Off), &users);
+    assert_eq!(got, alone);
+    assert_eq!(stats.priority_passes, 0);
+    for priority in [Priority::Asked, Priority::Auto] {
+        let (got, stats) = beside(config(priority), &users);
+        assert_eq!(got, alone);
+        // Two passes for itself and one for all, for the first thousand tokens and no more; a
+        // slow machine has more for all, because nobody is left out for long.
+        println!("{priority:?}: {} passes", stats.priority_passes);
+        assert!(
+            (300..=668).contains(&stats.priority_passes),
+            "{}",
+            stats.priority_passes
+        );
+    }
+    // Nobody asks, or everybody: the same pace for all.
+    for urgent in [false, true] {
+        let users: Vec<Request> = users
+            .iter()
+            .map(|r| Request {
+                urgent,
+                ..r.clone()
+            })
+            .collect();
+        let (got, stats) = beside(config(Priority::Asked), &users);
+        assert_eq!(got, alone);
+        // Those that came first pass the thousand first.
+        assert!(stats.priority_passes < 100, "{}", stats.priority_passes);
+    }
+}
+
+/// With drafts, sampling, an answer that has a row in every pass, and one nobody waits for: each
+/// has its place, and all have the tokens they have alone.
+#[test]
+fn the_three_rules_go_together() {
+    for (seed, sampler) in samplers().into_iter().enumerate() {
+        let users: Vec<Request> = (0..5)
+            .map(|i| Request {
+                urgent: i == 2,
+                background: i == 4,
+                ..request(
+                    &prompt(200 + i, 40),
+                    700,
+                    sampler.clone(),
+                    seed as u64 * 10 + u64::from(i),
+                )
+            })
+            .collect();
+        let alone: Vec<Vec<u32>> = users
+            .iter()
+            .map(|r| run(&engine(Policy::Off), r.clone()).0)
+            .collect();
+        for rule in [PassRule::Count, PassRule::Limits, PassRule::Cost] {
+            let config = EngineConfig {
+                draft: Policy::OneOrTwo,
+                max_active: 4,
+                max_held: 4,
+                conversations_per_pass: 8,
+                serial_prompts: true,
+                pass_rule: rule,
+                background: true,
+                background_pass_after: Duration::from_millis(1),
+                long_answer_after: Duration::from_nanos(1),
+                priority: Priority::Auto,
+                ..EngineConfig::default()
+            };
+            let (got, stats) = beside(config, &users);
+            assert_eq!(got, alone, "{rule:?} {seed}");
+            assert_eq!(stats.failed, 0);
+        }
+    }
+}
+
+/// `auto` also helps a short conversation beside one of 100,000 tokens, `asked` does not.
+#[test]
+fn a_short_conversation_goes_before_a_very_long_one() {
+    let users = [
+        request(&prompt(1, 100_000), 2500, SamplerParams::greedy(), 1),
+        request(&prompt(2, 300), 2500, SamplerParams::greedy(), 2),
+    ];
+    let mut texts = Vec::new();
+    for (priority, passes) in [
+        (Priority::Off, 0..=0),
+        (Priority::Asked, 0..=0),
+        (Priority::Auto, 300..=668),
+    ] {
+        let config = EngineConfig {
+            draft: Policy::Off,
+            max_active: 2,
+            serial_prompts: true,
+            context_length: 131_072,
+            priority,
+            ..EngineConfig::default()
+        };
+        let (got, stats) = beside(config, &users);
+        println!("{priority:?}: {} passes", stats.priority_passes);
+        assert!(
+            passes.contains(&stats.priority_passes),
+            "{priority:?} {}",
+            stats.priority_passes
+        );
+        texts.push(got);
+    }
+    assert!(texts.iter().all(|t| *t == texts[0]));
+}
+
+/// While one is served, the request somebody waits for passes the one that came before it.
+#[test]
+fn an_urgent_request_passes_others_that_wait() {
+    for (priority, first) in [(Priority::Off, 1), (Priority::Asked, 2)] {
+        let shared = Engine::start(
+            ToyBackend::new(VOCAB, 3),
+            EngineConfig {
+                draft: Policy::Off,
+                max_active: 1,
+                priority,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let ask = |i: u32, len| Request {
+            urgent: i == 2,
+            ..request(&prompt(300 + i, 30), len, SamplerParams::greedy(), 1)
+        };
+        let served = shared.generate(ask(0, 20_000)).unwrap();
+        while !matches!(served.recv(), Some(Event::Token { .. })) {}
+        let running = [
+            served,
+            shared.generate(ask(1, 500)).unwrap(),
+            shared.generate(ask(2, 500)).unwrap(),
+        ];
+        let order = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for (i, g) in running.into_iter().enumerate() {
+                let order = &order;
+                scope.spawn(move || {
+                    g.collect().unwrap();
+                    order.lock().unwrap().push(i);
+                });
+            }
+        });
+        let order = order.into_inner().unwrap();
+        assert_eq!((order[0], order[1]), (0, first), "{priority:?}");
     }
 }

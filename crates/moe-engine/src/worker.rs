@@ -24,7 +24,8 @@ use crate::pictures::PictureShelf;
 use crate::reuse::{Lot, Parked, worth_parking};
 use crate::stats::{EngineStats, SourceCounters};
 use crate::types::{
-    EngineConfig, Event, Finish, LONG_PROMPT, PassRule, Request, Summary, TokenLogprob,
+    EngineConfig, Event, FIRST_TOKENS, Finish, LONG_PROMPT, PassRule, Priority, Request, Summary,
+    TokenLogprob,
 };
 
 /// Where the events of one generation go.
@@ -124,6 +125,7 @@ pub(crate) struct Counters {
     joint_reads: u64,
     joint_prompts: u64,
     background_stops: u64,
+    priority_passes: u64,
     first_tokens: u64,
     first_token_sum_s: f64,
     first_token_max_s: f64,
@@ -965,6 +967,17 @@ enum Turn<'a, C> {
     Given { step: PrefillStep<C>, seconds: f64 },
 }
 
+/// Passes for answers that go first ([`EngineConfig::priority`]) for each one for all. Two give
+/// them most of what there is to gain; the others wait for less than a fifth of a second.
+const PASSES_AHEAD: u32 = 2;
+/// The others are left out for no longer than this, however long the passes take.
+const LEFT_OUT_FOR: Duration = Duration::from_millis(250);
+/// A request that has waited this long is not overtaken any more.
+const OVERTAKEN_FOR: Duration = Duration::from_secs(10);
+/// Tokens from which on a conversation slows a short one beside it down enough to matter
+/// ([`Priority::Auto`]).
+const LONG: usize = 100_000;
+
 /// Most rows of a pass under [`PassRule::Cost`]: the widest the kernels compute at once.
 const COST_ROWS: usize = 8;
 
@@ -1104,6 +1117,9 @@ struct Worker<B: Backend> {
     background_cached: Option<u32>,
     /// When the request in the background had its last pass.
     background_pass: Instant,
+    /// Passes since the last one for all, and when that was ([`Worker::set_aside`]).
+    ahead: u32,
+    shared_pass: Instant,
     /// Conversations on disk ([`EngineConfig::disk`]).
     disk: Option<Disk<Waiting>>,
     /// The first waiting request has been looked for there.
@@ -1742,6 +1758,8 @@ impl<B: Backend> Worker<B> {
             broken_off: None,
             background_cached: None,
             background_pass: Instant::now(),
+            ahead: 0,
+            shared_pass: Instant::now(),
             blocked: None,
             disk,
             looked_up: false,
@@ -1767,9 +1785,61 @@ impl<B: Backend> Worker<B> {
     fn enqueue(&mut self, request: Request, sink: Box<dyn Sink>, at: Instant) {
         if self.config.background && request.background {
             self.background.push_back((request, sink, at));
+        } else if self.is_urgent(&request) {
+            // Before those that nobody marked, but not before one that has waited long, nor
+            // before the first one if it was looked at already.
+            let begun = usize::from(self.looked_up || self.blocked.is_some());
+            let stays = |w: &Waiting| self.is_urgent(&w.0) || w.2.elapsed() > OVERTAKEN_FOR;
+            let after = self.waiting.iter().rposition(stays).map_or(0, |i| i + 1);
+            let place = after.max(begun).min(self.waiting.len());
+            self.waiting.insert(place, (request, sink, at));
         } else {
             self.waiting.push_back((request, sink, at));
         }
+    }
+
+    /// Whether the request asks to go first and that counts here.
+    fn is_urgent(&self, request: &Request) -> bool {
+        self.config.priority != Priority::Off && request.urgent
+    }
+
+    /// Leaves everybody out of the next pass but the answers that go first
+    /// ([`EngineConfig::priority`]); returns who was left out. After [`PASSES_AHEAD`] such
+    /// passes, or when the others have waited for [`LEFT_OUT_FOR`], there is one for all.
+    /// `long` has a row in every pass ([`EngineConfig::long_answer_after`]), and the request in
+    /// the background is not concerned: it stops while others write.
+    fn set_aside(&mut self, long: Option<u64>) -> Vec<u64> {
+        if self.config.priority == Priority::Off {
+            return Vec::new();
+        }
+        let writing: Vec<&Job> = self
+            .jobs
+            .iter()
+            .filter(|j| j.writing_since.is_some() && !self.driver.is_paused(j.conv))
+            .collect();
+        let len = |j: &Job| j.request.prompt.len() + j.sent as usize;
+        let longest = writing.iter().map(|j| len(j)).max().unwrap_or(0);
+        let short = |j: &Job| {
+            self.config.priority == Priority::Auto && longest >= LONG && len(j) <= longest / 4
+        };
+        let first = |j: &Job| j.sent < FIRST_TOKENS && (self.is_urgent(&j.request) || short(j));
+        let others: Vec<u64> = writing
+            .iter()
+            .filter(|j| !first(j) && Some(j.conv) != long)
+            .map(|j| j.conv)
+            .collect();
+        let none = others.is_empty() || !writing.iter().any(|j| first(j));
+        if none || self.ahead >= PASSES_AHEAD || self.shared_pass.elapsed() > LEFT_OUT_FOR {
+            self.ahead = 0;
+            self.shared_pass = Instant::now();
+            return Vec::new();
+        }
+        self.ahead += 1;
+        self.core.borrow_mut().counters.priority_passes += 1;
+        for &conv in &others {
+            self.driver.set_paused(conv, true);
+        }
+        others
     }
 
     /// The longest a conversation may be before a pass while longer ones are still to be
@@ -1975,7 +2045,8 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    /// The request that came last gives its memory to the others and begins once more later. The
+    /// The request that came last gives its memory to the others and begins once more later, one
+    /// somebody waits for ([`EngineConfig::priority`]) only if there is no other. The
     /// oldest one never does, so that there is always one that ends. `false`: there is no other.
     fn give_up_room(&mut self) -> bool {
         let others = || {
@@ -1987,7 +2058,7 @@ impl<B: Backend> Worker<B> {
         };
         let last = others()
             .filter(|(i, j)| *i != oldest && !self.joint.contains(&j.conv))
-            .max_by_key(|(i, j)| (j.submitted, *i))
+            .max_by_key(|(i, j)| (!self.is_urgent(&j.request), j.submitted, *i))
             .map(|(i, _)| i);
         if let Some(index) = last {
             self.put_back(index);
@@ -3831,15 +3902,16 @@ impl<B: Backend> Worker<B> {
             }
         }
         let reading = self.jobs.iter().any(|j| j.prefill.is_some());
-        let (mut conversations, drafting, drafts) = self.shares();
         let long = self.long_answer();
+        let alone = self.driver.active() == 1 && !reading;
+        let aside = self.set_aside(long);
+        let (mut conversations, drafting, drafts) = self.shares();
         if long.is_some() {
             conversations = conversations.min(LONG_PLACES);
         }
         // A block only where the backend can take it now: not beside a prompt being read.
         let mut blocks = self.config.copy.blocks;
         if blocks > 0 {
-            let alone = self.driver.active() == 1 && !reading;
             let takes = alone && {
                 let backend = &mut self.core.borrow_mut().backend;
                 matches!(backend.takes_chain(blocks), Ok(true))
@@ -3860,13 +3932,26 @@ impl<B: Backend> Worker<B> {
             .step()
             .map(|report| (report.tokens.clone(), report.finished.clone()))
             .map_err(checked);
+        // Whoever was left out has lost nothing if the pass failed.
+        let failed_in: Vec<u64> = match &result {
+            Ok(_) => Vec::new(),
+            Err(_) => {
+                let writes = |j: &&Job| j.writing_since.is_some();
+                let mut inside: Vec<u64> =
+                    self.jobs.iter().filter(writes).map(|j| j.conv).collect();
+                inside.retain(|c| !self.driver.is_paused(*c));
+                inside
+            }
+        };
+        for conv in aside {
+            self.driver.set_paused(conv, false);
+        }
         let (tokens, finished) = match result {
             Ok(parts) => parts,
             Err(message) => {
                 // The pass is lost for every conversation in it.
                 for index in (0..self.jobs.len()).rev() {
-                    let job = &self.jobs[index];
-                    if job.writing_since.is_some() && !self.driver.is_paused(job.conv) {
+                    if failed_in.contains(&self.jobs[index].conv) {
                         self.finish(index, Finish::Error(message.clone()), false);
                     }
                 }
@@ -4129,6 +4214,7 @@ impl<B: Backend> Worker<B> {
             joint_reads: core.counters.joint_reads,
             joint_prompts: core.counters.joint_prompts,
             background_stops: core.counters.background_stops,
+            priority_passes: core.counters.priority_passes,
             prefills_running: self.jobs.iter().filter(|j| j.prefill.is_some()).count() as u64,
             first_tokens: core.counters.first_tokens,
             first_token_sum_s: core.counters.first_token_sum_s,

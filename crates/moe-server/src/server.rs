@@ -233,6 +233,7 @@ impl Server {
             "max_body_bytes": config.max_body_bytes,
             "max_concurrent": config.max_concurrent,
             "background": config.background,
+            "priority": config.priority,
             "max_queue": config.max_queue,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
@@ -1736,6 +1737,7 @@ async fn chat_inner(
     let mut params = raw.into_params(&ParseContext {
         capabilities: model.capabilities,
         background: inner.config.background,
+        priority: inner.config.priority,
         reasoning_efforts: &efforts,
         default_reasoning_effort: default_effort.as_deref(),
         defaults: &defaults,
@@ -1850,6 +1852,7 @@ async fn chat_inner(
             draft: params.draft,
             pass_rule: params.pass_rule.clone(),
             background: params.background,
+            urgent: params.urgent,
             pictures,
         })
         .map_err(engine_error)?;

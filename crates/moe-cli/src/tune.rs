@@ -385,6 +385,7 @@ fn answer(
             draft: None,
             pass_rule: None,
             background: false,
+            urgent: false,
             pictures: Vec::new(),
         })
         .map_err(|e| e.to_string())?;

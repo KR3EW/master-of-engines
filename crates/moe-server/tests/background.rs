@@ -80,3 +80,29 @@ async fn a_tier_of_another_type_changes_nothing() {
         assert!(!server.engine.last_request().unwrap().background);
     }
 }
+
+/// `priority` and its newer name `fast` say that somebody waits, only with the switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tier_for_somebody_who_waits() {
+    for heeded in [false, true] {
+        let config = Config {
+            priority: heeded,
+            ..test_config()
+        };
+        let server = start_with(say("x"), config, capabilities(), Arc::new(ToyCodec)).await;
+        for (tier, asks) in [
+            ("priority", true),
+            ("fast", true),
+            ("flex", false),
+            ("auto", false),
+        ] {
+            let answer = server.post(&flex(json!(tier))).await;
+            assert_eq!(answer.status, 200);
+            let request = server.engine.last_request().unwrap();
+            assert_eq!(request.urgent, heeded && asks, "{tier}");
+            assert!(!request.background);
+            let ignored = answer.header("x-moe-ignored").is_some();
+            assert_eq!(ignored, !request.urgent, "{tier}");
+        }
+    }
+}

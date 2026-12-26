@@ -186,6 +186,8 @@ pub struct EngineStats {
     pub joint_prompts: u64,
     /// Times the prompt of a request in the background was broken off for another request.
     pub background_stops: u64,
+    /// Passes only for answers that go first ([`crate::EngineConfig::priority`]).
+    pub priority_passes: u64,
     /// Prefills running right now.
     pub prefills_running: u64,
     /// Requests that got a first token, and the sum, largest and most recent of their times
@@ -295,6 +297,7 @@ impl EngineStats {
             "read_together": self.joint_prompts,
             "times_together": self.joint_reads,
             "background_stops": self.background_stops,
+            "priority_passes": self.priority_passes,
             "running": self.prefills_running,
         });
         let first_token = json!({

@@ -43,6 +43,24 @@ impl PassRule {
 /// Prompts with more tokens than this are long ([`EngineConfig::read_pause_long`]).
 pub const LONG_PROMPT: usize = 2048;
 
+/// Whose answer begins sooner while others write ([`EngineConfig::priority`]). For its first
+/// [`FIRST_TOKENS`] tokens, thinking included, it gets two passes for itself for each one it
+/// shares. The tokens are the same for everybody, and nobody is left out for longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    /// Everybody writes at the same pace.
+    #[default]
+    Off,
+    /// Requests that ask for it ([`Request::urgent`]).
+    Asked,
+    /// These, and short conversations beside a long one, whose passes take longer.
+    Auto,
+}
+
+/// Tokens of an answer that [`Priority`] counts for. Without a limit a long answer would keep the
+/// others waiting and still end hardly sooner.
+pub const FIRST_TOKENS: u32 = 1000;
+
 /// Settings of an engine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineConfig {
@@ -134,6 +152,8 @@ pub struct EngineConfig {
     /// they are requests like any other. The tokens are the same either way. While it is open
     /// one finished conversation less is held, so [`EngineConfig::max_held`] must be above one.
     pub background: bool,
+    /// Whose answer begins sooner while others write.
+    pub priority: Priority,
     /// While others are computed for longer than this, the answer in the background gets a
     /// pass of its own, so that its client sees that it goes on.
     pub background_pass_after: Duration,
@@ -248,6 +268,7 @@ impl Default for EngineConfig {
             long_answer_after: Duration::ZERO,
             draft_conversations: usize::MAX,
             background: false,
+            priority: Priority::Off,
             background_pass_after: Duration::from_secs(10),
             serial_prompts: false,
             join_prompts: 1,
@@ -310,6 +331,9 @@ pub struct Request {
     /// Nobody waits for the answer: with [`EngineConfig::background`] it gives way to every
     /// other request. The output is the same either way.
     pub background: bool,
+    /// Somebody waits for the answer: with [`EngineConfig::priority`] it begins sooner. The
+    /// output is the same either way.
+    pub urgent: bool,
     /// The pictures of the prompt, with their places numbered by
     /// [`crate::Engine::picture_numbers`]. All of them, also those a held conversation has
     /// read: only what is missing is computed.
@@ -331,6 +355,7 @@ impl Request {
             draft: None,
             pass_rule: None,
             background: false,
+            urgent: false,
             pictures: Vec::new(),
         }
     }

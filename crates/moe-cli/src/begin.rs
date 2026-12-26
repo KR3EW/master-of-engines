@@ -52,6 +52,7 @@ impl Beginning {
         let params = raw
             .into_params(&ParseContext {
                 background: false,
+                priority: false,
                 capabilities: Capabilities {
                     grammar: false,
                     logprobs: false,

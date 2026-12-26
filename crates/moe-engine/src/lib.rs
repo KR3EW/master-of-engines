@@ -53,7 +53,8 @@ pub use reuse::ExactReuse;
 pub use shortlist::DraftShortlist;
 pub use stats::{EngineStats, PassBucket, SourceCounters};
 pub use types::{
-    EngineConfig, Event, Finish, LONG_PROMPT, PassRule, Request, Summary, TokenLogprob,
+    EngineConfig, Event, FIRST_TOKENS, Finish, LONG_PROMPT, PassRule, Priority, Request, Summary,
+    TokenLogprob,
 };
 pub use write::{CheckedToken, Choose, ConversationWriter, StepReport, WriteConfig, WriteError};
 

@@ -14,6 +14,8 @@ Not released yet.
   system would end programs. `docs/server.md` has an example for agents with long conversations.
 - If the memory of the machine runs out, the system ends this server before other programs (`oom_score_adj`);
   `--oom-first off` switches it off. Conversations that are on disk already give their memory back first and at once.
+- `moe serve --priority asked`: an answer with `service_tier: "priority"` or `"fast"` begins sooner while others write, and
+  with `auto` also short conversations beside very long ones. Off by default; the tokens are the same.
 - Streams that wait for memory or for their turn get a comment line every ten seconds.
 
 ### Fixed

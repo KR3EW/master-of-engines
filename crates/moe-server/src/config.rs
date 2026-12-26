@@ -52,6 +52,9 @@ pub struct Config {
     /// Heed `service_tier: "flex"`: such a request runs in the background, on a slot of its
     /// own, and gives way to all others. Off: the field is accepted and ignored.
     pub background: bool,
+    /// Heed `service_tier: "priority"` and `"fast"`: such an answer begins sooner while others
+    /// write. Off: the field is accepted and ignored.
+    pub priority: bool,
     /// Requests that may wait for a free slot.
     pub max_queue: usize,
     /// Longest wait for a free slot.
@@ -83,6 +86,7 @@ impl Default for Config {
             max_body_bytes: 16 * 1024 * 1024,
             max_concurrent: 1,
             background: false,
+            priority: false,
             max_queue: 16,
             queue_timeout: Duration::from_secs(60),
             idle_timeout: None,

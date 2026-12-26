@@ -560,6 +560,7 @@ the start of its request) gets a token in every pass, one answer at a time, the 
 With more than four writing users a pass then has four rows, and the others take turns in the
 three that are left. Clients often wait a fixed time for a long answer, a summary of a whole
 conversation for example; the others write more slowly meanwhile. Nobody's tokens change.
+Such an answer is not left out for one with `--priority` either (`docs/server.md`).
 
 A request can override the choice of drafts with `"draft": true` or `false`. Where a text is
 copied from the conversation, two users get the copied token as their draft row, and with

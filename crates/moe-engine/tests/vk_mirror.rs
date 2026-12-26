@@ -303,6 +303,7 @@ fn engine_drafts_on_the_device_equal_those_of_the_reference() {
                 draft: None,
                 pass_rule: None,
                 background: false,
+                urgent: false,
                 pictures: Vec::new(),
             })
             .unwrap()
@@ -402,6 +403,7 @@ fn copied_chains_on_the_device_equal_plain_writing() {
                 draft: None,
                 pass_rule: None,
                 background: false,
+                urgent: false,
                 pictures: Vec::new(),
             })
             .unwrap()
@@ -512,6 +514,7 @@ fn wide_copied_chains_on_the_device_equal_plain_writing() {
                         draft: None,
                         pass_rule: None,
                         background: false,
+                        urgent: false,
                         pictures: Vec::new(),
                     })
                     .unwrap()

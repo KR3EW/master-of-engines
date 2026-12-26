@@ -197,6 +197,7 @@ impl moe_server::Engine for Engine {
             draft: request.draft,
             pass_rule: request.pass_rule.as_deref().and_then(PassRule::from_name),
             background: request.background,
+            urgent: request.urgent,
             pictures: request
                 .pictures
                 .into_iter()

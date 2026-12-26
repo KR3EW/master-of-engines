@@ -149,6 +149,10 @@ pub struct GenerateRequest {
     /// ([`crate::Config::background`]): nobody waits for this answer, so the engine lets every
     /// other request go first. It must not change the output.
     pub background: bool,
+    /// Request field `service_tier: "priority"` or `"fast"`, where the server is set to heed it
+    /// ([`crate::Config::priority`]): somebody waits for this answer. It must not change the
+    /// output.
+    pub urgent: bool,
     /// The pictures of the prompt, in its order.
     pub pictures: Vec<Picture>,
 }

@@ -258,6 +258,13 @@ pub struct Args {
     /// are the same either way.
     #[arg(long, default_value = "off", value_parser = ["off", "auto"])]
     background: String,
+    /// Whose answer begins sooner while others write: `off` (default): nobody's. `asked`: requests
+    /// with `service_tier: "priority"` (or `"fast"`), for the one a person waits for beside agents.
+    /// `auto`: these, and short conversations beside one of 100,000 tokens or more. It counts for
+    /// the first 1,000 tokens, thinking included; the others go on, a little slower. The answers
+    /// are the same either way.
+    #[arg(long, default_value = "off", value_parser = ["off", "asked", "auto"])]
+    priority: String,
     /// With --vision: longest side a picture is read with, in pixels (default 1540, the most the
     /// model takes). A photo of 4032 x 3024 takes 2352 tokens at 1540 and 1064 at 1024, and the
     /// encoder about a third of the time; small print may become unreadable.
@@ -687,6 +694,12 @@ pub fn run(args: &Args) -> Result<String, String> {
     engine_config.max_held_bytes = held_limit;
     engine_config.background = args.background == "auto";
     config.background = engine_config.background;
+    engine_config.priority = match args.priority.as_str() {
+        "asked" => moe_engine::Priority::Asked,
+        "auto" => moe_engine::Priority::Auto,
+        _ => moe_engine::Priority::Off,
+    };
+    config.priority = engine_config.priority != moe_engine::Priority::Off;
     if engine_config.background && engine_config.max_held < 2 {
         return Err(
             "--background auto needs room for two finished conversations (--hold 2 or more)".into(),

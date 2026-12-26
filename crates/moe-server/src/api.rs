@@ -199,6 +199,8 @@ pub struct ChatParams {
     pub pass_rule: Option<String>,
     /// `service_tier: "flex"`, if the server heeds it: nobody waits for the answer
     pub background: bool,
+    /// `service_tier: "priority"` or `"fast"`, if the server heeds it: somebody waits for it
+    pub urgent: bool,
     /// Fields that were accepted without effect.
     pub ignored: Vec<String>,
     /// Changes the server made to the request, in words.
@@ -209,6 +211,8 @@ pub struct ChatParams {
 pub struct ParseContext<'a> {
     /// Whether `service_tier: "flex"` counts ([`crate::Config::background`]).
     pub background: bool,
+    /// Whether `"priority"` and `"fast"` count there ([`crate::Config::priority`]).
+    pub priority: bool,
     /// Capabilities of the selected model.
     pub capabilities: Capabilities,
     /// Reasoning efforts the model accepts.
@@ -388,9 +392,13 @@ impl RawBody {
             self.check_name(name, &mut ignored)?;
         }
         // Any other tier, and any other type, changes nothing and stays in the list.
-        let background = context.background
-            && matches!(self.value("service_tier")?, Some(Value::String(tier)) if tier == "flex");
-        if background {
+        let tier = match self.value("service_tier")? {
+            Some(Value::String(tier)) => tier,
+            _ => String::new(),
+        };
+        let background = context.background && tier == "flex";
+        let urgent = context.priority && matches!(tier.as_str(), "priority" | "fast");
+        if background || urgent {
             ignored.retain(|name| name != "service_tier");
         }
 
@@ -799,6 +807,7 @@ impl RawBody {
                 })
                 .transpose()?,
             background,
+            urgent,
             ignored,
             adjusted,
         })

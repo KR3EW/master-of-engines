@@ -72,7 +72,7 @@ A field with the value `null` counts as absent.
 | `return_progress` | With `stream: true`: prompt reading progress as SSE comment lines (`: prompt_progress processed=… total=… cached=…`) |
 | `draft` | `true` or `false`: compute draft rows for this request or not. `true` also drafts while more users write than the server is set to draft for, as far as the rows of a pass allow. Absent: the engine decides. The answer is the same either way |
 | `pass_rule` | `limits`, `count` or `cost`: how the writing requests share the rows of a pass (see the device profile). It replaces the setting of the server only while every writing request asks for the same. The answer is the same either way |
-| `service_tier` | Only with `moe serve --background auto`, and only the value `"flex"`: nobody waits for this answer. See "Requests in the background". Everything else: accepted and ignored |
+| `service_tier` | With `moe serve --background auto` the value `"flex"`: nobody waits for this answer. See "Requests in the background". With `--priority asked` or `auto` also `"priority"` and `"fast"`: somebody waits for it. See "Answers somebody waits for". Everything else: accepted and ignored |
 | `return_token_ids` | `true` adds the ids of the generated tokens: `choices[0].token_ids` in every stream chunk (the tokens since the previous chunk; a chunk can carry none or several) and in the answer without a stream. Absent or `false`: no such field |
 | `continue_final_message` | The last message, an assistant message, is the start of the answer (same as `prefix: true` on that message) |
 
@@ -383,13 +383,44 @@ pause. One request at a time runs in the background, the next one waits. While i
 one finished conversation less is held, so at least two are needed (`--hold 2`), and if memory runs
 short it is the first to end, with an error. While others take longer than ten seconds, it gets a
 pass of its own now and then, so that its client sees that it goes on. The default is `off`: the
-field is ignored, as every other `service_tier` always is.
+field is ignored.
 
 A client marks such a request itself, with one more field in the body:
 
 ```json
 { "service_tier": "flex" }
 ```
+
+### Answers somebody waits for
+
+When you write while agents work, everybody gets the same speed, and one agent with a very long conversation slows all
+of them down. `moe serve --priority asked` heeds `service_tier: "priority"` (or `"fast"`, which means the same):
+
+```json
+{ "service_tier": "priority" }
+```
+
+For its first 1,000 tokens, thinking included, such an answer gets two passes for itself for each one it shares with the
+others, and its prompt is read before those of others that wait. After that all write at the same pace again.
+`--priority auto` does the same for conversations of at most a quarter of the longest one beside them, if that one has
+100,000 tokens or more. The default is `off`. The tokens are the same in every case.
+
+Computed, not measured, 480 tokens beside agents with 500,000 tokens each:
+
+| | First visible word | Answer complete | Agents take |
+|---|---:|---:|---:|
+| short chat, one agent | 2.4 → 1.5 s | 14.6 → 9.8 s | 9 % longer |
+| short chat, three agents | 5.6 → 2.4 s | 32.3 → 14.7 s | 5 % longer |
+| 500,000 tokens as well, three agents | 6.3 → 3.2 s | 37.3 → 18.7 s | 2 % longer |
+
+- **Nobody is left out for long:** after two such passes, or a quarter of a second, there is one for all. A request that
+  has waited ten seconds is not passed any more.
+- **Mark only what a person waits for.** If every request asks for it, all are equal again. The server does not guess from
+  the messages: agents send most of theirs as `user` too.
+- **There must be a free place.** Priority does not end another answer. With `--users 2` and two agents a third request waits
+  until one of them is done, so give it one more user than you have agents. A prompt that is being read is not stopped.
+- **With the other settings:** `flex` gives way to everybody. An answer past `--long-answer-after` keeps its row in every pass.
+  All others follow the rule above. `prefill.priority_passes` in `/v1/moe/stats` counts the passes.
 
 ## Messages
 
