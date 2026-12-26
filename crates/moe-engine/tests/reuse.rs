@@ -2942,3 +2942,32 @@ fn who_waits_for_the_disk_gets_a_sign_of_life() {
     assert!(signs >= 5, "{signs}");
     assert_eq!(tokens, 24);
 }
+
+/// Reading an answer again is for when nobody waits. A request whose conversation is on disk does,
+/// although it stands in another queue.
+#[test]
+fn who_waits_for_the_disk_does_not_wait_for_an_answer_to_be_read_again() {
+    let dir = Shelved::new("beside-settling");
+    let limits = Limits {
+        rest: 0,
+        chunk: 64,
+        ..outliving()
+    };
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    let first = text(990, 800);
+    let (said, ..) = s.ask(&first);
+    until(&s, "it is written", |e| e.disk_saved == 1);
+    drop(s);
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    let long = begin(&s, &text(991, 600), |r| r.max_tokens = 2000);
+    // It asks while the other one writes, and that one is read again right after its end.
+    while !matches!(long.recv(), Some(Event::Token { .. })) {}
+    s.counters.slow.store(5, Relaxed);
+    let next = turn(&first, &said, 1, 20);
+    let answer = begin(&s, &next, |_| {});
+    let (s, tokens) = answered(s, answer, 20, "the one from disk");
+    let stats = s.engine.stats();
+    assert_eq!(tokens, cold(&next));
+    assert_eq!((stats.disk_fetched, stats.settled_tokens), (1, 0));
+    drop(long);
+}
