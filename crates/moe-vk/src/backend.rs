@@ -5242,6 +5242,18 @@ impl Backend for VkBackend {
         self.dip(on)
     }
 
+    fn memory_urgent(&self) -> bool {
+        self.is_urgent()
+    }
+
+    fn memory_stuck(&self) -> bool {
+        self.is_stuck()
+    }
+
+    fn return_memory(&mut self) -> Result<()> {
+        self.give_back_now()
+    }
+
     fn below_reserve(&self) -> bool {
         VkBackend::below_reserve(self)
     }

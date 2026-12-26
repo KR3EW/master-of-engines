@@ -46,7 +46,7 @@ fn open(tokens: u32, room: u64) -> Option<VkBackend> {
             segment_pages: 64,
             idle_release: None,
             draft_window: None,
-            machine: Some(RESERVE + room),
+            machine: Some((RESERVE + room).into()),
         }),
         ..VkOptions::default()
     };

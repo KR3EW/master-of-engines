@@ -53,7 +53,7 @@ fn open(test: &str, scarce: Scarce) -> Option<VkBackend> {
                 segment_pages: 4,
                 idle_release: Some(Duration::from_secs(1)),
                 draft_window: None,
-                machine,
+                machine: machine.map(Into::into),
             }),
             ..VkOptions::default()
         };

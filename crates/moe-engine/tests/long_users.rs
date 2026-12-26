@@ -14,7 +14,7 @@ use moe_engine::{
     DiskOptions, Engine, EngineConfig, EngineStats, ExactReuse, Finish, HOLD_ALL, PassRule, Policy,
     Request, SamplerParams,
 };
-use moe_vk::backend::memory::GrowOptions;
+use moe_vk::backend::memory::{GrowOptions, Machine};
 use moe_vk::backend::{VkBackend, VkOptions};
 use moe_vk::kvstore::StorePrecision;
 use moe_vk::prefill::f16::attn::{Products, UnionOptions};
@@ -22,7 +22,7 @@ use moe_vk::prefill::f16::attn::{Products, UnionOptions};
 const RESERVE: u64 = 16 << 30;
 const CONTEXT: u32 = 16_384;
 
-fn open(dir: &std::path::Path, format: StorePrecision, machine: u64) -> VkBackend {
+fn open(dir: &std::path::Path, format: StorePrecision, machine: impl Into<Machine>) -> VkBackend {
     let walk = moe_vk::device::WALK_DEVICES[0];
     moe_vk::null_driver::enable(walk);
     let mut options = VkOptions {
@@ -48,7 +48,7 @@ fn open(dir: &std::path::Path, format: StorePrecision, machine: u64) -> VkBacken
             segment_pages: 4,
             idle_release: None,
             draft_window: None,
-            machine: Some(machine),
+            machine: Some(machine.into()),
         }),
         ..VkOptions::default()
     };
@@ -60,8 +60,8 @@ fn open(dir: &std::path::Path, format: StorePrecision, machine: u64) -> VkBacken
     VkBackend::open(dir, options).expect("backend")
 }
 
-/// Thirteen requests of `users` users with room for about `segments` times 1024 tokens.
-fn crowd(users: usize, format: StorePrecision, segments: u64, disk: bool) -> Option<EngineStats> {
+/// The size of a segment of 1024 tokens; `None`: no model.
+fn segment(format: StorePrecision) -> Option<(PathBuf, u64)> {
     let Some(dir) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
         eprintln!("SKIP long_users: MOE_TINY_MODEL_DIR is not set");
         return None;
@@ -71,12 +71,29 @@ fn crowd(users: usize, format: StorePrecision, segments: u64, disk: bool) -> Opt
     vk.open(1).unwrap();
     let state = vk.memory_state().expect("growing memory");
     let segment = state.segment_bytes / (state.tokens / 1024).max(1);
-    drop(vk);
-    let name = format!("moe-long-users-{users}-{disk}-{}", std::process::id());
-    let shelf = std::env::temp_dir().join(name);
-    let _ = std::fs::remove_dir_all(&shelf);
-    let engine = Engine::start(
-        open(&dir, format, RESERVE + segments * segment),
+    Some((dir, segment))
+}
+
+/// A directory for conversations that goes away with the value.
+struct Shelf(PathBuf);
+
+impl Shelf {
+    fn new(name: &str) -> Shelf {
+        let dir = std::env::temp_dir().join(format!("moe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Shelf(dir)
+    }
+}
+
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn start(vk: VkBackend, users: usize, shelf: Option<(&Shelf, Keep)>) -> Engine {
+    Engine::start(
+        vk,
         EngineConfig {
             draft: Policy::OneOrTwo,
             pass_rule: PassRule::Cost,
@@ -85,10 +102,10 @@ fn crowd(users: usize, format: StorePrecision, segments: u64, disk: bool) -> Opt
             max_held: HOLD_ALL,
             serial_prompts: true,
             context_length: CONTEXT,
-            disk: disk.then(|| DiskOptions {
+            disk: shelf.map(|(shelf, keep)| DiskOptions {
                 shelf: ShelfConfig {
-                    dir: shelf.clone(),
-                    keep: Keep::Run,
+                    dir: shelf.0.clone(),
+                    keep,
                     max_bytes: 8 << 30,
                     max_bytes_per_day: 1 << 40,
                     page: 256,
@@ -107,7 +124,18 @@ fn crowd(users: usize, format: StorePrecision, segments: u64, disk: bool) -> Opt
             ..EngineConfig::default()
         },
     )
-    .expect("engine");
+    .expect("engine")
+}
+
+/// Thirteen requests of `users` users with room for about `segments` times 1024 tokens.
+fn crowd(users: usize, format: StorePrecision, segments: u64, disk: bool) -> Option<EngineStats> {
+    let (dir, segment) = segment(format)?;
+    let shelf = Shelf::new(&format!("long-users-{users}-{disk}"));
+    let engine = start(
+        open(&dir, format, RESERVE + segments * segment),
+        users,
+        disk.then_some((&shelf, Keep::Run)),
+    );
     let ask = |c: u32| {
         let (len, max) = (900 + (c * 937) % 2600, 700 + (c * 611) % 2300);
         let prompt = (0..len).map(|i| 1000 + (i * 7 + c * 1013) % 90_000);
@@ -130,7 +158,6 @@ fn crowd(users: usize, format: StorePrecision, segments: u64, disk: bool) -> Opt
     }
     let stats = engine.stats();
     drop(engine);
-    let _ = std::fs::remove_dir_all(&shelf);
     println!(
         "{users} users, disk {disk}: {} pauses, {} restarts, {} saved, {} fetched, {} errors",
         stats.room_pauses,
@@ -175,4 +202,138 @@ fn what_gives_way_goes_to_disk_and_comes_back() {
         fetched += stats.disk_fetched;
     }
     assert!(saved > 0 && fetched > 0, "{saved} saved, {fetched} fetched");
+}
+
+fn words(c: u32, len: u32) -> Vec<u32> {
+    (0..len)
+        .map(|i| 1000 + (i * 7 + c * 1013) % 90_000)
+        .collect()
+}
+
+/// Asks `prompt`, makes it the beginning of the next turn and returns the tokens that were read.
+fn turn(engine: &Engine, prompt: &mut Vec<u32>) -> usize {
+    let request = Request {
+        seed: Some(3),
+        sampler: SamplerParams::greedy(),
+        ..Request::new(prompt.clone(), 4)
+    };
+    let (answer, summary) = engine.generate(request).unwrap().collect().unwrap();
+    let read = prompt.len() - summary.cached_tokens as usize;
+    prompt.extend(answer);
+    prompt.push(3);
+    prompt.extend(5000..5020);
+    read
+}
+
+fn wait(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Another program takes memory while the server has nothing to do: conversations go to disk
+/// and their memory back to the machine, before what is kept free for others is gone. When the
+/// program ends they are there again.
+#[test]
+fn other_programs_get_the_memory_of_idle_conversations() {
+    let Some((dir, segment)) = segment(StorePrecision::F32) else {
+        return;
+    };
+    let machine = Machine::from(RESERVE + 30 * segment);
+    let shelf = Shelf::new("others");
+    let vk = open(&dir, StorePrecision::F32, machine.clone());
+    let engine = start(vk, 1, Some((&shelf, Keep::Run)));
+    let mut chats: Vec<Vec<u32>> = (0..5).map(|c| words(c, 4000)).collect();
+    for chat in &mut chats {
+        assert_eq!(turn(&engine, chat), 4000);
+    }
+    let before = machine.taken();
+    assert!(before >= 20 * segment, "{before}");
+    machine.set(RESERVE + 8 * segment);
+    wait("the memory goes back", || machine.taken() <= 8 * segment);
+    let stats = engine.stats();
+    println!(
+        "{} kept, {} saved, {} errors",
+        stats.held, stats.disk_saved, stats.disk_errors
+    );
+    assert!(stats.held >= 1 && stats.disk_saved >= 3, "{stats:?}");
+    // Not even the part that may be used for a while was touched.
+    assert_eq!(stats.reserve_opened, 0);
+    machine.set(RESERVE + 30 * segment);
+    let read: Vec<usize> = chats.iter_mut().map(|chat| turn(&engine, chat)).collect();
+    println!("read again {read:?}");
+    assert!(read.iter().all(|n| *n < 600), "{read:?}");
+}
+
+/// Memory cannot go back while a prompt is read; the backend says so, and gives it back after.
+#[test]
+fn a_prompt_under_way_does_not_keep_memory_from_others() {
+    let Some((dir, segment)) = segment(StorePrecision::F32) else {
+        return;
+    };
+    let machine = Machine::from(RESERVE + 30 * segment);
+    let mut vk = open(&dir, StorePrecision::F32, machine.clone());
+    let request = |conversation, c| moe_core::prefill::PrefillRequest {
+        conversation,
+        tokens: words(c, 16_000),
+        options: moe_core::PassOptions { mtp_context: true },
+        checkpoints_at: Vec::new(),
+        outputs: Vec::new(),
+        chunk: 1024,
+    };
+    vk.open(1).unwrap();
+    let mut task = vk.prefill_begin(request(1, 1)).unwrap();
+    while !vk.prefill_step(&mut task).unwrap().done {}
+    vk.open(2).unwrap();
+    let mut task = vk.prefill_begin(request(2, 2)).unwrap();
+    while vk.prefill_step(&mut task).unwrap().read < 2000 {}
+    vk.close(1).unwrap();
+    assert!(!vk.memory_stuck(), "nobody needs it yet");
+    machine.set(RESERVE + 4 * segment);
+    assert!(vk.tend_memory(false).unwrap());
+    assert!(vk.memory_stuck() && !vk.memory_urgent());
+    let before = machine.taken();
+    vk.prefill_abort(task).unwrap();
+    assert!(!vk.memory_stuck());
+    vk.return_memory().unwrap();
+    assert!(!vk.memory_stuck());
+    println!(
+        "{} of {} segments",
+        machine.taken() / segment,
+        before / segment
+    );
+    assert!(machine.taken() + 3 * segment < before);
+    machine.set(RESERVE / 8);
+    assert!(vk.memory_urgent());
+}
+
+/// What a restart leaves of eight conversations.
+#[test]
+fn conversations_outlive_a_restart_if_asked_to() {
+    let Some((dir, segment)) = segment(StorePrecision::F32) else {
+        return;
+    };
+    for keep in [Keep::Restarts, Keep::Run] {
+        let shelf = Shelf::new(&format!("restart-{keep:?}"));
+        let machine = RESERVE + 12 * segment;
+        let mut chats: Vec<Vec<u32>> = (0..8).map(|c| words(c, 4000)).collect();
+        let vk = open(&dir, StorePrecision::F32, machine);
+        let engine = start(vk, 1, Some((&shelf, keep)));
+        for chat in &mut chats {
+            turn(&engine, chat);
+        }
+        // Idle: what is held is written.
+        wait("all are on disk", || engine.stats().disk_saved >= 8);
+        drop(engine);
+        let vk = open(&dir, StorePrecision::F32, machine);
+        let engine = start(vk, 1, Some((&shelf, keep)));
+        let read: Vec<usize> = chats.iter_mut().map(|chat| turn(&engine, chat)).collect();
+        println!("{keep:?}: read again {read:?}");
+        match keep {
+            Keep::Restarts => assert!(read.iter().all(|n| *n < 600), "{read:?}"),
+            Keep::Run => assert!(read.iter().all(|n| *n > 4000), "{read:?}"),
+        }
+    }
 }

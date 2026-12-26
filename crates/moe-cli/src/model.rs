@@ -620,7 +620,7 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
             args.draft_window,
         ));
         if let (Some(grow), Some(_)) = (&mut options.grow, &args.cache_walk) {
-            grow.machine = Some(moe_vk::backend::memory::UNLIMITED);
+            grow.machine = Some(moe_vk::backend::memory::UNLIMITED.into());
         }
         options.max_conversations = GROW_OPEN;
         // Follow-ups continue at a checkpoint, with the tokens of a cold read.

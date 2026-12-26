@@ -674,6 +674,23 @@ pub trait Backend {
         Ok(false)
     }
 
+    /// So little memory is left to the rest of the machine that the system may soon end
+    /// programs: nothing waits for a disk any more, and answers give way too.
+    fn memory_urgent(&self) -> bool {
+        false
+    }
+
+    /// Memory of closed conversations cannot go back to the machine, which needs it, while a
+    /// prompt is read.
+    fn memory_stuck(&self) -> bool {
+        false
+    }
+
+    /// Gives it back once the prompt is out of the way.
+    fn return_memory(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Lets conversations use part of the memory that is kept free for the rest of the machine
     /// (`on`), or not any more. `true`: that changed something. The engine asks for it before
     /// it closes a long conversation that would take many minutes to read again.

@@ -205,6 +205,8 @@ pub(crate) struct Core<B: Backend> {
     pub(crate) costly: usize,
     /// What of the conversations is on disk ([`EngineConfig::disk`]).
     pub(crate) on_disk: Option<OnDisk>,
+    /// The machine was about to run out of memory when it was last looked at.
+    urgent: bool,
 }
 
 impl<B: Backend> Core<B> {
@@ -343,6 +345,7 @@ impl<B: Backend> Core<B> {
             hold_all: false,
             costly: usize::MAX,
             on_disk: None,
+            urgent: false,
         }
     }
 }
@@ -1390,11 +1393,20 @@ fn free_one<B: Backend>(
     let Some(victim) = least_idle(core, clock, true) else {
         return false;
     };
-    if costly(&core.convs[&victim], clock, core.costly) && core.backend.dip_into_reserve(true) {
+    let end = core.convs[&victim].checkpoints.last().map_or(0, |c| c.0);
+    // One that comes back from disk is no reason to take memory from the rest of the machine.
+    let kept = core.on_disk.as_ref().is_some_and(|d| {
+        end >= d.min_tokens
+            && d.refused.get(&victim) != Some(&end)
+            && !crate::pictures::any(&core.convs[&victim].tokens)
+    });
+    if !kept
+        && costly(&core.convs[&victim], clock, core.costly)
+        && core.backend.dip_into_reserve(true)
+    {
         core.counters.reserve_opened += 1;
         return true;
     }
-    let end = core.convs[&victim].checkpoints.last().map_or(0, |c| c.0);
     if can_wait
         && let Some(disk) = &mut core.on_disk
         && disk.wants(victim, end)
@@ -3469,7 +3481,12 @@ impl<B: Backend> Worker<B> {
             }
             if job.prefill.is_some() {
                 let next = (target - job.read.min(target)).min(chunk) as u64;
-                if !make_room(core, lot, next, *clock, true, false)? {
+                let can_wait = !core.urgent;
+                if !make_room(core, lot, next, *clock, true, can_wait)? {
+                    // An idle conversation goes to disk first; then the reading goes on.
+                    if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+                        return Ok(None);
+                    }
                     return Err(format!(
                         "{NO_ROOM}: after {} of {target} tokens of the prompt",
                         job.read
@@ -3764,13 +3781,14 @@ impl<B: Backend> Worker<B> {
         let reading_now = self.reading();
         loop {
             let rows = 16 * self.driver.active() as u64;
+            let can_wait = !self.core.borrow().urgent;
             let fits = make_room(
                 &mut self.core.borrow_mut(),
                 &mut self.lot,
                 rows,
                 self.clock,
                 reading_now,
-                false,
+                can_wait,
             );
             match fits {
                 Ok(true) => break,
@@ -3904,7 +3922,9 @@ impl<B: Backend> Worker<B> {
     }
 
     /// Upkeep of the conversation memory between passes: idle conversations stay until the
-    /// machine as a whole runs short.
+    /// machine as a whole runs short, also because other programs need more. Then they go to disk,
+    /// one after the other, until enough is left. If the machine is about to run out, nobody waits
+    /// for the disk, and answers give way as well.
     fn tend_memory(&mut self) {
         let reading = self.reading();
         let idle = self.jobs.is_empty();
@@ -3913,8 +3933,18 @@ impl<B: Backend> Worker<B> {
         match core.backend.tend_memory(idle).map_err(checked) {
             Ok(short) => {
                 self.short = short;
+                core.urgent = short && core.backend.memory_urgent();
                 if short {
-                    free_one(core, &mut self.lot, self.clock, reading, true);
+                    let urgent = core.urgent;
+                    let freed = free_one(core, &mut self.lot, self.clock, reading, !urgent);
+                    let stuck = core.backend.memory_stuck();
+                    drop(guard);
+                    if urgent && !freed {
+                        self.give_up_room();
+                    }
+                    if stuck {
+                        self.stop_reading_for_others();
+                    }
                 } else if core.backend.below_reserve() {
                     refill_reserve(core, &mut self.lot, self.clock, reading);
                 }
@@ -3923,6 +3953,27 @@ impl<B: Backend> Worker<B> {
                 use std::io::Write as _;
                 let _ = writeln!(std::io::stderr(), "conversation memory: {message}");
             }
+        }
+    }
+
+    /// Other programs need memory that cannot go back to them while a prompt is read: its reading
+    /// stops for a moment and goes on from the last chunk.
+    fn stop_reading_for_others(&mut self) {
+        let reads = |j: &Job| j.prefill.is_some() && !self.joint.contains(&j.conv);
+        let Some(index) = self.jobs.iter().position(reads) else {
+            return;
+        };
+        self.put_back(index);
+        self.blocked = None;
+        if let Err(message) = self
+            .core
+            .borrow_mut()
+            .backend
+            .return_memory()
+            .map_err(checked)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "conversation memory: {message}");
         }
     }
 

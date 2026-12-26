@@ -10,12 +10,16 @@ Not released yet.
   memory up and goes on later with the same tokens. The start log and `docs/server.md` say how many conversations fit.
 - `write.fast.draft_group` = `together` also with `--grow-context`.
 - With `--disk-dir` the conversation that would go next is written while others are served, so that nobody waits for it.
+- `--grow-context` gives memory back when other programs on the machine need it, also while a prompt is read, and before the
+  system would end programs. `docs/server.md` has an example for agents with long conversations.
 - Streams that wait for memory or for their turn get a comment line every ten seconds.
 
 ### Fixed
 
 - `--grow-context --disk-dir`, also with one user: when a conversation came back from disk while the last answer was read
   again, that answer kept its memory until the server stopped.
+- With `--disk-dir` an idle conversation was closed without being written when a prompt under way needed its memory, and
+  `--keep-free` was lowered to 8 GB for a while although the disk would have kept the conversation.
 - A request in the background that had to make room ended with an error. Now it is computed later.
 
 None of this has run on a device.

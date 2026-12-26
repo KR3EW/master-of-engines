@@ -24,6 +24,8 @@ struct Small {
     dipped: bool,
     /// The machine is short of memory.
     short: Arc<AtomicBool>,
+    /// So short that programs may be ended.
+    urgent: Arc<AtomicBool>,
     held: Arc<AtomicU64>,
 }
 
@@ -98,7 +100,11 @@ impl Backend for Small {
     }
     fn tend_memory(&mut self, idle: bool) -> Result<bool, ToyError> {
         self.held.store(self.ids.len() as u64, Ordering::SeqCst);
-        Ok(idle && self.short.load(Ordering::SeqCst))
+        let urgent = self.urgent.load(Ordering::SeqCst);
+        Ok(urgent || idle && self.short.load(Ordering::SeqCst))
+    }
+    fn memory_urgent(&self) -> bool {
+        self.urgent.load(Ordering::SeqCst)
     }
     fn tends_memory(&self) -> bool {
         true
@@ -121,12 +127,31 @@ fn engine_with(
     engine_full(room, 0, 65_536, users, prefill_chunk)
 }
 
+/// The same on a machine that can run out of memory.
+fn engine_urgent(room: u64, users: usize) -> (Engine, Arc<AtomicBool>, Arc<AtomicU64>) {
+    let urgent = Arc::new(AtomicBool::new(false));
+    let (engine, _, held) = engine_made(room, 0, 65_536, users, 64, urgent.clone());
+    (engine, urgent, held)
+}
+
 fn engine_full(
     room: u64,
     reserve: u64,
     context_length: usize,
     users: usize,
     prefill_chunk: usize,
+) -> (Engine, Arc<AtomicBool>, Arc<AtomicU64>) {
+    let never = Arc::default();
+    engine_made(room, reserve, context_length, users, prefill_chunk, never)
+}
+
+fn engine_made(
+    room: u64,
+    reserve: u64,
+    context_length: usize,
+    users: usize,
+    prefill_chunk: usize,
+    urgent: Arc<AtomicBool>,
 ) -> (Engine, Arc<AtomicBool>, Arc<AtomicU64>) {
     let (short, held) = (
         Arc::new(AtomicBool::new(false)),
@@ -139,6 +164,7 @@ fn engine_full(
         reserve,
         dipped: false,
         short: short.clone(),
+        urgent,
         held: held.clone(),
     };
     let config = EngineConfig {
@@ -324,6 +350,40 @@ fn nobody_loses_an_answer_when_the_room_runs_out() {
     }
     println!("{pauses} pauses, {restarts} restarts");
     assert!(pauses > 5 && restarts > 2, "{pauses}, {restarts}");
+}
+
+/// Other programs take the memory while answers are written: all but the oldest give theirs up,
+/// and nobody loses a token.
+#[test]
+fn answers_give_way_before_the_machine_runs_out() {
+    let (e, urgent, held) = engine_urgent(1_000_000, 4);
+    let asked = [(1u32, 800usize), (2, 900), (3, 700), (4, 600)];
+    let runs: Vec<_> = asked
+        .iter()
+        .map(|&(seed, len)| start(&e, text(seed, len), 4000))
+        .collect();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait("all four write", &|| {
+        e.stats().completion_tokens > 0 || e.stats().active == 4
+    });
+    urgent.store(true, Ordering::SeqCst);
+    wait("three give way", &|| {
+        e.stats().room_restarts >= 3 && held.load(Ordering::SeqCst) <= 1
+    });
+    urgent.store(false, Ordering::SeqCst);
+    let (alone, _, _) = engine(1_000_000);
+    for (run, (seed, len)) in runs.into_iter().zip(asked) {
+        let (got, summary) = run.collect().unwrap();
+        let (want, _) = start(&alone, text(seed, len), 4000).collect().unwrap();
+        assert!(got == want, "{seed}: {} {:?}", got.len(), summary.finish);
+    }
+    assert_eq!((e.stats().room_stops, e.stats().failed), (0, 0));
 }
 
 /// Who leaves while the answer waits to be computed once more takes nothing along.

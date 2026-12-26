@@ -70,7 +70,45 @@ pub struct GrowOptions {
     pub draft_window: Option<u32>,
     /// For tests, and where nothing is allocated ([`UNLIMITED`]): bytes the machine has for
     /// segments and the reserve, instead of asking it. Recurrent states do not count.
-    pub machine: Option<u64>,
+    pub machine: Option<Machine>,
+}
+
+/// The memory of a machine that is made up ([`GrowOptions::machine`]). Whoever holds a copy can
+/// change it, like other programs do.
+#[derive(Debug, Clone)]
+pub struct Machine {
+    has: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Machine {
+    /// Bytes it has for segments and the reserve.
+    pub fn bytes(&self) -> u64 {
+        self.has.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Bytes of them that segments held when the backend last looked.
+    pub fn taken(&self) -> u64 {
+        self.taken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// From now on it has so many.
+    pub fn set(&self, bytes: u64) {
+        self.has.store(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl From<u64> for Machine {
+    fn from(bytes: u64) -> Machine {
+        Machine {
+            has: std::sync::Arc::new(bytes.into()),
+            taken: std::sync::Arc::default(),
+        }
+    }
+}
+
+impl PartialEq for Machine {
+    fn eq(&self, other: &Machine) -> bool {
+        self.bytes() == other.bytes()
+    }
 }
 
 impl GrowOptions {
@@ -478,16 +516,45 @@ impl VkBackend {
             .is_some_and(|m| m.dipped && self.available().is_some_and(|a| a < m.opts.host_reserve))
     }
 
+    /// A quarter of what stays free for others is left ([`moe_core::Backend::memory_urgent`]).
+    pub(super) fn is_urgent(&self) -> bool {
+        let Some(m) = &self.memory else {
+            return false;
+        };
+        self.available()
+            .is_some_and(|a| a < m.opts.host_reserve / 4)
+    }
+
+    /// See [`moe_core::Backend::memory_stuck`]: from about 65,000 tokens on, because the prompt
+    /// loses the chunk that is under way.
+    pub(super) fn is_stuck(&self) -> bool {
+        const SEGMENTS: usize = 4;
+        self.memory.is_some()
+            && self.reads_prompt()
+            && !self.machine_has(0)
+            && self.free_pages() >= SEGMENTS * self.segment_pages() + AHEAD_PAGES
+    }
+
+    /// See [`moe_core::Backend::return_memory`].
+    pub(super) fn give_back_now(&mut self) -> Result<()> {
+        if self.memory.is_none() || self.machine_has(0) {
+            return Ok(());
+        }
+        self.give_back(AHEAD_PAGES)
+    }
+
     /// Bytes the machine could give now.
     fn available(&self) -> Option<u64> {
         let Some(m) = &self.memory else {
             return host_available();
         };
-        let Some(all) = m.opts.machine else {
+        let Some(machine) = &m.opts.machine else {
             return host_available();
         };
         let draft = m.draft.len() as u64 * self.draft_segment_bytes();
-        Some(all.saturating_sub(m.segments.len() as u64 * m.segment_bytes + draft))
+        let taken = m.segments.len() as u64 * m.segment_bytes + draft;
+        (machine.taken).store(taken, std::sync::atomic::Ordering::SeqCst);
+        Some(machine.bytes().saturating_sub(taken))
     }
 
     /// Makes sure `n` recurrent states are free. `false`: the addresses are

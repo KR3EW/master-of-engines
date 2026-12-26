@@ -247,6 +247,56 @@ answer. The oldest answer never gives way. Only an answer that is alone and has 
 `f16` and `fp8` round what later tokens read, so answers can differ from `f32`. Without the option
 the device profile decides.
 
+#### Memory for everything else on the machine
+
+The server looks at the free memory once a second, not only at the start. When other programs need more and less than
+`--keep-free` (default 16 GB) is left, idle conversations go one after the other, to disk with `--disk-dir`, and their
+memory goes back to the system. If a long prompt is being read at that moment, the reading stops, the memory goes back and
+the reading goes on from the last chunk. Below a quarter of `--keep-free` nobody waits for the disk any more, and answers
+give way too, all but the oldest: they go on later with the same tokens. Without `--disk-dir` a long conversation that was
+just used may take the free memory down to 8 GB for a while, because reading it again takes minutes.
+
+- **Do not set `--keep-free` too low.** Linux does not count the memory of the GPU as memory of this process. If the machine
+  runs out, the system may end other programs instead of this server.
+- **ZFS:** its cache (ARC) is not part of what Linux calls available
+  ([openzfs#10255](https://github.com/openzfs/zfs/issues/10255)), so the server takes it for used. That is the safe side,
+  but without a limit the cache may grow over nearly all the memory, and conversations go to make room for it. Set
+  `zfs_arc_max`, for example to 8 GB.
+
+#### Example: agents with long conversations
+
+A machine with 128 GB that also does other things, two agents at a time, several more conversations of up to 500,000 tokens
+that are gone on with now and then, and a hard disk for those that do not fit. **All numbers here are computed; nothing of
+this has been measured on a device.**
+
+```sh
+moe serve --model "$MODEL" --device-profile radeon-8060s \
+  --users 2 --max-context 524288 --grow-context --keep-free 16G --pass-rule cost \
+  --disk-dir /mnt/disk/moe --disk-keep restarts --disk-bytes 300G --disk-bytes-per-day 1T
+```
+
+- **What to expect:** two conversations of 500,000 tokens stay in memory with `f32`, the others are on disk. Changing to one
+  of them takes about 40 seconds from a disk with 0.3 GB/s, reading it again would take about eight minutes.
+- **`--disk-keep restarts`** is for agents: after a restart or a crash every conversation goes on from the last state that was
+  written. With `run`, the default, all of them are read again from their text. The price is that the key lies beside the
+  files, readable by you only, so keep the directory out of backups that others can read. After an update of the server or
+  the graphics driver they are read again in either case.
+- **`--users` is how many write at the same time,** not how many conversations there are. Everybody who writes gets the same
+  speed: a short conversation beside one of 500,000 tokens writes at about half of what it does alone.
+
+What to look at:
+
+| Where | What | Good |
+|---|---|---|
+| log, `conversation_room` | how many conversations of full length fit into memory | what you expect |
+| log, `conversation_memory` | what conversations hold, and `host_available`, at every change | above `host_reserve` |
+| log, `"what":"reserve opened"` | part of `--keep-free` is in use for a while | seldom, never with `--disk-dir` |
+| stats, `held_conversations`, `cache.room_evictions` | conversations in memory, and how many had to go | |
+| stats, `cache.disk_saved`, `cache.disk_fetched` | written to disk, and back from there | both grow |
+| stats, `cache.disk_errors` | the disk or one of its limits refused | 0 |
+| stats, `cache.room_pauses`, `cache.room_restarts` | answers that waited for memory or were computed once more | small; else fewer `--users` |
+| stats, `cache.room_stops` | answers that ended early because even alone they had no room | 0 |
+
 ### Conversations on disk
 
 A conversation of 500,000 tokens takes about 11.5 GB of memory with Mistral 5 Nano and many
