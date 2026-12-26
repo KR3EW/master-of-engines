@@ -2231,6 +2231,9 @@ impl<B: Backend> Worker<B> {
     /// conversations first. While other requests hold room that would be enough, this one
     /// waits; only what does not fit alone is refused.
     fn room_for(&mut self, request: &Request, reuse: usize, written: u32) -> Room {
+        // A conversation that comes from disk holds room until it is there and may go again.
+        let fetching = self.disk.as_ref().and_then(|d| d.fetching.as_ref());
+        let fetching = fetching.is_some_and(|f| f.conv.is_some());
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let need = (request.prompt.len() - reuse) as u64 + u64::from(answer_room(request, written));
@@ -2241,7 +2244,7 @@ impl<B: Backend> Worker<B> {
             if free_one(core, &mut self.lot, self.clock, true, true) {
                 continue;
             }
-            if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+            if fetching || core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
                 return Room::Later;
             }
             let left = core.backend.tokens_left_reading();
@@ -2389,12 +2392,20 @@ impl<B: Backend> Worker<B> {
             waiting,
             looked_up,
             blocked,
+            jobs,
             ..
         } = self;
         let mut guard = core.borrow_mut();
         let core = &mut *guard;
-        let room = make_room(core, lot, f.len as u64, *clock, true, true);
+        // Beside what running requests were promised.
+        let (_, promised) = promises(jobs, core);
+        let need = f.len as u64 + promised;
+        let room = make_room(core, lot, need, *clock, true, true);
         if core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some()) {
+            return;
+        }
+        if matches!(room, Ok(false)) && !jobs.is_empty() {
+            // One of them ends and leaves its memory.
             return;
         }
         if matches!(room, Ok(true)) {
@@ -2973,7 +2984,16 @@ impl<B: Backend> Worker<B> {
             options: core.options,
             chunk: self.prefill_chunk.next_multiple_of(exact.step.max(1)),
         };
-        let task = core.backend.prefill_begin(request).map_err(checked)?;
+        let task = match core.backend.prefill_begin(request) {
+            Ok(task) => task,
+            Err(e) => {
+                // Without memory for it the conversation stays as far as it was read before.
+                if let Some(rec) = core.convs.get_mut(&conv) {
+                    rec.busy = false;
+                }
+                return Err(checked(e));
+            }
+        };
         Ok(Some(Settling {
             conv,
             task,
@@ -3652,7 +3672,7 @@ impl<B: Backend> Worker<B> {
                 let (_, open) = promises(&self.jobs, core);
                 let need = open + u64::from(piece);
                 while core.backend.tokens_left() < need
-                    && free_one(core, &mut self.lot, self.clock, reading, false)
+                    && free_one(core, &mut self.lot, self.clock, reading, true)
                 {}
                 let fits = core.backend.tokens_left() >= need;
                 let job = &mut self.jobs[i];
@@ -3670,7 +3690,10 @@ impl<B: Backend> Worker<B> {
                 }
             }
             let goes_on = |j: &Job| !j.background && !j.halted;
-            if !self.jobs.iter().any(|j| j.halted) || self.jobs.iter().any(goes_on) {
+            if !self.jobs.iter().any(|j| j.halted)
+                || self.jobs.iter().any(goes_on)
+                || self.disk_makes_room()
+            {
                 return;
             }
             if self.drop_background() || self.give_up_room() {
@@ -3683,6 +3706,15 @@ impl<B: Backend> Worker<B> {
             self.core.borrow_mut().counters.room_stops += 1;
             self.finish(index, Finish::Length, true);
         }
+    }
+
+    /// Memory comes free by itself in a moment: an idle conversation is being written to disk,
+    /// or one that came from there is about to be idle.
+    fn disk_makes_room(&self) -> bool {
+        let core = self.core.borrow();
+        let written = core.on_disk.as_ref().is_some_and(|d| d.urgent.is_some());
+        let fetching = self.disk.as_ref().and_then(|d| d.fetching.as_ref());
+        written || fetching.is_some_and(|f| f.conv.is_some())
     }
 
     /// The answer that has a row in every pass ([`EngineConfig::long_answer_after`]).
@@ -3726,6 +3758,7 @@ impl<B: Backend> Worker<B> {
                         return;
                     }
                 }
+                Ok(false) if self.disk_makes_room() => return,
                 Ok(false) => {
                     let writes = |j: &Job| j.writing_since.is_some();
                     let Some(index) = self.jobs.iter().position(writes) else {
@@ -4198,6 +4231,12 @@ pub(crate) fn run<B: Backend>(
                     break;
                 }
             }
+        }
+        // A request that came back from disk ends the idle time as well: what was begun in it
+        // would keep its conversation in use and its memory taken.
+        if worker.settling.is_some() {
+            let prompt = worker.waiting.front().map(|w| w.0.prompt.clone());
+            worker.settle_for(prompt.as_deref());
         }
         if let Err(message) = worker.rest(false) {
             worker.proof_failed(&message);
