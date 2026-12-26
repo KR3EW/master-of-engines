@@ -2,7 +2,7 @@
 
 An inference engine built for one thing: running Mixture-of-Experts language models as fast as the hardware allows.
 
-> **Status: 0.2.3, an early version. Nothing new in it has ever run on a device, and its speed is not measured.** The last
+> **Status: 0.2.4, an early version. Nothing new in it has ever run on a device, and its speed is not measured.** The last
 > version with measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0); every speed value
 > of MoE on this page is of 0.2.0 or older. MoE runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one to eight users at the same time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
@@ -11,7 +11,7 @@ An inference engine built for one thing: running Mixture-of-Experts language mod
 
 Seven engines on the same machine with the same model and prompts, each with its own packing of the weights, on December
 23, 2026. Tokens per second, higher is better, unless the row says otherwise. **Bold** is the best ranked value of a row.
-**0.2.2 and 0.2.3 are not in this table: their speed is not measured.**
+**0.2.2, 0.2.3 and 0.2.4 are not in this table: their speed is not measured.**
 
 | | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -99,7 +99,7 @@ We know of no such report with MoE, but cannot rule it out.
 
 ## Install and run
 
-> **Which version?** `v0.2.3` has the repairs and the new options, but nothing new in it has run on a device. **If you only
+> **Which version?** `v0.2.4` has the repairs and the new options, but nothing new in it has run on a device. **If you only
 > want what was measured on the device, take [v0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0).** Its speed was
 > measured with the build before its last changes. The last version whose attached program itself was measured is
 > [v0.1.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.1.2). Follow the README of the version you take.
@@ -108,9 +108,9 @@ You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the 
 about 75 GB of memory the GPU can use, and the published checkpoint
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (63 GB).
 
-Download all attachments of the release [`v0.2.3`](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.3) into one
-directory, then follow the lines below. With 0.2.2 already there you only need the new `moe` and `moe-bench`: its kernel cache
-fits, that of an earlier version does not.
+Download all attachments of the release [`v0.2.4`](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.4) into one
+directory, then follow the lines below. The kernel cache of an earlier version does not fit. If you have one already, read first
+what the [changelog](CHANGELOG.md) says about updating.
 
 ```sh
 sha256sum --check SHA256SUMS
@@ -141,7 +141,7 @@ time it makes a file with which it writes faster from the next start on; `--head
 
 The device for all speed values: Ryzen AI Max+ 395, Radeon 8060S, 128 GB, about 90 W, RADV (Mesa 26.3.2).
 
-**0.2.2 and 0.2.3 are not measured.** All values below are of 0.2.0 and 0.1.2.
+**0.2.2, 0.2.3 and 0.2.4 are not measured.** All values below are of 0.2.0 and 0.1.2.
 
 ### 0.2.0: old and new defaults
 

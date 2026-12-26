@@ -11,7 +11,7 @@ It is clearly behind when reading prompts, with four or more users, and at the f
 own column, but it did not run in this comparison: its values (†) are calculated from the gain we measured.
 The section on 0.2.0 below shows how.
 
-**MoE 0.2.2 and 0.2.3, the current version, are not in this comparison.** Nothing new in them has run on a device, so their
+**MoE 0.2.2, 0.2.3 and 0.2.4, the current version, are not in this comparison.** Nothing new in them has run on a device, so their
 speed is not known. All values here are of 0.1.2 and 0.2.0.
 
 ## Speed
