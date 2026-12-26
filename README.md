@@ -4,7 +4,7 @@ An inference engine built for one thing: running Mixture-of-Experts language mod
 
 > **Status: 0.2.4, an early version. Nothing new in it has ever run on a device, and its speed is not measured.** The last
 > version with measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0); every speed value
-> of MoE on this page is of 0.2.0 or older. MoE runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
+> of MoE on this page is of 0.2.0 or older, except the [forecast](#what-we-expect-of-024) for 0.2.4. MoE runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one to eight users at the same time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
 ## How it compares
@@ -42,6 +42,31 @@ Seven engines on the same machine with the same model and prompts, each with its
   faf have overlapping 95 % ranges.
 
 All speed rows, accuracy, versions, settings and how to repeat it: **[the full comparison](docs/comparison.md)**.
+
+### What we expect of 0.2.4
+
+**Calculated, not measured.** One AMD Radeon 8060S with 128 GB. In brackets: the range we think possible.
+
+| Tokens per second | Out of the box | Best switches, same tokens | Plus switches that can change single tokens |
+|---|---:|---:|---:|
+| Writing prose, one user | 82 | 82 | 84 (82 to 87) |
+| Editing a file, one user | 141 | 148 (144 to 151) | **193 (188 to 198)** |
+| Reading 8k tokens, one user | 1,710 | 1,750 to 1,800 | 1,970 (1,760 to 2,260) |
+| 4 users, together | 121 | 144 (136 to 145) | 147 (144 to 155) |
+| 8 users, together | 127 | **170 (150 to 176)** | 179 (164 to 191) |
+| Writing prose in a conversation of 250,000 tokens | 59 | 64 | not calculated |
+| Writing prose in a conversation of 533,000 tokens | 47 | 51 to 55 | not calculated |
+
+- **How we got there:** from times measured on the device with 0.1.x and 0.2.0, and from counting what the new parts
+  save. The tasks are those of the [comparison](docs/comparison.md). English text; German prose is slower, about 67
+  instead of 82.
+- **"Out of the box" is about the speed of 0.2.0.** The gains need switches that are off by default. `moe tune`
+  measures them on your machine and keeps only what helps; those of the last column need `--allow-rounding`, the last
+  two rows `--long`.
+- **Several users gain mostly because all of them begin to write sooner,** not because each one writes faster. For two
+  users we give no value: our calculation does not fit what we measured there.
+- **It can turn out lower.** Before, some parts that looked good in a calculation brought nothing on the device. We
+  will replace this table with measured values, whatever they are.
 
 ## Why MoE
 
@@ -82,6 +107,11 @@ published, with numbers you can check yourself.**
   of trying its luck.
 - **Follow-up questions are cheap.** The server keeps the state of a conversation, so the next turn reads only what is
   new. The device profile keeps finished conversations until their place is needed.
+- **Made for very long conversations too,** for example of several agents. With `--grow-context` a conversation takes memory
+  only as it gets longer, and with `--disk-dir` those that do not fit go to disk and come back. Computed, not measured: two
+  conversations of 500,000 tokens fit into 128 GB with 16 GB left for everything else, and one comes back from a hard disk
+  in about 40 seconds instead of about 8 minutes of reading. New, off by default, and never run on a device:
+  [an example](docs/server.md#example-agents-with-long-conversations).
 - **Open and written from scratch.** Apache-2.0, no code taken from other engines.
 
 What we do not claim: that MoE is the fastest engine today. It is not: see the [comparison](docs/comparison.md). That is
