@@ -49,17 +49,20 @@ All speed rows, accuracy, versions, settings and how to repeat it: **[the full c
 
 | Tokens per second | Out of the box | Best switches, same tokens | Plus switches that can change single tokens |
 |---|---:|---:|---:|
-| Writing prose, one user | 82 | 82 | 84 (82 to 87) |
+| Writing a long answer, one user (mostly reasoning) | 82 | 82 | no value |
+| Writing free English prose, one user | 66 to 69 | 66 to 69 | no value |
+| Writing free German prose, one user | 60 to 65 | 60 to 65 | no value |
 | Editing a file, one user | 141 | 148 (144 to 151) | **193 (188 to 198)** |
 | Reading 8k tokens, one user | 1,710 | 1,750 to 1,800 | 1,970 (1,760 to 2,260) |
 | 4 users, together | 121 | 144 (136 to 145) | 147 (144 to 155) |
 | 8 users, together | 127 | **170 (150 to 176)** | 179 (164 to 191) |
-| Writing prose in a conversation of 250,000 tokens | 59 | 64 | not calculated |
-| Writing prose in a conversation of 533,000 tokens | 47 | 51 to 55 | not calculated |
+| Writing in a conversation of 250,000 tokens | 59 | 64 | not calculated |
+| Writing in a conversation of 533,000 tokens | 47 | 51 to 55 | not calculated |
 
 - **How we got there:** from times measured on the device with 0.1.x and 0.2.0, and from counting what the new parts
-  save. The tasks are those of the [comparison](docs/comparison.md). English text; German prose is slower, about 67
-  instead of 82.
+  save. The tasks are those of the [comparison](docs/comparison.md). Unless a row says otherwise, English text.
+  **Corrected on December 26:** the first version of this table gave 82 for prose. That is the value for answers that
+  are mostly reasoning; free prose is slower.
 - **"Out of the box" is about the speed of 0.2.0.** The gains need switches that are off by default. `moe tune`
   measures them on your machine and keeps only what helps; those of the last column need `--allow-rounding`, the last
   two rows `--long`.
