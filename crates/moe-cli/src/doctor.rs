@@ -1,5 +1,5 @@
-//! `moe doctor`: what is known about the Linux version of this machine. Reads one file, opens no
-//! device and needs no model. It says what is known about a version, not what is the case here:
+//! `moe doctor`: what is known about the Linux version of this machine, and the memory limit of the
+//! container ([`crate::limit`]). Reads a few files, opens no device and needs no model. It says what is known about a version, not what is the case here:
 //! a distribution can have repairs under an older number.
 
 use std::path::Path;
@@ -84,12 +84,23 @@ fn report(release: Result<String, String>) -> String {
         out += "\nNOTE: Linux 7.4 has a faster way for the GPU of this chip to reach memory. Others \
                 measured typically 2 to 4 % with it. With moe it is not measured.";
     }
-    out + "\nOnly the version of Linux was looked at. No device was opened, no setting was read."
+    out
+}
+
+/// Major and minor version of the Linux here.
+pub fn linux_here() -> Option<(u32, u32)> {
+    let version = parse(&std::fs::read_to_string(RELEASE).ok()?)?;
+    Some((version.number.0, version.number.1))
 }
 
 pub fn run() -> String {
     let text = std::fs::read_to_string(Path::new(RELEASE));
-    report(text.map_err(|e| format!("{RELEASE}: {e}")))
+    let linux = report(text.map_err(|e| format!("{RELEASE}: {e}")));
+    let limit = crate::limit::report(&crate::limit::read(Path::new("/")), linux_here());
+    format!(
+        "{linux}\n{limit}\nOnly the version of Linux and the memory limit were looked at. No device was \
+         opened, no setting was read."
+    )
 }
 
 #[cfg(test)]

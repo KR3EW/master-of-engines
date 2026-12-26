@@ -9,6 +9,11 @@ Not released yet.
 - **A client that takes nothing of its answer for two minutes loses its connection.** `MOE_WRITE_TIMEOUT_S` sets the time, `0`
   switches it off. Any byte it takes begins the time anew.
 
+### Added
+
+- The start log says the memory limit of the container or service (cgroups, version 1 and 2), what it covers and whether the
+  process may need more: event `memory_limit`. `moe doctor` says the limit too. Nothing follows it by itself.
+
 ### Fixed
 
 - A client that stopped reading a long streamed answer, for example a laptop that went to sleep, kept its place although the

@@ -818,6 +818,25 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.max_body_bytes = PICTURE_BODY_BYTES;
     }
     log(&json!({"event": "memory", "max_held_bytes": held_limit, "source": held_source}));
+    if !backend.rehearsal {
+        // What the process may take besides what it holds now; the rest is memory of the GPU.
+        let way = engine_config.disk.as_ref().map(|d| d.under_way);
+        let planned = [
+            ("--park-bytes", engine_config.max_parked_bytes),
+            ("answers nobody has fetched", config.max_unread_bytes as u64),
+            (
+                "the way to and from the disk",
+                way.map_or(0, |w| w.back + w.away),
+            ),
+        ];
+        let root = std::path::Path::new("/");
+        log(&crate::limit::line(
+            &crate::limit::read(root),
+            crate::limit::own_bytes(root),
+            &planned,
+            crate::doctor::linux_here(),
+        ));
+    }
     if let model::AnyBackend::Vulkan(vk) = &loaded.backend {
         let users = backend.users.unwrap_or(1);
         let context = backend.max_context;

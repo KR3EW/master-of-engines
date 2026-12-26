@@ -265,9 +265,10 @@ just used may take the free memory down to 8 GB for a while, because reading it 
   policy (`--restart unless-stopped`; the default is `no`), and the conversations only with `--disk-keep restarts` and
   `--disk-dir` on a volume.
 - **A memory limit of the container (`--memory`) does not limit what the GPU takes,** because Linux up to 7.4 does not count
-  that there ([ROCm/TheRock#9233](https://github.com/ROCm/TheRock/issues/9233)), and `moe` does not read the limit. Only
-  what the process itself holds counts, `--park-bytes` for example. If that goes over the limit, the system ends the server,
-  also in the middle of an answer. So set no limit, or a generous one, and leave memory to others with `--keep-free` and
+  that there ([ROCm/TheRock#9233](https://github.com/ROCm/TheRock/issues/9233)). Only what the process itself holds counts,
+  `--park-bytes` for example. If that goes over the limit, the system ends the server, also in the middle of an answer. The
+  start log says what the limit is and what the process holds and may take (event `memory_limit`, a warning if that is more);
+  `moe doctor` says the limit too. `moe` only reports it and changes nothing because of it. So set no limit, or a generous one, and leave memory to others with `--keep-free` and
   `--total-context`. In containers that show their own numbers in `/proc/meminfo` (LXC with lxcfs) the server can take more
   memory for free than the machine has; do not rely on `--keep-free` there.
 - **ZFS:** its cache (ARC) is not part of what Linux calls available
