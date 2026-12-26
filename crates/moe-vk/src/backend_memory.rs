@@ -900,6 +900,13 @@ impl VkBackend {
         })
     }
 
+    /// Bytes of one more token of a conversation in all stores. `None`: the memory does not grow.
+    pub fn conversation_bytes_per_token(&self) -> Option<u64> {
+        let m = self.memory.as_ref()?;
+        let tokens = u64::from(m.opts.segment_pages) * u64::from(self.opts.page_tokens);
+        Some(m.segment_bytes.div_ceil(tokens))
+    }
+
     /// An answer instead of buffers the machine has no room for.
     fn class_has_room(&self, class: u32) -> Result<()> {
         let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);

@@ -71,6 +71,67 @@ impl DiskArgs {
     }
 }
 
+/// What a person with several agents was counted to need (a client's log of three and a half busy
+/// days, numbers only): conversations in use within an hour, and how often a day the length of one
+/// is read and written.
+const KEPT_PER_USER: u64 = 10;
+const LENGTHS_PER_DAY: u64 = 60;
+
+/// `bytes` in whole GB or TB, rounded up, as the options take them.
+fn round_up(bytes: u64) -> String {
+    let gb = bytes.div_ceil(1_000_000_000).next_multiple_of(10);
+    if gb >= 1000 {
+        format!("{}T", gb.div_ceil(1000))
+    } else {
+        format!("{gb}G")
+    }
+}
+
+/// A line for the start log about the limits of `--disk-dir`: what they are enough for with
+/// conversations of `context` tokens at `per_token` bytes. All of it is computed. The second value:
+/// whether a limit is tight.
+fn disk_message(
+    max_bytes: u64,
+    per_day: u64,
+    users: u32,
+    context: u32,
+    per_token: u64,
+) -> (serde_json::Value, bool) {
+    let each = (u64::from(context) * per_token).max(1);
+    let users = u64::from(users.max(1));
+    let (space, day) = (KEPT_PER_USER * users * each, LENGTHS_PER_DAY * users * each);
+    let (kept, written) = (max_bytes / each, per_day / each);
+    let gb = |b: u64| b.div_ceil(1_000_000_000);
+    let mut text = format!(
+        "A conversation of {context} tokens takes {} GB on disk. --disk-bytes holds {kept} of them, \
+         --disk-bytes-per-day is enough to write {written} a day (computed).",
+        gb(each)
+    );
+    let mut options = Vec::new();
+    if max_bytes < space {
+        options.push(format!("--disk-bytes {}", round_up(space)));
+    }
+    if per_day < day {
+        options.push(format!("--disk-bytes-per-day {}", round_up(day)));
+    }
+    if !options.is_empty() {
+        let who = match users {
+            1 => "one user goes".to_owned(),
+            n => format!("each of {n} users goes"),
+        };
+        text.push_str(&format!(
+            " That is tight if {who} back and forth between \
+             {KEPT_PER_USER} conversations of this length all day: what finds no room is read again \
+             from its text, which takes minutes. For that use {}. A hard disk is fast enough for it \
+             (computed, not measured) and does not wear out by writing as an SSD does.",
+            options.join(" ")
+        ));
+    }
+    let line = json!({"event": "disk_room", "bytes_each": each, "conversations": kept,
+        "written_per_day": written, "tokens": context, "users": users, "message": text});
+    (line, !options.is_empty())
+}
+
 /// How prompts are read, for [`disk_origin`]: rows read with the original weights, or with kernels
 /// that round differently, never go on with others. The kernels that write are in the plan.
 pub(crate) fn prompts_of(args: &model::BackendArgs) -> String {
@@ -730,6 +791,16 @@ pub fn run(args: &Args) -> Result<String, String> {
                 "format": format, "message": room_message(room, users, context, format)}),
             );
         }
+        if args.disk.disk_dir.is_some()
+            && let Some(per_token) = vk.conversation_bytes_per_token()
+        {
+            let (bytes, per_day) = (args.disk.disk_bytes, args.disk.disk_bytes_per_day);
+            let (mut line, tight) = disk_message(bytes, per_day, users, context, per_token);
+            if tight {
+                line["level"] = "warn".into();
+            }
+            log(&line);
+        }
     }
     let rehearsal = backend.rehearsal;
     if rehearsal
@@ -831,6 +902,52 @@ mod tests {
         assert_eq!(usual.0, "");
         assert_ne!(original.0, "");
         assert_eq!(usual.1, original.1);
+    }
+
+    /// The limits stay as they are; who needs more is told, with numbers to use.
+    #[test]
+    fn tight_disk_limits_are_named_with_what_would_do() {
+        let gb = 1_000_000_000;
+        // 524288 tokens of 23040 bytes: 12.1 GB each.
+        let (line, tight) = disk_message(100 * gb, 200 * gb, 1, 524_288, 23_040);
+        let text = line["message"].as_str().unwrap();
+        assert!(tight, "{text}");
+        assert_eq!(
+            (&line["conversations"], &line["written_per_day"]),
+            (&8.into(), &16.into())
+        );
+        for part in [
+            "13 GB",
+            "--disk-bytes 130G",
+            "--disk-bytes-per-day 730G",
+            "hard disk",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // The options that are named are enough, for every count of users.
+        for users in [1, 2, 4, 8] {
+            let (line, _) = disk_message(gb, gb, users, 524_288, 23_040);
+            let text = line["message"].as_str().unwrap();
+            let value = |option: &str| {
+                let rest = text
+                    .split(option)
+                    .nth(2)
+                    .unwrap_or(text.split(option).last().unwrap());
+                let word: String = rest
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric())
+                    .collect();
+                model::parse_bytes(&word).unwrap()
+            };
+            let (bytes, day) = (value("--disk-bytes "), value("--disk-bytes-per-day "));
+            assert!(
+                !disk_message(bytes, day, users, 524_288, 23_040).1,
+                "{text}"
+            );
+        }
+        // Short conversations: the defaults do.
+        assert!(!disk_message(100 * gb, 200 * gb, 4, 32_768, 23_040).1);
     }
 
     /// A conversation on disk goes on with the driver that computed it, and with no other.
