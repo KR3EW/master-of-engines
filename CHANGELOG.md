@@ -12,7 +12,8 @@ Not released yet.
 ### Added
 
 - The start log says the memory limit of the container or service (cgroups, version 1 and 2), what it covers and whether the
-  process may need more: event `memory_limit`. `moe doctor` says the limit too. Nothing follows it by itself.
+  process may need more: event `memory_limit`, before the load and again after it. So a limit that is too small is known
+  before Linux ends the server in the middle of the load. `moe doctor` says the limit too. Nothing follows it by itself.
 
 ### New switches, off until you turn them on
 

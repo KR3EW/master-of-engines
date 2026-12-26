@@ -96,7 +96,7 @@ pub fn linux_here() -> Option<(u32, u32)> {
 pub fn run() -> String {
     let text = std::fs::read_to_string(Path::new(RELEASE));
     let linux = report(text.map_err(|e| format!("{RELEASE}: {e}")));
-    let limit = crate::limit::report(&crate::limit::read(Path::new("/")), linux_here());
+    let limit = crate::limit::report(&crate::limit::read(&crate::limit::root()), linux_here());
     format!(
         "{linux}\n{limit}\nOnly the version of Linux and the memory limit were looked at. No device was \
          opened, no setting was read."

@@ -586,9 +586,13 @@ pub struct MemoryPlan {
     /// Bytes read from the checkpoint files (the tensors the pass uses).
     pub file_bytes: u64,
     /// Peak of the host heap during the load (largest tensor packed in
-    /// memory at once, conversion buffers, staging of the copies). The files
-    /// themselves are read through a mapping and are not copied to the heap.
+    /// memory at once, conversion buffers, staging of the copies, what the
+    /// readers hold). The files themselves are read through a mapping and
+    /// are not copied to the heap.
     pub host_peak_bytes: u64,
+    /// What the load has on the host heap at once in any case: the largest
+    /// tensor in its packed form, or two batches of experts.
+    pub host_least_bytes: u64,
     /// Tensors uploaded straight from the mapping (no conversion).
     pub streamed_tensors: usize,
     /// Tensors converted on the host (rounded, packed or reordered).
@@ -613,6 +617,7 @@ impl MemoryPlan {
             "file_bytes": self.file_bytes,
             "host_peak_bytes": self.host_peak_bytes,
             "host_peak_gib": gib(self.host_peak_bytes),
+            "host_least_bytes": self.host_least_bytes,
             "streamed_tensors": self.streamed_tensors,
             "converted_tensors": self.converted_tensors,
         })
@@ -906,6 +911,7 @@ struct Planner<'w> {
     groups: Vec<(WeightGroup, u64)>,
     file_bytes: u64,
     host_peak: u64,
+    host_least: u64,
     streamed: usize,
     converted: usize,
     /// [`LoadOptions::router_apart`].
@@ -971,8 +977,10 @@ impl<'w> Planner<'w> {
                 let packed = whole * u64::from(f.row_words(*c as u32)) * 4 / *c as u64;
                 let peak = if matches!(storage, Storage::Packed(..)) {
                     // Planes and records of the whole tensor.
+                    self.host_least = self.host_least.max(packed);
                     2 * packed + PIECE_BYTES
                 } else if view.scales().is_some() || *storage == Storage::AsStored {
+                    self.host_least = self.host_least.max(packed);
                     whole * 4 + packed
                 } else {
                     PIECE_BYTES * 3
@@ -1093,6 +1101,9 @@ impl<'w> Planner<'w> {
         }
         self.converted += 2 * n;
         self.host_peak = self.host_peak.max(EXPERT_BATCH as u64 * unit * 2);
+        // One batch is written while the other one is copied.
+        let at_once = n.min(2 * EXPERT_BATCH) as u64 * unit;
+        self.host_least = self.host_least.max(at_once);
         self.jobs.push(Job::Experts { placement, moe });
         Ok(placement)
     }
@@ -1255,7 +1266,7 @@ struct Layout<'w> {
 }
 
 impl<'w> Layout<'w> {
-    fn memory_plan(&self) -> MemoryPlan {
+    fn memory_plan(&self, opts: &LoadOptions) -> MemoryPlan {
         let mut groups = Vec::new();
         for g in WeightGroup::ALL {
             if let Some((_, b)) = self.planner.groups.iter().find(|(x, _)| *x == g) {
@@ -1264,13 +1275,25 @@ impl<'w> Layout<'w> {
         }
         let chunks = self.planner.plan.chunk_bytes();
         let staging = 64u64 << 20;
+        // The largest copy for prompts stays until the load ends.
+        let copies = opts.prompt_copies.map_or(0, |blocks| {
+            let (matrices, _) = resident::matrices(&self.blocks, blocks);
+            let bytes = |m: &MatrixRef| u64::from(m.rows) * u64::from(m.cols) * 2;
+            matrices.iter().map(bytes).max().unwrap_or(0)
+        });
+        let readers = match (opts.readers, &opts.check_weights) {
+            (0, Some(_)) => READERS,
+            (n, _) => n,
+        };
+        let reading = (readers * moe_format::readahead::PIECE) as u64;
         MemoryPlan {
             groups,
             weight_bytes: chunks.iter().sum(),
             buffers: chunks.len(),
             largest_buffer: chunks.iter().copied().max().unwrap_or(0),
             file_bytes: self.planner.file_bytes,
-            host_peak_bytes: self.planner.host_peak + staging + PIECE_BYTES,
+            host_peak_bytes: self.planner.host_peak + staging + PIECE_BYTES + copies + reading,
+            host_least_bytes: self.planner.host_least,
             streamed_tensors: self.planner.streamed,
             converted_tensors: self.planner.converted,
         }
@@ -1296,6 +1319,7 @@ fn layout<'w>(
         groups: Vec::new(),
         file_bytes: 0,
         host_peak: 0,
+        host_least: 0,
         streamed: 0,
         converted: 0,
         router_apart: opts.router_apart,
@@ -1786,7 +1810,7 @@ impl DeviceModel {
         let desc = ModelDesc::from_params(checkpoint.params()).map_err(|e| bad(&e))?;
         let weights = ModelWeights::bind(checkpoint, &desc).map_err(|e| bad(&e))?;
         let plan = ArenaPlan::new(opts.chunk_limit.unwrap_or(chunk_limit), 2 << 20)?;
-        Ok(layout(checkpoint, &desc, &weights, opts, plan)?.memory_plan())
+        Ok(layout(checkpoint, &desc, &weights, opts, plan)?.memory_plan(opts))
     }
 
     /// Loads the checkpoint in `dir` onto the device and reports progress.
@@ -1815,7 +1839,7 @@ impl DeviceModel {
             None => ArenaPlan::for_device(gpu.caps())?,
         };
         let mut lay = layout(&checkpoint, &desc, &weights, opts, plan)?;
-        let memory = lay.memory_plan();
+        let memory = lay.memory_plan(opts);
         let need = memory.weight_bytes + opts.reserve_bytes;
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         if let Some(max) = opts.max_device_bytes

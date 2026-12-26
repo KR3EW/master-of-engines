@@ -286,6 +286,10 @@ pub struct BackendArgs {
     /// (`moe rehearse`).
     #[arg(skip)]
     pub rehearsal: bool,
+    /// Bytes the process may take for itself once the model is there. With it the load says the
+    /// memory limit in any case, otherwise only if it may be too small.
+    #[arg(skip)]
+    pub process_bytes: Option<u64>,
     /// All rounds of the warm-up also where nothing computes (`moe kernels --rounds`).
     #[arg(skip)]
     pub all_rounds: bool,
@@ -659,6 +663,10 @@ fn vulkan_plan(
     }
     let reserve: u64 = runtime.iter().map(|(_, b)| b).sum();
     opts.load.reserve_bytes = reserve;
+    if opts.prompt_original {
+        // As the backend asks for them when it is opened.
+        opts.load.prompt_copies = Some(opts.prefill.pdense_blocks);
+    }
     let limit = moe_vk::device::BUFFER_LIMIT & !0xFFFF;
     let plan = moe_vk::model::DeviceModel::plan(checkpoint, &opts.load, limit)
         .map_err(|e| format!("memory plan: {e}"))?;
@@ -841,6 +849,27 @@ pub fn proven_alone(vk: &VkBackend, what: &str, used_in: u8, alone: &[u8]) -> Re
     Ok(())
 }
 
+/// Says before the load whether the memory limit of the container is enough for it: later the
+/// system ends the process without a word. Nothing is refused.
+fn say_limit(plan: &serde_json::Value, planned: Option<u64>) {
+    let bytes = |name: &str| plan[name].as_u64().unwrap_or(0);
+    let load = crate::limit::Load {
+        least: bytes("host_least_bytes"),
+        most: bytes("host_peak_bytes"),
+        files: bytes("file_bytes"),
+        later: planned.unwrap_or(0),
+    };
+    let line = crate::limit::before(
+        &crate::limit::read(&crate::limit::root()),
+        crate::limit::own_bytes(&crate::limit::root()),
+        &load,
+        crate::doctor::linux_here(),
+    );
+    if planned.is_some() || line["level"] == "warn" {
+        eprintln!("{line}");
+    }
+}
+
 pub fn load_vulkan(
     dir: &Path,
     args: &BackendArgs,
@@ -857,6 +886,9 @@ pub fn load_vulkan(
     let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
         return Err("device profile exceeds the memory limit".into());
+    }
+    if !args.rehearsal && !moe_vk::null_driver::enabled() {
+        say_limit(&plan, args.process_bytes);
     }
     opts.record_sources = moe_vk::null_driver::enabled() && !args.rehearsal;
     opts.stand_ins = args.rehearsal.then_some(crate::profile::ACCESS);

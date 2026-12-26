@@ -730,6 +730,22 @@ pub fn run(args: &Args) -> Result<String, String> {
     // that and nothing else.
     let oom = (!backend.rehearsal && args.oom_first == "on")
         .then(|| crate::oom::go_first(std::path::Path::new(crate::oom::FILE)));
+    // What the process may take besides what it holds when the model is there; the rest is memory
+    // of the GPU.
+    let way = args
+        .disk
+        .disk_dir
+        .as_ref()
+        .map(|_| moe_engine::UnderWay::default());
+    let planned = [
+        ("--park-bytes", args.park_bytes),
+        ("answers nobody has fetched", config.max_unread_bytes as u64),
+        (
+            "the way to and from the disk",
+            way.map_or(0, |w| w.back + w.away),
+        ),
+    ];
+    backend.process_bytes = Some(planned.iter().map(|p| p.1).sum());
     let mut loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
     if let Some(line) = &oom {
         log(line);
@@ -818,24 +834,13 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.max_body_bytes = PICTURE_BODY_BYTES;
     }
     log(&json!({"event": "memory", "max_held_bytes": held_limit, "source": held_source}));
-    if !backend.rehearsal {
-        // What the process may take besides what it holds now; the rest is memory of the GPU.
-        let way = engine_config.disk.as_ref().map(|d| d.under_way);
-        let planned = [
-            ("--park-bytes", engine_config.max_parked_bytes),
-            ("answers nobody has fetched", config.max_unread_bytes as u64),
-            (
-                "the way to and from the disk",
-                way.map_or(0, |w| w.back + w.away),
-            ),
-        ];
-        let root = std::path::Path::new("/");
-        log(&crate::limit::line(
-            &crate::limit::read(root),
-            crate::limit::own_bytes(root),
-            &planned,
-            crate::doctor::linux_here(),
-        ));
+    let limit = crate::limit::read(&crate::limit::root());
+    // Without one it was said before the load, which only this backend does.
+    let new = matches!(limit, crate::limit::Limit::Of(_)) || !loaded.vulkan;
+    if !backend.rehearsal && new {
+        let now = crate::limit::own_bytes(&crate::limit::root());
+        let linux = crate::doctor::linux_here();
+        log(&crate::limit::line(&limit, now, &planned, linux));
     }
     if let model::AnyBackend::Vulkan(vk) = &loaded.backend {
         let users = backend.users.unwrap_or(1);

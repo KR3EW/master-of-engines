@@ -4,6 +4,10 @@
 //! The limit counts the memory of the process. The memory of the GPU, where the model and the
 //! conversations are, is not in it up to Linux 7.4, so a limit that looks far too small may be
 //! enough, and one that looks generous does not keep the server from taking the machine.
+//!
+//! The file cache counts as well, also for files that are mapped, but it gives way when the group
+//! needs memory. So the files of the weights, far larger than any limit, are no reason for a
+//! warning; what the process holds itself is.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -14,16 +18,35 @@ const NO_LIMIT: u64 = 1 << 62;
 /// The last version of Linux whose sources were read: it does not count the memory of the GPU.
 const COUNTED_NOWHERE_UP_TO: (u32, u32) = (7, 4);
 
+/// Where the files of the system are: `/`.
+pub fn root() -> PathBuf {
+    // Tests put a made-up system here; a released program does not look.
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("MOE_TEST_SYSTEM") {
+        return root.into();
+    }
+    "/".into()
+}
+
+/// The group with the smallest limit of those this process is in, and what all in it use now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub bytes: u64,
+    /// Everything that counts, with the file cache.
+    pub used: Option<u64>,
+    /// The part of it that does not give way: memory of processes, without files.
+    pub held: Option<u64>,
+    /// What may go to swap besides, as far as is known. `u64::MAX`: nothing is known.
+    pub swap: u64,
+    pub path: PathBuf,
+    /// The version of cgroups.
+    pub version: u8,
+}
+
 /// What the system says about the memory of the groups this process is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Limit {
-    /// The smallest one, its group, what all in that group use now, and the version of cgroups.
-    Of {
-        bytes: u64,
-        used: Option<u64>,
-        group: PathBuf,
-        version: u8,
-    },
+    Of(Group),
     /// No group that can be seen from here has one.
     None,
     /// The system does not say: not Linux, or without the files.
@@ -85,6 +108,41 @@ fn plain(path: &str) -> String {
         .fold(path.to_owned(), |p, (mark, c)| p.replace(mark, c))
 }
 
+/// A line `name number` of `memory.stat`.
+fn stat(text: &str, name: &str) -> Option<u64> {
+    let mut lines = text.lines().filter_map(|l| l.split_once(' '));
+    lines.find(|l| l.0 == name)?.1.trim().parse().ok()
+}
+
+/// What a group may put into swap at most: the least of its own limit, those above it, and what
+/// the machine has left.
+fn swap(root: &Path, group: &Path, at: &Path, version: u8) -> u64 {
+    let number = |dir: &Path, file: &str| -> Option<u64> {
+        let text = std::fs::read_to_string(dir.join(file)).ok()?;
+        text.trim().parse().ok()
+    };
+    let of_groups = group
+        .ancestors()
+        .take_while(|dir| dir.starts_with(at))
+        .filter_map(|dir| match version {
+            2 => number(dir, "memory.swap.max"),
+            _ => {
+                let both = number(dir, "memory.memsw.limit_in_bytes")?;
+                Some(both.saturating_sub(number(dir, "memory.limit_in_bytes")?))
+            }
+        });
+    let machine = std::fs::read_to_string(root.join("proc/meminfo")).ok();
+    let machine = machine.and_then(|text| kib(&text, "SwapFree:"));
+    of_groups.chain(machine).min().unwrap_or(u64::MAX)
+}
+
+/// The bytes of a line `name 12 kB`.
+fn kib(text: &str, name: &str) -> Option<u64> {
+    let line = text.lines().find_map(|l| l.strip_prefix(name))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
+}
+
 /// Reads the limits from the group of this process up to where its hierarchy begins. A group
 /// cannot use more than any above it, so the smallest one counts.
 pub fn read(root: &Path) -> Limit {
@@ -114,12 +172,20 @@ pub fn read(root: &Path) -> Limit {
         }
         if let Some((bytes, dir)) = least {
             let used = number(dir.join(use_)).and_then(|t| t.parse().ok());
-            return Limit::Of {
+            let text = number(dir.join("memory.stat")).unwrap_or_default();
+            let (own, shared) = match version {
+                2 => ("anon", "shmem"),
+                _ => ("total_rss", "total_shmem"),
+            };
+            let held = stat(&text, own).map(|own| own + stat(&text, shared).unwrap_or(0));
+            return Limit::Of(Group {
                 bytes,
                 used,
-                group: Path::new("/").join(dir.strip_prefix(root).unwrap_or(dir)),
+                held,
+                swap: swap(root, &group, &at, version),
+                path: Path::new("/").join(dir.strip_prefix(root).unwrap_or(dir)),
                 version,
-            };
+            });
         }
     }
     // The topmost group has no such file, and without a container the process may be in it.
@@ -135,11 +201,7 @@ pub fn read(root: &Path) -> Limit {
 /// memory of the GPU.
 pub fn own_bytes(root: &Path) -> Option<u64> {
     let status = std::fs::read_to_string(root.join("proc/self/status")).ok()?;
-    let kib = |name: &str| -> Option<u64> {
-        let line = status.lines().find_map(|l| l.strip_prefix(name))?;
-        line.trim().strip_suffix("kB")?.trim().parse().ok()
-    };
-    Some((kib("RssAnon:")? + kib("RssShmem:").unwrap_or(0)) * 1024)
+    Some(kib(&status, "RssAnon:")? + kib(&status, "RssShmem:").unwrap_or(0))
 }
 
 fn gb(bytes: u64) -> String {
@@ -162,7 +224,110 @@ fn scope(linux: Option<(u32, u32)>) -> &'static str {
     }
 }
 
-/// The line for the start log. `now` is what the process holds, `planned` what it may take
+/// What a load needs, in bytes, without the memory of the GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct Load {
+    /// What the process has at once in any case.
+    pub least: u64,
+    /// What it may have at once.
+    pub most: u64,
+    /// The files that are read through the file cache.
+    pub files: u64,
+    /// What the process may take when the load is over.
+    pub later: u64,
+}
+
+fn no_limit(limit: &Limit) -> Option<Value> {
+    let (state, message) = match limit {
+        Limit::Of(_) => return None,
+        Limit::None => (
+            "none",
+            "No memory limit of a container or service was found. One further up cannot be seen \
+             from inside a container.",
+        ),
+        Limit::Unknown => (
+            "unknown",
+            "This system does not say whether a container or service limits the memory.",
+        ),
+    };
+    Some(json!({"event": "memory_limit", "state": state, "message": message}))
+}
+
+/// The line before the load. `now` is what the process holds already. "too small" is only said if
+/// the least that is needed goes neither into the limit nor into swap; "tight" if it may be too
+/// little. Both are warnings, and nothing is refused.
+pub fn before(limit: &Limit, now: Option<u64>, load: &Load, linux: Option<(u32, u32)>) -> Value {
+    let group = match limit {
+        Limit::Of(group) => group,
+        other => return no_limit(other).unwrap_or_default(),
+    };
+    let now = now.unwrap_or(0);
+    // Others in the group may end meanwhile, so only what this process holds is certain.
+    let certain = now + load.least;
+    let most = group.held.unwrap_or(0).max(now) + load.most.max(load.later);
+    let (state, verdict) = if certain > group.bytes.saturating_add(group.swap) {
+        let swap = match group.swap {
+            0 => String::new(),
+            swap => format!(" and {} of swap", gb(swap)),
+        };
+        let verdict = format!(
+            "THE LOAD DOES NOT FIT: it has at least {} in the process at once, more than the limit{swap}. \
+             The system will most likely end this process in the middle of the load, without a \
+             message. It goes on all the same. Raise the limit to {} or more.",
+            gb(certain),
+            gb_up(most)
+        );
+        ("too small", verdict)
+    } else if most > group.bytes {
+        let verdict = format!(
+            "It may be too small: up to {} may be needed at once, now or when the server runs. If it \
+             is reached, the system ends this process, unless swap makes room. {} are enough.",
+            gb(most),
+            gb_up(most)
+        );
+        ("tight", verdict)
+    } else {
+        let verdict = format!(
+            "By this estimate it is enough: up to {} may be needed at once.",
+            gb(most)
+        );
+        ("enough", verdict)
+    };
+    let mut line = json!({
+        "event": "memory_limit",
+        "when": "before the load",
+        "state": state,
+        "limit_bytes": group.bytes,
+        "swap_bytes": (group.swap != u64::MAX).then_some(group.swap),
+        "group": group.path.display().to_string(),
+        "group_uses_bytes": group.used,
+        "group_holds_bytes": group.held,
+        "cgroup": group.version,
+        "process_bytes": now,
+        "load_least_bytes": load.least,
+        "load_most_bytes": load.most,
+        "file_bytes": load.files,
+        "planned_bytes": load.later,
+        "message": format!(
+            "The memory limit of this container or service is {}. {verdict} The {} of weight files \
+             are not in these numbers: they go through the file cache, which counts but gives way. {}",
+            gb(group.bytes),
+            gb(load.files),
+            scope(linux)
+        ),
+    });
+    if state != "enough" {
+        line["level"] = "warn".into();
+    }
+    line
+}
+
+/// Whole GB that are enough.
+fn gb_up(bytes: u64) -> String {
+    format!("{} GB", bytes.div_ceil(1_000_000_000))
+}
+
+/// The line when the model is there. `now` is what the process holds, `planned` what it may take
 /// besides, with a name for each part.
 pub fn line(
     limit: &Limit,
@@ -170,23 +335,11 @@ pub fn line(
     planned: &[(&str, u64)],
     linux: Option<(u32, u32)>,
 ) -> Value {
-    let (bytes, used, group, version) = match limit {
-        Limit::Of {
-            bytes,
-            used,
-            group,
-            version,
-        } => (*bytes, used, group, version),
-        Limit::None => {
-            return json!({"event": "memory_limit", "state": "none", "message":
-                "No memory limit of a container or service was found. One further up cannot be \
-                 seen from inside a container."});
-        }
-        Limit::Unknown => {
-            return json!({"event": "memory_limit", "state": "unknown", "message":
-                "This system does not say whether a container or service limits the memory."});
-        }
+    let group = match limit {
+        Limit::Of(group) => group,
+        other => return no_limit(other).unwrap_or_default(),
     };
+    let bytes = group.bytes;
     let more: u64 = planned.iter().map(|p| p.1).sum();
     let need = now.unwrap_or(0) + more;
     let small = need > bytes;
@@ -212,11 +365,13 @@ pub fn line(
     };
     let mut line = json!({
         "event": "memory_limit",
+        "when": "loaded",
         "state": if small { "too small" } else { "enough" },
         "limit_bytes": bytes,
-        "group": group.display().to_string(),
-        "group_uses_bytes": used,
-        "cgroup": version,
+        "group": group.path.display().to_string(),
+        "group_uses_bytes": group.used,
+        "group_holds_bytes": group.held,
+        "cgroup": group.version,
         "process_bytes": now,
         "planned_bytes": more,
         "message": format!(
@@ -234,15 +389,15 @@ pub fn line(
 /// For `moe doctor`, which does not know what a server would take.
 pub fn report(limit: &Limit, linux: Option<(u32, u32)>) -> String {
     match limit {
-        Limit::Of {
-            bytes, used, group, ..
-        } => {
-            let used = used.map_or_else(String::new, |u| format!(", {} in use", gb(u)));
+        Limit::Of(group) => {
+            let used = group
+                .used
+                .map_or_else(String::new, |u| format!(", {} in use", gb(u)));
             format!(
                 "NOTE: the memory limit of this container or service is {}{used} ({}). {} What the \
                  process of a server needs, moe serve says at its start.",
-                gb(*bytes),
-                group.display(),
+                gb(group.bytes),
+                group.path.display(),
                 scope(linux)
             )
         }
@@ -279,12 +434,7 @@ mod tests {
         /// Limit in bytes, its group and its version; 0: none.
         fn found(&self) -> (u64, String, u8) {
             match read(&self.0) {
-                Limit::Of {
-                    bytes,
-                    group,
-                    version,
-                    ..
-                } => (bytes, group.display().to_string(), version),
+                Limit::Of(g) => (g.bytes, g.path.display().to_string(), g.version),
                 Limit::None => (0, "none".into(), 0),
                 Limit::Unknown => (0, "unknown".into(), 0),
             }
@@ -308,19 +458,28 @@ mod tests {
                 ("proc/self/cgroup", "0::/\n"),
                 ("proc/self/mountinfo", V2),
                 ("sys/fs/cgroup/memory.max", "8589934592\n"),
-                ("sys/fs/cgroup/memory.current", "1073741824\n"),
+                ("sys/fs/cgroup/memory.current", "5368709120\n"),
+                (
+                    "sys/fs/cgroup/memory.stat",
+                    "anon 1000\nfile 5368700000\nshmem 24\nanon_thp 7\n",
+                ),
+                ("sys/fs/cgroup/memory.swap.max", "2147483648\n"),
+                (
+                    "proc/meminfo",
+                    "SwapTotal: 9000000 kB\nSwapFree: 1048576 kB\n",
+                ),
             ],
         );
-        let limit = read(&m.0);
-        assert_eq!(
-            limit,
-            Limit::Of {
-                bytes: 8 * GIB,
-                used: Some(GIB),
-                group: "/sys/fs/cgroup".into(),
-                version: 2
-            }
-        );
+        // Of the 5 GiB in use nearly all is file cache.
+        let group = Group {
+            bytes: 8 * GIB,
+            used: Some(5 * GIB),
+            held: Some(1024),
+            swap: GIB,
+            path: "/sys/fs/cgroup".into(),
+            version: 2,
+        };
+        assert_eq!(read(&m.0), Limit::Of(group));
     }
 
     /// The one above is smaller than the own one, and one in between has none.
@@ -461,12 +620,113 @@ mod tests {
         assert_eq!(own_bytes(Path::new("/nowhere")), None);
     }
 
-    fn of(bytes: u64) -> Limit {
-        Limit::Of {
+    fn group(bytes: u64, held: u64, swap: u64) -> Limit {
+        Limit::Of(Group {
             bytes,
             used: None,
-            group: "/sys/fs/cgroup".into(),
+            held: Some(held),
+            swap,
+            path: "/sys/fs/cgroup".into(),
             version: 2,
+        })
+    }
+
+    fn of(bytes: u64) -> Limit {
+        group(bytes, 0, 0)
+    }
+
+    /// Swap is limited by the group, those above it and the machine; version 1 has one number for
+    /// both together. What nobody says is not taken for none.
+    #[test]
+    fn swap_is_the_least_of_what_all_allow() {
+        let swap_of = |files: &[(&str, &str)]| match read(&Made::new("swap", files).0) {
+            Limit::Of(g) => g.swap,
+            other => panic!("{other:?}"),
+        };
+        let v2 = [
+            ("proc/self/cgroup", "0::/a/b\n"),
+            ("proc/self/mountinfo", V2),
+            ("sys/fs/cgroup/a/b/memory.max", "1000\n"),
+        ];
+        assert_eq!(swap_of(&v2), u64::MAX);
+        let with = |more: &[(&'static str, &'static str)]| swap_of(&[&v2[..], more].concat());
+        let own = ("sys/fs/cgroup/a/b/memory.swap.max", "max\n");
+        assert_eq!(with(&[own]), u64::MAX);
+        let above = ("sys/fs/cgroup/a/memory.swap.max", "4096\n");
+        assert_eq!(with(&[own, above]), 4096);
+        assert_eq!(with(&[above, ("proc/meminfo", "SwapFree: 0 kB\n")]), 0);
+        let mounts = "32 25 0:28 / /m rw - cgroup cgroup rw,memory\n";
+        let v1 = [
+            ("proc/self/cgroup", "4:memory:/\n"),
+            ("proc/self/mountinfo", mounts),
+            ("m/memory.limit_in_bytes", "1000\n"),
+            ("m/memory.memsw.limit_in_bytes", "1500\n"),
+            ("m/memory.stat", "rss 1\ntotal_rss 40\ntotal_shmem 2\n"),
+        ];
+        assert_eq!(swap_of(&v1), 500);
+        let Limit::Of(g) = read(&Made::new("swap-v1", &v1).0) else {
+            panic!("no limit");
+        };
+        assert_eq!(g.held, Some(42));
+    }
+
+    const LOAD: Load = Load {
+        least: 2_000_000_000,
+        most: 5_000_000_000,
+        files: 78_000_000_000,
+        later: 1_000_000_000,
+    };
+
+    /// Only what is certain is called so; the files never count.
+    #[test]
+    fn the_load_is_judged_by_what_it_needs_for_sure_and_at_most() {
+        let state = |limit: &Limit, now: u64| {
+            let line = before(limit, Some(now), &LOAD, Some((7, 3)));
+            assert_eq!(line["level"] == "warn", line["state"] != "enough");
+            line["state"].as_str().unwrap().to_owned()
+        };
+        let g = 1_000_000_000;
+        assert_eq!(state(&of(6 * g), g), "enough");
+        assert_eq!(state(&of(6 * g - 1), g), "tight");
+        assert_eq!(state(&of(3 * g), g), "tight");
+        assert_eq!(state(&of(3 * g - 1), g), "too small");
+        // With swap, or without knowing of it, it is not certain any more.
+        for swap in [1, u64::MAX] {
+            assert_eq!(state(&group(3 * g - 1, 0, swap), g), "tight", "{swap}");
+        }
+        // Another process of the group makes it tight, but it may end.
+        assert_eq!(state(&group(6 * g, 2 * g, 0), g), "tight");
+        assert_eq!(state(&group(3 * g, 3 * g, 0), g), "tight");
+    }
+
+    #[test]
+    fn what_does_not_fit_says_what_would() {
+        let line = before(&of(1_500_000_000), Some(100_000_000), &LOAD, Some((7, 3)));
+        let said = line["message"].as_str().unwrap();
+        for part in [
+            "is 1.5 GB",
+            "at least 2.1 GB in the process at once, more than the limit.",
+            "Raise the limit to 6 GB",
+            "78.0 GB of weight files are not in these numbers",
+            "not what the GPU takes",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        // What comes after the load counts too.
+        let later = Load {
+            later: 9_000_000_000,
+            ..LOAD
+        };
+        let line = before(&of(8_000_000_000), Some(0), &later, None);
+        assert_eq!(line["state"], "tight");
+        assert!(
+            line["message"]
+                .as_str()
+                .unwrap()
+                .contains("9 GB are enough")
+        );
+        for other in [Limit::None, Limit::Unknown] {
+            assert!(before(&other, None, &LOAD, None)["level"].is_null());
         }
     }
 

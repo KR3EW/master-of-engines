@@ -773,6 +773,62 @@ fn serve_plan_only_prints_the_memory_plan() {
     assert_eq!(wide["fits_max_device_bytes"], true, "{wide}");
 }
 
+/// The memory limit of the container is said before the device is opened, so before anything is
+/// loaded: here there is no device, and the start ends right after it. Nothing is refused.
+#[test]
+fn a_limit_that_is_too_small_is_said_before_the_load() {
+    let Some(model) = model_dir() else { return };
+    let system = std::env::temp_dir().join(format!("moe-system-{}", std::process::id()));
+    let write = |file: &str, text: &str| {
+        let file = system.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("proc/self/cgroup", "0::/\n");
+    let mount = "25 30 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+    write("proc/self/mountinfo", mount);
+    write("proc/meminfo", "SwapFree: 0 kB\n");
+    let start = |limit: &str| -> (Value, String) {
+        write("sys/fs/cgroup/memory.max", limit);
+        let output = moe()
+            .args(["serve", "--backend", "vulkan", "--port", "0"])
+            .args(["--max-context", "4096", "--tier", "fast-v0", "--model"])
+            .arg(&model)
+            .env("MOE_TEST_SYSTEM", &system)
+            .env("MOE_VULKAN_LIB", "/nonexistent")
+            .env("MOE_ALLOW_UNAUTHENTICATED", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success(), "{said}");
+        let mut lines = said.lines();
+        let limit = lines
+            .by_ref()
+            .find_map(|l| {
+                let line: Value = serde_json::from_str(l).ok()?;
+                (line["event"] == "memory_limit").then_some(line)
+            })
+            .unwrap_or_else(|| panic!("nothing about the limit: {said}"));
+        (limit, lines.collect())
+    };
+    let (small, after) = start("1000\n");
+    assert_eq!(
+        (&small["state"], &small["level"]),
+        (&"too small".into(), &"warn".into())
+    );
+    assert!(small["load_least_bytes"].as_u64() <= small["load_most_bytes"].as_u64());
+    assert!(small["load_least_bytes"].as_u64() > Some(0));
+    // It went on, up to the device.
+    assert!(after.contains("cannot load the model"), "{after}");
+    let (large, _) = start("8000000000\n");
+    assert_eq!(
+        (&large["state"], &large["level"]),
+        (&"enough".into(), &Value::Null)
+    );
+    assert_eq!(start("max\n").0["state"], "none");
+    let _ = std::fs::remove_dir_all(&system);
+}
+
 /// SIGTERM lets a running answer finish within the grace period.
 #[test]
 fn sigterm_lets_a_running_answer_finish() {
