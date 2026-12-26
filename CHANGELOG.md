@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.5
+
+Not released yet.
+
+### What changes by itself
+
+- **A client that takes nothing of its answer for two minutes loses its connection.** `MOE_WRITE_TIMEOUT_S` sets the time, `0`
+  switches it off. Any byte it takes begins the time anew.
+
+### Fixed
+
+- A client that stopped reading a long streamed answer, for example a laptop that went to sleep, kept its place although the
+  answer was finished. With one user all others got 503 until its connection was gone. In all versions before; in 0.1.0 the
+  whole engine stood still.
+
 ## 0.2.4
 
 What is new since 0.2.3. Which versions are released is on the

@@ -14,6 +14,7 @@ pub mod api;
 pub mod codec;
 pub mod config;
 pub mod engine;
+mod paced;
 pub mod pictures;
 mod server;
 

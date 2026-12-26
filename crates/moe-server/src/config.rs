@@ -65,6 +65,13 @@ pub struct Config {
     /// again to send its body; `None` = no limit. A slow head closes the
     /// connection, a slow body is answered with 408.
     pub read_timeout: Option<Duration>,
+    /// Longest time a client may take nothing of what is to be sent to it; `None` = no limit. Any
+    /// byte it takes begins the time anew, so a slow one is not cut off. Then its connection is
+    /// closed.
+    pub write_timeout: Option<Duration>,
+    /// Most bytes of finished answers their clients have not fetched yet. An answer beyond that
+    /// keeps its slot until it is fetched.
+    pub max_unread_bytes: usize,
     /// After the shutdown signal, running answers may finish for this long;
     /// then their connections are closed.
     pub shutdown_grace: Duration,
@@ -91,6 +98,8 @@ impl Default for Config {
             queue_timeout: Duration::from_secs(60),
             idle_timeout: None,
             read_timeout: Some(Duration::from_secs(30)),
+            write_timeout: Some(Duration::from_secs(120)),
+            max_unread_bytes: 64 << 20,
             shutdown_grace: Duration::from_secs(30),
             log: true,
             defaults: Defaults {
@@ -164,6 +173,12 @@ pub const VARIABLES: &[(&str, &str, bool, &str)] = &[
         "0",
         false,
         "longest engine silence, 0 = off",
+    ),
+    (
+        "MOE_WRITE_TIMEOUT_S",
+        "120",
+        false,
+        "longest time a client takes nothing of its answer, 0 = off",
     ),
     (
         "MOE_READ_TIMEOUT_S",
@@ -314,6 +329,16 @@ impl Config {
                     )?;
                     config.read_timeout = (seconds > 0.0).then(|| Duration::from_secs_f64(seconds));
                 }
+                "MOE_WRITE_TIMEOUT_S" => {
+                    let seconds: f64 = parse(n, &value, "seconds")?;
+                    check(
+                        seconds.is_finite() && (0.0..=86400.0).contains(&seconds),
+                        n,
+                        "seconds from 0 to 86400",
+                    )?;
+                    config.write_timeout =
+                        (seconds > 0.0).then(|| Duration::from_secs_f64(seconds));
+                }
                 "MOE_SHUTDOWN_GRACE_S" => {
                     let seconds: f64 = parse(n, &value, "seconds")?;
                     check(
@@ -429,11 +454,16 @@ mod tests {
         assert_eq!(config.read_timeout, Some(Duration::from_secs(30)));
         assert_eq!(config.shutdown_grace, Duration::from_secs(30));
         let config = Config::from_vars(
-            vars(&[("MOE_READ_TIMEOUT_S", "0"), ("MOE_SHUTDOWN_GRACE_S", "2.5")]),
+            vars(&[
+                ("MOE_READ_TIMEOUT_S", "0"),
+                ("MOE_WRITE_TIMEOUT_S", "7"),
+                ("MOE_SHUTDOWN_GRACE_S", "2.5"),
+            ]),
             &[],
         )
         .unwrap();
         assert_eq!(config.read_timeout, None);
+        assert_eq!(config.write_timeout, Some(Duration::from_secs(7)));
         assert_eq!(config.shutdown_grace, Duration::from_secs_f64(2.5));
         for (name, value) in [("MOE_READ_TIMEOUT_S", "-1"), ("MOE_SHUTDOWN_GRACE_S", "x")] {
             let error = Config::from_vars(vars(&[(name, value)]), &[]).unwrap_err();

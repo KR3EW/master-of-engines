@@ -7,8 +7,8 @@
 //! [`EventSender::send`] or [`EventSender::is_cancelled`]) and stop working.
 
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -255,11 +255,14 @@ impl std::error::Error for EngineError {}
 #[derive(Debug)]
 pub struct EventStream {
     rx: mpsc::Receiver<Event>,
+    end: Arc<End>,
 }
 
 /// Sending end of a generation, held by the engine.
 #[derive(Clone, Debug)]
 pub struct EventSender {
+    // Dropped before `tx`: with the last one the channel is still there to be counted.
+    _alive: Arc<Alive>,
     tx: mpsc::Sender<Event>,
 }
 
@@ -267,17 +270,86 @@ pub struct EventSender {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cancelled;
 
+type AtEnd = Box<dyn FnOnce(usize) + Send>;
+
+/// What is to be done when the engine has sent everything.
+#[derive(Default)]
+struct End {
+    state: Mutex<(bool, Option<AtEnd>)>,
+}
+
+impl std::fmt::Debug for End {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("End")
+    }
+}
+
+impl End {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Option<AtEnd>)> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Lives as long as the engine holds a sender.
+#[derive(Debug)]
+struct Alive {
+    tx: mpsc::WeakSender<Event>,
+    end: Arc<End>,
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        let unread = self
+            .tx
+            .upgrade()
+            .map_or(0, |tx| tx.max_capacity() - tx.capacity());
+        let then = {
+            let mut state = self.end.lock();
+            state.0 = true;
+            state.1.take()
+        };
+        if let Some(then) = then {
+            then(unread);
+        }
+    }
+}
+
 impl EventStream {
     /// Creates a connected sender and stream. `capacity` is the number of
     /// events the engine may be ahead of the server (at least 1).
     pub fn channel(capacity: usize) -> (EventSender, EventStream) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        (EventSender { tx }, EventStream { rx })
+        let end = Arc::<End>::default();
+        let _alive = Arc::new(Alive {
+            tx: tx.downgrade(),
+            end: Arc::clone(&end),
+        });
+        (EventSender { _alive, tx }, EventStream { rx, end })
     }
 
     /// The next event; `None` once the engine dropped its sender.
     pub async fn next(&mut self) -> Option<Event> {
         self.rx.recv().await
+    }
+
+    /// Calls `then` as soon as the engine has sent its last event, however much of it was read,
+    /// with the number of events that were not. If the stream is dropped before, `then` is
+    /// dropped with it.
+    pub(crate) fn at_end(&self, then: impl FnOnce(usize) + Send + 'static) {
+        let mut state = self.end.lock();
+        if state.0 {
+            drop(state);
+            then(self.rx.len());
+        } else {
+            state.1 = Some(Box::new(then));
+        }
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        let then = self.end.lock().1.take();
+        drop(then);
     }
 }
 
