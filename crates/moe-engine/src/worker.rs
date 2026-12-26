@@ -1063,6 +1063,9 @@ const CHUNK_JUST_ENDED: Duration = Duration::from_millis(300);
 /// ([`Priority::Auto`]).
 const LONG: usize = 100_000;
 
+/// How old a number may be that is only for the statistics or for work ahead of time.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
 /// Most rows of a pass under [`PassRule::Cost`]: the widest the kernels compute at once.
 const COST_ROWS: usize = 8;
 
@@ -1234,6 +1237,11 @@ struct Worker<B: Backend> {
     chunk_ended: Option<Instant>,
     /// A request came that was not looked for on disk yet.
     arrived: bool,
+    /// The free memory when it was last asked for ([`Worker::tokens_left_lately`]).
+    left_seen: std::cell::Cell<Option<(Instant, u64)>>,
+    /// The bytes of idle conversations when they were last counted, and of how many conversations,
+    /// tokens and checkpoints ([`Worker::held_bytes_lately`]).
+    held_seen: std::cell::Cell<Option<(Instant, [u64; 3], u64)>>,
     /// The engine stops soon; conversations are written until then ([`Worker::save_before`]).
     save_until: Option<Instant>,
     /// Passes since the last one for all, and when that was ([`Worker::set_aside`]).
@@ -1888,6 +1896,8 @@ impl<B: Backend> Worker<B> {
             begun: Vec::new(),
             chunk_ended: None,
             arrived: false,
+            left_seen: std::cell::Cell::new(None),
+            held_seen: std::cell::Cell::new(None),
             save_until: None,
             ahead: 0,
             shared_pass: Instant::now(),
@@ -2832,7 +2842,7 @@ impl<B: Backend> Worker<B> {
             return self.worth_saving(&core, until);
         }
         let longest = core.convs.values().map(|rec| rec.tokens.len()).max()?;
-        if core.backend.tokens_left() <= longest as u64
+        if self.tokens_left_lately(&core) <= longest as u64
             && let Some(id) = least_idle(&core, self.clock, true)
             && let Some(rec) = core.convs.get(&id)
             && on_disk.wants(id, end(rec))
@@ -4765,6 +4775,43 @@ impl<B: Backend> Worker<B> {
     }
 
     /// Copies the counters to where the handle reads them.
+    /// The tokens there is memory for, at most [`LOOK_EVERY`] old: asking the system in every
+    /// pass costs more than it tells. Only for what is written ahead of time. What gives memory
+    /// back ([`Worker::tend_memory`]) and what lets requests in ask for themselves.
+    fn tokens_left_lately(&self, core: &Core<B>) -> u64 {
+        match self.left_seen.get() {
+            Some((at, left)) if at.elapsed() < LOOK_EVERY => left,
+            _ => {
+                let left = core.backend.tokens_left();
+                self.left_seen.set(Some((Instant::now(), left)));
+                left
+            }
+        }
+    }
+
+    /// The bytes of idle conversations, for the statistics. Counting goes through all their pages,
+    /// so while answers are written it happens when something has changed, or now and then.
+    fn held_bytes_lately(&self, core: &Core<B>) -> u64 {
+        let mut now = [0; 3];
+        for rec in core.convs.values().filter(|rec| !rec.busy) {
+            now[0] += 1;
+            now[1] += rec.tokens.len() as u64;
+            now[2] += (rec.checkpoints.len() + rec.ahead.len()) as u64;
+        }
+        match self.held_seen.get() {
+            Some((at, seen, bytes))
+                if seen == now && !self.jobs.is_empty() && at.elapsed() < LOOK_EVERY =>
+            {
+                bytes
+            }
+            _ => {
+                let bytes = held_bytes(core);
+                self.held_seen.set(Some((Instant::now(), now, bytes)));
+                bytes
+            }
+        }
+    }
+
     fn publish(&self) {
         let core = self.core.borrow();
         let driver = self.driver.stats();
@@ -4787,7 +4834,7 @@ impl<B: Backend> Worker<B> {
                 .filter(|rec| !rec.busy)
                 .map(|rec| rec.tokens.len() as u64)
                 .sum(),
-            held_bytes: held_bytes(&core),
+            held_bytes: self.held_bytes_lately(&core),
             max_held_bytes: self.config.max_held_bytes,
             byte_evictions: core.counters.byte_evictions,
             room_evictions: core.counters.room_evictions,

@@ -79,6 +79,9 @@ struct Counters {
     slow: AtomicU64,
     /// Not 0: other programs need memory.
     short: AtomicU64,
+    /// How often the free memory and the size of a conversation were asked for.
+    left: AtomicU64,
+    sizes: AtomicU64,
     /// How long the conversation will be after each prompt that was begun, in this order. Who
     /// collects an answer first says nothing: that is up to the scheduler of the system.
     begun: std::sync::Mutex<Vec<usize>>,
@@ -357,7 +360,12 @@ impl Backend for Rounding {
         self.insert(to, copy);
         at.map_or(Ok(()), |p| self.rollback(to, p))
     }
+    fn state_size(&self, c: u64) -> Option<moe_core::StateSize> {
+        self.counters.sizes.fetch_add(1, Relaxed);
+        self.toy.state_size(c)
+    }
     fn tokens_left(&self) -> u64 {
+        self.counters.left.fetch_add(1, Relaxed);
         let used: usize = self.convs.values().map(|c| c.tokens.len()).sum();
         self.room.saturating_sub(used as u64)
     }
@@ -2527,4 +2535,38 @@ fn an_urgent_request_passes_others_that_wait() {
         }
         assert_eq!(s.order_of(&[&first, &urgent]), order, "{priority:?}");
     }
+}
+
+/// Beside an answer the free memory and the bytes of idle conversations are looked at now and
+/// then, not in every pass, with a disk as without one.
+#[test]
+fn passes_do_not_count_what_has_not_changed() {
+    let mut asked = Vec::new();
+    for disk in [false, true] {
+        let dir = Shelved::new(&format!("counts-{disk}"));
+        let s = setup_disk(u64::MAX, disk.then_some(&dir), &outliving());
+        for c in 0..3 {
+            s.ask(&text(860 + c, 2000));
+        }
+        let answer = begin(&s, &text(870, 600), |r| r.max_tokens = 6000);
+        while !matches!(answer.recv(), Some(Event::Token { .. })) {}
+        let count = |c: &AtomicU64| c.swap(0, Relaxed);
+        count(&s.counters.left);
+        count(&s.counters.sizes);
+        let begun = std::time::Instant::now();
+        assert_eq!(answer.collect().unwrap().1.completion_tokens, 6000);
+        let looks = begun.elapsed().as_millis() as u64 / 250 + 2;
+        let (left, sizes) = (count(&s.counters.left), count(&s.counters.sizes));
+        println!("disk {disk}: free memory {left}, sizes {sizes}, {looks} looks");
+        // Three idle ones each time, and all four when the answer ends.
+        assert!(sizes <= 3 * looks + 40, "{sizes}");
+        asked.push((left, looks));
+    }
+    let [(without, _), (with, looks)] = asked[..] else {
+        unreachable!()
+    };
+    assert!(
+        with <= without + looks + 40,
+        "{with} with a disk, {without} without"
+    );
 }
