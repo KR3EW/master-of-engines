@@ -181,6 +181,10 @@ pub struct Args {
     /// everything is proven before the server opens.
     #[arg(long, value_name = "TOKENS")]
     open_at: Option<u32>,
+    /// If the memory of the machine runs out, let the system end this server before other
+    /// programs. Linux does not count GPU memory, so it would end something else.
+    #[arg(long, value_name = "WHEN", default_value = "on", value_parser = ["on", "off"])]
+    oom_first: String,
     /// With --hold: host memory for conversations that leave the device (bytes, or with a
     /// suffix K, M, G, T; 0: none). A later prompt takes them back without reading.
     #[arg(long, value_parser = model::parse_bytes, default_value = "0")]
@@ -562,6 +566,11 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     // Before the model is loaded: that takes minutes and most of the memory.
     if !backend.rehearsal {
+        if args.oom_first == "on" {
+            log(&crate::oom::go_first(std::path::Path::new(
+                crate::oom::FILE,
+            )));
+        }
         Server::check_address(&config)
             .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
     }

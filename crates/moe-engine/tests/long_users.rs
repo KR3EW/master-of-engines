@@ -251,8 +251,18 @@ fn other_programs_get_the_memory_of_idle_conversations() {
     }
     let before = machine.taken();
     assert!(before >= 20 * segment, "{before}");
+    // What is on disk goes at once, and no more of it than is needed.
+    wait("all are written", || engine.stats().disk_saved >= 5);
+    machine.set(RESERVE + 16 * segment);
+    let begun = Instant::now();
+    wait("the memory goes back", || machine.taken() <= 16 * segment);
+    println!("after {:?}", begun.elapsed());
+    std::thread::sleep(Duration::from_secs(1));
+    let held = engine.stats().held;
+    println!("{held} kept of 5");
+    assert!((3..5).contains(&held), "{held}");
     machine.set(RESERVE + 8 * segment);
-    wait("the memory goes back", || machine.taken() <= 8 * segment);
+    wait("more goes back", || machine.taken() <= 8 * segment);
     let stats = engine.stats();
     println!(
         "{} kept, {} saved, {} errors",

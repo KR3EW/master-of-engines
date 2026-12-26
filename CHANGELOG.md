@@ -12,6 +12,8 @@ Not released yet.
 - With `--disk-dir` the conversation that would go next is written while others are served, so that nobody waits for it.
 - `--grow-context` gives memory back when other programs on the machine need it, also while a prompt is read, and before the
   system would end programs. `docs/server.md` has an example for agents with long conversations.
+- If the memory of the machine runs out, the system ends this server before other programs (`oom_score_adj`);
+  `--oom-first off` switches it off. Conversations that are on disk already give their memory back first and at once.
 - Streams that wait for memory or for their turn get a comment line every ten seconds.
 
 ### Fixed

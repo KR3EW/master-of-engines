@@ -249,15 +249,20 @@ the device profile decides.
 
 #### Memory for everything else on the machine
 
-The server looks at the free memory once a second, not only at the start. When other programs need more and less than
+The server looks at the free memory four times a second, not only at the start. When other programs need more and less than
 `--keep-free` (default 16 GB) is left, idle conversations go one after the other, to disk with `--disk-dir`, and their
-memory goes back to the system. If a long prompt is being read at that moment, the reading stops, the memory goes back and
+memory goes back to the system. Those that are on disk already go first, because their memory is there at once. If a long prompt is being read at that moment, the reading stops, the memory goes back and
 the reading goes on from the last chunk. Below a quarter of `--keep-free` nobody waits for the disk any more, and answers
 give way too, all but the oldest: they go on later with the same tokens. Without `--disk-dir` a long conversation that was
 just used may take the free memory down to 8 GB for a while, because reading it again takes minutes.
 
-- **Do not set `--keep-free` too low.** Linux does not count the memory of the GPU as memory of this process. If the machine
-  runs out, the system may end other programs instead of this server.
+- **Do not set `--keep-free` too low.** A program that takes several GB a second is faster than a hard disk.
+- **If the memory runs out all the same,** Linux ends the program that seems to hold the most, and it does not count the memory
+  of the GPU. It would end something else, so the server raises its own `oom_score_adj` to 1000 and goes first (event
+  `oom_score` in the start log). A score you have set yourself stays. `--oom-first off` switches this off.
+- **In a container** the same holds, no additional rights are needed. A memory limit of the container does not count the
+  memory of the GPU either. The container comes back by itself only with a restart policy (`--restart unless-stopped`; the
+  default is `no`), and the conversations only with `--disk-keep restarts` and `--disk-dir` on a volume.
 - **ZFS:** its cache (ARC) is not part of what Linux calls available
   ([openzfs#10255](https://github.com/openzfs/zfs/issues/10255)), so the server takes it for used. That is the safe side,
   but without a limit the cache may grow over nearly all the memory, and conversations go to make room for it. Set

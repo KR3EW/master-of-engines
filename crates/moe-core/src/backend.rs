@@ -686,7 +686,8 @@ pub trait Backend {
         false
     }
 
-    /// Gives it back once the prompt is out of the way.
+    /// Gives memory of closed conversations back to a machine that needs it, at once. Nothing
+    /// happens while a prompt is read.
     fn return_memory(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }

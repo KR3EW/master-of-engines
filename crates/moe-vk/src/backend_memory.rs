@@ -245,6 +245,9 @@ fn takes(room: &Room, bytes: u64) -> bool {
 
 /// Copies of a move stay well inside a submission.
 const MOVE_BYTES: u64 = 256 << 20;
+/// How often the memory of the machine is looked at: a program that takes 10 GB in a second must
+/// not use up what is kept free between two looks.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// Free pages below which the next segment is started ahead.
 const AHEAD_PAGES: usize = 40;
 
@@ -754,9 +757,7 @@ impl VkBackend {
         let Some(m) = &mut self.memory else {
             return Ok(false);
         };
-        if m.looked
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-        {
+        if m.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
             return Ok(false);
         }
         m.looked = Some(Instant::now());
@@ -774,7 +775,8 @@ impl VkBackend {
             };
             self.give_back(keep)?;
         }
-        Ok(short)
+        // What went back just now may have been enough.
+        Ok(short && !self.machine_has(0))
     }
 
     fn segment_pages(&self) -> usize {

@@ -1365,6 +1365,21 @@ fn least_idle<B: Backend>(core: &Core<B>, clock: u64, spare_last: bool) -> Optio
         .map(|(&id, _)| id)
 }
 
+/// The least valuable idle conversation that is on disk as it is: its memory is there at once and
+/// it comes back. `None`: there is none but the one that ended last.
+fn saved_idle<B: Backend>(core: &Core<B>, clock: u64) -> Option<u64> {
+    let on_disk = core.on_disk.as_ref()?;
+    let idle = || core.convs.iter().filter(|(_, rec)| !rec.busy);
+    let last = idle().max_by_key(|(id, rec)| (rec.last_used, **id))?.0;
+    idle()
+        .filter(|(id, rec)| {
+            let end = rec.checkpoints.last().map(|c| c.0);
+            *id != last && end.is_some() && on_disk.saved.get(id).copied() == end
+        })
+        .min_by(|(_, a), (_, b)| keep_value(a, clock).total_cmp(&keep_value(b, clock)))
+        .map(|(&id, _)| id)
+}
+
 /// Gives memory back because it is needed, one step: what is parked goes first (it lies in the
 /// same memory), then the buffers for reading prompts unless a prompt is read or about to be
 /// (`reading`), then the least valuable idle conversation, which is not parked. `false`: only
@@ -3936,7 +3951,18 @@ impl<B: Backend> Worker<B> {
                 core.urgent = short && core.backend.memory_urgent();
                 if short {
                     let urgent = core.urgent;
-                    let freed = free_one(core, &mut self.lot, self.clock, reading, !urgent);
+                    // The memory of others is not there in time if it has to be written first.
+                    let freed = match saved_idle(core, self.clock) {
+                        Some(id) => {
+                            close_idle(core, id, &mut |_, _| {});
+                            core.counters.room_evictions += 1;
+                            true
+                        }
+                        None => free_one(core, &mut self.lot, self.clock, reading, !urgent),
+                    };
+                    if freed && let Err(e) = core.backend.return_memory() {
+                        audit_failure(e);
+                    }
                     let stuck = core.backend.memory_stuck();
                     drop(guard);
                     if urgent && !freed {
@@ -4265,7 +4291,8 @@ pub(crate) fn run<B: Backend>(
                     let pause = if worker.disk_active() {
                         Duration::from_micros(500)
                     } else {
-                        Duration::from_secs(1)
+                        // Other programs may need memory at any moment.
+                        Duration::from_millis(250)
                     };
                     match rx.recv_timeout(pause) {
                         Ok(command) => break Some(command),
@@ -4275,7 +4302,7 @@ pub(crate) fn run<B: Backend>(
                                 // A request has its conversation back.
                                 continue 'serve;
                             }
-                            if pause.as_secs() > 0 {
+                            if pause.as_millis() > 1 {
                                 worker.tend_memory();
                             }
                             continue;

@@ -9,6 +9,7 @@ mod generate;
 mod inspect;
 mod kernels;
 mod model;
+mod oom;
 mod prepare;
 mod profile;
 mod rehearse;
