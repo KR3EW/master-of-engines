@@ -6,6 +6,9 @@
 use super::*;
 use crate::kernelgen::DECODE_FUNCTIONS;
 use crate::mathfn;
+/// Activations of the first product in blocks.
+#[path = "prefill_pair_blocks.rs"]
+pub mod blocks;
 /// Other schedules of the packed pair.
 #[path = "prefill_pair_shape.rs"]
 pub mod shape;

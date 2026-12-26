@@ -207,6 +207,9 @@ pub struct PrefillOptions {
     /// With `pair` = `H128v` and the record of the profile: spare values between the packed inner
     /// rows of the experts ([`super::f16::record::spaced`]).
     pub expert_space: bool,
+    /// With `pair` = `H128v` and the record of the profile: the packed activations of the first
+    /// product in blocks of 16 x 16 ([`super::f16::pair::blocks`]).
+    pub expert_blocks: bool,
     /// Rows of the staged matrix operands a multiple of 16 bytes apart ([`crate::even_rows`]).
     pub even_rows: bool,
     /// Store the input projections of the GDP layers and what is prepared from them as FP16
@@ -284,6 +287,7 @@ impl Default for PrefillOptions {
             last_only: false,
             expert_space: false,
             expert_lean: false,
+            expert_blocks: false,
             even_rows: false,
             half_gdp: false,
             half_streams: false,
@@ -4501,6 +4505,7 @@ impl Prefill {
                             vector,
                             o.expert_lean,
                             o.half_experts,
+                            o.expert_blocks,
                         )?)
                     } else {
                         None
@@ -4512,6 +4517,15 @@ impl Prefill {
                     {
                         return Err(region_err(
                             "the lean expert schedule needs the pair h128v, its record and packed operands",
+                        ));
+                    }
+                    if o.expert_blocks
+                        && (generation.is_standard()
+                            || self.pair != Some(true)
+                            || o.pair != Some(super::f16::pair::Choice::H128v))
+                    {
+                        return Err(region_err(
+                            "expert activations in blocks need the pair h128v, its record and packed operands",
                         ));
                     }
                     let space = o.expert_space;
@@ -4556,6 +4570,7 @@ impl Prefill {
                                         space,
                                         o.expert_lean,
                                         o.half_experts,
+                                        o.expert_blocks,
                                     )?
                                 }
                             } else if !generation.is_standard() {
@@ -4616,7 +4631,11 @@ impl Prefill {
                         _ => None,
                     };
                     let pack = if self.pair == Some(true) {
-                        let (id, source) = super::f16::pair::pack_source(direct);
+                        let (id, source) = if o.expert_blocks {
+                            super::f16::pair::blocks::PACK
+                        } else {
+                            super::f16::pair::pack_source(direct)
+                        };
                         let code = kernels.compiler.spirv(source)?;
                         Some(gpu.pipeline(id, &code)?)
                     } else {

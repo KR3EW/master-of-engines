@@ -256,6 +256,18 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let name = format!("half-cross-{bits:04b}");
         add(name, &v, &CONTEXTS[3..4], &CHUNKS)?;
     }
+    // Activations in blocks, with everything that shapes the first product of the experts.
+    for (i, more) in experts.iter().enumerate() {
+        for even in [false, true] {
+            let mut v = preset.clone();
+            for key in more.iter().chain(&["expert_blocks"]) {
+                v["prefill"][key] = true.into();
+            }
+            v["prefill"]["even_rows"] = even.into();
+            let name = format!("blocks-cross-{i}{}", u8::from(even));
+            add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+        }
+    }
     // The same for the outputs of the experts, with everything that shapes their second product.
     for (i, more) in experts.iter().enumerate() {
         let mut v = preset.clone();
@@ -741,6 +753,9 @@ struct Prompt {
     /// Expert products with fewer instructions per weight. No output bit depends on it.
     #[serde(default)]
     expert_lean: bool,
+    /// Activations of the first expert product in blocks of 16 x 16. No output bit depends on it.
+    #[serde(default)]
+    expert_blocks: bool,
     /// Dense products straight from weights in blocks of 16 x 16. No output bit depends on it.
     #[serde(default)]
     dense_blocks: bool,
@@ -825,7 +840,7 @@ impl Profile {
             || ((p.pdense_wide || p.attn_merged || p.gdp_fold) && !p.pdense_x)
             || (p.pdense_live && !p.pdense_wide)
             || (p.dense_blocks && !p.pdense_wide)
-            || (p.expert_lean && p.pair != "h128v")
+            || ((p.expert_lean || p.expert_blocks) && p.pair != "h128v")
             || (p.moe_beside && !p.pdense_x)
             || (p.expert_space && p.pair != "h128v")
             || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
@@ -977,6 +992,7 @@ impl Profile {
         p.index_coop = self.prefill.sieve;
         p.expert_space = self.prefill.expert_space;
         p.expert_lean = self.prefill.expert_lean;
+        p.expert_blocks = self.prefill.expert_blocks;
         p.pdense_blocks = self.prefill.dense_blocks;
         p.even_rows = self.prefill.even_rows;
         p.half_gdp = self.prefill.half_gdp;

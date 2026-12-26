@@ -99,10 +99,11 @@ pub(crate) fn pipelines(
     vector: bool,
     lean: bool,
     half: bool,
+    blocks: bool,
 ) -> Result<[PipelineId; 4]> {
-    if (lean || half) && !vector {
+    if (lean || half || blocks) && !vector {
         return Err(Error::Plan(
-            "the lean schedule and halves need the pair h128v".into(),
+            "the lean schedule, halves and blocks need the pair h128v".into(),
         ));
     }
     if vector {
@@ -112,7 +113,8 @@ pub(crate) fn pipelines(
     }
     let mut out = Vec::new();
     for (small, up) in [(false, true), (false, false), (true, true), (true, false)] {
-        let parts = format_args!("small tiles {small} {up} {vector} {lean} {half} {shape:?}");
+        let parts =
+            format_args!("small tiles {small} {up} {vector} {lean} {half} {blocks} {shape:?}");
         // The small kernels work with any subgroup width; whole ones waste no lanes.
         let wave = if small && up { 64 } else { 32 };
         out.push(made(gpu, kernels, parts, wave, || {
@@ -126,10 +128,12 @@ pub(crate) fn pipelines(
             } else {
                 without_small(record::pair_source(shape, up, true, true)?)
             }?;
-            match (half && !up, small) {
-                (false, _) => Ok(code),
-                (true, false) => crate::prefill::half::expert_down(code),
-                (true, true) => crate::prefill::half::small_down(code),
+            match (up, small) {
+                (true, false) if blocks => pair::blocks::up(code),
+                (true, true) if blocks => pair::blocks::small_up(code),
+                (false, false) if half => crate::prefill::half::expert_down(code),
+                (false, true) if half => crate::prefill::half::small_down(code),
+                _ => Ok(code),
             }
         })?);
     }

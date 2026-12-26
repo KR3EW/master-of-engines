@@ -22,6 +22,8 @@ Not released yet.
 - `write.fast.host_read` = `lean` now covers passes of five to eight rows too.
 - `moe tune --users` also measures `final_stretch_us`, and `host_read`, `head_scan` and `moe_up` as one switch
   (`small_ones_users`).
+- `prefill.expert_blocks`: the activations of the first expert product lie in memory as the matrix instructions take them, so a
+  load uses four whole cache lines instead of a quarter of sixteen. The same bits. Counted, not measured; `moe tune` measures it.
 
 ### Fixed
 

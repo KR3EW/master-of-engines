@@ -198,6 +198,12 @@ pub const SWITCHES: &[Switch] = &[
         &[Percent(READ_LONG, 1.3)],
     ),
     switch(
+        "expert_blocks",
+        Prompts,
+        Prefill("expert_blocks"),
+        &[Percent(READ_LONG, 1.3)],
+    ),
+    switch(
         "join",
         Writing,
         Top("join", Setting::On),

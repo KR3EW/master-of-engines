@@ -67,6 +67,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("small_experts", Prefill("small_experts")),
     ("expert_space", Prefill("expert_space")),
     ("expert_lean", Prefill("expert_lean")),
+    ("expert_blocks", Prefill("expert_blocks")),
     ("dense_blocks", Prefill("dense_blocks")),
     ("even_rows", Prefill("even_rows")),
     ("half_gdp", Prefill("half_gdp")),

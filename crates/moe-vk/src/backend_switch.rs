@@ -44,6 +44,7 @@ impl VkBackend {
         p.small_experts = to.prefill.small_experts;
         p.expert_space = to.prefill.expert_space;
         p.expert_lean = to.prefill.expert_lean;
+        p.expert_blocks = to.prefill.expert_blocks;
         p.even_rows = to.prefill.even_rows;
         p.half_gdp = to.prefill.half_gdp;
         p.half_streams = to.prefill.half_streams;

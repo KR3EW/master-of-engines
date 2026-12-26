@@ -217,6 +217,12 @@ operands, same order of the sums, same bits. It needs `h128v` and a driver that 
 FP16 numbers, as RADV does; the start is refused where the driver does not report that. It goes
 together with `expert_space`, `small_experts` and `even_rows`.
 
+`prefill.expert_blocks` packs the activations of the first expert product in blocks of 16 x 16, the
+order in which a matrix register takes them. In rows, a load touches 16 cache lines and uses a
+quarter of each; a block is four whole lines in one piece. The values take the same room, and every
+output bit stays. It needs `h128v`, is off by default and goes together with all switches of the
+experts. How much less is read from the caches is counted; no speed is measured.
+
 `prefill.dense_blocks` keeps the FP16 copies of the input and output of a GDP layer, of the
 attention inputs and of the second products of the dense and shared layers in blocks of 16 x 16, the
 order in which a matrix register takes them, and multiplies straight from there: nothing goes

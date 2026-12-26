@@ -179,10 +179,11 @@ pub(crate) fn pair_pipelines(
     space: bool,
     lean: bool,
     half: bool,
+    blocks: bool,
 ) -> Result<(PipelineId, PipelineId)> {
-    if (space || lean || half) && !vector {
+    if (space || lean || half || blocks) && !vector {
         return Err(Error::Plan(
-            "spaced inner rows, the lean schedule and halves need the pair h128v".into(),
+            "spaced inner rows, the lean schedule, halves and blocks need the pair h128v".into(),
         ));
     }
     if vector {
@@ -192,7 +193,7 @@ pub(crate) fn pair_pipelines(
     }
     let mut make = |up| {
         let parts = format_args!(
-            "record pair {up} {shape:?} {packed} {fast} {vector} {space} {lean} {half}"
+            "record pair {up} {shape:?} {packed} {fast} {vector} {space} {lean} {half} {blocks}"
         );
         made(gpu, kernels, parts, 32, || {
             if vector {
@@ -205,6 +206,9 @@ pub(crate) fn pair_pipelines(
                 }
                 if half && !up {
                     code = crate::prefill::half::expert_down(code)?;
+                }
+                if blocks && up {
+                    code = pair::blocks::up(code)?;
                 }
                 Ok(code)
             } else {
