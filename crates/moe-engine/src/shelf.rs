@@ -27,11 +27,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
 use sha2::{Digest, Sha256};
+
+use crate::stage::Instant;
 
 const MAGIC: &[u8; 8] = b"moeshlf1";
 /// A state whose pages are listed in its head. Before 0.2.4 they were in front of the state, and
@@ -851,7 +853,7 @@ impl Shelf {
             .map_err(|_| ShelfError::Limit)?;
         let path = self.path(kind, name);
         let temporary = path.with_extension("tmp");
-        let begun = std::time::Instant::now();
+        let begun = Instant::now();
         let written = (|| {
             let mut f = match private_file(&temporary) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use moe_core::{
     Backend, DraftAsk, DraftPick, DraftPicker, HeadMethod, PassOptions, PickSpec, PrefillRequest,
@@ -22,6 +22,7 @@ use crate::again::Again;
 use crate::disk::{Answer, Disk, DiskCounters, Fetching, OnDisk, Order, Patience, Saving, note};
 use crate::pictures::PictureShelf;
 use crate::reuse::{Lot, Parked, worth_parking};
+use crate::stage::{self, Instant};
 use crate::stats::{EngineStats, SourceCounters};
 use crate::types::{
     EngineConfig, Event, FIRST_TOKENS, Finish, LONG_PROMPT, PassRule, Priority, Request, Summary,
@@ -1814,7 +1815,7 @@ impl<B: Backend> Worker<B> {
             && config.exact_reuse.is_some()
             && let Some(page) = core.borrow().backend.page_size()
         {
-            match Disk::start(options.shelf.clone(), page) {
+            match Disk::start(options.shelf.clone(), page, options.under_way) {
                 Ok(started) => disk = Some(started),
                 Err(e) => {
                     use std::io::Write as _;
@@ -2857,7 +2858,7 @@ impl<B: Backend> Worker<B> {
         let begun = Instant::now();
         while Instant::now() < until && self.disk_active() {
             self.tend_disk();
-            match rx.recv_timeout(Duration::from_micros(500)) {
+            match stage::recv_timeout(rx, Duration::from_micros(500)) {
                 // A second signal: now.
                 Ok(Command::SaveUntil(sooner)) => {
                     until = sooner;
@@ -3169,7 +3170,7 @@ impl<B: Backend> Worker<B> {
             }
             return true;
         }
-        let full = saving.full();
+        let full = saving.full(disk.away);
         let Some(missing) = &mut saving.missing else {
             return false;
         };
@@ -3964,7 +3965,7 @@ impl<B: Backend> Worker<B> {
     fn gather(&mut self, rx: &Receiver<Command>) -> bool {
         let until = Instant::now() + self.config.join_wait;
         while self.config.join_prompts > 1 && self.waiting.len() < self.config.max_active {
-            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            match stage::recv_timeout(rx, until.saturating_duration_since(Instant::now())) {
                 Ok(Command::Generate(request, sink, at)) => self.enqueue(*request, sink, at),
                 Err(RecvTimeoutError::Timeout) => break,
                 Ok(Command::SaveUntil(until)) => self.save_before(until),
@@ -5113,6 +5114,7 @@ pub(crate) fn run<B: Backend>(
     let mut worker = Worker::new(backend, config, stats, queued, clock);
     worker.publish();
     'serve: loop {
+        stage::step();
         if worker.idle() {
             let stopping = worker.save_until.is_some();
             if stopping {
@@ -5126,7 +5128,7 @@ pub(crate) fn run<B: Backend>(
             }
             // A request that follows at once finds nothing begun.
             let early = match worker.to_settle {
-                Some(_) => match rx.recv_timeout(worker.config.settle_after) {
+                Some(_) => match stage::recv_timeout(&rx, worker.config.settle_after) {
                     Ok(command) => Some(Some(command)),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => Some(None),
@@ -5144,7 +5146,7 @@ pub(crate) fn run<B: Backend>(
                 if !worker.settle_step() {
                     // A request whose conversation comes from the disk is not idleness.
                     if !stopping && worker.proven_limit().is_some() && !worker.disk_active() {
-                        match rx.recv_timeout(quiet) {
+                        match stage::recv_timeout(&rx, quiet) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
                             Err(RecvTimeoutError::Timeout) => {}
@@ -5157,7 +5159,7 @@ pub(crate) fn run<B: Backend>(
                         continue;
                     }
                     if !stopping && worker.core.borrow().backend.has_spare_work() {
-                        match rx.recv_timeout(spare_after) {
+                        match stage::recv_timeout(&rx, spare_after) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
                             Err(RecvTimeoutError::Timeout) => {}
@@ -5186,7 +5188,7 @@ pub(crate) fn run<B: Backend>(
                         // Other programs may need memory at any moment.
                         Duration::from_millis(250)
                     };
-                    match rx.recv_timeout(pause) {
+                    match stage::recv_timeout(&rx, pause) {
                         Ok(command) => break Some(command),
                         Err(RecvTimeoutError::Timeout) => {
                             worker.tend_disk();

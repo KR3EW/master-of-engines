@@ -49,6 +49,12 @@ impl Generation {
         self.rx.recv().ok()
     }
 
+    /// The next event if it is there already.
+    #[doc(hidden)]
+    pub fn try_recv(&self) -> Result<Event, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
     /// Asks the engine to stop this generation. It still ends with [`Event::End`].
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -133,9 +139,37 @@ impl Engine {
     /// # Errors
     /// If the thread cannot be started.
     pub fn start_with_clock<B>(
+        backend: B,
+        config: EngineConfig,
+        clock: moe_draft::SharedClock,
+    ) -> std::io::Result<Engine>
+    where
+        B: Backend + Send + 'static,
+    {
+        Self::start_on(backend, config, clock, None)
+    }
+
+    /// For tests: an engine whose clock and disk the test holds ([`crate::stage`]).
+    ///
+    /// # Errors
+    /// If the thread cannot be started.
+    #[doc(hidden)]
+    pub fn start_on_stage<B>(
+        backend: B,
+        config: EngineConfig,
+        stage: Arc<crate::stage::Stage>,
+    ) -> std::io::Result<Engine>
+    where
+        B: Backend + Send + 'static,
+    {
+        Self::start_on(backend, config, stage.clone(), Some(stage))
+    }
+
+    fn start_on<B>(
         mut backend: B,
         config: EngineConfig,
         clock: moe_draft::SharedClock,
+        stage: Option<Arc<crate::stage::Stage>>,
     ) -> std::io::Result<Engine>
     where
         B: Backend + Send + 'static,
@@ -183,7 +217,10 @@ impl Engine {
             let stats = Arc::clone(&stats);
             std::thread::Builder::new()
                 .name("moe-engine".to_owned())
-                .spawn(move || worker::run(backend, config, rx, stats, queued, clock))?
+                .spawn(move || {
+                    crate::stage::enter(stage);
+                    worker::run(backend, config, rx, stats, queued, clock);
+                })?
         };
         Ok(Engine {
             config,
@@ -325,7 +362,7 @@ impl Engine {
             .send(Command::Generate(
                 Box::new(request),
                 sink,
-                std::time::Instant::now(),
+                crate::stage::Instant::now(),
             ))
             .is_err()
         {
@@ -340,7 +377,13 @@ impl Engine {
     /// first those that save most reading and will be whole in time. Only with
     /// [`crate::shelf::Keep::Restarts`]. A second call moves the end.
     pub fn save_until(&self, until: std::time::Instant) {
-        let _ = self.tx.send(Command::SaveUntil(until));
+        let _ = self.tx.send(Command::SaveUntil(until.into()));
+    }
+
+    /// The first half of [`Engine::shutdown`]: does not wait for the thread.
+    #[doc(hidden)]
+    pub fn ask_to_stop(&self) {
+        let _ = self.tx.send(Command::Shutdown);
     }
 
     /// Stops the worker: running generations end with an error, the thread is joined.

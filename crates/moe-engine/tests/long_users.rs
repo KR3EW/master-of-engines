@@ -114,6 +114,7 @@ fn start(vk: VkBackend, users: usize, shelf: Option<(&Shelf, Keep)>) -> Engine {
                 },
                 min_tokens: 512,
                 rest: Duration::ZERO,
+                under_way: moe_engine::UnderWay::default(),
             }),
             exact_reuse: Some(ExactReuse {
                 step: 4,

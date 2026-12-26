@@ -1736,6 +1736,7 @@ fn a_prompt_that_stopped_goes_to_disk_and_comes_back() {
                 },
                 min_tokens: 512,
                 rest: std::time::Duration::ZERO,
+                under_way: moe_engine::UnderWay::default(),
             });
         });
         let answer = begin(&s, &long, |_| {});
@@ -1876,6 +1877,7 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
         },
         min_tokens: 512,
         rest: std::time::Duration::from_millis(limits.rest),
+        under_way: moe_engine::UnderWay::default(),
     });
     let engine = Engine::start(
         backend,

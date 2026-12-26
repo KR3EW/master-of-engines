@@ -1,0 +1,840 @@
+//! Random use of everything that shares the memory: several users, a disk that is slow, full or
+//! hangs, other programs that need memory, requests with and without priority or in the
+//! background, drafts, prompts that are read together, clients that leave, and restarts.
+//!
+//! Every answer is compared with one computed without the engine. No request may wait for ever, be
+//! refused or be cut off while there is memory for it, and the engine has to stop in time.
+//!
+//! A run is played on a [`Stage`]: its seed decides who asks when, how far the disk is and what
+//! time it is. The same seed gives the same run, event by event. No run sleeps, so the speed of
+//! the machine changes nothing but how long the test takes.
+//!
+//! - `MOE_INTERPLAY_RUNS=5000` plays so many runs instead of the few of every test run.
+//! - `MOE_INTERPLAY_FROM=1234` begins with another seed. With `MOE_INTERPLAY_RUNS=1` it is a
+//!   single run again, for example one that was found.
+
+mod model;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::Duration;
+
+use model::{INST, MIN, Machine, Model, PAGE, Size, VOCAB, cold, mix};
+use moe_engine::shelf::{Keep, ShelfConfig};
+use moe_engine::stage::Stage;
+use moe_engine::{
+    DiskOptions, Engine, EngineConfig, Event, ExactReuse, Finish, Generation, HOLD_ALL, Policy,
+    Priority, Request, SamplerParams, Summary, UnderWay,
+};
+
+/// Seeds of the test as it is, from 0 on.
+const RUNS: u64 = 300;
+/// And these: each found something once. Another scene or another engine makes other runs of them,
+/// but it costs nothing to keep them.
+const FOUND: [u64; 10] = [406, 419, 609, 710, 827, 1106, 1578, 3143, 3535, 4477];
+/// How long a request may wait without an event, on the clock of the stage. All others together
+/// are done sooner.
+const PATIENCE: Duration = Duration::from_secs(600);
+/// How long all requests somebody waits for may be silent. The background may get on meanwhile, a
+/// little at a time: it is there for when nobody waits. More than a disk that hangs costs.
+const NOBODY: Duration = Duration::from_secs(90);
+/// How long stopping may take besides the time given for saving.
+const STOPS_IN: Duration = Duration::from_secs(3);
+/// Real time without a single round of the worker: it is stuck in a call. Far more than the
+/// slowest machine needs for one.
+const STUCK: Duration = Duration::from_secs(120);
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mix(self.0, 0x1234_5678)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+    fn of<T: Copy>(&mut self, list: &[T]) -> T {
+        list[self.below(list.len() as u64) as usize]
+    }
+}
+
+fn text(seed: u64, n: usize) -> Vec<u32> {
+    let token = |i| 4 + (mix(seed, i) % (VOCAB as u64 - 4)) as u32;
+    (0..n as u64).map(token).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Disk {
+    None,
+    Good,
+    Slow,
+    Full,
+    Hangs,
+}
+
+/// What a seed stands for. All of it is printed with a finding.
+#[derive(Clone, Debug)]
+struct Scene {
+    users: usize,
+    clients: usize,
+    turns: u64,
+    /// Nobody asks again before everybody has an answer. Who waits for each other is freed by the
+    /// next request that comes, so there have to be times without one.
+    rounds: bool,
+    room: u64,
+    reserve: u64,
+    longest: u64,
+    disk: Disk,
+    disk_bytes: u64,
+    /// Most milliseconds between two orders if it is slow.
+    disk_ms: u64,
+    rest_ms: u64,
+    keep: bool,
+    restarts: u64,
+    /// Other programs take memory and give it back.
+    pressure: bool,
+    in_turns: bool,
+    background: bool,
+    /// One of so many requests is for the background.
+    behind: u64,
+    priority: Priority,
+    join: usize,
+    long_after_ms: u64,
+    policy: Policy,
+    chunk: usize,
+    /// Microseconds it takes to read a token.
+    token_us: u64,
+}
+
+impl Scene {
+    fn new(seed: u64) -> Scene {
+        let mut r = Rng(seed.wrapping_mul(0x1_0001));
+        let users = r.of(&[1, 2, 2, 3, 4, 4, 8]);
+        let longest = r.of(&[600, 1500, 3000]);
+        Scene {
+            users,
+            clients: r.of(&[2, 2, users, users + 1, users + 3]),
+            turns: 2 + r.below(4),
+            rounds: r.one_in(2),
+            // Often just enough for one: then everything has to make way.
+            room: longest * r.of(&[1, 1, 2, 3, 2 + users as u64]) + 1500,
+            reserve: r.of(&[0, 0, 1000, 4000]),
+            longest,
+            disk: r.of(&[
+                Disk::None,
+                Disk::Good,
+                Disk::Good,
+                Disk::Slow,
+                Disk::Full,
+                Disk::Hangs,
+            ]),
+            disk_bytes: r.of(&[60_000, 200_000, 1 << 30]),
+            disk_ms: r.of(&[10, 300, 3000]),
+            rest_ms: r.of(&[0, 0, 5, 100_000]),
+            keep: r.one_in(2),
+            restarts: r.of(&[0, 0, 1, 2]),
+            pressure: r.one_in(3),
+            in_turns: r.one_in(2),
+            background: r.one_in(2),
+            behind: r.of(&[1, 2, 4]),
+            priority: r.of(&[Priority::Off, Priority::Asked, Priority::Auto]),
+            join: r.of(&[0, 0, 2, 4]),
+            long_after_ms: r.of(&[0, 50, 1000]),
+            policy: r.of(&[
+                Policy::Off,
+                Policy::All,
+                Policy::OneOrTwo,
+                Policy::FixedDepth(3),
+            ]),
+            chunk: r.of(&[128, 512, 2048]),
+            token_us: r.of(&[10, 100, 700]),
+        }
+    }
+
+    /// Tokens there is room for whatever other programs take.
+    fn sure(&self) -> u64 {
+        self.room - if self.pressure { self.room / 4 } else { 0 }
+    }
+
+    fn engine(&self, dir: &Path, machine: &Arc<Machine>, stage: &Arc<Stage>) -> Engine {
+        let size = Size {
+            room: self.room,
+            reserve: self.reserve,
+            token_us: self.token_us,
+        };
+        let disk = (self.disk != Disk::None).then(|| DiskOptions {
+            shelf: ShelfConfig {
+                dir: dir.to_path_buf(),
+                keep: if self.keep { Keep::Restarts } else { Keep::Run },
+                max_bytes: self.disk_bytes,
+                max_bytes_per_day: match self.disk {
+                    Disk::Full => 40_000,
+                    _ => 1 << 40,
+                },
+                page: PAGE,
+                origin: "test".into(),
+            },
+            min_tokens: 64,
+            rest: Duration::from_millis(self.rest_ms),
+            // Pages of the model have 2 KB. On a device it is a few pages as well.
+            under_way: UnderWay {
+                back: 16 << 10,
+                away: 4 << 10,
+            },
+        });
+        let config = EngineConfig {
+            draft: self.policy,
+            prefill_chunk: self.chunk,
+            context_length: 49_152,
+            max_active: self.users,
+            max_held: HOLD_ALL,
+            max_rows_per_pass: 8,
+            serial_prompts: true,
+            conversations_per_pass: 4,
+            exact_reuse: Some(ExactReuse {
+                step: 4,
+                min: MIN,
+                native: true,
+                parts: vec![INST],
+                grid: 512,
+                slack: 0,
+            }),
+            read_in_turns: self.in_turns,
+            background: self.background,
+            priority: self.priority,
+            join_prompts: self.join,
+            long_answer_after: Duration::from_millis(self.long_after_ms),
+            disk,
+            ..EngineConfig::default()
+        };
+        let model = Model::new(size, machine.clone(), stage.clone());
+        Engine::start_on_stage(model, config, stage.clone()).unwrap()
+    }
+
+    /// A new chat: one of a few beginnings that others have too, and a message.
+    fn first(&self, r: &mut Rng) -> Vec<u32> {
+        let n = r.of(&[0, 300, self.longest / 2, self.longest]);
+        let mut p = text(1000 + r.below(3), n as usize);
+        p.push(INST);
+        let more = 1 + r.below(400) as usize;
+        p.extend(text(r.next(), more));
+        p
+    }
+}
+
+/// A request that has no end yet.
+struct Open {
+    answer: Generation,
+    what: String,
+    max: u32,
+    /// Leaves after so many tokens.
+    leaves: Option<usize>,
+    background: bool,
+    got: Vec<u32>,
+    heard: Duration,
+}
+
+struct Client {
+    prompt: Vec<u32>,
+    rng: Rng,
+    turns: u64,
+    /// Goes back to this text after a word about another one.
+    back_to: Option<Vec<u32>>,
+    /// Does not ask before.
+    pause: Duration,
+    open: Option<Open>,
+}
+
+/// One run: the clients, the disk and the other programs.
+struct Play {
+    seed: u64,
+    scene: Scene,
+    stage: Arc<Stage>,
+    machine: Arc<Machine>,
+    rng: Rng,
+    clients: Vec<Client>,
+    found: Vec<String>,
+    /// Rounds of the worker, and those since something was heard.
+    rounds: u64,
+    silent: u64,
+    /// When a request that somebody waits for was heard of last, or none was there.
+    got_on: Duration,
+    /// Rounds after which a hanging disk works again, or the other way round.
+    disk_until: u64,
+    disk_hangs: bool,
+    hangs_for_good: bool,
+    /// When a slow one does something again.
+    disk_next: Duration,
+    /// The round in which this part of the run stops, whoever is there.
+    stop_at: Option<u64>,
+    /// When it was asked to stop, and the time given for saving.
+    stopped: Option<(Duration, Duration)>,
+    quiet_since: Option<Duration>,
+    /// Everything that was heard and when.
+    trace: u64,
+    requests: u64,
+}
+
+impl Play {
+    fn new(seed: u64, stage: Arc<Stage>) -> Play {
+        let scene = Scene::new(seed);
+        let clients = (0..scene.clients as u64).map(|i| {
+            let mut rng = Rng(mix(seed, i));
+            Client {
+                prompt: scene.first(&mut rng),
+                turns: scene.turns,
+                back_to: None,
+                pause: Duration::from_millis(rng.below(40)),
+                rng,
+                open: None,
+            }
+        });
+        Play {
+            clients: clients.collect(),
+            seed,
+            stage,
+            machine: Arc::default(),
+            rng: Rng(seed ^ 0xD15C),
+            found: Vec::new(),
+            rounds: 0,
+            silent: 0,
+            got_on: Duration::ZERO,
+            disk_until: 0,
+            disk_hangs: false,
+            hangs_for_good: false,
+            disk_next: Duration::ZERO,
+            stop_at: None,
+            stopped: None,
+            quiet_since: None,
+            trace: 0,
+            requests: 0,
+            scene,
+        }
+    }
+
+    fn find(&mut self, kind: &str, what: &str) {
+        self.found.push(format!(
+            "{kind}: {what}\n    seed {} at {:.1} s: {:?}",
+            self.seed,
+            self.stage.time().as_secs_f64(),
+            self.scene
+        ));
+    }
+
+    /// A round of the worker, in its thread.
+    fn round(&mut self, engine: &Engine) {
+        self.rounds += 1;
+        self.silent += 1;
+        // The longer nothing happens the faster the time goes.
+        let step = 200 * (1 + self.silent / 50).min(250);
+        self.stage.advance(Duration::from_micros(step));
+        self.listen();
+        if self.stopped.is_some() {
+            return;
+        }
+        self.disturb();
+        self.ask(engine);
+        self.watch(engine);
+        self.maybe_stop(engine);
+    }
+
+    /// Takes what came for each client.
+    fn listen(&mut self) {
+        for i in 0..self.clients.len() {
+            while let Some(open) = &mut self.clients[i].open {
+                let event = match open.answer.try_recv() {
+                    Ok(event) => Some(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => None,
+                };
+                let now = self.stage.time();
+                self.silent = 0;
+                self.trace = mix(self.trace ^ now.as_nanos() as u64, i as u64);
+                open.heard = now;
+                if !(open.background && self.scene.background) {
+                    self.got_on = now;
+                }
+                match event {
+                    Some(Event::Token { id, .. }) => {
+                        self.trace = mix(self.trace, id.into());
+                        open.got.push(id);
+                    }
+                    Some(Event::Prompt { processed, .. }) => {
+                        self.trace = mix(self.trace, u64::from(processed) << 32);
+                    }
+                    Some(Event::End(summary)) => {
+                        self.ended(i, Some(summary));
+                        break;
+                    }
+                    None => {
+                        self.ended(i, None);
+                        break;
+                    }
+                }
+                if open.leaves.is_some_and(|n| open.got.len() >= n) {
+                    open.answer.cancel();
+                }
+            }
+        }
+    }
+
+    /// Looks at a whole answer and thinks of the next message.
+    fn ended(&mut self, i: usize, end: Option<Summary>) {
+        let c = &mut self.clients[i];
+        let Some(open) = c.open.take() else {
+            return;
+        };
+        let left = open.leaves.is_some_and(|n| open.got.len() >= n);
+        let (tokens, max) = (open.got.len(), open.max);
+        let need = c.prompt.len() as u64 + u64::from(max) + 64;
+        let fits = need <= self.scene.sure();
+        let want = cold(&c.prompt, tokens);
+        let mut wrong = Vec::new();
+        if open.got != want {
+            let at = open.got.iter().zip(&want).position(|(a, b)| a != b);
+            wrong.push(("wrong answer", format!("other tokens from {at:?} on")));
+        }
+        match end.map(|e| e.finish) {
+            // One that left while it waited; or the engine stops.
+            None if left || self.stopped.is_some() => {}
+            None => wrong.push(("no end", "the engine dropped the request".into())),
+            Some(Finish::Length) if tokens < max as usize && fits => {
+                wrong.push(("cut off", format!("{tokens} of {max} tokens")));
+            }
+            Some(Finish::Length) => {}
+            Some(Finish::Cancelled) if left => {}
+            Some(Finish::Error(_)) if self.stopped.is_some() => {}
+            Some(Finish::Error(m)) if m.contains("out of conversation memory") && !fits => {}
+            // It was put back and computed again, and the second time there was memory for less.
+            Some(Finish::Error(m)) if m.contains("came out differently") && !fits => {}
+            Some(other) => wrong.push(("refused", format!("{other:?}"))),
+        }
+        c.turns -= 1;
+        let r = &mut c.rng;
+        c.pause =
+            self.stage.time() + Duration::from_millis(r.of(&[0, 0, 5, 50, 3000, 15_000, 40_000]));
+        if let Some(text) = c.back_to.take() {
+            c.prompt = text;
+        } else if r.one_in(5) && c.turns > 1 && !open.got.is_empty() {
+            // Another text in the place of the answer, as long as it, and then back.
+            let mut whole = c.prompt.clone();
+            whole.extend(&open.got);
+            c.prompt.extend(text(r.next(), open.got.len()));
+            c.back_to = Some(whole);
+            c.pause = self.stage.time();
+            self.report(wrong, &open.what);
+            return;
+        }
+        let same = match r.below(7) {
+            0 => {
+                c.prompt = self.scene.first(r);
+                false
+            }
+            1 => {
+                let keep = 1 + r.below(c.prompt.len() as u64) as usize;
+                c.prompt.truncate(keep);
+                false
+            }
+            2 => false,
+            3 => {
+                // The last message once more with other words, as long as before.
+                let n = c.prompt.len();
+                let at = n - (1 + r.below(200) as usize).min(n - 1);
+                c.prompt[at..].copy_from_slice(&text(r.next(), n - at));
+                true
+            }
+            _ => {
+                c.prompt.extend(&open.got);
+                false
+            }
+        };
+        if !same {
+            c.prompt.push(INST);
+            let more = 1 + r.below(300) as usize;
+            c.prompt.extend(text(r.next(), more));
+        }
+        if c.prompt.len() as u64 > self.scene.longest * 2 {
+            c.prompt = self.scene.first(r);
+        }
+        self.report(wrong, &open.what);
+    }
+
+    fn report(&mut self, wrong: Vec<(&str, String)>, who: &str) {
+        for (kind, what) in wrong {
+            self.find(kind, &format!("{who} | {what}"));
+        }
+    }
+
+    /// The disk and the other programs.
+    fn disturb(&mut self) {
+        let r = &mut self.rng;
+        match self.scene.disk {
+            Disk::Slow => {
+                // One order at a time, or many that have gathered.
+                let now = self.stage.time();
+                let due = now >= self.disk_next;
+                if due {
+                    self.disk_next = now + Duration::from_millis(r.below(self.scene.disk_ms));
+                }
+                let some = if r.one_in(4) { 1000 } else { 1 };
+                self.stage.let_disk(if due { some } else { 0 });
+            }
+            Disk::Hangs if self.rounds >= self.disk_until && !self.hangs_for_good => {
+                self.disk_hangs = !self.disk_hangs && self.disk_until > 0;
+                self.hangs_for_good = self.disk_hangs && r.one_in(4);
+                self.disk_until = self.rounds + 20 + r.below(2000);
+                let orders = if self.disk_hangs { 0 } else { u64::MAX };
+                self.stage.let_disk(orders);
+            }
+            _ => {}
+        }
+        if self.scene.pressure && r.one_in(30) {
+            let m = &self.machine;
+            m.short.store(r.of(&[0, 0, 0, 1, 2]), Relaxed);
+            m.stuck.store(r.of(&[0, 0, 1]), Relaxed);
+            let room = self.scene.room;
+            m.taken.store(r.of(&[0, room / 8, room / 4]), Relaxed);
+        }
+    }
+
+    fn ask(&mut self, engine: &Engine) {
+        let now = self.stage.time();
+        if self.scene.rounds {
+            // The turns of all are the same number apart from who has none left.
+            let most = self.clients.iter().map(|c| c.turns).max().unwrap_or(0);
+            let open = self.clients.iter().any(|c| c.open.is_some());
+            let behind = |c: &Client| c.open.is_none() && c.turns < most;
+            if open && self.clients.iter().any(behind) {
+                return;
+            }
+        }
+        for i in 0..self.clients.len() {
+            let c = &mut self.clients[i];
+            if c.open.is_some() || c.turns == 0 || now < c.pause {
+                continue;
+            }
+            let r = &mut c.rng;
+            let max = match c.back_to {
+                Some(_) => 1,
+                None => r.of(&[1, 5, 24, 60, 200, 700, 1500, 2500]),
+            };
+            let leaves = r.one_in(5).then(|| r.below(u64::from(max) + 1) as usize);
+            let (urgent, background) = (r.one_in(4), r.one_in(self.scene.behind));
+            let request = Request {
+                seed: Some(5),
+                sampler: SamplerParams::greedy(),
+                urgent,
+                background,
+                ..Request::new(c.prompt.clone(), max)
+            };
+            let what = format!(
+                "client {i}, prompt {}, max_tokens {max}, leaves after {leaves:?}, urgent {urgent}, \
+                 background {background}",
+                c.prompt.len()
+            );
+            self.requests += 1;
+            match engine.generate(request) {
+                Ok(answer) => {
+                    c.open = Some(Open {
+                        answer,
+                        what,
+                        max,
+                        leaves,
+                        background,
+                        got: Vec::new(),
+                        heard: now,
+                    });
+                }
+                Err(e) => {
+                    c.turns -= 1;
+                    self.find("refused", &format!("{what} | {e}"));
+                }
+            }
+        }
+    }
+
+    /// Nobody waits for ever.
+    fn watch(&mut self, engine: &Engine) {
+        let now = self.stage.time();
+        let others = self.clients.iter().filter_map(|c| c.open.as_ref());
+        if !others
+            .clone()
+            .any(|o| !(o.background && self.scene.background))
+        {
+            self.got_on = now;
+        }
+        if self.scene.background && others.clone().any(|o| !o.background) {
+            // The background waits as long as anybody else is there.
+            for c in &mut self.clients {
+                if let Some(open) = c.open.as_mut().filter(|o| o.background) {
+                    open.heard = now;
+                }
+            }
+        }
+        let quiet = |o: &Open| now.saturating_sub(o.heard);
+        let others = self.clients.iter().filter_map(|c| c.open.as_ref());
+        let waited_for = |o: &&Open| !self.scene.background || !o.background;
+        // Somebody got on, whoever it was: then the others wait for that one.
+        let nobody = (others.clone().find(waited_for)).filter(|_| now - self.got_on > NOBODY);
+        let late = others.clone().find(|o| quiet(o) > PATIENCE);
+        if let Some(open) = nobody.or(late) {
+            let t = engine.stats();
+            let what = format!(
+                "{} | has {} tokens; {} requests open, {} active, {} queued, {} conversations held, \
+                 {} written to disk, {} came from there, {} pauses",
+                open.what,
+                open.got.len(),
+                others.count(),
+                t.active,
+                t.queued,
+                t.held,
+                t.disk_saved,
+                t.disk_fetched,
+                t.room_pauses
+            );
+            self.find("waits for ever", &what);
+            self.stop(engine, Duration::ZERO);
+        }
+    }
+
+    fn maybe_stop(&mut self, engine: &Engine) {
+        let now = self.stage.time();
+        let done = |c: &Client| c.open.is_none() && c.turns == 0;
+        if !self.clients.iter().all(done) {
+            self.quiet_since = None;
+            if self.stop_at.is_some_and(|at| self.rounds >= at) {
+                let save = self.rng.of(&[0, 0, 300, 7000]);
+                self.stop(engine, Duration::from_millis(save));
+            }
+            return;
+        }
+        // A while in which nothing is asked: answers are read again, conversations written.
+        let since = *self.quiet_since.get_or_insert(now);
+        if now - since > Duration::from_secs(2) {
+            let t = engine.stats();
+            if (t.active, t.queued) != (0, 0) {
+                let left = format!("{} active, {} queued, nobody there", t.active, t.queued);
+                self.find("left over", &left);
+            }
+            let save = self.rng.of(&[0, 300]);
+            self.stop(engine, Duration::from_millis(save));
+        }
+    }
+
+    fn stop(&mut self, engine: &Engine, save: Duration) {
+        if self.stopped.is_some() {
+            return;
+        }
+        if !save.is_zero() {
+            engine.save_until(self.stage.now() + save);
+        }
+        engine.ask_to_stop();
+        self.stopped = Some((self.stage.time(), save));
+    }
+}
+
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What a run left.
+struct Seen {
+    found: Vec<String>,
+    trace: u64,
+    requests: u64,
+    /// How often what is to be tested came about: a run without it says nothing.
+    used: Used,
+}
+
+/// Name and number of times.
+type Used = Vec<(&'static str, u64)>;
+
+fn used(t: &moe_engine::EngineStats) -> Used {
+    vec![
+        ("written to disk", t.disk_saved),
+        ("back from disk", t.disk_fetched),
+        ("given up on the disk", t.disk_fetch_slow + t.disk_errors),
+        ("closed for memory", t.room_evictions),
+        ("paused for memory", t.room_pauses),
+        ("set back for memory", t.room_restarts),
+        ("ended for memory", t.room_stops),
+        ("background stopped", t.background_stops),
+        ("read together", t.joint_reads),
+        ("read in between", t.prefill_interleaved_passes),
+        ("drafts for several", t.mtp_groups),
+        ("drafts accepted", t.accepted_draft_rows),
+        ("continued", t.cache_hits),
+    ]
+}
+
+fn add(to: &mut Used, more: Used) {
+    if to.is_empty() {
+        *to = more;
+    } else {
+        to.iter_mut().zip(more).for_each(|(a, b)| a.1 += b.1);
+    }
+}
+
+/// Plays the run of a seed. `name` tells runs apart that go on at the same time.
+fn run(seed: u64, name: &str) -> Seen {
+    let stage = Arc::new(Stage::default());
+    let play = Arc::new(Mutex::new(Play::new(seed, stage.clone())));
+    let id = std::process::id();
+    let dir = Dir(std::env::temp_dir().join(format!("moe-interplay-{name}-{seed}-{id}")));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let scene = Scene::new(seed);
+    let mut all = Used::new();
+    for part in 0..=scene.restarts {
+        let machine = Arc::new(Machine::default());
+        {
+            let mut p = play.lock().unwrap();
+            p.machine = machine.clone();
+            p.stopped = None;
+            p.quiet_since = None;
+            (p.disk_until, p.disk_hangs, p.hangs_for_good) = (0, false, false);
+            p.stop_at = (part < scene.restarts).then(|| p.rounds + p.rng.below(3000));
+        }
+        stage.let_disk(u64::MAX);
+        let engine: Arc<OnceLock<Weak<Engine>>> = Arc::default();
+        let (theirs, played, rounds) = (engine.clone(), play.clone(), Arc::new(AtomicU64::new(0)));
+        let count = rounds.clone();
+        stage.direct(move || {
+            count.fetch_add(1, Relaxed);
+            // The first round may be there before the engine is.
+            if let Some(engine) = theirs.wait().upgrade() {
+                played.lock().unwrap().round(&engine);
+            }
+        });
+        let started = Arc::new(scene.engine(&dir.0, &machine, &stage));
+        let _ = engine.set(Arc::downgrade(&started));
+        wait_for_the_end(seed, &machine, &rounds);
+        started.shutdown();
+        let t = started.stats();
+        add(&mut all, used(&t));
+        // One that is slower than reading may be given up; none of these is silent for so long.
+        let silent = t.disk_fetch_slow > 0 && t.disk_fetch_longest_s > 29.0;
+        if [Disk::Good, Disk::Slow].contains(&scene.disk) && silent {
+            let mut p = play.lock().unwrap_or_else(PoisonError::into_inner);
+            p.find(
+                "gave up on a disk that works",
+                &format!("{} times", t.disk_fetch_slow),
+            );
+        }
+        stage.direct(|| {});
+        let mut p = play.lock().unwrap_or_else(PoisonError::into_inner);
+        p.listen();
+        match p.stopped {
+            None => {
+                p.find("panic", "the worker ended by itself; see above");
+                break;
+            }
+            Some((asked, save)) => {
+                let took = stage.time().saturating_sub(asked);
+                if took > save + STOPS_IN {
+                    let what = format!("{took:?} with {save:?} to save");
+                    p.find("stops too late", &what);
+                }
+            }
+        }
+    }
+    let mut p = play.lock().unwrap_or_else(PoisonError::into_inner);
+    Seen {
+        found: std::mem::take(&mut p.found),
+        trace: mix(p.trace, stage.time().as_nanos() as u64),
+        requests: p.requests,
+        used: all,
+    }
+}
+
+/// Waits until the worker has ended. It never waits for real time, so if it makes no round for
+/// very long it is stuck, and nothing in this process can end it.
+fn wait_for_the_end(seed: u64, machine: &Machine, rounds: &AtomicU64) {
+    let (mut seen, mut since) = (0, std::time::Instant::now());
+    while machine.gone.load(Relaxed) == 0 {
+        std::thread::sleep(Duration::from_micros(200));
+        let now = rounds.load(Relaxed);
+        if now != seen {
+            (seen, since) = (now, std::time::Instant::now());
+        } else if since.elapsed() > STUCK {
+            eprintln!(
+                "stuck: no round of the worker for {STUCK:?}\n    seed {seed}: {:?}",
+                Scene::new(seed)
+            );
+            std::process::exit(101);
+        }
+    }
+}
+
+fn number(name: &str, otherwise: u64) -> u64 {
+    match std::env::var(name) {
+        Ok(v) => v.parse().unwrap_or_else(|_| panic!("{name}: not a number")),
+        Err(_) => otherwise,
+    }
+}
+
+#[test]
+fn everything_at_once_keeps_every_answer() {
+    let from = number("MOE_INTERPLAY_FROM", 0);
+    let runs = number("MOE_INTERPLAY_RUNS", 0);
+    let seeds: Vec<u64> = match runs {
+        0 => (from..from + RUNS).chain(FOUND).collect(),
+        n => (from..from + n).collect(),
+    };
+    let next = AtomicUsize::new(0);
+    let all = Mutex::new((Vec::new(), 0, Used::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let Some(&seed) = seeds.get(next.fetch_add(1, Relaxed)) else {
+                        return;
+                    };
+                    let seen = run(seed, "all");
+                    for f in &seen.found {
+                        println!("{f}");
+                    }
+                    let mut all = all.lock().unwrap();
+                    all.0.extend(seen.found);
+                    all.1 += seen.requests;
+                    add(&mut all.2, seen.used);
+                }
+            });
+        }
+    });
+    let (found, requests, used) = all.into_inner().unwrap();
+    println!(
+        "{} runs from seed {from}: {requests} requests, {used:?}",
+        seeds.len()
+    );
+    let mut kinds: HashMap<&str, u32> = HashMap::new();
+    for f in &found {
+        *kinds.entry(f.split(':').next().unwrap_or(f)).or_default() += 1;
+    }
+    assert!(found.is_empty(), "{kinds:?}, first:\n{}", found[0]);
+    let never: Vec<_> = used.iter().filter(|u| u.1 == 0).collect();
+    // A few runs may do without.
+    assert!(
+        (1..RUNS).contains(&runs) || never.is_empty(),
+        "not tested: {never:?}"
+    );
+}
+
+/// Without this a finding could not be looked at.
+#[test]
+fn the_same_seed_is_the_same_run() {
+    for seed in 0..40 {
+        let [a, b] = ["one", "two"].map(|name| run(seed, name));
+        assert_eq!((a.trace, a.requests), (b.trace, b.requests), "seed {seed}");
+    }
+}
