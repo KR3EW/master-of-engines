@@ -305,6 +305,8 @@ pub(crate) struct DiskCounters {
     pub(crate) open_seconds: f64,
     /// Fetches that were given up because reading the prompt is faster.
     pub(crate) fetch_slow: u64,
+    /// Fetches given up because their client left.
+    pub(crate) fetch_left: u64,
 }
 
 pub(crate) struct Disk<R> {
@@ -326,6 +328,8 @@ pub(crate) struct Disk<R> {
     gate: Arc<Gate>,
     /// A fetch was given up and the thread has not noticed yet.
     pub(crate) skipping: bool,
+    /// That was because its client left, not because of the disk: those behind it still ask.
+    pub(crate) left: bool,
     /// When the thread was last heard of.
     pub(crate) heard: Instant,
 }
@@ -444,6 +448,7 @@ impl<R> Disk<R> {
             counters: DiskCounters::default(),
             gate,
             skipping: false,
+            left: false,
             heard: Instant::now(),
         })
     }
@@ -483,8 +488,9 @@ impl<R> Disk<R> {
     }
 
     /// Gives up what is being read; its last answer is still to come.
-    pub(crate) fn skip(&mut self) {
+    pub(crate) fn skip(&mut self, left: bool) {
         self.skipping = true;
+        self.left = left;
         self.gate.stop(true);
     }
 

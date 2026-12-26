@@ -236,6 +236,11 @@ struct Open {
     max: u32,
     /// Leaves after so many tokens.
     leaves: Option<usize>,
+    /// Or at this time, whatever it waits for then.
+    leaves_at: Option<Duration>,
+    /// Or while the disk has something to do and this one has heard nothing.
+    impatient: bool,
+    left: bool,
     background: bool,
     got: Vec<u32>,
     heard: Duration,
@@ -280,6 +285,9 @@ struct Play {
     /// Everything that was heard and when.
     trace: u64,
     requests: u64,
+    /// Rounds with no client that has not left, and what had come from the disk then.
+    alone: u64,
+    came: u64,
 }
 
 impl Play {
@@ -315,6 +323,8 @@ impl Play {
             quiet_since: None,
             trace: 0,
             requests: 0,
+            alone: 0,
+            came: 0,
             scene,
         }
     }
@@ -339,6 +349,8 @@ impl Play {
         if self.stopped.is_some() {
             return;
         }
+        self.leave();
+        self.nobody_fetches(engine);
         self.disturb();
         self.ask(engine);
         self.watch(engine);
@@ -385,13 +397,46 @@ impl Play {
         }
     }
 
+    /// Clients leave that hear nothing yet too, for example while the disk is asked for them.
+    fn leave(&mut self) {
+        let (now, busy) = (self.stage.time(), self.stage.disk_owes() > 0);
+        for c in &mut self.clients {
+            let Some(open) = c.open.as_mut().filter(|o| !o.left) else {
+                continue;
+            };
+            let asks = busy && open.impatient && open.got.is_empty();
+            if open.leaves_at.is_some_and(|at| now >= at) || asks && c.rng.one_in(2) {
+                open.left = true;
+                open.answer.cancel();
+            }
+        }
+    }
+
+    /// Nothing comes from the disk while nobody is there. What had come when the last one left may
+    /// still be put in its place.
+    fn nobody_fetches(&mut self, engine: &Engine) {
+        let there = |c: &Client| c.open.as_ref().is_some_and(|o| !o.left);
+        if self.clients.iter().any(there) {
+            self.alone = 0;
+            return;
+        }
+        self.alone += 1;
+        let came = engine.stats().disk_fetched;
+        if self.alone == 3 {
+            self.came = came;
+        } else if self.alone > 3 && came > self.came {
+            self.came = came;
+            self.find("fetched for nobody", "all clients had left");
+        }
+    }
+
     /// Looks at a whole answer and thinks of the next message.
     fn ended(&mut self, i: usize, end: Option<Summary>) {
         let c = &mut self.clients[i];
         let Some(open) = c.open.take() else {
             return;
         };
-        let left = open.leaves.is_some_and(|n| open.got.len() >= n);
+        let left = open.left || open.leaves.is_some_and(|n| open.got.len() >= n);
         let (tokens, max) = (open.got.len(), open.max);
         let need = c.prompt.len() as u64 + u64::from(max) + 64;
         let fits = need <= self.scene.sure();
@@ -488,7 +533,12 @@ impl Play {
                 self.disk_hangs = !self.disk_hangs && self.disk_until > 0;
                 self.hangs_for_good = self.disk_hangs && r.one_in(4);
                 self.disk_until = self.rounds + 20 + r.below(2000);
-                let orders = if self.disk_hangs { 0 } else { u64::MAX };
+                // A few more, so that it also stops in the middle of something.
+                let orders = if self.disk_hangs {
+                    r.below(6)
+                } else {
+                    u64::MAX
+                };
                 self.stage.let_disk(orders);
             }
             _ => {}
@@ -513,6 +563,7 @@ impl Play {
                 return;
             }
         }
+        let hangs = self.scene.disk == Disk::Hangs;
         for i in 0..self.clients.len() {
             let c = &mut self.clients[i];
             if c.open.is_some() || c.turns == 0 || now < c.pause {
@@ -524,6 +575,7 @@ impl Play {
                 None => r.of(&[1, 5, 24, 60, 200, 700, 1500, 2500]),
             };
             let leaves = r.one_in(5).then(|| r.below(u64::from(max) + 1) as usize);
+            let leaves_after = r.one_in(5).then(|| r.of(&[0, 1, 5, 30, 200, 1000, 5000]));
             let (urgent, background) = (r.one_in(4), r.one_in(self.scene.behind));
             let request = Request {
                 seed: Some(5),
@@ -533,7 +585,8 @@ impl Play {
                 ..Request::new(c.prompt.clone(), max)
             };
             let what = format!(
-                "client {i}, prompt {}, max_tokens {max}, leaves after {leaves:?}, urgent {urgent}, \
+                "client {i}, prompt {}, max_tokens {max}, leaves after {leaves:?} or {leaves_after:?} ms, \
+                 urgent {urgent}, \
                  background {background}",
                 c.prompt.len()
             );
@@ -545,6 +598,9 @@ impl Play {
                         what,
                         max,
                         leaves,
+                        leaves_at: leaves_after.map(|ms| now + Duration::from_millis(ms)),
+                        impatient: r.one_in(if hangs { 2 } else { 4 }),
+                        left: false,
                         background,
                         got: Vec::new(),
                         heard: now,
@@ -662,6 +718,7 @@ fn used(t: &moe_engine::EngineStats) -> Used {
     vec![
         ("written to disk", t.disk_saved),
         ("back from disk", t.disk_fetched),
+        ("left while the disk was at it", t.disk_fetch_left),
         ("given up on the disk", t.disk_fetch_slow + t.disk_errors),
         ("closed for memory", t.room_evictions),
         ("paused for memory", t.room_pauses),
@@ -700,6 +757,7 @@ fn run(seed: u64, name: &str) -> Seen {
             p.machine = machine.clone();
             p.stopped = None;
             p.quiet_since = None;
+            p.alone = 0;
             (p.disk_until, p.disk_hangs, p.hangs_for_good) = (0, false, false);
             p.stop_at = (part < scene.restarts).then(|| p.rounds + p.rng.below(3000));
         }

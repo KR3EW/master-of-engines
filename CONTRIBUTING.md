@@ -90,6 +90,7 @@ logged.**
 | request for a free place | the end of another request | every answer has a `max_tokens` |
 | request for memory | the end of a request, or a conversation that was written to disk | looked at in every round: is the one it waits for still there? |
 | request for its conversation on disk | the answer of the disk thread; every question gets one | 30 seconds of silence, then the prompt is read, with a line in the log |
+| the same, behind one that stops because its client left | the disk thread, at its next page | 30 seconds of silence, then the prompt is read, with a line in the log |
 | the same, for memory to put it in | the end of a request; the background gives way at once | as for the first line |
 | idle conversation to be written | the answer of the disk thread | time limit, then it goes without, with a line in the log |
 | paused answer | memory that comes free | the one that came last gives its memory up and is computed again; one that is alone ends with `length` |

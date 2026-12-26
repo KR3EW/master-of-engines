@@ -421,6 +421,7 @@ To see whether it works, look at `cache` in `/v1/moe/stats`:
 | `read_again`, `read_again_tokens` | Prompts that continued a conversation whose memory had been given away and that did not come from disk, and the tokens read once more. **With a disk that keeps up this stays near 0.** It is counted without `--disk-dir` too. |
 | `disk_saved`, `disk_pages_written`, `disk_bytes_written` | Conversations, new pages and bytes written since the start. |
 | `disk_errors`, `disk_fetch_slow` | Writes and reads that failed or were refused by a limit, and waits that were given up. |
+| `disk_fetch_left` | Conversations found on disk that were not fetched, or not to the end, because the client had left. |
 
 The log has a line for every conversation that is written, comes back or is read again (`conversation_saved`,
 `conversation_fetched`, `conversation_read_again`), with tokens, bytes and seconds and nothing of the text.

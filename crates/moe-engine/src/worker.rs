@@ -1225,14 +1225,24 @@ fn release_fetched(
         let waited = f.since.elapsed().as_secs_f64();
         disk.counters.fetch_seconds += waited;
         disk.counters.fetch_longest_s = disk.counters.fetch_longest_s.max(waited);
-        // Back to its place: by the time it came, those somebody waits for first.
-        let order = |w: &Waiting| (!w.0.urgent, w.2);
-        let place = (waiting.iter()).position(|w| order(w) > order(&f.request));
-        looked_up.retain(|t| waiting.iter().any(|w| w.2 == *t));
-        looked_up.push(f.request.2);
-        waiting.insert(place.unwrap_or(waiting.len()), f.request);
-        *blocked = None;
+        done_looking(f.request, waiting, looked_up, blocked);
     }
+}
+
+/// Puts a request the disk has nothing more for back to its place: by the time it came, those
+/// somebody waits for first.
+fn done_looking(
+    request: Waiting,
+    waiting: &mut VecDeque<Waiting>,
+    looked_up: &mut Vec<Instant>,
+    blocked: &mut Option<usize>,
+) {
+    let order = |w: &Waiting| (!w.0.urgent, w.2);
+    let place = (waiting.iter()).position(|w| order(w) > order(&request));
+    looked_up.retain(|t| waiting.iter().any(|w| w.2 == *t));
+    looked_up.push(request.2);
+    waiting.insert(place.unwrap_or(waiting.len()), request);
+    *blocked = None;
 }
 
 /// A request that waits, who gets its answer, and since when.
@@ -2354,7 +2364,8 @@ impl<B: Backend> Worker<B> {
         let mut at = 0;
         while at < self.waiting.len() {
             let waiting = &self.waiting[at];
-            let fetch = !self.looked_up.contains(&waiting.2)
+            let fetch = !waiting.1.cancelled()
+                && !self.looked_up.contains(&waiting.2)
                 && self.begun_for(waiting).is_none()
                 && self.may_be_on_disk(&waiting.0.prompt);
             match (fetch, &mut self.disk) {
@@ -2791,7 +2802,7 @@ impl<B: Backend> Worker<B> {
         if self
             .disk
             .as_ref()
-            .is_some_and(|d| d.skipping || d.hangs(self.config.disk_silence))
+            .is_some_and(|d| d.skipping && !d.left || d.hangs(self.config.disk_silence))
         {
             return false;
         }
@@ -2811,7 +2822,9 @@ impl<B: Backend> Worker<B> {
 
     /// Whether the disk needs the worker again soon.
     fn disk_active(&self) -> bool {
-        self.disk.as_ref().is_some_and(Disk::busy) || self.next_to_save().is_some()
+        // Whoever asks next should not find the disk busy with one that left.
+        let ends = |d: &Disk<Waiting>| d.skipping && d.left && self.save_until.is_none();
+        self.disk.as_ref().is_some_and(|d| d.busy() || ends(d)) || self.next_to_save().is_some()
     }
 
     /// The engine will stop: from now on conversations are written that are not on disk, also
@@ -2953,7 +2966,18 @@ impl<B: Backend> Worker<B> {
             }
         }
         self.give_up_on_disk(&mut disk);
-        if disk.skipping {
+        self.fetch_for_nobody(&mut disk);
+        if disk.skipping && disk.left && disk.hangs(self.config.disk_silence) {
+            disk.left = false;
+            if !disk.queue.is_empty() {
+                disk.counters.fetch_slow += 1;
+                note(
+                    &serde_json::json!({"event": "conversation_not_fetched", "level": "warn",
+                    "requests": disk.queue.len(), "reason": "the disk does not answer"}),
+                );
+            }
+        }
+        if disk.skipping && !disk.left {
             // The thread is busy with what nobody wants any more: those behind it read.
             while let Some(request) = disk.queue.pop_front() {
                 disk.fetching = Some(Fetching::new(request));
@@ -2966,6 +2990,7 @@ impl<B: Backend> Worker<B> {
             }
         }
         if disk.fetching.is_none()
+            && !disk.skipping
             && let Some(request) = disk.queue.pop_front()
         {
             let prompt = &request.0.prompt;
@@ -2986,6 +3011,55 @@ impl<B: Backend> Worker<B> {
         self.begin_fetch(&mut disk);
         while !(others && begun.elapsed() > SLICE) && self.save_step(&mut disk) {}
         self.disk = Some(disk);
+    }
+
+    /// Nothing is fetched for a client that left, unless another request waits for the same
+    /// conversation. What the disk was asked before is answered first: the next question would get
+    /// that answer. Those behind wait until the thread has noticed, which is at its next page.
+    fn fetch_for_nobody(&mut self, disk: &mut Disk<Waiting>) {
+        for _ in 0..disk.queue.len() {
+            match disk.queue.pop_front() {
+                Some(w) if w.1.cancelled() => {
+                    let looked_up = &mut self.looked_up;
+                    done_looking(w, &mut self.waiting, looked_up, &mut self.blocked);
+                }
+                w => disk.queue.extend(w),
+            }
+        }
+        let Some(f) = disk.fetching.as_ref().filter(|f| f.len > 0) else {
+            return;
+        };
+        if !f.request.1.cancelled() || self.another_waits_for(disk, &f.request.0.prompt[..f.len]) {
+            return;
+        }
+        if let Some(conv) = f.conv {
+            let _ = (self.core.borrow_mut().backend.close(conv)).inspect_err(|e| audit_failure(e));
+        }
+        if f.begun {
+            disk.skip(true);
+        } else {
+            disk.send(Order::Forget);
+        }
+        disk.counters.fetch_left += 1;
+        let looked_up = &mut self.looked_up;
+        release_fetched(disk, &mut self.waiting, looked_up, &mut self.blocked);
+    }
+
+    /// Whether a request that is still to be looked for on the disk goes on from `tokens` and has
+    /// not nearly as much in memory.
+    fn another_waits_for(&self, disk: &Disk<Waiting>, tokens: &[u32]) -> bool {
+        let min = (self.core.borrow().on_disk.as_ref()).map_or(0, |d| d.min_tokens);
+        let looks = |w: &&Waiting| !self.looked_up.contains(&w.2) && self.begun_for(w).is_none();
+        (disk.queue.iter())
+            .chain(self.waiting.iter().filter(looks))
+            .chain(&self.background)
+            .filter(|w| !w.1.cancelled())
+            .map(|w| &w.0.prompt)
+            .any(|p| {
+                p.len() > tokens.len()
+                    && p.starts_with(tokens)
+                    && self.held_reuse(p) + min < tokens.len()
+            })
     }
 
     /// Ends the wait for a disk that hangs or is slower than reading: what was to come from there
@@ -3032,7 +3106,7 @@ impl<B: Backend> Worker<B> {
                 let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));
             }
             disk.counters.fetch_slow += 1;
-            disk.skip();
+            disk.skip(false);
             release_fetched(disk, waiting, looked_up, blocked);
         }
         let urgent = core.on_disk.as_ref().and_then(|d| d.urgent);
@@ -3418,6 +3492,7 @@ impl<B: Backend> Worker<B> {
             self.park_rest();
             let looked_up = self.looked_up.iter().position(|t| *t == waiting.2);
             if looked_up.map(|i| self.looked_up.swap_remove(i)).is_none()
+                && !waiting.1.cancelled()
                 && self.begun_for(&waiting).is_none()
                 && self.may_be_on_disk(&waiting.0.prompt)
             {
@@ -4874,7 +4949,7 @@ impl<B: Backend> Worker<B> {
         }
         if let Some(disk) = &mut self.disk {
             if disk.fetching.as_ref().is_some_and(|f| f.begun) {
-                disk.skip();
+                disk.skip(false);
             }
             self.waiting.extend(disk.fetching.take().map(|f| f.request));
             self.waiting.append(&mut disk.queue);
@@ -4976,6 +5051,7 @@ impl<B: Backend> Worker<B> {
             disk_read_seconds: disk.read_seconds,
             disk_open_seconds: disk.open_seconds,
             disk_fetch_slow: disk.fetch_slow,
+            disk_fetch_left: disk.fetch_left,
             read_again: core.counters.read_again,
             read_again_tokens: core.counters.read_again_tokens,
             cache_hits: core.counters.cache_hits,

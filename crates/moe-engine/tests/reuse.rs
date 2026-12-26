@@ -1653,26 +1653,38 @@ fn the_shorter_of_two_long_prompts_goes_first() {
 #[test]
 fn clients_may_leave_while_a_prompt_waits() {
     let (long, other) = (text(940, 40_000), text(941, 8_000));
+    let (want, want_other) = (cold(&long), cold(&other));
     for case in 0..3 {
-        let s = setup_turns(true, |_| {});
-        let answer = begin(&s, &long, |_| {});
-        assert!(read_up_to(&answer, 2000));
-        let passes = begin(&s, &other, |_| {});
-        assert!(read_up_to(&passes, 1000));
-        assert_eq!(s.engine.stats().read_pauses, 1);
+        let stage = Arc::new(Stage::default());
+        let rounds = stage.rounds();
+        let s = setup_turns_on(true, |_| {}, Some(stage.clone()));
+        let mut p = Played { rounds, stage, s };
+        let answer = begin(&p.s, &long, |_| {});
+        let rows = |p: &Played| p.s.counters.prompt_rows.load(Relaxed) as usize;
+        p.until("it is read", |p| rows(p) >= 2000);
+        let passes = begin(&p.s, &other, |_| {});
+        p.until("it stops", |p| p.stats().read_pauses == 1);
+        // One is being read and the other one waits.
+        let read = rows(&p);
+        assert!(read < 40_000, "{read}");
+        assert_eq!((p.stats().active, p.stats().queued), (1, 1));
         match case {
             0 => {
                 drop(answer);
-                assert_eq!(passes.collect().unwrap().0, cold(&other));
+                assert_eq!(p.rest_of(&passes, "the one that passes"), want_other);
                 // What was read of it helps whoever asks the same again.
-                assert_eq!(s.ask(&long).0, cold(&long));
+                assert_eq!(p.answer(&long, 24), want);
+                assert!(rows(&p) < 48_000, "{}", rows(&p));
             }
             1 => {
                 drop(passes);
-                assert_eq!(answer.collect().unwrap().0, cold(&long));
+                assert_eq!(p.rest_of(&answer, "the long one"), want);
+                assert!(rows(&p) < 48_000, "{}", rows(&p));
             }
             _ => {
-                s.engine.shutdown();
+                p.s.engine.ask_to_stop();
+                drop(p.rounds);
+                p.s.engine.shutdown();
                 for left in [answer, passes] {
                     let end = left.collect();
                     let failed = |f: &Finish| matches!(f, Finish::Error(_) | Finish::Cancelled);
@@ -1681,7 +1693,7 @@ fn clients_may_leave_while_a_prompt_waits() {
                 continue;
             }
         }
-        assert_eq!(s.engine.stats().failed, 0);
+        assert_eq!((p.stats().failed, p.stats().cancelled), (0, 1));
     }
 }
 
@@ -3296,21 +3308,143 @@ fn who_waits_for_the_disk_does_not_wait_for_an_answer_to_be_read_again() {
         chunk: 64,
         ..outliving()
     };
-    let s = setup_disk(u64::MAX, Some(&dir), &limits);
     let first = text(990, 800);
-    let (said, ..) = s.ask(&first);
-    until(&s, "it is written", |e| e.disk_saved == 1);
-    drop(s);
-    let s = setup_disk(u64::MAX, Some(&dir), &limits);
-    let long = begin(&s, &text(991, 600), |r| r.max_tokens = 2000);
+    let mut p = play_disk(u64::MAX, &dir, &limits);
+    let said = p.answer(&first, 24);
+    p.until("it is written", |p| p.stats().disk_saved == 1);
+    drop(p);
+    let mut p = play_disk(u64::MAX, &dir, &limits);
+    let long = begin(&p.s, &text(991, 600), |r| r.max_tokens = 2000);
+    p.until("it is there", |p| p.stats().active == 1);
     // It asks while the other one writes, and that one is read again right after its end.
-    while !matches!(long.recv(), Some(Event::Token { .. })) {}
-    s.counters.slow.store(5, Relaxed);
     let next = turn(&first, &said, 1, 20);
-    let answer = begin(&s, &next, |_| {});
-    let (s, tokens) = answered(s, answer, 20, "the one from disk");
-    let stats = s.engine.stats();
-    assert_eq!(tokens, cold(&next));
+    let answer = begin(&p.s, &next, |_| {});
+    p.round();
+    assert_eq!((p.stats().active, p.stats().queued), (1, 1));
+    assert_eq!(p.rest_of(&long, "the one that writes").len(), 2000);
+    assert_eq!(p.rest_of(&answer, "the one from disk"), cold(&next));
+    let stats = p.stats();
     assert_eq!((stats.disk_fetched, stats.settled_tokens), (1, 0));
-    drop(long);
+}
+
+/// A request waits for its conversation from disk and its client leaves: nothing is fetched for
+/// it, and no idle conversation goes for it. Another request that waits gets what it waits for.
+#[test]
+fn nothing_is_fetched_for_a_client_that_left() {
+    let (one, other) = (text(995, 3000), text(996, 2000));
+    let dir = Shelved::new("nobody");
+    let saves = Limits {
+        rest: 0,
+        ..outliving()
+    };
+    let mut p = play_disk(u64::MAX, &dir, &saves);
+    let said = [&one, &other].map(|t| p.answer(t, 24));
+    p.until("they are written", |p| p.stats().disk_saved == 2);
+    drop(p);
+    let next = turn(&one, &said[0], 1, 20);
+    let behind = turn(&other, &said[1], 2, 20);
+    // Orders the disk still takes: the question, and then the pages. In the little room idle
+    // conversations have to be written and go before the pages are asked for.
+    let mut seed = 10_000;
+    for (case, room, orders, second) in [
+        ("asked", 6250, 0, None),
+        ("found, no room yet", 6250, 1, None),
+        ("on its way", u64::MAX, 1, None),
+        ("another asks the same", u64::MAX, 1, Some(&next)),
+        ("another one behind", u64::MAX, 1, Some(&behind)),
+        (
+            "the long one behind, the disk hangs",
+            u64::MAX,
+            1,
+            Some(&next),
+        ),
+    ] {
+        let limits = Limits {
+            silence: 5000,
+            ..outliving()
+        };
+        let hangs = case.ends_with("hangs");
+        let first = if hangs { &behind } else { &next };
+        let mut p = play_disk(room, &dir, &limits);
+        for _ in 0..5 {
+            // Not those of the case before: they may be on disk.
+            seed += 1;
+            p.answer(&text(seed, 1000), 10);
+        }
+        assert_eq!((p.stats().held, p.stats().room_evictions), (5, 0), "{case}");
+        let rows = p.s.counters.prompt_rows.load(Relaxed);
+        p.stage.let_disk(orders);
+        let leaves = begin(&p.s, first, |_| {});
+        for _ in 0..10 {
+            p.round();
+        }
+        let e = p.stats();
+        assert_eq!(
+            (e.active, e.queued, p.stage.disk_owes()),
+            (0, 1, 1),
+            "{case}"
+        );
+        let answer = second.map(|prompt| begin(&p.s, prompt, |_| {}));
+        p.round();
+        drop(leaves);
+        // One round may end before the worker looks at the disk.
+        p.round();
+        p.round();
+        if !hangs {
+            p.stage.let_disk(u64::MAX);
+        }
+        let from = p.stage.time();
+        if let (Some(prompt), Some(answer)) = (second, &answer) {
+            assert_eq!(p.rest_of(answer, case), cold(prompt), "{case}");
+        }
+        let took = (p.stage.time() - from).as_secs_f64();
+        for _ in 0..100 {
+            p.round();
+        }
+        let e = p.stats();
+        let rows = p.s.counters.prompt_rows.load(Relaxed) - rows;
+        println!("{case}: {rows} rows, {took:.1} s");
+        assert_eq!((e.active, e.queued, e.cancelled, e.failed), (0, 0, 1, 0));
+        assert_eq!((e.room_evictions, e.disk_errors), (0, 0), "{case}");
+        // One conversation came if somebody was there for it, and is not read again.
+        let came = second.is_some() && !hangs;
+        assert_eq!(e.disk_fetched, u64::from(came), "{case}");
+        assert_eq!(rows > 512, hangs, "{case}: {rows}");
+        assert_eq!(e.held, 5 + u64::from(second.is_some()), "{case}");
+        assert_eq!(
+            e.disk_fetch_left,
+            u64::from(second != Some(first)),
+            "{case}"
+        );
+        // Whoever waits behind it on a disk that hangs reads after a while.
+        assert_eq!(e.disk_fetch_slow, u64::from(hangs), "{case}");
+        assert!(
+            if hangs {
+                (4.0..7.0).contains(&took)
+            } else {
+                took < 5.0
+            },
+            "{case}: {took}"
+        );
+        if hangs {
+            // It comes to itself, one answer at a time. Who asks then gets the answer to that.
+            p.stage.let_disk(1);
+            for _ in 0..3 {
+                p.round();
+            }
+            let answer = begin(&p.s, first, |_| {});
+            for _ in 0..3 {
+                p.round();
+            }
+            p.stage.let_disk(1);
+            for _ in 0..3 {
+                p.round();
+            }
+            p.stage.let_disk(u64::MAX);
+            assert_eq!(p.rest_of(&answer, case), cold(first), "{case}");
+            let e = p.stats();
+            assert_eq!((e.disk_fetched, e.disk_errors), (1, 0), "{case}");
+            assert!(e.disk_fetched_tokens >= 1900, "{case}: {e:?}");
+        }
+    }
 }

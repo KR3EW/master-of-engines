@@ -427,19 +427,35 @@ fn answers_give_way_before_the_machine_runs_out() {
 /// Who leaves while the answer waits to be computed once more takes nothing along.
 #[test]
 fn a_client_may_leave_while_its_answer_waits() {
-    let (e, _, _) = engine_for(4200, 2);
+    let stage = Arc::new(Stage::default());
+    let paused = stage.rounds();
+    let chunk = EngineConfig::default().prefill_chunk;
+    let (e, _, _) = engine_made(4200, 0, 65_536, 2, chunk, Arc::default(), Some(stage));
+    // Goes before the engine does, also if something fails here.
+    let mut rounds = paused;
+    let mut until = |what: &str, done: &dyn Fn(&moe_engine::EngineStats) -> bool| {
+        for _ in 0..20_000 {
+            if done(&e.stats()) {
+                return;
+            }
+            rounds.go(Duration::from_millis(1));
+        }
+        panic!("{what}: {:?}", e.stats());
+    };
     let first = start(&e, text(1, 1000), 3000);
     let second = start(&e, text(2, 1000), 3000);
-    let end = Instant::now() + Duration::from_secs(60);
-    while e.stats().room_restarts == 0 && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(e.stats().room_restarts > 0);
+    until("one gives its memory", &|t| t.room_restarts == 1);
+    let t = e.stats();
+    assert_eq!((t.active, t.queued, t.completed), (1, 1, 0), "it waits");
     drop(second);
+    until("the first one ends", &|t| t.completed == 1);
     let (tokens, summary) = first.collect().unwrap();
     assert_eq!((tokens.len(), summary.finish), (3000, Finish::Length));
-    let (n, _) = ask(&e, text(3, 500), 10);
-    assert_eq!(n, 10);
+    let third = start(&e, text(3, 500), 10);
+    until("another one ends", &|t| t.completed == 2);
+    assert_eq!(third.collect().unwrap().0.len(), 10);
+    let t = e.stats();
+    assert_eq!((t.active, t.queued, t.cancelled), (0, 0, 1));
 }
 
 #[test]

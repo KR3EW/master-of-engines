@@ -39,6 +39,9 @@ Not released yet.
   the drawn token could find its count of candidates already cleared, because a barrier was missing. Such a token is then usually
   drawn again from the whole output matrix, which only costs time; that a token outside `top_k` or `top_p` gets through cannot be
   ruled out. In 0.2.2 to 0.2.4. The check of the recorded lists now compares the ranges of writes as well and refuses this.
+- `--disk-dir`: a request that waited was still fetched from disk after its client had left, and idle conversations could go for
+  it. Now nothing is fetched for it, and what was begun stops, unless another request waits for the same conversation. The answers
+  were right. In all versions with `--disk-dir`, from 0.2.1-rc.1 on. `disk_fetch_left` in `/v1/moe/stats` counts them.
 
 ## 0.2.4
 

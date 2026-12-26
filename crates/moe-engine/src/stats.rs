@@ -109,6 +109,9 @@ pub struct EngineStats {
     pub disk_open_seconds: f64,
     /// Requests that stopped waiting because reading their prompt was faster (or the disk hung).
     pub disk_fetch_slow: u64,
+    /// Conversations found on disk that were not fetched, or not to the end, because the client
+    /// that asked had left.
+    pub disk_fetch_left: u64,
     /// Prompts that continued a conversation whose memory had been given away and that was not on
     /// disk, and the tokens of it that were read once more.
     pub read_again: u64,
@@ -370,6 +373,7 @@ impl EngineStats {
                 "disk_read_seconds": self.disk_read_seconds,
                 "disk_open_seconds": self.disk_open_seconds,
                 "disk_fetch_slow": self.disk_fetch_slow,
+                "disk_fetch_left": self.disk_fetch_left,
                 "read_again": self.read_again,
                 "read_again_tokens": self.read_again_tokens,
             },
