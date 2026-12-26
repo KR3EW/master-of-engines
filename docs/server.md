@@ -283,7 +283,9 @@ moe serve --model "$MODEL" --device-profile radeon-8060s \
 - **What to expect:** two conversations of 500,000 tokens stay in memory with `f32`, the others are on disk. Changing to one
   of them takes about 40 seconds from a disk with 0.3 GB/s, reading it again would take about eight minutes.
 - **`--disk-keep restarts`** is for agents: after a restart or a crash every conversation goes on from the last state that was
-  written, which may lack its last turns: only what has rested for two minutes is on disk, or had to go. With `run`, the default, all of them are read again from their text. The price is that the key lies beside the
+  written. When the server is stopped it writes what is missing (`--save-on-stop`, see "When the server stops").
+  After a crash the last turns may be missing, or a new conversation as a whole: they are written after two minutes of rest
+  while the server has nothing else to do, or when they have to go. With `run`, the default, all of them are read again from their text. The price is that the key lies beside the
   files, readable by you only, so keep the directory out of backups that others can read. After an update of the server or
   the graphics driver they are read again in either case.
 - **`--users` is how many write at the same time,** not how many conversations there are. Everybody who writes gets the same
@@ -323,6 +325,7 @@ a wrong token.
 | `--disk-bytes SIZE` | `100G` | Most space used. Files that can no longer be used go first, then what was used longest ago. |
 | `--disk-bytes-per-day SIZE` | `200G` | Most bytes written per day (UTC), to spare an SSD. Above it nothing is written until the next day. |
 | `--disk-min-tokens N` | `8192` | Shorter conversations are read again instead. |
+| `--save-on-stop SECONDS` | `7` | With `--disk-keep restarts`: so long after the signal to stop conversations are still written. `0`: none. |
 
 - **What is written:** the keys, values and recurrent states of the conversation, encrypted with
   AES-256-GCM. File names show nothing of the content; sizes and times can be seen. A file that
@@ -341,6 +344,32 @@ a wrong token.
   says so (`conversation_not_fetched`).
 - **To get rid of all files,** stop the server and empty the directory, `shelf.key` included. The next start
   makes a new key.
+
+#### When the server stops
+
+With `--disk-keep restarts` conversations that are not on disk yet are written after SIGTERM or SIGINT, for `--save-on-stop`
+seconds, also while the last answers are still written. First comes what saves most reading for its bytes and will be
+whole in time, usually the last turns of long conversations that are there already. When all is written the server ends at once.
+The log says what was left (`saved_before_stop`).
+
+**`docker stop` kills a container after 10 seconds.** The default of 7 fits into that. What it is enough for, computed and not
+measured, with a fifth of the time kept in reserve:
+
+| | Single hard disk (0.2 GB/s) | Several (0.65 GB/s) | SSD (one core encrypts, about 1 GB/s) |
+|---|---:|---:|---:|
+| New tokens in 7 s, `f32` | 47,000 | 150,000 | 240,000 |
+| New tokens in 7 s, `fp8` | 180,000 | 600,000 | 900,000 |
+| Time for a new conversation of 500,000 tokens, `f32` | 72 s | 22 s | 15 s |
+
+For more give both more time: `docker stop -t 60` (`stop_grace_period: 60s` in a compose file) and `--save-on-stop 50`.
+
+- **Whatever ends it, the state before stays valid.** If the time is over, the process is killed or the disk hangs, a
+  conversation goes on from its last whole state. A disk that does not answer delays the end by less than two seconds.
+- **`--disk-bytes` and `--disk-bytes-per-day` hold here too.** Above them nothing is written.
+- **Running answers may finish as before,** for `MOE_SHUTDOWN_GRACE_S` (30 s), and new connections are refused from the signal
+  on. An answer that ends within `--save-on-stop` is saved with its conversation, a later one is not. If the container is killed
+  after 10 seconds, answers that still run are cut off then.
+- A second signal ends answers and writing at once.
 
 #### When it pays, what it writes, and which disk
 

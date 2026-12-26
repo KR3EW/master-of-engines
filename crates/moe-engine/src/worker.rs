@@ -50,6 +50,8 @@ pub(crate) trait Sink: Send {
 pub(crate) enum Command {
     /// A request, its event sink and when it was submitted.
     Generate(Box<Request>, Box<dyn Sink>, Instant),
+    /// The end is near: until then conversations are written that are not on disk.
+    SaveUntil(Instant),
     Shutdown,
 }
 
@@ -1232,6 +1234,8 @@ struct Worker<B: Backend> {
     chunk_ended: Option<Instant>,
     /// A request came that was not looked for on disk yet.
     arrived: bool,
+    /// The engine stops soon; conversations are written until then ([`Worker::save_before`]).
+    save_until: Option<Instant>,
     /// Passes since the last one for all, and when that was ([`Worker::set_aside`]).
     ahead: u32,
     shared_pass: Instant,
@@ -1783,6 +1787,9 @@ impl<B: Backend> Worker<B> {
             refused: HashMap::new(),
             gone: HashMap::new(),
             urgent: None,
+            page_bytes: 0,
+            state_bytes: 0,
+            pace: (200e6, 1.0),
         });
         let lot = Lot {
             max_bytes: config.max_parked_bytes,
@@ -1881,6 +1888,7 @@ impl<B: Backend> Worker<B> {
             begun: Vec::new(),
             chunk_ended: None,
             arrived: false,
+            save_until: None,
             ahead: 0,
             shared_pass: Instant::now(),
             blocked: None,
@@ -2723,6 +2731,88 @@ impl<B: Backend> Worker<B> {
         self.disk.as_ref().is_some_and(Disk::busy) || self.next_to_save().is_some()
     }
 
+    /// The engine will stop: from now on conversations are written that are not on disk, also
+    /// while the last answers are, and none any more from `until` on.
+    fn save_before(&mut self, until: Instant) {
+        let lasts = |d: &crate::DiskOptions| d.shelf.keep == crate::shelf::Keep::Restarts;
+        if self.disk.is_none() || !self.config.disk.as_ref().is_some_and(lasts) {
+            return;
+        }
+        self.save_until = Some(until);
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let Some(on_disk) = core.on_disk.as_mut().filter(|d| d.page_bytes == 0) else {
+            return;
+        };
+        // How much there is to write is not known before something was written.
+        let page = core.backend.page_size().unwrap_or(1).max(1);
+        let bytes = |words: Option<Vec<u32>>| words.map_or(0, |w| std::mem::size_of_val(&w[..]));
+        for (id, rec) in core.convs.iter().filter(|(_, rec)| !rec.busy) {
+            if let Some((len, checkpoint)) = rec.checkpoints.last()
+                && *len >= page
+                && let Ok(words) = core.backend.read_page(*id, 0)
+                && let Ok(state) = core.backend.read_state(*id, checkpoint)
+            {
+                on_disk.page_bytes = bytes(words) as u64;
+                on_disk.state_bytes = bytes(state) as u64;
+                break;
+            }
+        }
+    }
+
+    /// The conversation to write next before the engine stops ([`OnDisk::best_before`]).
+    fn worth_saving(&self, core: &Core<B>, until: Instant) -> Option<(u64, usize)> {
+        let left = until.checked_duration_since(Instant::now())?.as_secs_f64();
+        let on_disk = core.on_disk.as_ref()?;
+        let page = core.backend.page_size().unwrap_or(1).max(1);
+        let open = core
+            .convs
+            .iter()
+            .filter(|(_, rec)| !rec.busy && !crate::pictures::any(&rec.tokens))
+            .map(|(id, rec)| (*id, rec.checkpoints.last().map_or(0, |c| c.0)));
+        on_disk.best_before(open, page, left)
+    }
+
+    /// All answers have ended: writes on until the time is up or nothing more fits.
+    fn save_the_rest(&mut self, rx: &Receiver<Command>) {
+        let Some(mut until) = self.save_until else {
+            return;
+        };
+        self.settle_for(None);
+        let begun = Instant::now();
+        while Instant::now() < until && self.disk_active() {
+            self.tend_disk();
+            match rx.recv_timeout(Duration::from_micros(500)) {
+                // A second signal: now.
+                Ok(Command::SaveUntil(sooner)) => {
+                    until = sooner;
+                    self.save_until = Some(until);
+                }
+                Ok(Command::Shutdown) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Command::Generate(..)) => {
+                    self.queued.fetch_sub(1, Ordering::Relaxed);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            }
+        }
+        let core = self.core.borrow();
+        if let (Some(on_disk), Some(disk)) = (&core.on_disk, &self.disk) {
+            let ends = |rec: &ConvRec<B::Checkpoint>| rec.checkpoints.last().map_or(0, |c| c.0);
+            let open = (core.convs.iter()).filter(|(id, rec)| on_disk.wants(**id, ends(rec)));
+            let left: Vec<usize> = open
+                .map(|(id, rec)| {
+                    ends(rec) - on_disk.saved.get(id).map_or(0, |l| *l.min(&ends(rec)))
+                })
+                .collect();
+            note(&serde_json::json!({"event": "saved_before_stop",
+                "conversations_saved": disk.counters.saved, "not_saved": left.len(),
+                "tokens_to_read_again": left.iter().sum::<usize>(),
+                "seconds": begun.elapsed().as_secs_f64()}));
+        }
+    }
+
     /// The finished conversation to write next: the one whose memory is needed; else, when memory
     /// is about to run short, the one that would go next, so that nobody waits for it; else, while
     /// nothing is asked of the engine, the one used longest ago that has rested for a while
@@ -2737,6 +2827,9 @@ impl<B: Backend> Worker<B> {
         }
         if self.settling.is_some() {
             return None;
+        }
+        if let Some(until) = self.save_until {
+            return self.worth_saving(&core, until);
         }
         let longest = core.convs.values().map(|rec| rec.tokens.len()).max()?;
         if core.backend.tokens_left() <= longest as u64
@@ -3007,12 +3100,18 @@ impl<B: Backend> Worker<B> {
                 match missing.pop_front() {
                     Some(index) => {
                         let bytes = std::mem::size_of_val(&words[..]) as u64;
+                        if let Some(on_disk) = &mut core.on_disk {
+                            on_disk.page_bytes = bytes;
+                        }
                         disk.send(Order::Page { index, words });
                         if let Some(saving) = &mut disk.saving {
                             saving.under_way.push_back(bytes);
                         }
                     }
                     None => {
+                        if let Some(on_disk) = &mut core.on_disk {
+                            on_disk.state_bytes = std::mem::size_of_val(&words[..]) as u64;
+                        }
                         disk.send(Order::State { words });
                         if let Some(saving) = &mut disk.saving {
                             saving.state_sent = true;
@@ -3031,8 +3130,11 @@ impl<B: Backend> Worker<B> {
     }
 
     fn disk_answer(&mut self, disk: &mut Disk<Waiting>, answer: Answer) {
-        if let Answer::Wrote { written, .. } | Answer::Kept { written, .. } = &answer {
-            disk.counters.bytes_written += written;
+        if let Answer::Wrote { work, .. } | Answer::Kept { work, .. } = &answer {
+            disk.counters.bytes_written += work.written;
+            if let Some(on_disk) = &mut self.core.borrow_mut().on_disk {
+                on_disk.wrote(work);
+            }
         }
         if let Answer::Gone(convs) = &answer {
             if let Some(on_disk) = &mut self.core.borrow_mut().on_disk {
@@ -3089,10 +3191,10 @@ impl<B: Backend> Worker<B> {
                     }
                 }
             }
-            Answer::Wrote { good, written } => {
+            Answer::Wrote { good, work } => {
                 if let Some(s) = &mut disk.saving {
                     s.under_way.pop_front();
-                    s.bytes += written;
+                    s.bytes += work.written;
                     if good {
                         s.pages += 1;
                         disk.counters.pages_written += 1;
@@ -3103,12 +3205,12 @@ impl<B: Backend> Worker<B> {
                     }
                 }
             }
-            Answer::Kept { good, written } => {
+            Answer::Kept { good, work } => {
                 if let Some(s) = disk.saving.take() {
                     if good {
                         note(
                             &serde_json::json!({"event": "conversation_saved", "tokens": s.len,
-                            "new_pages": s.pages, "bytes": s.bytes + written,
+                            "new_pages": s.pages, "bytes": s.bytes + work.written,
                             "seconds": s.begun.elapsed().as_secs_f64()}),
                         );
                     }
@@ -3773,6 +3875,7 @@ impl<B: Backend> Worker<B> {
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Command::Generate(request, sink, at)) => self.enqueue(*request, sink, at),
                 Err(RecvTimeoutError::Timeout) => break,
+                Ok(Command::SaveUntil(until)) => self.save_before(until),
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => return false,
             }
         }
@@ -4635,9 +4738,13 @@ impl<B: Backend> Worker<B> {
         // Shutdown interrupts the stream, but is not a backend fault. Cleanup
         // still checks every prefill abort and close operation.
         for index in (0..self.jobs.len()).rev() {
-            self.finish_job(index, Finish::Error(message.to_owned()), false);
+            let keep = self.save_until.is_some();
+            self.finish_job(index, Finish::Error(message.to_owned()), keep);
         }
         if let Some(disk) = &mut self.disk {
+            if disk.fetching.as_ref().is_some_and(|f| f.begun) {
+                disk.skip();
+            }
             self.waiting.extend(disk.fetching.take().map(|f| f.request));
             self.waiting.append(&mut disk.queue);
         }
@@ -4847,6 +4954,12 @@ pub(crate) fn run<B: Backend>(
     worker.publish();
     'serve: loop {
         if worker.idle() {
+            let stopping = worker.save_until.is_some();
+            if stopping {
+                // Reading the last answer once more is work for the next turn, which is not here.
+                worker.settle_for(None);
+                worker.to_settle = None;
+            }
             if let Err(message) = worker.rest(true) {
                 worker.proof_failed(&message);
                 break;
@@ -4870,7 +4983,7 @@ pub(crate) fn run<B: Backend>(
                 }
                 if !worker.settle_step() {
                     // A request whose conversation comes from the disk is not idleness.
-                    if worker.proven_limit().is_some() && !worker.disk_active() {
+                    if !stopping && worker.proven_limit().is_some() && !worker.disk_active() {
                         match rx.recv_timeout(quiet) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
@@ -4883,7 +4996,7 @@ pub(crate) fn run<B: Backend>(
                         }
                         continue;
                     }
-                    if worker.core.borrow().backend.has_spare_work() {
+                    if !stopping && worker.core.borrow().backend.has_spare_work() {
                         match rx.recv_timeout(spare_after) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
@@ -4944,6 +5057,10 @@ pub(crate) fn run<B: Backend>(
                         break;
                     }
                 }
+                Some(Command::SaveUntil(until)) => {
+                    worker.save_before(until);
+                    continue 'serve;
+                }
                 Some(Command::Shutdown) | None => {
                     worker.settle_for(None);
                     break;
@@ -4965,6 +5082,7 @@ pub(crate) fn run<B: Backend>(
                 Ok(Command::Generate(request, sink, at)) => {
                     worker.enqueue(*request, sink, at);
                 }
+                Ok(Command::SaveUntil(until)) => worker.save_before(until),
                 Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break 'serve,
                 Err(TryRecvError::Empty) => break,
             }
@@ -4987,6 +5105,8 @@ pub(crate) fn run<B: Backend>(
         worker.tell_waiting();
         worker.publish();
     }
+    worker.drop_cancelled();
     worker.abort_all("the engine was shut down");
+    worker.save_the_rest(&rx);
     worker.publish();
 }

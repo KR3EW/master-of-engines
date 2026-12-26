@@ -2237,3 +2237,250 @@ fn a_conversation_is_written_after_a_rest_or_when_it_has_to_go() {
     assert_eq!(got, cold(&next));
     assert!(cached >= 2900, "{cached}");
 }
+
+/// A disk that takes `each` milliseconds for every file.
+#[cfg(unix)]
+struct SlowDisk(
+    std::path::PathBuf,
+    Arc<AtomicU64>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
+#[cfg(unix)]
+impl SlowDisk {
+    fn new(dir: &std::path::Path, each: u64) -> Self {
+        let file = dir.join("written-today");
+        let Pipes(files) = &mut Pipes::instead_of(vec![file.clone()]);
+        files.clear();
+        let goes = Arc::new(AtomicU64::new(1));
+        let (pipe, on) = (file.clone(), goes.clone());
+        let reader = std::thread::spawn(move || {
+            while on.load(Relaxed) > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(each));
+                let mut both = std::fs::OpenOptions::new();
+                drop(both.read(true).write(true).open(&pipe));
+            }
+        });
+        SlowDisk(file, goes, Some(reader))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SlowDisk {
+    fn drop(&mut self) {
+        self.1.store(0, Relaxed);
+        let _ = self.2.take().map(std::thread::JoinHandle::join);
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Conversations outlive a restart and rest for an hour before they are written.
+fn outliving() -> Limits {
+    Limits {
+        keep: moe_engine::shelf::Keep::Restarts,
+        rest: 3_600_000,
+        ..Limits::default()
+    }
+}
+
+/// Stops the engine with so many milliseconds to save, and returns how long that took.
+fn stop_within(s: &Setup, save: u64) -> u128 {
+    let begun = std::time::Instant::now();
+    s.engine
+        .save_until(begun + std::time::Duration::from_millis(save));
+    s.engine.shutdown();
+    begun.elapsed().as_millis()
+}
+
+/// Asks after a restart; the tokens are those of a cold read. Returns what was there.
+fn after_restart(dir: &Shelved, prompt: &[u32]) -> usize {
+    let s = setup_disk(u64::MAX, Some(dir), &outliving());
+    let (got, cached, _) = s.ask(prompt);
+    assert_eq!(got, cold(prompt));
+    println!("{cached} of {} were there", prompt.len());
+    cached
+}
+
+/// There is time enough: all that was not on disk yet is there after the restart.
+#[test]
+fn what_was_not_written_yet_is_before_the_end() {
+    let dir = Shelved::new("stop-all");
+    let s = setup_disk(u64::MAX, Some(&dir), &outliving());
+    let chats: Vec<Vec<u32>> = (0..3).map(|c| text(800 + c, 3000)).collect();
+    let next: Vec<Vec<u32>> = (chats.iter().enumerate())
+        .map(|(c, chat)| turn(chat, &s.ask(chat).0, c as u64, 20))
+        .collect();
+    assert_eq!(s.engine.stats().disk_saved, 0, "they rest");
+    let took = stop_within(&s, 8000);
+    assert!(took < 5000, "it ends when all is written: {took} ms");
+    assert_eq!(s.engine.stats().disk_saved, 3);
+    for prompt in &next {
+        assert!(after_restart(&dir, prompt) >= 2900);
+    }
+    // Files that end with the process are not worth it.
+    let dir = Shelved::new("stop-run");
+    let limits = Limits {
+        keep: moe_engine::shelf::Keep::Run,
+        ..outliving()
+    };
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    s.ask(&chats[0]);
+    stop_within(&s, 8000);
+    assert_eq!(s.engine.stats().disk_saved, 0);
+}
+
+/// One turn is on disk and a longer one is not: whatever ends the writing of it, the first one
+/// is still there, and never a half one.
+#[cfg(unix)]
+#[test]
+fn a_save_that_is_cut_off_leaves_the_state_before_it() {
+    for (case, each, save) in [
+        ("no time", 0, 0),
+        ("too slow", 60, 500),
+        ("hangs", 100_000, 500),
+        ("second signal", 60, 60_000),
+    ] {
+        let dir = Shelved::new(&format!("cut-{}", case.replace(' ', "-")));
+        let limits = Limits {
+            rest: 0,
+            ..outliving()
+        };
+        let s = setup_disk(u64::MAX, Some(&dir), &limits);
+        let first = text(810, 3000);
+        let (answer, ..) = s.ask(&first);
+        until(&s, "the first turn is written", |e| e.disk_saved == 1);
+        let pipes = (each > 1000).then(|| Pipes::instead_of(vec![dir.0.join("written-today")]));
+        let slow = (1..1000)
+            .contains(&each)
+            .then(|| SlowDisk::new(&dir.0, each));
+        // Too long for the time that is left, and nothing of it is written before.
+        let mut second = turn(&first, &answer, 1, 5000);
+        s.counters.slow.store(1, Relaxed);
+        let ended = std::thread::scope(|scope| {
+            let asks = scope.spawn(|| {
+                let (answer, ..) = s.ask(&second);
+                let begun = std::time::Instant::now();
+                if case == "second signal" {
+                    let s = &s;
+                    scope.spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        s.engine.save_until(std::time::Instant::now());
+                    });
+                }
+                let took = stop_within(&s, save);
+                (answer, took, begun.elapsed().as_millis())
+            });
+            asks.join().unwrap()
+        });
+        let (answer, took, _) = ended;
+        println!("{case}: {took} ms, {} saved", s.engine.stats().disk_saved);
+        assert!(took < 3500, "{case}: it ends in time, {took} ms");
+        assert_eq!(s.engine.stats().disk_saved, 1, "{case}");
+        drop(s);
+        drop(slow);
+        drop(pipes);
+        second = turn(&second, &answer, 2, 20);
+        let there = after_restart(&dir, &second);
+        assert!((2900..3300).contains(&there), "{case}: {there}");
+    }
+}
+
+/// The process is killed while it writes before the end, at ever later moments.
+#[cfg(unix)]
+#[test]
+fn a_kill_while_saving_leaves_what_was_whole() {
+    let (first, name) = (text(820, 3000), "a_kill_while_saving_leaves_what_was_whole");
+    let answer = cold(&first);
+    let second = turn(&first, &answer, 1, 2000);
+    if let Some(dir) = std::env::var_os("MOE_TEST_KILLED") {
+        let dir = std::mem::ManuallyDrop::new(Shelved(dir.into()));
+        let s = setup_disk(
+            u64::MAX,
+            Some(&dir),
+            &Limits {
+                rest: 0,
+                ..outliving()
+            },
+        );
+        s.ask(&first);
+        until(&s, "the first turn is written", |e| e.disk_saved == 1);
+        let _slow = SlowDisk::new(&dir.0, 25);
+        s.ask(&second);
+        std::fs::write(dir.0.with_extension("begins"), "").unwrap();
+        stop_within(&s, 30_000);
+        std::fs::write(dir.0.with_extension("ended"), "").unwrap();
+        return;
+    }
+    let mut whole = 0;
+    for n in 0..8u64 {
+        let dir = Shelved::new(&format!("killed-{n}"));
+        let (begins, ended) = (
+            dir.0.with_extension("begins"),
+            dir.0.with_extension("ended"),
+        );
+        let _ = (std::fs::remove_file(&begins), std::fs::remove_file(&ended));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env("MOE_TEST_KILLED", &dir.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let begun = std::time::Instant::now();
+        while !begins.exists() {
+            assert!(begun.elapsed().as_secs() < 60, "the child does not begin");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(n * 60));
+        while n == 7 && !ended.exists() {
+            assert!(begun.elapsed().as_secs() < 60, "the child does not end");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The last one has ended by itself, perhaps.
+        let _ = child.kill();
+        child.wait().unwrap();
+        let _ = std::fs::remove_file(dir.0.join("written-today"));
+        let there = after_restart(&dir, &turn(&second, &cold(&second), 2, 20));
+        let all = there >= 4900;
+        assert!(all || (2900..3300).contains(&there), "kill {n}: {there}");
+        assert!(
+            all || !ended.exists(),
+            "it was whole when the process ended"
+        );
+        whole += u32::from(all);
+        let _ = (std::fs::remove_file(&begins), std::fs::remove_file(&ended));
+    }
+    println!("{whole} of 8 were whole");
+    assert!(
+        (1..8).contains(&whole),
+        "the first ones are cut off, the last one is not"
+    );
+}
+
+/// Answers go on after the signal as before; conversations beside them are written meanwhile, and
+/// that of an answer that is cut off as far as it can be gone on with.
+#[test]
+fn conversations_are_written_beside_the_last_answers() {
+    let dir = Shelved::new("stop-beside");
+    let limits = Limits {
+        users: 2,
+        ..outliving()
+    };
+    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    let (idle, busy) = (text(830, 3000), text(831, 3000));
+    let (answer, ..) = s.ask(&idle);
+    let long = begin(&s, &busy, |r| r.max_tokens = 40_000);
+    while !matches!(long.recv(), Some(Event::Token { .. })) {}
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    s.engine.save_until(end);
+    until(&s, "the idle one is written", |e| e.disk_saved == 1);
+    let stats = s.engine.stats();
+    assert_eq!((stats.active, stats.failed), (1, 0), "the answer goes on");
+    s.engine.shutdown();
+    let (_, summary) = long.collect().unwrap();
+    assert!(matches!(summary.finish, Finish::Error(_)));
+    assert!(after_restart(&dir, &turn(&idle, &answer, 1, 20)) >= 2900);
+    let mut again = busy;
+    again.extend(text(832, 20));
+    assert!(after_restart(&dir, &again) >= 2900);
+}

@@ -180,6 +180,8 @@ impl Head {
 pub struct Traffic {
     /// Bytes written, whatever became of them.
     pub written: u64,
+    /// Seconds spent on that.
+    pub write_s: f64,
     /// Bytes read.
     pub read: u64,
     /// Seconds spent reading files.
@@ -839,6 +841,7 @@ impl Shelf {
             .map_err(|_| ShelfError::Limit)?;
         let path = self.path(kind, name);
         let temporary = path.with_extension("tmp");
+        let begun = std::time::Instant::now();
         let written = (|| {
             let mut f = match private_file(&temporary) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -863,6 +866,7 @@ impl Shelf {
             self.config.dir.join(DAY_FILE),
             format!("{} {}\n", self.day.0, self.day.1),
         );
+        self.traffic.write_s += begun.elapsed().as_secs_f64();
         if let Err(e) = written {
             let _ = fs::remove_file(&temporary);
             return Err(e.into());

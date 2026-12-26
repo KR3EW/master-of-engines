@@ -13,7 +13,7 @@
 //!   behind everybody's back until it answers; till then nothing else is asked of it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -134,9 +134,9 @@ pub(crate) enum Answer {
     /// The pages to write, in order; `there`: nothing is missing, the state neither.
     Plan { missing: Vec<usize>, there: bool },
     /// A page was written; `good` false: the plan is over.
-    Wrote { good: bool, written: u64 },
+    Wrote { good: bool, work: Traffic },
     /// The state was written, or not.
-    Kept { good: bool, written: u64 },
+    Kept { good: bool, work: Traffic },
     /// Tokens of the longest beginning (0: none).
     Found(usize),
     /// A page, in order.
@@ -270,6 +270,11 @@ pub(crate) struct OnDisk {
     pub(crate) gone: HashMap<u64, usize>,
     /// The conversation whose memory is waited for.
     pub(crate) urgent: Option<u64>,
+    /// Bytes of a page and of a state (0: none was read yet).
+    pub(crate) page_bytes: u64,
+    pub(crate) state_bytes: u64,
+    /// Bytes written lately and the seconds they took. A single hard disk, until it is known.
+    pub(crate) pace: (f64, f64),
 }
 
 impl OnDisk {
@@ -278,6 +283,43 @@ impl OnDisk {
         len >= self.min_tokens
             && self.saved.get(&conv) != Some(&len)
             && self.refused.get(&conv) != Some(&len)
+    }
+
+    /// The files of `pages` pages and a state, and the seconds to write them, on the safe side.
+    pub(crate) fn effort(&self, pages: usize) -> (f64, f64) {
+        let bytes = (pages as u64 * self.page_bytes + self.state_bytes) as f64;
+        (bytes, 1.25 * bytes * self.pace.1 / self.pace.0)
+    }
+
+    /// Of the conversations `open` (with their length) the one to write next if `left` seconds
+    /// remain: one that will be whole by then, and of those the one that saves most reading for
+    /// its bytes. Usually these are the last turns of one that is there already, in long
+    /// conversations before short ones.
+    pub(crate) fn best_before(
+        &self,
+        open: impl Iterator<Item = (u64, usize)>,
+        page: usize,
+        left: f64,
+    ) -> Option<(u64, usize)> {
+        /// A token after so many others takes twice as long to read as the first.
+        const TWICE_AS_SLOW: f64 = 450_000.0;
+        let mut best: Option<(f64, u64, usize)> = None;
+        for (id, end) in open.filter(|(id, end)| self.wants(*id, *end)) {
+            let there = self.saved.get(&id).map_or(0, |len| *len.min(&end));
+            let (bytes, seconds) = self.effort(end / page - there / page);
+            let depth = 1.0 + (there + end) as f64 / 2.0 / TWICE_AS_SLOW;
+            let worth = (end - there) as f64 * depth / bytes.max(1.0);
+            if seconds <= left && best.is_none_or(|b| (worth, b.1) > (b.0, id)) {
+                best = Some((worth, id, end));
+            }
+        }
+        best.map(|(_, id, end)| (id, end))
+    }
+
+    /// Notes what a record took. Old ones count less and less: a cache in between may be full.
+    pub(crate) fn wrote(&mut self, work: &Traffic) {
+        self.pace.0 = 0.9 * self.pace.0 + work.written as f64;
+        self.pace.1 = 0.9 * self.pace.1 + work.write_s;
     }
 
     /// Whether to write it although nobody needs its memory yet.
@@ -387,15 +429,24 @@ impl<R> Disk<R> {
 }
 
 impl<R> Drop for Disk<R> {
+    /// What is whole stays, what is not is given up. A disk that does not answer is not waited
+    /// for: its thread ends with the process.
     fn drop(&mut self) {
+        /// For the files under way, [`BEHIND`] at most.
+        const LAST_FILES: Duration = Duration::from_millis(1500);
+        let patience = LAST_FILES.saturating_sub(self.silent_for());
+        let until = Instant::now() + patience.max(Duration::from_millis(100));
+        self.leave();
         self.orders = None;
         self.gate.stop(true);
-        if self.hangs(Duration::from_secs(1)) {
-            // It ends with the process.
-            return;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.answers.recv_timeout(left) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => return,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
-        // The thread may be waiting to hand something over.
-        while self.answers.recv().is_ok() {}
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -424,6 +475,14 @@ impl Reports {
             self.0.insert(key, Instant::now());
         }
         note(&json!({"event": event, "level": "warn", "reason": reason}));
+    }
+}
+
+fn wrote(before: Traffic, now: Traffic) -> Traffic {
+    Traffic {
+        written: now.written - before.written,
+        write_s: now.write_s - before.write_s,
+        ..Traffic::default()
     }
 }
 
@@ -464,7 +523,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                 Answer::Plan { missing, there }
             }
             Order::Page { index, words } => {
-                let before = shelf.traffic().written;
+                let before = shelf.traffic();
                 let result = match &writing {
                     Some((point, _)) => shelf.put_page(&point.pages[index], &words).map(|_| ()),
                     // The plan failed before; this page was under way.
@@ -479,11 +538,11 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                 }
                 Answer::Wrote {
                     good: result.is_ok(),
-                    written: shelf.traffic().written - before,
+                    work: wrote(before, shelf.traffic()),
                 }
             }
             Order::State { words } => {
-                let before = shelf.traffic().written;
+                let before = shelf.traffic();
                 let result = match writing.take() {
                     Some((point, tokens)) => {
                         let result = shelf.put_point(&point, &words);
@@ -501,7 +560,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                 }
                 Answer::Kept {
                     good: result.is_ok(),
-                    written: shelf.traffic().written - before,
+                    work: wrote(before, shelf.traffic()),
                 }
             }
             Order::Leave => {
@@ -563,6 +622,7 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
                         let now = shelf.traffic();
                         let work = Traffic {
                             written: 0,
+                            write_s: 0.0,
                             read: now.read - before.read,
                             read_s: now.read_s - before.read_s,
                             open_s: now.open_s - before.open_s,
@@ -623,6 +683,56 @@ mod tests {
         assert!(!patience.ends(0, 0, s(20), s(20)));
         assert!(patience.ends(0, 0, s(31), s(31)));
         assert!(patience.ends(499_000, 500_000, s(40), s(31)));
+    }
+
+    /// Sizes of `f32`: 5.9 MB for a page of 256 tokens, 32 MB for a state.
+    #[test]
+    fn before_the_end_comes_what_saves_most_and_will_be_whole() {
+        let mut on_disk = OnDisk {
+            min_tokens: 8192,
+            saved: HashMap::from([(1, 490_000), (2, 60_000)]),
+            refused: HashMap::new(),
+            gone: HashMap::new(),
+            urgent: None,
+            page_bytes: 5_900_000,
+            state_bytes: 32_000_000,
+            pace: (200e6, 1.0),
+        };
+        let mut open = vec![
+            (1, 500_000),
+            (2, 62_000),
+            (3, 100_000),
+            (4, 500_000),
+            (5, 4000),
+        ];
+        let mut order = |on_disk: &OnDisk, mut left: f64| {
+            let mut out = Vec::new();
+            let mut rest = open.clone();
+            while let Some((id, end)) = on_disk.best_before(rest.iter().copied(), 256, left) {
+                let there = on_disk.saved.get(&id).copied().unwrap_or(0);
+                left -= on_disk.effort(end / 256 - there / 256).1 / 1.25;
+                rest.retain(|(other, _)| *other != id);
+                out.push(id);
+            }
+            open.sort_unstable();
+            out
+        };
+        // A single hard disk: only what was added to the two that are there.
+        assert_eq!(order(&on_disk, 7.0), [1, 2]);
+        // Several: a new one of 100,000 tokens as well, one of 500,000 never.
+        on_disk.pace = (650e6, 1.0);
+        assert_eq!(order(&on_disk, 7.0), [1, 3, 2]);
+        assert_eq!(order(&on_disk, 0.05), [0u64; 0]);
+        // The pace follows what is seen.
+        for _ in 0..40 {
+            on_disk.wrote(&Traffic {
+                written: 5_900_000,
+                write_s: 0.059,
+                ..Traffic::default()
+            });
+        }
+        let pace = on_disk.pace.0 / on_disk.pace.1;
+        assert!((95e6..125e6).contains(&pace), "{pace}");
     }
 
     #[test]

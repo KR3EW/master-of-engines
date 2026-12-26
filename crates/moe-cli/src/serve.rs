@@ -41,6 +41,11 @@ struct DiskArgs {
     /// Conversations with fewer tokens are read again instead.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1024..), default_value_t = 8192, requires = "disk_dir")]
     disk_min_tokens: u32,
+    /// With --disk-keep restarts: seconds after the signal to stop in which conversations that are
+    /// not on disk yet are still written, those first that save most reading. Give the server
+    /// longer than that before it is killed (`docker stop` waits 10 s). 0: none.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(..=3600), default_value_t = 7, requires = "disk_dir")]
+    save_on_stop: u32,
 }
 
 impl DiskArgs {
@@ -885,8 +890,10 @@ pub fn run(args: &Args) -> Result<String, String> {
             .await
             .map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
         let stopping = engine.clone();
+        let save = std::time::Duration::from_secs(args.disk.save_on_stop.into());
         let shutdown = async move {
             let first = signal().await;
+            stopping.save_until(std::time::Instant::now() + save);
             log(&json!({"event": "signal", "signal": first.name(),
                 "message": "no new requests; running answers may finish",
                 "grace_s": grace.as_secs_f64()}));
@@ -896,6 +903,7 @@ pub fn run(args: &Args) -> Result<String, String> {
                 let second = signal().await;
                 log(&json!({"event": "signal", "signal": second.name(),
                     "message": "stopping now"}));
+                stopping.save_until(std::time::Instant::now());
                 let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
             });
         };

@@ -17,11 +17,12 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
   quarter of `--keep-free` is left. Memory also goes back while a long prompt is read.
 - **With `--disk-dir` a conversation is written after two minutes of rest** and no longer after every turn, which saves many
   states nobody needs. The one that would go next is written at once, also while others are served, so that nobody waits for it.
-  After a crash the last turns of a conversation may have to be read again.
+- **With `--disk-keep restarts` the server writes what is not on disk yet when it is stopped,** for 7 seconds after the signal,
+  first what saves most reading. `--save-on-stop SECONDS` sets the time, `0` switches it off. `docker stop` waits for 10 seconds.
 - **A directory of `--disk-dir` fills more slowly.** Earlier states of a conversation go when a longer one replaces them; until
   now every turn left about 32 MB. With `--disk-keep restarts` the start reads a small file per conversation instead of its
   whole state. Conversations in `fp8` and `f16` come back with as many bytes on their way as those in `f32`.
-- **A disk that hangs, or is slower than reading the prompt again, is not waited for,** also with several users.
+- **A disk that is slower than reading the prompt again is not waited for.**
 - **The start log says what the limits of `--disk-dir` are enough for,** and what to set if that is tight (event `disk_room`).
   With `--grow-context` and without a disk it warns if few long conversations stay in memory. The defaults stay.
 - **`/v1/moe/stats` says whether memory and disk are enough:** `cache.read_again_tokens` counts what was read again because its
@@ -39,8 +40,8 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
   (`written_language`, format 0.3 of the report). It counts common words of English and German. `--keep-texts` also writes the
   generated texts to a file of its own, for the tasks of the suite only. The format of the leaderboard is unchanged.
 
-The tokens are the same with every switch of the server. `docs/server.md` has an example for agents with long conversations, and says
-what to look at in the log and in `/v1/moe/stats`.
+The tokens are the same with every switch of the server. `docs/server.md` has an example for agents with long conversations,
+and says what to look at in the log and in `/v1/moe/stats`.
 
 ### When you update
 
@@ -50,8 +51,14 @@ what to look at in the log and in `/v1/moe/stats`.
 - Conversations that 0.2.3 saved with `--disk-keep restarts` are read again from their text, once each. If you go back,
   0.2.3 does not use those of 0.2.4 and removes most of their files.
 
+- After a crash, or if the container is killed before the server has written everything, the last turns of a conversation have to
+  be read again, and a new one from the start: it is written after two minutes of rest while the server has nothing else to do,
+  or when it has to go. For very long conversations give the end more time: `docker stop -t 60` and `--save-on-stop 50`.
+
 ### Fixed
 
+- `--disk-dir`: if the disk stopped answering, a request that needed it waited for ever, and so did stopping the server. Now the
+  prompt is read again after 30 seconds of silence, and the server ends in time. Also in 0.2.2 and 0.2.3.
 - `--grow-context`: a prompt longer than any before could end with "out of conversation memory" although finished
   conversations could have made room. Also in 0.2.2 and 0.2.3, with one user too.
 - Without `--grow-context` a very long prompt could take finished conversations their last point to go on from, and their next

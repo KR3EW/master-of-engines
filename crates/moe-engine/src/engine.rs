@@ -335,6 +335,14 @@ impl Engine {
         Ok(())
     }
 
+    /// The engine will be shut down soon. From now on conversations that are not on disk are
+    /// written, also while the last answers are, and after [`Engine::shutdown`] until `until`:
+    /// first those that save most reading and will be whole in time. Only with
+    /// [`crate::shelf::Keep::Restarts`]. A second call moves the end.
+    pub fn save_until(&self, until: std::time::Instant) {
+        let _ = self.tx.send(Command::SaveUntil(until));
+    }
+
     /// Stops the worker: running generations end with an error, the thread is joined.
     pub fn shutdown(&self) {
         let _ = self.tx.send(Command::Shutdown);
