@@ -77,6 +77,45 @@ checks both.
 Pull requests from outside run in CI with a read-only token and without secrets, and a maintainer has to approve the
 run first.
 
+## Waiting in the engine
+
+One thread serves everybody ([crates/moe-engine](crates/moe-engine/src/worker.rs)). If it waits for something that never
+comes, or lets a request wait for it, nobody gets an answer and nothing is in the log. So:
+
+**Whatever waits has somebody who surely ends the wait. If that cannot be sure, it has a time limit, and running into it is
+logged.**
+
+| Waiting | Ended by | If that never comes |
+|---|---|---|
+| request for a free place | the end of another request | every answer has a `max_tokens` |
+| request for memory | the end of a request, or a conversation that was written to disk | looked at in every round: is the one it waits for still there? |
+| request for its conversation on disk | the answer of the disk thread; every question gets one | 30 seconds of silence, then the prompt is read, with a line in the log |
+| the same, for memory to put it in | the end of a request; the background gives way at once | as for the first line |
+| idle conversation to be written | the answer of the disk thread | time limit, then it goes without, with a line in the log |
+| paused answer | memory that comes free | the one that came last gives its memory up and is computed again; one that is alone ends with `length` |
+| request in the background | nobody else is there | it waits as long as others come, and gets a pass now and then |
+| long prompt that lets others pass | the others are read | at most half as long as it was read itself |
+| disk thread with pages nobody takes | the worker takes them, or says that nobody wants them | stopping and giving up both say so |
+| stopping the server | the answers and the disk | `MOE_SHUTDOWN_GRACE_S`, then less than two seconds for the disk |
+
+What went wrong here before had one of three forms:
+
+- **The one that is waited for is gone.** Do not keep only its number; look whether it is there and still on its way.
+- **Two wait for each other.** The next request often sets them free, so it does not show under load. Think of the moment when
+  nobody else comes.
+- **Something was tried again and left a trace every time.** Whatever a try makes has to go when the try fails.
+
+A new wait needs a line in this table and a run of `tests/interplay`. It plays random scenes with several users, a bad disk and
+little memory on a clock of its own, in seconds, and the same seed gives the same run:
+
+```sh
+cargo test -p moe-engine --test interplay                                                        # what the CI runs
+MOE_INTERPLAY_RUNS=20000 cargo test -p moe-engine --test interplay -- --nocapture                # before a release
+MOE_INTERPLAY_FROM=126 MOE_INTERPLAY_RUNS=1 cargo test -p moe-engine --test interplay -- --nocapture  # one of them again
+```
+
+If you repair something it did not find, take the repair out again and extend the scenes until it does.
+
 ## Benchmarks
 
 Speed numbers without an accuracy number are not accepted. Every result states the deviation from the reference
