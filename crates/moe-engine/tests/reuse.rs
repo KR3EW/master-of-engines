@@ -1530,8 +1530,18 @@ fn a_summary_broken_off_while_read_goes_on_at_a_checkpoint() {
 
 /// Four users, reading in small chunks; long prompts let others pass, or not.
 fn setup_turns(on: bool, more: impl FnOnce(&mut EngineConfig)) -> Setup {
+    setup_turns_on(on, more, None)
+}
+
+fn setup_turns_on(
+    on: bool,
+    more: impl FnOnce(&mut EngineConfig),
+    stage: Option<Arc<Stage>>,
+) -> Setup {
     let counters = Arc::new(Counters::default());
-    counters.slow.store(8, Relaxed);
+    if stage.is_none() {
+        counters.slow.store(8, Relaxed);
+    }
     let mut config = EngineConfig {
         draft: Policy::Off,
         prefill_chunk: 512,
@@ -1545,7 +1555,12 @@ fn setup_turns(on: bool, more: impl FnOnce(&mut EngineConfig)) -> Setup {
         ..EngineConfig::default()
     };
     more(&mut config);
-    let engine = Engine::start(Rounding::new(counters.clone(), 10, 40), config).unwrap();
+    let backend = Rounding::new(counters.clone(), 10, 40);
+    let engine = match stage {
+        Some(stage) => Engine::start_on_stage(backend, config, stage),
+        None => Engine::start(backend, config),
+    };
+    let engine = engine.unwrap();
     Setup { engine, counters }
 }
 
@@ -1696,40 +1711,28 @@ fn turns_go_together_with_the_other_rules() {
 }
 
 /// Other programs need memory while a prompt waits half read: what was read goes to disk and
-/// comes back, or its client leaves meanwhile, or the disk is full at once or in the middle.
+/// comes back, or its client leaves meanwhile, or the disk is full at once or in the middle. If the
+/// disk takes longer than the one that passes, the half read one is read on, and the other one,
+/// which has ended, gives its memory.
 #[test]
 fn a_prompt_that_stopped_goes_to_disk_and_comes_back() {
     let (long, urgent) = (text(960, 40_000), text(961, 20_000));
     let (want, want_urgent) = (cold(&long), cold(&urgent));
-    let wait = |s: &Setup, what: &str, done: &dyn Fn(&moe_engine::EngineStats) -> bool| {
-        let begun = std::time::Instant::now();
-        while !done(&s.engine.stats()) {
-            assert!(
-                begun.elapsed().as_secs() < 30,
-                "{what}: {:?}",
-                s.engine.stats()
-            );
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-    };
-    for (case, max_bytes, leaves) in [
-        ("comes back", 1u64 << 30, false),
-        ("client leaves", 1 << 30, true),
-        ("full at once", 100, false),
-        ("full in the middle", 20_000, false),
+    for (case, max_bytes) in [
+        ("comes back", 1u64 << 30),
+        ("client leaves", 1 << 30),
+        ("disk is slow", 1 << 30),
+        ("full at once", 100),
+        ("full in the middle", 20_000),
     ] {
-        let dir = format!(
-            "moe-turns-{}-{}",
-            case.replace(' ', "-"),
-            std::process::id()
-        );
-        let dir = std::env::temp_dir().join(dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        let s = setup_turns(true, |c| {
+        let dir = Shelved::new(&format!("turns-{}", case.replace(' ', "-")));
+        let stage = Arc::new(Stage::default());
+        let rounds = stage.rounds();
+        let more = |c: &mut EngineConfig| {
             c.priority = Priority::Asked;
             c.disk = Some(moe_engine::DiskOptions {
                 shelf: moe_engine::shelf::ShelfConfig {
-                    dir: dir.clone(),
+                    dir: dir.0.clone(),
                     keep: moe_engine::shelf::Keep::Run,
                     max_bytes,
                     max_bytes_per_day: 1 << 40,
@@ -1740,44 +1743,73 @@ fn a_prompt_that_stopped_goes_to_disk_and_comes_back() {
                 rest: std::time::Duration::ZERO,
                 under_way: moe_engine::UnderWay::default(),
             });
+        };
+        let s = setup_turns_on(true, more, Some(stage.clone()));
+        let mut p = Played { rounds, stage, s };
+        let answer = begin(&p.s, &long, |_| {});
+        p.until("it is half read", |p| {
+            p.s.counters.prompt_rows.load(Relaxed) >= 8000
         });
-        let answer = begin(&s, &long, |_| {});
-        assert!(read_up_to(&answer, 8000));
-        let passes = begin(&s, &urgent, |r| r.urgent = true);
-        wait(&s, "it stops", &|e| e.read_pauses == 1);
-        s.counters.short.store(1, Relaxed);
-        wait(&s, "it goes", &|e| e.room_evictions == 1);
-        s.counters.short.store(0, Relaxed);
+        let passes = begin(&p.s, &urgent, |r| r.urgent = true);
+        p.until("it stops", |p| p.stats().read_pauses == 1);
+        let slow = case == "disk is slow";
+        if slow {
+            // It says what it has of the one that passes, and stops in the middle of the other.
+            p.stage.let_disk(5);
+        }
+        p.s.counters.short.store(1, Relaxed);
+        if slow {
+            assert_eq!(p.rest_of(&passes, case), want_urgent);
+            assert_eq!((p.stats().disk_saved, p.stats().room_evictions), (0, 0));
+            p.until("the long one is read on", |p| p.stats().active == 1);
+            p.stage.let_disk(u64::MAX);
+        }
+        p.until("one goes", |p| p.stats().room_evictions == 1);
+        p.s.counters.short.store(0, Relaxed);
+        // Which one: the half read one waits and is not in memory any more, or it is read on.
         let full = max_bytes < 1 << 30;
-        let stats = s.engine.stats();
+        let e = p.stats();
+        let now = (e.active, e.queued, e.held);
+        assert_eq!(now, (1, u64::from(!slow), 0), "{case}");
         assert_eq!(
-            (stats.disk_saved > 0, stats.disk_errors > 0),
+            (e.disk_saved > 0, e.disk_errors > 0),
             (!full, full),
             "{case}"
         );
-        assert_eq!(stats.active, 1, "{case}: the other one is still being read");
-        if leaves {
+        if case == "client leaves" {
             drop(answer);
-            assert_eq!(passes.collect().unwrap().0, want_urgent);
-            wait(&s, "nothing is left", &|e| e.active + e.queued == 0);
+            assert_eq!(p.rest_of(&passes, case), want_urgent);
+            p.until("nothing is left", |p| {
+                p.stats().active + p.stats().queued == 0
+            });
             // Whoever asks the same again has what was read.
-            let (got, cached, _) = s.ask(&long);
-            assert_eq!(got, want);
-            assert!(cached >= 8000 - 512, "{cached}");
+            assert_eq!(p.answer(&long, 24), want);
         } else {
-            assert_eq!(passes.collect().unwrap().0, want_urgent, "{case}");
-            let (got, end) = answer.collect().unwrap();
-            assert_eq!(got, want, "{case}");
-            assert_eq!((end.finish, end.cached_tokens), (Finish::Length, 0));
+            if !slow {
+                assert_eq!(p.rest_of(&passes, case), want_urgent, "{case}");
+            }
+            assert_eq!(p.rest_of(&answer, case), want, "{case}");
         }
-        let stats = s.engine.stats();
-        let rows = s.counters.prompt_rows.load(Relaxed) as usize;
-        println!("{case}: {} fetched, {rows} rows", stats.disk_fetched);
-        assert_eq!((stats.failed, stats.disk_fetched > 0), (0, !full), "{case}");
-        let most = long.len() + urgent.len() + if full { 16_000 } else { 512 };
-        assert!(rows <= most, "{case}: {rows} rows read");
-        s.engine.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        let e = p.stats();
+        let rows = p.s.counters.prompt_rows.load(Relaxed) as usize;
+        println!(
+            "{case}: {} tokens fetched, {rows} rows",
+            e.disk_fetched_tokens
+        );
+        assert_eq!(
+            (e.failed, e.cancelled),
+            (0, u64::from(case == "client leaves"))
+        );
+        let back = !full && !slow;
+        assert_eq!(e.disk_fetched, u64::from(back), "{case}");
+        assert!(!back || e.disk_fetched_tokens >= 8000 - 512, "{case}");
+        // What is on disk or in memory is not read again, and nothing twice but that.
+        let once = long.len() + urgent.len() - 2;
+        assert!(
+            if full { rows > once } else { rows == once },
+            "{case}: {rows}"
+        );
+        assert!(rows <= once + 16_000, "{case}: {rows}");
     }
 }
 
@@ -2375,17 +2407,16 @@ fn a_conversation_is_written_after_a_rest_or_when_it_has_to_go() {
         rest: 3_600_000,
         ..Limits::default()
     };
-    let s = setup_disk(u64::MAX, Some(&dir), &limits);
-    let (answer, ..) = s.ask(&one);
-    s.ask(&two);
-    s.counters.short.store(1, Relaxed);
-    until(&s, "the first goes", |e| e.room_evictions == 1);
-    s.counters.short.store(0, Relaxed);
-    assert_eq!(s.engine.stats().disk_saved, 1);
+    let mut p = play_disk(u64::MAX, &dir, &limits);
+    let answer = p.answer(&one, 24);
+    p.answer(&two, 24);
+    p.s.counters.short.store(1, Relaxed);
+    p.until("the first goes", |p| p.stats().room_evictions == 1);
+    p.s.counters.short.store(0, Relaxed);
+    assert_eq!((p.stats().disk_saved, p.stats().held), (1, 1));
     let next = turn(&one, &answer, 1, 20);
-    let (got, cached, _) = s.ask(&next);
-    assert_eq!(got, cold(&next));
-    assert!(cached >= 2900, "{cached}");
+    assert_eq!(p.answer(&next, 24), cold(&next));
+    assert!(p.stats().disk_fetched_tokens >= 2900, "{:?}", p.stats());
 }
 
 /// A disk that takes `each` milliseconds for every file.
@@ -3206,7 +3237,8 @@ fn who_waits_for_the_disk_gets_a_sign_of_life() {
     s.ask(&text(991, 600));
     until(&s, "both are written", |e| e.disk_saved == 2);
     s.counters.short.store(1, Relaxed);
-    until(&s, "the first one goes", |e| e.room_evictions == 1);
+    // The other one may go too before this thread says that it is enough.
+    until(&s, "the first one goes", |e| e.room_evictions >= 1);
     s.counters.short.store(0, Relaxed);
     let pipes = Pipes::instead_of(dir.records("p-"));
     let request = moe_server::GenerateRequest {
