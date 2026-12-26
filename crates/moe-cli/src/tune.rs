@@ -429,12 +429,17 @@ struct Prompts {
     users: Vec<(&'static str, Vec<Vec<u32>>)>,
 }
 
-const QUESTIONS: [&str; 3] = [
-    "Write a short story about a lighthouse keeper who finds a letter that was never sent.",
-    "Erkläre ausführlich, wie eine Wärmepumpe arbeitet und wann sie sich für ein Haus lohnt.",
-    "Write a Python class for a priority queue with a method that changes the priority of an \
-     entry, and explain why each step is correct.",
+/// Asked in the chat format, so most of what is measured is reasoning.
+const QUESTION: &str = "Write a Python class for a priority queue with a method that changes the \
+                        priority of an entry, and explain why each step is correct.";
+/// Prose of one language that the model goes on writing. Asked in the chat format it would still
+/// be reasoning after [`WRITE_TOKENS`], and mostly in English.
+const PROSE: [(&str, &[&str]); 2] = [
+    (rules::PROSE_EN, crate::prepare::ENGLISH),
+    (rules::PROSE_DE, crate::prepare::GERMAN),
 ];
+/// Tokens of such a text that are read first.
+const PROSE_READ: usize = 500;
 const EDIT: &str = "Rename the main type in this file to `Line` and give back the whole file \
                     without any other change:\n\n";
 /// The same for a longer file and for a German text, for [`Part::Rounding`].
@@ -483,20 +488,30 @@ impl Prompts {
                 read.push((measure, format!("{measure}-{i}"), piece(length)));
             }
         }
+        // The beginning of a text for each of `users`, every one from another place of it.
+        let begun = |texts: &[&str], users: usize| -> Result<Vec<Vec<u32>>, String> {
+            let text = tokenizer.encode(&texts.join("\n\n"));
+            let text = text.map_err(|e| e.to_string())?;
+            let from = |u: usize| u * text.len() / users.max(1);
+            let prompt = |u| text.iter().cycle().skip(from(u)).take(PROSE_READ).copied();
+            Ok((0..users).map(|u| prompt(u).collect()).collect())
+        };
+        let mut prose = Vec::new();
+        for (measure, texts) in PROSE {
+            prose.push((measure, begun(texts, 1)?.remove(0)));
+        }
         let mut write = Vec::new();
-        for (i, q) in QUESTIONS.iter().enumerate() {
-            write.push((rules::WRITE, format!("write-{i}"), chat((*q).to_owned())?));
+        let asked = [chat(QUESTION.to_owned())?];
+        for (i, p) in prose.iter().map(|p| &p.1).chain(&asked).enumerate() {
+            write.push((rules::WRITE, format!("write-{i}"), p.clone()));
         }
         write.push((rules::EDIT, "edit".into(), chat(format!("{EDIT}{CODE}"))?));
         let mut round = Vec::new();
         for (measure, ask, file) in FILES {
             round.push((measure, chat(format!("{ask}{file}"))?, FILE_TOKENS));
         }
-        for (measure, question) in [
-            (rules::PROSE_EN, QUESTIONS[0]),
-            (rules::PROSE_DE, QUESTIONS[1]),
-        ] {
-            round.push((measure, chat(question.to_owned())?, WRITE_TOKENS));
+        for (measure, prompt) in prose {
+            round.push((measure, prompt, WRITE_TOKENS));
         }
         // All users write one language, then all the other. Every prompt begins elsewhere.
         let mut together = Vec::new();
@@ -504,18 +519,7 @@ impl Prompts {
             (rules::TOGETHER_EN, crate::prepare::ENGLISH),
             (rules::TOGETHER_DE, crate::prepare::GERMAN),
         ] {
-            let text = tokenizer.encode(&texts.join("\n\n"));
-            let text = text.map_err(|e| e.to_string())?;
-            let from = |u: usize| u * text.len() / users.max(1);
-            let prompt = |u| {
-                text.iter()
-                    .cycle()
-                    .skip(from(u))
-                    .take(500)
-                    .copied()
-                    .collect()
-            };
-            together.push((measure, (0..users).map(prompt).collect()));
+            together.push((measure, begun(texts, users)?));
         }
         let users = together;
         Ok(Prompts {
@@ -675,7 +679,7 @@ impl Machine {
         Ok(())
     }
 
-    /// The questions with a nucleus, then with the best 20 tokens. Always with chance, so these
+    /// The prose and the question with a nucleus, then with the best 20 tokens. Always with chance, so these
     /// answers have to repeat, but where they part from others says nothing ([`Texts`]).
     fn sampled(
         &self,
@@ -940,6 +944,7 @@ fn seconds_of(task: Task, users: u32) -> f64 {
     let read = |tokens: usize| 0.275 + 0.000_58 * tokens as f64;
     let write = |tokens: u32| f64::from(tokens) / 72.0;
     let question = read(60) + write(WRITE_TOKENS);
+    let prose = read(PROSE_READ) + write(WRITE_TOKENS);
     match task {
         Task::Prompts => {
             let each = PROMPTS.iter();
@@ -947,8 +952,8 @@ fn seconds_of(task: Task, users: u32) -> f64 {
                 .sum()
         }
         Task::Writing => 4.0 * (read(400) + write(WRITE_TOKENS)),
-        Task::Rounding => 2.0 * (read(900) + 0.8 * f64::from(FILE_TOKENS) / 130.0 + question),
-        Task::Sampling => 6.0 * question,
+        Task::Rounding => 2.0 * (read(900) + 0.8 * f64::from(FILE_TOKENS) / 130.0 + prose),
+        Task::Sampling => 2.0 * (2.0 * prose + question),
         Task::Both { .. } => seconds_of(Task::Prompts, users) + seconds_of(Task::Writing, users),
         Task::Together => {
             // From one word of a user to the next one of the same user.
@@ -957,7 +962,7 @@ fn seconds_of(task: Task, users: u32) -> f64 {
                 4 => 0.026,
                 _ => 0.053,
             };
-            4.0 * (f64::from(users) * read(500) + f64::from(WRITE_TOKENS) * word)
+            4.0 * (f64::from(users) * read(PROSE_READ) + f64::from(WRITE_TOKENS) * word)
         }
     }
 }
