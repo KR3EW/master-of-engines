@@ -293,3 +293,62 @@ async fn the_server_ends_when_the_answers_do() {
     let ended = tokio::time::timeout(Duration::from_secs(20), &mut t.task).await;
     assert!(ended.is_ok(), "after {:?}", begun.elapsed());
 }
+
+/// Clients that read, read a part and leave, never read, or leave at once, in random order and
+/// several at a time. Afterwards no place and no share of the memory is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_of_every_kind_leave_nothing_behind() {
+    // Room for one long answer that nobody fetches, not for two.
+    let t = serve(Duration::ZERO, |c| {
+        c.max_unread_bytes = 3 << 20;
+        c.queue_timeout = Duration::from_secs(60);
+        c.max_queue = 100;
+    })
+    .await;
+    let t = Arc::new(t);
+    let mut seed = 20_261_226_u64;
+    let mut below = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    for _ in 0..12 {
+        let mut clients = Vec::new();
+        for _ in 0..5 {
+            let (kind, pause, stream) = (below(4), below(60), below(3) > 0);
+            let tokens = [5, 300, 6000, LONG][below(4) as usize];
+            let t = t.clone();
+            clients.push(tokio::spawn(async move {
+                let mut client = t.ask(tokens, stream).await;
+                match kind {
+                    0 | 1 => {
+                        let text = rest(&mut client).await;
+                        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+                        if stream {
+                            assert_eq!(words(&text), tokens as usize);
+                        }
+                    }
+                    2 => {
+                        let mut some = [0; 4096];
+                        let _ = client.read(&mut some).await;
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(pause)).await,
+                }
+            }));
+        }
+        for c in clients {
+            c.await.unwrap();
+        }
+    }
+    // Twice, because the second one needs the share of the first.
+    for _ in 0..2 {
+        let done = t.engine.stats().completed;
+        let sleeps = t.ask(LONG, true).await;
+        t.until("the engine is done", |s| s.completed == done + 1)
+            .await;
+        assert_eq!(t.status().await, "HTTP/1.1 200 OK");
+        drop(sleeps);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let stats = t.engine.stats();
+    assert_eq!((stats.active, stats.queued, stats.failed), (0, 0, 0));
+}
