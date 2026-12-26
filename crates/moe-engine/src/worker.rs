@@ -19,7 +19,7 @@ use moe_draft::{
 use moe_sample::{LogprobSpace, SamplerParams};
 
 use crate::again::Again;
-use crate::disk::{Answer, Disk, DiskCounters, Fetching, OnDisk, Order, Saving};
+use crate::disk::{Answer, Disk, DiskCounters, Fetching, OnDisk, Order, Patience, Saving, note};
 use crate::pictures::PictureShelf;
 use crate::reuse::{Lot, Parked, worth_parking};
 use crate::stats::{EngineStats, SourceCounters};
@@ -179,6 +179,68 @@ pub(crate) struct Counters {
     reuse_seconds: f64,
     settled_tokens: u64,
     settle_seconds: f64,
+    /// Prompts that continued a conversation whose memory was given away, and the tokens of it
+    /// that were read once more.
+    read_again: u64,
+    read_again_tokens: u64,
+}
+
+/// Conversations that were closed: their length and a keyed hash of their tokens, to tell what is
+/// read once more. Nothing of the text is kept.
+#[derive(Default)]
+struct Gone {
+    list: VecDeque<(usize, u64)>,
+    key: std::hash::RandomState,
+}
+
+impl Gone {
+    const MOST: usize = 256;
+
+    /// The hashes of the beginnings of `tokens` with these ascending lengths.
+    fn hashes(&self, tokens: &[u32], lengths: &[usize]) -> Vec<u64> {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let mut hasher = self.key.build_hasher();
+        let mut at = 0;
+        let mut out = Vec::with_capacity(lengths.len());
+        for &len in lengths {
+            for t in &tokens[at..len] {
+                hasher.write_u32(*t);
+            }
+            at = len;
+            out.push(hasher.finish());
+        }
+        out
+    }
+
+    fn add(&mut self, tokens: &[u32]) {
+        let new = (tokens.len(), self.hashes(tokens, &[tokens.len()])[0]);
+        if !self.list.contains(&new) {
+            self.list.push_back(new);
+            if self.list.len() > Self::MOST {
+                self.list.pop_front();
+            }
+        }
+    }
+
+    /// The length of the longest one `prompt` continues. All it continues are here again.
+    fn take(&mut self, prompt: &[u32]) -> usize {
+        let mut lengths: Vec<usize> = self.list.iter().map(|(len, _)| *len).collect();
+        lengths.retain(|&len| len <= prompt.len());
+        lengths.sort_unstable();
+        lengths.dedup();
+        if lengths.is_empty() {
+            return 0;
+        }
+        let hashes = self.hashes(prompt, &lengths);
+        let mut longest = 0;
+        for known in lengths.into_iter().zip(hashes) {
+            if let Some(i) = self.list.iter().position(|gone| *gone == known) {
+                self.list.remove(i);
+                longest = known.0;
+            }
+        }
+        longest
+    }
 }
 
 /// The backend and everything that mirrors its state.
@@ -214,6 +276,7 @@ pub(crate) struct Core<B: Backend> {
     pub(crate) on_disk: Option<OnDisk>,
     /// The machine was about to run out of memory when it was last looked at.
     urgent: bool,
+    gone: Gone,
 }
 
 impl<B: Backend> Core<B> {
@@ -356,6 +419,7 @@ impl<B: Backend> Core<B> {
             costly: usize::MAX,
             on_disk: None,
             urgent: false,
+            gone: Gone::default(),
         }
     }
 }
@@ -1121,6 +1185,9 @@ fn release_fetched(
     blocked: &mut Option<usize>,
 ) {
     if let Some(f) = disk.fetching.take() {
+        let waited = f.since.elapsed().as_secs_f64();
+        disk.counters.fetch_seconds += waited;
+        disk.counters.fetch_longest_s = disk.counters.fetch_longest_s.max(waited);
         waiting.push_front(f.request);
         *looked_up = true;
         *blocked = None;
@@ -1371,7 +1438,11 @@ fn close_idle<B: Backend>(
     before: &mut impl FnMut(&mut Core<B>, u64),
 ) {
     before(core, victim);
-    core.convs.remove(&victim);
+    if let Some(rec) = core.convs.remove(&victim) {
+        // What can be gone on from; the rest is read anyway.
+        let end = rec.checkpoints.last().map_or(rec.tokens.len(), |c| c.0);
+        core.gone.add(&rec.tokens[..end.min(rec.tokens.len())]);
+    }
     let _ = core.backend.close(victim).inspect_err(|e| audit_failure(e));
     core.counters.evictions += 1;
 }
@@ -2613,6 +2684,13 @@ impl<B: Backend> Worker<B> {
 
     /// Whether looking on the disk for the beginning of `prompt` could save a longer read.
     fn may_be_on_disk(&self, prompt: &[u32]) -> bool {
+        if self
+            .disk
+            .as_ref()
+            .is_some_and(|d| d.skipping || d.hangs(self.config.disk_silence))
+        {
+            return false;
+        }
         let core = self.core.borrow();
         let Some(min) = core.on_disk.as_ref().map(|d| d.min_tokens) else {
             return false;
@@ -2668,10 +2746,23 @@ impl<B: Backend> Worker<B> {
         };
         let begun = Instant::now();
         let others = self.driver.active() > 0;
-        while let Ok(answer) = disk.answers.try_recv() {
+        while let Some(answer) = disk.answer() {
             self.disk_answer(&mut disk, answer);
             if others && begun.elapsed() > SLICE {
                 break;
+            }
+        }
+        self.give_up_on_disk(&mut disk);
+        if disk.skipping {
+            // The thread is busy with what nobody wants any more: those behind it read.
+            while let Some(request) = disk.queue.pop_front() {
+                disk.fetching = Some(Fetching::new(request));
+                release_fetched(
+                    &mut disk,
+                    &mut self.waiting,
+                    &mut self.looked_up,
+                    &mut self.blocked,
+                );
             }
         }
         if disk.fetching.is_none()
@@ -2690,16 +2781,82 @@ impl<B: Backend> Worker<B> {
                 limit: prompt.len() - 1,
                 above: self.held_reuse(prompt) + min,
             });
-            disk.fetching = Some(Fetching {
-                request,
-                len: 0,
-                begun: false,
-                conv: None,
-            });
+            disk.fetching = Some(Fetching::new(request));
         }
         self.begin_fetch(&mut disk);
         while !(others && begun.elapsed() > SLICE) && self.save_step(&mut disk) {}
         self.disk = Some(disk);
+    }
+
+    /// Ends the wait for a disk that hangs or is slower than reading: what was to come from there
+    /// is read, and what was to be written for its memory goes without.
+    fn give_up_on_disk(&mut self, disk: &mut Disk<Waiting>) {
+        let quiet = disk.silent_for();
+        let Worker {
+            core,
+            config,
+            waiting,
+            looked_up,
+            blocked,
+            ..
+        } = self;
+        let mut guard = core.borrow_mut();
+        let core = &mut *guard;
+        let rows = core.counters.prefill_rows;
+        let patience = Patience {
+            silence: config.disk_silence,
+            // Until this engine has read something itself: a guess on the slow side.
+            per_token: if rows >= 4096 {
+                core.counters.prefill_seconds / rows as f64
+            } else {
+                1e-3
+            },
+        };
+        let page = core.backend.page_size().unwrap_or(1).max(1);
+        if let Some(f) = &disk.fetching
+            // One that waits for memory does not wait for the disk.
+            && (f.begun || f.len == 0)
+            && patience.ends(
+                f.pages * page,
+                f.len,
+                f.asked.map_or(Duration::ZERO, |at| at.elapsed()),
+                quiet,
+            )
+        {
+            note(
+                &serde_json::json!({"event": "conversation_not_fetched", "level": "warn",
+                "tokens": f.len, "after_s": f.since.elapsed().as_secs_f64(),
+                "reason": "the disk is slower than reading the prompt again"}),
+            );
+            if let Some(conv) = f.conv {
+                let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));
+            }
+            disk.counters.fetch_slow += 1;
+            disk.skip();
+            release_fetched(disk, waiting, looked_up, blocked);
+        }
+        let urgent = core.on_disk.as_ref().and_then(|d| d.urgent);
+        if let Some(s) = &disk.saving
+            && urgent == Some(s.conv)
+            && patience.ends(
+                s.pages as usize * page,
+                (s.pages as usize
+                    + s.under_way.len()
+                    + s.missing.as_ref().map_or(0, VecDeque::len))
+                    * page,
+                s.begun.elapsed(),
+                quiet,
+            )
+        {
+            let (conv, len) = (s.conv, s.len);
+            note(
+                &serde_json::json!({"event": "conversation_not_saved", "level": "warn",
+                "tokens": len, "after_s": s.begun.elapsed().as_secs_f64(),
+                "reason": "the disk is slower than reading the prompt again"}),
+            );
+            disk.leave();
+            note_saved(core, blocked, conv, len, false, &mut disk.counters);
+        }
     }
 
     /// Makes room for what was found on disk and asks for it. A conversation that has to go for
@@ -2739,7 +2896,8 @@ impl<B: Backend> Worker<B> {
                 Ok(true) => {
                     f.conv = Some(conv);
                     f.begun = true;
-                    disk.send(Order::Fetch);
+                    f.asked = Some(Instant::now());
+                    disk.fetch();
                     return;
                 }
                 Ok(false) => {}
@@ -2760,19 +2918,23 @@ impl<B: Backend> Worker<B> {
             let Some((conv, len)) = next else {
                 return false;
             };
+            if disk.hangs(self.config.disk_silence) {
+                if core
+                    .on_disk
+                    .as_ref()
+                    .is_some_and(|d| d.urgent == Some(conv))
+                {
+                    note_saved(core, blocked, conv, len, false, &mut disk.counters);
+                }
+                return false;
+            }
             let Some(rec) = core.convs.get(&conv) else {
                 return false;
             };
             disk.send(Order::Plan {
                 tokens: rec.tokens[..len].to_vec(),
             });
-            disk.saving = Some(Saving {
-                conv,
-                len,
-                missing: None,
-                under_way: 0,
-                state_sent: false,
-            });
+            disk.saving = Some(Saving::new(conv, len));
             return false;
         };
         let conv = saving.conv;
@@ -2791,13 +2953,11 @@ impl<B: Backend> Worker<B> {
             }
             return true;
         }
+        let full = saving.full();
         let Some(missing) = &mut saving.missing else {
             return false;
         };
-        if saving.state_sent
-            || saving.under_way >= crate::disk::AHEAD
-            || (urgent.is_none() && next.is_none())
-        {
+        if saving.state_sent || full || (urgent.is_none() && next.is_none()) {
             return false;
         }
         let read = match missing.front() {
@@ -2811,12 +2971,17 @@ impl<B: Backend> Worker<B> {
             Ok(Some(words)) => {
                 match missing.pop_front() {
                     Some(index) => {
-                        saving.under_way += 1;
+                        let bytes = std::mem::size_of_val(&words[..]) as u64;
                         disk.send(Order::Page { index, words });
+                        if let Some(saving) = &mut disk.saving {
+                            saving.under_way.push_back(bytes);
+                        }
                     }
                     None => {
-                        saving.state_sent = true;
                         disk.send(Order::State { words });
+                        if let Some(saving) = &mut disk.saving {
+                            saving.state_sent = true;
+                        }
                     }
                 }
                 true
@@ -2831,14 +2996,32 @@ impl<B: Backend> Worker<B> {
     }
 
     fn disk_answer(&mut self, disk: &mut Disk<Waiting>, answer: Answer) {
+        if let Answer::Wrote { written, .. } | Answer::Kept { written, .. } = &answer {
+            disk.counters.bytes_written += written;
+        }
         if disk.stale > 0
             && matches!(
                 answer,
-                Answer::Plan { .. } | Answer::Wrote(_) | Answer::Kept(_)
+                Answer::Plan { .. } | Answer::Wrote { .. } | Answer::Kept { .. }
             )
         {
             disk.stale -= 1;
             return;
+        }
+        if disk.skipping {
+            match answer {
+                Answer::Page(..) => return,
+                Answer::Found(_) => {
+                    disk.skipping = false;
+                    disk.send(Order::Forget);
+                    return;
+                }
+                Answer::State(..) | Answer::Failed => {
+                    disk.skipping = false;
+                    return;
+                }
+                _ => {}
+            }
         }
         let Worker {
             core,
@@ -2861,10 +3044,12 @@ impl<B: Backend> Worker<B> {
                     }
                 }
             }
-            Answer::Wrote(good) => {
+            Answer::Wrote { good, written } => {
                 if let Some(s) = &mut disk.saving {
-                    s.under_way -= 1;
+                    s.under_way.pop_front();
+                    s.bytes += written;
                     if good {
+                        s.pages += 1;
                         disk.counters.pages_written += 1;
                     } else {
                         let (conv, len) = (s.conv, s.len);
@@ -2873,8 +3058,15 @@ impl<B: Backend> Worker<B> {
                     }
                 }
             }
-            Answer::Kept(good) => {
+            Answer::Kept { good, written } => {
                 if let Some(s) = disk.saving.take() {
+                    if good {
+                        note(
+                            &serde_json::json!({"event": "conversation_saved", "tokens": s.len,
+                            "new_pages": s.pages, "bytes": s.bytes + written,
+                            "seconds": s.begun.elapsed().as_secs_f64()}),
+                        );
+                    }
                     note_saved(core, blocked, s.conv, s.len, good, &mut disk.counters);
                 }
             }
@@ -2889,21 +3081,33 @@ impl<B: Backend> Worker<B> {
             Answer::Page(index, words) => {
                 if let Some(f) = &mut disk.fetching
                     && let Some(conv) = f.conv
-                    && let Err(e) = core.backend.fill_page(conv, index, &words)
                 {
-                    audit_failure(&e);
-                    let _ = core.backend.close(conv);
-                    f.conv = None;
+                    f.pages += 1;
+                    f.bytes += std::mem::size_of_val(&words[..]) as u64;
+                    if let Err(e) = core.backend.fill_page(conv, index, &words) {
+                        audit_failure(&e);
+                        let _ = core.backend.close(conv);
+                        f.conv = None;
+                    }
                 }
             }
-            Answer::State(words) => {
+            Answer::State(words, work) => {
+                disk.counters.bytes_read += work.read;
+                disk.counters.read_seconds += work.read_s;
+                disk.counters.open_seconds += work.open_s;
                 if let Some(Fetching {
                     request,
                     conv: Some(conv),
                     len,
+                    since,
                     ..
                 }) = &disk.fetching
                 {
+                    note(
+                        &serde_json::json!({"event": "conversation_fetched", "tokens": len,
+                        "bytes": work.read, "waited_s": since.elapsed().as_secs_f64(),
+                        "read_s": work.read_s, "open_s": work.open_s}),
+                    );
                     let (conv, len) = (*conv, *len);
                     let filled = core
                         .backend
@@ -3072,6 +3276,7 @@ impl<B: Backend> Worker<B> {
                         }
                     };
                     if refused.is_none() {
+                        self.count_read_again(&request.prompt, reuse);
                         sink.send(Event::Prompt {
                             processed: match begun {
                                 Some(_) => u32::try_from(reuse).unwrap_or(u32::MAX),
@@ -3125,6 +3330,20 @@ impl<B: Backend> Worker<B> {
                         seed,
                     }));
                 }
+            }
+        }
+    }
+
+    /// A prompt is read from `reuse` on: what of it was here before its memory was given away?
+    fn count_read_again(&mut self, prompt: &[u32], reuse: usize) {
+        let mut core = self.core.borrow_mut();
+        let known = core.gone.take(prompt);
+        if known > reuse {
+            let tokens = (known - reuse) as u64;
+            core.counters.read_again += 1;
+            core.counters.read_again_tokens += tokens;
+            if tokens >= LONG_PROMPT as u64 {
+                note(&serde_json::json!({"event": "conversation_read_again", "tokens": tokens}));
             }
         }
     }
@@ -4427,6 +4646,15 @@ impl<B: Backend> Worker<B> {
             disk_fetched: disk.fetched,
             disk_fetched_tokens: disk.fetched_tokens,
             disk_errors: disk.save_errors + disk.fetch_errors,
+            disk_bytes_written: disk.bytes_written,
+            disk_bytes_read: disk.bytes_read,
+            disk_fetch_seconds: disk.fetch_seconds,
+            disk_fetch_longest_s: disk.fetch_longest_s,
+            disk_read_seconds: disk.read_seconds,
+            disk_open_seconds: disk.open_seconds,
+            disk_fetch_slow: disk.fetch_slow,
+            read_again: core.counters.read_again,
+            read_again_tokens: core.counters.read_again_tokens,
             cache_hits: core.counters.cache_hits,
             keyed_hits: core.counters.keyed_hits,
             forks: core.counters.forks,

@@ -218,6 +218,9 @@ pub struct EngineConfig {
     /// ([`crate::DiskOptions`]). Needs [`EngineConfig::exact_reuse`]. `None`: they are gone when
     /// their memory is needed, and nothing is ever written.
     pub disk: Option<crate::DiskOptions>,
+    /// A disk that does not answer for this long hangs: what was to come from there is read as a
+    /// prompt, and what was to be written goes without.
+    pub disk_silence: Duration,
     /// Requests that may wait for a free place.
     pub max_queue: usize,
     /// A held conversation is only reused if at least this many prompt tokens can be kept.
@@ -291,6 +294,7 @@ impl Default for EngineConfig {
             max_held_bytes: 0,
             costly_tokens: 100_000,
             disk: None,
+            disk_silence: Duration::from_secs(30),
             max_queue: 64,
             min_reuse: 4,
             exact_reuse: None,

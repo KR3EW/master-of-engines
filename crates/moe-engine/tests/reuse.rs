@@ -1754,3 +1754,248 @@ fn a_long_prompt_leaves_finished_conversations_alone() {
         assert!(cached + 8 >= chat.len(), "{cached} of {}", chat.len());
     }
 }
+
+/// A directory for conversations, moved out of the way by its own name.
+struct Shelved(std::path::PathBuf);
+
+impl Shelved {
+    fn new(name: &str) -> Self {
+        let name = format!("moe-reuse-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        Shelved(dir)
+    }
+    fn records(&self, kind: &str) -> Vec<std::path::PathBuf> {
+        let files = std::fs::read_dir(&self.0).unwrap().map(|f| f.unwrap());
+        files
+            .filter(|f| f.file_name().to_string_lossy().starts_with(kind))
+            .map(|f| f.path())
+            .collect()
+    }
+}
+
+impl Drop for Shelved {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Limits {
+    keep: moe_engine::shelf::Keep,
+    bytes: u64,
+    per_day: u64,
+    origin: &'static str,
+    /// Milliseconds without an answer after which the disk hangs.
+    silence: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            keep: moe_engine::shelf::Keep::Run,
+            bytes: 1 << 30,
+            per_day: 1 << 40,
+            origin: "test",
+            silence: 30_000,
+        }
+    }
+}
+
+/// One user, memory for `room` tokens of all conversations, and a disk.
+fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
+    let counters = Arc::new(Counters::default());
+    let mut backend = Rounding::new(counters.clone(), 32, CAPACITY);
+    backend.room = room;
+    let disk = dir.map(|dir| moe_engine::DiskOptions {
+        shelf: moe_engine::shelf::ShelfConfig {
+            dir: dir.0.clone(),
+            keep: limits.keep,
+            max_bytes: limits.bytes,
+            max_bytes_per_day: limits.per_day,
+            page: PAGE,
+            origin: limits.origin.into(),
+        },
+        min_tokens: 512,
+    });
+    let engine = Engine::start(
+        backend,
+        EngineConfig {
+            draft: Policy::Off,
+            context_length: 49_152,
+            max_active: 1,
+            max_held: moe_engine::HOLD_ALL,
+            exact_reuse: Some(exact()),
+            disk,
+            disk_silence: std::time::Duration::from_millis(limits.silence),
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    Setup { engine, counters }
+}
+
+/// Three chats in turn with memory for one and a half: every answer is that of a cold read. `each`
+/// runs before a turn, when nothing is asked of the engine.
+fn three_chats(s: &Setup, turns: u64, mut each: impl FnMut(u64)) {
+    let mut chats: Vec<Vec<u32>> = (0..3).map(|c| chat(&text(70 + c, 3000), c, 40)).collect();
+    for n in 0..turns {
+        for (c, prompt) in chats.iter_mut().enumerate() {
+            each(n);
+            let (answer, ..) = s.ask(prompt);
+            assert_eq!(answer, cold(prompt), "chat {c}, turn {n}");
+            *prompt = turn(prompt, &answer, 10 * n + c as u64, 300);
+        }
+    }
+}
+
+#[test]
+fn what_was_given_away_comes_back_from_disk_and_is_counted() {
+    let dir = Shelved::new("back");
+    let s = setup_disk(6000, Some(&dir), &Limits::default());
+    three_chats(&s, 4, |_| {});
+    let with = s.engine.stats();
+    assert!(with.disk_fetched >= 6, "{} fetched", with.disk_fetched);
+    assert_eq!((with.disk_errors, with.disk_fetch_slow), (0, 0));
+    assert_eq!(with.read_again_tokens, 0);
+    assert!(with.disk_bytes_written > 0 && with.disk_bytes_read > 0);
+    // Whole files: the rows of what came back are among them.
+    assert!(with.disk_bytes_read >= 8 * with.disk_fetched_tokens);
+    assert!(
+        with.disk_fetch_seconds >= with.disk_fetch_longest_s && with.disk_fetch_longest_s > 0.0
+    );
+    assert!(with.disk_read_seconds + with.disk_open_seconds <= with.disk_fetch_seconds);
+    // The same without a disk: all of it is read once more, and the counter says so.
+    let s = setup_disk(6000, None, &Limits::default());
+    three_chats(&s, 4, |_| {});
+    let without = s.engine.stats();
+    assert_eq!((without.disk_fetched, without.disk_bytes_written), (0, 0));
+    assert!(without.read_again >= 6, "{} read again", without.read_again);
+    assert!(without.read_again_tokens >= 3000 * without.read_again);
+    let json = without.to_json();
+    assert_eq!(
+        json["cache"]["read_again_tokens"],
+        without.read_again_tokens
+    );
+}
+
+/// The daily limit is reached, or there is no space: what is not on disk is read again.
+#[test]
+fn a_disk_that_takes_no_more_costs_reading_again_and_nothing_else() {
+    for (name, bytes, per_day) in [("day", 1 << 30, 60_000), ("space", 40_000, 1 << 40)] {
+        let dir = Shelved::new(name);
+        let limits = Limits {
+            bytes,
+            per_day,
+            ..Limits::default()
+        };
+        let s = setup_disk(6000, Some(&dir), &limits);
+        three_chats(&s, 4, |_| {});
+        let stats = s.engine.stats();
+        assert!(stats.read_again_tokens > 0, "{name}");
+        assert!(name != "day" || stats.disk_errors > 0, "{name}");
+        assert!(stats.disk_bytes_written <= per_day, "{name}");
+        assert_eq!(stats.failed, 0);
+        let used: u64 = ["p-", "s-", "h-"]
+            .iter()
+            .flat_map(|kind| dir.records(kind))
+            .map(|f| std::fs::metadata(f).unwrap().len())
+            .sum();
+        assert!(used <= bytes, "{name}: {used}");
+    }
+}
+
+/// Files are damaged, lost or exchanged for one another while the engine runs.
+#[test]
+fn damaged_files_never_change_an_answer() {
+    for kind in ["p-", "s-", "h-"] {
+        let dir = Shelved::new(&format!("damaged-{kind}"));
+        let s = setup_disk(6000, Some(&dir), &Limits::default());
+        let mut n = 0;
+        three_chats(&s, 5, |turn| {
+            if turn < 2 {
+                return;
+            }
+            let files = dir.records(kind);
+            for (i, file) in files.iter().enumerate() {
+                let mut bytes = std::fs::read(file).unwrap_or_default();
+                n += 1;
+                match n % 3 {
+                    0 if !bytes.is_empty() => {
+                        let at = n * 7919 % bytes.len();
+                        bytes[at] ^= 1;
+                    }
+                    1 => bytes.truncate(bytes.len() / 2),
+                    _ => bytes = std::fs::read(&files[(i + 1) % files.len()]).unwrap_or_default(),
+                }
+                let _ = std::fs::write(file, bytes);
+            }
+        });
+        let stats = s.engine.stats();
+        // Heads are not read while the shelf is open.
+        assert!(kind == "h-" || stats.read_again_tokens > 0, "{kind}");
+        assert_eq!(stats.failed, 0);
+    }
+}
+
+/// Files that another driver, say, made are never gone on from; those of the same origin are.
+#[test]
+fn conversations_outlive_a_restart_only_with_the_same_origin() {
+    let dir = Shelved::new("origin");
+    let prompt = chat(&text(3, 3000), 1, 40);
+    let run = |origin| {
+        let limits = Limits {
+            keep: moe_engine::shelf::Keep::Restarts,
+            origin,
+            ..Limits::default()
+        };
+        let s = setup_disk(u64::MAX, Some(&dir), &limits);
+        let (answer, cached, _) = s.ask(&prompt);
+        assert_eq!(answer, cold(&prompt), "{origin}");
+        let begun = std::time::Instant::now();
+        while s.engine.stats().disk_saved == 0 && cached == 0 {
+            assert!(begun.elapsed().as_secs() < 20, "not saved");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cached
+    };
+    assert_eq!(run("one"), 0);
+    assert_eq!(run("two"), 0);
+    assert!(run("one") >= 2900);
+}
+
+/// A disk that does not answer: files are pipes nobody writes to, so opening them blocks.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_hangs_is_not_waited_for() {
+    let dir = Shelved::new("hangs");
+    let limits = Limits {
+        silence: 300,
+        ..Limits::default()
+    };
+    let s = setup_disk(6000, Some(&dir), &limits);
+    let mut pipes = Vec::new();
+    let begun = std::time::Instant::now();
+    three_chats(&s, 4, |turn| {
+        if turn != 2 || !pipes.is_empty() {
+            return;
+        }
+        for file in dir.records("p-") {
+            std::fs::remove_file(&file).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&file).status();
+            assert!(made.unwrap().success());
+            pipes.push(file);
+        }
+    });
+    assert!(!pipes.is_empty() && begun.elapsed().as_secs() < 60);
+    let stats = s.engine.stats();
+    assert!(stats.disk_fetch_slow >= 1 && stats.read_again_tokens > 0);
+    assert_eq!(stats.failed, 0);
+    // The disk is back: the thread finds nothing usable and goes on.
+    for pipe in &pipes {
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe);
+        drop(open);
+    }
+}

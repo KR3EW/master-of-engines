@@ -95,6 +95,25 @@ pub struct EngineStats {
     pub disk_fetched_tokens: u64,
     /// Writes that were given up and reads that failed.
     pub disk_errors: u64,
+    /// Bytes written to disk since the start.
+    pub disk_bytes_written: u64,
+    /// Bytes read from it for conversations that came back.
+    pub disk_bytes_read: u64,
+    /// Seconds requests waited for the disk, whether or not something came, and the longest.
+    pub disk_fetch_seconds: f64,
+    /// See [`EngineStats::disk_fetch_seconds`].
+    pub disk_fetch_longest_s: f64,
+    /// Of the conversations that came back: seconds spent reading their files.
+    pub disk_read_seconds: f64,
+    /// Seconds spent checking and decrypting them.
+    pub disk_open_seconds: f64,
+    /// Requests that stopped waiting because reading their prompt was faster (or the disk hung).
+    pub disk_fetch_slow: u64,
+    /// Prompts that continued a conversation whose memory had been given away and that was not on
+    /// disk, and the tokens of it that were read once more.
+    pub read_again: u64,
+    /// See [`EngineStats::read_again`].
+    pub read_again_tokens: u64,
     /// Requests that reused a held conversation (`cached_tokens` > 0).
     pub cache_hits: u64,
     /// Of those, requests placed by their cache key.
@@ -344,6 +363,15 @@ impl EngineStats {
                 "disk_fetched": self.disk_fetched,
                 "disk_fetched_tokens": self.disk_fetched_tokens,
                 "disk_errors": self.disk_errors,
+                "disk_bytes_written": self.disk_bytes_written,
+                "disk_bytes_read": self.disk_bytes_read,
+                "disk_fetch_seconds": self.disk_fetch_seconds,
+                "disk_fetch_longest_s": self.disk_fetch_longest_s,
+                "disk_read_seconds": self.disk_read_seconds,
+                "disk_open_seconds": self.disk_open_seconds,
+                "disk_fetch_slow": self.disk_fetch_slow,
+                "read_again": self.read_again,
+                "read_again_tokens": self.read_again_tokens,
             },
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,

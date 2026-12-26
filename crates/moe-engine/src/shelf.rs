@@ -4,8 +4,11 @@
 //!
 //! * **A page is written once.** Its name follows from all tokens up to its end, so a longer
 //!   conversation adds only its new pages, and conversations with a common beginning share it.
-//! * **A state is written last** and lists the pages it needs. It counts only if all of them
-//!   are there, which is known before anything is read.
+//! * **A state is written after its pages, and its head last.** The head is a small file that lists
+//!   the pages and says which state file belongs to it. A state counts only if its head, the file
+//!   the head means and all pages are there, which is known without reading the state.
+//! * **States that a longer one of the same conversation replaces go**
+//!   ([`Shelf::drop_superseded`]).
 //! * **Every record is sealed** with AES-256-GCM. A record that was damaged, cut short or put
 //!   under another name does not open; the prompt is then read instead. Names are keyed too:
 //!   the directory shows sizes and times, nothing of the text.
@@ -24,13 +27,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 8] = b"moeshlf1";
+/// A state whose pages are listed in its head. Before 0.2.4 they were in front of the state, and
+/// the file began with [`MAGIC`].
+const MAGIC_STATE: &[u8; 8] = b"moeshlf2";
 const NONCE: usize = 12;
 const TAG: usize = 16;
 /// Bytes behind the words of a state that say its origin ([`Shelf::mark`]).
@@ -118,10 +124,68 @@ pub struct Point {
 
 struct Entry {
     point: Point,
+    /// Of the state and its head.
     bytes: u64,
+    /// The end of the state file: another file under this name does not have it.
+    seal: [u8; TAG],
+    /// The state file has the pages and the mark in it ([`MAGIC_STATE`]).
+    old: bool,
     last_used: u64,
     /// Made under another origin, or before states said theirs.
     foreign: bool,
+}
+
+/// What a head says about a state.
+struct Head {
+    point: Point,
+    seal: [u8; TAG],
+    /// Of the state file.
+    bytes: u64,
+    old: bool,
+    mark: [u8; MARK],
+}
+
+impl Head {
+    fn body(&self) -> Vec<u8> {
+        let mut body = Vec::with_capacity(64 + self.point.pages.len() * 32 + MARK + TAG);
+        body.extend((self.point.len as u64).to_le_bytes());
+        body.extend((self.point.pages.len() as u64).to_le_bytes());
+        for p in &self.point.pages {
+            body.extend(p);
+        }
+        body.extend(self.seal);
+        body.extend(self.bytes.to_le_bytes());
+        body.extend(u64::from(self.old).to_le_bytes());
+        body.extend(self.mark);
+        body
+    }
+
+    fn parse(name: Name, body: &[u8]) -> Option<Head> {
+        let (point, rest) = split_state(name, body)?;
+        let (seal, rest) = rest.split_first_chunk::<TAG>()?;
+        let (bytes, rest) = rest.split_first_chunk::<8>()?;
+        let (old, rest) = rest.split_first_chunk::<8>()?;
+        Some(Head {
+            point,
+            seal: *seal,
+            bytes: u64::from_le_bytes(*bytes),
+            old: u64::from_le_bytes(*old) != 0,
+            mark: rest.try_into().ok()?,
+        })
+    }
+}
+
+/// Bytes and seconds since the shelf was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Traffic {
+    /// Bytes written, whatever became of them.
+    pub written: u64,
+    /// Bytes read.
+    pub read: u64,
+    /// Seconds spent reading files.
+    pub read_s: f64,
+    /// Seconds spent checking and decrypting what was read.
+    pub open_s: f64,
 }
 
 /// The index of a directory of records. All calls block on the disk; see [`crate::shelf`].
@@ -133,6 +197,11 @@ pub struct Shelf {
     points: HashMap<Name, Entry>,
     /// Bytes of each page.
     pages: HashMap<Name, u64>,
+    /// How many states, there or held, need a page, whether or not it is there.
+    needed: HashMap<Name, u32>,
+    /// Pages that are there and that nobody needs.
+    loose: HashSet<Name>,
+    traffic: Traffic,
     bytes: u64,
     clock: u64,
     day: (u64, u64),
@@ -271,6 +340,9 @@ impl Shelf {
             names: derive(b"names"),
             points: HashMap::new(),
             pages: HashMap::new(),
+            needed: HashMap::new(),
+            loose: HashSet::new(),
+            traffic: Traffic::default(),
             bytes: 0,
             clock: 0,
             day: (today(), 0),
@@ -303,14 +375,16 @@ impl Shelf {
         self.config.dir.join(format!("{kind}-{}", hex(name)))
     }
 
-    /// Finds the records of an earlier run.
+    /// Finds the records of an earlier run. Reads the heads, and a whole state only where an
+    /// earlier version wrote no head; it gets one.
     fn look_around(&mut self) -> Result<()> {
-        let mut points = Vec::new();
+        let mut heads = Vec::new();
+        let mut states = HashMap::new();
         for file in fs::read_dir(&self.config.dir)? {
             let file = file?;
             let text = file.file_name().to_string_lossy().into_owned();
             let ours = |t: &str| {
-                (t.starts_with("p-") || t.starts_with("s-"))
+                ["p-", "s-", "h-"].iter().any(|kind| t.starts_with(kind))
                     && unhex(t.get(2..).unwrap_or("")).is_some()
             };
             if text.strip_suffix(".tmp").is_some_and(ours) {
@@ -326,39 +400,129 @@ impl Shelf {
             }
             let name = unhex(&text[2..]).expect("checked above");
             let meta = file.metadata()?;
-            if text.starts_with("p-") {
-                self.pages.insert(name, meta.len());
-                self.bytes += meta.len();
-            } else {
-                points.push((meta.modified().unwrap_or(UNIX_EPOCH), name, meta.len()));
+            let time = meta.modified().unwrap_or(UNIX_EPOCH);
+            match text.as_bytes()[0] {
+                b'p' => {
+                    self.pages.insert(name, meta.len());
+                    self.loose.insert(name);
+                    self.bytes += meta.len();
+                }
+                b's' => {
+                    states.insert(name, (time, meta.len()));
+                }
+                _ => heads.push((name, meta.len())),
             }
         }
-        points.sort_unstable();
-        for (_, name, bytes) in points {
-            self.bytes += bytes;
+        let mut found = Vec::new();
+        for (name, bytes) in heads {
             // Of another key, or damaged: `get` removes it.
-            let Ok(body) = self.get('s', &name, bytes) else {
+            let Ok((body, _)) = self.get('h', &name, bytes) else {
                 continue;
             };
-            let Some((point, _)) = split_state(name, &body) else {
-                self.remove('s', &name, bytes);
+            let head = Head::parse(name, &body);
+            let state = states.get(&name);
+            match head.zip(state) {
+                Some((head, &(time, size))) if head.bytes == size => {
+                    states.remove(&name);
+                    found.push((time, head, bytes));
+                }
+                // The state is gone, or it is not the one that is meant.
+                _ => {
+                    let _ = fs::remove_file(self.path('h', &name));
+                }
+            }
+        }
+        let mut headless = Vec::new();
+        for (name, (time, bytes)) in states {
+            if !starts_with(&self.path('s', &name), MAGIC) {
+                // The process ended between the state and its head.
+                let _ = fs::remove_file(self.path('s', &name));
+                continue;
+            }
+            let Ok((body, seal)) = self.get('s', &name, bytes) else {
                 continue;
             };
-            let foreign = !body.ends_with(&self.mark());
-            self.clock += 1;
-            self.points.insert(
-                name,
-                Entry {
-                    point,
-                    bytes,
-                    last_used: self.clock,
-                    foreign,
-                },
-            );
+            let Some((point, rest)) = split_state(name, &body) else {
+                let _ = fs::remove_file(self.path('s', &name));
+                continue;
+            };
+            let head = Head {
+                point,
+                seal,
+                bytes,
+                old: true,
+                mark: *rest.last_chunk().unwrap_or(&[0; MARK]),
+            };
+            headless.push((name, head.mark));
+            found.push((time, head, 0));
+        }
+        found.sort_unstable_by_key(|(time, head, _)| (*time, head.point.name));
+        for (_, head, bytes) in found {
+            let foreign = head.mark != self.mark();
+            self.add_state(head, bytes, foreign);
         }
         self.drop_loose_pages();
         self.shrink_to(self.config.max_bytes);
+        // The next start need not read them. Without a head they are read again.
+        for (name, mark) in headless {
+            let Some(e) = self.points.get(&name) else {
+                continue;
+            };
+            let point = e.point.clone();
+            let head = Head {
+                point: point.clone(),
+                seal: e.seal,
+                bytes: e.bytes,
+                old: true,
+                mark,
+            };
+            self.hold(&point);
+            let written = self.put('h', &name, head.body());
+            self.release(&name);
+            if let (Ok((more, _)), Some(e)) = (written, self.points.get_mut(&name)) {
+                e.bytes += more;
+            }
+        }
         Ok(())
+    }
+
+    /// Counts a state in; `more`: bytes of its head.
+    fn add_state(&mut self, head: Head, more: u64, foreign: bool) {
+        self.clock += 1;
+        self.bytes += head.bytes + more;
+        self.need(&head.point.pages);
+        let entry = Entry {
+            bytes: head.bytes + more,
+            seal: head.seal,
+            old: head.old,
+            last_used: self.clock,
+            foreign,
+            point: head.point,
+        };
+        self.points.insert(entry.point.name, entry);
+    }
+
+    /// One more state needs these pages.
+    fn need(&mut self, pages: &[Name]) {
+        for p in pages {
+            *self.needed.entry(*p).or_insert(0) += 1;
+            self.loose.remove(p);
+        }
+    }
+
+    /// One state less needs them.
+    fn need_no_more(&mut self, pages: &[Name]) {
+        for p in pages {
+            if let Some(n) = self.needed.get_mut(p) {
+                *n -= 1;
+                if *n == 0 {
+                    self.needed.remove(p);
+                    if self.pages.contains_key(p) {
+                        self.loose.insert(*p);
+                    }
+                }
+            }
+        }
     }
 
     fn read_day(&mut self) {
@@ -434,35 +598,75 @@ impl Shelf {
     /// The state after all of `tokens`.
     pub fn point(&self, tokens: &[u32]) -> Point {
         let pages = self.page_names(tokens);
-        let mut name = self.chain(pages.last(), &tokens[pages.len() * self.config.page..]);
-        // A state after a whole page is not that page.
-        name[0] ^= 0x80;
+        let rest = &tokens[pages.len() * self.config.page..];
         Point {
-            name,
+            name: self.state_name(pages.last(), rest),
             len: tokens.len(),
             pages,
         }
     }
 
+    /// The name of the state after the pages up to `last` and the tokens behind them.
+    fn state_name(&self, last: Option<&Name>, rest: &[u32]) -> Name {
+        let mut name = self.chain(last, rest);
+        // A state after a whole page is not that page.
+        name[0] ^= 0x80;
+        name
+    }
+
+    /// Bytes and seconds so far.
+    pub fn traffic(&self) -> Traffic {
+        self.traffic
+    }
+
     /// Keeps a state and its pages while it is written or read, whatever else is put away.
     pub fn hold(&mut self, point: &Point) {
+        self.need(&point.pages);
         self.held.push(point.clone());
     }
 
     /// Ends one [`Shelf::hold`].
     pub fn release(&mut self, name: &Name) {
         if let Some(i) = self.held.iter().position(|p| p.name == *name) {
-            self.held.swap_remove(i);
+            let point = self.held.swap_remove(i);
+            self.need_no_more(&point.pages);
         }
     }
 
-    /// Pages that must stay: of held states and of those that are there.
-    fn needed(&self) -> HashSet<Name> {
-        let there = self.points.values().map(|e| &e.point);
-        there
-            .chain(&self.held)
-            .flat_map(|p| p.pages.iter().copied())
-            .collect()
+    /// Removes states of the beginning of `tokens` that the one after all of them, `point`,
+    /// replaces: its conversation goes on from there. The one before it stays, for a client that
+    /// takes its last turn back, and further ones each about half as long as the next, for one
+    /// that goes back farther. What went costs reading more again, never a wrong token. Returns
+    /// how many went.
+    pub fn drop_superseded(&mut self, point: &Point, tokens: &[u32]) -> usize {
+        let before = |p: &Point| {
+            let n = p.pages.len();
+            p.len < point.len.min(tokens.len())
+                && n <= point.pages.len()
+                && p.pages.last() == point.pages[..n].last()
+                && self.state_name(p.pages.last(), &tokens[n * self.config.page..p.len]) == p.name
+        };
+        let mut line: Vec<(usize, Name)> = self
+            .points
+            .values()
+            .filter(|e| !e.foreign && before(&e.point))
+            .map(|e| (e.point.len, e.point.name))
+            .collect();
+        line.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
+        let mut gone = 0;
+        let mut kept = line.first().map_or(0, |(len, _)| *len);
+        for i in 1..line.len() {
+            let (len, name) = line[i];
+            let next = line.get(i + 1).map_or(0, |(len, _)| *len);
+            if 2 * next < kept || self.held.iter().any(|h| h.name == name) {
+                kept = len;
+            } else {
+                self.remove_state(&name);
+                gone += 1;
+            }
+        }
+        self.drop_loose_pages();
+        gone
     }
 
     /// Whether the page is there.
@@ -508,8 +712,11 @@ impl Shelf {
         }
         let mut body = Vec::with_capacity(words.len() * 4 + TAG);
         body.extend(words.iter().flat_map(|w| w.to_le_bytes()));
-        let bytes = self.put('p', name, body)?;
+        let (bytes, _) = self.put('p', name, body)?;
         self.pages.insert(*name, bytes);
+        if !self.needed.contains_key(name) {
+            self.loose.insert(*name);
+        }
         Ok(true)
     }
 
@@ -523,44 +730,49 @@ impl Shelf {
                 return Ok(false);
             }
             // The same name without the mark.
-            Some(e) => {
-                let bytes = e.bytes;
-                self.remove('s', &point.name, bytes);
-            }
+            Some(_) => self.remove_state(&point.name),
             None => {}
         }
         if !point.pages.iter().all(|p| self.pages.contains_key(p)) {
             return Err(ShelfError::Setup("a page of the state is missing".into()));
         }
-        let mut body =
-            Vec::with_capacity(16 + point.pages.len() * 32 + words.len() * 4 + MARK + TAG);
-        body.extend((point.len as u64).to_le_bytes());
-        body.extend((point.pages.len() as u64).to_le_bytes());
-        for p in &point.pages {
-            body.extend(p);
-        }
+        let mut body = Vec::with_capacity(words.len() * 4 + TAG);
         body.extend(words.iter().flat_map(|w| w.to_le_bytes()));
-        body.extend(self.mark());
         self.hold(point);
-        let written = self.put('s', &point.name, body);
+        let written = self.put_state(point, body);
         self.release(&point.name);
-        let bytes = written?;
-        self.points.insert(
-            point.name,
-            Entry {
-                point: point.clone(),
-                bytes,
-                last_used: self.clock,
-                foreign: false,
-            },
-        );
+        let (head, more) = written?;
+        // `put` has counted both files already.
+        self.bytes -= head.bytes + more;
+        self.add_state(head, more, false);
         Ok(true)
+    }
+
+    /// The state, then its head: a state without one does not count.
+    fn put_state(&mut self, point: &Point, body: Vec<u8>) -> Result<(Head, u64)> {
+        let (bytes, seal) = self.put('s', &point.name, body)?;
+        let head = Head {
+            point: point.clone(),
+            seal,
+            bytes,
+            old: false,
+            mark: self.mark(),
+        };
+        match self.put('h', &point.name, head.body()) {
+            Ok((more, _)) => Ok((head, more)),
+            Err(e) => {
+                let _ = fs::remove_file(self.path('s', &point.name));
+                self.bytes = self.bytes.saturating_sub(bytes);
+                Err(e)
+            }
+        }
     }
 
     /// The rows of a page.
     pub fn page(&mut self, name: &Name) -> Result<Vec<u32>> {
         let bytes = *self.pages.get(name).ok_or(ShelfError::Damaged)?;
-        words(&self.get('p', name, bytes)?).ok_or(ShelfError::Damaged)
+        let (body, _) = self.get('p', name, bytes)?;
+        words(&body).ok_or(ShelfError::Damaged)
     }
 
     /// The words of a state; it counts as used.
@@ -568,14 +780,42 @@ impl Shelf {
         self.clock += 1;
         let e = self.points.get_mut(name).ok_or(ShelfError::Damaged)?;
         e.last_used = self.clock;
-        let bytes = e.bytes;
-        let body = self.get('s', name, bytes)?;
-        let (_, rest) = split_state(*name, &body).ok_or(ShelfError::Damaged)?;
-        let rest = rest.strip_suffix(&self.mark());
-        rest.and_then(words).ok_or(ShelfError::Damaged)
+        if e.foreign {
+            return Err(ShelfError::Damaged);
+        }
+        let (bytes, seal, old) = (e.bytes, e.seal, e.old);
+        let (body, found) = self.get('s', name, bytes)?;
+        let rest = if found != seal {
+            // Whole, but not the one the head was written for.
+            None
+        } else if old {
+            let rest = split_state(*name, &body).map(|(_, rest)| rest);
+            rest.and_then(|r| r.strip_suffix(&self.mark()))
+        } else {
+            Some(&body[..])
+        };
+        match rest.and_then(words) {
+            Some(words) => Ok(words),
+            None => {
+                self.remove_state(name);
+                Err(ShelfError::Damaged)
+            }
+        }
     }
 
-    fn put(&mut self, kind: char, name: &Name, mut body: Vec<u8>) -> Result<u64> {
+    /// Bytes of the file and its last ones.
+    fn put(&mut self, kind: char, name: &Name, body: Vec<u8>) -> Result<(u64, [u8; TAG])> {
+        let magic = if kind == 's' { MAGIC_STATE } else { MAGIC };
+        self.put_as(magic, kind, name, body)
+    }
+
+    fn put_as(
+        &mut self,
+        magic: &[u8; 8],
+        kind: char,
+        name: &Name,
+        mut body: Vec<u8>,
+    ) -> Result<(u64, [u8; TAG])> {
         let bytes = (HEAD + body.len() + TAG) as u64;
         let day = today();
         if self.day.0 != day {
@@ -607,7 +847,7 @@ impl Shelf {
                 }
                 other => other?,
             };
-            f.write_all(MAGIC)?;
+            f.write_all(magic)?;
             f.write_all(&nonce)?;
             f.write_all(&body)?;
             f.write_all(&tag)?;
@@ -618,6 +858,7 @@ impl Shelf {
         })();
         // What was tried counts: it wore the disk.
         self.day.1 += bytes;
+        self.traffic.written += bytes;
         let _ = fs::write(
             self.config.dir.join(DAY_FILE),
             format!("{} {}\n", self.day.0, self.day.1),
@@ -627,19 +868,25 @@ impl Shelf {
             return Err(e.into());
         }
         self.bytes += bytes;
-        Ok(bytes)
+        Ok((bytes, tag.into()))
     }
 
-    /// Reads and opens a record; one that does not open is removed.
-    fn get(&mut self, kind: char, name: &Name, bytes: u64) -> Result<Vec<u8>> {
+    /// Reads and opens a record: what is in it, and its last bytes. One that does not open is
+    /// removed.
+    fn get(&mut self, kind: char, name: &Name, bytes: u64) -> Result<(Vec<u8>, [u8; TAG])> {
+        let begun = Instant::now();
         let read = (|| {
             let mut f = fs::File::open(self.path(kind, name))?;
-            let mut all = Vec::with_capacity(bytes as usize);
+            let mut all = Vec::with_capacity(usize::try_from(bytes).unwrap_or(0));
             f.read_to_end(&mut all)?;
             Ok::<_, io::Error>(all)
         })();
+        self.traffic.read_s += begun.elapsed().as_secs_f64();
+        let begun = Instant::now();
         let opened = read.map_err(ShelfError::Io).and_then(|mut all| {
-            if all.len() < HEAD + TAG || &all[..MAGIC.len()] != MAGIC {
+            self.traffic.read += all.len() as u64;
+            let known = all.starts_with(MAGIC) || kind == 's' && all.starts_with(MAGIC_STATE);
+            if all.len() < HEAD + TAG || !known {
                 return Err(ShelfError::Damaged);
             }
             let nonce: [u8; NONCE] = all[MAGIC.len()..HEAD].try_into().expect("length");
@@ -655,35 +902,42 @@ impl Shelf {
                     &Tag::from(tag),
                 )
                 .map_err(|_| ShelfError::Damaged)?;
-            Ok(body)
+            Ok((body, tag))
         });
+        self.traffic.open_s += begun.elapsed().as_secs_f64();
         if opened.is_err() {
-            self.remove(kind, name, bytes);
+            match kind {
+                'p' => self.remove_page(name),
+                's' if self.points.contains_key(name) => self.remove_state(name),
+                _ => {
+                    let _ = fs::remove_file(self.path(kind, name));
+                }
+            }
         }
         opened
     }
 
-    fn remove(&mut self, kind: char, name: &Name, bytes: u64) {
-        let _ = fs::remove_file(self.path(kind, name));
+    fn remove_page(&mut self, name: &Name) {
+        let _ = fs::remove_file(self.path('p', name));
+        self.loose.remove(name);
+        let bytes = self.pages.remove(name).unwrap_or(0);
         self.bytes = self.bytes.saturating_sub(bytes);
-        if kind == 'p' {
-            self.pages.remove(name);
-        } else {
-            self.points.remove(name);
+    }
+
+    /// The head goes first: what is left of a state does not count.
+    fn remove_state(&mut self, name: &Name) {
+        let _ = fs::remove_file(self.path('h', name));
+        let _ = fs::remove_file(self.path('s', name));
+        if let Some(e) = self.points.remove(name) {
+            self.bytes = self.bytes.saturating_sub(e.bytes);
+            self.need_no_more(&e.point.pages);
         }
     }
 
     /// Removes pages no state needs.
     pub fn drop_loose_pages(&mut self) {
-        let needed = self.needed();
-        let loose: Vec<(Name, u64)> = self
-            .pages
-            .iter()
-            .filter(|(n, _)| !needed.contains(*n))
-            .map(|(n, b)| (*n, *b))
-            .collect();
-        for (name, bytes) in loose {
-            self.remove('p', &name, bytes);
+        for name in std::mem::take(&mut self.loose) {
+            self.remove_page(&name);
         }
     }
 
@@ -699,14 +953,21 @@ impl Shelf {
                 .iter()
                 .filter(|(n, _)| self.held.iter().all(|h| h.name != **n))
                 .min_by_key(|(_, e)| (!e.foreign, e.last_used))
-                .map(|(n, e)| (*n, e.bytes));
-            let Some((name, size)) = oldest else {
+                .map(|(n, _)| *n);
+            let Some(name) = oldest else {
                 return;
             };
-            self.remove('s', &name, size);
+            self.remove_state(&name);
             self.drop_loose_pages();
         }
     }
+}
+
+/// Whether a file begins like this; `false` too if it cannot be read.
+fn starts_with(path: &Path, magic: &[u8; 8]) -> bool {
+    let mut begin = [0; 8];
+    let read = fs::File::open(path).and_then(|mut f| f.read_exact(&mut begin));
+    read.is_ok() && begin == *magic
 }
 
 /// What a record is bound to besides its content.
@@ -760,7 +1021,7 @@ mod tests {
         body.extend(1u64.to_le_bytes());
         body.extend(point.pages[0]);
         body.extend([9u8; 40]);
-        s.put('s', &point.name, body).unwrap();
+        s.put_as(MAGIC, 's', &point.name, body).unwrap();
         drop(s);
         let mut s = open();
         assert!(!s.is_empty() && s.best(&tokens, 3).is_none() && !s.has_point(&point.name));
@@ -770,11 +1031,50 @@ mod tests {
         let files = fs::read_dir(&dir).unwrap().flatten();
         let records = files.filter(|f| {
             let name = f.file_name().to_string_lossy().into_owned();
-            name.starts_with("p-") || name.starts_with("s-")
+            ["p-", "s-", "h-"].iter().any(|k| name.starts_with(k))
         });
         let on_disk: u64 = records.map(|f| f.metadata().unwrap().len()).sum();
         assert_eq!(s.bytes(), on_disk);
         drop(s);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A state of 0.2.3 of the same origin goes on, and gets a head, so that the next start does
+    /// not read it whole. The file itself stays as it was, for whoever goes back.
+    #[test]
+    fn a_state_with_its_pages_in_front_gets_a_head() {
+        let dir = std::env::temp_dir().join(format!("moe-shelf-old-{}", std::process::id()));
+        let open = || {
+            Shelf::open(ShelfConfig {
+                dir: dir.clone(),
+                keep: Keep::Restarts,
+                max_bytes: 1 << 24,
+                max_bytes_per_day: 1 << 24,
+                page: 2,
+                origin: "here".into(),
+            })
+            .unwrap()
+        };
+        let mut s = open();
+        let point = s.point(&[1, 2, 3]);
+        s.put_page(&point.pages[0], &[7, 8]).unwrap();
+        let mut body = Vec::new();
+        body.extend(3u64.to_le_bytes());
+        body.extend(1u64.to_le_bytes());
+        body.extend(point.pages[0]);
+        body.extend(vec![9u8; 40_000]);
+        body.extend(s.mark());
+        s.put_as(MAGIC, 's', &point.name, body).unwrap();
+        let file = s.path('s', &point.name);
+        let before = fs::read(&file).unwrap();
+        drop(s);
+        for read in [40_000..50_000, 0..1_000] {
+            let mut s = open();
+            assert!(read.contains(&s.traffic().read), "{}", s.traffic().read);
+            assert_eq!(s.best(&[1, 2, 3], 3), Some(point.clone()));
+            assert_eq!(s.state(&point.name).unwrap(), vec![0x0909_0909; 10_000]);
+        }
+        assert_eq!(fs::read(&file).unwrap(), before);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

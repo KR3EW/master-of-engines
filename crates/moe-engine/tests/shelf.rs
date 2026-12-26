@@ -101,7 +101,7 @@ fn records(dir: &Path) -> Vec<PathBuf> {
         .map(|f| f.unwrap().path())
         .filter(|p| {
             let n = p.file_name().unwrap().to_string_lossy().into_owned();
-            n.starts_with("p-") || n.starts_with("s-")
+            ["p-", "s-", "h-"].iter().any(|kind| n.starts_with(kind))
         })
         .collect();
     list.sort();
@@ -195,8 +195,8 @@ fn a_damaged_record_is_never_handed_out() {
         s.drop_loose_pages();
         put(&mut s, &long).unwrap();
         let files = records(&dir.0);
-        assert_eq!(files.len(), 7);
-        let file = &files[(mix(&mut seed) % 7) as usize];
+        assert_eq!(files.len(), 8, "six pages, the state and its head");
+        let file = &files[(mix(&mut seed) % 8) as usize];
         let mut bytes = fs::read(file).unwrap();
         match round % 4 {
             0 => {
@@ -219,6 +219,13 @@ fn a_damaged_record_is_never_handed_out() {
         if round % 8 >= 4 {
             drop(s);
             s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        }
+        // While the shelf is open nothing is read from a head.
+        let head = file.file_name().unwrap().to_string_lossy();
+        let head = head.starts_with("h-");
+        if head && round % 8 < 4 {
+            assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
+            continue;
         }
         match take(&mut s, &long) {
             None => {}
@@ -428,6 +435,10 @@ fn random_use_gives_back_what_was_put() {
                     let more = text(mix(&mut rng), n);
                     chats[c].extend(more);
                     put(&mut s, &chats[c]).unwrap();
+                    if mix(&mut rng).is_multiple_of(2) {
+                        let point = s.point(&chats[c]);
+                        s.drop_superseded(&point, &chats[c]);
+                    }
                     longest.insert(c, chats[c].len());
                     assert_eq!(take(&mut s, &chats[c]).unwrap().unwrap(), chats[c].len());
                 }
@@ -445,4 +456,131 @@ fn random_use_gives_back_what_was_put() {
         }
         assert!(!longest.is_empty());
     }
+}
+
+/// A conversation leaves one state per turn. Those a client can hardly go back to make room.
+#[test]
+fn a_growing_conversation_keeps_few_states_and_can_still_go_back() {
+    let dir = Dir::new("superseded");
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    let long = text(1, 4000);
+    let turn = |n: usize| 100 + 39 * n;
+    for n in 0..100 {
+        let now = &long[..turn(n)];
+        put(&mut s, now).unwrap();
+        let point = s.point(now);
+        s.drop_superseded(&point, now);
+        assert!(s.len() <= 9, "{} states after {n} turns", s.len());
+        assert_eq!(take(&mut s, now).unwrap().unwrap(), turn(n));
+        if n > 0 {
+            // The last turn taken back.
+            let before = turn(n - 1);
+            assert_eq!(take(&mut s, &long[..before + 5]).unwrap().unwrap(), before);
+        }
+        // Farther back at least about half of what was read is found.
+        for at in (400..turn(n)).step_by(500) {
+            let found = take(&mut s, &long[..at]).map_or(0, |r| r.unwrap());
+            assert!(3 * found + 200 >= at, "{found} of {at} after {n} turns");
+        }
+    }
+    let files = records(&dir.0).len();
+    assert_eq!(files, turn(99) / PAGE + 2 * s.len());
+    // Nothing but the count of the files changes over a restart.
+    let states = s.len();
+    drop(s);
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!((s.len(), records(&dir.0).len()), (states, files));
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), turn(99));
+}
+
+/// Two conversations that differ only behind their last whole page have the same pages. Neither
+/// is the beginning of the other.
+#[test]
+fn a_state_of_another_conversation_is_not_superseded() {
+    let dir = Dir::new("siblings");
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    let mine = text(1, 300);
+    let mut others = Vec::new();
+    for (i, len) in [100, 104, 108].into_iter().enumerate() {
+        let mut other = mine[..96].to_vec();
+        other.extend(text(50 + i as u64, len - 96));
+        put(&mut s, &other).unwrap();
+        others.push(other);
+    }
+    for len in [98, 150, 200, 250, 300] {
+        put(&mut s, &mine[..len]).unwrap();
+        let point = s.point(&mine[..len]);
+        s.drop_superseded(&point, &mine[..len]);
+    }
+    for other in &others {
+        assert_eq!(take(&mut s, other).unwrap().unwrap(), other.len());
+    }
+    assert_eq!(take(&mut s, &mine).unwrap().unwrap(), 300);
+    // What is being read or written stays, however old it is.
+    let old = s.best(&mine, 250).unwrap();
+    s.hold(&old);
+    let more: Vec<u32> = [mine.clone(), text(9, 200)].concat();
+    for len in [400, 450, 500] {
+        put(&mut s, &more[..len]).unwrap();
+        let point = s.point(&more[..len]);
+        s.drop_superseded(&point, &more[..len]);
+    }
+    assert_eq!(take(&mut s, &more[..old.len]).unwrap().unwrap(), old.len);
+    s.release(&old.name);
+}
+
+/// The process ended between a state and its head, or a file is not the one its head means.
+#[test]
+fn a_state_counts_only_with_the_head_that_was_written_for_it() {
+    let dir = Dir::new("heads");
+    let long = text(1, 100);
+    let of = |kind: &str| {
+        let files = records(&dir.0);
+        let is = |p: &&PathBuf| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with(kind)
+        };
+        files.iter().find(is).cloned()
+    };
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    put(&mut s, &long).unwrap();
+    let (state_file, head_file) = (of("s-").unwrap(), of("h-").unwrap());
+    drop(s);
+    for lost in [&head_file, &state_file] {
+        fs::remove_file(lost).unwrap();
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        assert!(s.is_empty() && s.bytes() == 0 && records(&dir.0).is_empty());
+        put(&mut s, &long).unwrap();
+    }
+    // The same state written twice: the first file opens under this name and has the right
+    // length, but the head was written for the second.
+    let first = fs::read(&state_file).unwrap();
+    fs::remove_file(&head_file).unwrap();
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    put(&mut s, &long).unwrap();
+    fs::write(&state_file, &first).unwrap();
+    assert!(take(&mut s, &long).unwrap().is_err());
+    assert!(s.best(&long, 100).is_none());
+    put(&mut s, &long).unwrap();
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
+}
+
+/// Opening reads heads, not states: those of a large model have more than 30 MB each.
+#[test]
+fn opening_does_not_read_the_states() {
+    let dir = Dir::new("opening");
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    let long = text(1, 200);
+    for len in (50..200).step_by(25) {
+        let point = s.point(&long[..len]);
+        for (i, name) in point.pages.iter().enumerate() {
+            s.put_page(name, &rows(&long, i)).unwrap();
+        }
+        s.put_point(&point, &vec![7; 50_000]).unwrap();
+    }
+    let bytes = s.bytes();
+    drop(s);
+    let s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!((s.len(), s.bytes()), (6, bytes));
+    assert!(s.traffic().read < 10_000, "{} bytes read", s.traffic().read);
 }
