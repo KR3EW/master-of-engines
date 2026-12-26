@@ -367,17 +367,29 @@ fn a_prompt_that_stopped_may_go_to_disk() {
             turn(&engine, chat);
         }
         wait("all are on disk", || engine.stats().disk_saved >= 4);
-        let long = Request {
-            seed: Some(3),
-            sampler: SamplerParams::greedy(),
-            ..Request::new(words(50, 14_000), 4)
-        };
-        let answer = engine.generate(long).unwrap();
-        let read: Vec<usize> = chats.iter_mut().map(|chat| turn(&engine, chat)).collect();
-        let (_, end) = answer.collect().unwrap();
-        let stats = engine.stats();
+        // It may be read before this thread gets to ask the others; then once more.
+        let (mut read, mut end, mut stats);
+        let mut tries = 0;
+        loop {
+            let long = Request {
+                seed: Some(3),
+                sampler: SamplerParams::greedy(),
+                ..Request::new(words(50 + tries, 14_000), 4)
+            };
+            let answer = engine.generate(long).unwrap();
+            read = chats
+                .iter_mut()
+                .map(|chat| turn(&engine, chat))
+                .collect::<Vec<_>>();
+            (_, end) = answer.collect().unwrap();
+            stats = engine.stats();
+            tries += 1;
+            if stats.read_pauses > 0 || room < 60 || tries == 50 {
+                break;
+            }
+        }
         println!(
-            "room {room}: {} stops, {} saved, {} fetched, read again {read:?}",
+            "room {room}, {tries} tries: {} stops, {} saved, {} fetched, read again {read:?}",
             stats.read_pauses, stats.disk_saved, stats.disk_fetched
         );
         assert_eq!((end.finish, end.cached_tokens), (Finish::Length, 0));

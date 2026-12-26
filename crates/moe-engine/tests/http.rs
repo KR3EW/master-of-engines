@@ -137,6 +137,27 @@ impl There {
         stream_
     }
 
+    /// Requests that are served and that wait, as the server says.
+    async fn places(&self) -> (u64, u64) {
+        let mut stream = TcpStream::connect(self.addr).await.unwrap();
+        let ask = b"GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+        stream.write_all(ask).await.unwrap();
+        let text = rest(&mut stream).await;
+        let body = text.split("\r\n\r\n").nth(1).unwrap();
+        let said: serde_json::Value = serde_json::from_str(body).unwrap();
+        let count = |what: &str| said["requests"][what].as_u64().unwrap();
+        (count("active"), count("queued"))
+    }
+
+    async fn until_places(&self, active: u64, queued: u64) {
+        let begun = Instant::now();
+        while self.places().await != (active, queued) {
+            let late = begun.elapsed() > Duration::from_secs(60);
+            assert!(!late, "{active} and {queued}: {:?}", self.places().await);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The status of a short question.
     async fn status(&self) -> String {
         let text = rest(&mut self.ask(5, false).await).await;
@@ -185,6 +206,7 @@ async fn answers_that_nobody_fetches_have_a_limit() {
     t.until("the engine is done", |s| s.completed == 1).await;
     assert!(t.status().await.contains("503"));
     drop(sleeps);
+    t.until_places(0, 0).await;
     assert_eq!(t.status().await, "HTTP/1.1 200 OK");
 }
 
@@ -239,9 +261,9 @@ async fn who_leaves_the_queue_is_not_computed() {
         for _ in 0..5 {
             waiting.push(t.ask(5000, stream).await);
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        t.until_places(1, 5).await;
         drop(waiting);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        t.until_places(1, 0).await;
         drop(first);
         assert_eq!(t.status().await, "HTTP/1.1 200 OK");
         assert_eq!(t.engine.stats().requests, 2, "stream {stream}");
