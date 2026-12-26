@@ -334,8 +334,57 @@ a wrong token.
   used, and the conversations are read again from their text. That holds for another package of the same
   driver version too. With `--disk-keep restarts` such files stay, encrypted, with the key beside them, until
   `--disk-bytes` needs their space: whoever goes back to the earlier version can use them again.
+- **What a longer state of the same conversation replaces goes** at once. The one before it stays, and further ones each
+  about half as long as the next. A client that goes back between two of them has more read again, with the same answer.
+- **A disk that hangs or is slower than reading the prompt again** is not waited for. The prompt is read, and the log
+  says so (`conversation_not_fetched`).
 - **To get rid of all files,** stop the server and empty the directory, `shelf.key` included. The next start
   makes a new key.
+
+#### When it pays, what it writes, and which disk
+
+All numbers here are computed for Mistral 5 Nano, from the number formats and from the token counts of one person's agents
+over three and a half busy days. Nothing of it has been measured on a device.
+
+- **It pays as soon as you go back and forth between more long conversations than fit into memory.** The start log says
+  how many fit (`conversation_room`). Without a disk every change to one that does not fit reads it again from its text.
+  With one conversation at a time, or with short ones, you do not need it.
+- **What is written is only what is new:** every page once, and a state of about 32 MB per finished turn.
+
+| Format | One conversation of 500,000 tokens | Written on such a busy day | Back from several hard disks (0.65 GB/s) | From an SSD (1.7 GB/s) |
+|---|---:|---:|---:|---:|
+| `f32` | 11.5 GB | 860 to 920 GB | 18 s | 7 s |
+| `f16` | 5.8 GB | 370 to 510 GB | 9 s | 3 s |
+| `fp8` | 3.0 GB | 150 to 310 GB | 5 s | 2 s |
+
+- **A hard disk is enough.** A single one gives about 0.2 GB/s and takes three times as long as the table says, still
+  far less than reading again. While one conversation comes back others are computed, so with several of them the faster
+  disk makes hardly a difference. If only one request runs at a time and it is the one that waits, an SSD saves the
+  seconds between the last two columns.
+- **An SSD wears out by writing.** Common ones are guaranteed for 600 TB per TB of size. With 900 GB a day that is less
+  than two years for 1 TB; with the default limit of 200 GB a day it is about eight.
+- **The defaults (`100G`, and `200G` a day) are careful, not generous.** They are not enough for several agents with
+  long conversations: above the daily limit nothing more is written, and what does not fit into memory is read again.
+  The start log compares the limits with `--max-context` and `--users` and names values that would do (event
+  `disk_room`). On a hard disk you can use them without a second thought.
+
+To see whether it works, look at `cache` in `/v1/moe/stats`:
+
+| Counter | |
+|---|---|
+| `disk_fetched`, `disk_fetched_tokens`, `disk_bytes_read` | Conversations that came back, their tokens, the bytes read for them. |
+| `disk_fetch_seconds`, `disk_fetch_longest_s` | How long requests waited for that once it was their turn, all together and the longest. |
+| `disk_read_seconds`, `disk_open_seconds` | Of it, reading the files, and checking and decrypting them. |
+| `read_again`, `read_again_tokens` | Prompts that continued a conversation whose memory had been given away and that did not come from disk, and the tokens read once more. **With a disk that keeps up this stays near 0.** It is counted without `--disk-dir` too. |
+| `disk_saved`, `disk_pages_written`, `disk_bytes_written` | Conversations, new pages and bytes written since the start. |
+| `disk_errors`, `disk_fetch_slow` | Writes and reads that failed or were refused by a limit, and waits that were given up. |
+
+The log has a line for every conversation that is written, comes back or is read again (`conversation_saved`,
+`conversation_fetched`, `conversation_read_again`), with tokens, bytes and seconds and nothing of the text.
+
+**Set the server up in your client as an OpenAI-compatible endpoint of its own,** not as a service of the model's
+vendor. Some clients leave the reasoning out of earlier answers for services that do not take it. Then what the client
+sends back is not what was written, and every answer is read again from its beginning.
 
 `timings` and `/v1/moe/stats` never mix the two rates: `prompt_per_second` counts computed tokens
 only, `cache_n` the reused ones, `prompt_effective_per_second` both. The engine's `prompt_rates`

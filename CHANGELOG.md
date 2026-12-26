@@ -16,6 +16,14 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
   is on disk already goes first and at once, then idle conversations are written to disk, and answers give way only when a
   quarter of `--keep-free` is left. Memory also goes back while a long prompt is read.
 - **With `--disk-dir` the conversation that would go next is written while others are served,** so that nobody waits for it.
+- **A directory of `--disk-dir` fills more slowly.** Earlier states of a conversation go when a longer one replaces them; until
+  now every turn left about 32 MB. With `--disk-keep restarts` the start reads a small file per conversation instead of its
+  whole state. Conversations in `fp8` and `f16` come back with as many bytes on their way as those in `f32`.
+- **A disk that hangs, or is slower than reading the prompt again, is not waited for.**
+- **The start log says what the limits of `--disk-dir` are enough for,** and what to set if that is tight (event `disk_room`).
+  With `--grow-context` and without a disk it warns if few long conversations stay in memory. The defaults stay.
+- **`/v1/moe/stats` says whether memory and disk are enough:** `cache.read_again_tokens` counts what was read again because its
+  conversation was neither in memory nor on disk. It also counts bytes and waiting times of the disk.
 - Streams that wait for memory or for their turn get a comment line every ten seconds.
 
 ### New switches, off unless you set them
@@ -28,6 +36,11 @@ Not released yet. **Nothing here has run on a device,** and all times are comput
 
 The tokens are the same with every one of them. `docs/server.md` has an example for agents with long conversations, and says
 what to look at in the log and in `/v1/moe/stats`.
+
+### When you update
+
+- Conversations that 0.2.3 saved with `--disk-keep restarts` are read again from their text, once each. If you go back,
+  0.2.3 does not use those of 0.2.4 and removes most of their files.
 
 ### Fixed
 
