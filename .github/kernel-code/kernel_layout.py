@@ -26,9 +26,12 @@ NUMBERS = {
     "wave_size": f"offsetof({BINARY}, base.info.wave_size)",
     "block_size": f"offsetof({BINARY}, base.info.cs.block_size)",
 }
+# Only some versions have these. Each is asked alone.
 # Which user registers hold what: told in the report, not needed to load a kernel.
 USER = f"{BINARY}, base.info.user_sgprs_locs"
 EXTRA = {
+    "symbols_size": f"offsetof({BINARY}, symbols_size)",
+    "inline_mask": f"offsetof({BINARY}, base.info.inline_push_constant_mask)",
     "user_set0": f"offsetof({USER}.descriptor_sets)",
     "user_push": f"offsetof({USER}.shader_data[AC_UD_PUSH_CONSTANTS])",
     "user_inline_push": f"offsetof({USER}.shader_data[AC_UD_INLINE_PUSH_CONSTANTS])",
@@ -60,10 +63,11 @@ def ask(tree, numbers):
 def main():
     tree, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
     found = ask(tree, NUMBERS)
-    try:
-        found |= ask(tree, EXTRA)
-    except (subprocess.CalledProcessError, AssertionError) as e:
-        print(f"no places of the user registers: {e}", file=sys.stderr)
+    for name, number in EXTRA.items():
+        try:
+            found |= ask(tree, {name: number})
+        except subprocess.CalledProcessError:
+            print(f"this version has no {name}", file=sys.stderr)
     out.write_text("".join(f"{k} {v}\n" for k, v in found.items()))
     print(out.read_text(), end="")
 

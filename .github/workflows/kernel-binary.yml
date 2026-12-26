@@ -33,7 +33,7 @@ defaults:
 
 env:
   TOOLS: >-
-    git-core gcc gcc-c++ tar xz patch meson ninja-build bison flex glslang
+    git-core gcc gcc-c++ tar xz patch diffutils meson ninja-build bison flex glslang
     python3-mako python3-packaging python3-pyyaml python3-ply llvm llvm-devel
     vulkan-headers vulkan-loader-devel spirv-tools-devel
     libdrm-devel elfutils-libelf-devel expat-devel zlib-devel libzstd-devel systemd-devel
@@ -84,7 +84,7 @@ jobs:
       - name: Load it
         run: |
           kc="$PWD/.github/kernel-code"
-          cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_binary" "$kc/kernel_binary.c" -lvulkan
+          cc -std=gnu11 -O1 -Wall -Wextra -rdynamic -o "$RUNNER_TEMP/kernel_binary" "$kc/kernel_binary.c" -lvulkan -ldl
           cd "$RUNNER_TEMP"
           mkdir kernels
           tar -xJf "$kc/binary-kernels.tar.xz" -C kernels --strip-components=1 --no-same-owner
@@ -114,11 +114,12 @@ jobs:
           cat result/18a75f4cbf27bcce/checks.tsv
           grep -h '^FAIL' result/*/checks.tsv || true
           cp kernels/18a75f4cbf27bcce.coop.spv result/
-          # What happens is a result, not a condition.
+          # What the driver does is a result, not a condition. Our own check has to stop it.
           status=0
           LD_PRELOAD="$shim" ./kernel_binary broken /opt/mesa/layout.txt result/18a75f4cbf27bcce.coop.spv > result/broken.tsv 2>&1 || status=$?
           echo "exit status $status" >> result/broken.tsv
           cat result/broken.tsv
+          grep -q '^OK.*6 code longer than the record: stopped by our own check' result/broken.tsv || bad=1
           exit "$bad"
 
       - name: Pack
@@ -191,7 +192,7 @@ jobs:
 
       - name: Offer them
         run: |
-          cc -std=gnu11 -O1 -Wall -Wextra -o "$RUNNER_TEMP/kernel_binary" .github/kernel-code/kernel_binary.c -lvulkan
+          cc -std=gnu11 -O1 -Wall -Wextra -rdynamic -o "$RUNNER_TEMP/kernel_binary" .github/kernel-code/kernel_binary.c -lvulkan -ldl
           tar -xJf first/result.tar.xz -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP"
           shim=result/libamdgpu_noop_drm_shim.so
