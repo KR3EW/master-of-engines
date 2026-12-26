@@ -16,6 +16,9 @@ Not released yet.
   whole engine stood still.
 - While such a client was connected, a second Ctrl-C or SIGTERM ended the server only after `MOE_SHUTDOWN_GRACE_S`, not at once.
   In all versions before.
+- `--grow-context`: an answer that was put back for others and found less memory the second time ended with an error that said its
+  tokens were different. They were not; now it ends with `length`.
+- `--grow-context --disk-dir`: a request whose conversation was on disk could wait until the last answer had been read again.
 
 ## 0.2.4
 
