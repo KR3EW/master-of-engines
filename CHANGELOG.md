@@ -35,6 +35,8 @@ Not released yet.
 - `--grow-context`: an answer that was put back for others and found less memory the second time ended with an error that said its
   tokens were different. They were not; now it ends with `length`.
 - `--grow-context --disk-dir`: a request whose conversation was on disk could wait until the last answer had been read again.
+- A tool sent without `parameters`, or with `null`, is described to the model with `{}`, as Mistral's own library does. All
+  versions before wrote an empty schema of an object instead. Saved conversations with such a tool are read again once.
 - `write.fast.head_rank` = `free` (off by default): in a pass of one row with `top_k` or `top_p`, the step that checks the rank of
   the drawn token could find its count of candidates already cleared, because a barrier was missing. Such a token is then usually
   drawn again from the whole output matrix, which only costs time; that a token outside `top_k` or `top_p` gets through cannot be

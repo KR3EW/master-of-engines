@@ -658,6 +658,29 @@ async fn a_call_nobody_offered_a_tool_for_is_text() {
     }
 }
 
+/// What `Tool.from_openai` of mistral-common 1.13.1 and 2.0.0rc1 gives: no parameters, `null` and
+/// `{}` are the same, everything else stays as it was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_without_parameters_has_an_empty_object() {
+    let server = start(ToyScript::default()).await;
+    let given = r#"{"type":"object","properties":{}}"#;
+    for (sent, want) in [
+        ("", "{}"),
+        (r#","parameters":null"#, "{}"),
+        (r#","parameters":{}"#, "{}"),
+        (&*format!(r#","parameters":{given}"#), given),
+    ] {
+        let body = format!(
+            r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"uhr"{sent}}}}}]}}"#
+        );
+        let path = "/v1/chat/completions";
+        let response = server.send("POST", path, &[], body.as_bytes()).await;
+        assert_eq!(response.status, 200, "{body}");
+        let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+        assert!(prompt.contains(&format!("uhr{want}")), "{sent}: {prompt}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_without_arguments_has_an_empty_object() {
     let tools = json!([{"type": "function", "function": {"name": "uhr"}}]);

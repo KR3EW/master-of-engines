@@ -675,10 +675,11 @@ impl RawBody {
                 chat.tools.push(Tool {
                     name: tool.function.name,
                     description: tool.function.description.unwrap_or_default(),
-                    parameters: tool.function.parameters.map_or_else(
-                        || "{\"type\": \"object\", \"properties\": {}}".to_owned(),
-                        |raw| raw.get().to_owned(),
-                    ),
+                    // Without parameters an empty object, as Mistral's own library writes it.
+                    parameters: tool
+                        .function
+                        .parameters
+                        .map_or_else(|| "{}".to_owned(), |raw| raw.get().to_owned()),
                 });
             }
         }
