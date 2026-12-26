@@ -606,6 +606,10 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
             }
             Order::Fetch { conv } => {
                 let Some(point) = found.take() else {
+                    // Somebody waits for an answer.
+                    if answers.send(Answer::Failed).is_err() {
+                        return;
+                    }
                     continue;
                 };
                 let before = shelf.traffic();
@@ -667,11 +671,12 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Order>, answers: &Sender<Answer>, g
         if answers.send(answer).is_err() {
             return;
         }
-        // Someone waits for what is asked; writing can wait.
+        // Someone waits for what is asked; writing can wait. What is asked stays in its order, and
+        // `Forget` belongs to it: behind the next question it would take away its answer.
         waiting.extend(orders.try_iter());
         if let Some(i) = waiting
             .iter()
-            .position(|o| matches!(o, Order::Find { .. } | Order::Fetch { .. }))
+            .position(|o| matches!(o, Order::Find { .. } | Order::Fetch { .. } | Order::Forget))
             && let Some(first) = waiting.remove(i)
         {
             waiting.push_front(first);
@@ -769,5 +774,58 @@ mod tests {
         let waits = std::thread::spawn(move || theirs.enter(1));
         gate.stop(true);
         assert!(!waits.join().unwrap(), "nobody wants more");
+    }
+
+    /// What was found first is not wanted any more, and the next question is there already: both
+    /// are answered in the order they were asked, and asking for pages always has an answer.
+    #[test]
+    fn a_question_does_not_pass_the_word_that_ends_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("moe-disk-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shelf = Shelf::open(ShelfConfig {
+            dir: dir.clone(),
+            keep: crate::shelf::Keep::Run,
+            max_bytes: 1 << 24,
+            max_bytes_per_day: 1 << 24,
+            page: 2,
+            origin: "x".into(),
+        })
+        .unwrap();
+        for (tokens, words) in [([1, 2, 3], [7, 8]), ([4, 5, 6], [9, 10])] {
+            let p = shelf.point(&tokens);
+            shelf.hold(&p);
+            shelf.put_page(&p.pages[0], &words).unwrap();
+            shelf.put_point(&p, &[11]).unwrap();
+            shelf.release(&p.name);
+        }
+        let find = |t: [u32; 3]| Order::Find {
+            prompt: t.to_vec(),
+            limit: 3,
+            above: 0,
+        };
+        let (orders, inbox) = channel();
+        let (outbox, answers) = channel();
+        // The thread was busy while these came.
+        for order in [find([1, 2, 3]), Order::Forget, find([4, 5, 6])] {
+            orders.send(order).unwrap();
+        }
+        let thread = std::thread::spawn(move || serve(shelf, &inbox, &outbox, &Gate::default()));
+        let next = || answers.recv_timeout(Duration::from_secs(5)).ok();
+        assert!(matches!(next(), Some(Answer::Found(3))));
+        assert!(matches!(next(), Some(Answer::Found(3))));
+        std::thread::sleep(Duration::from_millis(50));
+        orders.send(Order::Fetch { conv: 1 }).unwrap();
+        let page = next();
+        assert!(
+            matches!(&page, Some(Answer::Page(0, words)) if words[..] == [9, 10]),
+            "the pages of the second one"
+        );
+        assert!(matches!(next(), Some(Answer::State(..))));
+        // Nothing was found for this one: that has to be said, for somebody waits.
+        orders.send(Order::Fetch { conv: 2 }).unwrap();
+        assert!(matches!(next(), Some(Answer::Failed)));
+        drop(orders);
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
