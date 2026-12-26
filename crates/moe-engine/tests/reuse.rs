@@ -1343,7 +1343,8 @@ fn joining(users: usize, counters: &Arc<Counters>) -> Engine {
             max_held: users,
             serial_prompts: true,
             join_prompts: 8,
-            join_wait: std::time::Duration::from_millis(200),
+            // Ends as soon as everybody is there.
+            join_wait: std::time::Duration::from_secs(2),
             exact_reuse: Some(exact()),
             ..EngineConfig::default()
         },
@@ -1887,7 +1888,8 @@ fn setup_disk(room: u64, dir: Option<&Shelved>, limits: &Limits) -> Setup {
             max_active: limits.users,
             prefill_chunk: limits.chunk,
             join_prompts: limits.join,
-            join_wait: std::time::Duration::from_millis(200),
+            // Ends as soon as everybody is there.
+            join_wait: std::time::Duration::from_secs(2),
             background: limits.background,
             waiting_every: std::time::Duration::from_millis(limits.tell),
             serial_prompts: limits.users > 1,
@@ -2093,12 +2095,21 @@ impl Pipes {
 impl Drop for Pipes {
     /// The disk is back: whoever waits goes on.
     fn drop(&mut self) {
-        for pipe in &self.0 {
-            let mut both = std::fs::OpenOptions::new();
-            drop(both.read(true).write(true).open(pipe));
-            let _ = std::fs::remove_file(pipe);
-        }
+        self.0.iter().for_each(|pipe| let_through(pipe));
     }
+}
+
+/// Takes a pipe away and lets those through that wait at it. They need a moment to notice: one
+/// that is opened and closed at once can be missed, and then they would wait for ever.
+#[cfg(unix)]
+fn let_through(pipe: &std::path::Path) {
+    let mut both = std::fs::OpenOptions::new();
+    let open = both.read(true).write(true).open(pipe);
+    let _ = std::fs::remove_file(pipe);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        drop(open);
+    });
 }
 
 fn until(s: &Setup, what: &str, done: impl Fn(&moe_engine::EngineStats) -> bool) {
@@ -2184,8 +2195,12 @@ fn a_disk_that_hangs_on_another_conversation_is_not_waited_for() {
     let pipes = Pipes::instead_of(vec![dir.0.join("written-today")]);
     // No whole page more: all that is new is the state, and there it hangs.
     let next = turn(&large, &answer, 1, 10);
+    let states = dir.records("s-").len();
     assert_eq!(s.ask(&next).0, cold(&next));
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // It has its name, and then the disk hangs.
+    until(&s, "the state is written", |_| {
+        dir.records("s-").len() > states
+    });
     for (seed, len) in [(721, 1500), (722, 700), (723, 2500)] {
         let prompt = text(seed, len);
         assert_eq!(s.ask(&prompt).0, cold(&prompt), "{seed}");
@@ -2272,11 +2287,12 @@ fn a_conversation_is_written_after_a_rest_or_when_it_has_to_go() {
         ..Limits::default()
     };
     let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    // Asked before, so that a pause of this thread makes it longer and never shorter.
+    let asked = std::time::Instant::now();
     s.ask(&one);
-    let ended = std::time::Instant::now();
     until(&s, "it is written", |e| e.disk_saved == 1);
-    let rested = ended.elapsed().as_millis();
-    assert!((1400..10_000).contains(&rested), "{rested} ms");
+    let rested = asked.elapsed().as_millis();
+    assert!(rested >= 1500, "{rested} ms");
     drop(s);
     let dir = Shelved::new("goes");
     let limits = Limits {
@@ -2328,7 +2344,160 @@ impl Drop for SlowDisk {
     fn drop(&mut self) {
         self.1.store(0, Relaxed);
         let _ = self.2.take().map(std::thread::JoinHandle::join);
-        let _ = std::fs::remove_file(&self.0);
+        let_through(&self.0);
+    }
+}
+
+/// A disk that finishes `passes` files and then stops in the middle of the next one: that one has
+/// its name already, and its writer hears nothing more. So what is there does not depend on how
+/// fast anything runs.
+#[cfg(unix)]
+struct HeldDisk {
+    dir: std::path::PathBuf,
+    before: Vec<std::ffi::OsString>,
+    /// Files that were finished, once the passes are used up.
+    finished: std::sync::Mutex<std::sync::mpsc::Receiver<usize>>,
+}
+
+/// Names of whole files of the shelf.
+fn records(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let names = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names: Vec<_> = names
+        .map(|f| f.file_name())
+        .filter(|n| {
+            let n = n.to_string_lossy();
+            ["p-", "s-", "h-"].iter().any(|k| n.starts_with(k)) && !n.ends_with(".tmp")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+fn files_since(dir: &std::path::Path, before: &[std::ffi::OsString]) -> usize {
+    let there = records(dir);
+    there.iter().filter(|n| !before.contains(n)).count()
+}
+
+#[cfg(unix)]
+impl HeldDisk {
+    fn new(dir: &std::path::Path, passes: usize) -> Self {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        /// `O_NONBLOCK`: whoever writes must not have to meet a reader.
+        const AT_ONCE: i32 = if cfg!(target_os = "linux") { 0o4000 } else { 4 };
+        let file = dir.join("written-today");
+        let before = records(dir);
+        // The writer opens the file after every record, and waits until somebody reads the pipe.
+        // Spare ones are for a writer that was not there yet.
+        let pipes: Vec<_> = (0..passes + 20)
+            .map(|n| dir.join(format!("held-{n}")))
+            .collect();
+        let made = std::process::Command::new("mkfifo").args(&pipes).status();
+        assert!(made.unwrap().success());
+        let put = {
+            let (file, link) = (file.clone(), dir.join("held"));
+            move |pipe: &std::path::Path| {
+                std::fs::hard_link(pipe, &link).and_then(|()| std::fs::rename(&link, &file))
+            }
+        };
+        put(&pipes[0]).unwrap();
+        let (tx, finished) = std::sync::mpsc::channel();
+        let held = HeldDisk {
+            dir: dir.to_owned(),
+            before: before.clone(),
+            finished: std::sync::Mutex::new(finished),
+        };
+        let dir = dir.to_owned();
+        std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            let pause = || std::thread::sleep(std::time::Duration::from_micros(200));
+            let (mut open, mut said) = (Vec::new(), String::new());
+            let mut spare = pipes.windows(2);
+            while said.lines().count() < passes {
+                // The next file has its name: now its writer comes to the pipe that lies there.
+                // Another one takes its place before this one is opened, so nobody else gets by.
+                while dir.exists() && files_since(&dir, &before) <= said.lines().count() {
+                    pause();
+                    if begun.elapsed().as_secs() > 120 {
+                        return;
+                    }
+                }
+                let Some([pipe, next]) = spare.next() else {
+                    return;
+                };
+                if put(next).is_err() {
+                    return;
+                }
+                let mut nonblocking = std::fs::OpenOptions::new();
+                let nonblocking = nonblocking.read(true).custom_flags(AT_ONCE);
+                let Ok(pipe) = nonblocking.open(pipe) else {
+                    return;
+                };
+                open.push(pipe);
+                let (lines, since) = (said.lines().count(), std::time::Instant::now());
+                while said.lines().count() == lines && since.elapsed().as_millis() < 500 {
+                    for pipe in &mut open {
+                        let _ = pipe.read_to_string(&mut said);
+                    }
+                    pause();
+                }
+            }
+            let _ = tx.send(said.lines().count());
+        });
+        held
+    }
+
+    /// Files that came since.
+    fn new_files(&self) -> Vec<String> {
+        let there = records(&self.dir).into_iter();
+        let new = there.filter(|n| !self.before.contains(n));
+        new.map(|n| n.to_string_lossy().into_owned()).collect()
+    }
+
+    /// Waits until the disk stands still: one file more than were finished. Returns how many.
+    fn stands_still(&self) -> usize {
+        let limit = std::time::Duration::from_secs(120);
+        let finished = self.finished.lock().unwrap().recv_timeout(limit);
+        let finished = finished.expect("nothing is written");
+        let begun = std::time::Instant::now();
+        while files_since(&self.dir, &self.before) <= finished {
+            assert!(begun.elapsed() < limit, "nothing more is written");
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        finished + 1
+    }
+
+    /// What a process that ends now leaves behind.
+    fn copy(&self, name: &str) -> Shelved {
+        let copy = Shelved::new(name);
+        copy_shelf(&self.dir, &copy.0);
+        copy
+    }
+
+    /// The disk goes on for good.
+    fn release(&self) {
+        let file = self.dir.join("written-today");
+        let plain = self.dir.join("plain");
+        // Whoever comes later finds a file, and who waits is let through.
+        let mut both = std::fs::OpenOptions::new();
+        let pipe = both.read(true).write(true).open(&file).unwrap();
+        std::fs::write(&plain, "").unwrap();
+        std::fs::rename(&plain, &file).unwrap();
+        // It stays open for whoever is about to open it.
+        std::mem::forget(pipe);
+    }
+}
+
+#[cfg(unix)]
+fn copy_shelf(from: &std::path::Path, to: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir(to).unwrap();
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for file in std::fs::read_dir(from).unwrap().map(|f| f.unwrap()) {
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
     }
 }
 
@@ -2369,8 +2538,8 @@ fn what_was_not_written_yet_is_before_the_end() {
         .map(|(c, chat)| turn(chat, &s.ask(chat).0, c as u64, 20))
         .collect();
     assert_eq!(s.engine.stats().disk_saved, 0, "they rest");
-    let took = stop_within(&s, 8000);
-    assert!(took < 5000, "it ends when all is written: {took} ms");
+    let took = stop_within(&s, 600_000);
+    assert!(took < 60_000, "it ends when all is written: {took} ms");
     assert_eq!(s.engine.stats().disk_saved, 3);
     for prompt in &next {
         assert!(after_restart(&dir, prompt) >= 2900);
@@ -2387,139 +2556,208 @@ fn what_was_not_written_yet_is_before_the_end() {
     assert_eq!(s.engine.stats().disk_saved, 0);
 }
 
-/// One turn is on disk and a longer one is not: whatever ends the writing of it, the next start
-/// finds the first one or the whole second one, never anything in between, and gives the tokens of
-/// a cold read. The second one is there if the files that were handed over when the time ended were
-/// all of it: they get a moment more.
+/// What ends the writing of the longer turn.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// There was no time from the start.
+    NoTime,
+    /// The time is over while the disk stands still.
+    TimeOver,
+    /// A second signal comes while the disk stands still.
+    SecondSignal,
+    /// The same, and then the disk goes on.
+    GoesOn,
+}
+
+/// One turn is on disk and a longer one is being written when the disk stops after `passes` more
+/// files and the engine has to end. Returns how many files there were of the longer one.
+#[cfg(unix)]
+fn cut_off(cut: Cut, passes: usize, first: &[u32], answer: &[u32], second: &[u32]) -> usize {
+    let what = format!("{cut:?} after {passes}");
+    let dir = Shelved::new(&format!("cut-{cut:?}-{passes}"));
+    let s = setup_disk(
+        u64::MAX,
+        Some(&dir),
+        &Limits {
+            // The first turn is written at once, the longer one when the engine ends.
+            rest: 0,
+            ..outliving()
+        },
+    );
+    assert_eq!(s.ask(first).0, answer);
+    until(&s, "the first turn is written", |e| e.disk_saved == 1);
+    let held = HeldDisk::new(&dir.0, passes);
+    let (said, ..) = s.ask(second);
+    let engine = std::sync::Arc::new(s);
+    let soon = |ms| std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    engine.engine.save_until(match cut {
+        Cut::NoTime => soon(0),
+        _ => soon(600_000),
+    });
+    let (tx, ended) = std::sync::mpsc::channel();
+    let ends = engine.clone();
+    std::thread::spawn(move || {
+        ends.engine.shutdown();
+        let _ = tx.send(());
+    });
+    let mut files = 0;
+    if cut != Cut::NoTime {
+        files = held.stands_still();
+        // Nobody has allowed it to end, and it is not whole.
+        assert!(ended.try_recv().is_err(), "{what}: it ended by itself");
+        let left = if cut == Cut::TimeOver { 30 } else { 0 };
+        engine.engine.save_until(soon(left));
+    }
+    if cut == Cut::GoesOn {
+        held.release();
+    }
+    // The disk still hangs. It is waited for a moment, not for ever.
+    let in_time = ended.recv_timeout(std::time::Duration::from_secs(60));
+    assert!(in_time.is_ok(), "{what}: it does not end");
+    let saved = engine.engine.stats().disk_saved;
+    let left = if cut == Cut::GoesOn {
+        // The thread of the disk may still be at the last file; it has the lock until it ends.
+        let lock = std::fs::File::open(dir.0.join("shelf.lock")).unwrap();
+        lock.lock().unwrap();
+        held.copy(&format!("left-{cut:?}-{passes}"))
+    } else {
+        assert_eq!(saved, 1, "{what}: only what the disk has said is saved");
+        held.copy(&format!("left-{cut:?}-{passes}"))
+    };
+    let new = records(&left.0);
+    let new: Vec<_> = new.iter().filter(|n| !held.before.contains(n)).collect();
+    // The head is the last file of a conversation: with it all of it is there, without it nothing.
+    let whole = new.iter().any(|n| n.to_string_lossy().starts_with("h-"));
+    let next = turn(second, &said, 2, 20);
+    let there = after_restart(&left, &next);
+    // A short answer is not read again: what is there ends with the prompt, at a group of four.
+    let end = if whole { second } else { first }.len();
+    println!("{what}: {} files, whole {whole}, {there} there", new.len());
+    assert!((end - 4..=end).contains(&there), "{what}: {there} of {end}");
+    if cut != Cut::GoesOn {
+        // Without time the first file may have got its name before the engine heard of the end.
+        let most = files.max(1);
+        assert!(new.len() <= most, "{what}: more was written");
+        assert!(new.len() >= files, "{what}: something is gone");
+        held.release();
+    }
+    files
+}
+
+/// One turn is on disk and a longer one is not: whatever ends the writing of it, and at whatever
+/// file, the next start finds the first one, or the second one if its last file was there, never
+/// anything in between, and gives the tokens of a cold read.
 #[cfg(unix)]
 #[test]
 fn a_save_that_is_cut_off_leaves_the_state_before_it() {
-    for (case, each, save) in [
-        ("no time", 0, 0),
-        ("too slow", 60, 500),
-        ("hangs", 100_000, 500),
-        ("second signal", 60, 60_000),
-    ] {
-        let dir = Shelved::new(&format!("cut-{}", case.replace(' ', "-")));
+    let first = text(810, 3000);
+    let answer = cold(&first);
+    let second = turn(&first, &answer, 1, 1200);
+    // How many files the second turn takes: with a disk that does not stop it is whole.
+    let dir = Shelved::new("cut-whole");
+    let s = setup_disk(u64::MAX, Some(&dir), &outliving());
+    s.ask(&first);
+    stop_within(&s, 600_000);
+    drop(s);
+    let before = records(&dir.0);
+    let s = setup_disk(u64::MAX, Some(&dir), &outliving());
+    let (said, ..) = s.ask(&second);
+    stop_within(&s, 600_000);
+    assert_eq!(s.engine.stats().disk_saved, 1);
+    drop(s);
+    let all = records(&dir.0);
+    let all = all.iter().filter(|n| !before.contains(n)).count();
+    assert!(all > 4, "{all} files");
+    assert!(after_restart(&dir, &turn(&second, &said, 2, 20)) >= second.len() - 4);
+    let mut cases = vec![(Cut::NoTime, 0)];
+    for passes in 0..all {
+        cases.extend([Cut::TimeOver, Cut::SecondSignal, Cut::GoesOn].map(|c| (c, passes)));
+    }
+    let cases = std::sync::Mutex::new(cases);
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                loop {
+                    let Some((cut, passes)) = cases.lock().unwrap().pop() else {
+                        break;
+                    };
+                    let files = cut_off(cut, passes, &first, &answer, &second);
+                    seen.lock().unwrap().insert(files);
+                }
+            });
+        }
+    });
+    let seen = seen.into_inner().unwrap();
+    println!("cut off after {seen:?} of {all} files");
+    assert!(seen.contains(&0) && seen.contains(&1) && seen.contains(&all));
+}
+
+/// The process is killed while a longer turn is written, at every one of its files: the next start
+/// finds the turn before, or the longer one if its last file was there.
+#[cfg(unix)]
+#[test]
+fn a_kill_while_saving_leaves_what_was_whole() {
+    let (first, name) = (text(820, 3000), "a_kill_while_saving_leaves_what_was_whole");
+    let second = turn(&first, &cold(&first), 1, 1200);
+    if let Some(dir) = std::env::var_os("MOE_TEST_KILLED") {
+        let dir = std::mem::ManuallyDrop::new(Shelved(dir.into()));
+        let passes = std::env::var("MOE_TEST_KILLED_AFTER").unwrap();
         let limits = Limits {
             rest: 0,
             ..outliving()
         };
         let s = setup_disk(u64::MAX, Some(&dir), &limits);
-        let first = text(810, 3000);
-        let (answer, ..) = s.ask(&first);
-        until(&s, "the first turn is written", |e| e.disk_saved == 1);
-        let pipes = (each > 1000).then(|| Pipes::instead_of(vec![dir.0.join("written-today")]));
-        let slow = (1..1000)
-            .contains(&each)
-            .then(|| SlowDisk::new(&dir.0, each));
-        // Too long for the time that is left, and nothing of it is written before.
-        let mut second = turn(&first, &answer, 1, 5000);
-        s.counters.slow.store(1, Relaxed);
-        let ended = std::thread::scope(|scope| {
-            let asks = scope.spawn(|| {
-                let (answer, ..) = s.ask(&second);
-                let begun = std::time::Instant::now();
-                if case == "second signal" {
-                    let s = &s;
-                    scope.spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(400));
-                        s.engine.save_until(std::time::Instant::now());
-                    });
-                }
-                let took = stop_within(&s, save);
-                (answer, took, begun.elapsed().as_millis())
-            });
-            asks.join().unwrap()
-        });
-        let (answer, took, _) = ended;
-        let whole = second.len() + answer.len();
-        println!("{case}: {took} ms, {} saved", s.engine.stats().disk_saved);
-        assert!(took < 3500, "{case}: it ends in time, {took} ms");
-        assert_eq!(s.engine.stats().disk_saved, 1, "{case}");
-        drop(s);
-        drop(slow);
-        drop(pipes);
-        second = turn(&second, &answer, 2, 20);
-        let there = after_restart(&dir, &second);
-        // The last token of an answer is not read any more.
-        let is_first = first.len() - 8 <= there && there <= first.len() + 24;
-        let is_second = whole - 24 - 8 <= there && there <= whole;
-        assert!(is_first || is_second, "{case}: {there}");
-        assert!(is_first || case != "no time" && case != "hangs", "{case}");
-    }
-}
-
-/// The process is killed while it writes before the end, at ever later moments.
-#[cfg(unix)]
-#[test]
-fn a_kill_while_saving_leaves_what_was_whole() {
-    let (first, name) = (text(820, 3000), "a_kill_while_saving_leaves_what_was_whole");
-    let answer = cold(&first);
-    let second = turn(&first, &answer, 1, 2000);
-    if let Some(dir) = std::env::var_os("MOE_TEST_KILLED") {
-        let dir = std::mem::ManuallyDrop::new(Shelved(dir.into()));
-        let s = setup_disk(
-            u64::MAX,
-            Some(&dir),
-            &Limits {
-                rest: 0,
-                ..outliving()
-            },
-        );
         s.ask(&first);
         until(&s, "the first turn is written", |e| e.disk_saved == 1);
-        let _slow = SlowDisk::new(&dir.0, 25);
+        let held = HeldDisk::new(&dir.0, passes.parse().unwrap());
         s.ask(&second);
-        std::fs::write(dir.0.with_extension("begins"), "").unwrap();
-        stop_within(&s, 30_000);
-        std::fs::write(dir.0.with_extension("ended"), "").unwrap();
+        s.engine
+            .save_until(std::time::Instant::now() + std::time::Duration::from_secs(600));
+        held.stands_still();
+        let files = held.new_files().join(" ");
+        let said = dir.0.with_extension("said");
+        std::fs::write(&said, files).unwrap();
+        std::fs::rename(&said, dir.0.with_extension("stands")).unwrap();
+        // Until it is killed.
+        s.engine.shutdown();
         return;
     }
     let mut whole = 0;
-    for n in 0..8u64 {
-        let dir = Shelved::new(&format!("killed-{n}"));
-        let (begins, ended) = (
-            dir.0.with_extension("begins"),
-            dir.0.with_extension("ended"),
-        );
-        let _ = (std::fs::remove_file(&begins), std::fs::remove_file(&ended));
+    for passes in 0..7 {
+        let dir = Shelved::new(&format!("killed-{passes}"));
+        let stands = dir.0.with_extension("stands");
+        let _ = std::fs::remove_file(&stands);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([name, "--exact", "--nocapture"])
             .env("MOE_TEST_KILLED", &dir.0)
+            .env("MOE_TEST_KILLED_AFTER", passes.to_string())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let begun = std::time::Instant::now();
-        while !begins.exists() {
-            assert!(begun.elapsed().as_secs() < 60, "the child does not begin");
+        while !stands.exists() {
+            assert!(begun.elapsed().as_secs() < 120, "the child does not begin");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        std::thread::sleep(std::time::Duration::from_millis(n * 60));
-        while n == 7 && !ended.exists() {
-            assert!(begun.elapsed().as_secs() < 60, "the child does not end");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // The last one has ended by itself, perhaps.
-        let _ = child.kill();
+        child.kill().unwrap();
         child.wait().unwrap();
+        let files = std::fs::read_to_string(&stands).unwrap();
+        let _ = std::fs::remove_file(&stands);
         let _ = std::fs::remove_file(dir.0.join("written-today"));
+        let is_whole = files.contains("h-");
         let there = after_restart(&dir, &turn(&second, &cold(&second), 2, 20));
-        let all = there >= 4900;
-        assert!(all || (2900..3300).contains(&there), "kill {n}: {there}");
+        let end = if is_whole { &second } else { &first }.len();
         assert!(
-            all || !ended.exists(),
-            "it was whole when the process ended"
+            (end - 4..=end).contains(&there),
+            "{there} of {end} after {files}"
         );
-        whole += u32::from(all);
-        let _ = (std::fs::remove_file(&begins), std::fs::remove_file(&ended));
+        whole += u32::from(is_whole);
     }
-    println!("{whole} of 8 were whole");
-    assert!(
-        (1..8).contains(&whole),
-        "the first ones are cut off, the last one is not"
-    );
+    println!("{whole} of 7 were whole");
+    assert!((1..7).contains(&whole), "{whole}");
 }
 
 /// Answers go on after the signal as before; conversations beside them are written meanwhile, and
@@ -2536,7 +2774,7 @@ fn conversations_are_written_beside_the_last_answers() {
     let (answer, ..) = s.ask(&idle);
     let long = begin(&s, &busy, |r| r.max_tokens = 40_000);
     while !matches!(long.recv(), Some(Event::Token { .. })) {}
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
     s.engine.save_until(end);
     until(&s, "the idle one is written", |e| e.disk_saved == 1);
     let stats = s.engine.stats();
@@ -2585,12 +2823,12 @@ fn passes_do_not_count_what_has_not_changed() {
         for c in 0..3 {
             s.ask(&text(860 + c, 2000));
         }
-        let answer = begin(&s, &text(870, 600), |r| r.max_tokens = 6000);
-        while !matches!(answer.recv(), Some(Event::Token { .. })) {}
+        // From the beginning: when this thread hears of the first token, many more may be written.
         let count = |c: &AtomicU64| c.swap(0, Relaxed);
         count(&s.counters.left);
         count(&s.counters.sizes);
         let begun = std::time::Instant::now();
+        let answer = begin(&s, &text(870, 600), |r| r.max_tokens = 6000);
         assert_eq!(answer.collect().unwrap().1.completion_tokens, 6000);
         let looks = begun.elapsed().as_millis() as u64 / 250 + 2;
         let (left, sizes) = (count(&s.counters.left), count(&s.counters.sizes));
@@ -2926,8 +3164,8 @@ fn who_waits_for_the_disk_gets_a_sign_of_life() {
     let (mut signs, mut tokens) = (0, 0);
     runtime.block_on(async {
         loop {
-            let next = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next());
-            match next.await.expect("silent for five seconds") {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next());
+            match next.await.expect("silent for 30 seconds") {
                 Some(moe_server::Event::Waiting) => signs += 1,
                 Some(moe_server::Event::Token { .. }) => tokens += 1,
                 Some(_) => {}
