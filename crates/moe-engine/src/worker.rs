@@ -2161,6 +2161,14 @@ impl<B: Backend> Worker<B> {
 
     /// Without memory for the others the request in the background ends first.
     fn drop_background(&mut self) -> bool {
+        if self.broken_off.is_none() && self.jobs.len() == 1 && self.waiting.is_empty() {
+            return false;
+        }
+        self.put_background_back()
+    }
+
+    /// The same for somebody who does not stand in the queue.
+    fn put_background_back(&mut self) -> bool {
         if let Some(conv) = self.broken_off.take() {
             // It reads from the start later.
             let mut core = self.core.borrow_mut();
@@ -2171,9 +2179,6 @@ impl<B: Backend> Worker<B> {
         let Some(index) = self.background_job() else {
             return false;
         };
-        if self.jobs.len() == 1 && self.waiting.is_empty() {
-            return false;
-        }
         if self.joint.contains(&self.jobs[index].conv) {
             return false;
         }
@@ -3070,6 +3075,7 @@ impl<B: Backend> Worker<B> {
             looked_up,
             blocked,
             jobs,
+            broken_off,
             ..
         } = self;
         let mut guard = core.borrow_mut();
@@ -3081,8 +3087,11 @@ impl<B: Backend> Worker<B> {
         if waits_to_be_saved(core).is_some() {
             return;
         }
-        if matches!(room, Ok(false)) && !jobs.is_empty() {
-            // One of them ends and leaves its memory.
+        if matches!(room, Ok(false)) && !(jobs.is_empty() && broken_off.is_none()) {
+            // One of them ends and leaves its memory. The one in the background does not: it
+            // pauses as long as this request waits. So it gives way.
+            drop(guard);
+            self.put_background_back();
             return;
         }
         if matches!(room, Ok(true)) {

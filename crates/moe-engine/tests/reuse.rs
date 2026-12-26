@@ -2837,3 +2837,38 @@ fn an_answer_in_the_background_is_not_cut_off_when_there_is_memory() {
         drop(slow);
     }
 }
+
+/// The conversation of a request is on disk and needs the memory of an answer in the background,
+/// which pauses because of that request. They do not wait for each other: the answer gives way
+/// and is computed again later.
+#[test]
+fn the_background_gives_its_memory_to_a_conversation_from_disk() {
+    for n in 0..4 {
+        let dir = Shelved::new(&format!("from-disk-{n}"));
+        let limits = Limits {
+            background: true,
+            pieces: true,
+            ..Limits::default()
+        };
+        let s = setup_disk(3300, Some(&dir), &limits);
+        let first = text(980 + n, 800);
+        let (said, ..) = s.ask(&first);
+        until(&s, "it is written", |e| e.disk_saved == 1);
+        let long = text(985 + n, 600);
+        let behind = begin(&s, &long, |r| {
+            r.background = true;
+            r.max_tokens = 2500;
+        });
+        let mut written = 0;
+        while written < 1800 + 100 * n {
+            written += u64::from(matches!(behind.recv(), Some(Event::Token { .. })));
+        }
+        let next = turn(&first, &said, n, 20);
+        let answer = begin(&s, &next, |_| {});
+        let (s, tokens) = answered(s, answer, 10, &format!("round {n}"));
+        assert_eq!(tokens, cold(&next));
+        let (s, end) = ended(s, behind, 20, "the background");
+        assert_eq!(end.completion_tokens, 2500, "round {n}");
+        assert!(s.engine.stats().disk_fetched >= 1, "round {n}");
+    }
+}
