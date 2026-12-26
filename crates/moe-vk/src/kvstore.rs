@@ -273,6 +273,7 @@ impl Conv {
 
 /// The store of one attention layer.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct KvStore {
     shape: StoreShape,
     idx_bufs: Vec<BufferId>,

@@ -26,6 +26,7 @@
 //! `barrier()` is not enough: it orders shared memory only. By the memory model of Vulkan both the
 //! release in front of it and the acquire behind it have to name buffers: `SYNC` in the sources.
 
+use super::tiles::Tiles;
 use super::{AttnLayout, AttnShape, IDX_LS, LEVEL};
 use crate::device::{Gpu, PC_WORDS, RunMode};
 use crate::error::Result;
@@ -34,7 +35,6 @@ use crate::kernels::Kernels;
 use crate::kvstore::{KvStore, coarse::COARSE_WORDS};
 use crate::seq::{Program, Stage, Work};
 use moe_twin::index_sieve::{BINS, FLUSHED, KEY_MOST, SUMS, TINY, UP, WEIGHT_MOST};
-use std::collections::BTreeMap;
 
 /// Contexts from which a row uses the sieve. Below, the reading it saves is hardly more than what
 /// its stages cost.
@@ -456,17 +456,12 @@ pub(super) fn table_words(buffers: u32, tiles: u32) -> u32 {
     buffers * (tiles * 4 + PACK_CAP)
 }
 
-/// Rows of a pass per page and first position of the page in its rows.
-type Tiles = BTreeMap<(u32, u32), u32>;
-
 /// The part of a pass that goes through the sieve.
 #[derive(Debug)]
 pub(super) struct Sieved {
     from: Option<u32>,
     tiles: Vec<Tiles>,
     pack: Vec<Vec<u32>>,
-    /// Keys read as copies.
-    pub(super) keys: u64,
 }
 
 impl Sieved {
@@ -475,9 +470,8 @@ impl Sieved {
         let from = store.coarse_begin();
         Sieved {
             from: from.filter(|_| on),
-            tiles: vec![Tiles::new(); buffers],
+            tiles: vec![Tiles::default(); buffers],
             pack: vec![Vec::new(); buffers],
-            keys: 0,
         }
     }
 
@@ -498,12 +492,18 @@ impl Sieved {
             return false;
         }
         let (buf, slot) = store.locate(page);
-        let new = !self.tiles[buf as usize].contains_key(&(slot, first));
-        *self.tiles[buf as usize].entry((slot, first)).or_insert(0) |= mask;
-        if new {
-            self.keys += u64::from(store.shape().page_tokens);
-        }
+        self.tiles[buf as usize].add((slot, first, 0), mask);
         true
+    }
+
+    /// Every page is taken.
+    pub(super) fn settle(&mut self) {
+        self.tiles.iter_mut().for_each(Tiles::settle);
+    }
+
+    /// Keys read as copies.
+    pub(super) fn keys(&self, page: u32) -> u64 {
+        self.tiles.iter().map(|t| t.len() as u64).sum::<u64>() * u64::from(page)
     }
 
     /// Has a copy made of a full page of a conversation that is long enough.
@@ -537,13 +537,10 @@ impl Sieved {
         let buffers = self.tiles.len() as u32;
         let mut any = false;
         for (b, (tiles, pack)) in self.tiles.into_iter().zip(self.pack).enumerate() {
-            any |= !tiles.is_empty();
+            any |= tiles.len() > 0;
             counts[src.src_tiles[b]] = tiles.len() as u32;
             counts[src.src_pack[b]] = pack.len() as u32;
-            let words = tiles
-                .iter()
-                .flat_map(|((slot, first), mask)| [*slot, 0, *first, *mask]);
-            parts.push((src.table + b as u32 * tile_cap * 4, words.collect()));
+            parts.push((src.table + b as u32 * tile_cap * 4, tiles.words(1)));
             let lists = src.table + buffers * tile_cap * 4;
             parts.push((lists + b as u32 * PACK_CAP, pack));
         }
