@@ -56,6 +56,8 @@ struct There {
     engine: Arc<Engine>,
     logs: Arc<Mutex<Vec<String>>>,
     stop: Option<oneshot::Sender<()>>,
+    /// As the second signal does it, after the engine was stopped.
+    at_once: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
@@ -86,14 +88,19 @@ async fn serve(pass: Duration, more: impl FnOnce(&mut Config)) -> There {
     let listener = server.bind().await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    let task = tokio::spawn(server.serve(listener, async {
+    let (at_once, second) = oneshot::channel::<()>();
+    let first = async {
         let _ = stopped.await;
+    };
+    let task = tokio::spawn(server.serve_until(listener, first, async {
+        let _ = second.await;
     }));
     There {
         addr,
         engine,
         logs,
         stop: Some(stop),
+        at_once: Some(at_once),
         task,
     }
 }
@@ -238,6 +245,36 @@ async fn who_leaves_the_queue_is_not_computed() {
         drop(first);
         assert_eq!(t.status().await, "HTTP/1.1 200 OK");
         assert_eq!(t.engine.stats().requests, 2, "stream {stream}");
+    }
+}
+
+/// The second signal ends the server at once, also with a client that does not read. One that
+/// reads still gets to know that its answer was cut off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_signal_waits_for_nobody() {
+    for reads in [false, true] {
+        let mut t = serve(Duration::from_micros(50), |_| {}).await;
+        let mut client = Some(t.ask(190_000, true).await);
+        t.until("it is there", |s| s.requests == 1).await;
+        let reader = reads.then(|| {
+            let mut client = client.take().unwrap();
+            tokio::spawn(async move { rest(&mut client).await })
+        });
+        // Long enough for the buffers to be full.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let begun = Instant::now();
+        let _ = t.stop.take().unwrap().send(());
+        let engine = t.engine.clone();
+        let ends = tokio::task::spawn_blocking(move || engine.shutdown());
+        ends.await.unwrap();
+        let _ = t.at_once.take().unwrap().send(());
+        // The grace period is 30 seconds.
+        let ended = tokio::time::timeout(Duration::from_secs(10), &mut t.task).await;
+        assert!(ended.is_ok(), "reads {reads}: after {:?}", begun.elapsed());
+        if let Some(reader) = reader {
+            let text = reader.await.unwrap();
+            assert!(text.contains("\"error\""), "it does not say why it ended");
+        }
     }
 }
 

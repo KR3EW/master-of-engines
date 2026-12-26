@@ -901,6 +901,7 @@ pub fn run(args: &Args) -> Result<String, String> {
             .map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
         let stopping = engine.clone();
         let save = std::time::Duration::from_secs(args.disk.save_on_stop.into());
+        let (stopped, at_once) = tokio::sync::oneshot::channel::<()>();
         let shutdown = async move {
             let first = signal().await;
             stopping.save_until(std::time::Instant::now() + save);
@@ -908,17 +909,24 @@ pub fn run(args: &Args) -> Result<String, String> {
                 "message": "no new requests; running answers may finish",
                 "grace_s": grace.as_secs_f64()}));
             // A second signal ends the running answers at once: the engine stops, the open
-            // streams end with an error and the server returns.
+            // streams end with an error and the server returns, whoever still reads. What the
+            // engine was writing to disk is whole by then, or not there.
             tokio::spawn(async move {
                 let second = signal().await;
                 log(&json!({"event": "signal", "signal": second.name(),
                     "message": "stopping now"}));
                 stopping.save_until(std::time::Instant::now());
                 let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
+                let _ = stopped.send(());
             });
         };
         server
-            .serve(listener, shutdown)
+            .serve_until(listener, shutdown, async {
+                if at_once.await.is_err() {
+                    // Nobody will say it any more.
+                    std::future::pending::<()>().await;
+                }
+            })
             .await
             .map_err(|e| format!("server failed: {e}"))
     })?;

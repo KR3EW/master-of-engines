@@ -14,6 +14,8 @@ Not released yet.
 - A client that stopped reading a long streamed answer, for example a laptop that went to sleep, kept its place although the
   answer was finished. With one user all others got 503 until its connection was gone. In all versions before; in 0.1.0 the
   whole engine stood still.
+- While such a client was connected, a second Ctrl-C or SIGTERM ended the server only after `MOE_SHUTDOWN_GRACE_S`, not at once.
+  In all versions before.
 
 ## 0.2.4
 
