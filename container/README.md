@@ -11,7 +11,9 @@ docker build -t moe:0.2.5 -f container/Containerfile scripts
 docker run --rm moe:0.2.5                 # moe doctor: opens no device
 ```
 
-To run the server, see the first lines of [compose.yaml](compose.yaml).
+To run the server, see the first lines of [compose.yaml](compose.yaml). Among them is `moe prepare`, once before the first
+start: it makes closer weights and a file for faster writing, 3.5 GB in the volume `moe-cache`. `docker compose down
+--volumes` removes them, and they have to be made again.
 
 - **The kernel is always that of your machine.** What `moe doctor` says about its version holds in the container too.
 - **The port is open on `127.0.0.1` only,** the model is mounted read-only, and the server does not run as root.

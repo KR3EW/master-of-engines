@@ -40,7 +40,7 @@ pub enum Accuracy {
 }
 
 /// What a device profile has without the option. Without a profile the tier says it all.
-const DEFAULT: Accuracy = Accuracy::Plain;
+const DEFAULT: Accuracy = Accuracy::Fast;
 
 /// Weights packed for their inputs.
 #[derive(Clone, Debug)]
@@ -64,8 +64,14 @@ struct Wanted {
 fn chosen(args: &BackendArgs, default: Accuracy) -> Option<(Accuracy, bool)> {
     match args.accuracy {
         Some(a) => Some((a, true)),
-        None => args.profile.is_some().then_some((default, false)),
+        None => args.device_profile.is_some().then_some((default, false)),
     }
+}
+
+/// The accuracy a start has, named or not: which kernels its profile needs. `None` without a
+/// profile.
+pub fn effective(args: &BackendArgs) -> Option<Accuracy> {
+    chosen(args, DEFAULT).map(|(accuracy, _)| accuracy)
 }
 
 /// The recipe with error feedback.
@@ -102,6 +108,31 @@ fn wanted(args: &BackendArgs) -> Result<Option<Wanted>, String> {
             named,
         }),
     })
+}
+
+/// Whether nobody asked for these weights and there is no room for them where the usual ones may
+/// still have some: then the default must not be what keeps a server from starting.
+fn too_large(model: &Path, args: &BackendArgs, wanted: &Wanted, server: bool) -> bool {
+    !wanted.named && !fits(model, args, &wanted.recipe, server)
+}
+
+/// [`planned`] for a server with this model: what [`choose`] takes once the files are there.
+pub fn planned_for(model: &Path, args: &BackendArgs) -> Result<Option<Packed>, String> {
+    match wanted(args)? {
+        Some(w) if too_large(model, args, &w, true) => {
+            no_room(&w.recipe.name);
+            Ok(None)
+        }
+        _ => planned(args),
+    }
+}
+
+fn no_room(name: &str) {
+    say(
+        &json!({"event": "accuracy", "state": "skipped", "weights": "fast-v0, usual packing",
+        "wanted": name, "reason": "its memory plan is above the limit of the profile",
+        "message": "With these users, this context and these switches there is no room for the closer weights, so this start uses those of --accuracy plain."}),
+    );
 }
 
 /// The weights a memory plan or a walk is for: those asked for, whether the file exists or not.
@@ -276,13 +307,17 @@ fn writable(checkpoint: &MistralCheckpoint, recipe: &Recipe, dir: &Path) -> Resu
         .and_then(|()| std::fs::remove_file(&probe))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     moe_pack::tidy::remove_abandoned(dir);
+    let bytes = file_bytes(checkpoint, recipe)?;
+    has_room(crate::prepare::free_bytes(dir), bytes).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// Size of the file of `recipe`.
+fn file_bytes(checkpoint: &MistralCheckpoint, recipe: &Recipe) -> Result<u64, String> {
     let key = CacheKey::for_checkpoint(checkpoint, recipe, FingerprintMode::Quick)
         .map_err(|e| e.to_string())?;
     let options = moe_pack::PackOptions::default();
-    let bytes = moe_pack::PackPlan::new(checkpoint, recipe, key, options.max_part_bytes)
-        .map_err(|e| e.to_string())?
-        .file_bytes();
-    has_room(crate::prepare::free_bytes(dir), bytes).map_err(|e| format!("{}: {e}", dir.display()))
+    let plan = moe_pack::PackPlan::new(checkpoint, recipe, key, options.max_part_bytes);
+    Ok(plan.map_err(|e| e.to_string())?.file_bytes())
 }
 
 fn has_room(free: Option<u64>, bytes: u64) -> Result<(), String> {
@@ -312,6 +347,10 @@ pub fn choose(
         return Ok(None);
     };
     crate::model::check_dir(model)?;
+    if too_large(model, args, &wanted, idle) {
+        no_room(&wanted.recipe.name);
+        return Ok(None);
+    }
     if args.cache_walk.is_some() {
         args.packed = Some(Packed {
             recipe: wanted.recipe,
@@ -369,7 +408,7 @@ pub fn choose(
             "directory": dir,
             "message": "Packing the weights for this model once; this takes some minutes, later starts read the file."}),
         );
-        let made = make(model, &checkpoint, &wanted.recipe, &dir, &clock, 100)
+        let made = make(model, &checkpoint, &wanted.recipe, &dir, &clock)
             .and_then(|_| open(&checkpoint, &wanted.recipe, &dir));
         match made {
             Ok(Some(cache)) => {
@@ -401,7 +440,7 @@ pub fn choose(
             say(
                 &json!({"event": "accuracy", "state": "skipped", "weights": now, "wanted": name,
                 "reason": why, "not_made": e,
-                "message": "The file with the better rounded weights cannot be made here, so this start goes on without it."}),
+                "message": "The file with the better rounded weights cannot be made here, so this start and the next ones go on without it. --pack-cache names another directory; --accuracy plain does without the file for good."}),
             );
             Ok(None)
         }
@@ -423,7 +462,7 @@ pub fn choose(
                 say(
                     &json!({"event": "accuracy", "state": "skipped", "weights": now, "wanted": name,
                     "reason": why,
-                    "message": "This run uses the usual packing; `moe serve` makes the better file while it is idle, and --accuracy fast makes it before a run."}),
+                    "message": "This run uses the usual packing, so its answers are those of --accuracy plain. `moe prepare` makes the better file, and so does `moe serve` while it is idle."}),
                 );
             }
             Ok(None)
@@ -447,33 +486,38 @@ fn fits(model: &Path, args: &BackendArgs, recipe: &Recipe, server: bool) -> bool
 }
 
 /// What a server says when it starts without the file.
-const LATER: &str = "The server starts with the weights it has; while nobody asks for anything it \
-    packs closer ones, once, in some tens of minutes, and the next start uses them.";
+const LATER: &str = "The server starts with the weights it has. While nobody asks for anything it \
+    packs closer ones, once, in some tens of minutes; the next start uses them, this one never \
+    changes its weights. `moe prepare` does the same before a start, with all cores.";
 
-/// Computes and stores the file; the final states of the texts. `share`: the part of the whole
-/// work this is, in percent.
+/// How far the work is, for the log: every fourth block, with a guess of what is left.
+fn progress(clock: Instant) -> impl FnMut(usize, usize) -> Result<(), String> {
+    move |done, all| {
+        if done == 1 || done.is_multiple_of(4) || done == all {
+            let seconds = clock.elapsed().as_secs_f64();
+            let left = seconds / done.max(1) as f64 * (all - done) as f64;
+            say(
+                &json!({"event": "accuracy", "state": "packing", "blocks": done, "of": all,
+                "percent": done * 100 / all, "seconds": seconds,
+                "minutes_left": (left / 60.0).ceil()}),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Computes and stores the file; the final states of the texts.
 fn make(
     model: &Path,
     checkpoint: &MistralCheckpoint,
     recipe: &Recipe,
     dir: &Path,
     clock: &Instant,
-    share: usize,
 ) -> Result<Vec<f32>, String> {
     let tokenizer = Tekken::from_file(model.join("tekken.json")).map_err(|e| e.to_string())?;
     let texts = sequences(&tokenizer)?;
-    let mut progress = |done: usize, all: usize| {
-        if done.is_multiple_of(8) || done == all {
-            eprintln!(
-                "{}",
-                json!({"event": "accuracy", "state": "packing", "blocks": done, "of": all,
-                    "percent": done * share / all, "seconds": clock.elapsed().as_secs_f64()})
-            );
-        }
-        Ok(())
-    };
     let (made, states) =
-        moe_ref::calibrate::pack_with_texts(checkpoint, recipe, dir, &texts, &mut progress)
+        moe_ref::calibrate::pack_with_texts(checkpoint, recipe, dir, &texts, &mut progress(*clock))
             .map_err(|e| e.to_string())?;
     eprintln!(
         "{}",
@@ -497,28 +541,35 @@ pub struct Calibration {
 const HOST_BYTES: u64 = 8_000_000_000;
 
 impl Calibration {
-    /// The work for idle time. One pass over the texts makes this file and that of
-    /// `--head-screen`, if `screen` is given.
-    pub fn work(mut self, screen: Option<Screen>) -> Box<dyn SpareWork> {
-        self.screen = screen;
+    /// The work for idle time.
+    pub fn work(self) -> Box<dyn SpareWork> {
         Box::new(Waiting(Some(self)))
+    }
+
+    /// Makes the file of `--head-screen` too, from the states of the same pass.
+    pub fn with(mut self, screen: Screen) -> Self {
+        self.screen = Some(screen);
+        self
+    }
+
+    /// The whole work, on a thread for it; says how it went. `earlier`: whether what was to be
+    /// made before it is there.
+    pub fn run_and_tell(self, earlier: bool) {
+        match room().and_then(|()| self.run()) {
+            Ok(()) if earlier => say(&json!({"event": "preparation", "state": "ready",
+                "message": "Everything is prepared. Restart the server when it suits you: from then on its answers are closer to the original model. Until then nothing changes."})),
+            Ok(()) => {}
+            Err(why) => failed(&why),
+        }
     }
 
     /// On a thread of its own; [`spare::turn`] holds it while a request is served.
     fn run(self) -> Result<(), String> {
         let clock = Instant::now();
         let checkpoint = MistralCheckpoint::open(&self.model).map_err(|e| e.to_string())?;
-        let share = if self.screen.is_some() { 80 } else { 100 };
         let states =
             moe_ref::calibrate::on_cores(crate::prepare::CORES, crate::prepare::step_back, || {
-                make(
-                    &self.model,
-                    &checkpoint,
-                    &self.recipe,
-                    &self.dir,
-                    &clock,
-                    share,
-                )
+                make(&self.model, &checkpoint, &self.recipe, &self.dir, &clock)
             })
             .map_err(|e| e.to_string())??;
         if let Some(screen) = &self.screen {
@@ -530,11 +581,92 @@ impl Calibration {
 
 fn room() -> Result<(), String> {
     match crate::model::host_available() {
-        Some(free) if free < HOST_BYTES => {
-            Err(format!("only {} MB of memory are free", free / 1_000_000))
-        }
+        Some(free) if free < HOST_BYTES => Err(format!(
+            "only {} MB of memory are free, {} MB are needed; without a server beside it \
+                 `moe prepare` has more",
+            free / 1_000_000,
+            HOST_BYTES / 1_000_000
+        )),
         _ => Ok(()),
     }
+}
+
+/// From now on the work on the processor takes few cores and waits while a request is served.
+pub fn beside_a_server() {
+    spare::set_cores(crate::prepare::CORES);
+    moe_pack::lanes::set_turn(spare::turn);
+}
+
+/// Makes what is missing of the files a start with `args` reads, without a device and with all
+/// cores: for `moe prepare`. What was there and what was made.
+pub fn make_all(model: &Path, args: &mut BackendArgs) -> Result<Value, String> {
+    let clock = Instant::now();
+    let checkpoint = MistralCheckpoint::open(model).map_err(|e| e.to_string())?;
+    args.packed = planned(args)?;
+    let mut out = json!({"event": "prepared"});
+    let weights = match &args.packed {
+        None => None,
+        Some(p) => {
+            let dir = directory(args)?;
+            let there = matches!(open(&checkpoint, &p.recipe, &dir), Ok(Some(_)));
+            out["weights"] = json!({"name": p.recipe.name, "directory": dir, "made": !there});
+            (!there).then(|| (p.recipe.clone(), dir))
+        }
+    };
+    let screen = match args.head_screen {
+        None => None,
+        Some(_) => {
+            let screen = Screen::of(model, args)?;
+            let there = !screen.is_earlier() && screen.open().is_ok();
+            out["head_screen"] = json!({"file": screen.file(), "made": !there});
+            (!there).then_some(screen)
+        }
+    };
+    // Everything that can be wrong before the work, not after half an hour of it.
+    if let Some(screen) = &screen {
+        screen.has_room(0)?;
+    }
+    if let Some((recipe, dir)) = &weights {
+        writable(&checkpoint, recipe, dir)?;
+    }
+    if let (Some(screen), Some((recipe, dir))) = (&screen, &weights)
+        && screen.is_beside(dir)
+    {
+        screen.has_room(file_bytes(&checkpoint, recipe)?)?;
+    }
+    if weights.is_some() || screen.is_some() {
+        room()?;
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let states =
+            moe_ref::calibrate::on_cores(cores, crate::prepare::step_back, || match &weights {
+                Some((recipe, dir)) => make(model, &checkpoint, recipe, dir, &clock),
+                None => {
+                    let tokenizer =
+                        Tekken::from_file(model.join("tekken.json")).map_err(|e| e.to_string())?;
+                    let texts = sequences(&tokenizer)?;
+                    moe_ref::calibrate::final_states(&checkpoint, &texts, &mut progress(clock))
+                        .map_err(|e| e.to_string())
+                }
+            })
+            .map_err(|e| e.to_string())??;
+        // Read back as a start does it: only then it is done.
+        if let Some((recipe, dir)) = &weights {
+            open(&checkpoint, recipe, dir)?.ok_or("the file of the weights is gone")?;
+        }
+        if let Some(screen) = &screen {
+            let made = screen.make(model, &states).and_then(|_| screen.open());
+            made.map_err(|e| {
+                let rest = if args.packed.is_some() {
+                    "; the weights are there, and the next start uses them"
+                } else {
+                    ""
+                };
+                format!("the file of --head-screen: {e}{rest}")
+            })?;
+        }
+    }
+    out["seconds"] = clock.elapsed().as_secs_f64().into();
+    Ok(out)
 }
 
 /// Nothing of this work needs the device: the first step hands it to a thread.
@@ -545,15 +677,12 @@ impl SpareWork for Waiting {
         let Some(work) = self.0.take() else {
             return Ok(true);
         };
-        spare::set_cores(crate::prepare::CORES);
-        moe_pack::lanes::set_turn(spare::turn);
+        beside_a_server();
         let started = std::thread::Builder::new()
             .name("moe-calibrate".into())
             .spawn(move || {
                 crate::prepare::step_back();
-                if let Err(why) = room().and_then(|()| work.run()) {
-                    failed(&why);
-                }
+                work.run_and_tell(true);
             });
         if let Err(e) = started {
             failed(&e.to_string());
@@ -628,8 +757,10 @@ mod tests {
             &[&line[..], &["--max-pass-rows", "32"]].concat(),
         );
         a.resolve_profile().unwrap();
-        assert_eq!(chosen(&a, Accuracy::Fast), Some((Accuracy::Fast, false)));
-        assert_eq!(chosen(&a, DEFAULT), Some((Accuracy::Plain, false)));
+        assert_eq!(chosen(&a, Accuracy::Plain), Some((Accuracy::Plain, false)));
+        assert_eq!(chosen(&a, DEFAULT), Some((Accuracy::Fast, false)));
+        assert_eq!(effective(&a), Some(Accuracy::Fast));
+        assert_eq!(effective(&args(Path::new("x"), &[])), None);
         a.accuracy = Some(Accuracy::Close);
         assert_eq!(chosen(&a, DEFAULT), Some((Accuracy::Close, true)));
     }
@@ -712,9 +843,14 @@ mod tests {
         for more in [&[][..], &["--device-profile", "radeon-8060s"]] {
             let mut a = args(dir, more);
             a.resolve_profile().unwrap();
-            let packed = a.profile.is_some() && DEFAULT != Accuracy::Plain;
-            assert_eq!(wanted(&a).unwrap().is_some(), packed);
+            assert_eq!(wanted(&a).unwrap().is_some(), a.profile.is_some());
         }
+        let mut a = args(
+            dir,
+            &["--device-profile", "radeon-8060s", "--accuracy", "plain"],
+        );
+        a.resolve_profile().unwrap();
+        assert!(wanted(&a).unwrap().is_none() && planned(&a).unwrap().is_none());
         assert!(
             wanted(&args(dir, &["--accuracy", "fast"]))
                 .unwrap()
@@ -758,6 +894,41 @@ mod tests {
         assert_eq!(name(&start).as_deref(), Some("fast-v1"));
     }
 
+    /// The default never keeps a server from starting: without room for it the start has the usual
+    /// weights, also in its plan. Who asks for it by name hears that it does not fit.
+    #[test]
+    fn a_default_without_room_gives_way() {
+        let Some(model) = tiny() else { return };
+        // A memory plan needs the shapes of the real model; the weights are a hole.
+        let shapes = moe_format::testing::TempDir::new("moe-room-model").unwrap();
+        let (tekken, model) = (model.join("tekken.json"), shapes.path().join("model"));
+        crate::kernels::write_headers(&model).unwrap();
+        std::fs::copy(tekken, model.join("tekken.json")).unwrap();
+        let base = moe_format::testing::TempDir::new("moe-room").unwrap();
+        let start = |more: &[&str]| {
+            let line = [&["--device-profile", "radeon-8060s"], more].concat();
+            let mut a = args(base.path(), &line);
+            a.resolve_profile().unwrap();
+            a
+        };
+        let small = ["--max-gpu-bytes", "1M"];
+        let mut a = start(&small);
+        assert!(planned_for(&model, &a).unwrap().is_none());
+        assert!(choose(&model, &mut a, true).unwrap().is_none());
+        assert!(a.packed.is_none());
+        let mut a = start(&[&small[..], &["--accuracy", "fast"]].concat());
+        assert!(planned_for(&model, &a).unwrap().is_some());
+        assert!(choose(&model, &mut a, true).unwrap().is_some());
+        // With room it waits for idle time, and other commands go on without it.
+        for idle in [true, false] {
+            let mut a = start(&[]);
+            assert!(planned_for(&model, &a).unwrap().is_some());
+            assert_eq!(choose(&model, &mut a, idle).unwrap().is_some(), idle);
+            assert!(a.packed.is_none());
+            assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+        }
+    }
+
     /// The file of 0.2.1-rc.1 is known as such, not used, and a new one is made beside it.
     #[test]
     fn the_file_of_an_earlier_fast_is_made_anew() {
@@ -766,7 +937,7 @@ mod tests {
         let checkpoint = MistralCheckpoint::open(&model).unwrap();
         assert!(!earlier(&checkpoint, base.path()));
         let old = for_inputs(Recipe::fast_v0());
-        make(&model, &checkpoint, &old, base.path(), &Instant::now(), 100).unwrap();
+        make(&model, &checkpoint, &old, base.path(), &Instant::now()).unwrap();
         assert!(earlier(&checkpoint, base.path()));
         let mut start = args(base.path(), &["--accuracy", "fast"]);
         let work = choose(&model, &mut start, true).unwrap().unwrap();

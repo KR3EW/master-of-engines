@@ -1059,7 +1059,9 @@ impl BackendArgs {
         } else {
             Profile::parse(&std::fs::read_to_string(name).map_err(|e| format!("{name}: {e}"))?)?
         };
-        if self.accuracy == Some(crate::calibrate::Accuracy::Close) {
+        // Without the option too: the kernels belong to the weights a start has, named or not.
+        let accuracy = crate::calibrate::effective(self);
+        if accuracy == Some(crate::calibrate::Accuracy::Close) {
             let preset = Profile::parse(PRESET)?;
             let same = (&profile.prefill, &profile.write) == (&preset.prefill, &preset.write);
             if !same {
@@ -1074,7 +1076,7 @@ impl BackendArgs {
             }
         }
         use crate::calibrate::Accuracy::{Close, Fast};
-        if matches!(self.accuracy, Some(Fast | Close)) {
+        if matches!(accuracy, Some(Fast | Close)) {
             for (form, [one, two, four, eight]) in LATENT_FORMS {
                 profile.write["dense_by_form"][form] =
                     serde_json::json!({"1": one, "2": two, "4": four, "8": eight});
@@ -1169,6 +1171,28 @@ mod tests {
                 o.pages_per_buffer * o.page_tokens >= o.max_context * o.max_conversations,
                 "context {context}"
             );
+        }
+    }
+    /// The kernels follow the weights a start has, whether they were asked for or are the default.
+    #[test]
+    fn the_default_weights_bring_their_kernels() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let write = |words: &[&str]| {
+            let line = [&["moe", "--device-profile", NAME][..], words].concat();
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.resolve_profile().unwrap();
+            args.profile.unwrap().write
+        };
+        let usual = write(&[]);
+        assert_eq!(usual, write(&["--accuracy", "fast"]));
+        for (form, [_, two, ..]) in LATENT_FORMS {
+            assert_eq!(usual["dense_by_form"][form]["2"], two, "{form}");
+            assert!(write(&["--accuracy", "plain"])["dense_by_form"][form].is_null());
         }
     }
     #[test]

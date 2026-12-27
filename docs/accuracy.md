@@ -1,6 +1,7 @@
 # Accuracy: what is measured and how to read it
 
-Speed without accuracy is not a result. The device profile uses the tier `fast`; its deviation
+Speed without accuracy is not a result. The device profile uses the tier `fast`, since 0.2.6 with the weights of
+[`--accuracy fast`](#computed-fast-and-close); its deviation
 from the tier `exact` belongs next to the speed. What is measured so far, and what is not, is
 listed [below](#measured-the-fast-mode). Without a profile the tier is `exact`.
 The crate `moe-eval` produces that number. This page says what it measures, how, and what the
@@ -224,7 +225,8 @@ Prompts of 411, 640, 1,024 and 2,048 tokens on the device of the profile.
 **Which versions.** 0.1.0, 0.1.1, 0.1.2 and 0.2.0 use the same recipe. Their prompt kernels are the ones of series 2 or
 gave the same bits on the full model in every prompt compared; for the new prompt path of 0.2.0 (`sieve`) the tokens of
 all 24 answers were compared, not the logits. 0.2.2 to 0.2.5 use the same recipe by default (`plain`); they
-have not run on a device, so nothing was compared there.
+have not run on a device, so nothing was compared there. **0.2.6 has another default, `fast`:** both series are about
+`--accuracy plain`, and nothing here was measured with the new default.
 
 **What the profile approximates.** The recipe `fast-v0` stores every weight matrix except the routed experts and the
 token embedding in 4 to 8 bits; those two keep the published format. Reading a prompt uses FP16 operands, so its results are not bit-identical to generating the same
@@ -239,17 +241,17 @@ two pairs of texts.
 
 ## Computed: `fast` and `close`
 
-***Computed on the CPU with the packed weights, not yet confirmed on the device. Neither is the default.** The kernels of
-the device round differently from this computation, and the speed of `close` is not measured.*
+***Computed on the CPU with the packed weights, not yet confirmed on the device. `fast` is the default of the device profile since
+0.2.6, on the strength of these computed values.** The kernels of the device round differently from this computation, and the speed of `close` is not measured.*
 
 What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`, in nats. `plain` is the packing of
 0.2.0 and of the series above.
 
 | `--accuracy` | `--prompt-weights` | Reading: KL divergence (95 %) | Writing: KL divergence (95 %) | Writing: loss per token | Same best token | Weights read per pass |
 |---|---|---:|---:|---:|---:|---:|
-| `plain` | `packed` | 0.0158 (0.0125 to 0.0191) | 0.0151 (0.0127 to 0.0177) | 0.0130 | 95.9 % | 3.63 GB |
+| `plain`, default up to 0.2.5 | `packed` | 0.0158 (0.0125 to 0.0191) | 0.0151 (0.0127 to 0.0177) | 0.0130 | 95.9 % | 3.63 GB |
 | `plain` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0129 (0.0107 to 0.0152) | 0.0113 | 96.2 % | 3.63 GB |
-| `fast` | `packed` | 0.0069 (0.0055 to 0.0083) | 0.0067 (0.0057 to 0.0078) | 0.0050 | 97.3 % | 3.68 GB |
+| **`fast`, default since 0.2.6** | `packed` | 0.0069 (0.0055 to 0.0083) | 0.0067 (0.0057 to 0.0078) | 0.0050 | 97.3 % | 3.68 GB |
 | `fast` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0061 (0.0051 to 0.0071) | 0.0042 | 97.6 % | 3.68 GB |
 | `close` | `packed` | 0.0024 (0.0018 to 0.0031) | 0.0023 (0.0019 to 0.0028) | 0.0022 | 98.3 % | 4.43 GB |
 | `close` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0021 (0.0016 to 0.0025) | 0.0018 | 98.4 % | 4.43 GB |

@@ -9,7 +9,7 @@ use moe_core::{Backend, ModelDesc, PassOptions, Row, RowRequest};
 use moe_format::MistralCheckpoint;
 use moe_pack::{PackCache, Recipe, ScaleSearch};
 use moe_ref::blocks::{Blocks, exact};
-use moe_ref::calibrate::pack_with_texts;
+use moe_ref::calibrate::{final_states, pack_with_texts};
 use moe_ref::{RefBackend, WeightMode};
 
 fn texts() -> Vec<Vec<u32>> {
@@ -74,6 +74,7 @@ fn the_same_texts_give_the_same_file_with_any_number_of_threads() {
         ..Recipe::fast_v0()
     };
     let base = std::env::temp_dir().join(format!("moe-feedback-{}", std::process::id()));
+    let alone = final_states(&checkpoint, &texts(), &mut |_, _| Ok(())).unwrap();
     let mut files = Vec::new();
     for threads in [1, 3, 8] {
         let out = base.join(threads.to_string());
@@ -90,6 +91,8 @@ fn the_same_texts_give_the_same_file_with_any_number_of_threads() {
             .unwrap();
         assert_eq!(made.files.len(), 1);
         assert_eq!(states.len(), 76 * checkpoint.params().dim);
+        // Packing does not change what goes through the model.
+        assert!(states == alone);
         files.push(std::fs::read(&made.files[0]).unwrap());
     }
     assert!(files.windows(2).all(|w| w[0] == w[1]));

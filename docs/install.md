@@ -6,7 +6,8 @@ hand, and both ways are described here.
 1. [Check the machine](#1-check-the-machine)
 2. Install: [with the script](#2a-with-the-script), [by hand](#2b-by-hand) or [in a container](#2c-in-a-container)
 3. [Get the model](#3-get-the-model)
-4. [Start](#4-start)
+4. [Prepare, once](#4-prepare-once)
+5. [Start](#5-start)
 
 Then: [update](#update) · [uninstall](#uninstall) · [help if something goes wrong](#if-something-goes-wrong)
 
@@ -21,9 +22,9 @@ Then: [update](#update) · [uninstall](#uninstall) · [help if something goes wr
 | AMD Ryzen AI Max+ with Radeon 8060S and 128 GB, Linux on x86-64 | `lscpu`, `free -h` |
 | glibc 2.34 or newer | `ldd --version` |
 | RADV of **Mesa 26.3.2**, exactly | `vulkaninfo --summary`, the line `driverInfo` |
-| at least 75.4 GB the GPU may use, better 88 GB | `cat /sys/class/drm/card*/device/mem_info_gtt_total` (bytes) |
+| at least 75.5 GB the GPU may use, better 88 GB | `cat /sys/class/drm/card*/device/mem_info_gtt_total` (bytes) |
 | 16 GB of memory left for everything else | `free -h`, the column "available", before the start: about 92 GB or more |
-| 63 GB on disk for the model, 5 GB more for files MoE makes | `df -h` |
+| 63 GB on disk for the model, 5 GB more for files MoE makes (3.5 GB, and 1 GB that has to stay free) | `df -h` |
 | a kernel that is not known to hang this GPU | `uname -r`: not 7.3 to 7.3.10, no release candidate of 7.4 |
 
 `scripts/install.sh --dry-run` in this repository looks at most of this and changes nothing. A line that begins with `warning`
@@ -108,7 +109,21 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ~/models/mistra
 `scripts/get-model.sh --check ~/models/mistral5-nano` compares files you already have. An SSD makes the start shorter, a hard
 disk works.
 
-## 4. Start
+## 4. Prepare, once
+
+```sh
+scripts/serve.sh --prepare ~/models/mistral5-nano        # by hand: ./moe prepare --model "$MODEL"
+```
+
+This makes two files in `~/.cache/moe`: weights that are rounded for the inputs they get, so that
+[answers are closer to the original](accuracy.md#computed-fast-and-close) (2.8 GB), and a file with which MoE writes faster
+(0.5 GB). It runs on the processor and needs no GPU, but 8 GB of free memory; do it while no server runs. How long it takes on
+this machine is not measured (an Apple M5 needed 48 minutes beside other work): expect ten minutes to an hour. It says how far it is, and at the end whether it worked.
+
+**You can leave it out.** Then the first start answers with the usual weights (`--accuracy plain`), makes both files while nobody
+asks for anything, and uses them **from the next start on**. A running server never changes its weights.
+
+## 5. Start
 
 With the script:
 
@@ -138,7 +153,7 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 
 It listens on `127.0.0.1` only. How to use it from other programs and machines: [user guide](user-guide.md).
 
-By default MoE takes up to 85 GB, because it keeps finished conversations. `--hold 1` brings that down to 71.4 GB.
+By default MoE takes up to 85 GB, because it keeps finished conversations. `--hold 1` brings that down to 71.5 GB.
 
 ## Which version
 
@@ -166,7 +181,7 @@ Conversations you kept with `--disk-keep restarts` are read again from their tex
 `scripts/install.sh --uninstall` removes what the script installed and nothing else. What is left, you delete yourself:
 
 - `~/moe`, if you installed by hand;
-- `~/.cache/moe` (or `$XDG_CACHE_HOME/moe`): files MoE made, up to about 7 GB with `--accuracy`;
+- `~/.cache/moe` (or `$XDG_CACHE_HOME/moe`): files MoE made, 3.5 GB, or about 7 GB if you use `--accuracy close` too;
 - the directory you gave to `--disk-dir` or `--pack-cache`, if you did;
 - the model.
 
@@ -189,7 +204,7 @@ Mesa 26.3.2 for your distribution. There is no switch to skip this check.
 ### The GPU may use too little memory
 
 ```
-not started: the GPU can take 43.0 GB more, 75.4 GB are needed (4.0 GB of them stay free)
+not started: the GPU can take 43.0 GB more, 75.5 GB are needed (4.0 GB of them stay free)
 ```
 
 Linux lets the GPU use about half of the memory by default. AMD
@@ -232,8 +247,20 @@ That is expected. 63 GB are read and packed, and every kernel is tried in small 
 measured 3 to 7 minutes until the first answer, from hard disks. Later starts are shorter if the files are still in memory.
 
 - `--open-at 8192` opens the server sooner and proves longer conversations while nobody asks for anything.
-- While the server is idle for the first time, it makes a file of 0.5 GB with which it writes faster **from the next start on**. So
-  let it rest once and restart it before you judge the speed.
+- If you left out [`moe prepare`](#4-prepare-once), the server makes two files while it is idle: first one with which it writes
+  faster (about three minutes), then closer weights (some tens of minutes). It uses them **from the next start on**. The log
+  says `"state":"ready"` when both are there. Restart it then before you judge its speed or its answers.
+
+### The files cannot be made
+
+`moe prepare` ends with the reason, and a server says it in a line with `"event":"accuracy"` and goes on with the usual
+weights. That repeats at every start until it works:
+
+- **No room:** it needs 2.8 GB and 0.5 GB, and 1 GB has to stay free. `--pack-cache DIR` and `--head-screen DIR` name another
+  directory, the same for `moe prepare` and `moe serve`.
+- **The directory cannot be written:** the same options help, or `XDG_CACHE_HOME`.
+- **Less than 8 GB of memory are free:** use `moe prepare` while no server runs.
+- **You do not want the files:** `--accuracy plain --head-screen off`.
 
 ### The server ends in the middle of loading, without a message
 

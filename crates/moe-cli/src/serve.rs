@@ -643,7 +643,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     if args.plan_only {
         // For the weights asked for, also before their file is made.
-        backend.packed = crate::calibrate::planned(&backend)?;
+        backend.packed = crate::calibrate::planned_for(&args.model, &backend)?;
         count_places(args, &mut backend)?;
         let plan = model::plan_only(&args.model, &backend)?;
         return Ok(plan.to_string());
@@ -719,7 +719,17 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     // The same with the weights of --accuracy: a start never waits for them.
     let idle = crate::calibrate::has_idle_time(&backend);
+    // Only a rehearsal has no files; the driver for tests computes nothing beside real ones.
+    let walk = backend.cache_walk.take_if(|_| !backend.rehearsal);
     let calibration = crate::calibrate::choose(&args.model, &mut backend, idle)?;
+    backend.cache_walk = walk.or(backend.cache_walk);
+    if calibration.is_some() && args.disk.disk_keep == "restarts" {
+        log(
+            &json!({"event": "accuracy", "state": "note", "message": "The start that takes the closer \
+                weights cannot go on with rows of the present ones: conversations saved until then are \
+                read once more from their text. `moe prepare` before the first start avoids that."}),
+        );
+    }
     count_places(args, &mut backend)?;
     moe_vk::audit::start_guarded(
         args.submission_trace.as_deref(),
@@ -752,9 +762,11 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     if let model::AnyBackend::Vulkan(vk) = &mut loaded.backend {
         let work = match (calibration, missing) {
-            // One pass over texts makes both files.
-            (Some(work), missing) => Some(work.work(missing.map(|(screen, _)| screen))),
-            (None, Some((screen, why))) => screen.later(&args.model, &loaded.tokenizer, &why),
+            // Both files in one idle time, the quick one first.
+            (weights, Some((screen, why))) => {
+                screen.later(&args.model, &loaded.tokenizer, &why, weights)
+            }
+            (Some(weights), None) => Some(weights.work()),
             (None, None) => None,
         };
         if let Some(work) = work {

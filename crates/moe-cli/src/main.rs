@@ -1,5 +1,6 @@
 //! The `moe` command line tool.
 
+mod ahead;
 mod batch;
 mod begin;
 mod calibrate;
@@ -58,6 +59,9 @@ enum Command {
     /// (default 30); a second signal stops at once. Refuses to start, naming the missing files,
     /// if the model directory is incomplete.
     Serve(Box<serve::Args>),
+    /// Make the files `moe serve` otherwise makes while it is idle, so that already its first start
+    /// has the closer weights and writes faster. Needs no device; best while no server runs.
+    Prepare(ahead::Args),
     /// Load a model once and answer a list of prompts with different draft settings, one JSON
     /// line per run (Vulkan backend; for measurements).
     Batch(batch::Args),
@@ -89,6 +93,7 @@ fn main() -> ExitCode {
         Command::Inspect { dir, json } => inspect::run(dir, *json).map_err(|e| e.to_string()),
         Command::Generate(args) => generate::run(args),
         Command::Serve(args) => serve::run(args),
+        Command::Prepare(args) => ahead::run(args),
         Command::Batch(args) => batch::run(args),
         Command::Kernels(args) => kernels::run(args),
         Command::Rehearse(args) => rehearse::run(args),

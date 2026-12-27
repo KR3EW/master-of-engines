@@ -1482,6 +1482,9 @@ fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, S
     backend.copy_blocks = args.allow_rounding && args.users == 1 && !args.long;
     backend.half_buffers = true;
     backend.resolve_profile()?;
+    // What is measured is what a server has later, so the weights are made first if they are missing.
+    backend.accuracy = crate::calibrate::effective(&backend);
+    crate::calibrate::choose(&args.model, &mut backend, false)?;
     let users = args.users;
     let screen = match backend.head_screen {
         None => None,
@@ -1513,7 +1516,7 @@ fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, S
     if let Some((screen, why)) = missing {
         say("a file that makes writing faster is missing; making it takes some minutes, once");
         let mut work = screen
-            .later(&args.model, &loaded.tokenizer, &why)
+            .later(&args.model, &loaded.tokenizer, &why, None)
             .ok_or("the file of --head-screen cannot be made (see above)")?;
         while !work.step(vk).map_err(|e| e.to_string())? {}
         let from = Instant::now();
@@ -1783,6 +1786,7 @@ pub fn rehearse(
     let ready = |base: &mut BackendArgs| -> Result<(), String> {
         base.kernel_cache = None;
         base.resolve_profile()?;
+        base.packed = crate::calibrate::planned(base)?;
         base.head_screen = None;
         base.all_rounds = true;
         base.half_buffers = true;

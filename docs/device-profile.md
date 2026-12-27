@@ -126,7 +126,7 @@ matching cache. The preset does not silently fall back to another device.
 
 ## Computation
 
-Both paths read the same weights, chosen by [`--accuracy`](#accuracy). The recipe `fast-v0` converts
+Both paths read the same weights, chosen by [`--accuracy`](#accuracy). The recipe `fast-v0`, that of `plain`, converts
 them in memory while they load:
 
 | Weights | Format |
@@ -449,7 +449,7 @@ pass. Deadlines stay the same, and no output bit depends on it.
 
 The default context is 24576. Other supported lengths: 8192 (4096 chunks only),
 16384, 20480, 32768, 49152 and 65536. The plan includes the draft head, context,
-workspace and resident panels. At 24576 it requires at least 71.4 GB plus 4 GB of
+workspace and resident panels. At 24576 it requires at least 71.5 GB plus 4 GB of
 free device headroom, and up to 85 GB where that much is free, for finished conversations. The live heap budget is checked before weight upload.
 The profile runs one active request at a time unless `--users` says otherwise.
 
@@ -496,6 +496,7 @@ without it. Rows whose list becomes too long use the full matrix.
   pass at a time, then computes the file on four cores. A request interrupts both. The log says
   what happens and how far it is (`"event":"preparation"`), and the file is used from the next
   start on. It takes about three minutes of idle time and up to 2.5 GB of host memory meanwhile.
+  `moe prepare` makes it before a start, together with the weights of [`--accuracy`](#accuracy).
   Texts of users are never used.
 - **Later starts** check size, SHA-256, checkpoint and recipe, and compare the file with the
   matrix on the device. A damaged file is made again in the same way.
@@ -523,27 +524,31 @@ from hard disks at 0.65 GB/s, less from an SSD. It goes with `--accuracy`, not w
 Conversations saved with `--disk-dir` are kept apart: those of another choice are not continued.
 
 `--accuracy` chooses how close the answers are to the original model. It goes with the profile and
-is the only switch for it: weights, kernels and memory plan follow. Without it nothing changes: the
-answers are those of 0.2.0.
+is the only switch for it: weights, kernels and memory plan follow. **Since 0.2.6 the profile has `fast`
+without it;** `--accuracy plain` gives the weights and answers of 0.2.0 to 0.2.5.
 
 | `--accuracy` | Weights | Bytes read per pass | Speed |
 |---|---|---|---|
-| `fast` | `fast-v1`: as `fast-v0`, but 8 bits for the projections around the routed experts; rounded for the inputs they get | 50 MB more | not measured; by the bytes alone under 1 % slower for one user |
+| `fast` (default) | `fast-v1`: as `fast-v0`, but 8 bits for the projections around the routed experts; rounded for the inputs they get | 50 MB more | not measured; by the bytes alone under 1 % slower for one user |
 | `close` | `close-v0`: what the vendor ships in FP8 stays on that grid, most of the rest gets 5 to 8 bits, rounded for its inputs | 800 MB more | not measured; by the bytes alone 12 % slower for one user |
-| `plain` (default) | `fast-v0`, rounded without looking at inputs | as in 0.2.0 | as in 0.2.0, with its answers |
+| `plain` | `fast-v0`, rounded without looking at inputs | as in 0.2.0 | as in 0.2.0, with its answers |
 
 What they give is in [accuracy.md](accuracy.md#computed-fast-and-close).
 
+- **`moe prepare --model DIR`** makes the file, and that of `--head-screen`, before a start: without a
+  device, with all cores, and with an error if something is missing in the end. What is there and right
+  is not made again. `--accuracy`, `--pack-cache` and `--head-screen` mean what they mean for the server.
 - **The first start waits for nothing.** `fast` and `close` need a file that is made on this machine
   from the checkpoint. Without it `moe serve` starts with the weights it has: the usual packing, or
   for `close` the file of `fast` if there is one. While nobody asks for anything, built-in texts go
   through the exact model on four processor cores with low priority, and every matrix is rounded
   for the inputs it gets. A request interrupts this within some ten milliseconds. **The next start
   uses the file.** The weights never change while a server runs.
-- **How long it takes.** Not measured on the machine of the profile. On an Apple M5 the first 11 of
-  the 72 layers took 670 seconds of processor time; for the whole model that would be about 20
-  minutes on four free cores, more on slower or busy ones. Expect 20 to 40 minutes of idle time,
-  once. If the server ends before that, the next one begins anew.
+- **How long it takes.** Not measured on the machine of the profile. On an Apple M5 `moe prepare` made both files of the
+  real model in 7,600 seconds of processor time, with 3.7 GB of its own memory; beside other work that was 48
+  minutes. Four free cores of that kind would need about 32 minutes, so expect 20 to 40 minutes of idle time for a
+  server, once. `moe prepare` takes all cores; how much shorter that is on this machine is not measured. If either
+  ends before the file is there, the next one begins anew.
 - **Whatever is wrong with the file, the server starts.** Missing, cut short, damaged, made by
   another version or for another model: it is made again. If the directory cannot be written or the
   disk has no room (checked before the work), or if the work fails, the start goes on without it.
@@ -557,11 +562,14 @@ What they give is in [accuracy.md](accuracy.md#computed-fast-and-close).
 - **Space.** 2.8 GB for `fast` and 3.7 GB for `close`, in the directory of `--pack-cache`, or in
   `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. The work needs 8 GB of free host memory. Nothing is
   downloaded, and no weights are part of a release.
-- **Device memory.** `close` takes 1.0 GB more. Every number of users and every context of the
+- **Device memory.** `fast` takes 0.12 GB more than `plain`. Where that does not fit and nobody asked for
+  `fast` by name, the start goes on with `plain` and says so. `close` takes 1.0 GB more. Every number of users and every context of the
   profile fits, except eight users with 65536 tokens each: there the start goes on with `fast`.
-- **One pass for both files.** The final states of the same texts also give the file of
-  `--head-screen`, which serves every choice here.
-- **Other commands** (`moe generate`, `moe batch`) make a missing file first.
+- **Both files in one idle time.** A server makes the file of `--head-screen` first, in about three minutes, and
+  then the weights. So whoever restarts in between has the first already. `moe prepare` needs one pass over the texts
+  for both. The file of `--head-screen` serves every choice here.
+- **Other commands** (`moe generate`, `moe batch`) make a missing file first if `--accuracy` is named. Without it they use
+  the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
   `write` it is refused.
 - **Repeatable.** The same checkpoint, recipe and revision give the same bytes; neither the

@@ -315,7 +315,8 @@ fn walk(
     let mut args = Options::try_parse_from(line)
         .map_err(|e| e.to_string())?
         .backend;
-    args.accuracy = accuracy;
+    // By name: the default of a server must not move what a setting stands for.
+    args.accuracy = accuracy.or(Some(crate::calibrate::Accuracy::Plain));
     args.resolve_profile()?;
     args.kernel_cache = None;
     args.kernel_access = access.clone();

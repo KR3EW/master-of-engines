@@ -22,6 +22,7 @@ use moe_vk::head::screen::{ScreenBasis, ScreenData};
 use moe_vk::spare::SpareWork;
 use serde_json::json;
 
+use crate::calibrate::Calibration;
 use crate::model::{self, BackendArgs};
 
 macro_rules! corpus {
@@ -235,6 +236,21 @@ impl Screen {
         })
     }
 
+    /// The file of this version.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Whether the file lies in `dir`.
+    pub fn is_beside(&self, dir: &Path) -> bool {
+        self.file.parent() == Some(dir)
+    }
+
+    /// Whether the file can be written, beside `more` bytes that will be there by then.
+    pub fn has_room(&self, more: u64) -> Result<(), String> {
+        self.writable(FILE_BYTES + more)
+    }
+
     /// Whether there is a file; it is complete then.
     pub fn is_there(&self) -> bool {
         self.file.exists()
@@ -290,7 +306,7 @@ impl Screen {
 
     /// Computes the file from the final `states` of the texts and stores it. Takes minutes on a
     /// few cores.
-    fn make(&self, dir: &Path, states: &[f32]) -> Result<u64, String> {
+    pub fn make(&self, dir: &Path, states: &[f32]) -> Result<u64, String> {
         let checkpoint = open_checkpoint(dir)?;
         let view = checkpoint
             .weight(&moe_format::TensorKey::OutputHead)
@@ -315,16 +331,20 @@ impl Screen {
         Ok(bytes.len() as u64)
     }
 
-    /// [`Screen::make`], with a line in the log about how it went.
-    pub fn make_and_tell(&self, dir: &Path, states: &[f32]) {
+    /// [`Screen::make`], with a line in the log about how it went. Whether the file is there.
+    pub fn make_and_tell(&self, dir: &Path, states: &[f32]) -> bool {
         let clock = Instant::now();
         match self.make(dir, states) {
             Ok(bytes) => log(&json!({"event": "preparation", "state": "done",
                 "percent": 100, "file": self.file, "bytes": bytes,
                 "seconds": clock.elapsed().as_secs_f64(),
                 "message": "The next start of the server uses it."})),
-            Err(e) => skipped(&e),
+            Err(e) => {
+                skipped(&e);
+                return false;
+            }
         }
+        true
     }
 
     fn named(&self, e: impl std::fmt::Display) -> String {
@@ -346,12 +366,15 @@ impl Screen {
         }
     }
 
-    /// The work for idle time that makes the file, or `None` if that is no use; says so.
+    /// The work for idle time that makes the file and after it that of `weights`, if they are
+    /// missing too: this one takes minutes, the other tens of them, and whoever restarts between
+    /// the two has the first already. `None` if there is nothing to do; says so.
     pub fn later(
         self,
         dir: &Path,
         tokenizer: &moe_tokenizer::Tekken,
         why: &str,
+        weights: Option<Box<Calibration>>,
     ) -> Option<Box<dyn SpareWork>> {
         let ready = self
             .writable(FILE_BYTES)
@@ -374,11 +397,12 @@ impl Screen {
                     at: 0,
                     states: Vec::new(),
                     told: 0,
+                    weights,
                 }))
             }
             Err(e) => {
                 skipped(&e);
-                None
+                weights.map(|w| w.work())
             }
         }
     }
@@ -517,6 +541,8 @@ struct Reading {
     at: usize,
     states: Vec<f32>,
     told: u32,
+    /// Made after the file.
+    weights: Option<Box<Calibration>>,
 }
 
 impl Reading {
@@ -547,12 +573,17 @@ impl Reading {
             return;
         };
         let dir = std::mem::take(&mut self.dir);
-        moe_vk::spare::set_cores(CORES);
+        let weights = self.weights.take();
+        crate::calibrate::beside_a_server();
         let started = std::thread::Builder::new()
             .name("moe-prepare".into())
             .spawn(move || {
                 step_back();
-                screen.make_and_tell(&dir, &states);
+                let made = screen.make_and_tell(&dir, &states);
+                drop(states);
+                if let Some(weights) = weights {
+                    weights.run_and_tell(made);
+                }
             });
         if let Err(e) = started {
             skipped(&e.to_string());
@@ -572,6 +603,11 @@ impl SpareWork for Reading {
             // No room, or something this backend does not do: not worth a server.
             Err(e @ (E::NoRoom(_) | E::Memory(_) | E::Plan(_) | E::Range(_) | E::Missing(_))) => {
                 let _ = vk.close(CONVERSATION);
+                // The weights read the same kind of texts on the processor: their pass can give
+                // the file as well.
+                if let (Some(weights), Some(screen)) = (self.weights.take(), self.screen.take()) {
+                    return weights.with(screen).work().step(vk);
+                }
                 skipped(&e.to_string());
                 Ok(true)
             }

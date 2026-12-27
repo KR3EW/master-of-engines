@@ -134,6 +134,22 @@ pub fn pack_with_texts(
     Ok((made, states))
 }
 
+/// The final states [`pack_with_texts`] returns, without packing anything.
+pub fn final_states(
+    checkpoint: &MistralCheckpoint,
+    texts: &[Vec<TokenId>],
+    progress: &mut dyn FnMut(usize, usize) -> std::result::Result<(), String>,
+) -> Result<Vec<f32>> {
+    let desc = ModelDesc::from_params(checkpoint.params())?;
+    let blocks = Blocks::new(checkpoint, &desc)?;
+    let mut lane = blocks.start(texts)?;
+    for i in 0..blocks.len() {
+        blocks.step(i, &mut lane, &mut |view, _, _| exact(view))?;
+        progress(i + 1, blocks.len()).map_err(crate::Error::Weights)?;
+    }
+    blocks.finish(&lane)
+}
+
 /// The values of packed planes.
 pub fn decode(planes: &Planes) -> Result<Vec<f32>> {
     Ok(moe_pack::codec::decode_tensor(

@@ -57,7 +57,7 @@ empty_home
 passed "wrong calls"
 
 # The list of checksums is not the one that is written down.
-sed 's/^    SUMS_SHA256="./    SUMS_SHA256="0/' "$S/install.sh" >"$W/wrong-sum.sh"
+sed "s/^    SUMS_SHA256=.*/    SUMS_SHA256=\"$(printf '%064d' 0)\"/" "$S/install.sh" >"$W/wrong-sum.sh"
 cmp -s "$S/install.sh" "$W/wrong-sum.sh" && fail "the copy is not changed"
 expect 1 bash "$W/wrong-sum.sh"
 says "SHA256SUMS is not the one of the release"
@@ -114,6 +114,16 @@ says "TimeoutStopSec=106"
 says "\"$HOME/models/a b%%c\""
 expect 0 "$S/serve.sh" --unit "$HOME/models/m"
 says "TimeoutStopSec=45"
+# The command came with 0.2.6. Without it the script says so instead of starting a server.
+if "$M" prepare --help >/dev/null 2>&1; then
+  expect 0 "$S/serve.sh" --prepare --print "$HOME/models/a b%c" --accuracy close
+  says "prepare --model"
+  says "--accuracy close"
+else
+  expect 1 "$S/serve.sh" --prepare "$HOME/models/m"
+  says "has no such command"
+fi
+expect 2 "$S/serve.sh" --prepare --unit "$HOME/models/m"
 passed "serve.sh: command and service"
 
 # The real program with a model that is none: it has to say so and end.

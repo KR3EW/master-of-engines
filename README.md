@@ -90,7 +90,7 @@ too, which we have not measured. All rows, settings and how to repeat it:
 | Machine | AMD Ryzen AI Max+ with Radeon 8060S, 128 GB |
 | System | Linux x86-64, glibc 2.34 or newer. Avoid Linux 7.3 to 7.3.10 and the candidates of 7.4: they [can hang this GPU](https://github.com/ROCm/amdgpu/issues/251) |
 | Driver | RADV of Mesa 26.3.2; every other version is refused |
-| Memory | at least 75.4 GB the GPU may use. Many systems allow only half of the memory: [how to change that](docs/install.md#the-gpu-may-use-too-little-memory) |
+| Memory | at least 75.5 GB the GPU may use. Many systems allow only half of the memory: [how to change that](docs/install.md#the-gpu-may-use-too-little-memory) |
 | Model | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), 63 GB |
 
 ## More models

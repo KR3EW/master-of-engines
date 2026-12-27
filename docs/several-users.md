@@ -38,25 +38,27 @@ empty machine, the second how much memory the plan has with `--hold 1`, the smal
 
 | Users | 16384 | 24576 | 32768 | 49152 | 65536 |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 24 | 19 | 16 | 11 | 8 |
-| 2 | 23 | 18 | 15 | 10 | 7 |
-| 4 | 21 | 16 | 13 | 8 | 5 |
-| 8 | 17 | 12 | 9 | 4 | 1 |
+| 1 | 24 | 19 | 15 | 10 | 8 |
+| 2 | 23 | 18 | 14 | 9 | 7 |
+| 4 | 21 | 16 | 12 | 7 | 5 |
+| 8 | 17 | 12 | 8 | 3 | 1 |
 
 | GB with `--hold 1`, users | 16384 | 24576 | 32768 | 49152 | 65536 |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 70.8 | 71.4 | 72.0 | 73.2 | 74.4 |
-| 2 | 70.8 | 71.5 | 72.1 | 73.3 | 74.5 |
-| 4 | 71.8 | 73.0 | 73.9 | 75.9 | 77.9 |
-| 8 | 73.8 | 75.9 | 77.6 | 81.1 | 84.5 |
+| 1 | 70.9 | 71.5 | 72.1 | 73.3 | 74.5 |
+| 2 | 70.9 | 71.6 | 72.2 | 73.4 | 74.7 |
+| 4 | 71.9 | 73.1 | 74.1 | 76.0 | 78.0 |
+| 8 | 73.9 | 76.0 | 77.7 | 81.2 | 84.7 |
 
-Both come from the plan, not from runs with every combination. With `--accuracy close` the plan takes
-1.0 GB more: up to one finished conversation less, and no room for eight users with 65536 tokens
+Both come from the plan, not from runs with every combination, and hold for the default `--accuracy fast`.
+`--accuracy plain`, which is also what a start has before the weights of `fast` are packed, takes 0.12 GB
+less and holds one finished conversation more in seven of the twenty cases. With `--accuracy close` the plan takes
+0.9 GB more: up to one finished conversation less, and no room for eight users with 65536 tokens
 each, where the start goes on with `--accuracy fast`. With `--copy-blocks` there is no room for
 eight users with 65536 tokens each either; that start is refused unless `--head-screen off`,
 `prefill.half_gdp` or `prefill.half_streams` frees the memory. `prefill.half_streams` alone does
-not free enough for that start with `--accuracy fast`, which takes 0.12 GB more than `plain`, or with
-`write.fast.draft_group` = `together`, which takes 0.08 GB; `prefill.half_gdp` or `--head-screen off`
+not free enough for that start with `fast`, so it goes on with `plain`, and is refused if `--accuracy fast` is
+asked for by name. It is refused as well with `write.fast.draft_group` = `together`, which takes 0.08 GB; `prefill.half_gdp` or `--head-screen off`
 does. Every other pair of switches fits with `fast` wherever it fits with `plain`. Without `--hold` the plan takes
 81 to 85 GB. 0.6 GB of it are for the [screen of the output matrix](device-profile.md#screening-the-output-matrix);
 `--head-screen off` frees them.

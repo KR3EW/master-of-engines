@@ -36,7 +36,8 @@ switches it has time for and which have to wait, and at the end which are still 
 - `--quick` with eight users has time for one switch only, `join_prompts`. It promises most there, by far. For everything
   else start without `--quick`.
 
-If the file of `--head-screen` is missing, `moe tune` makes it first, once, and loads the model again; that takes some
+If the weights of the default `--accuracy fast` are missing, `moe tune` packs them first, so that it measures what the server will use;
+`moe prepare` does that beforehand. If the file of `--head-screen` is missing, `moe tune` makes it first, once, and loads the model again; that takes some
 minutes and is not part of the limit.
 
 ## Very long conversations

@@ -104,6 +104,9 @@ const SWITCHES: &[(&str, Place)] = &[
         "conversation_format=fp8",
         Profile("conversation_format", || "fp8".into()),
     ),
+    // What the first start has, before the weights of the default are packed.
+    ("accuracy=plain", Line(&["--accuracy", "plain"])),
+    // The default; asked for by name it stays also where it does not fit ([`DEFAULTS`]).
     ("accuracy=fast", Line(&["--accuracy", "fast"])),
     ("accuracy=close", Line(&["--accuracy", "close"])),
     (
@@ -129,6 +132,9 @@ const SWITCHES: &[(&str, Place)] = &[
     ),
     ("vision", Line(&["--vision"])),
 ];
+
+/// Switches that name what a start has anyway: no pairs, they would be those of the others.
+const DEFAULTS: [&str; 1] = ["accuracy=fast"];
 
 fn place(name: &str) -> Option<&'static Place> {
     SWITCHES.iter().find(|s| s.0 == name).map(|s| &s.1)
@@ -236,6 +242,7 @@ fn combinations() -> Vec<Vec<&'static str>> {
         ] {
             out.push([&names[..], lines].concat());
         }
+        out.push([&set[..], &["accuracy=plain"]].concat());
     }
     out
 }
@@ -243,9 +250,10 @@ fn combinations() -> Vec<Vec<&'static str>> {
 /// All starts: the preset, every switch, every pair, [`whole_sets`] and [`combinations`], for each
 /// number of users.
 fn starts() -> Vec<(u32, Vec<&'static str>)> {
-    let names: Vec<&str> = SWITCHES.iter().map(|s| s.0).collect();
+    let mut names: Vec<&str> = SWITCHES.iter().map(|s| s.0).collect();
     let mut sets = vec![Vec::new()];
     sets.extend(names.iter().map(|n| vec![*n]));
+    names.retain(|n| !DEFAULTS.contains(n));
     for (i, a) in names.iter().enumerate() {
         for b in &names[i + 1..] {
             // Two values of one switch.
@@ -366,7 +374,7 @@ fn contexts_that_fit(serve: crate::serve::Args) -> Result<Vec<u32>, String> {
         b.max_context = context;
         b.hold = Some(1);
         b.resolve_profile()?;
-        b.packed = crate::calibrate::planned(&b)?;
+        b.packed = crate::calibrate::planned_for(serve.model(), &b)?;
         let plan = crate::model::plan_with(serve.model(), &checkpoint, &b)?;
         if plan["fits_max_device_bytes"] == true {
             fit.push(context);
@@ -454,7 +462,12 @@ mod tests {
         // Which of them round differently.
         let changes = |s: &Vec<&str>| s.contains(&"copy_blocks");
         let changes: Vec<bool> = combinations().iter().map(changes).collect();
-        assert_eq!(changes, [false, true, true, true, false, true, false, true]);
+        assert_eq!(
+            changes,
+            [
+                false, true, true, true, false, true, true, false, true, true
+            ]
+        );
         // The weights of `--accuracy fast` meet every way to shape the products of a pass:
         // loading ahead does nothing beside `mul_add`, so it takes a set without.
         for (a, b) in [("wave_load", true), ("mul_add", false)] {

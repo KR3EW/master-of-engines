@@ -10,18 +10,23 @@ Starts moe serve with the device profile radeon-8060s and all its switches for s
 127.0.0.1 only.
 
 usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options of moe serve]
+       scripts/serve.sh --prepare [--print] [MODEL_DIR] [options of moe prepare]
 
   MODEL_DIR   the directory of the model (default: the one of scripts/get-model.sh)
   --switches-off
               the profile as it is in the program. The switches have never run on a device: if the
               server does not start, gets slower or writes nonsense, try this first
+  --prepare   make the files the server otherwise makes while it is idle, and end: closer weights
+              (3 GB) and a file for faster writing (0.5 GB). Takes ten minutes to an hour with all
+              cores, once; do it before the first start. Needs moe 0.2.6
   --print     only show the command
   --unit      write a systemd user service for the command to the output, start nothing
   --help      this text; those of the server: moe serve --help
 
 The switches are in scripts/radeon-8060s-all.json, --pass-rule cost, --join-prompts and, without
 --grow-context, --copy-blocks. Some of them round differently, so single words of an answer can
-differ from those without. With --tuned, --accuracy close or another version than 0.2.5 they stay off.
+differ from those without. With --tuned, --accuracy close or another version than 0.2.5 and 0.2.6 they
+stay off.
 
 Everything after MODEL_DIR goes to moe serve as it is, for example:
 
@@ -51,9 +56,11 @@ wrong_call() {
 
 MODE=start
 SWITCHES=1
+PREPARE=0
 while :; do
   case "${1:-}" in
   --print | --unit) MODE="${1#--}" ;;
+  --prepare) PREPARE=1 ;;
   --switches-off) SWITCHES=0 ;;
   -h | --help)
     usage
@@ -85,6 +92,19 @@ cache="${moe%/moe}/moe-kernel-cache-radeon-8060s/kernel-cache"
 [ -f "$model/params.json" ] || die "no model in $model. scripts/get-model.sh loads it"
 model="$(cd -- "$model" && pwd)"
 
+if [ "$PREPARE" = 1 ]; then
+  [ "$MODE" != unit ] || wrong_call "--prepare is done once, not by a service"
+  "$moe" prepare --help >/dev/null 2>&1 ||
+    die "$("$moe" --version 2>/dev/null || echo "this version") has no such command; scripts/install.sh installs a newer one"
+  command=("$moe" prepare --model "$model" "$@")
+  if [ "$MODE" = print ]; then
+    printf '%q ' "${command[@]}"
+    echo
+    exit 0
+  fi
+  exec "${command[@]}"
+fi
+
 case "${MOE_HOST:-127.0.0.1}" in
 127.0.0.1) ;;
 *)
@@ -112,8 +132,11 @@ for option in "$@"; do
   esac
   previous="$option"
 done
-# The file fits this version only.
-[ "$("$moe" --version 2>/dev/null || true)" = "moe 0.2.5" ] || SWITCHES=0
+# The file fits these versions only.
+case "$("$moe" --version 2>/dev/null || true)" in
+"moe 0.2.5" | "moe 0.2.6") ;;
+*) SWITCHES=0 ;;
+esac
 if [ "$SWITCHES" = 1 ]; then
   profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/radeon-8060s-all.json"
   [ -f "$profile" ] || die "$profile is missing. --switches-off does without it"

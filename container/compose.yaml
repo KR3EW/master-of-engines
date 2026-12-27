@@ -3,9 +3,12 @@
 #   export MODEL_DIR=/path/to/the/model            # from scripts/get-model.sh
 #   export RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
 #   docker compose -f container/compose.yaml run --rm moe doctor
+#   docker compose -f container/compose.yaml run --rm moe prepare --model /model
 #   docker compose -f container/compose.yaml up    # Ctrl-C stops it
 #
-# The first call builds the image. Loading the model takes minutes.
+# The first call builds the image. "prepare" is done once, needs no GPU and takes ten minutes to an
+# hour: it packs closer weights into the volume moe-cache (3.5 GB in all). Without it the server
+# does the same while it is idle and uses it from its next start on. Loading the model takes minutes.
 name: moe
 
 services:

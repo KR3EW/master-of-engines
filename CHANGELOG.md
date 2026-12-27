@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.6 (draft)
+
+**Read this before you update from 0.2.5:**
+
+- **Answers change: `--accuracy fast` is now the default of the device profile.** Computed on a processor, the mean KL divergence
+  from the original model while writing falls from 0.015 to 0.0067. By the bytes alone it is about 1 % slower for one user. Neither
+  is measured on a device. `--accuracy plain` gives the weights of 0.2.0 to 0.2.5.
+- **Run `moe prepare --model DIR` once before the first start** (`scripts/serve.sh --prepare`). It packs those weights on your machine,
+  2.8 GB in `~/.cache/moe`, and makes the file of `--head-screen` if it is missing. Without it the first start uses `plain`, makes
+  both while it is idle, and the next start uses them. If you used `--accuracy fast` before, the file is there already.
+- **Conversations saved with `--disk-keep restarts` are read again from their text,** once after the update, and once more if the
+  weights are packed only after the first start.
+
+### What changes by itself
+
+- **The kernels for the new weights** are those `--accuracy fast` had in 0.2.5. The list of modules is the same.
+- **0.12 GB more memory,** so with some numbers of users and contexts
+  [one finished conversation less](docs/several-users.md#context-and-memory) stays in memory. Where that does not fit, the start goes on
+  with `plain` and says so, unless `fast` was asked for by name. That is the case for eight users with 65536 tokens each together with
+  `--copy-blocks` and `prefill.half_streams`.
+- **An idle server makes the small file first,** in about three minutes, and then the weights. In 0.2.5 with `--accuracy fast` both came at
+  the end of the long work.
+- **The log says how long the packing still takes** (`minutes_left`), and `"state":"ready"` when everything is there.
+- **`moe tune` packs the weights first if they are missing,** so that it measures what the server will use.
+
+### New
+
+- `moe prepare`: makes the files a server otherwise makes in idle time. Needs no device, uses all cores, ends with an error if
+  something could not be made.
+
 ## 0.2.5
 
 What is new since 0.2.4. Which versions are released is on the
