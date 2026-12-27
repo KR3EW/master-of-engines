@@ -2056,8 +2056,9 @@ impl VkBackend {
         // Whether the experts of recurrent blocks start beside the projections of the mixer.
         let early = {
             let order = kernels.fast.decode_order;
-            kernels.fast.expert_early
-                && stage > 4
+            let from = kernels.fast.expert_early;
+            from != 0
+                && stage >= from
                 && order.gdp
                 && order.at(stage)
                 && !trace

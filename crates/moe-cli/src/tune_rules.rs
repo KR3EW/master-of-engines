@@ -221,6 +221,13 @@ pub const SWITCHES: &[Switch] = &[
         Write("moe_up", "first"),
         &[Percent(WRITE, 1.0)],
     ),
+    // Passes of two to four rows, too: what one user writes with drafts.
+    switch(
+        "expert_start_all",
+        Writing,
+        Write("expert_start", "all"),
+        &[Percent(WRITE, 1.0)],
+    ),
     switch(
         "wave_load",
         Writing,
@@ -350,6 +357,12 @@ pub const SWITCHES: &[Switch] = &[
         &[Amount(PASS[3].0, 1.0)],
     ),
     switch(
+        "expert_start_all_users",
+        Together,
+        Write("expert_start", "all"),
+        &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
+    ),
+    switch(
         "attn_fetch_users",
         Together,
         Write("attn_fetch", "together"),
@@ -429,10 +442,13 @@ const BOTH: [(&str, [&str; 2]); 2] = [
 ];
 
 /// Switches that exclude each other: the one that gains more stays.
-const EITHER: [[&str; 2]; 3] = [
+const EITHER: [[&str; 2]; 5] = [
     ["draft_group_kept", "draft_group_together"],
     ["small_experts", "expert_space"],
     ["eight_rows_quad4", "eight_rows_quad8"],
+    ["expert_start", "expert_start_all_users"],
+    // Of one user and of several, so never both; two values of one key all the same.
+    ["expert_start", "expert_start_all"],
 ];
 
 /// Whether only one of the two can be on.

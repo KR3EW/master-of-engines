@@ -82,7 +82,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("draft_group", &["kept", "together"]),
     ("moe_up", &["first"]),
     ("wave_load", &["ahead"]),
-    ("expert_start", &["early"]),
+    ("expert_start", &["early", "all"]),
     ("host_read", &["lean"]),
     ("mul_add", &["fma"]),
 ];
@@ -330,6 +330,27 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             fast[*key] = (*name).into();
         }
         let name = format!("expert-start-{i}");
+        add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    }
+    // The same in passes of two to four rows, with everything that shapes their products.
+    for (i, more) in [
+        &[][..],
+        &[("moe_up", "first"), ("eight_rows", "quad8")],
+        &[("wave_load", "ahead")],
+        &[("wave_load", "ahead"), ("gdp_waves", "w32")],
+        &[("mul_add", "fma")],
+        &[("mul_add", "fma"), ("gdp_waves", "w32")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = preset.clone();
+        let fast = &mut v["write"]["fast"];
+        fast["expert_start"] = "all".into();
+        for (key, name) in more {
+            fast[*key] = (*name).into();
+        }
+        let name = format!("expert-start-all-{i}");
         add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     }
     // The wave tiles that load ahead, with what else shapes them.

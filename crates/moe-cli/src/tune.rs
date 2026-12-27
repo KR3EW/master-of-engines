@@ -932,6 +932,8 @@ fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
     let occurs = |s: &&Switch| {
         (users == 8 || !(s.name.starts_with("eight_rows") || s.name == "expert_start"))
             && (users < 4 || !s.name.starts_with("draft_group"))
+            // With eight users nearly every pass is one of eight rows, where both values do the same.
+            && (users < 8 || s.name != "expert_start_all_users")
     };
     let mut list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).filter(occurs).collect();
     // What promises most comes first, because the time may be up after it. Then prompts and
@@ -2074,7 +2076,7 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 18);
+        assert_eq!(names(1, false).len(), 19);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
         assert_eq!(names(8, false).len(), 11);
@@ -2083,6 +2085,7 @@ mod tests {
             [
                 "join_prompts",
                 "pass_rule",
+                "expert_start_all_users",
                 "attn_fetch_users",
                 "attn_uniform_users",
                 "final_stretch_users",

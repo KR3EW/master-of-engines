@@ -30,6 +30,11 @@
 - `moe prepare`: makes the files a server otherwise makes in idle time. Needs no device, uses all cores, ends with an error if
   something could not be made.
 
+### New switches, off until you turn them on
+
+- `write.fast.expert_start` = `all`: as `early`, in passes of two to four rows too, so for one user with drafts and for a few
+  users. The bits are the same. It has not run on a device, and it can be slower; `moe tune` measures it.
+
 ## 0.2.5
 
 What is new since 0.2.4. Which versions are released is on the

@@ -91,6 +91,8 @@ other does not get clearly slower. `attn_fetch` and `attn_uniform` are measured 
 need 1 % in one of the two languages, as do two more: `final_stretch_users` is `final_stretch_us` = 300, and
 `small_ones_users` is `host_read` = `lean`, `head_scan` = `copy` and `moe_up` = `first` at once, because each alone is too
 small to be seen. `expert_start` is measured with eight users only and has to make a pass of eight rows 1 ms shorter.
+Its other value, `all`, is measured with one user (`expert_start_all`) and with two or four (`expert_start_all_users`), and
+needs 1 %.
 
 A small real gain can fail this. That is intended: without the fourth rule, a switch without any effect would win in
 about one of six cases. With it, simulated switches without effect won in at most one of twenty. The same holds for the

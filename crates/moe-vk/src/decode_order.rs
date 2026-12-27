@@ -23,9 +23,10 @@
 //! The context rows of the draft block need the final hidden state only; its
 //! stages run beside pieces of the head.
 //!
-//! With [`DecodeOrder::early`] a recurrent block of a pass of five and more rows starts its
-//! experts beside the projections of the mixer. The arithmetic of so many rows keeps the
-//! projections busy while hardly anything is read, and the experts mostly read:
+//! With [`DecodeOrder::early`] a recurrent block starts its experts beside the projections of the
+//! mixer. In passes of five and more rows the arithmetic keeps the projections busy while hardly
+//! anything is read, and the experts mostly read. With fewer rows both mostly read; what is left
+//! to gain there is the time in which one of them starts or ends and the memory waits:
 //!
 //! ```text
 //!   read

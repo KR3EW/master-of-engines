@@ -102,6 +102,9 @@ Three more switches with the same output either way; the preset has the second:
   rows the projections mostly compute and the experts mostly read weights, so each uses what the
   other leaves free. No new kernel, the same bits, and two steps more in each of these layers.
   Needs `decode_order` = `wide`, as in the preset. Not measured on a device yet.
+  `all` does it in passes of two to four rows too, those of one user with drafts and of a few users. There
+  both mostly read weights and share the memory, so little or nothing may be gained, and it can be slower: let
+  `moe tune` decide.
 - `write.fast.wave_load` = `ahead` lets a wave ask for the weights of all its matrix rows at once instead
   of waiting for each row, in the products with 5 and 6 bits of the shared experts, the dense layers and the
   attention in passes of three rows. The other kernels already load early enough, those of `mul_add` too. The bits

@@ -30,9 +30,9 @@ pub const GATHER_GROUPS: [u32; 5] = [64, 32, 16, 8, 4];
 pub struct FastChoice {
     /// Independent stages of a two-row pass side by side.
     pub decode_order: crate::decode_order::DecodeOrder,
-    /// Passes of five and more rows start the routed experts beside the input projections of the
-    /// recurrent mixer ([`crate::decode_order::DecodeOrder::early`]).
-    pub expert_early: bool,
+    /// Passes of this many rows and more start the routed experts beside the input projections of
+    /// the recurrent mixer ([`crate::decode_order::DecodeOrder::early`]); 0: none.
+    pub expert_early: u32,
     /// Issue the independent shortcut and GDP products together.
     pub gdp_joined: bool,
     /// ... at eight rows too.
@@ -120,7 +120,10 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
                 .map(str::to_string)
                 .to_vec(),
         ),
-        ("expert_start", vec!["std".into(), "early".into()]),
+        (
+            "expert_start",
+            vec!["std".into(), "early".into(), "all".into()],
+        ),
         (
             "gdp_input",
             vec![
@@ -207,7 +210,13 @@ impl FastChoice {
                     c.dattn_tile_wave = n == "wave";
                 }
                 ("head_rows", n) => c.head_keep = n == "keep",
-                ("expert_start", n) => c.expert_early = n == "early",
+                ("expert_start", n) => {
+                    c.expert_early = match n {
+                        "early" => 5,
+                        "all" => 2,
+                        _ => 0,
+                    }
+                }
                 ("draft_order", n) => c.draft_chains = n == "chains",
                 ("moe_up", n) => c.up_first = n == "first",
                 ("eight_rows", n) => {
@@ -279,7 +288,7 @@ impl FastChoice {
                 "gdp_waves requires gdp_input=tile or tile-any".into(),
             ));
         }
-        if c.expert_early && !c.decode_order.wide {
+        if c.expert_early != 0 && !c.decode_order.wide {
             return Err(Error::Plan(
                 "expert_start requires decode_order=wide".into(),
             ));
@@ -298,7 +307,8 @@ impl FastChoice {
             (self.head_keep, "head_rows", "keep"),
             (self.draft_chains, "draft_order", "chains"),
             (self.up_first, "moe_up", "first"),
-            (self.expert_early, "expert_start", "early"),
+            (self.expert_early == 5, "expert_start", "early"),
+            (self.expert_early == 2, "expert_start", "all"),
             (self.eight_quad == 4, "eight_rows", "quad4"),
             (self.eight_quad == 8, "eight_rows", "quad8"),
             (self.gdp_waves32, "gdp_waves", "w32"),
@@ -441,6 +451,22 @@ mod tests {
             m.insert("gdp_input".into(), tile.into());
             let c = FastChoice::from_names(&m).unwrap();
             assert!(c.gdp_waves32);
+            assert_eq!(c.names(), m);
+        }
+    }
+
+    #[test]
+    fn experts_start_early_from_a_number_of_rows_on() {
+        assert_eq!(FastChoice::default().expert_early, 0);
+        for (name, rows) in [("early", 5), ("all", 2)] {
+            let mut m = BTreeMap::from([("expert_start".to_string(), name.to_string())]);
+            // The usual order and the one of two rows only know no such block.
+            assert!(FastChoice::from_names(&m).is_err());
+            m.insert("decode_order".into(), "chains".into());
+            assert!(FastChoice::from_names(&m).is_err());
+            m.insert("decode_order".into(), "wide".into());
+            let c = FastChoice::from_names(&m).unwrap();
+            assert_eq!(c.expert_early, rows);
             assert_eq!(c.names(), m);
         }
     }

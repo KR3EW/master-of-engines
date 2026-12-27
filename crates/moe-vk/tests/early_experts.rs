@@ -103,24 +103,38 @@ fn differ(a: &[Vec<u32>], b: &[Vec<u32>]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x != y).count()
 }
 
+/// `early` in passes of five to eight rows.
 #[test]
 fn early_experts_have_the_bits_of_the_usual_order_and_need_their_barriers() {
-    const SIZES: [u32; 6] = [8, 5, 6, 7, 3, 8];
+    check("early", &[8, 5, 6, 7, 3, 8], &[3, 4, 2]);
+}
+
+/// `all` in passes of two to four rows too.
+#[test]
+fn early_experts_of_short_passes_have_the_bits_of_the_usual_order_and_need_their_barriers() {
+    check("all", &[3, 2, 4, 5, 1, 3], &[1]);
+}
+
+/// The value `start` of the switch against the usual order. Passes of the sizes in `never` keep
+/// that order; the barriers are taken away in passes of the first size of `sizes`.
+fn check(start: &str, sizes: &[u32], never: &[u32]) {
     let Some(mut usual) = open("std") else {
         return;
     };
-    let want = run(&mut usual, &SIZES);
+    let want = run(&mut usual, sizes);
     assert_eq!(usual.early_blocks(), 0);
     // Other tokens, other numbers: the comparison sees something.
     assert!(want[0] != want[2] && want[1] != want[3]);
     drop(usual);
 
-    let mut b = open("early").unwrap();
-    assert_eq!(differ(&want, &run(&mut b, &SIZES)), 0);
+    let mut b = open(start).unwrap();
+    run(&mut b, never);
+    assert_eq!(b.early_blocks(), 0, "passes of {never:?} rows");
+    assert_eq!(differ(&want, &run(&mut b, sizes)), 0);
     let blocks = b.early_blocks();
     assert!(blocks > 0, "no block started its experts early");
     b.set_turned(Turned::Groups).unwrap();
-    let again = run(&mut b, &SIZES);
+    let again = run(&mut b, sizes);
     assert!(b.early_blocks() > 0);
     assert_eq!(
         differ(&want, &again),
@@ -135,7 +149,7 @@ fn early_experts_have_the_bits_of_the_usual_order_and_need_their_barriers() {
         .around()
         .expect("a group with experts and projections");
     b.set_turned(Turned::Off).unwrap();
-    let want = run(&mut b, &[8]);
+    let want = run(&mut b, &sizes[..1]);
     for (k, before) in [
         (front - 2, "gate and latent input"),
         (front - 1, "the router"),
@@ -145,12 +159,14 @@ fn early_experts_have_the_bits_of_the_usual_order_and_need_their_barriers() {
         (front + 3, "the sum of the experts"),
     ] {
         b.set_turned(Turned::Without(k)).unwrap();
-        let other = differ(&want, &run(&mut b, &[8]));
-        println!("early_experts: without the barrier before {before}: {other} numbers differ");
+        let other = differ(&want, &run(&mut b, &sizes[..1]));
+        println!(
+            "early_experts, {start}: without the barrier before {before}: {other} numbers differ"
+        );
         assert!(
             other > 0,
             "nothing needs the barrier before {before} ({k} of {barriers})"
         );
     }
-    println!("early_experts: {blocks} blocks started their experts early");
+    println!("early_experts, {start}: {blocks} blocks started their experts early");
 }
