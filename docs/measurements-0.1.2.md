@@ -1,7 +1,7 @@
 # MoE 0.1.2: all measured tasks
 
 These are the values of an earlier version, kept because the [comparison with other engines](comparison.md) was made
-with it. For newer measurements see the [README](../README.md#measurements).
+with it. Newer: [measurements of 0.2.0](measurements-0.2.0.md).
 
 Measured over HTTP with `moe-bench` on December 23, 2026, with the `moe` and the kernel cache attached to release 0.1.2.
 Tasks: [methodology](methodology.md).
@@ -34,7 +34,7 @@ on the device.
 | `prefill-8k` | 1,454 (1,398 to 1,498) | 1,439 (1,387 to 1,724) |
 | `prefill-18k` | 1,424 (1,391 to 1,491) | 1,402 (1,375 to 1,488) |
 
-| Users at once, English | All together while all of them write | All together over the whole round | Slowest user while writing | First token, 95th percentile |
+| Users at once, English | All together, from the first word of anybody to the last | All together over the whole round | Slowest user while writing | First token, 95th percentile |
 |---:|---:|---:|---:|---:|
 | 2 | **106.7** (103.3 to 117.7) | 90.0 (88.2 to 98.0) | 54.5 | 1.0 s |
 | 4 | **119.0** (118.5 to 120.2) | 107.9 (107.5 to 108.8) | 30.5 | 2.1 s |

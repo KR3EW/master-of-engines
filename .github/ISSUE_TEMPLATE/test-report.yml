@@ -1,0 +1,66 @@
+name: Test report
+description: You tried MoE on a Strix Halo machine, with moe tune or without. Bad results help as much as good ones.
+title: "[test] "
+labels: ["help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! We have no machine of our own to measure on at the moment, so every report counts, also "it did not start" or "it became slower".
+
+        - What to run, and **the risks of it**, are in [Help us test](https://github.com/KR3EW/master-of-engines/blob/main/docs/help-us-test.md).
+        - Only the fields with a star are needed.
+        - **No private data:** no host names, IP addresses, user names or paths of your home directory. The text `moe tune` prints has none.
+  - type: dropdown
+    id: result
+    attributes:
+      label: How far did you get?
+      options:
+        - It did not start
+        - It started and answered
+        - I measured with moe-bench
+        - I ran moe tune to the end
+        - I ran moe tune and stopped it, or it stopped
+        - The machine or the desktop hung or switched off
+    validations:
+      required: true
+  - type: textarea
+    id: tune
+    attributes:
+      label: Output of moe tune or moe-bench
+      description: The text `moe tune` prints at the end, or the table of `moe-bench`. It can be pasted as it is.
+    validations:
+      required: false
+  - type: textarea
+    id: machine
+    attributes:
+      label: Machine
+      description: Model of the computer or processor, memory, version of Linux and Mesa, power setting if you changed it. No serial numbers, no host name.
+      placeholder: |
+        Mini PC with Ryzen AI Max+ 395, 128 GB
+        Linux 7.4.0, Mesa 26.3.2
+        installed with the script / by hand / in the container
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MoE version
+      description: Output of `moe --version`.
+      placeholder: "0.2.5"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything you noticed
+      description: The message it ended with, temperature, noise, other programs that were running, what was hard to understand in the instructions.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed host names, addresses, user names, home-directory paths and tokens from everything above.
+          required: true

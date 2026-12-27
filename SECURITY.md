@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please do not open a public issue for security problems. Use GitHub's private reporting instead:
-**Security → Report a vulnerability** on this repository.
+**[Report a vulnerability](https://github.com/KR3EW/master-of-engines/security/advisories/new)**.
 
 You can expect a first answer within a few days. Once a fix is released, the report is credited unless you prefer
 otherwise.

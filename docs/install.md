@@ -1,0 +1,249 @@
+# Installation
+
+From nothing to the first answer. If you only want the short version, use the script; everything it does can be done by
+hand, and both ways are described here.
+
+1. [Check the machine](#1-check-the-machine)
+2. Install: [with the script](#2a-with-the-script), [by hand](#2b-by-hand) or [in a container](#2c-in-a-container)
+3. [Get the model](#3-get-the-model)
+4. [Start](#4-start)
+
+Then: [update](#update) · [uninstall](#uninstall) · [help if something goes wrong](#if-something-goes-wrong)
+
+> **Nothing new in 0.2.2 or later has run on a device yet.** [Which version](#which-version) says what that means for you.
+> MoE puts the GPU and the memory under full load. Our own test machine switched off during a measurement and never came
+> back; we do not know why. Save your work first, and make sure the cooling is good.
+
+## 1. Check the machine
+
+| You need | How to check |
+|---|---|
+| AMD Ryzen AI Max+ with Radeon 8060S and 128 GB, Linux on x86-64 | `lscpu`, `free -h` |
+| glibc 2.34 or newer | `ldd --version` |
+| RADV of **Mesa 26.3.2**, exactly | `vulkaninfo --summary`, the line `driverInfo` |
+| at least 75.4 GB the GPU may use, better 88 GB | `cat /sys/class/drm/card*/device/mem_info_gtt_total` (bytes) |
+| 16 GB of memory left for everything else | `free -h`, the column "available", before the start: about 92 GB or more |
+| 63 GB on disk for the model, 5 GB more for files MoE makes | `df -h` |
+| a kernel that is not known to hang this GPU | `uname -r`: not 7.3 to 7.3.10, no release candidate of 7.4 |
+
+`scripts/install.sh --dry-run` in this repository looks at most of this and changes nothing. A line that begins with `warning`
+does not stop the installation, one with `error` does. Help is [below](#if-something-goes-wrong).
+
+## 2a. With the script
+
+```sh
+git clone --depth 1 https://github.com/KR3EW/master-of-engines
+cd master-of-engines
+scripts/install.sh --dry-run
+scripts/install.sh
+```
+
+It loads release 0.2.5 (18 MB) from GitHub, compares it with a checksum written in the script and puts it into
+`~/.local/share/moe`, with a link `~/.local/bin/moe`. It needs no root and changes nothing else.
+
+| Option | |
+|---|---|
+| `--version 0.2.0` | the last version with measured speed instead |
+| `--dir DIR` | another directory |
+| `--no-link` | no link in `~/.local/bin` |
+
+## 2b. By hand
+
+The seven files of a release belong together. The kernel cache of another version does not fit.
+
+```sh
+mkdir -p ~/moe && cd ~/moe
+B=https://github.com/KR3EW/master-of-engines/releases/download/v0.2.5
+curl -fL --remote-name-all "$B"/{SHA256SUMS,LICENSE,NOTICE,THIRD-PARTY-LICENSES.txt,moe,moe-bench,moe-kernel-cache-radeon-8060s-18f11af797eb.tar.xz}
+
+sha256sum --check SHA256SUMS          # every line has to say OK
+chmod +x moe moe-bench
+tar -xf moe-kernel-cache-radeon-8060s-*.tar.xz
+./moe --version
+./moe doctor
+```
+
+`moe doctor` says what is known about your version of Linux and whether a container or service limits the memory. It opens
+no device.
+
+You do not have to trust our kernel cache: [one command](device-profile.md#building-the-modules-yourself) builds all
+modules from source and compares them byte by byte.
+
+## 2c. In a container
+
+The container brings Mesa 26.3.2 with it, so the version on your system does not matter. The kernel and the memory the GPU may
+use are still those of your machine. There is no ready image; you build it from this repository. [Get the model](#3-get-the-model)
+first.
+
+```sh
+docker build -t moe:0.2.5 -f container/Containerfile scripts
+MODEL_DIR=~/models/mistral5-nano RENDER_GID="$(stat -c %g /dev/dri/renderD128)" \
+  docker compose -f container/compose.yaml up
+```
+
+- The port is open on `127.0.0.1` of your machine only, the model can only be read. `MOE_PORT` sets another port.
+- **Set no memory limit, or a generous one.** Linux ends the server if the limit is too small, and it does not count the
+  memory of the GPU there. The start log says what the limit is.
+- **It does not start again by itself,** on purpose: if the GPU has hung, nobody should repeat that in a loop.
+- Podman, licenses of what is inside and more: [container/README.md](../container/README.md).
+
+## 3. Get the model
+
+MoE loads the files as the vendor published them:
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), 63 GB. The model
+has a license of its own; read it there.
+
+```sh
+scripts/get-model.sh ~/models/mistral5-nano
+```
+
+It shows size and license, asks, goes on after an interruption and compares every file with its SHA-256.
+
+Or with the client of Hugging Face:
+
+```sh
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ~/models/mistral5-nano
+```
+
+`scripts/get-model.sh --check ~/models/mistral5-nano` compares files you already have. An SSD makes the start shorter, a hard
+disk works.
+
+## 4. Start
+
+With the script:
+
+```sh
+scripts/serve.sh ~/models/mistral5-nano --plan-only      # says how much memory it will take, loads nothing
+scripts/serve.sh ~/models/mistral5-nano
+```
+
+By hand:
+
+```sh
+CACHE=~/moe/moe-kernel-cache-radeon-8060s/kernel-cache
+MODEL=~/models/mistral5-nano
+
+cd ~/moe
+./moe serve --model "$MODEL" --device-profile radeon-8060s --plan-only
+./moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
+```
+
+Loading takes minutes. The server is ready when the log has a line with `"event":"start"`. In a second terminal:
+
+```sh
+curl -s http://127.0.0.1:8080/health
+curl -sN http://127.0.0.1:8080/v1/chat/completions \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+It listens on `127.0.0.1` only. How to use it from other programs and machines: [user guide](user-guide.md).
+
+By default MoE takes up to 85 GB, because it keeps finished conversations. `--hold 1` brings that down to 71.4 GB.
+
+## Which version
+
+| Take | If you want |
+|---|---|
+| [0.2.5](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.5) | the repairs and all options of this documentation. Nothing new in it has run on a device |
+| [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0) | the last version with measured speed. It was measured with the build before its last changes |
+| [0.1.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.1.2) | the last version whose attached program was itself measured |
+
+For an older version follow the README of that version; many options here are newer.
+
+## Update
+
+1. Read "Read this before you update" in the [changelog](../CHANGELOG.md) for every version in between.
+2. Stop the server with Ctrl-C and wait until it has ended.
+3. `git pull`, then `scripts/install.sh` again. The new version goes beside the old one; `scripts/install.sh --version 0.2.0` goes
+   back. By hand: put the files of the new release into a new directory. Program and kernel cache always change together.
+4. If you use `--tuned`, run `moe tune` again. Its results hold for one version. Until then the server starts without them and
+   says so.
+
+Conversations you kept with `--disk-keep restarts` are read again from their text once. The model stays.
+
+## Uninstall
+
+`scripts/install.sh --uninstall` removes what the script installed and nothing else. What is left, you delete yourself:
+
+- `~/moe`, if you installed by hand;
+- `~/.cache/moe` (or `$XDG_CACHE_HOME/moe`): files MoE made, up to about 7 GB with `--accuracy`;
+- the directory you gave to `--disk-dir` or `--pack-cache`, if you did;
+- the model.
+
+MoE writes nowhere else.
+
+## If something goes wrong
+
+`moe` ends with a sentence that says why. The most common ones:
+
+### Another version of Mesa
+
+```
+the device profile does not run on the driver radv Mesa 26.3.3: it is prepared, but its check on the device is still missing. Checked: radv Mesa 26.3.2
+```
+
+The driver turns our kernels into machine code, and another version can turn them into something slower or wrong. So the
+profile starts only on the version we measured. Use the [container](#2c-in-a-container), which has the right one, or a package of
+Mesa 26.3.2 for your distribution. There is no switch to skip this check.
+
+### The GPU may use too little memory
+
+```
+not started: the GPU can take 43.0 GB more, 75.4 GB are needed (4.0 GB of them stay free)
+```
+
+Linux lets the GPU use about half of the memory by default. AMD
+[describes how to raise that](https://rocm.docs.amd.com/en/docs-7.2.0/how-to/system-optimization/strixhalo.html). In short:
+
+1. In the firmware (BIOS), set the memory reserved for the GPU to the smallest value, for example 0.5 GB. A large
+   fixed part makes less available here.
+2. Raise the limit, for example to 100 GiB (counted in pages of 4 KiB), and restart:
+
+   ```sh
+   echo 'options ttm pages_limit=26214400' | sudo tee /etc/modprobe.d/ttm.conf
+   ```
+
+   If your system loads the graphics driver from the initramfs, build that again first (`update-initramfs -u`, `dracut --force` or
+   `mkinitcpio -P`).
+3. Look again: `cat /sys/class/drm/card*/device/mem_info_gtt_total`.
+
+If the message is about system memory instead, close other programs. A process that has just ended gives its memory back
+with a delay; MoE waits up to 60 seconds for that.
+
+### `kernel cache:` and exit code 2
+
+The path after `--kernel-cache` is missing, points one directory too high (it has to end in `kernel-cache`), or the cache is that
+of another version. Nothing was sent to the GPU.
+
+### No Vulkan device is found
+
+Your user may not open the GPU. `ls -l /dev/dri/renderD*` shows the group, usually `render`:
+`sudo usermod -aG render "$USER"`, then log in again.
+
+### Linux 7.3 to 7.3.10, or a release candidate of 7.4
+
+These versions [can hang the GPU of this chip](https://github.com/ROCm/amdgpu/issues/251). Use 7.3.11 or later, or 7.4. A
+distribution can have the repair under an older number; its list of changes says so. We know of no such report with MoE, but
+cannot rule it out.
+
+### The first start is very slow
+
+That is expected. 63 GB are read and packed, and every kernel is tried in small steps before the server opens. With 0.1.2 we
+measured 3 to 7 minutes until the first answer, from hard disks. Later starts are shorter if the files are still in memory.
+
+- `--open-at 8192` opens the server sooner and proves longer conversations while nobody asks for anything.
+- While the server is idle for the first time, it makes a file of 0.5 GB with which it writes faster **from the next start on**. So
+  let it rest once and restart it before you judge the speed.
+
+### The server ends in the middle of loading, without a message
+
+Most likely Linux ended it because a memory limit was reached. The start log has a line `memory_limit` that says what the limit
+of the container or service is; `moe doctor` says it too.
+
+### It stops with a message about a submission that took too long
+
+MoE stops itself when a piece of work on the GPU takes longer than 0.3 seconds, because a hanging GPU can take the desktop
+with it. Close other programs that use the GPU and try again. If it comes back, please
+[report it](https://github.com/KR3EW/master-of-engines/issues/new?template=bug.yml).
+
+Something else? Ask in the [discussions](https://github.com/KR3EW/master-of-engines/discussions).

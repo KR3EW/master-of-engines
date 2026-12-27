@@ -11,6 +11,8 @@ body:
         - **Security problems do not belong here.** Use the private form under *Security → Report a vulnerability*.
         - **Remove private data** from everything you paste: host names, IP addresses, user names, home-directory paths (write `/path/to/model` instead), tokens.
         - Paste the few lines that show the problem, not a whole log.
+        - It does not start? [If something goes wrong](https://github.com/KR3EW/master-of-engines/blob/main/docs/install.md#if-something-goes-wrong) has the most common reasons.
+        - Results of `moe tune` or a first try on your machine go into the form **Test report**.
   - type: textarea
     id: what-happened
     attributes:
@@ -47,7 +49,7 @@ body:
     attributes:
       label: Hardware class and operating system
       description: CPU or SoC model, memory size, GPU, operating system and driver version. No serial numbers, no host name.
-      placeholder: "AMD Strix Halo, 128 GB, Linux 6.x, Mesa 25.x"
+      placeholder: "AMD Strix Halo, 128 GB, Linux 7.4, Mesa 26.3.2"
     validations:
       required: true
   - type: dropdown

@@ -154,5 +154,6 @@ and clock are only written down.
 ## Sharing
 
 At the end it prints a text with the device, the driver, the version, power, clock and the gains. It has no names, no paths and no
-addresses. **Nothing is sent.** If you want to help others, post it as an
-[issue](https://github.com/KR3EW/master-of-engines/issues): so far there is not one measurement of these switches.
+addresses. **Nothing is sent.** If you want to help others, post it as a
+[test report](https://github.com/KR3EW/master-of-engines/issues/new?template=test-report.yml): so far there is not one measurement
+of these switches. What else helps, and the risks: [help us test](help-us-test.md).

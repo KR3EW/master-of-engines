@@ -929,6 +929,10 @@ def render(documents, cards=None, comparison=None):
             "<h1>MoE - Master of Engines</h1>",
             '<p>An inference engine for Mixture-of-Experts models. <a href="%s">Source code</a>, '
             '<a href="%s/releases/latest">latest release</a>.</p>' % (esc(REPOSITORY_URL), esc(REPOSITORY_URL)),
+            '<p>Guides: <a href="%s/blob/main/docs/install.md">installation</a>, '
+            '<a href="%s/blob/main/docs/user-guide.md">user guide</a>, '
+            '<a href="%s/blob/main/docs/help-us-test.md">help us test</a>, '
+            '<a href="%s/blob/main/ROADMAP.md">roadmap</a>.</p>' % ((esc(REPOSITORY_URL),) * 4),
             '<nav><p>On this page: <a href="#comparison">seven engines compared</a>, '
             '<a href="#leaderboard">community leaderboard</a></p></nav>',
             "</header>",

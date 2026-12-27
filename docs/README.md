@@ -1,0 +1,39 @@
+# Documentation
+
+## Start here
+
+| | |
+|---|---|
+| [Installation](install.md) | from nothing to the first answer; update, uninstall, help if something goes wrong |
+| [User guide](user-guide.md) | first question, connecting programs, several users, long conversations, accuracy, tuning, frequent questions |
+| [Help us test](help-us-test.md) | you have a Strix Halo machine with 128 GB: what we need, and the risks |
+
+## Look something up
+
+| | |
+|---|---|
+| [Server](server.md) | every request field, option, counter, error and environment variable |
+| [Several users](several-users.md) | start lines, memory for each number of users, what is reused |
+| [Tuning](tuning.md) | `moe tune`: what it measures and how it decides |
+| [Radeon 8060S profile](device-profile.md) | drivers, kernel cache, memory, every switch |
+
+## Numbers
+
+| | |
+|---|---|
+| [Comparison](comparison.md) | seven engines on one machine, measured, and how to repeat it |
+| [Measurements of 0.2.0](measurements-0.2.0.md), [of 0.1.2](measurements-0.1.2.md) | our own versions, measured |
+| [Expected speed of 0.2.5](expected-speed.md) | a forecast: calculated, not measured |
+| [Accuracy](accuracy.md) | how far the fast mode is from the original weights |
+| [Methodology](methodology.md) | how the benchmark works, and what it cannot do |
+| [What a result file contains](bench-privacy.md) | and what it never contains |
+
+## The project
+
+| | |
+|---|---|
+| [About the project](project.md) | principles, known limits, what is tested and how |
+| [Roadmap](../ROADMAP.md) | what comes next, more models |
+| [Changelog](../CHANGELOG.md) | what changed in every version, and what to know before an update |
+| [Contributing](../CONTRIBUTING.md) | ideas, bug reports, code, rules |
+| Data formats | [model card](formats/model-card.md), [device profile](formats/device-profile.md), [pack cache](formats/pack-cache.md) |

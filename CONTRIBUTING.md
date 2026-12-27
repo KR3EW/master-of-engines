@@ -1,12 +1,14 @@
 # Contributing
 
-Thanks for your interest. The project is at a very early stage; the rules below already apply.
+Thanks for your interest. The project is young, and the most useful thing right now needs no code: **if you have a Strix Halo
+machine with 128 GB, [help us test](docs/help-us-test.md).**
 
 ## Ways to contribute
 
 | You have | Where it goes |
 |---|---|
 | An idea, a technique, a paper, a model or hardware you would like to see supported | Issue form **Idea or feature request** |
+| A Strix Halo machine with 128 GB, and an hour | Issue form **Test report**, see [Help us test](docs/help-us-test.md) |
 | A bug: a crash, wrong output, behaviour that differs from the documentation | Issue form **Bug report** |
 | A benchmark result | Pull request that adds one file under `leaderboard/results/`, or the issue form **Benchmark submission**. See [leaderboard/README.md](leaderboard/README.md). |
 | Doubts about a published result | Issue form **Benchmark dispute** |
@@ -57,6 +59,12 @@ Some tests need a tiny public test model (about 68 MB). Without it they skip the
 ```sh
 bash .github/scripts/fetch-tiny-model.sh /path/to/tiny-model     # downloads and verifies checksums
 export MOE_TINY_MODEL_DIR=/path/to/tiny-model
+```
+
+If you changed a document, check its links (add `--online` for web addresses):
+
+```sh
+python3 .github/scripts/check_links.py
 ```
 
 If you changed something under `leaderboard/`:
@@ -126,7 +134,6 @@ How results are measured is described in [docs/methodology.md](docs/methodology.
 never contains in [docs/bench-privacy.md](docs/bench-privacy.md), and how results are submitted, reproduced and
 disputed in [leaderboard/README.md](leaderboard/README.md). Result files are dedicated to the public domain under
 CC0 1.0.
-
 
 ## License
 

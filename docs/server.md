@@ -1,6 +1,7 @@
-# moe-server
+# Server reference
 
-For the combined Vulkan prompt and generation path see [device profiles](device-profile.md).
+Every field, option, counter and variable. If you are new here, begin with the [user guide](user-guide.md). The kernels and
+settings for the Radeon 8060S are in the [device profile](device-profile.md).
 
 `moe-server` is the HTTP interface of MoE: an OpenAI-compatible chat completions server in front of
 an inference engine. The crate contains no model code. It talks to an engine through the `Engine`

@@ -126,13 +126,13 @@ The defaults that are new in 0.2.0 are not measured with several users. The tabl
 `moe-bench` over HTTP on December 23, 2026, with the `moe` and the kernel cache attached to release 0.1.2, on a Ryzen
 AI Max+ 395 with Radeon 8060S and 128 GB, started with `--users 8 --max-context 24576`:
 
-| Users at once, English | All together while all of them write | All together over the whole round | Slowest user while writing | First token, 95th percentile |
+| Users at once, English | All together, from the first word of anybody to the last | All together over the whole round | Slowest user while writing | First token, 95th percentile |
 |---:|---:|---:|---:|---:|
 | 2 | **106.7** (103.3 to 117.7) | 90.0 (88.2 to 98.0) | 54.5 | 1.0 s |
 | 4 | **119.0** (118.5 to 120.2) | 107.9 (107.5 to 108.8) | 30.5 | 2.1 s |
 | 8 | **122.1** (120.4 to 123.4) | 116.0 (114.4 to 117.3) | 16.0 | 4.5 s |
 
 Medians of 10 runs, the slowest and the fastest in brackets. Each user sends a prompt of about 256 tokens at the
-same moment and gets 256 tokens. The first column counts only the time in which all of them write. The second is
-the whole round, with reading the prompts and the end, when some have finished. One user on the same server:
+same moment and gets 256 tokens. The first column counts from the first token of any user to the last token of any user, so also the time in
+which some still wait for their first token. The second begins with the first request and includes reading the prompts. One user on the same server:
 [measurements of 0.1.2](measurements-0.1.2.md).
