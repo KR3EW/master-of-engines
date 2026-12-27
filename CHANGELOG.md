@@ -24,6 +24,8 @@
   the end of the long work.
 - **The log says how long the packing still takes** (`minutes_left`), and `"state":"ready"` when everything is there.
 - **`moe tune` packs the weights first if they are missing,** so that it measures what the server will use.
+- `moe tune` measures switches that fill the same gap (`gdp_beside`, `experts_beside`, `moe_beside`) one on top of the other, so
+  that each is on only if it adds something.
 
 ### New
 
@@ -34,6 +36,8 @@
 
 - `write.fast.expert_start` = `all`: as `early`, in passes of two to four rows too, so for one user with drafts and for a few
   users. The bits are the same. It has not run on a device, and it can be slower; `moe tune` measures it.
+- `prefill.experts_beside`: the routed experts of a layer start beside the recurrent mixer in front of them when a
+  prompt is read. No bit of an answer changes and no kernel is new. It has not run on a device.
 
 ## 0.2.5
 

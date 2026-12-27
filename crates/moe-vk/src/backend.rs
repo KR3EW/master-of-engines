@@ -1895,6 +1895,11 @@ impl VkBackend {
         self.kernels.early_blocks
     }
 
+    /// GDP layers of prompts recorded with experts beside them (`experts_beside`).
+    pub fn early_prompt_layers(&self) -> u32 {
+        self.kernels.early_prompt_layers
+    }
+
     /// Switches [`crate::DeviceConfig::all_barriers`]: the programs are built
     /// again on next use (as on [`VkBackend::set_kernel_tuning`]).
     pub fn set_all_barriers(&mut self, on: bool) -> Result<()> {

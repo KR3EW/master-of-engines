@@ -32,6 +32,9 @@ pub struct Kernels {
     pub up_first_blocks: u32,
     /// Blocks recorded with the experts beside the projections (`expert_start` of a tuning).
     pub early_blocks: u32,
+    /// GDP layers of the prompt path recorded with experts beside them
+    /// ([`crate::prefill::run::PrefillOptions::experts_beside`]).
+    pub early_prompt_layers: u32,
     /// What [`crate::prefill::f16::ensure_deterministic`] found with these kernels.
     pub(crate) matrix_test: Option<bool>,
     /// What `same_bits` of the sieve of the indexer found, by kernel.
@@ -52,6 +55,7 @@ impl Kernels {
             ordered_drafts: 0,
             up_first_blocks: 0,
             early_blocks: 0,
+            early_prompt_layers: 0,
             matrix_test: None,
             sieve_checked: HashMap::new(),
             ids: HashMap::new(),

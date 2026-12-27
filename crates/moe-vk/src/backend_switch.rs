@@ -41,6 +41,7 @@ impl VkBackend {
         p.pdense_blocks = to.prefill.pdense_blocks;
         p.gdp_beside = to.prefill.gdp_beside;
         p.moe_beside = to.prefill.moe_beside;
+        p.experts_beside = to.prefill.experts_beside;
         p.small_experts = to.prefill.small_experts;
         p.expert_space = to.prefill.expert_space;
         p.expert_lean = to.prefill.expert_lean;

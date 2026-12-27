@@ -251,6 +251,7 @@ impl<'a> Long<'a> {
             second: self.reading(true, length)?,
             after: self.reading(false, length)?,
             likeness: None,
+            upon: Vec::new(),
         })
     }
 }
@@ -574,6 +575,7 @@ mod tests {
             second: reading(with + 0.1, words),
             after: reading(without + 0.1, "a"),
             likeness: None,
+            upon: Vec::new(),
         }
     }
 

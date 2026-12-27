@@ -1142,6 +1142,7 @@ impl Run<'_> {
         &mut self,
         m: &mut Machine,
         names: &[&'static str],
+        upon: &[&'static str],
         task: Task,
         base: Option<Reading>,
     ) -> Result<Block, End> {
@@ -1156,14 +1157,14 @@ impl Run<'_> {
         let before = match base.filter(|_| !rounding) {
             Some(r) => r,
             None => {
-                m.set(&[], writing)?;
+                m.set(upon, writing)?;
                 reading(m)?.0
             }
         };
-        m.set(names, writing)?;
+        m.set(&[upon, names].concat(), writing)?;
         let (first, with) = reading(m)?;
         let (second, _) = reading(m)?;
-        m.set(&[], writing)?;
+        m.set(upon, writing)?;
         let (after, without) = reading(m)?;
         let likeness = match rounding {
             true => Some(m.likeness(&without, &with, self.stop)?),
@@ -1175,6 +1176,7 @@ impl Run<'_> {
             second,
             after,
             likeness,
+            upon: upon.iter().map(|n| (*n).to_owned()).collect(),
         })
     }
 
@@ -1183,12 +1185,13 @@ impl Run<'_> {
         &mut self,
         m: &mut Machine,
         names: &[&'static str],
+        upon: &[&'static str],
         task: Task,
         base: Option<Reading>,
     ) -> Result<Block, End> {
         self.work().trying = Some(names.iter().map(|n| (*n).to_owned()).collect());
         self.progress.save(&self.dir, &self.key)?;
-        let block = self.block(m, names, task, base);
+        let block = self.block(m, names, upon, task, base);
         // Kept only if the device or a rule ended it: the next call must not walk into it again.
         if !matches!(block, Err(End::Broken(_))) {
             self.work().trying = None;
@@ -1215,6 +1218,9 @@ impl Run<'_> {
         let list = chosen(users, false, self.allow_rounding);
         for s in list.into_iter().chain(sampled) {
             let verdict = match (work.blocks.get(s.name), work.left_out.get(s.name)) {
+                (Some(b), _) if b.upon != rules::won(s, &out) => {
+                    Verdict::NotMeasured("not yet beside the switches that have won".into())
+                }
                 (Some(b), _) => rules::judge(s, b, &blocks, self.allow_rounding),
                 (None, Some(why)) => Verdict::NotMeasured(why.clone()),
                 (None, None) if s.part == Part::Long => {
@@ -1233,10 +1239,12 @@ impl Run<'_> {
 
     /// Every switch that is left, as far as the time goes.
     fn switches(&mut self, m: &mut Machine, list: &[&'static Switch]) -> Result<(), End> {
-        let mut base: Option<(Task, Reading)> = None;
+        let mut base: Option<(Task, Vec<&'static str>, Reading)> = None;
         for s in list {
+            let upon = rules::won(s, &self.verdicts());
             let work = self.work();
-            if work.blocks.contains_key(s.name) || work.left_out.contains_key(s.name) {
+            let measured = work.blocks.get(s.name).is_some_and(|b| b.upon == upon);
+            if measured || work.left_out.contains_key(s.name) {
                 continue;
             }
             if Instant::now() + self.longest * TIME_LEFT > self.deadline {
@@ -1244,10 +1252,12 @@ impl Run<'_> {
                 break;
             }
             let (from, task) = (Instant::now(), task(s));
-            let before = base.take().filter(|(t, _)| *t == task).map(|(_, r)| r);
-            say(&format!("measuring {}", s.name));
-            let block = self.tried(m, &[s.name], task, before)?;
-            base = (!s.rounds).then(|| (task, block.after.clone()));
+            let same = |(t, u, _): &(_, Vec<_>, _)| *t == task && *u == upon;
+            let before = base.take().filter(same).map(|(_, _, r)| r);
+            let beside = if upon.is_empty() { "" } else { " on top of " };
+            say(&format!("measuring {}{beside}{}", s.name, upon.join("+")));
+            let block = self.tried(m, &[s.name], &upon, task, before)?;
+            base = (!s.rounds).then(|| (task, upon, block.after.clone()));
             if let Some(l) = &block.likeness {
                 say(&format!("{}: {}", s.name, l.text()));
             }
@@ -1318,7 +1328,7 @@ impl Run<'_> {
             say(&format!("too small alone, now together: {list}"));
             let from = Instant::now();
             // Its own measurement without: the last one had a part in choosing them.
-            let block = self.tried(m, &names, Task::Writing, None)?;
+            let block = self.tried(m, &names, &[], Task::Writing, None)?;
             self.longest = self.longest.max(from.elapsed());
             self.work().small = Some((list.clone(), block));
             self.progress.save(&self.dir, &self.key)?;
@@ -1366,6 +1376,7 @@ impl Run<'_> {
             let list = names.join("+");
             // One alone was measured against nothing else already.
             let alone = self.work().blocks.get(&list).cloned();
+            let alone = alone.filter(|b| b.upon.is_empty());
             if alone.is_some() {
                 return Ok((names, alone));
             }
@@ -1383,7 +1394,7 @@ impl Run<'_> {
                          the next call goes on",
                     );
                     let blocks = &self.work().blocks;
-                    names.retain(|n| blocks.contains_key(*n));
+                    names.retain(|n| blocks.get(*n).is_some_and(|b| b.upon.is_empty()));
                     names.sort_by(|a, b| gain(b).total_cmp(&gain(a)));
                     names.truncate(1);
                     let block = names.first().and_then(|n| blocks.get(*n).cloned());
@@ -1392,7 +1403,7 @@ impl Run<'_> {
                 say(&format!("all winners together: {list}"));
                 let from = Instant::now();
                 let rounds = round_differently(&names);
-                let block = self.tried(m, &names, task_of_all(self.users, &names), None)?;
+                let block = self.tried(m, &names, &[], task_of_all(self.users, &names), None)?;
                 self.longest = self.longest.max(from.elapsed());
                 let work = self.work();
                 let mut blocks: Vec<&Block> = work.blocks.values().collect();
@@ -1848,7 +1859,7 @@ pub fn rehearse(
             let before = {
                 let mut vk = m.shared.lock();
                 vk.forget_walk_rounds();
-                (vk.reordered(), vk.early_blocks())
+                (vk.reordered(), vk.early_blocks(), vk.early_prompt_layers())
             };
             // Kernels that ran before go through the bundled round only; for this check all
             // rounds, so that there is evidence of the whole set.
@@ -1862,6 +1873,12 @@ pub fn rehearse(
             let got = vk.modules_of_round(round + 2);
             // These change the order as well, or nothing else.
             let after = (vk.reordered(), vk.early_blocks());
+            let more = vk.early_prompt_layers() > before.2;
+            if more != names.contains(&"experts_beside") {
+                return Err(format!(
+                    "{what}: the order of `experts_beside` is on: {more}"
+                ));
+            }
             for (name, more) in [
                 ("draft_order", after.0.0 > before.0.0),
                 ("moe_up", after.0.1 > before.0.1),
@@ -1967,7 +1984,7 @@ fn rehearse_steps(
     if blocks.len() != 2 || first.iter().any(|(n, b)| blocks.get(n) != Some(b)) {
         return Err("going on measured something again".into());
     }
-    let all = run.block(m, &two, task_of_all(users, &two), None);
+    let all = run.block(m, &two, &[], task_of_all(users, &two), None);
     let all = all.map_err(text)?;
     if users == 1 {
         // The part that is measured only on request, and its winner beside others.
@@ -1980,7 +1997,7 @@ fn rehearse_steps(
                 [_] => Task::Sampling,
                 _ => task_of_all(1, names),
             };
-            let b = run.block(m, names, task, None).map_err(text)?;
+            let b = run.block(m, names, &[], task, None).map_err(text)?;
             let values = &b.first.values;
             let both = [rules::TOP_P, rules::TOP_K].map(|m| values.contains_key(m));
             if both != [true, true] || values.contains_key(rules::WRITE) != (names.len() > 1) {
@@ -1999,7 +2016,7 @@ fn rehearse_steps(
         "copy_blocks"
     };
     let task = rules::find(other).map(task).ok_or("no such switch")?;
-    let rounded = run.block(m, &[other], task, None).map_err(text)?;
+    let rounded = run.block(m, &[other], &[], task, None).map_err(text)?;
     let like = rounded.likeness.as_ref().ok_or("nothing was compared")?;
     if like.answers == 0 || like.compared == 0 || like.gaps.len() > like.answers {
         return Err(format!("{other}: {}", like.text()));
@@ -2076,7 +2093,7 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 19);
+        assert_eq!(names(1, false).len(), 20);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
         assert_eq!(names(8, false).len(), 11);
@@ -2163,6 +2180,40 @@ mod tests {
         }
     }
 
+    /// What a switch is measured on top of has its verdict by then.
+    #[test]
+    fn what_fills_the_same_gap_is_measured_in_order() {
+        for quick in [true, false] {
+            let list = chosen(1, quick, true);
+            let place = |n: &str| list.iter().position(|s| s.name == n);
+            for s in &list {
+                for u in s.upon {
+                    assert!(
+                        place(u).is_some_and(|p| Some(p) < place(s.name)),
+                        "{}",
+                        s.name
+                    );
+                }
+            }
+        }
+        let won = |names: &[&str]| {
+            let verdicts = names
+                .iter()
+                .map(|n| ((*n).to_owned(), Verdict::Faster(2.0)));
+            rules::won(rules::find("moe_beside").unwrap(), &verdicts.collect())
+        };
+        assert!(won(&["join"]).is_empty());
+        assert_eq!(won(&["experts_beside", "join"]), ["experts_beside"]);
+        let mut b: Block = serde_json::from_value(json!({"before": {"values": {}, "answers": {}},
+            "first": {"values": {}, "answers": {}}, "second": {"values": {}, "answers": {}},
+            "after": {"values": {}, "answers": {}}}))
+        .unwrap();
+        // A state of an earlier version has no such field, and a new one keeps it.
+        assert!(b.upon.is_empty());
+        b.upon.push("gdp_beside".into());
+        assert_eq!(serde_json::from_value::<Block>(json!(b)).unwrap(), b);
+    }
+
     #[test]
     fn a_call_says_what_it_has_time_for() {
         let of = |users, quick, rounding| {
@@ -2212,6 +2263,7 @@ mod tests {
             second: Reading::default(),
             after: Reading::default(),
             likeness: None,
+            upon: Vec::new(),
         };
         work.blocks.insert("join_prompts".into(), block.clone());
         work.left_out.insert("mtp_context".into(), "why".into());

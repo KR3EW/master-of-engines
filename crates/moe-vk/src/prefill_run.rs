@@ -188,6 +188,10 @@ pub struct PrefillOptions {
     /// The shared expert beside the routed ones, without a barrier between them
     /// ([`super::ops::beside`]).
     pub moe_beside: bool,
+    /// The first product of the routed experts beside convolution and state of the GDP layer in
+    /// front of them. With `pdense_wide`, `pgdp_fold` and a packed pair. In these layers
+    /// `gdp_beside` does nothing: the state can fill one gap only.
+    pub experts_beside: bool,
     /// Expert tiles of at most [`super::f16::small::ROWS`] rows with the arithmetic of the write
     /// path. Needs a packed pair with a direct read. Rounds those tiles differently.
     pub small_experts: bool,
@@ -277,6 +281,7 @@ impl Default for PrefillOptions {
             pdense_live: false,
             pdense_blocks: false,
             moe_beside: false,
+            experts_beside: false,
             small_experts: false,
             gdp_beside: false,
             pgdp8: false,
@@ -1671,6 +1676,37 @@ struct Cx<'a> {
     model: &'a DeviceModel,
     arena: &'a Arena,
     rows: u32,
+    /// The input product of this GDP layer runs as a whole, whatever `gdp_beside` says.
+    whole_input: bool,
+}
+
+/// The kernels of the routed experts of a sublayer, in their order. Between the four lists, and
+/// nowhere in one, is a barrier.
+struct Experts {
+    /// Buffer and offset of the weights.
+    weights: (BufferId, u64),
+    /// The second product reads lists of columns.
+    listed: bool,
+    packs: Vec<Piece>,
+    ups: Vec<Piece>,
+    actives: Vec<Piece>,
+    downs: Vec<Piece>,
+}
+
+/// Edges, convolution, state and norm of a GDP layer, if these are its steps.
+fn gdp_steps(steps: Vec<Piece>) -> Result<[Piece; 4]> {
+    const ENDS: [&str; 4] = [
+        " convolution edges",
+        " convolution pack",
+        " state",
+        " read-out norm",
+    ];
+    let named =
+        |(p, end): (&Piece, &str)| matches!(&p.stage, Stage::Work(w) if w.label.ends_with(end));
+    match <[Piece; 4]>::try_from(steps) {
+        Ok(steps) if steps.iter().zip(ENDS).all(named) => Ok(steps),
+        _ => Err(region_err("steps of a GDP layer")),
+    }
 }
 
 impl Prefill {
@@ -1732,9 +1768,11 @@ impl Prefill {
             .flops(2.0 * f64::from(o.expert.tn) * f64::from(es.hidden) * f64::from(es.latent))
             + o.cost.seconds_per_dispatch / 64.0;
         let total = tile_s * f64::from(self.route.max_tiles());
+        // Enough to share out between the steps beside them.
+        let least = if o.experts_beside { 8 } else { 1 };
         RouteLayout {
             parts: ((total / (0.5 * self.budget(gpu))).ceil() as u32)
-                .clamp(1, super::kern::ROUTE_MAX_PARTS),
+                .clamp(least, super::kern::ROUTE_MAX_PARTS),
             ..self.route
         }
     }
@@ -1935,7 +1973,8 @@ impl Prefill {
             }
             if self.wide() {
                 let live = self.opts.pdense_live.then_some(cx.rows);
-                let form = (self.opts.pdense_blocks, self.opts.gdp_beside);
+                let cut = self.opts.gdp_beside && !cx.whole_input;
+                let form = (self.opts.pdense_blocks, cut);
                 super::f16::wide::apply(
                     gpu,
                     kernels,
@@ -1985,6 +2024,408 @@ impl Prefill {
                 max_rows: self.opts.max_rows,
             },
         )
+    }
+
+    /// The kernels of the routed experts of a sublayer, for the routes in the route buffer.
+    fn experts(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        cx: &Cx<'_>,
+        mats: &crate::moe_block::MoeMatrices,
+        label: &str,
+    ) -> Result<Experts> {
+        let o = &self.opts;
+        let (r, work_) = (self.regions, self.work);
+        let (model, rows) = (cx.model, cx.rows);
+        let ms = &model.moe;
+        let es = ms.experts_shape();
+        let rt = self.route_now(gpu);
+        let p = cx.arena.plan().placement(mats.experts)?;
+        let [seg] = p.segments.as_slice() else {
+            return Err(region_err(
+                "the experts of a sublayer must lie in one arena buffer",
+            ));
+        };
+        let chunk = cx.arena.buffer(seg.chunk);
+        let ep = ExpertPlan::DEFAULT;
+        let shared = gpu.caps().max_shared_memory_size;
+        let searched = kern2::fit(&es, ms.clamp, shared).filter(|(u, d)| {
+            o.expert_kernels == kern2::ExpertKernels::Searched
+                && (u.tm, u.tn, d.tm) == (o.expert.tm, o.expert.tn, o.down_tm)
+        });
+        let generation = kern2::ExpertGeneration {
+            layout: model.expert_layout,
+            slice: o.expert_slice,
+        };
+        if !generation.is_standard()
+            && searched.is_none()
+            && o.rounding != super::f16::PrefillRounding::DeviceF16
+        {
+            return Err(region_err(
+                "an expert generation other than the standard needs the searched kernels",
+            ));
+        }
+        let part_tiles = rt.part_tiles();
+        let tile_flops = 2.0 * f64::from(o.expert.tn) * f64::from(es.hidden) * f64::from(es.latent);
+        let up_bytes = f64::from(es.w2_code_offset()) * 4.0;
+        let spu = o.cost.flops(tile_flops) + o.cost.bytes(up_bytes) / f64::from(o.expert.tn);
+        let f16 = o.rounding == super::f16::PrefillRounding::DeviceF16;
+        // The F32 expert kernels only outside the class
+        // device-f16 (its route tiles may be taller than they
+        // support).
+        let f32_pipes = if f16 {
+            None
+        } else {
+            let up = if let Some((u, _)) = &searched {
+                kern2::up_pipeline_gen(gpu, kernels, u, &es, &generation)?
+            } else {
+                pipeline(
+                    gpu,
+                    kernels,
+                    &PfKey::Prod(PfProdKey {
+                        format: crate::kernelgen::WeightFormat::MXFP4,
+                        cols: es.latent,
+                        lpr: ep.up_local_size / ep.up_group_rows,
+                        tiling: o.expert,
+                        strict: o.strict,
+                        epilogue: PfEpilogue::Act {
+                            clamp_bits: ms.clamp.to_bits(),
+                        },
+                        source: RowSource::Expert { rows: es.hidden },
+                    }),
+                )?
+            };
+            let dk = self.down_key(es)?;
+            let down = match &searched {
+                Some((_, d)) if (d.tm, d.tn) == (dk.tm, dk.tn) => {
+                    kern2::down_pipeline_gen(gpu, kernels, d, &es, &generation)?
+                }
+                _ if !generation.is_standard() => {
+                    return Err(region_err(
+                        "the searched down-projection does not fit this expert generation",
+                    ));
+                }
+                _ => pipeline(gpu, kernels, &PfKey::Down(dk))?,
+            };
+            Some((up, down, dk.tm))
+        };
+        let direct = self.opts.pair.is_some_and(super::f16::pair::Choice::direct);
+        // The checks compare every tile with the sums of the pair.
+        let small = if o.small_experts && self.audit.is_none() {
+            if generation.is_standard() || self.pair != Some(true) || !direct || !f16 {
+                return Err(region_err("small expert tiles need the packed pair"));
+            }
+            super::f16::ensure_deterministic(gpu, kernels)?;
+            let vector = o.pair == Some(super::f16::pair::Choice::H128v);
+            Some(super::f16::small::pipelines(
+                gpu,
+                kernels,
+                es,
+                vector,
+                o.expert_lean,
+                o.half_experts,
+                o.expert_blocks,
+            )?)
+        } else {
+            None
+        };
+        if o.expert_lean
+            && (generation.is_standard()
+                || self.pair != Some(true)
+                || o.pair != Some(super::f16::pair::Choice::H128v))
+        {
+            return Err(region_err(
+                "the lean expert schedule needs the pair h128v, its record and packed operands",
+            ));
+        }
+        if o.expert_blocks
+            && (generation.is_standard()
+                || self.pair != Some(true)
+                || o.pair != Some(super::f16::pair::Choice::H128v))
+        {
+            return Err(region_err(
+                "expert activations in blocks need the pair h128v, its record and packed operands",
+            ));
+        }
+        let space = o.expert_space;
+        if space
+            && (generation.is_standard()
+                || o.small_experts
+                || self.pair != Some(true)
+                || o.pair != Some(super::f16::pair::Choice::H128v)
+                || o.max_rows * es.top_k < super::f16::record::SPACED_PAIRS)
+        {
+            return Err(region_err(
+                "spaced inner rows need the pair h128v, its record and packed operands, \
+                 without small expert tiles",
+            ));
+        }
+        let (up, down, up_x, down_x, spu) = match f32_pipes {
+            None => {
+                let v = super::f16::expert_choice(o.max_rows, o.expert_listed, o.expert_tile_rows);
+                let (u, d) = if let Some(packed) = self.pair {
+                    super::f16::ensure_deterministic(gpu, kernels)?;
+                    let vector = o.pair == Some(super::f16::pair::Choice::H128v);
+                    if let Some([up, down, ..]) = small {
+                        (up, down)
+                    } else if generation.is_standard() && vector {
+                        super::f16::pair::vector::products(gpu, kernels, es)?
+                    } else if generation.is_standard() {
+                        super::f16::pair::products_variant(gpu, kernels, es, packed, direct)?
+                    } else {
+                        super::f16::record::pair_pipelines(
+                            gpu,
+                            kernels,
+                            es,
+                            packed,
+                            direct,
+                            vector,
+                            space,
+                            o.expert_lean,
+                            o.half_experts,
+                            o.expert_blocks,
+                        )?
+                    }
+                } else if !generation.is_standard() {
+                    super::f16::record::pipelines(gpu, kernels, &es, &v)?
+                } else if o.expert_units {
+                    super::f16::expert_pipelines_units(gpu, kernels, &es, &v)?
+                } else {
+                    super::f16::expert_pipelines(gpu, kernels, &es, &v)?
+                };
+                let t = self.pair.map_or(v.tm(), |_| super::f16::pair::TM);
+                (
+                    u,
+                    d,
+                    es.hidden.div_ceil(if direct {
+                        super::f16::pair::up_tm(true)
+                    } else {
+                        t
+                    }),
+                    es.latent.div_ceil(t),
+                    spu / super::f16::EXPERT_SPEEDUP,
+                )
+            }
+            Some((up, down, dtm)) => (
+                up,
+                down,
+                es.hidden.div_ceil(o.expert.tm),
+                es.latent.div_ceil(dtm),
+                spu,
+            ),
+        };
+        // The down-projection over the listed columns: the
+        // lists per route tile, then the product over them.
+        let listed = match (f32_pipes.is_none(), self.f16_lists) {
+            (true, Some(lb)) => {
+                let v = super::f16::expert_choice(o.max_rows, o.expert_listed, o.expert_tile_rows);
+                let parts = format_args!("active columns {es:?}");
+                let ap = kernels.made(gpu, parts, |gpu, kernels| {
+                    let (id, glsl) = super::f16::sparse::active_glsl(&es)?;
+                    let spirv = kernels.compiler.spirv(&glsl)?;
+                    gpu.pipeline(&id, &spirv)
+                })?;
+                let units = o.expert_units;
+                let parts = format_args!("listed {units} {v:?} {es:?}");
+                let cp = super::f16::made(gpu, kernels, parts, v.subgroup, || {
+                    let source = super::f16::sparse::down_compact_glsl(&v, &es)?;
+                    if units {
+                        super::f16::sparse::skip_empty_units(&source)
+                    } else {
+                        Ok(source)
+                    }
+                })?;
+                Some((lb, ap, cp))
+            }
+            _ => None,
+        };
+        let pack = if self.pair == Some(true) {
+            let (id, source) = if o.expert_blocks {
+                super::f16::pair::blocks::PACK
+            } else {
+                super::f16::pair::pack_source(direct)
+            };
+            let code = kernels.compiler.spirv(source)?;
+            Some(gpu.pipeline(id, &code)?)
+        } else {
+            None
+        };
+        let mut packs = Vec::new();
+        let mut ups = Vec::new();
+        let mut actives = Vec::new();
+        let mut downs = Vec::new();
+        // Preserve the full scan, offsets, part size and costs. Only
+        // suppress work whose indirect Y count is provably zero.
+        let parts = if matches!(
+            o.pair,
+            Some(super::f16::pair::Choice::H128r | super::f16::pair::Choice::H128v)
+        ) && rows < o.max_rows
+        {
+            rt.parts.min(
+                super::f16::pair::live_tiles(rows, ms.experts, ms.top_k, o.expert.tn)
+                    .div_ceil(part_tiles),
+            )
+        } else {
+            rt.parts
+        };
+        for k in 0..parts {
+            let mut pc = [0u32; PC_WORDS];
+            pc[2] = (seg.offset / 4) as u32;
+            pc[3] = es.record_words();
+            pc[4] = r.rl.0 + ms.experts;
+            pc[5] = r.rl.1;
+            pc[6] = 0;
+            pc[9] = rt.tiles();
+            pc[10] = rt.pairs();
+            pc[PC_UNIT_OFFSET] = k * part_tiles;
+            if self.pair.is_some() {
+                pc[7] = o.max_rows * es.top_k;
+                pc[8] = ms.experts;
+            }
+            if let Some(pipe) = pack {
+                packs.push(Piece::plain(
+                    Stage::Indirect {
+                        work: Work {
+                            label: format!("{label} experts pack part {k}"),
+                            pipeline: pipe,
+                            buffers: [chunk, work_, self.ez, self.params, self.routeb],
+                            pc,
+                            x_groups: up_x,
+                            max_units: part_tiles,
+                            seconds_per_unit: o
+                                .cost
+                                .bytes(f64::from(o.expert.tn * es.latent) * 6.0),
+                            weight_bytes_per_unit: 0,
+                            barrier_before: k == 0,
+                            count_source: 0,
+                        },
+                        args: self.routeb,
+                        args_offset: u64::from(rt.args(k)) * 4,
+                    },
+                    Live::Fixed(part_tiles),
+                ));
+                pc[4] = 0;
+                pc[11] = if self.audit.is_some() { 256 } else { 0 };
+            }
+            ups.push(Piece::plain(
+                Stage::Indirect {
+                    work: Work {
+                        label: format!("{label} experts up part {k}"),
+                        pipeline: up,
+                        buffers: [
+                            chunk,
+                            if pack.is_some() { self.ez } else { work_ },
+                            self.eh,
+                            self.params,
+                            self.routeb,
+                        ],
+                        pc,
+                        x_groups: up_x,
+                        max_units: part_tiles,
+                        seconds_per_unit: spu,
+                        weight_bytes_per_unit: 0,
+                        barrier_before: k == 0,
+                        count_source: 0,
+                    },
+                    args: self.routeb,
+                    args_offset: u64::from(rt.args(k)) * 4,
+                },
+                Live::Fixed(part_tiles),
+            ));
+            let mut pc = [0u32; PC_WORDS];
+            pc[2] = (seg.offset / 4) as u32;
+            pc[3] = es.record_words();
+            pc[4] = 0;
+            // The class' kernel reads `h` with an explicit stride.
+            pc[5] = if f16 { es.hidden } else { 0 };
+            pc[9] = rt.tiles();
+            pc[PC_UNIT_OFFSET] = k * part_tiles;
+            if self.pair.is_some() {
+                pc[7] = o.max_rows * es.top_k;
+                pc[8] = ms.experts;
+                if pack.is_some() {
+                    pc[4] = if space {
+                        super::f16::record::spaced_base(pc[7])
+                    } else {
+                        pc[7] * es.hidden
+                    };
+                }
+            }
+            if let Some((lb, ap, _)) = listed {
+                actives.push(Piece::plain(
+                    Stage::Indirect {
+                        work: Work {
+                            label: format!("{label} experts active columns part {k}"),
+                            pipeline: ap,
+                            buffers: [chunk, self.eh, self.ez, lb, self.routeb],
+                            pc,
+                            x_groups: down_x,
+                            max_units: part_tiles,
+                            seconds_per_unit: o
+                                .cost
+                                .bytes(f64::from(o.expert.tn * es.hidden) * 4.0),
+                            weight_bytes_per_unit: 0,
+                            barrier_before: k == 0,
+                            count_source: 0,
+                        },
+                        args: self.routeb,
+                        args_offset: u64::from(rt.args(k) + 4) * 4,
+                    },
+                    Live::Fixed(part_tiles),
+                ));
+            }
+            downs.push(Piece::plain(
+                Stage::Indirect {
+                    work: Work {
+                        label: format!("{label} experts down part {k}"),
+                        pipeline: listed.map_or(down, |l| l.2),
+                        buffers: [
+                            chunk,
+                            self.eh,
+                            self.ez,
+                            listed.map_or(self.params, |l| l.0),
+                            self.routeb,
+                        ],
+                        pc,
+                        x_groups: down_x,
+                        max_units: part_tiles,
+                        seconds_per_unit: spu,
+                        weight_bytes_per_unit: 0,
+                        barrier_before: k == 0,
+                        count_source: 0,
+                    },
+                    args: self.routeb,
+                    args_offset: u64::from(rt.args(k) + 4) * 4,
+                },
+                Live::Fixed(part_tiles),
+            ));
+        }
+        if let Some([.., up, down]) = small {
+            // After the pair, over the same tiles and without a barrier: a tile
+            // belongs to one of the two, and they write the rows of their tiles.
+            for (pieces, pipe) in [(&mut ups, up), (&mut downs, down)] {
+                for i in 0..pieces.len() {
+                    let mut piece = pieces[i].clone();
+                    if let Stage::Indirect { work: w, .. } = &mut piece.stage {
+                        w.pipeline = pipe;
+                        w.label = w.label.replace("experts ", "experts small ");
+                        w.barrier_before = false;
+                        // A bound: at most eight of 128 rows, every weight read.
+                        w.seconds_per_unit *= 0.5;
+                    }
+                    pieces.push(piece);
+                }
+            }
+        }
+        Ok(Experts {
+            weights: (chunk, seg.offset),
+            listed: listed.is_some(),
+            packs,
+            ups,
+            actives,
+            downs,
+        })
     }
 
     /// Copies the lists of a group of rows between the attention work buffer and the place
@@ -2434,6 +2875,7 @@ impl Prefill {
             model,
             arena: &model.arena,
             rows,
+            whole_input: false,
         };
         let result = (|| -> Result<ChunkRun> {
             let groups = self.groups(gpu, kernels, &cx, pool, &segs)?;
@@ -3033,6 +3475,8 @@ impl Prefill {
         } else {
             (PfEpilogue::Store, r.update.1)
         };
+        // Experts whose first product runs beside the mixer in front of them.
+        let mut early: Option<Experts> = None;
         for (i, step) in self.steps.iter().enumerate() {
             let pending = halves.then(|| match i.checked_sub(1).and_then(|j| self.steps.get(j)) {
                 Some(Step::MoePost { .. }) => super::half::Update::Two,
@@ -3465,6 +3909,28 @@ impl Prefill {
                             &format!("{label} read"),
                         )?);
                     }
+                    // The routed experts read the streams before this layer writes them.
+                    if o.experts_beside
+                        && segs.len() == 1
+                        && self.wide()
+                        && o.pgdp_fold
+                        && !o.pgdp8
+                        && self.audit.is_none()
+                        && let Some(Step::MoePost { block, .. }) = self.steps.get(i + 1)
+                        && let Some((q, DeviceFfn::Moe { mats, .. })) = &model.blocks[*block].ffn
+                    {
+                        let mut e = self.experts(gpu, kernels, cx, mats, &format!("layers.{q}"))?;
+                        if !e.packs.is_empty() && e.actives.is_empty() {
+                            // Before the input product: that one writes the buffer they read.
+                            pieces.append(&mut e.packs);
+                            early = Some(e);
+                            kernels.early_prompt_layers += 1;
+                        }
+                    }
+                    let cx = &Cx {
+                        whole_input: early.is_some(),
+                        ..*cx
+                    };
                     let raw = if o.half_gdp {
                         PfEpilogue::StoreHalf {
                             rows: super::half::gdp_halves(&g),
@@ -3485,6 +3951,7 @@ impl Prefill {
                     )?;
                     // Steps a stretch of rows apart, if the chunk is long enough.
                     let lag = (o.gdp_beside
+                        && early.is_none()
                         && segs.len() == 1
                         && self.wide()
                         && o.pgdp_fold
@@ -3505,7 +3972,7 @@ impl Prefill {
                         proj.rows,
                         proj.cols,
                         o.pdense_blocks,
-                        o.gdp_beside,
+                        o.gdp_beside && early.is_none(),
                     )
                     .map(|form| (form, proj.format, proj.cols));
                     // The convolution over the rows; a row-parallel plan
@@ -3733,18 +4200,7 @@ impl Prefill {
                                 }
                             }
                             if let (Some(cut), [whole]) = (&lag, &input[..]) {
-                                let steps = std::mem::take(pieces);
-                                let [edges, fold, state, post] = &steps[..] else {
-                                    return Err(region_err("steps of a GDP layer"));
-                                };
-                                let named = |p: &Piece, end: &str| matches!(&p.stage, Stage::Work(w) if w.label.ends_with(end));
-                                if !named(edges, " convolution edges")
-                                    || !named(fold, " convolution pack")
-                                    || !named(state, " state")
-                                    || !named(post, " read-out norm")
-                                {
-                                    return Err(region_err("order of a GDP layer"));
-                                }
+                                let [edges, fold, state, post] = gdp_steps(std::mem::take(pieces))?;
                                 let spec =
                                     tall.ok_or_else(|| region_err("no tall input product"))?;
                                 let live = o.pdense_live;
@@ -3756,9 +4212,20 @@ impl Prefill {
                                             gpu, kernels, spec, &raw, live, whole, at,
                                         )
                                     },
-                                    [edges, fold, state],
+                                    [&edges, &fold, &state],
                                 )?);
-                                pieces.push(post.clone());
+                                pieces.push(post);
+                            } else if let Some(e) = &mut early {
+                                // The state leaves most of the device idle, and the first product
+                                // of the experts takes much longer. State first: a device starts
+                                // groups in order.
+                                let [edges, fold, state, post] = gdp_steps(std::mem::take(pieces))?;
+                                let mut ups = std::mem::take(&mut e.ups);
+                                let rest = ups.split_off(ups.len() / 3);
+                                pieces.push(edges);
+                                pieces.extend(super::ops::beside(vec![fold], ups));
+                                pieces.extend(super::ops::beside(vec![state], rest));
+                                pieces.push(post);
                             }
                             // The input of projections is dead. Keep GDP norm output
                             // there so no writer can race an unconsumed raw value.
@@ -4419,399 +4886,32 @@ impl Prefill {
                         (work_, r.shared.0, if halves { d / 2 } else { r.shared.1 }),
                         [0; 5],
                     )?;
-                    let p = cx.arena.plan().placement(mats.experts)?;
-                    let [seg] = p.segments.as_slice() else {
-                        return Err(region_err(
-                            "the experts of a sublayer must lie in one arena buffer",
-                        ));
+                    // The first product may have run beside the mixer.
+                    let started = early.is_some();
+                    let Experts {
+                        weights,
+                        listed,
+                        packs,
+                        ups,
+                        actives,
+                        mut downs,
+                    } = match early.take() {
+                        Some(e) => e,
+                        None => self.experts(gpu, kernels, cx, mats, &label)?,
                     };
-                    let chunk = cx.arena.buffer(seg.chunk);
-                    let ep = ExpertPlan::DEFAULT;
-                    let shared = gpu.caps().max_shared_memory_size;
-                    let searched = kern2::fit(&es, ms.clamp, shared).filter(|(u, d)| {
-                        o.expert_kernels == kern2::ExpertKernels::Searched
-                            && (u.tm, u.tn, d.tm) == (o.expert.tm, o.expert.tn, o.down_tm)
-                    });
-                    let generation = kern2::ExpertGeneration {
-                        layout: model.expert_layout,
-                        slice: o.expert_slice,
-                    };
-                    if !generation.is_standard()
-                        && searched.is_none()
-                        && o.rounding != super::f16::PrefillRounding::DeviceF16
-                    {
-                        return Err(region_err(
-                            "an expert generation other than the standard needs the searched kernels",
-                        ));
-                    }
-                    let part_tiles = rt.part_tiles();
-                    let tile_flops =
-                        2.0 * f64::from(o.expert.tn) * f64::from(es.hidden) * f64::from(es.latent);
-                    let up_bytes = f64::from(es.w2_code_offset()) * 4.0;
-                    let spu =
-                        o.cost.flops(tile_flops) + o.cost.bytes(up_bytes) / f64::from(o.expert.tn);
                     let f16 = o.rounding == super::f16::PrefillRounding::DeviceF16;
-                    // The F32 expert kernels only outside the class
-                    // device-f16 (its route tiles may be taller than they
-                    // support).
-                    let f32_pipes = if f16 {
-                        None
-                    } else {
-                        let up = if let Some((u, _)) = &searched {
-                            kern2::up_pipeline_gen(gpu, kernels, u, &es, &generation)?
-                        } else {
-                            pipeline(
-                                gpu,
-                                kernels,
-                                &PfKey::Prod(PfProdKey {
-                                    format: crate::kernelgen::WeightFormat::MXFP4,
-                                    cols: es.latent,
-                                    lpr: ep.up_local_size / ep.up_group_rows,
-                                    tiling: o.expert,
-                                    strict: o.strict,
-                                    epilogue: PfEpilogue::Act {
-                                        clamp_bits: ms.clamp.to_bits(),
-                                    },
-                                    source: RowSource::Expert { rows: es.hidden },
-                                }),
-                            )?
-                        };
-                        let dk = self.down_key(es)?;
-                        let down = match &searched {
-                            Some((_, d)) if (d.tm, d.tn) == (dk.tm, dk.tn) => {
-                                kern2::down_pipeline_gen(gpu, kernels, d, &es, &generation)?
-                            }
-                            _ if !generation.is_standard() => {
-                                return Err(region_err(
-                                    "the searched down-projection does not fit this expert generation",
-                                ));
-                            }
-                            _ => pipeline(gpu, kernels, &PfKey::Down(dk))?,
-                        };
-                        Some((up, down, dk.tm))
-                    };
-                    let direct = self.opts.pair.is_some_and(super::f16::pair::Choice::direct);
-                    // The checks compare every tile with the sums of the pair.
-                    let small = if o.small_experts && self.audit.is_none() {
-                        if generation.is_standard() || self.pair != Some(true) || !direct || !f16 {
-                            return Err(region_err("small expert tiles need the packed pair"));
-                        }
-                        super::f16::ensure_deterministic(gpu, kernels)?;
-                        let vector = o.pair == Some(super::f16::pair::Choice::H128v);
-                        Some(super::f16::small::pipelines(
-                            gpu,
-                            kernels,
-                            es,
-                            vector,
-                            o.expert_lean,
-                            o.half_experts,
-                            o.expert_blocks,
-                        )?)
-                    } else {
-                        None
-                    };
-                    if o.expert_lean
-                        && (generation.is_standard()
-                            || self.pair != Some(true)
-                            || o.pair != Some(super::f16::pair::Choice::H128v))
-                    {
-                        return Err(region_err(
-                            "the lean expert schedule needs the pair h128v, its record and packed operands",
-                        ));
-                    }
-                    if o.expert_blocks
-                        && (generation.is_standard()
-                            || self.pair != Some(true)
-                            || o.pair != Some(super::f16::pair::Choice::H128v))
-                    {
-                        return Err(region_err(
-                            "expert activations in blocks need the pair h128v, its record and packed operands",
-                        ));
-                    }
-                    let space = o.expert_space;
-                    if space
-                        && (generation.is_standard()
-                            || o.small_experts
-                            || self.pair != Some(true)
-                            || o.pair != Some(super::f16::pair::Choice::H128v)
-                            || o.max_rows * es.top_k < super::f16::record::SPACED_PAIRS)
-                    {
-                        return Err(region_err(
-                            "spaced inner rows need the pair h128v, its record and packed operands, \
-                             without small expert tiles",
-                        ));
-                    }
-                    let (up, down, up_x, down_x, spu) = match f32_pipes {
-                        None => {
-                            let v = super::f16::expert_choice(
-                                o.max_rows,
-                                o.expert_listed,
-                                o.expert_tile_rows,
-                            );
-                            let (u, d) = if let Some(packed) = self.pair {
-                                super::f16::ensure_deterministic(gpu, kernels)?;
-                                let vector = o.pair == Some(super::f16::pair::Choice::H128v);
-                                if let Some([up, down, ..]) = small {
-                                    (up, down)
-                                } else if generation.is_standard() && vector {
-                                    super::f16::pair::vector::products(gpu, kernels, es)?
-                                } else if generation.is_standard() {
-                                    super::f16::pair::products_variant(
-                                        gpu, kernels, es, packed, direct,
-                                    )?
-                                } else {
-                                    super::f16::record::pair_pipelines(
-                                        gpu,
-                                        kernels,
-                                        es,
-                                        packed,
-                                        direct,
-                                        vector,
-                                        space,
-                                        o.expert_lean,
-                                        o.half_experts,
-                                        o.expert_blocks,
-                                    )?
-                                }
-                            } else if !generation.is_standard() {
-                                super::f16::record::pipelines(gpu, kernels, &es, &v)?
-                            } else if o.expert_units {
-                                super::f16::expert_pipelines_units(gpu, kernels, &es, &v)?
-                            } else {
-                                super::f16::expert_pipelines(gpu, kernels, &es, &v)?
-                            };
-                            let t = self.pair.map_or(v.tm(), |_| super::f16::pair::TM);
-                            (
-                                u,
-                                d,
-                                es.hidden.div_ceil(if direct {
-                                    super::f16::pair::up_tm(true)
-                                } else {
-                                    t
-                                }),
-                                es.latent.div_ceil(t),
-                                spu / super::f16::EXPERT_SPEEDUP,
-                            )
-                        }
-                        Some((up, down, dtm)) => (
-                            up,
-                            down,
-                            es.hidden.div_ceil(o.expert.tm),
-                            es.latent.div_ceil(dtm),
-                            spu,
-                        ),
-                    };
-                    // The down-projection over the listed columns: the
-                    // lists per route tile, then the product over them.
-                    let listed = match (f32_pipes.is_none(), self.f16_lists) {
-                        (true, Some(lb)) => {
-                            let v = super::f16::expert_choice(
-                                o.max_rows,
-                                o.expert_listed,
-                                o.expert_tile_rows,
-                            );
-                            let parts = format_args!("active columns {es:?}");
-                            let ap = kernels.made(gpu, parts, |gpu, kernels| {
-                                let (id, glsl) = super::f16::sparse::active_glsl(&es)?;
-                                let spirv = kernels.compiler.spirv(&glsl)?;
-                                gpu.pipeline(&id, &spirv)
-                            })?;
-                            let units = o.expert_units;
-                            let parts = format_args!("listed {units} {v:?} {es:?}");
-                            let cp = super::f16::made(gpu, kernels, parts, v.subgroup, || {
-                                let source = super::f16::sparse::down_compact_glsl(&v, &es)?;
-                                if units {
-                                    super::f16::sparse::skip_empty_units(&source)
-                                } else {
-                                    Ok(source)
-                                }
-                            })?;
-                            Some((lb, ap, cp))
-                        }
-                        _ => None,
-                    };
-                    let pack = if self.pair == Some(true) {
-                        let (id, source) = if o.expert_blocks {
-                            super::f16::pair::blocks::PACK
-                        } else {
-                            super::f16::pair::pack_source(direct)
-                        };
-                        let code = kernels.compiler.spirv(source)?;
-                        Some(gpu.pipeline(id, &code)?)
-                    } else {
-                        None
-                    };
-                    let mut packs = Vec::new();
-                    let mut ups = Vec::new();
-                    let mut actives = Vec::new();
-                    let mut downs = Vec::new();
-                    // Preserve the full scan, offsets, part size and costs. Only
-                    // suppress work whose indirect Y count is provably zero.
-                    let parts = if matches!(
-                        o.pair,
-                        Some(super::f16::pair::Choice::H128r | super::f16::pair::Choice::H128v)
-                    ) && rows < o.max_rows
-                    {
-                        rt.parts.min(
-                            super::f16::pair::live_tiles(rows, ms.experts, ms.top_k, o.expert.tn)
-                                .div_ceil(part_tiles),
-                        )
-                    } else {
-                        rt.parts
-                    };
-                    for k in 0..parts {
-                        let mut pc = [0u32; PC_WORDS];
-                        pc[2] = (seg.offset / 4) as u32;
-                        pc[3] = es.record_words();
-                        pc[4] = r.rl.0 + ms.experts;
-                        pc[5] = r.rl.1;
-                        pc[6] = 0;
-                        pc[9] = rt.tiles();
-                        pc[10] = rt.pairs();
-                        pc[PC_UNIT_OFFSET] = k * part_tiles;
-                        if self.pair.is_some() {
-                            pc[7] = o.max_rows * es.top_k;
-                            pc[8] = ms.experts;
-                        }
-                        if let Some(pipe) = pack {
-                            packs.push(Piece::plain(
-                                Stage::Indirect {
-                                    work: Work {
-                                        label: format!("{label} experts pack part {k}"),
-                                        pipeline: pipe,
-                                        buffers: [chunk, work_, self.ez, self.params, self.routeb],
-                                        pc,
-                                        x_groups: up_x,
-                                        max_units: part_tiles,
-                                        seconds_per_unit: o
-                                            .cost
-                                            .bytes(f64::from(o.expert.tn * es.latent) * 6.0),
-                                        weight_bytes_per_unit: 0,
-                                        barrier_before: k == 0,
-                                        count_source: 0,
-                                    },
-                                    args: self.routeb,
-                                    args_offset: u64::from(rt.args(k)) * 4,
-                                },
-                                Live::Fixed(part_tiles),
-                            ));
-                            pc[4] = 0;
-                            pc[11] = if self.audit.is_some() { 256 } else { 0 };
-                        }
-                        ups.push(Piece::plain(
-                            Stage::Indirect {
-                                work: Work {
-                                    label: format!("{label} experts up part {k}"),
-                                    pipeline: up,
-                                    buffers: [
-                                        chunk,
-                                        if pack.is_some() { self.ez } else { work_ },
-                                        self.eh,
-                                        self.params,
-                                        self.routeb,
-                                    ],
-                                    pc,
-                                    x_groups: up_x,
-                                    max_units: part_tiles,
-                                    seconds_per_unit: spu,
-                                    weight_bytes_per_unit: 0,
-                                    barrier_before: k == 0,
-                                    count_source: 0,
-                                },
-                                args: self.routeb,
-                                args_offset: u64::from(rt.args(k)) * 4,
-                            },
-                            Live::Fixed(part_tiles),
-                        ));
-                        let mut pc = [0u32; PC_WORDS];
-                        pc[2] = (seg.offset / 4) as u32;
-                        pc[3] = es.record_words();
-                        pc[4] = 0;
-                        // The class' kernel reads `h` with an explicit stride.
-                        pc[5] = if f16 { es.hidden } else { 0 };
-                        pc[9] = rt.tiles();
-                        pc[PC_UNIT_OFFSET] = k * part_tiles;
-                        if self.pair.is_some() {
-                            pc[7] = o.max_rows * es.top_k;
-                            pc[8] = ms.experts;
-                            if pack.is_some() {
-                                pc[4] = if space {
-                                    super::f16::record::spaced_base(pc[7])
-                                } else {
-                                    pc[7] * es.hidden
-                                };
-                            }
-                        }
-                        if let Some((lb, ap, _)) = listed {
-                            actives.push(Piece::plain(
-                                Stage::Indirect {
-                                    work: Work {
-                                        label: format!("{label} experts active columns part {k}"),
-                                        pipeline: ap,
-                                        buffers: [chunk, self.eh, self.ez, lb, self.routeb],
-                                        pc,
-                                        x_groups: down_x,
-                                        max_units: part_tiles,
-                                        seconds_per_unit: o
-                                            .cost
-                                            .bytes(f64::from(o.expert.tn * es.hidden) * 4.0),
-                                        weight_bytes_per_unit: 0,
-                                        barrier_before: k == 0,
-                                        count_source: 0,
-                                    },
-                                    args: self.routeb,
-                                    args_offset: u64::from(rt.args(k) + 4) * 4,
-                                },
-                                Live::Fixed(part_tiles),
-                            ));
-                        }
-                        downs.push(Piece::plain(
-                            Stage::Indirect {
-                                work: Work {
-                                    label: format!("{label} experts down part {k}"),
-                                    pipeline: listed.map_or(down, |l| l.2),
-                                    buffers: [
-                                        chunk,
-                                        self.eh,
-                                        self.ez,
-                                        listed.map_or(self.params, |l| l.0),
-                                        self.routeb,
-                                    ],
-                                    pc,
-                                    x_groups: down_x,
-                                    max_units: part_tiles,
-                                    seconds_per_unit: spu,
-                                    weight_bytes_per_unit: 0,
-                                    barrier_before: k == 0,
-                                    count_source: 0,
-                                },
-                                args: self.routeb,
-                                args_offset: u64::from(rt.args(k) + 4) * 4,
-                            },
-                            Live::Fixed(part_tiles),
-                        ));
-                    }
-                    if let Some([.., up, down]) = small {
-                        // After the pair, over the same tiles and without a barrier: a tile
-                        // belongs to one of the two, and they write the rows of their tiles.
-                        for (pieces, pipe) in [(&mut ups, up), (&mut downs, down)] {
-                            for i in 0..pieces.len() {
-                                let mut piece = pieces[i].clone();
-                                if let Stage::Indirect { work: w, .. } = &mut piece.stage {
-                                    w.pipeline = pipe;
-                                    w.label = w.label.replace("experts ", "experts small ");
-                                    w.barrier_before = false;
-                                    // A bound: at most eight of 128 rows, every weight read.
-                                    w.seconds_per_unit *= 0.5;
-                                }
-                                pieces.push(piece);
-                            }
-                        }
-                    }
                     // The routed experts wait for memory, the shared one computes; they touch
                     // no buffer of each other but the weights. The audit reads in between.
                     let together = o.moe_beside && self.audit.is_none() && actives.is_empty();
-                    let after = if together && !packs.is_empty() {
+                    let after = if together && started {
+                        // Only the second product is left; the shared expert has two, the
+                        // first of them larger.
+                        let rest = downs.split_off((downs.len() * 5).div_ceil(8));
+                        pieces.push(read);
+                        pieces.extend(super::ops::beside(shared_w1, downs));
+                        pieces.extend(super::ops::beside(shared_w2, rest));
+                        Vec::new()
+                    } else if together && !packs.is_empty() {
                         // Both use the work buffer, in regions of their own. A barrier costs
                         // less than a rule for it in the check.
                         pieces.push(read);
@@ -4835,13 +4935,13 @@ impl Prefill {
                             &super::f16::check::ExpertIo {
                                 shape: es,
                                 clamp: ms.clamp,
-                                w: (chunk, seg.offset),
+                                w: weights,
                                 experts: ms.experts,
                                 x: (work_, r.rl.0 + ms.experts, r.rl.1, o.max_rows),
                                 route: (self.routeb, rt.counts(), rt.pairs()),
                                 h: self.eh,
                                 z: self.ez,
-                                listed_tile_rows: listed.map(|_| o.expert.tn),
+                                listed_tile_rows: listed.then_some(o.expert.tn),
                             },
                         ));
                     }

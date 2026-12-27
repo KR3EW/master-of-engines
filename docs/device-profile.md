@@ -176,13 +176,18 @@ taller tiles for the resident dense products and spaces the rows between paired 
 `attn_merged` joins the weight sums of the attention with its products and spaces their
 rows, and `gdp_fold` prepares the GDP convolution in one pass. All are on by default.
 
-Three switches change who computes what and when, not the products, and are off by default.
+Four switches change who computes what and when, not the products, and are off by default.
 `pdense_live` leaves out the rows past the end of a prompt in the last tile of the dense products
 when they are many, which concerns short prompts. `moe_beside` runs the shared expert of a layer
 beside its routed experts instead of before and after them: one computes while the others wait for
 memory.
 `gdp_beside` runs convolution and state of a GDP layer beside its input product, a stretch
-of rows behind it; prompts of at least 768 tokens use it.
+of rows behind it; prompts of at least 768 tokens use it. `experts_beside` runs the first product of
+the routed experts beside convolution and state of the GDP layer in front of them, because the experts
+read the streams before that layer writes them. The state fills one gap only, so in the 20 layers this
+concerns `gdp_beside` does nothing then; it keeps the 12 others. `moe_beside` has the second product of
+the experts left to go beside. `moe tune` measures the three in this order, each on top of those that
+have won. None of this has run on a device.
 
 `small_experts`, off by default too, computes expert tiles of at most eight rows as a generation
 pass does, without the matrix instructions. A tile costs almost the same however few rows it has,

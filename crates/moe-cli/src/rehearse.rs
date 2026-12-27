@@ -63,6 +63,7 @@ use Place::{Line, Prefill, Profile, Write};
 const SWITCHES: &[(&str, Place)] = &[
     ("pdense_live", Prefill("pdense_live")),
     ("moe_beside", Prefill("moe_beside")),
+    ("experts_beside", Prefill("experts_beside")),
     ("gdp_beside", Prefill("gdp_beside")),
     ("small_experts", Prefill("small_experts")),
     ("expert_space", Prefill("expert_space")),

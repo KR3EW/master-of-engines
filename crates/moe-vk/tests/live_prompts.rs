@@ -86,6 +86,7 @@ const WITHOUT_EFFECT: &[&str] = &[
     "pdense_live",
     "pdense_blocks",
     "moe_beside",
+    "experts_beside",
     "pstream",
     "pmix",
     "ppair",
@@ -149,6 +150,7 @@ fn switches() -> Vec<(&'static str, Set)> {
         pdense_blocks: _,
         gdp_beside: _,
         moe_beside: _,
+        experts_beside: _,
         small_experts: _,
         pgdp8: _,
         pgdp_fold: _,
@@ -235,6 +237,7 @@ fn switches() -> Vec<(&'static str, Set)> {
             o.gdp_beside = true;
         }),
         ("moe_beside", |o| o.moe_beside = true),
+        ("experts_beside", |o| o.experts_beside = true),
         ("small_experts", |o| {
             o.pair = Some(Choice::H128x);
             o.small_experts = true;

@@ -158,6 +158,14 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     live["prefill"]["moe_beside"] = true.into();
     live["prefill"]["gdp_beside"] = true.into();
     add("live".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The experts beside the mixer: alone, and with the switches that move the same steps.
+    let mut early = preset.clone();
+    early["prefill"]["experts_beside"] = true.into();
+    add("early".into(), &early, &CONTEXTS[3..4], &CHUNKS)?;
+    for key in ["pdense_live", "moe_beside", "gdp_beside", "dense_blocks"] {
+        early["prefill"][key] = true.into();
+    }
+    add("early-live".into(), &early, &CONTEXTS[3..4], &CHUNKS)?;
     // Small expert tiles alone and beside what the other switches move.
     live["prefill"]["small_experts"] = true.into();
     add("live-small".into(), &live, &CONTEXTS[3..4], &CHUNKS[..1])?;
@@ -755,6 +763,9 @@ struct Prompt {
     /// The shared expert of a layer beside its routed experts.
     #[serde(default)]
     moe_beside: bool,
+    /// The first product of the routed experts beside the mixer in front of them.
+    #[serde(default)]
+    experts_beside: bool,
     /// Expert tiles of few rows with the arithmetic of the write path.
     #[serde(default)]
     small_experts: bool,
@@ -864,7 +875,7 @@ impl Profile {
             || ((p.expert_lean || p.expert_blocks) && p.pair != "h128v")
             || (p.moe_beside && !p.pdense_x)
             || (p.expert_space && p.pair != "h128v")
-            || (p.gdp_beside && !(p.pdense_wide && p.gdp_fold))
+            || ((p.gdp_beside || p.experts_beside) && !(p.pdense_wide && p.gdp_fold))
             || (p.small_experts && !p.pdense_x)
             || (p.half_gdp && !(p.pdense_wide && p.gdp_fold))
             || (p.half_streams && !p.pdense_x)
@@ -1007,6 +1018,7 @@ impl Profile {
         p.pdense_wide = self.prefill.pdense_wide;
         p.pdense_live = self.prefill.pdense_live;
         p.moe_beside = self.prefill.moe_beside;
+        p.experts_beside = self.prefill.experts_beside;
         p.gdp_beside = self.prefill.gdp_beside;
         p.small_experts = self.prefill.small_experts;
         p.pgdp_fold = self.prefill.gdp_fold;

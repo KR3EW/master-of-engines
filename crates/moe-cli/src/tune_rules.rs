@@ -88,6 +88,9 @@ pub struct Switch {
     pub quick: bool,
     /// Rounds differently, so its answers may have other tokens.
     pub rounds: bool,
+    /// Measured with those of these on that have won, in both arms: they fill the same gap, so
+    /// a gain without them would be counted twice. They come before it in [`SWITCHES`].
+    pub upon: &'static [&'static str],
 }
 
 const fn switch(name: &'static str, part: Part, set: Set, needs: &'static [Need]) -> Switch {
@@ -98,11 +101,16 @@ const fn switch(name: &'static str, part: Part, set: Set, needs: &'static [Need]
         needs,
         quick: false,
         rounds: false,
+        upon: &[],
     }
 }
 
 const fn quick(s: Switch) -> Switch {
     Switch { quick: true, ..s }
+}
+
+const fn upon(s: Switch, upon: &'static [&'static str]) -> Switch {
+    Switch { upon, ..s }
 }
 
 const fn rounds(s: Switch) -> Switch {
@@ -234,11 +242,26 @@ pub const SWITCHES: &[Switch] = &[
         Write("wave_load", "ahead"),
         &[Percent(WRITE, 1.0)],
     ),
-    switch(
-        "moe_beside",
-        Prompts,
-        Prefill("moe_beside"),
-        &[Percent(READ_LONG, 1.0)],
+    // The state of a GDP layer runs beside its input product or beside the experts, and with the
+    // second the shared expert has only half of the routed ones beside it. So each of the three is
+    // measured on top of those before it.
+    upon(
+        switch(
+            "experts_beside",
+            Prompts,
+            Prefill("experts_beside"),
+            &[Percent(READ_LONG, 1.0)],
+        ),
+        &["gdp_beside"],
+    ),
+    upon(
+        switch(
+            "moe_beside",
+            Prompts,
+            Prefill("moe_beside"),
+            &[Percent(READ_LONG, 1.0)],
+        ),
+        &["gdp_beside", "experts_beside"],
     ),
     switch(
         "draft_order",
@@ -557,6 +580,9 @@ pub struct Block {
     /// For switches that round differently: where the answers part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub likeness: Option<Likeness>,
+    /// Switches that were on in all four ([`Switch::upon`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upon: Vec<String>,
 }
 
 /// Answers without and with a switch, compared up to the first word that differs. Behind it they
@@ -839,6 +865,12 @@ pub fn together(verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
         .collect()
 }
 
+/// Those of [`Switch::upon`] that have won.
+pub fn won(s: &Switch, verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
+    let has = |n: &&&str| matches!(verdicts.get(**n), Some(Verdict::Faster(_)));
+    s.upon.iter().filter(has).copied().collect()
+}
+
 /// Whether all winners at once are as good as they were one by one: the same tokens, nothing
 /// clearly slower and something clearly faster.
 pub fn judge_together(block: &Block, blocks: &[&Block], rounds: bool) -> Result<(), String> {
@@ -899,6 +931,7 @@ mod tests {
             second: reading(&[(measure, v + spread)], "t"),
             after: reading(&[(measure, 100.0 + spread)], "t"),
             likeness: None,
+            upon: Vec::new(),
         }
     }
     fn verdict(name: &str, b: &Block) -> Verdict {
@@ -962,6 +995,7 @@ mod tests {
             second: Reading::default(),
             after: Reading::default(),
             likeness: None,
+            upon: Vec::new(),
         };
         assert_eq!(verdict("join", &empty), Verdict::OtherTokens);
     }
@@ -1228,6 +1262,7 @@ mod tests {
                         second,
                         after,
                         likeness: None,
+                        upon: Vec::new(),
                     };
                     before = b.after.clone();
                     blocks.insert(s.name.to_owned(), b);
@@ -1246,6 +1281,7 @@ mod tests {
                     second: v(gain),
                     after: v(0.0),
                     likeness: None,
+                    upon: Vec::new(),
                 };
                 let all: Vec<&Block> = blocks.values().chain([&own]).collect();
                 let won = judge(&SMALL, &own, &all, false);
@@ -1279,6 +1315,7 @@ mod tests {
                             second: v(),
                             after: v(),
                             likeness: None,
+                            upon: Vec::new(),
                         }
                     })
                     .collect();
