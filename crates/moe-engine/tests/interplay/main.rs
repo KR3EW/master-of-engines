@@ -34,7 +34,7 @@ use moe_engine::{
 const RUNS: u64 = 300;
 /// And these: each found something once. Another scene or another engine makes other runs of them,
 /// but it costs nothing to keep them.
-const FOUND: [u64; 10] = [406, 419, 609, 710, 827, 1106, 1578, 3143, 3535, 4477];
+const FOUND: [u64; 11] = [406, 419, 609, 710, 827, 1106, 1578, 3143, 3535, 4477, 13174];
 /// How long a request may wait without an event, on the clock of the stage. All others together
 /// are done sooner.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -285,9 +285,9 @@ struct Play {
     /// Everything that was heard and when.
     trace: u64,
     requests: u64,
-    /// Rounds with no client that has not left, and what had come from the disk then.
-    alone: u64,
-    came: u64,
+    /// When the last client left: how often the worker had looked at the disk, and what it had
+    /// asked it for.
+    alone: Option<(u64, u64)>,
 }
 
 impl Play {
@@ -323,8 +323,7 @@ impl Play {
             quiet_since: None,
             trace: 0,
             requests: 0,
-            alone: 0,
-            came: 0,
+            alone: None,
             scene,
         }
     }
@@ -350,7 +349,7 @@ impl Play {
             return;
         }
         self.leave();
-        self.nobody_fetches(engine);
+        self.nobody_fetches();
         self.disturb();
         self.ask(engine);
         self.watch(engine);
@@ -412,20 +411,24 @@ impl Play {
         }
     }
 
-    /// Nothing comes from the disk while nobody is there. What had come when the last one left may
-    /// still be put in its place.
-    fn nobody_fetches(&mut self, engine: &Engine) {
+    /// Once nobody is there the disk is asked for nothing more. What it was asked for before may
+    /// be put in its place when the worker looks at the disk for the first time after that, and not
+    /// later. Neither depends on how many rounds pass until that look or until it is counted in
+    /// the statistics.
+    fn nobody_fetches(&mut self) {
         let there = |c: &Client| c.open.as_ref().is_some_and(|o| !o.left);
         if self.clients.iter().any(there) {
-            self.alone = 0;
+            self.alone = None;
             return;
         }
-        self.alone += 1;
-        let came = engine.stats().disk_fetched;
-        if self.alone == 3 {
-            self.came = came;
-        } else if self.alone > 3 && came > self.came {
-            self.came = came;
+        let (looks, asked) = (self.stage.disk_looks(), self.stage.fetches_asked());
+        let (since, before) = *self.alone.get_or_insert((looks, asked));
+        if asked > before {
+            self.alone = Some((since, asked));
+            self.find("asked the disk for nobody", "all clients had left");
+        }
+        if self.stage.last_placed() > since + 1 {
+            self.alone = Some((looks, asked));
             self.find("fetched for nobody", "all clients had left");
         }
     }
@@ -757,7 +760,7 @@ fn run(seed: u64, name: &str) -> Seen {
             p.machine = machine.clone();
             p.stopped = None;
             p.quiet_since = None;
-            p.alone = 0;
+            p.alone = None;
             (p.disk_until, p.disk_hangs, p.hangs_for_good) = (0, false, false);
             p.stop_at = (part < scene.restarts).then(|| p.rounds + p.rng.below(3000));
         }

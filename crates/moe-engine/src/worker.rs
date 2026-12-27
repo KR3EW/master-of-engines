@@ -2957,6 +2957,7 @@ impl<B: Backend> Worker<B> {
         let Some(mut disk) = self.disk.take() else {
             return;
         };
+        stage::at_disk(stage::AtDisk::Looks);
         let begun = Instant::now();
         let others = self.driver.active() > 0;
         while let Some(answer) = disk.answer() {
@@ -3440,6 +3441,7 @@ impl<B: Backend> Worker<B> {
                             if let Some(on_disk) = &mut core.on_disk {
                                 on_disk.saved.insert(conv, len);
                             }
+                            stage::at_disk(stage::AtDisk::Places);
                             disk.counters.fetched += 1;
                             disk.counters.fetched_tokens += len as u64;
                         }

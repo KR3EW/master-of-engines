@@ -67,6 +67,11 @@ pub struct Stage {
     disk: AtomicU64,
     /// Orders it has not been given yet.
     kept: AtomicU64,
+    /// How often the worker looked at the disk.
+    looks: AtomicU64,
+    /// Conversations it asked the disk for, and the look at which one was last put in its place.
+    asked: AtomicU64,
+    placed: AtomicU64,
 }
 
 impl std::fmt::Debug for Stage {
@@ -86,6 +91,9 @@ impl Default for Stage {
             director: Mutex::new(None),
             disk: AtomicU64::new(u64::MAX),
             kept: AtomicU64::new(0),
+            looks: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+            placed: AtomicU64::new(0),
         }
     }
 }
@@ -115,6 +123,19 @@ impl Stage {
     /// Orders that lie there and that the disk has not done, as of the last look of the worker.
     pub fn disk_owes(&self) -> u64 {
         self.kept.load(Relaxed)
+    }
+    /// How often the worker has looked at the disk. Between two looks it may call the director any
+    /// number of times.
+    pub fn disk_looks(&self) -> u64 {
+        self.looks.load(Relaxed)
+    }
+    /// Conversations the disk was asked for, as of now and not of the last statistics.
+    pub fn fetches_asked(&self) -> u64 {
+        self.asked.load(Relaxed)
+    }
+    /// The look, counted from 1, at which a conversation from disk was last put in its place.
+    pub fn last_placed(&self) -> u64 {
+        self.placed.load(Relaxed)
     }
     /// Stops the worker at the beginning of every round until [`Rounds::go`] lets it on.
     pub fn rounds(self: &Arc<Self>) -> Rounds {
@@ -201,6 +222,25 @@ pub(crate) fn current() -> Option<Arc<Stage>> {
 /// From now on this thread is on a stage, if there is one.
 pub(crate) fn enter(stage: Option<Arc<Stage>>) {
     STAGE.with(|s| *s.borrow_mut() = stage);
+}
+
+/// What the worker does with the disk, for a test that watches it.
+#[derive(Clone, Copy)]
+pub(crate) enum AtDisk {
+    Looks,
+    Asks,
+    Places,
+}
+
+pub(crate) fn at_disk(what: AtDisk) {
+    let Some(stage) = current() else {
+        return;
+    };
+    match what {
+        AtDisk::Looks => _ = stage.looks.fetch_add(1, Relaxed),
+        AtDisk::Asks => _ = stage.asked.fetch_add(1, Relaxed),
+        AtDisk::Places => stage.placed.store(stage.disk_looks(), Relaxed),
+    }
 }
 
 /// A round of the worker begins.

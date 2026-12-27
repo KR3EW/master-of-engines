@@ -484,6 +484,7 @@ impl<R> Disk<R> {
     /// Asks for the pages of what was found.
     pub(crate) fn fetch(&mut self, conv: u64) {
         self.gate.stop(false);
+        stage::at_disk(stage::AtDisk::Asks);
         self.send(Order::Fetch { conv });
     }
 
