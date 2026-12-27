@@ -2,48 +2,79 @@
 
 ## 0.2.5
 
-Not released yet.
+What is new since 0.2.4. Which versions are released is on the
+[page of the releases](https://github.com/KR3EW/master-of-engines/releases).
+
+**Read this before you update from 0.2.4:**
+
+- **Nothing here has run on a device,** as in 0.2.2 to 0.2.4. The speed of this version is not measured. The last version with
+  measured speed is 0.2.0.
+- **Take the kernel cache of this version,** which comes with the release. That of 0.2.4 does not fit, and the device profile
+  does not start with it: 14 modules are new. The other 1,546 are those of 0.2.4, byte for byte.
+- **Run `moe tune` again if you use `--tuned`.** Results hold for one version and one list of kernels. Until then the server
+  starts without those of 0.2.4 and says so.
+- **Conversations that 0.2.4 saved with `--disk-keep restarts` are read again from their text,** once each. If you go back, 0.2.4
+  does not use those of 0.2.5 either.
+- The files of `--head-screen` and `--accuracy`, those in `--pack-cache` and the checksums of the weights are used as before.
+- **If you change nothing, the same kernels run as with 0.2.4.** What does change is in the next list.
+- If you come from an earlier version, read the same lists of the versions between below too.
 
 ### What changes by itself
 
-- **A client that takes nothing of its answer for two minutes loses its connection.** `MOE_WRITE_TIMEOUT_S` sets the time, `0`
-  switches it off. Any byte it takes begins the time anew.
-
-### Added
-
-- The start log says the memory limit of the container or service (cgroups, version 1 and 2), what it covers and whether the
-  process may need more: event `memory_limit`, before the load and again after it. So a limit that is too small is known
-  before Linux ends the server in the middle of the load. `moe doctor` says the limit too. Nothing follows it by itself.
+- **A client that takes nothing of its answer for two minutes loses its connection.** A line that is slow but steady is not cut
+  off; one that takes less than about 3 KB a second can be, because the server sees progress only when a good part of what the
+  system holds for the client is gone. That value is calculated from measurements on a Mac; Linux can differ. A computer that
+  sleeps for longer than two minutes has to ask again. `MOE_WRITE_TIMEOUT_S` sets the time, `0` switches it off.
+- **An answer that is finished no longer keeps its place until its client has read it.** What is not fetched yet waits in memory,
+  up to 64 MB for all together.
+- **The start log says the memory limit of the container or service** (cgroups, version 1 and 2), what it covers and whether the
+  process may need more: event `memory_limit`, before the load and again after it. So a limit that is too small is known before
+  Linux ends the server in the middle of the load. `moe doctor` says the limit too. It is only said; nothing is refused.
+- **With `--disk-dir`, nothing is fetched from disk any more for a client that has left,** and what was begun stops, unless another
+  request waits for the same conversation. `cache.disk_fetch_left` in `/v1/moe/stats` counts them.
 
 ### New switches, off until you turn them on
 
+None of them has run on a device, and none changes a bit of an answer. `moe tune` measures them.
+
 - `write.fast.expert_start` = `early`, for five to eight users who write at the same time: the routed experts start beside the
-  input projections of the GDP mixer. The bits are the same. **It has not run on a device.** `moe tune --users 8` measures it.
-- `write.fast.host_read` = `lean` now covers passes of five to eight rows too.
+  input projections of the GDP mixer. `moe tune --users 8` measures it.
+- `prefill.expert_blocks`, for reading prompts: the activations of the first expert product lie in memory as the matrix
+  instructions take them, so a load uses four whole cache lines instead of a quarter of sixteen. That is counted, not timed.
+- `write.fast.host_read` = `lean`, which was there before, now covers passes of five to eight rows too.
 - `moe tune --users` also measures `final_stretch_us`, and `host_read`, `head_scan` and `moe_up` as one switch
   (`small_ones_users`).
-- `prefill.expert_blocks`: the activations of the first expert product lie in memory as the matrix instructions take them, so a
-  load uses four whole cache lines instead of a quarter of sixteen. The same bits. Counted, not measured; `moe tune` measures it.
 
 ### Fixed
+
+For everybody:
 
 - A client that stopped reading a long streamed answer, for example a laptop that went to sleep, kept its place although the
   answer was finished. With one user all others got 503 until its connection was gone. In all versions before; in 0.1.0 the
   whole engine stood still.
 - While such a client was connected, a second Ctrl-C or SIGTERM ended the server only after `MOE_SHUTDOWN_GRACE_S`, not at once.
   In all versions before.
-- `--grow-context`: an answer that was put back for others and found less memory the second time ended with an error that said its
-  tokens were different. They were not; now it ends with `length`.
-- `--grow-context --disk-dir`: a request whose conversation was on disk could wait until the last answer had been read again.
 - A tool sent without `parameters`, or with `null`, is described to the model with `{}`, as Mistral's own library does. All
-  versions before wrote an empty schema of an object instead. Saved conversations with such a tool are read again once.
-- `write.fast.head_rank` = `free` (off by default): in a pass of one row with `top_k` or `top_p`, the step that checks the rank of
-  the drawn token could find its count of candidates already cleared, because a barrier was missing. Such a token is then usually
-  drawn again from the whole output matrix, which only costs time; that a token outside `top_k` or `top_p` gets through cannot be
-  ruled out. In 0.2.2 to 0.2.4. The check of the recorded lists now compares the ranges of writes as well and refuses this.
+  versions before wrote an empty schema of an object instead.
+
+Only with `write.fast.head_rank` = `free`, which is off by default:
+
+- In a pass of one row with `top_k` or `top_p`, the step that checks the rank of the drawn token could find its count of
+  candidates already cleared, because a barrier was missing. Such a token is then usually drawn again from the whole output
+  matrix, which only costs time; that a token outside `top_k` or `top_p` gets through cannot be ruled out. In 0.2.2 to 0.2.4. The
+  check of the recorded lists now compares the ranges of writes as well and refuses this.
+
+Only with `--grow-context`, `--disk-dir` or `--background`:
+
+- `--grow-context`, or `--background` with `flex` requests: while an answer waits, its client gets a sign of life every ten
+  seconds. If it took none of them for many hours, they could fill the room kept for its answer, and then the whole engine stood
+  still until that client read again or its connection was gone. Found by reading the code, never seen. In 0.2.4.
 - `--disk-dir`: a request that waited was still fetched from disk after its client had left, and idle conversations could go for
-  it. Now nothing is fetched for it, and what was begun stops, unless another request waits for the same conversation. The answers
-  were right. In all versions with `--disk-dir`, from 0.2.1-rc.1 on. `disk_fetch_left` in `/v1/moe/stats` counts them.
+  it. The answers were right. In 0.2.1-rc.1 to 0.2.4.
+- `--grow-context --disk-dir`: a request whose conversation was on disk could wait until the last answer had been read again. In
+  0.2.1-rc.1 to 0.2.4.
+- `--grow-context` with several users: an answer that was put back for others and found less memory the second time ended with an
+  error that said its tokens were different. They were not; now it ends with `length`. In 0.2.4.
 
 ## 0.2.4
 

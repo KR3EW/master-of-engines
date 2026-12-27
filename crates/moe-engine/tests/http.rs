@@ -294,7 +294,8 @@ async fn a_client_that_takes_nothing_is_cut_off() {
     assert_eq!(t.status().await, "HTTP/1.1 200 OK");
 }
 
-/// One that is slow but takes something all the time is not, however long it takes.
+/// One that is slow but steady is not, however long all of it takes. It has to take enough for the
+/// system to have room again within the limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_client_gets_everything() {
     let limit = Duration::from_secs(3);

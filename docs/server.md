@@ -694,8 +694,11 @@ otherwise, also an idle kept-alive connection) and again as long to send the bod
 waits in memory, 64 MB for all such answers together, and others get their turn. Beyond that an
 answer keeps its slot until it is fetched. If a client takes nothing at all for
 `MOE_WRITE_TIMEOUT_S`, its connection is closed, the engine stops writing for it if it still does,
-and the log has `write_timeout`. Any byte it takes begins the time anew, so a slow line is not cut
-off. A computer that goes to sleep in the middle of an answer and wakes up within that time gets all
+and the log has `write_timeout`. A line that is slow but steady is not cut off; one that takes less
+than about 3 KB a second can be. The server sees progress only when the system has room again for
+more of the answer, and that is when a good part of the up to 128 KB it holds is gone. The value is
+calculated for the default of 120 s from measurements on a Mac; Linux can differ, and a longer time
+lowers it. A computer that goes to sleep in the middle of an answer and wakes up within that time gets all
 of it. Later it finds the connection closed and no `[DONE]`: ask again; what was read before is
 reused as after any other stop.
 

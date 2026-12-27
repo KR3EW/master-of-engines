@@ -2,16 +2,16 @@
 
 An inference engine built for one thing: running Mixture-of-Experts language models as fast as the hardware allows.
 
-> **Status: 0.2.4, an early version. Nothing new in it has ever run on a device, and its speed is not measured.** The last
+> **Status: 0.2.5, an early version. Nothing new in it has ever run on a device, and its speed is not measured.** The last
 > version with measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0); every speed value
-> of MoE on this page is of 0.2.0 or older, except the [forecast](#what-we-expect-of-024) for 0.2.4. MoE runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
+> of MoE on this page is of 0.2.0 or older, except the [forecast](#what-we-expect-of-025) for 0.2.5. MoE runs one model (Mistral 5 Nano) on one class of machine (AMD Radeon 8060S,
 > Strix Halo, 128 GB) for one to eight users at the same time. What it can and cannot do is listed in the [changelog](CHANGELOG.md).
 
 ## How it compares
 
 Seven engines on the same machine with the same model and prompts, each with its own packing of the weights, on December
 23, 2026. Tokens per second, higher is better, unless the row says otherwise. **Bold** is the best ranked value of a row.
-**0.2.2, 0.2.3 and 0.2.4 are not in this table: their speed is not measured.**
+**0.2.2 to 0.2.5 are not in this table: their speed is not measured.**
 
 | | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos | Super Roc \* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -43,7 +43,7 @@ Seven engines on the same machine with the same model and prompts, each with its
 
 All speed rows, accuracy, versions, settings and how to repeat it: **[the full comparison](docs/comparison.md)**.
 
-### What we expect of 0.2.4
+### What we expect of 0.2.5
 
 **Calculated, not measured.** One AMD Radeon 8060S with 128 GB. In brackets: the range we think possible.
 
@@ -54,6 +54,7 @@ All speed rows, accuracy, versions, settings and how to repeat it: **[the full c
 | Writing free German prose, one user | 60 to 65 | 60 to 65 | no value |
 | Editing a file, one user | 141 | 148 (144 to 151) | **193 (188 to 198)** |
 | Reading 8k tokens, one user | 1,710 | 1,750 to 1,800 | 1,970 (1,760 to 2,260) |
+| 2 users, together | no value | 114 (107 to 116) | no value |
 | 4 users, together | 121 | 144 (136 to 145) | 147 (144 to 155) |
 | 8 users, together | 127 | **170 (150 to 176)** | 179 (164 to 191) |
 | Writing in a conversation of 250,000 tokens | 59 | 64 | not calculated |
@@ -61,13 +62,17 @@ All speed rows, accuracy, versions, settings and how to repeat it: **[the full c
 
 - **How we got there:** from times measured on the device with 0.1.x and 0.2.0, and from counting what the new parts
   save. The tasks are those of the [comparison](docs/comparison.md). Unless a row says otherwise, English text.
-  **Corrected on December 26:** the first version of this table gave 82 for prose. That is the value for answers that
-  are mostly reasoning; free prose is slower.
+- **These are the values of 0.2.4, with one new row.** The two switches that are new in 0.2.5 are not in it: we do not
+  know what they bring.
+- **New: two users.** For 0.2.4 we gave no value because our calculation did not fit what we had measured. It used
+  texts that were harder to predict than those of the comparison. With texts as easy to predict as those, it gives 109
+  for 0.1.2 where we measured 111, while both were writing. Like the rows below it, this row counts from the first
+  word of the first user, when the second one may still be waiting for its own; counted like that, 0.1.2 reached 106.7
+  (measured). In German it is about 100.
 - **"Out of the box" is about the speed of 0.2.0.** The gains need switches that are off by default. `moe tune`
   measures them on your machine and keeps only what helps; those of the last column need `--allow-rounding`, the last
   two rows `--long`.
-- **Several users gain mostly because all of them begin to write sooner,** not because each one writes faster. For two
-  users we give no value: our calculation does not fit what we measured there.
+- **Four and eight users gain mostly because all of them begin to write sooner,** not because each one writes faster.
 - **It can turn out lower.** Before, some parts that looked good in a calculation brought nothing on the device. We
   will replace this table with measured values, whatever they are.
 
@@ -132,7 +137,7 @@ We know of no such report with MoE, but cannot rule it out.
 
 ## Install and run
 
-> **Which version?** `v0.2.4` has the repairs and the new options, but nothing new in it has run on a device. **If you only
+> **Which version?** `v0.2.5` has the repairs and the new options, but nothing new in it has run on a device. **If you only
 > want what was measured on the device, take [v0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0).** Its speed was
 > measured with the build before its last changes. The last version whose attached program itself was measured is
 > [v0.1.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.1.2). Follow the README of the version you take.
@@ -141,7 +146,7 @@ You need Linux on x86-64 with glibc 2.34 or newer, an AMD Radeon 8060S with the 
 about 75 GB of memory the GPU can use, and the published checkpoint
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (63 GB).
 
-Download all attachments of the release [`v0.2.4`](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.4) into one
+Download all attachments of the release [`v0.2.5`](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.5) into one
 directory, then follow the lines below. The kernel cache of an earlier version does not fit. If you have one already, read first
 what the [changelog](CHANGELOG.md) says about updating.
 
@@ -174,7 +179,7 @@ time it makes a file with which it writes faster from the next start on; `--head
 
 The device for all speed values: Ryzen AI Max+ 395, Radeon 8060S, 128 GB, about 90 W, RADV (Mesa 26.3.2).
 
-**0.2.2, 0.2.3 and 0.2.4 are not measured.** All values below are of 0.2.0 and 0.1.2.
+**0.2.2 to 0.2.5 are not measured.** All values below are of 0.2.0 and 0.1.2.
 
 ### 0.2.0: old and new defaults
 

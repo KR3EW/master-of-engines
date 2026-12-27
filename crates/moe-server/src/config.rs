@@ -65,9 +65,9 @@ pub struct Config {
     /// again to send its body; `None` = no limit. A slow head closes the
     /// connection, a slow body is answered with 408.
     pub read_timeout: Option<Duration>,
-    /// Longest time a client may take nothing of what is to be sent to it; `None` = no limit. Any
-    /// byte it takes begins the time anew, so a slow one is not cut off. Then its connection is
-    /// closed.
+    /// Longest time a client may take nothing of what is to be sent to it; `None` = no limit.
+    /// Then its connection is closed. Progress is seen only when the system has room again for more,
+    /// so one that is steady but takes very little can be cut off too.
     pub write_timeout: Option<Duration>,
     /// Most bytes of finished answers their clients have not fetched yet. An answer beyond that
     /// keeps its slot until it is fetched.
