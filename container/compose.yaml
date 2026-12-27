@@ -1,0 +1,79 @@
+# MoE in a container, for this machine only. From the top of the repository:
+#
+#   export MODEL_DIR=/path/to/the/model            # from scripts/get-model.sh
+#   export RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
+#   docker compose -f container/compose.yaml run --rm moe doctor
+#   docker compose -f container/compose.yaml up    # Ctrl-C stops it
+#
+# The first call builds the image. Loading the model takes minutes.
+name: moe
+
+services:
+  moe:
+    image: moe:0.2.5
+    build:
+      context: ../scripts
+      dockerfile: ../container/Containerfile
+    command:
+      - serve
+      - --model=/model
+      - --model-id=mistral5-nano
+      - --device-profile=radeon-8060s
+      - --kernel-cache=/opt/moe/kernel-cache
+      # More options of "moe serve" go here, for example:
+      # - --users=4
+
+    environment:
+      # Inside the container the server has to listen on all addresses, or the port below could not
+      # reach it, and for that it wants a key or this switch. From outside it can still only be
+      # reached through "ports". Other containers reach it if you put them into its network.
+      MOE_HOST: 0.0.0.0
+      MOE_ALLOW_UNAUTHENTICATED: "1"
+    ports:
+      # Only this machine. Without 127.0.0.1 Docker opens the port to your whole network, past
+      # most firewalls. If you want that, set MOE_API_KEY instead of MOE_ALLOW_UNAUTHENTICATED.
+      - "127.0.0.1:${MOE_PORT:-8080}:8080"
+
+    devices:
+      # The GPU, and only the part of it for computing.
+      - "${RENDER_NODE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+    user: "${MOE_UID:-1000}:1000"
+    group_add:
+      # The group that may use the GPU has another number on every system.
+      - "${RENDER_GID:?is not set. RENDER_GID is the number from: stat -c %g /dev/dri/renderD128}"
+
+    volumes:
+      - type: bind
+        source: "${MODEL_DIR:?is not set. MODEL_DIR is the directory of the model, see scripts/get-model.sh}"
+        target: /model
+        read_only: true
+        bind:
+          # A typing error should not make an empty directory.
+          create_host_path: false
+      - moe-cache:/cache
+
+    # Running answers may finish for 30 seconds. Docker would end the server after 10. With
+    # --save-on-stop above 30, give this more too.
+    stop_grace_period: 45s
+
+    # No memory limit, on purpose. It would not limit what the GPU takes, because Linux up to 7.4
+    # does not count that. It only covers what the process itself holds, about 0.6 to 1.6 GB while
+    # it loads, and more with --park-bytes. If that goes above the limit, Linux ends the server in the
+    # middle of an answer. If you want one all the same, be generous; the start log says whether
+    # it is enough. To leave memory to other programs use --hold, or --grow-context with --keep-free.
+    # mem_limit: 8g
+
+    # On purpose no start by itself: if the server stopped because the GPU did not answer in time,
+    # somebody should look first.
+    restart: "no"
+
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  moe-cache:

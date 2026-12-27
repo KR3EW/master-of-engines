@@ -1,0 +1,56 @@
+# MoE with exactly the driver its device profile was measured with: Mesa 26.3.2.
+#
+# Build it yourself, from the top of the repository. Nothing here needs the GPU:
+#
+#   docker build -t moe:0.2.5 -f container/Containerfile scripts
+#   podman build -t moe:0.2.5 -f container/Containerfile scripts
+#
+# How to run it: container/compose.yaml. What is in it and under which licenses: container/README.md.
+
+# Fedora 44. The digest names its contents; the tag only says what it is.
+FROM registry.fedoraproject.org/fedora:44@sha256:b8670ec4ae7a81d1494fc7e40e1aa8a4fc6b26646441ec48a162857456b90d86
+
+# The package repositories of Fedora go on to later versions of Mesa, with which the profile does
+# not start. So the two packages come from Fedora's build system, which keeps old builds, though not
+# their signed copies; they are checked against their SHA-256 instead. What they need (LLVM, libdrm and others) comes from the
+# repositories, signed as usual.
+ARG MESA_BUILD=26.3.2/3.fc44
+ARG MESA_DRIVERS_SHA256=2b264ac9b56b1b8f18ea7c1867c4e56c70c28a53a4cd2810c19e95abf49ce5b7
+ARG MESA_FILESYSTEM_SHA256=2f8fe98f25aa1bfd6335ab128af3c05e3357b689fcd01b2e51a68a73dc12b274
+RUN set -eu; \
+    mkdir /tmp/mesa; cd /tmp/mesa; \
+    release="$(echo "$MESA_BUILD" | tr / -)"; \
+    for name in drivers filesystem; do \
+      case "$name" in \
+        drivers) package=mesa-vulkan-drivers sum="$MESA_DRIVERS_SHA256" ;; \
+        filesystem) package=mesa-filesystem sum="$MESA_FILESYSTEM_SHA256" ;; \
+      esac; \
+      file="$package-$release.x86_64.rpm"; \
+      curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$file" \
+        "https://kojipkgs.fedoraproject.org/packages/mesa/$MESA_BUILD/x86_64/$file"; \
+      echo "$sum  $file" | sha256sum --check --strict; \
+    done; \
+    dnf -y -q install --setopt=install_weak_deps=False \
+      ./*.rpm vulkan-loader vulkan-tools xz tar findutils gawk; \
+    dnf clean all; \
+    cd /; rm -rf /tmp/mesa; \
+    test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' mesa-vulkan-drivers)" = "$release"
+
+# The programs and the kernel cache of the release, with the same checks as outside a container.
+COPY install.sh /usr/local/share/moe/install.sh
+RUN bash /usr/local/share/moe/install.sh --dir /opt/moe --no-link \
+    && ln -s /opt/moe/current/moe /usr/local/bin/moe \
+    && ln -s /opt/moe/current/moe-bench /usr/local/bin/moe-bench \
+    && ln -s current/moe-kernel-cache-radeon-8060s/kernel-cache /opt/moe/kernel-cache
+
+# Not root. /cache keeps what moe computes once, such as the checksums of the weights.
+# Its group may write too: compose.yaml keeps the group if MOE_UID names another user.
+RUN mkdir /cache && chown 1000:1000 /cache && chmod 775 /cache
+ENV HOME=/cache XDG_CACHE_HOME=/cache \
+    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
+USER 1000:1000
+WORKDIR /cache
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/moe"]
+CMD ["doctor"]

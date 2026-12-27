@@ -1,0 +1,39 @@
+# MoE in a container
+
+The device profile of MoE starts with exactly one version of the graphics driver, Mesa 26.3.2, because that is the one
+its kernels were measured with. Most distributions have another one. This container brings the right one, and nothing on
+your machine is changed.
+
+There is no image to download. You build it yourself, and nothing for that needs the GPU:
+
+```sh
+docker build -t moe:0.2.5 -f container/Containerfile scripts
+docker run --rm moe:0.2.5                 # moe doctor: opens no device
+```
+
+To run the server, see the first lines of [compose.yaml](compose.yaml).
+
+- **The kernel is always that of your machine.** What `moe doctor` says about its version holds in the container too.
+- **The port is open on `127.0.0.1` only,** the model is mounted read-only, and the server does not run as root.
+- **If only you can read the model** and your number (`id -u`) is not 1000, set `MOE_UID` to it.
+- **Podman** builds the same file. Without root, use `--group-add keep-groups` instead of the number of the group.
+- **SELinux** (Fedora and others) can keep the container from the GPU or the model. `sudo setsebool -P
+  container_use_devices 1` allows the GPU. For the model, prefer `security_opt: ["label=disable"]` to a `:z` on the mount,
+  which would relabel your files.
+
+## What is in it, and under which licenses
+
+The Containerfile is part of this repository (Apache-2.0). What it puts together on your machine is not:
+
+| Part | From | License |
+|---|---|---|
+| `moe`, `moe-bench`, kernel cache | the release on GitHub | Apache-2.0; the parts of others in `/opt/moe/current/THIRD-PARTY-LICENSES.txt` |
+| Vulkan driver RADV | Fedora's package of Mesa 26.3.2 | MIT, BSD-3-Clause, SGI-B-2.0 |
+| LLVM, libdrm, Vulkan loader | packages of Fedora 44 | Apache-2.0 with the LLVM exception; MIT; Apache-2.0 |
+| everything else: glibc, bash, coreutils and so on | the base image of Fedora 44 | several, among them LGPL and GPL |
+
+- **To use it yourself** you need nothing more.
+- **If you pass the finished image on,** you distribute all these packages and have to keep their conditions yourself,
+  for the GPL and LGPL ones also those about source code. Their texts are in `/usr/share/licenses`. Fedora is a
+  trademark; its rules apply to images that carry the name. We therefore do not publish an image.
+- **The model is not in it** and has a license of its own, which `scripts/get-model.sh` shows.
