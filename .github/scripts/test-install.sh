@@ -92,7 +92,17 @@ says "is installed already"
 passed "a second time changes nothing"
 
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
-says "$D/current/moe serve --model $HOME/models/m --device-profile radeon-8060s"
+says "$D/current/moe serve --model $HOME/models/m --device-profile $S/radeon-8060s-all.json"
+says "--pass-rule cost --join-prompts 8 --copy-blocks --users 4"
+expect 0 "$S/serve.sh" --print "$HOME/models/m" --grow-context --pass-rule=count
+says "--join-prompts 8 --grow-context --pass-rule=count"
+for off in --tuned "--accuracy close" --accuracy=close; do
+  # shellcheck disable=SC2086 # two words on purpose
+  expect 0 "$S/serve.sh" --print "$HOME/models/m" $off
+  says "--device-profile radeon-8060s --kernel-cache"
+done
+expect 0 "$S/serve.sh" --switches-off --print "$HOME/models/m" --users 4
+says "--device-profile radeon-8060s --kernel-cache $D/current/moe-kernel-cache-radeon-8060s/kernel-cache --users 4"
 says "MOE_HOST=127.0.0.1"
 expect 1 env MOE_HOST=0.0.0.0 "$S/serve.sh" --print "$HOME/models/m"
 expect 2 "$S/serve.sh" --print "$HOME/models/m" --model /x

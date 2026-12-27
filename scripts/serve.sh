@@ -6,14 +6,22 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Starts moe serve with the device profile radeon-8060s, on 127.0.0.1 only.
+Starts moe serve with the device profile radeon-8060s and all its switches for speed on, on
+127.0.0.1 only.
 
-usage: scripts/serve.sh [--print | --unit] [MODEL_DIR] [options of moe serve]
+usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options of moe serve]
 
   MODEL_DIR   the directory of the model (default: the one of scripts/get-model.sh)
+  --switches-off
+              the profile as it is in the program. The switches have never run on a device: if the
+              server does not start, gets slower or writes nonsense, try this first
   --print     only show the command
   --unit      write a systemd user service for the command to the output, start nothing
   --help      this text; those of the server: moe serve --help
+
+The switches are in scripts/radeon-8060s-all.json, --pass-rule cost, --join-prompts and, without
+--grow-context, --copy-blocks. Some of them round differently, so single words of an answer can
+differ from those without. With --tuned, --accuracy close or another version than 0.2.5 they stay off.
 
 Everything after MODEL_DIR goes to moe serve as it is, for example:
 
@@ -42,16 +50,19 @@ wrong_call() {
 }
 
 MODE=start
-case "${1:-}" in
---print | --unit)
-  MODE="${1#--}"
+SWITCHES=1
+while :; do
+  case "${1:-}" in
+  --print | --unit) MODE="${1#--}" ;;
+  --switches-off) SWITCHES=0 ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *) break ;;
+  esac
   shift
-  ;;
--h | --help)
-  usage
-  exit 0
-  ;;
-esac
+done
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -89,8 +100,31 @@ for option in "$@"; do
   esac
 done
 
+# The switches. An option that is named in the call wins over the one from here.
+profile=radeon-8060s
+more=()
+given=" "
+previous=""
+for option in "$@"; do
+  given="$given${option%%=*} "
+  case "$previous=$option" in
+  --accuracy=close | *=--accuracy=close | *=--tuned) SWITCHES=0 ;;
+  esac
+  previous="$option"
+done
+# The file fits this version only.
+[ "$("$moe" --version 2>/dev/null || true)" = "moe 0.2.5" ] || SWITCHES=0
+if [ "$SWITCHES" = 1 ]; then
+  profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/radeon-8060s-all.json"
+  [ -f "$profile" ] || die "$profile is missing. --switches-off does without it"
+  case "$given" in *" --pass-rule "* | *" --pass-users "* | *" --draft-users "*) ;; *) more+=(--pass-rule cost) ;; esac
+  case "$given" in *" --join-prompts "*) ;; *) more+=(--join-prompts 8) ;; esac
+  case "$given" in *" --grow-context "* | *" --copy-blocks "* | *" --copy-rows "*) ;; *) more+=(--copy-blocks) ;; esac
+fi
+
 # Without a name of its own the model would be called like its directory.
-command=("$moe" serve --model "$model" --device-profile radeon-8060s --kernel-cache "$cache" "$@")
+command=("$moe" serve --model "$model" --device-profile "$profile" --kernel-cache "$cache"
+  ${more[@]+"${more[@]}"} "$@")
 
 # How long a stop may take: running answers get MOE_SHUTDOWN_GRACE_S (30 s), and beside that
 # --save-on-stop seconds go to conversations that are not on disk yet. 15 seconds more, so that
@@ -164,6 +198,9 @@ EOF
   ;;
 start)
   echo "Starting on 127.0.0.1. Loading takes minutes; Ctrl-C stops the server." >&2
+  if [ "$SWITCHES" = 1 ]; then
+    echo "All switches for speed are on. They have never run on a device; --switches-off starts without them." >&2
+  fi
   export MOE_HOST=127.0.0.1
   exec "${command[@]}"
   ;;

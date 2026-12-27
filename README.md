@@ -33,6 +33,9 @@ scripts/get-model.sh ~/models/mistral5-nano      # 63 GB; asks first
 scripts/serve.sh ~/models/mistral5-nano          # loading takes minutes
 ```
 
+`serve.sh` turns on **all switches for speed**. They have never run on a real GPU, and some change single words of an answer.
+If the server does not start, is slow or writes nonsense: `scripts/serve.sh --switches-off ~/models/mistral5-nano`.
+
 Then ask something:
 
 ```sh

@@ -1,6 +1,8 @@
 # Finding the switches that help on your machine
 
-`moe` has switches for the Radeon 8060S that should make it faster and are off. **None of them has ever run
+`moe` has switches for the Radeon 8060S that should make it faster and are off in the program. `scripts/serve.sh` and the
+container turn all of them on that go together, without having measured anything (`--switches-off`, `--tuned` and
+`--accuracy close` do not). **None of them has ever run
 on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are only
 counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.
 

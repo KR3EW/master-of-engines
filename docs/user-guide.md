@@ -11,8 +11,10 @@ MODEL=~/models/mistral5-nano
 CACHE=~/.local/share/moe/current/moe-kernel-cache-radeon-8060s/kernel-cache
 ```
 
-**Shorter:** `scripts/serve.sh "$MODEL"` starts the same server and fills in profile and cache. Every option below can be put
-behind it, for example `scripts/serve.sh "$MODEL" --users 4`.
+**Shorter:** `scripts/serve.sh "$MODEL"` fills in profile and cache and turns on all switches for speed. Every option below can be
+put behind it, for example `scripts/serve.sh "$MODEL" --users 4`. **The switches have never run on a device,** and some of them
+round differently, so single words of an answer can change. `scripts/serve.sh --switches-off "$MODEL"` starts the server of the
+examples here. [What each switch does](device-profile.md), [how to find those that help you](tuning.md).
 
 ## Start
 

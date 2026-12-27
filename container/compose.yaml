@@ -18,7 +18,12 @@ services:
       - serve
       - --model=/model
       - --model-id=mistral5-nano
-      - --device-profile=radeon-8060s
+      # All switches for speed on. They have never run on a device. To do without them, write
+      # --device-profile=radeon-8060s and leave out the three options below it.
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all.json
+      - --pass-rule=cost
+      - --join-prompts=8
+      - --copy-blocks
       - --kernel-cache=/opt/moe/kernel-cache
       # More options of "moe serve" go here, for example:
       # - --users=4

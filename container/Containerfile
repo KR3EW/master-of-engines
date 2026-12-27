@@ -37,7 +37,7 @@ RUN set -eu; \
     test "$(rpm -q --qf '%{VERSION}-%{RELEASE}' mesa-vulkan-drivers)" = "$release"
 
 # The programs and the kernel cache of the release, with the same checks as outside a container.
-COPY install.sh /usr/local/share/moe/install.sh
+COPY install.sh radeon-8060s-all.json /usr/local/share/moe/
 RUN bash /usr/local/share/moe/install.sh --dir /opt/moe --no-link \
     && ln -s /opt/moe/current/moe /usr/local/bin/moe \
     && ln -s /opt/moe/current/moe-bench /usr/local/bin/moe-bench \
