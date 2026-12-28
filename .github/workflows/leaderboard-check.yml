@@ -23,6 +23,9 @@ on:
       - "pre/**"
     paths:
       - "leaderboard/**"
+      # The charts of the page are drawn from these; the tests of the page builder notice a changed table.
+      - "docs/comparison.md"
+      - "docs/accuracy.md"
       - ".github/workflows/leaderboard-check.yml"
   workflow_dispatch:
 

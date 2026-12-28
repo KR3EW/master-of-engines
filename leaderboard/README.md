@@ -44,7 +44,8 @@ an honest one. The only protection that holds is independent repetition. Therefo
 | `models/` | Model cards, one per model: `models/<model>.json`. The page takes the bytes per token for the bandwidth bound from here. |
 | `tools/validate.py` | The validator for result files. Python standard library only. |
 | `tools/validate_formats.py` | The validator for model cards and device profiles. Python standard library only. |
-| `tools/build_site.py` | Builds the static leaderboard page from `results/` and `models/`. Python standard library only. |
+| `tools/build_site.py` | Builds the page from `results/`, `models/`, `docs/comparison.md` and `docs/accuracy.md`. Python standard library only. |
+| `tools/front.py`, `tools/site.css` | The upper part of the page with the charts, and the style of all of it. |
 | `tools/tests/` | Tests and synthetic example files, valid and invalid. The examples are not measurements. |
 | `results/` | The result files: `results/<class_id>/<model>/<engine>/<YYYYMMDD>-<result_id>.json` |
 | `LICENSE` | CC0 1.0 for the result files. |
@@ -322,6 +323,11 @@ writes nothing if one is invalid. Per model and hardware class it lists the resu
 `reproduced-1`, `submitted`), with separate tables for single devices, for results without measured accuracy, for
 files of the formats 0.3 and 0.2 and for disputed results. Withdrawn results are counted, not shown.
 
+Above the leaderboard the page says what MoE is, how to start it, and shows charts of our own measurement. Their values
+are read from [docs/comparison.md](../docs/comparison.md) and [docs/accuracy.md](../docs/accuracy.md) while the page is
+built. **If one of these tables gets another row name, column or mark, the build stops and says where;** then
+`tools/front.py` has to be changed with it. The same holds for the few sentences the page relies on (`FACTS`).
+
 Every row is one result file. The order and every speed column come from the English series. Next to the long
 generation rate stand three numbers: the bandwidth bound of the device (measured read bandwidth divided by the bytes
 of weights read per token, from the file's device profile and the model card; the formula is in
@@ -340,8 +346,8 @@ is the one stored in the file; the page does not recompute it.
 python3 leaderboard/tools/build_site.py --out /path/to/output-directory
 ```
 
-The workflow `.github/workflows/pages.yml` builds and publishes the page when something under `leaderboard/` changes
-on `main`.
+The workflow `.github/workflows/pages.yml` builds and publishes the page when something under `leaderboard/` or
+one of the two documents changes on `main`.
 
 ## Running the validator and its tests
 

@@ -9,11 +9,14 @@ The result files used here are the synthetic examples of examples.py, placed int
 temporary results tree. None of them is a measurement.
 """
 
+import base64
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -28,6 +31,7 @@ for entry in (TOOLS, HERE):
 
 import build_site  # noqa: E402
 import examples  # noqa: E402
+import front  # noqa: E402
 import validate  # noqa: E402
 
 NOW_TEXT = "2026-12-21T12:00:00Z"
@@ -604,6 +608,298 @@ class Comparison(SiteCase):
     def test_links_that_leave_the_repository_folder_are_dropped(self):
         for target in ("javascript:x", "/etc/x", "../../x", "#x", "http://example.org"):
             self.assertIsNone(build_site.comparison_link(target), target)
+
+
+REPOSITORY = os.path.normpath(os.path.join(TOOLS, "..", ".."))
+
+
+def source(name):
+    with open(os.path.join(REPOSITORY, *name.split("/")), encoding="utf-8") as handle:
+        return handle.read()
+
+
+class Bars(HTMLParser):
+    """The charts of a page: {title: [(classes, name, width, value)]}, and the dots of the accuracy chart."""
+
+    def __init__(self):
+        HTMLParser.__init__(self, convert_charrefs=True)
+        self.charts, self.dots = {}, []
+        self.title = self.field = self.item = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        name = attrs.get("class") or ""
+        if tag in ("h2", "h3"):
+            self.title, self.field = "", "title"
+        elif tag == "li" and set(name.split()) & {"ranked", "calculated", "unranked", "missing", "measured", "computed"}:
+            self.item = {"classes": set(name.split()), "name": "", "value": "", "none": "", "kind": ""}
+        elif self.item is not None and tag == "rect":
+            self.item["width"] = float(attrs["width"].rstrip("%"))
+        elif self.item is not None and tag == "circle":
+            self.item["at"] = float(attrs["cx"].rstrip("%"))
+        elif self.item is not None and tag == "line" and name == "range":
+            self.item["range"] = (float(attrs["x1"].rstrip("%")), float(attrs["x2"].rstrip("%")))
+        elif self.item is not None and tag in ("span", "strong") and name in ("name", "value", "none", "kind"):
+            self.field = name
+
+    def handle_endtag(self, tag):
+        if tag == "li" and self.item is not None:
+            if "at" in self.item:
+                self.dots.append(self.item)
+            else:
+                self.charts.setdefault(self.title, []).append(self.item)
+            self.item = None
+        if tag in ("h2", "h3", "li"):
+            self.field = None
+
+    def handle_data(self, data):
+        if self.field == "title":
+            self.title += data
+        elif self.field is not None and self.item is not None:
+            self.item[self.field] += data
+
+
+class Charts(SiteCase):
+    """The charts show what the two files say, or there is no page."""
+
+    def setUp(self):
+        SiteCase.setUp(self)
+        self.texts = {name: source(name) for name in ("docs/comparison.md", "docs/accuracy.md")}
+
+    def write(self):
+        os.makedirs(os.path.join(self.repo, "docs"), exist_ok=True)
+        for name, text in self.texts.items():
+            with open(os.path.join(self.repo, *name.split("/")), "w", encoding="utf-8") as handle:
+                handle.write(text)
+
+    def page(self):
+        self.write()
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        return page_text
+
+    def bars(self):
+        found = Bars()
+        found.feed(self.page())
+        return found
+
+    def test_every_bar_has_the_value_of_the_table(self):
+        # Read here in another way than front.py does it.
+        lines = self.texts["docs/comparison.md"].split("\n")
+        table = lines[lines.index(next(line for line in lines if line.startswith("| | MoE"))) :]
+        columns = [cell.strip().replace("\\*", "*") for cell in table[0].split("|")[2:-1]]
+        rows = {line.split("|")[1].strip(): [cell.strip() for cell in line.split("|")[2:-1]] for line in table[2:18]}
+        charts = self.bars().charts
+        self.assertEqual(len(charts), 5)
+        for label, title, _ in front.SPEED_CHARTS:
+            chart = {item["name"]: item for item in charts[title]}
+            self.assertEqual(len(chart), len(columns), title)
+            longest = max(float(re.sub(r"[^0-9.]", "", cell.split("(")[0])) for cell in rows[label] if cell != "–")
+            for column, cell in zip(columns, rows[label]):
+                item = chart[column.rstrip(" †*")]
+                self.assertEqual("own" in item["classes"], column.startswith("MoE"), column)
+                self.assertEqual("best" in item["classes"], cell.startswith("**"), column)
+                if cell == "–":
+                    self.assertEqual((item["none"], item["value"]), ("not measured", ""))
+                    self.assertNotIn("width", item)
+                    continue
+                plain = cell.replace("**", "").split(" (")[0].replace(" ‡", "")
+                marks = ("‡" if "‡" in cell else "") + "".join(mark for mark in "†*" if column.endswith(mark))
+                self.assertEqual(item["value"], plain + marks, column)
+                self.assertAlmostEqual(item["width"], 100 * float(re.sub(r"[^0-9.]", "", plain)) / longest, delta=0.01)
+                self.assertEqual("ranked" in item["classes"], not marks, column)
+            self.assertEqual(sum("best" in item["classes"] for item in chart.values()), 1)
+            ranked = [item["width"] for item in charts[title] if "ranked" in item["classes"]]
+            self.assertEqual(ranked, sorted(ranked, reverse=True))
+
+    def test_every_dot_has_the_value_of_the_table(self):
+        rows = [line for line in self.texts["docs/accuracy.md"].split("\n") if line.rstrip("*| ").endswith(("on a device", "on a CPU"))]
+        rows = [[cell.strip(" *") for cell in line.split("|")[1:-1]] for line in rows if line.startswith("|")]
+        dots = self.bars().dots
+        self.assertEqual(len(dots), 13)
+        self.assertEqual(len(dots), len(rows))
+        scale = None
+        for item, (name, value, _, kind) in zip(dots, rows):
+            self.assertEqual(item["name"], name.replace("`", "").replace("*", ""))
+            mean, low, high = re.findall(r"0\.\d+", value)
+            self.assertEqual(item["value"], "%s%s to %s" % (mean, low, high))
+            self.assertEqual(item["kind"], kind.replace("*", "").split()[0])
+            self.assertIn(item["kind"], item["classes"])
+            self.assertEqual("own" in item["classes"], name.startswith("MoE"))
+            scale = scale or item["at"] / float(mean)
+            for shown, number in zip((item["at"],) + item["range"], (mean, low, high)):
+                self.assertAlmostEqual(shown / float(number), scale, delta=scale * 0.01)
+        self.assertEqual({item["kind"] for item in dots if "own" in item["classes"]}, {"computed"})
+
+    def refused(self, name, old, new, expected):
+        self.assertIn(old, self.texts[name])
+        kept = self.texts[name]
+        self.texts[name] = kept.replace(old, new, 1)
+        self.write()
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stream):
+            status = build_site.main(["--repo", self.repo, "--out", self.out, "--now", NOW_TEXT])
+        self.texts[name] = kept
+        self.assertEqual(status, 2, old)
+        self.assertFalse(os.path.exists(self.out), old)
+        self.assertIn(expected, stream.getvalue())
+
+    def test_a_table_that_looks_different_stops_the_build(self):
+        for name, old, new, expected in (
+            ("docs/comparison.md", "## Speed\n", "## Pace\n", "heading [Speed] once"),
+            ("docs/comparison.md", "| Editing a file |", "| Changing a file |", "Editing a file"),
+            ("docs/comparison.md", "| 107.0 | 128.7 | **159.8**", "| fast | 128.7 | **159.8**", "is no value"),
+            ("docs/comparison.md", "**159.8**", "159.8", "one bold value, found 0"),
+            ("docs/comparison.md", "| 107.0 | 128.7 | **159.8**", "| **107.0** | 128.7 | **159.8**", "found 2"),
+            ("docs/comparison.md", "| **79.7** | 76.9 ‡", "| 79.7 | **76.9 ‡**", "not the highest ranked"),
+            ("docs/comparison.md", "| 107.0 | 128.7 | **159.8**", "| 170.0 | 128.7 | **159.8**", "not the highest ranked"),
+            ("docs/comparison.md", "| 107.0 | 128.7", "| ≈ 107.0 | 128.7", "calculated"),
+            ("docs/comparison.md", "| 76.9 ‡ |", "| 76.9 § |", "is no value"),
+            ("docs/comparison.md", "MoE 0.1.2 is not the fastest engine", "MoE is quick", "short version"),
+            ("docs/comparison.md", "Nothing new in them has run on a device", "They were measured", "the status"),
+            ("docs/accuracy.md", front.ACCURACY_HEADING, "## Something else", "strix"),
+            ("docs/accuracy.md", "| Same best token | Measured or computed |", "| Same token | Measured or computed |", "other columns"),
+            ("docs/accuracy.md", "0.0049 (0.0042 to 0.0057)", "0.0049", "not what the chart knows"),
+            ("docs/accuracy.md", "0.0049 (0.0042 to 0.0057)", "0.0059 (0.0042 to 0.0057)", "outside its range"),
+            ("docs/accuracy.md", "| 97.8 % | measured on a device |", "| 97.8 % | guessed |", "not what the chart knows"),
+        ):
+            with self.subTest(old=old, new=new):
+                self.refused(name, old, new, expected)
+
+    def test_accuracy_without_comparison_is_an_error(self):
+        del self.texts["docs/comparison.md"]
+        self.write()
+        self.assertEqual(self.build()[0], 2)
+
+    def test_values_with_markup_stay_text(self):
+        self.texts["docs/accuracy.md"] = self.texts["docs/accuracy.md"].replace("| Gufo 0.44.0 |", "| <script>x</script> |")
+        self.texts["docs/comparison.md"] = self.texts["docs/comparison.md"].replace("| Gufo |", "| <img src=x> |", 1)
+        page = parse(self.page())
+        self.assertEqual(page.errors, [])
+        self.assertNotIn("script", page.tags)
+        self.assertNotIn("img", page.tags)
+        self.assertIn("<script>x</script>", " ".join(page.text))
+
+    def test_the_statements_a_visitor_needs(self):
+        text = " ".join(" ".join(parse(self.page()).text).split())
+        self.assertIn("MoE is not the fastest engine", text)
+        self.assertIn("Nothing new in 0.2.2 or later has ever run on a real device", text)
+        self.assertIn("The last version with measured speed is 0.2.0", text)
+        self.assertIn("computed on a CPU", text)
+        # The paragraph that moved up is on the page once.
+        self.assertEqual(text.count("it was never alone in front"), 1)
+
+
+class FrontPage(SiteCase):
+    """The page of this repository."""
+
+    def setUp(self):
+        SiteCase.setUp(self)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(build_site.main(["--out", self.out]), 0)
+        with open(os.path.join(self.out, "index.html"), encoding="utf-8") as handle:
+            self.text = handle.read()
+        self.parsed = parse(self.text)
+
+    def test_it_has_the_charts_and_no_foreign_parts(self):
+        found = Bars()
+        found.feed(self.text)
+        self.assertEqual((len(found.charts), len(found.dots) > 5), (5, True))
+        self.assertEqual((self.parsed.errors, self.parsed.stack), ([], []))
+        for tag in ("script", "iframe", "img", "link", "object", "embed", "form", "input", "base", "image", "foreignobject"):
+            self.assertNotIn(tag, self.parsed.tags)
+        for tag, attrs in self.parsed.attributes:
+            for name, value in attrs.items():
+                self.assertFalse(name.startswith("on") or name in ("src", "srcset", "style", "action", "xlink:href"), name)
+                if tag == "use":
+                    self.assertTrue(name != "href" or value.startswith("#"))
+        self.assertNotIn("url(", self.text)
+        self.assertNotIn("@import", self.text)
+
+    def test_the_policy_allows_only_the_style_of_the_page(self):
+        style = self.text.split("<style>")[1].split("</style>")[0]
+        digest = base64.b64encode(hashlib.sha256(style.encode("utf-8")).digest()).decode("ascii")
+        policy = [attrs["content"] for tag, attrs in self.parsed.attributes if attrs.get("http-equiv")]
+        self.assertEqual(policy, ["default-src 'none'; style-src 'sha256-%s'; base-uri 'none'; form-action 'none'" % digest])
+
+    def test_links_inside_the_page_and_into_the_repository_lead_somewhere(self):
+        ids = [attrs["id"] for _, attrs in self.parsed.attributes if "id" in attrs]
+        self.assertEqual(len(ids), len(set(ids)))
+        prefix = front.DOCS_URL
+        for tag, attrs in self.parsed.attributes:
+            address = attrs.get("href", "")
+            if address.startswith("#"):
+                self.assertIn(address[1:], ids)
+            elif address.startswith(prefix):
+                path = address[len(prefix) :].split("#")[0]
+                self.assertTrue(os.path.exists(os.path.join(REPOSITORY, path)), path)
+
+    def test_headings_go_down_one_step_at_a_time(self):
+        levels = [int(tag[1]) for tag in self.parsed.tags if re.fullmatch("h[1-6]", tag)]
+        self.assertEqual((levels[0], levels.count(1)), (1, 1))
+        for before, after in zip(levels, levels[1:]):
+            self.assertLessEqual(after, before + 1)
+
+    def test_wide_tables_can_be_reached_with_the_keyboard(self):
+        boxes = [attrs for _, attrs in self.parsed.attributes if attrs.get("class") == "scroll"]
+        self.assertEqual(len(boxes), self.parsed.tags.count("table"))
+        for attrs in boxes:
+            self.assertEqual((attrs["tabindex"], attrs["role"]), ("0", "region"))
+            self.assertTrue(attrs["aria-label"])
+
+    def test_the_grid_is_the_model(self):
+        blocks = json.loads(source("leaderboard/models/mistral5-nano.json"))
+        found = {"experts": set(), "experts-per-token": set()}
+
+        def walk(value):
+            if isinstance(value, dict):
+                if value.get("name") in found and "value" in value:
+                    found[value["name"]].add(value["value"])
+                value = list(value.values())
+            if isinstance(value, list):
+                for item in value:
+                    walk(item)
+
+        walk(blocks)
+        self.assertEqual(found, {"experts": {front.EXPERTS}, "experts-per-token": {front.EXPERTS_PER_TOKEN}})
+        self.assertEqual(front.GRID_COLUMNS * front.GRID_ROWS, front.EXPERTS)
+        cells = [index for choice in front.choices() for index in choice]
+        self.assertEqual((len(cells), len(set(cells))), (60, 60))
+        self.assertIn("prefers-reduced-motion: reduce", self.text)
+
+    def test_the_commands_exist(self):
+        install = source("docs/install.md") + source("README.md")
+        for line in [line for _, line in front.STEPS] + [front.SAFE_START]:
+            script = re.match(r"(scripts/\S+)", line)
+            if script:
+                text = source(script.group(1))
+                for option in re.findall(r"--[a-z-]+", line):
+                    self.assertIn(option, text)
+                self.assertIn(line, install)
+
+
+class Colours(unittest.TestCase):
+    @staticmethod
+    def luminance(colour):
+        parts = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        parts = [part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4 for part in parts]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+    def contrast(self, one, other):
+        light, dark = sorted((self.luminance(one), self.luminance(other)), reverse=True)
+        return (light + 0.05) / (dark + 0.05)
+
+    def test_contrast_in_light_and_dark(self):
+        themes = [dict(re.findall(r"--([a-z-]+): (#[0-9a-f]{6})", block))
+                  for block in re.findall(r":root \{(.*?)\}", build_site.STYLE, re.S)]
+        self.assertEqual(len(themes), 2)
+        for theme in themes:
+            for text in ("fg", "muted", "accent"):
+                for ground in ("bg", "raise"):
+                    self.assertGreaterEqual(self.contrast(theme[text], theme[ground]), 4.5, (text, ground, theme))
+            self.assertGreaterEqual(self.contrast(theme["on-accent"], theme["accent"]), 4.5)
+            for shape in ("bar", "accent"):
+                self.assertGreaterEqual(self.contrast(theme[shape], theme["bg"]), 3.0, (shape, theme))
 
 
 class PlainPage(SiteCase):

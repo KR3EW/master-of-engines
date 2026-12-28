@@ -14,9 +14,11 @@ What it does:
    measured accuracy, files of format 0.3 (conditions not fully stated) and 0.2 (task
    language not recorded), disputed results. Withdrawn results are counted, not shown.
 3. Writes one page, <out>/index.html: plain HTML and CSS, no JavaScript, no external
-   resources, light and dark by the reader's system setting.
-   Above the tables stands the comparison of engines from docs/comparison.md, if the
-   repository has that file. The page takes the text from there, so the values exist once.
+   resources, light and dark by the reader's system setting. The style is site.css.
+   Above the tables stand, if the repository has docs/comparison.md, what MoE is and how to
+   start it, and the comparison of engines from that file. With docs/accuracy.md too there
+   are charts of both (front.py). The page takes text and values from the files, so they
+   exist once, and is not built if a table is not as the charts expect.
    The comparison is our own measurement and never part of the community tables.
 
 Rankings and every speed column use the English series only. Series in other languages
@@ -35,19 +37,20 @@ Exit status: 0 = page written, 1 = at least one invalid result file, 2 = usage e
 """
 
 import argparse
+import base64
 import datetime
-import html
+import hashlib
 import os
-import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import validate  # noqa: E402  (needs the path set up above)
+import front  # noqa: E402  (needs the path set up above)
+import validate  # noqa: E402
 import validate_formats  # noqa: E402
+from front import COMPARISON_FILE, REPOSITORY_URL, comparison_link, esc, inline  # noqa: E402,F401
 
-REPOSITORY_URL = "https://github.com/KR3EW/master-of-engines"
 # The scenario that orders the tables, and the further speed columns. English series only.
 RANK_SCENARIO = ("decode-long", "Generate, long")
 SPEED_COLUMNS = (
@@ -112,11 +115,6 @@ CATEGORIES = (
 CATEGORY_NAMES = tuple(name for name, _, _ in CATEGORIES)
 # Categories whose rows count for the best known value.
 RANKED_CATEGORIES = ("confirmed", "reproduced-1", "submitted", "single-device")
-
-
-def esc(value):
-    """Text for HTML content and for double-quoted attributes."""
-    return html.escape(str(value), quote=True)
 
 
 def number(value, digits):
@@ -332,52 +330,16 @@ def arrange(documents):
 # HTML
 # --------------------------------------------------------------------------------------
 
-STYLE = """
-:root { color-scheme: light dark; --bg: #ffffff; --fg: #1b1f24; --muted: #5b6470; --line: #d5dae0;
-  --head: #f3f5f7; --accent: #0b5cad; --warn: #8a4b00; --ok: #1a6b2d; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #14171a; --fg: #e6e9ec; --muted: #9aa4af; --line: #343b43; --head: #1d2227;
-    --accent: #7db7f0; --warn: #f0b060; --ok: #7fd08f; }
-}
-* { box-sizing: border-box; }
-body { margin: 0 auto; padding: 1.5rem 1rem 4rem; max-width: 76rem; background: var(--bg); color: var(--fg);
-  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-h1 { font-size: 1.7rem; margin: 0 0 0.3rem; }
-h2 { font-size: 1.35rem; margin: 2.5rem 0 0.3rem; padding-top: 0.8rem; border-top: 2px solid var(--line); }
-h3 { font-size: 1.1rem; margin: 1.8rem 0 0.2rem; }
-h4 { font-size: 1rem; margin: 1.3rem 0 0.1rem; }
-p { margin: 0.4rem 0; max-width: 62rem; }
-a { color: var(--accent); }
-code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.muted, .note { color: var(--muted); }
-.note { font-size: 0.9rem; }
-.notice { border: 1px solid var(--line); border-left: 4px solid var(--warn); padding: 0.6rem 0.9rem; margin: 1rem 0;
-  background: var(--head); }
-.scroll { overflow-x: auto; margin: 0.5rem 0 0; }
-table { border-collapse: collapse; font-size: 0.88rem; min-width: 100%; }
-th, td { border: 1px solid var(--line); padding: 0.35rem 0.55rem; text-align: left; vertical-align: top; }
-th { background: var(--head); font-weight: 600; white-space: nowrap; }
-td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-td.nw { white-space: nowrap; }
-td small, th small { display: block; color: var(--muted); font-weight: 400; }
-td small .tag { color: inherit; }
-.comparison td strong { color: var(--ok); }
-.comparison th.own, .comparison td.own { background: var(--head); }
-.comparison li { max-width: 62rem; margin: 0.25rem 0; }
-details summary { cursor: pointer; white-space: nowrap; }
-details ul { margin-top: 0.3rem; }
-ul.switches { margin: 0; padding: 0; list-style: none; }
-ul.switches li { white-space: nowrap; }
-.tag { display: inline-block; border: 1px solid var(--line); border-radius: 0.3rem; padding: 0 0.35rem;
-  font-size: 0.8rem; white-space: nowrap; }
-.tag.exact { color: var(--ok); border-color: var(--ok); }
-.tag.warn { color: var(--warn); border-color: var(--warn); }
-dl { margin: 0.5rem 0; max-width: 62rem; }
-dt { font-weight: 600; margin-top: 0.6rem; }
-dd { margin: 0 0 0 1.2rem; }
-footer { margin-top: 3rem; padding-top: 0.8rem; border-top: 1px solid var(--line); color: var(--muted);
-  font-size: 0.9rem; }
-"""
+with open(os.path.join(HERE, "site.css"), encoding="utf-8") as _handle:
+    STYLE = _handle.read()
+
+# Nothing but the style of the page itself: no scripts, no pictures, no fonts, no connections.
+POLICY = "default-src 'none'; style-src 'sha256-%s'; base-uri 'none'; form-action 'none'" % (
+    base64.b64encode(hashlib.sha256(STYLE.encode("utf-8")).digest()).decode("ascii")
+)
+DESCRIPTION = "Runs large Mixture-of-Experts language models on your own machine, straight from the published files."
+# For the preview other sites show next to a link; the page itself loads nothing.
+PREVIEW = "https://raw.githubusercontent.com/KR3EW/master-of-engines/main/docs/images/social-preview.png"
 
 
 def series_of(document, name):
@@ -708,6 +670,11 @@ def state_cell(document, single_classes):
     return "<td>%s%s</td>" % (esc(state), extra)
 
 
+def scroll_box(label):
+    """A wide table scrolls by itself; with the keyboard too, so it can take the focus."""
+    return '<div class="scroll" role="region" tabindex="0" aria-label="Table: %s">' % esc(label)
+
+
 def table(category, rows, single_classes, best, cards):
     rank_name, rank_label = RANK_SCENARIO
     head = [
@@ -719,8 +686,8 @@ def table(category, rows, single_classes, best, cards):
     head.extend(label for _, label in SPEED_COLUMNS)
     head.extend(["Origin of the tokens", "Several users", "Drafting", "Other languages", "Approximation switches", "Accuracy, reading",
                  "Accuracy, generating", "Settings", "Conditions", "State", "Submitted by"])
-    out = ['<div class="scroll"><table data-category="%s">' % esc(category), "<thead><tr>"]
-    out.extend("<th>%s</th>" % esc(label) for label in head)
+    out = [scroll_box(category), '<table data-category="%s">' % esc(category), "<thead><tr>"]
+    out.extend('<th scope="col">%s</th>' % esc(label) for label in head)
     out.append("</tr></thead><tbody>")
     for relative, document in rows:
         card = cards.get(document["model"]["name"])
@@ -748,7 +715,7 @@ def table(category, rows, single_classes, best, cards):
 
 LEGEND = """
 <h2 id="reading">How to read the tables</h2>
-<dl>
+<dl class="rules">
 <dt>One row is one result file</dt>
 <dd>Each file is one benchmark session of one engine with one model on one machine. Speed values are the median of
 all counted runs of the session, with the smallest and the largest run below. Nothing here is a best run.</dd>
@@ -813,51 +780,15 @@ the answer.</dd>
 # The comparison of engines
 # --------------------------------------------------------------------------------------
 
-COMPARISON_FILE = os.path.join("docs", "comparison.md")
 COMPARISON_URL = REPOSITORY_URL + "/blob/main/docs/comparison.md"
 # The steps to repeat the measurement hold shell commands; the page links to them instead.
 COMPARISON_END = "## Repeat it"
-OWN_ENGINE = "MoE "
-INLINE = re.compile(r"`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(([^)\s]+)\)|\\([*_`|])")
 
 
-def comparison_link(target):
-    """The address of a link in docs/comparison.md, or None if the page must not carry it."""
-    if target.startswith("https://"):
-        return target
-    if ":" in target or target.startswith(("/", "#")):
-        return None
-    path = os.path.normpath(os.path.join("docs", target)).replace(os.sep, "/")
-    return None if path.startswith("..") else "%s/blob/main/%s" % (REPOSITORY_URL, path)
-
-
-def inline(text):
-    """Code, bold, links and escaped characters of one Markdown text; everything else is escaped."""
-    out, position = [], 0
-    for match in INLINE.finditer(text):
-        out.append(esc(text[position : match.start()]))
-        code, bold, label, target, literal = match.groups()
-        if code is not None:
-            out.append("<code>%s</code>" % esc(code))
-        elif bold is not None:
-            out.append("<strong>%s</strong>" % inline(bold))
-        elif label is not None:
-            address = comparison_link(target)
-            out.append(inline(label) if address is None else '<a href="%s">%s</a>' % (esc(address), inline(label)))
-        else:
-            out.append(esc(literal))
-        position = match.end()
-    out.append(esc(text[position:]))
-    return "".join(out)
-
-
-def comparison_table(lines):
-    rows = [[cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))] for line in lines]
-    if len(rows) < 3 or any(len(row) != len(rows[0]) for row in rows):
-        raise validate.UsageError("%s: a table has rows of different length" % COMPARISON_FILE)
-    head, body = rows[0], rows[2:]
-    own = [cell.startswith(OWN_ENGINE) for cell in head]
-    out = ['<div class="scroll"><table>', "<thead><tr>"]
+def comparison_table(lines, label):
+    head, body = front.table_cells(lines, COMPARISON_FILE)
+    own = [cell.startswith(front.OWN_ENGINE) for cell in head]
+    out = [scroll_box(label), '<table class="wide">' if len(head) > 5 else "<table>", "<thead><tr>"]
     out += ['<th scope="col"%s>%s</th>' % (' class="own"' if mine else "", inline(cell)) for cell, mine in zip(head, own)]
     out.append("</tr></thead><tbody>")
     for row in body:
@@ -872,73 +803,67 @@ def comparison_section(text):
     """docs/comparison.md as one section: headings, paragraphs, lists and tables."""
     text = text.split("\n" + COMPARISON_END + "\n")[0]
     out = ['<section class="comparison" id="comparison">']
-    for block in re.split(r"\n\s*\n", text.strip()):
+    title, prose = "comparison", []
+
+    def flush():
+        """Text between headings and tables; in two columns if there is more than one piece of it."""
+        if prose:
+            pieces = sum(max(1, piece.count("<li>")) for piece in prose)
+            out.append('<div class="prose%s">%s</div>' % (" wide" if pieces > 1 else "", "\n".join(prose)))
+            del prose[:]
+
+    for block in front.blocks(text):
         lines = block.split("\n")
         if lines[0].startswith("#"):
+            flush()
             level = len(lines[0]) - len(lines[0].lstrip("#"))
-            out.append("<h%d>%s</h%d>" % (level + 1, inline(lines[0].lstrip("# ")), level + 1))
+            title = lines[0].lstrip("# ")
+            out.append("<h%d>%s</h%d>" % (level + 1, inline(title), level + 1))
         elif lines[0].startswith("|"):
-            out += comparison_table(lines)
+            flush()
+            out += comparison_table(lines, title)
         elif lines[0].startswith("- "):
-            entries = []
-            for line in lines:
-                if line.startswith("- "):
-                    entries.append(line[2:])
-                else:
-                    entries[-1] += " " + line.strip()
-            out.append("<ul>%s</ul>" % "".join("<li>%s</li>" % inline(entry) for entry in entries))
+            prose.append("<ul>%s</ul>" % "".join("<li>%s</li>" % inline(entry) for entry in front.list_entries(block)))
         else:
-            out.append("<p>%s</p>" % inline(" ".join(line.strip() for line in lines)))
+            prose.append("<p>%s</p>" % inline(front.joined(block)))
+    flush()
     out.append('<p><a href="%s">Steps to repeat this measurement</a></p>' % esc(COMPARISON_URL))
     out.append("</section>")
     return out
 
 
-def load_comparison(repo):
-    """The text of docs/comparison.md, or None if the repository has no such file."""
-    path = os.path.join(repo, COMPARISON_FILE)
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return handle.read()
-    except (OSError, UnicodeDecodeError) as error:
-        raise validate.UsageError("%s can not be read: %s" % (COMPARISON_FILE, type(error).__name__))
-
-
-def render(documents, cards=None, comparison=None):
+def render(documents, cards=None, comparison=None, accuracy=None):
+    if accuracy is not None and comparison is None:
+        raise validate.UsageError("%s is missing, but the charts of the page need it" % COMPARISON_FILE)
     cards = cards or {}
     tree, withdrawn, single_classes, best = arrange(documents)
     shown = sum(len(rows) for by_class in tree.values() for by_cat in by_class.values() for rows in by_cat.values())
+    title = "MoE leaderboard" if comparison is None else "MoE - Master of Engines"
     out = [
         "<!DOCTYPE html>",
         '<html lang="en">',
         "<head>",
         '<meta charset="utf-8">',
+        '<meta http-equiv="Content-Security-Policy" content="%s">' % POLICY,
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        "<title>%s</title>" % ("MoE leaderboard" if comparison is None else "MoE - Master of Engines"),
-        "<style>%s</style>" % STYLE,
-        "</head>",
-        "<body>",
+        "<title>%s</title>" % title,
     ]
-    if comparison is None:
-        out += ["<header>", "<h1>MoE leaderboard</h1>"]
-    else:
+    if comparison is not None:
         out += [
-            "<header>",
-            "<h1>MoE - Master of Engines</h1>",
-            '<p>An inference engine for Mixture-of-Experts models. <a href="%s">Source code</a>, '
-            '<a href="%s/releases/latest">latest release</a>.</p>' % (esc(REPOSITORY_URL), esc(REPOSITORY_URL)),
-            '<p>Guides: <a href="%s/blob/main/docs/install.md">installation</a>, '
-            '<a href="%s/blob/main/docs/user-guide.md">user guide</a>, '
-            '<a href="%s/blob/main/docs/help-us-test.md">help us test</a>, '
-            '<a href="%s/blob/main/ROADMAP.md">roadmap</a>.</p>' % ((esc(REPOSITORY_URL),) * 4),
-            '<nav><p>On this page: <a href="#comparison">seven engines compared</a>, '
-            '<a href="#leaderboard">community leaderboard</a></p></nav>',
-            "</header>",
+            '<meta name="description" content="%s">' % esc(DESCRIPTION),
+            '<meta property="og:title" content="%s">' % esc(title),
+            '<meta property="og:description" content="%s">' % esc(DESCRIPTION),
+            '<meta property="og:image" content="%s">' % esc(PREVIEW),
+            '<meta name="twitter:card" content="summary_large_image">',
         ]
-        out += comparison_section(comparison)
-        out += ["<header>", '<h2 id="leaderboard">Community leaderboard</h2>']
+    out += ["<style>%s</style>" % STYLE, "</head>", "<body>"]
+    if comparison is None:
+        out += ["<header>", "<h1>MoE leaderboard</h1>", "</header>", "<main>", '<div class="board">']
+    else:
+        above, rest = front.front(comparison, accuracy)
+        out += above
+        out += comparison_section(rest)
+        out += ['<div class="board">', '<h2 id="leaderboard">Community leaderboard</h2>']
     out += [
         "<p>Benchmark results for inference engines running Mixture-of-Experts models, measured by the community "
         'under one set of rules. Data and rules are in the <a href="%s">repository</a>.</p>' % esc(REPOSITORY_URL),
@@ -946,7 +871,6 @@ def render(documents, cards=None, comparison=None):
         '<a href="%s/blob/main/leaderboard/README.md">how results are submitted and confirmed</a>, '
         '<a href="%s/blob/main/docs/bench-privacy.md">what a result file contains</a>.</p>'
         % (esc(REPOSITORY_URL), esc(REPOSITORY_URL), esc(REPOSITORY_URL)),
-        "</header>",
     ]
     if shown == 0:
         out.append(
@@ -958,7 +882,7 @@ def render(documents, cards=None, comparison=None):
             '<p class="notice">Every tolerance and threshold behind these tables is a starting value that has not '
             "been calibrated with real runs yet. Treat unconfirmed rows as claims, not as facts.</p>"
         )
-        out.append("<nav><p>Models: ")
+        out.append('<nav aria-label="Models"><p>Models: ')
         out.append(
             ", ".join('<a href="#m-%s">%s</a>' % (esc(model), esc(model)) for model in sorted(tree))
         )
@@ -981,12 +905,16 @@ def render(documents, cards=None, comparison=None):
                 out.append(table(category, rows, single_classes, best, cards))
             out.append("</section>")
         out.append("</section>")
-    out.append(LEGEND.strip())
+    out += [LEGEND.strip(), "</div>", "</main>"]
     counts = "%d result file%s shown" % (shown, "" if shown == 1 else "s")
     if withdrawn:
         counts += ", %d withdrawn (kept in the repository, not shown)" % withdrawn
+    links = (("docs/README.md", "Documentation"), ("ROADMAP.md", "Roadmap"), ("CHANGELOG.md", "Changelog"),
+             ("CONTRIBUTING.md", "Contributing"), ("LICENSE", "License: Apache-2.0"))
+    out.append("<footer><ul>%s</ul>" % "".join(
+        '<li><a href="%s/blob/main/%s">%s</a></li>' % (REPOSITORY_URL, path, label) for path, label in links))
     out.append(
-        "<footer><p>%s. Result files are dedicated to the public domain (CC0 1.0). This page uses no scripts, "
+        "<p>%s. Result files are dedicated to the public domain (CC0 1.0). This page uses no scripts, "
         "no cookies and no external resources.</p></footer>" % esc(counts)
     )
     out.append("</body>")
@@ -1037,7 +965,8 @@ def main(argv=None):
         if report.finish() != 0:
             sys.stderr.write("error: invalid result files or model cards; the page was not built\n")
             return 1
-        page = render(documents, cards, load_comparison(options.repo))
+        page = render(
+            documents, cards, front.load(options.repo, COMPARISON_FILE), front.load(options.repo, front.ACCURACY_FILE))
         try:
             os.makedirs(options.out, exist_ok=True)
             target = os.path.join(options.out, "index.html")

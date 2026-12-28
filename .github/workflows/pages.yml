@@ -1,9 +1,9 @@
 # Build the static leaderboard page and publish it with GitHub Pages.
 #
-# - Runs only for changes to the leaderboard or the comparison on main (and by hand). Pull requests never
-#   publish.
-# - The build validates every result file first and fails if one is invalid; it uses the
-#   Python standard library only and installs nothing.
+# - Runs only for changes to the leaderboard, the comparison or the accuracy on main (and by hand). Pull
+#   requests never publish.
+# - The build validates every result file first and fails if one is invalid, or if a table the charts are
+#   drawn from looks different; it uses the Python standard library only and installs nothing.
 # - The build job can only read the repository. Only the deploy job may publish, and it
 #   runs no code from the repository: it hands the uploaded artifact to GitHub Pages.
 #
@@ -19,6 +19,7 @@ on:
     paths:
       - "leaderboard/**"
       - "docs/comparison.md"
+      - "docs/accuracy.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
