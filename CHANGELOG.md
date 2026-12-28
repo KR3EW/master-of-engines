@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.2.6 (draft)
+## 0.2.6
+
+What is new since 0.2.5. Which versions are released is on the
+[page of the releases](https://github.com/KR3EW/master-of-engines/releases).
 
 **Read this before you update from 0.2.5:**
 

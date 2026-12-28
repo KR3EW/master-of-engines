@@ -47,7 +47,7 @@ body:
     attributes:
       label: MoE version
       description: Output of `moe --version`.
-      placeholder: "0.2.5"
+      placeholder: "0.2.6"
     validations:
       required: true
   - type: textarea
