@@ -4,8 +4,8 @@
 //! changes the answer. The logits of [`ToyBackend`] know the last three tokens only.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use moe_core::prefill::{PrefillRequest, PrefillStep, PrefillTask};
@@ -102,9 +102,25 @@ impl Drop for Point {
     }
 }
 
+/// What the backend was asked to compute. A conversation goes by its first token.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Did {
+    /// A step of a prompt; whether it was the last one.
+    Read(u32, bool),
+    /// The same for prompts read together.
+    Together(Vec<u32>, bool),
+    Pass(Vec<u32>),
+    /// It was asked whether the next pass may verify a long chain.
+    Chain,
+}
+
+pub type Watch = Box<dyn FnMut(Did) + Send>;
+
 /// What the test changes while the engine runs.
 #[derive(Default)]
 pub struct Machine {
+    /// Hears of every step, in the thread of the worker and in its order.
+    pub watch: Mutex<Option<Watch>>,
     /// 1: other programs need memory; 2: urgently.
     pub short: AtomicU64,
     /// Tokens other programs have taken from the room.
@@ -182,6 +198,17 @@ impl Model {
         let us = 1000 + self.size.token_us * tokens as u64;
         self.stage.advance(Duration::from_micros(us));
     }
+    fn did(&self, what: impl FnOnce() -> Did) {
+        if let Some(watch) = self.machine.watch.lock().unwrap().as_mut() {
+            watch(what());
+        }
+    }
+    /// The first token of the conversation a prompt is read into.
+    fn name(&self, r: &PrefillRequest) -> u32 {
+        let held = self.convs.get(&r.conversation);
+        let first = held.and_then(|c| c.tokens.first());
+        *first.unwrap_or(&r.tokens[0])
+    }
     fn untouched(&self, c: u64) {
         assert!(
             !self.together.0.contains(&c),
@@ -258,6 +285,16 @@ impl Backend for Model {
             out.push_row(&hidden, r.logits.then_some(&logits[..]), None);
             self.pass.push((c, r.token));
         }
+        self.did(|| {
+            let mut who: Vec<u32> = Vec::new();
+            for (c, token) in &self.pass {
+                let first = *self.convs[c].tokens.first().unwrap_or(token);
+                if !who.contains(&first) {
+                    who.push(first);
+                }
+            }
+            Did::Pass(who)
+        });
         Ok(out)
     }
     fn commit(&mut self, rows: &[u32]) -> Result<(), ToyError> {
@@ -306,6 +343,10 @@ impl Backend for Model {
     }
     fn drafts_together(&self) -> usize {
         4
+    }
+    fn takes_chain(&mut self, _: usize) -> Result<bool, ToyError> {
+        self.did(|| Did::Chain);
+        Ok(true)
     }
     fn dip_into_reserve(&mut self, on: bool) -> bool {
         let changes = self.dipped != on && self.size.reserve > 0;
@@ -375,6 +416,7 @@ impl Backend for Model {
         let read = (base + to) as u64;
         let done = to == request.tokens.len();
         self.read = (!done).then_some(to);
+        self.did(|| Did::Read(self.name(&request), done));
         if done {
             self.convs.get_mut(&c).unwrap().read(&request.tokens);
             task.set_finished();
@@ -414,6 +456,10 @@ impl Backend for Model {
         let all: usize = tasks.iter().map(|t| t.request().tokens.len()).sum();
         self.reads(all / 4);
         self.together.1 -= 1;
+        self.did(|| {
+            let who = tasks.iter().map(|t| self.name(t.request())).collect();
+            Did::Together(who, self.together.1 == 0)
+        });
         if self.together.1 > 0 {
             let open = |t: &PrefillTask| PrefillStep::empty(t.base(), t.base(), false);
             return Ok(tasks.iter().map(open).collect());

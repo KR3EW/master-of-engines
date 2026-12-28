@@ -108,6 +108,7 @@ moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
 | Option | When |
 |---|---|
 | `--join-prompts 8` | several people ask at the same moment. Prompts are read together; the first one waits a little longer, the last one much shorter |
+| `--first-token-first on` | several people ask at the same moment and the first answer should begin at once. It does not wait while the next prompt is read |
 | `--priority asked` | you write while agents work. Requests with `"service_tier":"priority"` begin sooner |
 | `--background auto` | requests with `"service_tier":"flex"` run only while nobody else needs the machine |
 

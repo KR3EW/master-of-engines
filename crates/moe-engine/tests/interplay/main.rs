@@ -13,6 +13,7 @@
 //! - `MOE_INTERPLAY_FROM=1234` begins with another seed. With `MOE_INTERPLAY_RUNS=1` it is a
 //!   single run again, for example one that was found.
 
+mod first_token;
 mod model;
 
 use std::collections::HashMap;
@@ -70,6 +71,18 @@ fn text(seed: u64, n: usize) -> Vec<u32> {
     (0..n as u64).map(token).collect()
 }
 
+/// What of a prompt the model reads the same way again.
+fn exact() -> ExactReuse {
+    ExactReuse {
+        step: 4,
+        min: MIN,
+        native: true,
+        parts: vec![INST],
+        grid: 512,
+        slack: 0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Disk {
     None,
@@ -117,6 +130,9 @@ struct Scene {
     at_worst: bool,
     /// Other programs take their most as soon as an answer was set back for memory.
     squeeze: bool,
+    /// [`EngineConfig::first_token_first`], and then so many milliseconds of reading at a time.
+    first: bool,
+    pause_ms: u64,
 }
 
 impl Scene {
@@ -165,6 +181,8 @@ impl Scene {
             piecemeal: r.one_in(2),
             at_worst: r.one_in(2),
             squeeze: r.one_in(2),
+            first: r.one_in(2),
+            pause_ms: r.of(&[50, 200]),
         }
     }
 
@@ -175,6 +193,11 @@ impl Scene {
             (true, false) => self.room - self.room / 4,
             (true, true) => self.room / 2,
         }
+    }
+
+    /// Without the switch the scenes are those from before.
+    fn pause(&self) -> Duration {
+        Duration::from_millis(if self.first { self.pause_ms } else { 0 })
     }
 
     fn engine(&self, dir: &Path, machine: &Arc<Machine>, stage: &Arc<Stage>) -> Engine {
@@ -212,18 +235,14 @@ impl Scene {
             max_rows_per_pass: 8,
             serial_prompts: true,
             conversations_per_pass: 4,
-            exact_reuse: Some(ExactReuse {
-                step: 4,
-                min: MIN,
-                native: true,
-                parts: vec![INST],
-                grid: 512,
-                slack: 0,
-            }),
+            exact_reuse: Some(exact()),
             read_in_turns: self.in_turns,
             background: self.background,
             priority: self.priority,
             join_prompts: self.join,
+            read_pause: self.pause(),
+            read_pause_long: self.pause() / 2,
+            first_token_first: self.first,
             long_answer_after: Duration::from_millis(self.long_after_ms),
             disk,
             ..EngineConfig::default()
@@ -784,6 +803,7 @@ fn used(t: &moe_engine::EngineStats) -> Used {
         ("background stopped", t.background_stops),
         ("read together", t.joint_reads),
         ("read in between", t.prefill_interleaved_passes),
+        ("first token first", t.first_token_passes),
         ("drafts for several", t.mtp_groups),
         ("drafts accepted", t.accepted_draft_rows),
         ("continued", t.cache_hits),

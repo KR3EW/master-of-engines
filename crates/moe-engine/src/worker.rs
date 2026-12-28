@@ -153,6 +153,7 @@ pub(crate) struct Counters {
     joint_prompts: u64,
     background_stops: u64,
     priority_passes: u64,
+    first_token_passes: u64,
     read_pauses: u64,
     first_tokens: u64,
     first_token_sum_s: f64,
@@ -1319,6 +1320,8 @@ struct Worker<B: Backend> {
     max_draft_rows: usize,
     /// Passes still due before reading goes on, so that every writing conversation gets a row.
     owed_passes: usize,
+    /// The next pass comes before a prompt that waits ([`Worker::first_token_due`]).
+    first_pass: bool,
     /// When those who wait were last told so.
     told: Instant,
 }
@@ -1930,6 +1933,7 @@ impl<B: Backend> Worker<B> {
             shortlist_max_miss,
             max_draft_rows: max_rows,
             owed_passes: 0,
+            first_pass: false,
             told: Instant::now(),
             cost_profile_name: device_cost.map(|c| c.name).unwrap_or_default(),
             config,
@@ -4563,11 +4567,38 @@ impl<B: Backend> Worker<B> {
             self.drop_cancelled();
             // With exact reuse the next prompt is let in only now that this one is read.
             self.admit();
+            if self.first_token_due() {
+                self.first_pass = true;
+                self.core.borrow_mut().counters.first_token_passes += 1;
+                break;
+            }
         }
         if !self.config.read_pause.is_zero() {
             let limit = self.shares().0.max(1);
             self.owed_passes = self.driver.active().div_ceil(limit).saturating_sub(1);
         }
+    }
+
+    /// Whether the prompts that wait are read after the next pass, not before it: answers can
+    /// begin, none goes on, and nobody more urgent waits ([`EngineConfig::first_token_first`]).
+    /// Only asked after a step of reading, so that every round reads something.
+    fn first_token_due(&self) -> bool {
+        if !self.config.first_token_first {
+            return false;
+        }
+        let ours = || self.jobs.iter().filter(|j| !j.background);
+        let ready = || ours().filter(|j| j.writing_since.is_some());
+        // One that was set back for memory has sent some of its tokens before.
+        let begins = |j: &Job| j.sent == 0 && j.sink.written() == 0;
+        let mut unread = ours().filter(|j| j.writing_since.is_none()).peekable();
+        if unread.peek().is_none() || ready().next().is_none() || !ready().all(begins) {
+            return false;
+        }
+        // Without a free place one that has left stays in the queue.
+        let mut queued = self.waiting.iter().filter(|w| !w.1.cancelled());
+        let urgent_waits =
+            unread.any(|j| self.is_urgent(&j.request)) || queued.any(|w| self.is_urgent(&w.0));
+        !urgent_waits || ready().any(|j| self.is_urgent(&j.request))
     }
 
     /// Conversations per pass, the most writing ones with drafts, and drafts per pass.
@@ -4744,7 +4775,9 @@ impl<B: Backend> Worker<B> {
         }
         let reading = self.jobs.iter().any(|j| j.prefill.is_some());
         let long = self.long_answer();
-        let alone = self.driver.active() == 1 && !reading;
+        // A long chain would hold up the prompt that waits.
+        let early = std::mem::take(&mut self.first_pass);
+        let alone = self.driver.active() == 1 && !reading && !early;
         let aside = self.set_aside(long);
         let (mut conversations, drafting, drafts) = self.shares();
         if long.is_some() {
@@ -5110,6 +5143,7 @@ impl<B: Backend> Worker<B> {
             joint_prompts: core.counters.joint_prompts,
             background_stops: core.counters.background_stops,
             priority_passes: core.counters.priority_passes,
+            first_token_passes: core.counters.first_token_passes,
             read_pauses: core.counters.read_pauses,
             prefills_running: self.jobs.iter().filter(|j| j.prefill.is_some()).count() as u64,
             first_tokens: core.counters.first_tokens,

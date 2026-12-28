@@ -1,0 +1,484 @@
+//! `EngineConfig::first_token_first`: when the first token of an answer comes while other prompts
+//! wait to be read. The backend says what it computes in its order, on the clock of a stage: no
+//! test looks at how fast this machine is.
+
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::model::{Did, INST, Machine, Model, Size, cold};
+use super::{exact, text};
+use moe_engine::stage::{Rounds, Stage};
+use moe_engine::{
+    Engine, EngineConfig, Event, Generation, HOLD_ALL, PassRule, Policy, Priority, Request,
+    SamplerParams,
+};
+
+const PAUSE: Duration = Duration::from_millis(200);
+/// Longer than a writing pass of the model with four rows.
+const PASS: Duration = Duration::from_millis(12);
+
+type Log = Vec<(Duration, Did)>;
+type Shared<T> = Arc<Mutex<T>>;
+
+struct User {
+    request: Request,
+    got: Vec<u32>,
+    cached: Option<u32>,
+    first: Option<Duration>,
+    ended: bool,
+}
+
+/// An engine whose rounds the test counts, and what its backend did.
+struct Table {
+    // Goes before the engine does.
+    rounds: Rounds,
+    engine: Engine,
+    machine: Arc<Machine>,
+    log: Shared<Log>,
+    answers: Shared<Vec<Generation>>,
+    /// Stops the answer of the second one when this happens.
+    leaves: Shared<Option<(Did, usize)>>,
+    users: Vec<User>,
+}
+
+fn config(on: bool) -> EngineConfig {
+    EngineConfig {
+        draft: Policy::Off,
+        prefill_chunk: 128,
+        context_length: 49_152,
+        max_active: 8,
+        max_held: HOLD_ALL,
+        max_rows_per_pass: 8,
+        serial_prompts: true,
+        conversations_per_pass: 4,
+        exact_reuse: Some(exact()),
+        read_pause: PAUSE,
+        read_pause_long: PAUSE / 2,
+        settle_after: Duration::from_secs(1000),
+        first_token_first: on,
+        ..EngineConfig::default()
+    }
+}
+
+/// The prompt of a user: they have nothing in common, and the first token is the name.
+fn prompt(name: u32, len: usize) -> Vec<u32> {
+    let mut p = text(name.into(), len);
+    p[0] = name;
+    p
+}
+
+fn ask(name: u32, len: usize, max: u32) -> Request {
+    Request {
+        seed: Some(5),
+        sampler: SamplerParams::greedy(),
+        ..Request::new(prompt(name, len), max)
+    }
+}
+
+impl Table {
+    fn new(config: EngineConfig, room: u64) -> Table {
+        let stage = Arc::new(Stage::default());
+        let machine = Arc::new(Machine::default());
+        let log: Shared<Log> = Arc::default();
+        let answers: Shared<Vec<Generation>> = Arc::default();
+        let leaves: Shared<Option<(Did, usize)>> = Arc::default();
+        let (clock, to) = (stage.clone(), log.clone());
+        let (who, when) = (answers.clone(), leaves.clone());
+        *machine.watch.lock().unwrap() = Some(Box::new(move |did| {
+            if let Some((_, i)) = when.lock().unwrap().take_if(|l| l.0 == did) {
+                who.lock().unwrap()[i].cancel();
+            }
+            to.lock().unwrap().push((clock.time(), did));
+        }));
+        let size = Size {
+            room,
+            reserve: 0,
+            token_us: 100,
+        };
+        let model = Model::new(size, machine.clone(), stage.clone());
+        let rounds = stage.rounds();
+        let engine = Engine::start_on_stage(model, config, stage).unwrap();
+        Table {
+            rounds,
+            engine,
+            machine,
+            log,
+            answers,
+            leaves,
+            users: Vec::new(),
+        }
+    }
+
+    fn ask(&mut self, request: Request) {
+        let answer = self.engine.generate(request.clone()).unwrap();
+        self.answers.lock().unwrap().push(answer);
+        self.users.push(User {
+            request,
+            got: Vec::new(),
+            cached: None,
+            first: None,
+            ended: false,
+        });
+    }
+
+    fn round(&mut self) {
+        self.rounds.go(Duration::from_micros(10));
+        let now = self
+            .log
+            .lock()
+            .unwrap()
+            .last()
+            .map_or(Duration::ZERO, |l| l.0);
+        for (answer, user) in self.answers.lock().unwrap().iter().zip(&mut self.users) {
+            loop {
+                let event = match answer.try_recv() {
+                    Ok(event) => event,
+                    Err(TryRecvError::Empty) => break,
+                    // One that left while it waited hears no more.
+                    Err(TryRecvError::Disconnected) => {
+                        user.ended = true;
+                        break;
+                    }
+                };
+                match event {
+                    Event::Token { id, .. } => {
+                        user.first.get_or_insert(now);
+                        user.got.push(id);
+                    }
+                    Event::Prompt { cached, .. } => _ = user.cached.get_or_insert(cached),
+                    Event::End(_) => user.ended = true,
+                }
+            }
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Table) -> bool) {
+        for _ in 0..100_000 {
+            if done(self) {
+                return;
+            }
+            self.round();
+        }
+        panic!("never: {what}");
+    }
+
+    /// Plays to the end; every answer has the tokens it has without an engine.
+    fn play(&mut self) {
+        self.until("all answers end", |t| t.users.iter().all(|u| u.ended));
+        for (i, u) in self.users.iter().enumerate() {
+            assert_eq!(u.got, cold(&u.request.prompt, u.got.len()), "user {i}");
+        }
+    }
+
+    fn log(&self) -> Log {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn did(&self) -> Vec<Did> {
+        self.log().into_iter().map(|l| l.1).collect()
+    }
+}
+
+/// Whoever is read first while nobody writes has the first token before anything else is read;
+/// the next one waits for that one pass and no longer.
+#[test]
+fn the_first_answer_does_not_wait_for_the_next_prompt() {
+    let play = |on| {
+        let mut t = Table::new(config(on), 1 << 20);
+        t.ask(ask(10, 500, 40));
+        t.ask(ask(11, 1500, 40));
+        t.play();
+        let did = t.did();
+        let read = did.iter().position(|d| *d == Did::Read(10, true)).unwrap();
+        let first = [0, 1].map(|i| t.users[i].first.unwrap());
+        (did[read + 1].clone(), first)
+    };
+    let (next, before) = play(false);
+    assert_eq!(next, Did::Read(11, false), "switched off it is as it was");
+    let (next, after) = play(true);
+    assert_eq!(next, Did::Pass(vec![10]));
+    assert!(before[0] - after[0] > PAUSE / 2, "{before:?} {after:?}");
+    assert!(after[1] <= before[1] + PASS, "{before:?} {after:?}");
+}
+
+/// While somebody writes nothing changes, to the nanosecond: the pause belongs to them.
+#[test]
+fn a_running_answer_is_not_interrupted() {
+    let play = |on| {
+        let mut t = Table::new(config(on), 1 << 20);
+        t.ask(ask(9, 300, 400));
+        t.until("it writes", |t| t.users[0].got.len() > 3);
+        for name in 10..14 {
+            t.ask(ask(name, 200 * (name as usize - 8), 40));
+        }
+        t.play();
+        t.log()
+    };
+    let log = play(true);
+    assert_eq!(log, play(false));
+    let between = |w: &[(Duration, Did)]| {
+        matches!(w[0].1, Did::Read(_, true)) && matches!(w[1].1, Did::Read(_, false))
+    };
+    assert!(log.windows(2).any(between), "two are read in one pause");
+}
+
+/// One pass at the beginning, not one for each of them: the last one waits no longer for it.
+#[test]
+fn many_short_prompts_are_not_held_up() {
+    let play = |on| {
+        let mut t = Table::new(config(on), 1 << 20);
+        (10..18).for_each(|name| t.ask(ask(name, 100, 60)));
+        t.play();
+        let did = t.did();
+        let read = did
+            .iter()
+            .rposition(|d| matches!(d, Did::Read(..)))
+            .unwrap();
+        let passes = did[..read].iter().filter(|d| matches!(d, Did::Pass(_)));
+        (passes.count(), t.users[7].first.unwrap())
+    };
+    let (before, after) = (play(false), play(true));
+    assert_eq!(after.0, before.0 + 1);
+    assert!(after.1 <= before.1 + PASS, "{before:?} {after:?}");
+}
+
+/// Somebody waits for the second one ([`Priority::Asked`]): it is not held up for the first. The
+/// other way round, without the switch, or once it has left, the first one goes first.
+#[test]
+fn a_request_with_priority_is_read_first() {
+    let play = |on, priority, urgent: [bool; 2], leaves| {
+        let priority = EngineConfig {
+            priority,
+            ..config(on)
+        };
+        let mut t = Table::new(priority, 1 << 20);
+        for (name, urgent) in [10, 11].into_iter().zip(urgent) {
+            t.ask(Request {
+                urgent,
+                ..ask(name, 700, 40)
+            });
+            // The first one is being read when the other one comes.
+            t.until("it is read", |t| t.did().contains(&Did::Read(10, false)));
+        }
+        if leaves {
+            *t.leaves.lock().unwrap() = Some((Did::Read(10, true), 1));
+        }
+        t.play();
+        let did = t.did();
+        let read = did.iter().position(|d| *d == Did::Read(10, true)).unwrap();
+        (did[read + 1] == Did::Pass(vec![10]), t.log())
+    };
+    let second = [false, true];
+    let (first, log) = play(true, Priority::Asked, second, false);
+    assert!(!first);
+    assert_eq!(log, play(false, Priority::Asked, second, false).1);
+    assert!(play(true, Priority::Asked, [true, false], false).0);
+    assert!(play(true, Priority::Asked, [true, true], false).0);
+    assert!(play(true, Priority::Off, second, false).0);
+    assert!(play(true, Priority::Asked, second, true).0);
+}
+
+/// The same for one that waits for a place: while it does, the first token takes its turn; once it
+/// has left, nobody waits for it.
+#[test]
+fn a_request_with_priority_that_left_the_queue_does_not_count() {
+    let play = |leaves| {
+        let full = EngineConfig {
+            priority: Priority::Asked,
+            max_active: 2,
+            // Both places are taken before anything is read.
+            exact_reuse: None,
+            ..config(true)
+        };
+        let mut t = Table::new(full, 1 << 20);
+        (10..12).for_each(|name| t.ask(ask(name, 700, 40)));
+        t.until("it is read", |t| !t.did().is_empty());
+        t.ask(Request {
+            urgent: true,
+            ..ask(12, 700, 40)
+        });
+        if leaves {
+            *t.leaves.lock().unwrap() = Some((Did::Read(10, true), 2));
+        }
+        t.play();
+        let did = t.did();
+        let read = did.iter().position(|d| *d == Did::Read(10, true)).unwrap();
+        did[read + 1].clone()
+    };
+    assert_eq!(play(false), Did::Read(11, false));
+    assert_eq!(play(true), Did::Pass(vec![10]));
+}
+
+/// The first one leaves in the moment its prompt is read: no pass is made for it, and the next
+/// one is the first then.
+#[test]
+fn an_answer_nobody_waits_for_does_not_count() {
+    let mut t = Table::new(config(true), 1 << 20);
+    (10..13).for_each(|name| t.ask(ask(name, 500, 40)));
+    *t.leaves.lock().unwrap() = Some((Did::Read(10, true), 0));
+    t.play();
+    assert!(t.users[0].got.is_empty());
+    let did = t.did();
+    let after = |name| {
+        let read = did.iter().position(|d| *d == Did::Read(name, true));
+        did[read.unwrap() + 1].clone()
+    };
+    assert_eq!(after(10), Did::Read(11, false));
+    assert_eq!(after(11), Did::Pass(vec![11]));
+}
+
+/// Prompts that wait together are still read together, and all of them have their first token
+/// before the next ones are read, also if a pass does not hold them all.
+#[test]
+fn prompts_are_still_read_together() {
+    let play = |on, alone: bool, each| {
+        let joined = EngineConfig {
+            join_prompts: 4,
+            // The model reads only whole chunks together.
+            prefill_chunk: 512,
+            conversations_per_pass: each,
+            ..config(on)
+        };
+        let mut t = Table::new(joined, 1 << 20);
+        if alone {
+            t.ask(ask(9, 700, 40));
+            t.until("it is read", |t| !t.did().is_empty());
+        }
+        (10..16).for_each(|name| t.ask(ask(name, 200, 40)));
+        t.play();
+        t.did()
+    };
+    let groups = |did: &[Did]| -> Vec<Vec<u32>> {
+        let whole = |d: &Did| match d {
+            Did::Together(who, true) => Some(who.clone()),
+            _ => None,
+        };
+        did.iter().filter_map(whole).collect()
+    };
+    // One is read alone, the others come meanwhile.
+    let did = play(true, true, 4);
+    let read = did.iter().position(|d| *d == Did::Read(9, true)).unwrap();
+    assert_eq!(did[read + 1], Did::Pass(vec![9]));
+    assert_eq!(groups(&did), [vec![10, 11, 12, 13], vec![14, 15]]);
+    assert_eq!(groups(&did), groups(&play(false, true, 4)));
+    // All come at once.
+    for each in [4, 2] {
+        let did = play(true, false, each);
+        assert_eq!(groups(&did), groups(&play(false, false, each)));
+        let read = did.iter().position(|d| matches!(d, Did::Together(_, true)));
+        let passes = did[read.unwrap() + 1..].iter().map_while(|d| match d {
+            Did::Pass(who) => Some(who.clone()),
+            _ => None,
+        });
+        let mut first: Vec<u32> = passes.flatten().collect();
+        first.sort_unstable();
+        assert_eq!(first, [10, 11, 12, 13], "{each} in a pass");
+    }
+}
+
+/// An answer that was set back for memory and is read again goes on, it does not begin.
+#[test]
+fn an_answer_that_is_read_again_does_not_count() {
+    let play = |on| {
+        let mut t = Table::new(config(on), 3000);
+        t.ask(ask(10, 300, 100));
+        t.ask(ask(11, 300, 100));
+        t.until("both write", |t| t.users[1].got.len() > 3);
+        // Another program takes nearly all that is left, until one of the two gives way.
+        t.machine.taken.store(3000 - 640, Relaxed);
+        t.until("one is set back", |t| t.engine.stats().room_restarts > 0);
+        t.machine.taken.store(0, Relaxed);
+        t.ask(ask(12, 200, 20));
+        t.play();
+        t.log()
+    };
+    let log = play(true);
+    let again = log.iter().rposition(|l| l.1 == Did::Read(11, true));
+    assert_eq!(log[again.unwrap() + 1].1, Did::Read(12, false));
+    // Only the pass at the very beginning is another one.
+    let did = |log: Log| -> Vec<Did> { log.into_iter().map(|l| l.1).collect() };
+    let after = |log: Log| {
+        let did = did(log);
+        let at = did.iter().rposition(|d| *d == Did::Read(11, true)).unwrap();
+        did[at..].to_vec()
+    };
+    assert_eq!(after(log), after(play(false)));
+}
+
+/// The pass that comes early is no place for a long chain, which would hold up the next prompt.
+/// Without another prompt nothing changes.
+#[test]
+fn no_long_chain_while_a_prompt_waits() {
+    let play = |on, users: u32| {
+        let mut c = config(on);
+        c.copy.blocks = 32;
+        let mut t = Table::new(c, 1 << 20);
+        (10..10 + users).for_each(|name| t.ask(ask(name, 500, 40)));
+        t.play();
+        t.did()
+    };
+    let did = play(true, 2);
+    let read = did.iter().position(|d| *d == Did::Read(11, true)).unwrap();
+    assert!(!did[..read].contains(&Did::Chain));
+    assert_eq!(play(true, 1), play(false, 1));
+    assert!(play(true, 1).contains(&Did::Chain));
+}
+
+/// Whatever is drafted, however the passes are shared and whoever leaves: every answer has the
+/// tokens of a cold read, and the next turn of everybody finds as much of its conversation.
+#[test]
+fn answers_and_conversations_stay_the_same() {
+    let play = |on, users: u32, policy, pass_rule, join_prompts| {
+        let c = EngineConfig {
+            draft: policy,
+            pass_rule,
+            join_prompts,
+            prefill_chunk: 512,
+            ..config(on)
+        };
+        let mut t = Table::new(c, 1 << 20);
+        let max = |i: u32| [90, 1, 40, 0, 200, 7, 60, 25][i as usize];
+        for i in 0..users {
+            t.ask(ask(10 + i, 40 + 170 * i as usize, max(i)));
+        }
+        *t.leaves.lock().unwrap() = Some((Did::Pass(vec![10, 11]), 0));
+        t.play();
+        for i in 0..users as usize {
+            let u = &t.users[i];
+            let mut next = u.request.prompt.clone();
+            next.extend(&u.got);
+            next.push(INST);
+            next.extend(text(99 + i as u64, 60));
+            t.ask(Request {
+                seed: Some(5),
+                sampler: SamplerParams::greedy(),
+                ..Request::new(next, 50)
+            });
+        }
+        t.play();
+        let stats = t.engine.stats();
+        assert_eq!(stats.failed, 0);
+        let cached: Vec<_> = t.users[users as usize..].iter().map(|u| u.cached).collect();
+        let whole = |u: &User| u.got.len() as u32 == u.request.max_tokens;
+        assert!(t.users[1..].iter().all(whole));
+        (cached, stats.first_token_passes)
+    };
+    let mut early = 0;
+    for users in [2, 4, 8] {
+        for policy in [Policy::Off, Policy::FixedDepth(1), Policy::OneOrTwo] {
+            for rule in [PassRule::Count, PassRule::Limits, PassRule::Cost] {
+                for join in [1, 4] {
+                    let (before, none) = play(false, users, policy, rule, join);
+                    let (after, some) = play(true, users, policy, rule, join);
+                    assert_eq!(after, before, "{users} {policy:?} {rule:?} {join}");
+                    assert!(before.iter().all(|c| *c >= Some(32)), "{before:?}");
+                    assert_eq!(none, 0);
+                    early += some;
+                }
+            }
+        }
+    }
+    assert!(early >= 54, "{early} passes came early");
+}

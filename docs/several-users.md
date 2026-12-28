@@ -125,6 +125,13 @@ pause shortens the wait for a first token and makes the gaps of the others longe
 or two of them then wait longer for their first token, those behind them less, see
 [Several users](device-profile.md#several-users).
 
+When nobody writes yet, the first answer also waits up to that pause: its prompt is read, and the server goes on with
+the next one. `--first-token-first on` (default `off`) gives it its first token at once. The next prompt waits for that
+one pass and no longer; while anybody writes nothing changes, and a request with
+[`--priority`](server.md#answers-somebody-waits-for) that waits is read first. The tokens are the same. Not measured on
+the device yet. Computed, a whole round takes about as long as before, or a little longer. A rate that counts from the
+first token of anybody looks lower with it, because that token comes sooner.
+
 ## Measured with 0.1.2
 
 The defaults that are new in 0.2.0 are not measured with several users. The tables show 0.1.2.

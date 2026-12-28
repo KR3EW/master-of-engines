@@ -148,6 +148,7 @@ impl moe_server::Engine for Engine {
                 config.read_pause.as_secs_f64() * 1e3,
                 config.read_pause_long.as_secs_f64() * 1e3
             ],
+            "first_token_first": config.first_token_first,
             "copy_rows": config
                 .copy
                 .max_rows

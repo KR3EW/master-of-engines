@@ -183,6 +183,11 @@ pub struct EngineConfig {
     /// The same while a prompt with more than [`LONG_PROMPT`] tokens is read, which would
     /// otherwise slow everybody down for seconds.
     pub read_pause_long: Duration,
+    /// While nobody writes: the first answer whose prompt is read gets its first token before the
+    /// next prompt is read, not up to [`EngineConfig::read_pause`] later. One pass each time
+    /// writing begins, and none while an answer goes on or a request with more
+    /// [`EngineConfig::priority`] waits to be read. The tokens are the same.
+    pub first_token_first: bool,
     /// How long no request must have come before a finished answer is read again as a prompt
     /// ([`EngineConfig::exact_reuse`]). A request that comes sooner reads the answer itself,
     /// together with what is new, in one piece instead of two.
@@ -284,6 +289,7 @@ impl Default for EngineConfig {
             join_wait: Duration::ZERO,
             read_pause: Duration::ZERO,
             read_pause_long: Duration::ZERO,
+            first_token_first: false,
             settle_after: Duration::ZERO,
             waiting_every: Duration::from_secs(10),
             prove_after: Duration::from_secs(3),

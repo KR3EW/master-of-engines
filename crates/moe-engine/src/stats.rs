@@ -210,6 +210,9 @@ pub struct EngineStats {
     pub background_stops: u64,
     /// Passes only for answers that go first ([`crate::EngineConfig::priority`]).
     pub priority_passes: u64,
+    /// Passes that came before a prompt that waited, for a first token
+    /// ([`crate::EngineConfig::first_token_first`]).
+    pub first_token_passes: u64,
     /// Times a long prompt stopped being read for another request
     /// ([`crate::EngineConfig::read_in_turns`]).
     pub read_pauses: u64,
@@ -326,6 +329,7 @@ impl EngineStats {
             "times_together": self.joint_reads,
             "background_stops": self.background_stops,
             "priority_passes": self.priority_passes,
+            "first_token_passes": self.first_token_passes,
             "read_pauses": self.read_pauses,
             "running": self.prefills_running,
         });

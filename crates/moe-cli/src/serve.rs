@@ -324,6 +324,12 @@ pub struct Args {
     /// tokens are the same. When nothing runs, a request waits 4 ms for others.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
     join_prompts: Option<u32>,
+    /// `on`: when nobody writes yet and several prompts wait, the first one that is read gets its
+    /// first token at once, before the next prompt is read. That one waits for one pass more.
+    /// While somebody writes, or a request with `--priority` waits, nothing changes. The tokens
+    /// are the same. `off` (default): up to `--read-pause-ms` of the next prompts are read before.
+    #[arg(long, default_value = "off", value_parser = ["on", "off"])]
+    first_token_first: String,
     /// What a request with `service_tier: "flex"` means: `off` (default): nothing, the field is
     /// ignored. `auto`: nobody waits for its answer, for example the summary a client prepares
     /// while its user goes on; it runs beside the others and gives way to them. The answers
@@ -423,6 +429,7 @@ impl Args {
             read_pause_ms: self.read_pause_ms,
             join_prompts: self.join_prompts,
             long_answer_after: self.long_answer_after,
+            first_token_first: self.first_token_first == "on",
         }
     }
 
@@ -459,6 +466,7 @@ pub(crate) struct Sharing {
     read_pause_ms: Option<u32>,
     join_prompts: Option<u32>,
     long_answer_after: Option<u32>,
+    first_token_first: bool,
 }
 
 impl Sharing {
@@ -581,6 +589,7 @@ pub(crate) fn share_passes(
     }
     config.read_pause = std::time::Duration::from_millis(args.read_pause_ms.unwrap_or(200).into());
     config.read_pause_long = config.read_pause / 2;
+    config.first_token_first = args.first_token_first;
     Ok(())
 }
 
@@ -783,8 +792,8 @@ pub fn run(args: &Args) -> Result<String, String> {
         config.max_concurrent = users;
     } else if args.shares_passes() {
         return Err(
-            "--pass-rule, --pass-users, --draft-users, --read-pause-ms and --join-prompts need \
-             --users or --device-profile"
+            "--pass-rule, --pass-users, --draft-users, --read-pause-ms, --join-prompts and \
+             --first-token-first need --users or --device-profile"
                 .into(),
         );
     }
@@ -1203,6 +1212,31 @@ mod tests {
         assert_eq!(joined(&["--join-prompts", "8"], 8), Ok(8));
         assert_eq!(joined(&["--join-prompts", "8"], 2), Ok(2));
         assert!(joined(&["--join-prompts", "9"], 8).is_err());
+    }
+
+    /// The first token before the next prompt is off unless asked for, and means nothing without
+    /// several users.
+    #[test]
+    fn the_first_token_goes_first_when_asked_for() {
+        let args = |more: &[&str]| {
+            let args = Line::try_parse_from([&["serve", "--model", "m"], more].concat());
+            args.map(|a| a.args).map_err(|e| e.to_string())
+        };
+        let first = |more: &[&str]| {
+            let mut config = moe_engine::EngineConfig::default();
+            share_passes(&mut config, &args(more)?.sharing(), 4)?;
+            Ok::<_, String>(config.first_token_first)
+        };
+        assert_eq!(first(&[]), Ok(false));
+        assert_eq!(first(&["--first-token-first", "off"]), Ok(false));
+        assert_eq!(first(&["--first-token-first", "on"]), Ok(true));
+        assert!(first(&["--first-token-first", "maybe"]).is_err());
+        assert!(!args(&[]).unwrap().shares_passes());
+        assert!(
+            args(&["--first-token-first", "on"])
+                .unwrap()
+                .shares_passes()
+        );
     }
 
     #[test]
