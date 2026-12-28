@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 988" width="1280" height="988" role="img" aria-label="Speed beside other engines. Writing, one user, tokens per second: Crucible 79.7, MoE 0.1.2 77.6, faf 76.9 not ranked, Loom 76.3, Gufo 68.6, libosmos 53.8. Editing a file, tokens per second: Loom 159.8, Gufo 141.9, faf 128.7, MoE 0.1.2 126.7, MoE 0.2.0 about 140, calculated, Crucible 107.0, libosmos 76.5. Reading a prompt of 8k tokens, tokens per second: Loom 2,388, Crucible 1,871, libosmos 1,763, Gufo 1,733, faf 1,630, MoE 0.1.2 1,454, MoE 0.2.0 about 1,710, calculated. 4 users, together, tokens per second: Loom 163.6, Crucible 152.8, faf 128.9 not ranked, MoE 0.1.2 119.0, Gufo 108.4, libosmos 105.9. 8 users, together, tokens per second: Crucible 178.2, faf 147.2 not ranked, Gufo 135.6, libosmos 125.3, MoE 0.1.2 122.1, Loom not measured. First word of a chat, milliseconds, lower is better: Loom 568, Gufo 729, Crucible 903, libosmos 908, MoE 0.1.2 991, faf 1,000." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif">
+<rect x="1" y="1" width="1278" height="986" rx="18" fill="#0f151d" stroke="#26303c" stroke-width="2"/>
+<text x="48.0" y="52.0" font-size="28" font-weight="650" fill="#f2f5f8">Speed beside other engines</text>
+<text x="48.0" y="82.0" font-size="17" font-weight="400" fill="#9aa7b6">Same machine, same prompts, December 23, 2026</text>
+<text x="1232.0" y="82.0" font-size="16" font-weight="400" fill="#9aa7b6" text-anchor="end">MoE 0.2.0, calculated</text>
+<rect x="1032.0" y="70" width="26" height="13" rx="3" fill="none" stroke="#ff8a3d" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="1232.0" y="52.0" font-size="16" font-weight="400" fill="#9aa7b6" text-anchor="end">MoE 0.1.2, measured</text>
+<rect x="1032.0" y="40" width="26" height="13" rx="3" fill="#ff8a3d"/>
+<line x1="48" y1="122" x2="608" y2="122" stroke="#26303c"/>
+<text x="48.0" y="154.0" font-size="20" font-weight="650" fill="#f2f5f8">Writing, one user</text>
+<text x="48.0" y="176.0" font-size="15" font-weight="400" fill="#9aa7b6">tokens per second</text>
+<text x="48.0" y="211.0" font-size="16" font-weight="400" fill="#f2f5f8">Crucible</text>
+<rect x="146" y="196" width="370.0" height="20" rx="4" fill="#435264"/>
+<text x="525.0" y="211.5" font-size="16" font-weight="750" fill="#f2f5f8">79.7</text>
+<text x="48.0" y="241.0" font-size="16" font-weight="650" fill="#ff9a57">MoE</text>
+<rect x="146" y="226" width="360.3" height="20" rx="4" fill="#ff8a3d"/>
+<text x="515.3" y="241.5" font-size="16" font-weight="400" fill="#f2f5f8">77.6</text>
+<text x="48.0" y="271.0" font-size="16" font-weight="400" fill="#9aa7b6">faf</text>
+<rect x="146" y="256" width="357.0" height="20" rx="4" fill="#435264"/>
+<text x="512.0" y="271.5" font-size="16" font-weight="400" fill="#9aa7b6">76.9 ‡</text>
+<text x="48.0" y="301.0" font-size="16" font-weight="400" fill="#9aa7b6">Loom</text>
+<rect x="146" y="286" width="354.2" height="20" rx="4" fill="#435264"/>
+<text x="509.2" y="301.5" font-size="16" font-weight="400" fill="#9aa7b6">76.3</text>
+<text x="48.0" y="331.0" font-size="16" font-weight="400" fill="#9aa7b6">Gufo</text>
+<rect x="146" y="316" width="318.5" height="20" rx="4" fill="#435264"/>
+<text x="473.5" y="331.5" font-size="16" font-weight="400" fill="#9aa7b6">68.6</text>
+<text x="48.0" y="361.0" font-size="16" font-weight="400" fill="#9aa7b6">libosmos</text>
+<rect x="146" y="346" width="249.8" height="20" rx="4" fill="#435264"/>
+<text x="404.8" y="361.5" font-size="16" font-weight="400" fill="#9aa7b6">53.8</text>
+<line x1="672" y1="122" x2="1232" y2="122" stroke="#26303c"/>
+<text x="672.0" y="154.0" font-size="20" font-weight="650" fill="#f2f5f8">Editing a file</text>
+<text x="672.0" y="176.0" font-size="15" font-weight="400" fill="#9aa7b6">tokens per second</text>
+<text x="672.0" y="211.0" font-size="16" font-weight="400" fill="#f2f5f8">Loom</text>
+<rect x="770" y="196" width="370.0" height="20" rx="4" fill="#435264"/>
+<text x="1149.0" y="211.5" font-size="16" font-weight="750" fill="#f2f5f8">159.8</text>
+<text x="672.0" y="241.0" font-size="16" font-weight="400" fill="#9aa7b6">Gufo</text>
+<rect x="770" y="226" width="328.6" height="20" rx="4" fill="#435264"/>
+<text x="1107.6" y="241.5" font-size="16" font-weight="400" fill="#9aa7b6">141.9</text>
+<text x="672.0" y="271.0" font-size="16" font-weight="400" fill="#9aa7b6">faf</text>
+<rect x="770" y="256" width="298.0" height="20" rx="4" fill="#435264"/>
+<text x="1077.0" y="271.5" font-size="16" font-weight="400" fill="#9aa7b6">128.7</text>
+<text x="672.0" y="301.0" font-size="16" font-weight="650" fill="#ff9a57">MoE</text>
+<rect x="770" y="286" width="293.4" height="20" rx="4" fill="#ff8a3d"/>
+<rect x="1065.4" y="287" width="28.8" height="18" rx="4" fill="none" stroke="#ff8a3d" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="1103.2" y="301.5" font-size="16" font-weight="400" fill="#f2f5f8">126.7  (0.2.0: ≈ 140)</text>
+<text x="672.0" y="331.0" font-size="16" font-weight="400" fill="#9aa7b6">Crucible</text>
+<rect x="770" y="316" width="247.7" height="20" rx="4" fill="#435264"/>
+<text x="1026.7" y="331.5" font-size="16" font-weight="400" fill="#9aa7b6">107.0</text>
+<text x="672.0" y="361.0" font-size="16" font-weight="400" fill="#9aa7b6">libosmos</text>
+<rect x="770" y="346" width="177.1" height="20" rx="4" fill="#435264"/>
+<text x="956.1" y="361.5" font-size="16" font-weight="400" fill="#9aa7b6">76.5</text>
+<line x1="48" y1="410" x2="608" y2="410" stroke="#26303c"/>
+<text x="48.0" y="442.0" font-size="20" font-weight="650" fill="#f2f5f8">Reading a prompt of 8k tokens</text>
+<text x="48.0" y="464.0" font-size="15" font-weight="400" fill="#9aa7b6">tokens per second</text>
+<text x="48.0" y="499.0" font-size="16" font-weight="400" fill="#f2f5f8">Loom</text>
+<rect x="146" y="484" width="370.0" height="20" rx="4" fill="#435264"/>
+<text x="525.0" y="499.5" font-size="16" font-weight="750" fill="#f2f5f8">2,388</text>
+<text x="48.0" y="529.0" font-size="16" font-weight="400" fill="#9aa7b6">Crucible</text>
+<rect x="146" y="514" width="289.9" height="20" rx="4" fill="#435264"/>
+<text x="444.9" y="529.5" font-size="16" font-weight="400" fill="#9aa7b6">1,871</text>
+<text x="48.0" y="559.0" font-size="16" font-weight="400" fill="#9aa7b6">libosmos</text>
+<rect x="146" y="544" width="273.2" height="20" rx="4" fill="#435264"/>
+<text x="428.2" y="559.5" font-size="16" font-weight="400" fill="#9aa7b6">1,763</text>
+<text x="48.0" y="589.0" font-size="16" font-weight="400" fill="#9aa7b6">Gufo</text>
+<rect x="146" y="574" width="268.5" height="20" rx="4" fill="#435264"/>
+<text x="423.5" y="589.5" font-size="16" font-weight="400" fill="#9aa7b6">1,733</text>
+<text x="48.0" y="619.0" font-size="16" font-weight="400" fill="#9aa7b6">faf</text>
+<rect x="146" y="604" width="252.6" height="20" rx="4" fill="#435264"/>
+<text x="407.6" y="619.5" font-size="16" font-weight="400" fill="#9aa7b6">1,630</text>
+<text x="48.0" y="649.0" font-size="16" font-weight="650" fill="#ff9a57">MoE</text>
+<rect x="146" y="634" width="225.3" height="20" rx="4" fill="#ff8a3d"/>
+<rect x="373.3" y="635" width="37.7" height="18" rx="4" fill="none" stroke="#ff8a3d" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="419.9" y="649.5" font-size="16" font-weight="400" fill="#f2f5f8">1,454  (0.2.0: ≈ 1,710)</text>
+<line x1="672" y1="410" x2="1232" y2="410" stroke="#26303c"/>
+<text x="672.0" y="442.0" font-size="20" font-weight="650" fill="#f2f5f8">4 users, together</text>
+<text x="672.0" y="464.0" font-size="15" font-weight="400" fill="#9aa7b6">tokens per second</text>
+<text x="672.0" y="499.0" font-size="16" font-weight="400" fill="#f2f5f8">Loom</text>
+<rect x="770" y="484" width="370.0" height="20" rx="4" fill="#435264"/>
+<text x="1149.0" y="499.5" font-size="16" font-weight="750" fill="#f2f5f8">163.6</text>
+<text x="672.0" y="529.0" font-size="16" font-weight="400" fill="#9aa7b6">Crucible</text>
+<rect x="770" y="514" width="345.6" height="20" rx="4" fill="#435264"/>
+<text x="1124.6" y="529.5" font-size="16" font-weight="400" fill="#9aa7b6">152.8</text>
+<text x="672.0" y="559.0" font-size="16" font-weight="400" fill="#9aa7b6">faf</text>
+<rect x="770" y="544" width="291.5" height="20" rx="4" fill="#435264"/>
+<text x="1070.5" y="559.5" font-size="16" font-weight="400" fill="#9aa7b6">128.9 ‡</text>
+<text x="672.0" y="589.0" font-size="16" font-weight="650" fill="#ff9a57">MoE</text>
+<rect x="770" y="574" width="269.1" height="20" rx="4" fill="#ff8a3d"/>
+<text x="1048.1" y="589.5" font-size="16" font-weight="400" fill="#f2f5f8">119.0</text>
+<text x="672.0" y="619.0" font-size="16" font-weight="400" fill="#9aa7b6">Gufo</text>
+<rect x="770" y="604" width="245.2" height="20" rx="4" fill="#435264"/>
+<text x="1024.2" y="619.5" font-size="16" font-weight="400" fill="#9aa7b6">108.4</text>
+<text x="672.0" y="649.0" font-size="16" font-weight="400" fill="#9aa7b6">libosmos</text>
+<rect x="770" y="634" width="239.5" height="20" rx="4" fill="#435264"/>
+<text x="1018.5" y="649.5" font-size="16" font-weight="400" fill="#9aa7b6">105.9</text>
+<line x1="48" y1="698" x2="608" y2="698" stroke="#26303c"/>
+<text x="48.0" y="730.0" font-size="20" font-weight="650" fill="#f2f5f8">8 users, together</text>
+<text x="48.0" y="752.0" font-size="15" font-weight="400" fill="#9aa7b6">tokens per second</text>
+<text x="48.0" y="787.0" font-size="16" font-weight="400" fill="#f2f5f8">Crucible</text>
+<rect x="146" y="772" width="370.0" height="20" rx="4" fill="#435264"/>
+<text x="525.0" y="787.5" font-size="16" font-weight="750" fill="#f2f5f8">178.2</text>
+<text x="48.0" y="817.0" font-size="16" font-weight="400" fill="#9aa7b6">faf</text>
+<rect x="146" y="802" width="305.6" height="20" rx="4" fill="#435264"/>
+<text x="460.6" y="817.5" font-size="16" font-weight="400" fill="#9aa7b6">147.2 ‡</text>
+<text x="48.0" y="847.0" font-size="16" font-weight="400" fill="#9aa7b6">Gufo</text>
+<rect x="146" y="832" width="281.5" height="20" rx="4" fill="#435264"/>
+<text x="436.5" y="847.5" font-size="16" font-weight="400" fill="#9aa7b6">135.6</text>
+<text x="48.0" y="877.0" font-size="16" font-weight="400" fill="#9aa7b6">libosmos</text>
+<rect x="146" y="862" width="260.2" height="20" rx="4" fill="#435264"/>
+<text x="415.2" y="877.5" font-size="16" font-weight="400" fill="#9aa7b6">125.3</text>
+<text x="48.0" y="907.0" font-size="16" font-weight="650" fill="#ff9a57">MoE</text>
+<rect x="146" y="892" width="253.5" height="20" rx="4" fill="#ff8a3d"/>
+<text x="408.5" y="907.5" font-size="16" font-weight="400" fill="#f2f5f8">122.1</text>
+<text x="48.0" y="937.0" font-size="16" font-weight="400" fill="#9aa7b6">Loom</text>
+<text x="146.0" y="937.0" font-size="15" font-weight="400" fill="#9aa7b6">not measured</text>
+<line x1="672" y1="698" x2="1232" y2="698" stroke="#26303c"/>
+<text x="672.0" y="730.0" font-size="20" font-weight="650" fill="#f2f5f8">First word of a chat</text>
+<text x="672.0" y="752.0" font-size="15" font-weight="400" fill="#9aa7b6">milliseconds, lower is better</text>
+<text x="672.0" y="787.0" font-size="16" font-weight="400" fill="#f2f5f8">Loom</text>
+<rect x="770" y="772" width="210.2" height="20" rx="4" fill="#435264"/>
+<text x="989.2" y="787.5" font-size="16" font-weight="750" fill="#f2f5f8">568</text>
+<text x="672.0" y="817.0" font-size="16" font-weight="400" fill="#9aa7b6">Gufo</text>
+<rect x="770" y="802" width="269.7" height="20" rx="4" fill="#435264"/>
+<text x="1048.7" y="817.5" font-size="16" font-weight="400" fill="#9aa7b6">729</text>
+<text x="672.0" y="847.0" font-size="16" font-weight="400" fill="#9aa7b6">Crucible</text>
+<rect x="770" y="832" width="334.1" height="20" rx="4" fill="#435264"/>
+<text x="1113.1" y="847.5" font-size="16" font-weight="400" fill="#9aa7b6">903</text>
+<text x="672.0" y="877.0" font-size="16" font-weight="400" fill="#9aa7b6">libosmos</text>
+<rect x="770" y="862" width="336.0" height="20" rx="4" fill="#435264"/>
+<text x="1115.0" y="877.5" font-size="16" font-weight="400" fill="#9aa7b6">908</text>
+<text x="672.0" y="907.0" font-size="16" font-weight="650" fill="#ff9a57">MoE</text>
+<rect x="770" y="892" width="366.7" height="20" rx="4" fill="#ff8a3d"/>
+<text x="1145.7" y="907.5" font-size="16" font-weight="400" fill="#f2f5f8">991</text>
+<text x="672.0" y="937.0" font-size="16" font-weight="400" fill="#9aa7b6">faf</text>
+<rect x="770" y="922" width="370.0" height="20" rx="4" fill="#435264"/>
+<text x="1149.0" y="937.5" font-size="16" font-weight="400" fill="#9aa7b6">1,000</text>
+</svg>
