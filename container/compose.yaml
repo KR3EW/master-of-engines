@@ -7,8 +7,9 @@
 #   docker compose -f container/compose.yaml up    # Ctrl-C stops it
 #
 # The first call builds the image. "prepare" is done once, needs no GPU and takes ten minutes to an
-# hour: it packs closer weights into the volume moe-cache (3.5 GB in all). Without it the server
-# does the same while it is idle and uses it from its next start on. Loading the model takes minutes.
+# hour (estimated): it packs closer weights into the volume moe-cache (3.5 GB in all). Without it the
+# server does the same while it is idle and uses it from its next start on. Loading the model takes
+# minutes.
 name: moe
 
 services:
@@ -21,7 +22,7 @@ services:
       - serve
       - --model=/model
       - --model-id=mistral5-nano
-      # All switches for speed on. They have never run on a device. To do without them, write
+      # Nearly all switches for speed on. They have never run on a device. To do without them, write
       # --device-profile=radeon-8060s and leave out the three options below it.
       - --device-profile=/usr/local/share/moe/radeon-8060s-all.json
       - --pass-rule=cost

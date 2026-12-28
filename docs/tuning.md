@@ -2,10 +2,10 @@
 
 `moe` has switches for the Radeon 8060S that should make it faster and are off in the program. `scripts/serve.sh` and the
 container turn nearly all of them on that go together, without having measured anything (`--switches-off`, `--tuned` and
-`--accuracy close` do not). Off even there, until they are measured, are `prefill.experts_beside` and the value `all` of
-`write.fast.expert_start`: calculated, they bring next to nothing and could cost a little. **None of the switches has ever run
-on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are only
-counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.
+`--accuracy close` do not). Off even there are the three that are new in 0.2.6: `prefill.experts_beside`,
+`write.fast.ahead` and the value `all` of `write.fast.expert_start`. Calculated, they bring little or nothing. **None of the switches
+has ever run on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are
+only counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.
 
 ```sh
 moe tune  --model "$MODEL" --kernel-cache "$CACHE"           # up to 45 minutes

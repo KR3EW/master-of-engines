@@ -30,14 +30,14 @@ One AMD Radeon 8060S with 128 GB. In brackets: the range we think possible.
 - **Before the weights are packed** a server answers with `--accuracy plain`; then the values of 0.2.5 hold, about 1 % higher.
   [`moe prepare`](install.md) packs them before the first start. `--accuracy near` is 5 to 6 % slower than `plain` for one user and 3 to
   4 % for eight, also calculated.
-- **One new switch is in the second column:** `write.fast.ahead` = `tables`. It saves 0.10 to 0.25 ms per step for one user, about as much
-  as `fast` costs, and nothing for several users or beyond 65,536 tokens.
-- **Two new switches are not in the table, because they stay off:** `prefill.experts_beside` could change the reading of prompts by
-  -0.6 to +2.8 %, and `write.fast.expert_start` = `all` a step of writing by about nothing (0.4 ms shorter to 0.5 ms longer).
-- **"Out of the box" is `moe serve` with the device profile, about the speed of 0.2.0.** The gains need switches that are off in the
-  program. `scripts/serve.sh` and the container turn them on, those of the last column too, without having measured anything.
-  `moe tune` measures them on your machine and keeps only what helps; those of the last column need `--allow-rounding`, the last two
-  rows `--long`.
+- **One new switch is in the second column:** `write.fast.ahead` = `tables`, off by default. It saves 0.10 to
+  0.25 ms per step for one user, about as much as `fast` costs, and nothing for several users or beyond 65,536 tokens.
+- **Three more are not in the table, because they stay off:** `write.fast.ahead` = `draft` would save another 0 to 0.09 ms per step of
+  writing, `prefill.experts_beside` could change the reading of prompts by -0.6 to +2.8 %, and `write.fast.expert_start` = `all`
+  a step of writing by about nothing (0.4 ms shorter to 0.5 ms longer).
+- **"Out of the box" is `moe serve` with the device profile, about the speed of 0.2.0.** The gains need switches that are off by
+  default. `moe tune` measures them on your machine and keeps only what helps; those of the last column need
+  `--allow-rounding`, the last two rows `--long`.
 - **Two and more users** are counted from the first word of the first user, when others may still be waiting for theirs. Counted like
   that, 0.1.2 reached 106.7 with two users (measured). In German two users get about 100.
 - **Four and eight users gain mostly because all of them begin to write sooner,** not because each one writes faster.

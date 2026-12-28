@@ -136,7 +136,7 @@ all limits and what to watch: [long conversations](server.md#long-conversations)
 
 To be fast, MoE stores most matrices with fewer bits than the original. You choose how many:
 
-| Option | Closeness to the original | Price |
+| Option | Distance from our exact mode | Price |
 |---|---|---|
 | none, or `--accuracy fast` | mean KL divergence 0.007 while writing | about 1 % slower than `plain`, a file of 2.8 GB |
 | `--accuracy near` | 0.004 | about 5 to 6 % slower than `plain`, 0.4 GB more memory, a file of 3.1 GB |
@@ -144,8 +144,10 @@ To be fast, MoE stores most matrices with fewer bits than the original. You choo
 | `--accuracy plain` | 0.015, the answers of 0.2.0 to 0.2.5 | no file |
 | `--prompt-weights original` | also reads prompts closer to the original | none at run time; not with `--grow-context` |
 
-Smaller is closer, 0 is the same. Closeness was computed on a processor and the price from the sizes; neither is measured on a
-device yet. The file is made once: by `moe prepare --model "$MODEL"` before a start (with `--accuracy near` or `close` for those), or by the
+Smaller is closer, 0 is the same. The exact mode (`--tier exact`) computes with the original weights on the vendor's FP8 grid and is
+itself a little away from the published values. Against a reference made from those, on other texts, `fast` has
+[0.0086 instead of 0.0067](accuracy.md#computed-the-texts-and-the-reference-of-strixjrebnl), and several other engines are closer. The
+distance was computed on a processor and the price from the sizes; neither is measured on a device yet. The file is made once: by `moe prepare --model "$MODEL"` before a start (with `--accuracy near` or `close` for those), or by the
 server while nobody asks for anything. Until it is there, a start uses `plain` and says so; it is used **from the next start on**, and
 a running server never changes its weights. With `--disk-keep restarts`, conversations saved with other weights are read again
 from their text, once.

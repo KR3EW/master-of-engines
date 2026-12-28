@@ -257,7 +257,9 @@ What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`,
 | `close` | `packed` | 0.0024 (0.0018 to 0.0031) | 0.0023 (0.0019 to 0.0028) | 0.0022 | 98.3 % | 4.43 GB |
 | `close` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0021 (0.0016 to 0.0025) | 0.0018 | 98.4 % | 4.43 GB |
 
-**How to read it.** Smaller is closer to the original model, 0 is the same. The column "Writing" is for text the model
+**How to read it.** Smaller is closer to our tier `exact`, the original weights on the vendor's FP8 grid; 0 is the same. That tier is
+itself 0.0035 away from a [reference made from the published BF16 values](#computed-the-texts-and-the-reference-of-strixjrebnl), against which
+`fast` has 0.0086 on other texts. The column "Writing" is for text the model
 writes itself: there the choice of `--accuracy` matters most, and `--prompt-weights original` adds 10 to 15 %.
 
 **Where the numbers come from.** Everything about closeness is computed on the processor. The bytes are counted from the

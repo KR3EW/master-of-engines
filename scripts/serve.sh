@@ -6,7 +6,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Starts moe serve with the device profile radeon-8060s and all its switches for speed on, on
+Starts moe serve with the device profile radeon-8060s and nearly all its switches for speed on, on
 127.0.0.1 only.
 
 usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options of moe serve]
@@ -18,7 +18,7 @@ usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options
               server does not start, gets slower or writes nonsense, try this first
   --prepare   make the files the server otherwise makes while it is idle, and end: closer weights
               (3 GB) and a file for faster writing (0.5 GB). Takes ten minutes to an hour with all
-              cores, once; do it before the first start. Needs moe 0.2.6
+              cores (estimated, not measured), once; do it before the first start. Needs moe 0.2.6
   --print     only show the command
   --unit      write a systemd user service for the command to the output, start nothing
   --help      this text; those of the server: moe serve --help
@@ -222,7 +222,7 @@ EOF
 start)
   echo "Starting on 127.0.0.1. Loading takes minutes; Ctrl-C stops the server." >&2
   if [ "$SWITCHES" = 1 ]; then
-    echo "All switches for speed are on. They have never run on a device; --switches-off starts without them." >&2
+    echo "Nearly all switches for speed are on. They have never run on a device; --switches-off starts without them." >&2
   fi
   export MOE_HOST=127.0.0.1
   exec "${command[@]}"

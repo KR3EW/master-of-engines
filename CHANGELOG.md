@@ -5,8 +5,9 @@
 **Read this before you update from 0.2.5:**
 
 - **Answers change: `--accuracy fast` is now the default of the device profile.** Computed on a processor, the mean KL divergence
-  from the original model while writing falls from 0.015 to 0.0067. By the bytes alone it is about 1 % slower for one user. Neither
-  is measured on a device. `--accuracy plain` gives the weights of 0.2.0 to 0.2.5.
+  from our own exact mode while writing falls from 0.015 to 0.0067. That mode is itself a little away from the published weights:
+  against a reference made from those, on other texts, `fast` has [0.0086 and `plain` 0.0144](docs/accuracy.md#computed-the-texts-and-the-reference-of-strixjrebnl).
+  By the bytes alone `fast` is about 1 % slower for one user. None of this is measured on a device. `--accuracy plain` gives the weights of 0.2.0 to 0.2.5.
 - **Run `moe prepare --model DIR` once before the first start** (`scripts/serve.sh --prepare`). It packs those weights on your machine,
   2.8 GB in `~/.cache/moe`, and makes the file of `--head-screen` if it is missing. Without it the first start uses `plain`, makes
   both while it is idle, and the next start uses them. If you used `--accuracy fast` before, the file is there already.

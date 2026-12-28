@@ -554,7 +554,7 @@ without it;** `--accuracy plain` gives the weights and answers of 0.2.0 to 0.2.5
 | `close` | `close-v0`: what the vendor ships in FP8 stays on that grid, most of the rest gets 5 to 8 bits, rounded for its inputs | 800 MB more | not measured; by the bytes alone 12 % slower for one user |
 | `plain` | `fast-v0`, rounded without looking at inputs | as in 0.2.0 | as in 0.2.0, with its answers |
 
-What they give is in [accuracy.md](accuracy.md#computed-fast-near-and-close).
+What they give, against our exact mode and against the published weights, is in [accuracy.md](accuracy.md#computed-fast-near-and-close).
 
 - **`moe prepare --model DIR`** makes the file, and that of `--head-screen`, before a start: without a
   device, with all cores, and with an error if something is missing in the end. What is there and right
