@@ -232,7 +232,7 @@ pub(crate) struct CopyState {
     edits: Edits,
     /// Inside the new text of an edit: which one, and how many of its tokens are written.
     inside: Option<(usize, usize)>,
-    /// First source token copied so far.
+    /// First source token copied so far, in the text (or the prompt) the copy is in now.
     from: usize,
     /// First output token (as an index of the source) behind the break of `broke`.
     changed: usize,
@@ -305,9 +305,10 @@ impl CopyState {
                 self.passes += if chained { IN_CHAIN } else { ELSEWHERE };
             }
             // The run breaks. Where that is a line number in the prompt, the same file without
-            // them goes on, and the other way round.
+            // them goes on, and the other way round. An edit that was refused breaks nothing.
             if let Some(at) = self.at.filter(|_| self.inside.is_none())
                 && next.is_some_and(|step| step.token != t)
+                && source.get(at + 1) != Some(&t)
                 && let Some(m) = self.other_side(at, t)
             {
                 if self.confirmed >= cfg.start || self.resumed {
@@ -315,6 +316,7 @@ impl CopyState {
                     self.broken = self.broken * KEEP + 1.0;
                 }
                 (self.at, self.confirmed) = (Some(m.end + 1), m.len + 1);
+                self.from = self.copied_from(m.end);
                 (self.carried, self.place) = (0, m.end + 1);
                 (self.broke, self.resumed) = (None, false);
                 self.since += 1;
@@ -324,7 +326,7 @@ impl CopyState {
             match (self.at, next) {
                 (Some(at), Some(step)) if step.token == t => {
                     if cfg.edits {
-                        self.from = self.from.min(at);
+                        self.from = self.copied_from(at);
                         self.edits.followed(source, at, &step);
                     }
                     self.at = Some(step.at);
@@ -422,6 +424,17 @@ impl CopyState {
         found.into_iter().rev().max_by_key(|m| m.len)
     }
 
+    /// First source token copied, once the copy is at `at`: what lies between two texts, or
+    /// between a text and the prompt, was not copied by going from one to the other.
+    fn copied_from(&self, at: usize) -> usize {
+        let text = |at: usize| self.texts.partition_point(|&end| end < at);
+        if text(self.from) == text(at) {
+            self.from.min(at)
+        } else {
+            at
+        }
+    }
+
     /// Learns the change between the last break and the `n` newest tokens, which repeat the
     /// source up to `end`.
     fn learn(&mut self, end: usize, n: usize) {
@@ -431,8 +444,9 @@ impl CopyState {
             && broke <= cut
             && self.changed <= put
         {
+            let from = self.copied_from(broke.saturating_sub(1));
             let edits = &mut self.edits;
-            edits.learn(source, broke..cut, self.changed..put, self.from);
+            edits.learn(source, broke..cut, self.changed..put, from);
         }
     }
 
@@ -509,10 +523,25 @@ impl CopyState {
         // text. How long it will be is taken from what is left of the source.
         let text = self.texts.iter().find(|&&end| self.at < Some(end));
         let end = *text.unwrap_or(&self.prompt);
-        let left = end.saturating_sub(self.place + ahead) as f64 / 8.0;
+        let left = end.saturating_sub(self.place + ahead);
+        // A chain ends with its text: no block where that is too close. Counted like the rest by
+        // the tokens of the run, which are the same wherever the passes end.
+        if text.is_some() && left < BLOCKS[0] {
+            return 0;
+        }
         let passes = self.passes + ahead as f64 * IN_CHAIN;
-        let purse = self.won + LOSS + LOSS_SHARE * (passes + left);
+        let purse = self.won + LOSS + LOSS_SHARE * (passes + left as f64 / 8.0);
         cfg.block_rows(confirmed, hold, purse, most)
+    }
+
+    /// Rows of a chain of at most `rows` that ends at the first token that allows a block,
+    /// however many rows the times of the passes have made it.
+    fn short_of_block(&self, cfg: &CopyConfig, budget: usize, rows: usize) -> usize {
+        let block = |ahead: usize| match (budget + 1).checked_sub(ahead) {
+            Some(most) => self.block_after(cfg, ahead, most),
+            None => 0,
+        };
+        (1..rows).find(|&k| block(k) > 0).unwrap_or(rows)
     }
 
     /// Prepares the chain of the next pass, at most `budget` tokens. `price`: what a pass of
@@ -531,14 +560,9 @@ impl CopyState {
         } else {
             rows
         };
-        // A block begins at the first token that allows one: a chain in front of it ends there,
-        // however many rows the times of the passes have made it.
-        let block = |ahead: usize| match (budget + 1).checked_sub(ahead) {
-            Some(most) => self.block_after(cfg, ahead, most),
-            None => 0,
-        };
-        let short = (1..rows).find(|&k| block(k) > 0).unwrap_or(rows);
-        let block = block(0);
+        // A block begins at the first token that allows one.
+        let mut short = self.short_of_block(cfg, budget, rows);
+        let block = self.block_after(cfg, 0, budget + 1);
         let len = block.max(short).saturating_sub(1).min(budget);
         // Only a chain that comes to an edit differs from the continuation of the source.
         let (mut place, mut edited) = ((at, self.inside), self.inside.is_some());
@@ -563,6 +587,12 @@ impl CopyState {
         self.chain.truncate(end.unwrap_or(usize::MAX));
         // The source ended early: too short for a block, too long for a pass.
         if block > 0 && self.chain.len() + 1 < BLOCKS[0] {
+            if end.is_some() {
+                // Edits have made the rest of the text shorter than the tokens of the run say.
+                // The next place for a block is counted from here, whatever the passes cost.
+                self.carried = 0;
+                short = self.short_of_block(cfg, budget, rows);
+            }
             self.chain.truncate(short.saturating_sub(1));
         } else if block > 0 {
             self.block = self.chain.len() + 1;
@@ -926,6 +956,184 @@ mod tests {
                 s.observe(&cfg, &next[8..9]);
                 s.plan(&cfg, 999, 1.2);
                 assert!(next[9..].starts_with(&s.chain) && !s.chain.is_empty());
+            }
+        }
+    }
+
+    /// The times move no block with texts beside the prompt either: the output goes from one to
+    /// another in the middle and at their ends, and renames words to shorter and longer ones.
+    #[test]
+    fn times_that_change_move_no_block_in_texts() {
+        let mut seed = 11u64;
+        let mut random = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut moved, mut all, mut in_texts) = (0, 0, 0);
+        for run in 0..300 {
+            // Words of up to nine tokens stand between tokens of their own; new ones can be longer.
+            let old: Vec<usize> = (0..3).map(|_| random(10)).collect();
+            let new: Vec<usize> = (0..3).map(|_| random([10, 45][run % 2])).collect();
+            let every = [12, 30, 70][run % 3];
+            let (mut views, mut outputs) = (Vec::new(), Vec::new());
+            for v in 0..4 {
+                let (mut view, mut output) = (Vec::new(), Vec::new());
+                for i in 0..300 + random(500) {
+                    if random(every) == 0 {
+                        let w = random(3);
+                        let word = |first: usize, n: usize| {
+                            (0..n).map(move |k| (first * (w + 1) + k) as Token)
+                        };
+                        view.extend(word(10, old[w]));
+                        // Now and then the old word stays.
+                        if random(6) == 0 {
+                            output.extend(word(10, old[w]));
+                        } else {
+                            output.extend(word(50, new[w]));
+                        }
+                    }
+                    // Every second view repeats the one in front of it.
+                    let own = (1000 * (1 + v / 2) + i) as Token;
+                    view.push(own);
+                    output.push(own);
+                }
+                views.push(view);
+                outputs.push(output);
+            }
+            let prompt = views.pop().unwrap();
+            let mut output = Vec::new();
+            for _ in 0..6 {
+                let from = &outputs[random(4)];
+                let start = random(from.len() / 2);
+                let end = [from.len(), start + random(from.len() - start)][random(2)];
+                output.extend(&from[start..end]);
+            }
+            let cfg = CopyConfig {
+                blocks: 128,
+                edits: run % 4 > 0,
+                ..CopyConfig::up_to(8)
+            };
+            let mut blocks = |prices: [f64; 2]| {
+                let mut s = CopyState::new(&cfg, &views, &prompt);
+                let (mut at, mut seen, mut texts) = (0, Vec::new(), 0);
+                while at < output.len() {
+                    s.plan(&cfg, output.len() - at - 1, prices[random(2)]);
+                    assert!(!s.chain.contains(&GAP));
+                    if s.block > 0 {
+                        assert!(s.block >= BLOCKS[0] && s.block == s.chain.len() + 1);
+                        seen.push((at, s.block));
+                        texts += usize::from(s.from_text);
+                    }
+                    let pairs = s.chain.iter().zip(&output[at..]);
+                    let right = pairs.take_while(|(a, b)| a == b).count();
+                    let drafts = if s.chain.is_empty() && !s.single {
+                        random(3)
+                    } else {
+                        0
+                    };
+                    let n = (right + 1 + drafts).min(output.len() - at);
+                    s.observe(&cfg, &output[at..at + n]);
+                    at += n;
+                }
+                (seen, texts)
+            };
+            let (first, texts) = blocks([1.2, 1.2]);
+            all += first.len();
+            in_texts += texts;
+            for prices in [[5.0, 5.0], [1.2, 5.0]] {
+                moved += usize::from(blocks(prices).0 != first);
+            }
+        }
+        assert!(in_texts > 500 && all > 2 * in_texts, "{in_texts} of {all}");
+        assert_eq!(moved, 0, "of 600 runs, {all} blocks");
+    }
+
+    /// A run that begins close to the end of a text has the same chains with blocks as without:
+    /// none is cut short for a block that has no room.
+    #[test]
+    fn no_chain_waits_for_a_block_that_has_no_room() {
+        let text: Vec<Token> = (1000..2000).collect();
+        for left in 12..BLOCKS[0] {
+            for (wrong, rows) in (0..left).flat_map(|w| [(w, 8), (w, 6)]) {
+                let mut output = text[text.len() - left..].to_vec();
+                output[wrong] = 7;
+                let chains = [0, 128].map(|blocks| {
+                    let cfg = CopyConfig {
+                        blocks,
+                        ..CopyConfig::up_to(rows)
+                    };
+                    let mut s = CopyState::new(&cfg, std::slice::from_ref(&text), &[1, 2, 3]);
+                    // Blocks have won before, and copies have held.
+                    (s.won, s.held) = (50.0, 90.0);
+                    let (mut at, mut seen) = (0, Vec::new());
+                    while at < output.len() {
+                        s.plan(&cfg, 999, 1.2);
+                        let pairs = s.chain.iter().zip(&output[at..]);
+                        let right = pairs.take_while(|(a, b)| a == b).count();
+                        seen.push((at, s.chain.clone(), s.single));
+                        let n = (right + 1).min(output.len() - at);
+                        s.observe(&cfg, &output[at..at + n]);
+                        at += n;
+                    }
+                    seen
+                });
+                assert_eq!(chains[0], chains[1], "{left} left, wrong at {wrong}");
+            }
+        }
+    }
+
+    /// Too little of a text is left for a block: the short chains go on to its end, also where
+    /// changes have made the output shorter or longer than the source.
+    #[test]
+    fn short_chains_go_on_to_the_end_of_a_text() {
+        // Every 40 tokens `cut` of them become `put`.
+        for (cut, put) in [(0, 0), (1, 1), (9, 1), (1, 9)] {
+            // Long enough that blocks have won before the end.
+            for len in 900..1100 {
+                let (mut text, mut output) = (Vec::new(), Vec::new());
+                for i in 0..len {
+                    if cut > 0 && i % 40 == 20 {
+                        text.extend((0..cut).map(|k| 10 + k));
+                        output.extend((0..put).map(|k| 30 + k));
+                    }
+                    text.push(1000 + i);
+                    output.push(1000 + i);
+                }
+                let (mut passes, mut seen) = (Vec::new(), 0);
+                for blocks in [0, 128] {
+                    let cfg = CopyConfig {
+                        blocks,
+                        edits: true,
+                        ..CopyConfig::up_to(8)
+                    };
+                    let mut s = CopyState::new(&cfg, std::slice::from_ref(&text), &[1, 2, 3]);
+                    let (mut at, mut last) = (0, 0);
+                    while at < output.len() {
+                        s.plan(&cfg, 999, 1.2);
+                        seen += usize::from(s.block > 0);
+                        // Where the tokens of the run count the source, no chain is left out.
+                        let near = (2..BLOCKS[0]).contains(&(output.len() - at));
+                        assert!(
+                            cut != put || !near || !s.chain.is_empty(),
+                            "no chain at {at} of {len} tokens, {cut} to {put}"
+                        );
+                        let pairs = s.chain.iter().zip(&output[at..]);
+                        let right = pairs.take_while(|(a, b)| a == b).count();
+                        let n = (right + 1).min(output.len() - at);
+                        s.observe(&cfg, &output[at..at + n]);
+                        at += n;
+                        last += usize::from(at + 31 > output.len());
+                    }
+                    passes.push(last);
+                }
+                assert!(seen > 0, "no block in {len} tokens, {cut} to {put}");
+                // One pass more may be needed, to where a block could have begun.
+                assert!(
+                    passes[1] <= passes[0] + 1,
+                    "{passes:?} passes for the end of {len} tokens, {cut} to {put}"
+                );
             }
         }
     }

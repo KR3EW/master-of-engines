@@ -21,8 +21,16 @@ const MAX_FILES: usize = 64;
 /// Fewer numbered lines than this are no file.
 const MIN_LINES: usize = 4;
 
+#[cfg(test)]
+thread_local! {
+    /// Requests looked through on this thread.
+    pub(crate) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The numbered files of a request without their numbers, the newest last.
 pub(crate) fn files(chat: &ChatRequest) -> Vec<String> {
+    #[cfg(test)]
+    SEARCHES.set(SEARCHES.get() + 1);
     let (mut search, mut room) = (MAX_SEARCHED, MAX_TAKEN);
     let mut taken: Vec<String> = Vec::new();
     let parts = chat
@@ -194,6 +202,11 @@ mod tests {
             "{\"a\": [1, 2",
         ] {
             assert!(files(&user(text)).is_empty(), "{text:?}");
+        }
+        // JSON is read only where the text is nothing else (docs/device-profile.md).
+        let json = serde_json::json!({"content": number(CODE, 1, "| ")}).to_string();
+        for text in [format!("Result: {json}"), format!("{json}\nWhat is wrong?")] {
+            assert!(files(&user(&text)).is_empty(), "{text:?}");
         }
     }
 

@@ -535,6 +535,9 @@ Computed, not measured, 480 tokens beside agents with 500,000 tokens each:
   "Long prompts beside others".
 - **With the other settings:** `flex` gives way to everybody. An answer past `--long-answer-after` keeps its row in every pass.
   All others follow the rule above. `prefill.priority_passes` in `/v1/moe/stats` counts the passes.
+- **With `--first-token-first on`** (needs MoE 0.3.0) a waiting marked request prevents an unmarked answer from
+  getting the extra first pass, even with `auto`. The time limit on reading still applies. A short chat that `auto`
+  prefers only for its length can wait for that pass, or for several passes if a group starts writing together.
 
 ## Messages
 
@@ -874,8 +877,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
 - `prefill`: `chunk` (rows per chunk), `steps`, `submissions`, `longest_step_s`, `tokens_per_s`
   (prompt tokens per second of reading), `interleaved_write_passes` (writing passes that ran while
   a prompt was read), `aborted`, `running`, `read_together` (prompts that shared a chunk with
-  others, `--join-prompts`) and `times_together`, `first_token_passes` (first tokens that came before a prompt
-  that waited, `--first-token-first`);
+  others, `--join-prompts`) and `times_together`, `first_token_passes` (passes with a first token that came
+  before a prompt that waited, `--first-token-first`; one that begins several answers counts once);
 - `first_token`: time from a request's arrival to its first token (`requests`, `mean_s`, `max_s`,
   `last_s`);
 - times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).

@@ -30,6 +30,8 @@ of an answer can differ from those without.
   - With --accuracy close only --pass-rule cost and --join-prompts are on. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
+  - With --copy-numbered, --copy-blocks stays off, and naming both is refused. moe has
+    --copy-numbered from 0.3.0 on; 0.2.5 and 0.2.6 do not start with it.
   - An option you name yourself wins.
 
 The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
@@ -166,6 +168,9 @@ fi
 if has --grow-context && has --copy-blocks && has --users && ! is --users=1 && ! is --copy-rows=0; then
   wrong_call "--copy-blocks does not go with --grow-context for several users"
 fi
+if has --copy-numbered && has --copy-blocks; then
+  wrong_call "--copy-numbered does not go with --copy-blocks"
+fi
 # A version does not start with a switch it does not know, so each has a file of its own. The one of
 # 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
 version="$("$moe" --version 2>/dev/null || true)"
@@ -181,6 +186,13 @@ case "$version" in
   SWITCHES=0
   ;;
 esac
+# Only a word about it: the option stays in the call, and the program refuses it itself.
+case "$version" in
+"moe 0.1."* | "moe 0.2."*)
+  ! has --copy-numbered ||
+    echo "note     --copy-numbered is there from moe 0.3.0 on, and $version does not start with it" >&2
+  ;;
+esac
 if [ "$SWITCHES" = 1 ]; then
   # --accuracy close is refused with other kernels than those of the built-in profile.
   if [ "$CLOSE" = 0 ]; then
@@ -191,7 +203,8 @@ if [ "$SWITCHES" = 1 ]; then
   has --join-prompts || more+=(--join-prompts 8)
   # The two above change no token. This one does, so it is not added where it was not on before:
   # with --grow-context (with several users moe refuses it there) and --accuracy close.
-  [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows || more+=(--copy-blocks)
+  # Nor beside --copy-numbered, which it does not go with.
+  [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows || has --copy-numbered || more+=(--copy-blocks)
 fi
 
 # Without a name of its own the model would be called like its directory.
@@ -271,8 +284,37 @@ EOF
 start)
   echo "Starting on 127.0.0.1. Loading takes minutes; Ctrl-C stops the server." >&2
   if [ "$SWITCHES$CLOSE" = 11 ]; then
-    echo "With --accuracy close only --pass-rule cost and --join-prompts are on, for several users. They have never" \
-      "run on a device; --switches-off starts without them." >&2
+    # What is named in the call can turn off one of the two or both, and turn on --copy-blocks.
+    cost=1
+    join=1
+    blocks=0
+    only=" only"
+    if has --pass-users || has --draft-users || { has --pass-rule && ! is --pass-rule=cost; }; then cost=0; fi
+    if is --join-prompts=1; then join=0; fi
+    if has --copy-blocks && ! is --copy-rows=0; then
+      blocks=1
+      only=","
+    fi
+    case "$cost$join$blocks" in
+    11*)
+      echo "With --accuracy close$only --pass-rule cost and --join-prompts are on, for several users. They have never" \
+        "run on a device; --switches-off starts without them." >&2
+      ;;
+    001)
+      echo "With --accuracy close and these options only --copy-blocks is on, because you named it. It can round differently," \
+        "so single words of an answer can differ." >&2
+      ;;
+    000) echo "With --accuracy close and these options no switch of this script is on." >&2 ;;
+    *)
+      if [ "$cost" = 1 ]; then on="--pass-rule cost"; else on="--join-prompts"; fi
+      echo "With --accuracy close and these options$only $on is on, for several users. It has never run on a device;" \
+        "--switches-off starts without what this script adds." >&2
+      ;;
+    esac
+    if [ "$blocks" = 1 ] && [ "$cost$join" != 00 ]; then
+      echo "--copy-blocks is on as well, because you named it. It can round differently, so single words of an answer" \
+        "can differ." >&2
+    fi
   elif [ "$SWITCHES" = 1 ]; then
     echo "Nearly all switches for speed are on. They have never run on a device; --switches-off starts without them." >&2
   fi

@@ -1320,8 +1320,6 @@ struct Worker<B: Backend> {
     max_draft_rows: usize,
     /// Passes still due before reading goes on, so that every writing conversation gets a row.
     owed_passes: usize,
-    /// The next pass comes before a prompt that waits ([`Worker::first_token_due`]).
-    first_pass: bool,
     /// When those who wait were last told so.
     told: Instant,
 }
@@ -1933,7 +1931,6 @@ impl<B: Backend> Worker<B> {
             shortlist_max_miss,
             max_draft_rows: max_rows,
             owed_passes: 0,
-            first_pass: false,
             told: Instant::now(),
             cost_profile_name: device_cost.map(|c| c.name).unwrap_or_default(),
             config,
@@ -2436,23 +2433,34 @@ impl<B: Backend> Worker<B> {
     }
 
     /// A writing pass; while others take long, now and then one for the background alone, so
-    /// that its client sees that the answer goes on.
-    fn write(&mut self) {
+    /// that its client sees that the answer goes on. With `first` ([`Worker::first_token_due`])
+    /// the others have their pass before that one, which is not put off either: with many short
+    /// answers there is a first token in every round. The prompt that waits is behind both, so
+    /// neither takes a long chain.
+    fn write(&mut self, first: bool) {
+        if first {
+            self.write_one(true, true);
+        }
+        let shared = |worker: &mut Self| {
+            if !first {
+                worker.write_one(false, false);
+            }
+        };
         let due = self
             .background_job()
             .map(|i| &self.jobs[i])
             .filter(|j| j.writing_since.is_some() && !j.halted)
             .map(|j| j.conv);
         let Some(conv) = due else {
-            return self.write_one();
+            return shared(self);
         };
         let paused = self.driver.is_paused(conv);
         if paused && self.background_pass.elapsed() < self.config.background_pass_after {
-            return self.write_one();
+            return shared(self);
         }
         self.background_pass = Instant::now();
         if !paused {
-            return self.write_one();
+            return shared(self);
         }
         let others: Vec<u64> = self
             .jobs
@@ -2464,7 +2472,7 @@ impl<B: Backend> Worker<B> {
             self.driver.set_paused(other, true);
         }
         self.driver.set_paused(conv, false);
-        self.write_one();
+        self.write_one(false, first);
         self.driver.set_paused(conv, true);
         for other in others {
             self.driver.set_paused(other, false);
@@ -4541,12 +4549,14 @@ impl<B: Backend> Worker<B> {
 
     /// Reads prompts until the writing conversations have waited long enough
     /// ([`EngineConfig::read_pause`]). Afterwards all of them get a row before the next read.
-    fn read(&mut self) {
+    /// `true`: it stopped for a first token ([`Worker::first_token_due`]).
+    fn read(&mut self) -> bool {
         if self.owed_passes > 0 && self.driver.active() > 0 {
             self.owed_passes -= 1;
-            return;
+            return false;
         }
         self.owed_passes = 0;
+        let mut first = false;
         let begun = Instant::now();
         // The oldest unread prompt is the one that is read ([`EngineConfig::serial_prompts`]).
         while let Some(next) = self.jobs.iter().find(|j| j.writing_since.is_none()) {
@@ -4563,16 +4573,17 @@ impl<B: Backend> Worker<B> {
                 true => pause,
                 false => pause.min(self.config.read_pause_long),
             };
-            // Without a writing conversation nobody waits: back to the queue.
-            if self.driver.active() == 0 || begun.elapsed() + step.elapsed() > pause {
+            let over = begun.elapsed() + step.elapsed() > pause;
+            // Without a writing conversation nobody waits: back to the queue. Where answers begin
+            // it is looked at first whether they go before the background and the next prompt.
+            if self.driver.active() == 0 || (over && !self.answers_begin()) {
                 break;
             }
             self.drop_cancelled();
             // With exact reuse the next prompt is let in only now that this one is read.
             self.admit();
-            if self.first_token_due() {
-                self.first_pass = true;
-                self.core.borrow_mut().counters.first_token_passes += 1;
+            first = self.first_token_due();
+            if first || over {
                 break;
             }
         }
@@ -4580,21 +4591,17 @@ impl<B: Backend> Worker<B> {
             let limit = self.shares().0.max(1);
             self.owed_passes = self.driver.active().div_ceil(limit).saturating_sub(1);
         }
+        first
     }
 
     /// Whether the prompts that wait are read after the next pass, not before it: answers can
     /// begin, none goes on, and nobody more urgent waits ([`EngineConfig::first_token_first`]).
     /// Only asked after a step of reading, so that every round reads something.
     fn first_token_due(&self) -> bool {
-        if !self.config.first_token_first {
-            return false;
-        }
         let ours = || self.jobs.iter().filter(|j| !j.background);
         let ready = || ours().filter(|j| j.writing_since.is_some());
-        // One that was set back for memory has sent some of its tokens before.
-        let begins = |j: &Job| j.sent == 0 && j.sink.written() == 0;
         let mut unread = ours().filter(|j| j.writing_since.is_none()).peekable();
-        if unread.peek().is_none() || ready().next().is_none() || !ready().all(begins) {
+        if !self.answers_begin() || unread.peek().is_none() {
             return false;
         }
         // Without a free place one that has left stays in the queue.
@@ -4602,6 +4609,15 @@ impl<B: Backend> Worker<B> {
         let urgent_waits =
             unread.any(|j| self.is_urgent(&j.request)) || queued.any(|w| self.is_urgent(&w.0));
         !urgent_waits || ready().any(|j| self.is_urgent(&j.request))
+    }
+
+    /// Whether answers can begin and none goes on ([`EngineConfig::first_token_first`]).
+    fn answers_begin(&self) -> bool {
+        let ready = |j: &&Job| !j.background && j.writing_since.is_some();
+        let mut ready = self.jobs.iter().filter(ready).peekable();
+        // One that was set back for memory has sent some of its tokens before.
+        let begins = |j: &Job| j.sent == 0 && j.sink.written() == 0;
+        self.config.first_token_first && ready.peek().is_some() && ready.all(begins)
     }
 
     /// Conversations per pass, the most writing ones with drafts, and drafts per pass.
@@ -4730,8 +4746,10 @@ impl<B: Backend> Worker<B> {
             .map(|j| j.conv)
     }
 
-    /// One writing pass over the conversations the driver holds.
-    fn write_one(&mut self) {
+    /// One writing pass over the conversations the driver holds; `first`: for a first token before
+    /// a prompt that waits ([`Worker::first_token_due`]); `short`: no long chain, which would hold
+    /// that prompt up.
+    fn write_one(&mut self, mut first: bool, short: bool) {
         self.keep_promises();
         if self.driver.active() == 0 {
             return;
@@ -4778,9 +4796,7 @@ impl<B: Backend> Worker<B> {
         }
         let reading = self.jobs.iter().any(|j| j.prefill.is_some());
         let long = self.long_answer();
-        // A long chain would hold up the prompt that waits.
-        let early = std::mem::take(&mut self.first_pass);
-        let alone = self.driver.active() == 1 && !reading && !early;
+        let alone = self.driver.active() == 1 && !reading && !short;
         let aside = self.set_aside(long);
         let (mut conversations, drafting, drafts) = self.shares();
         if long.is_some() {
@@ -4860,6 +4876,8 @@ impl<B: Backend> Worker<B> {
                 counters.first_token_sum_s += seconds;
                 counters.first_token_max_s = counters.first_token_max_s.max(seconds);
                 counters.first_token_last_s = seconds;
+                // The pass counts once, however many begin in it.
+                counters.first_token_passes += u64::from(std::mem::take(&mut first));
             }
             job.sink.send(Event::Token { id: token, logprob });
         }
@@ -5405,8 +5423,8 @@ pub(crate) fn run<B: Backend>(
         }
         worker.make_way();
         worker.admit();
-        worker.read();
-        worker.write();
+        let first = worker.read();
+        worker.write(first);
         worker.tend_memory();
         worker.park_rest();
         worker.tell_waiting();

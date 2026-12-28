@@ -115,6 +115,17 @@ differ between two measurements, more tokens per second are no gain: the verdict
 with the shares of all four. `--pass-rule cost` is there to change them and is judged as before, as is what rounds
 differently. `draft_group` may change them, but then alike in both measurements. The time of a pass is always compared at
 equal rows; for five to eight rows with four users it is `pass_5_to_8_rows_ms`, with the same threshold of 1 ms.
+Fewer tokens per second in such passes are no loss either: if something else gained, the verdict is the same `unclear`
+instead of `faster, but ... got worse`.
+
+**Unclear because of other rows is neither a win nor a loss.** The switch stays off, because nothing shows that it helps, and
+nothing shows that it does not. The next call does not measure it again, unless other switches have won beneath it by then:
+whoever repeats until it wins finds chance. A set of winners that was unclear together is not tried again either, and goes on
+without its weakest. To ask again, use `--fresh`. It forgets everything that was measured for this number of users, also what
+was left out after a crash, and starts over; the file for `--tuned` stays until the new call writes it.
+
+A state on disk from before the rows were counted cannot say whether passes were wide enough. `moe tune` says so and measures
+those switches again, without `--fresh`.
 
 `ahead_tables` and `ahead_draft`, two values of one switch, are measured with one user only, because they do nothing with
 several.

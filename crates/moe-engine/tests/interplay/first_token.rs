@@ -7,12 +7,13 @@ use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::model::{Did, INST, Machine, Model, Size, cold};
-use super::{exact, text};
+use super::model::{Did, INST, Machine, Model, PAGE, Size, cold};
+use super::{Dir, UnderWay, exact, text};
+use moe_engine::shelf::{Keep, ShelfConfig};
 use moe_engine::stage::{Rounds, Stage};
 use moe_engine::{
-    Engine, EngineConfig, Event, Generation, HOLD_ALL, PassRule, Policy, Priority, Request,
-    SamplerParams,
+    DiskOptions, Engine, EngineConfig, Event, Generation, HOLD_ALL, PassRule, Policy, Priority,
+    Request, SamplerParams,
 };
 
 const PAUSE: Duration = Duration::from_millis(200);
@@ -40,6 +41,9 @@ struct Table {
     answers: Shared<Vec<Generation>>,
     /// Stops the answer of the second one when this happens.
     leaves: Shared<Option<(Did, usize)>>,
+    /// Another program takes so many tokens of the memory when this happens.
+    squeeze: Shared<Option<(Did, u64)>>,
+    stage: Arc<Stage>,
     users: Vec<User>,
 }
 
@@ -86,9 +90,14 @@ impl Table {
         let leaves: Shared<Option<(Did, usize)>> = Arc::default();
         let (clock, to) = (stage.clone(), log.clone());
         let (who, when) = (answers.clone(), leaves.clone());
+        let squeeze: Shared<Option<(Did, u64)>> = Arc::default();
+        let (takes, memory) = (squeeze.clone(), Arc::downgrade(&machine));
         *machine.watch.lock().unwrap() = Some(Box::new(move |did| {
             if let Some((_, i)) = when.lock().unwrap().take_if(|l| l.0 == did) {
                 who.lock().unwrap()[i].cancel();
+            }
+            if let Some((_, tokens)) = takes.lock().unwrap().take_if(|t| t.0 == did) {
+                memory.upgrade().unwrap().taken.store(tokens, Relaxed);
             }
             to.lock().unwrap().push((clock.time(), did));
         }));
@@ -99,7 +108,7 @@ impl Table {
         };
         let model = Model::new(size, machine.clone(), stage.clone());
         let rounds = stage.rounds();
-        let engine = Engine::start_on_stage(model, config, stage).unwrap();
+        let engine = Engine::start_on_stage(model, config, stage.clone()).unwrap();
         Table {
             rounds,
             engine,
@@ -107,6 +116,8 @@ impl Table {
             log,
             answers,
             leaves,
+            squeeze,
+            stage,
             users: Vec::new(),
         }
     }
@@ -481,4 +492,326 @@ fn answers_and_conversations_stay_the_same() {
         }
     }
     assert!(early >= 54, "{early} passes came early");
+}
+
+/// What comes right after the last step of this prompt.
+fn after(did: &[Did], name: u32) -> &[Did] {
+    let read = did.iter().position(|d| *d == Did::Read(name, true));
+    &did[read.unwrap() + 1..]
+}
+
+/// There is no memory for the pass until the disk has written another conversation. A pass that
+/// does not take place is not counted, and the one that comes much later is one like any other:
+/// it may take a long chain.
+#[test]
+fn a_pass_that_waits_for_the_disk_does_not_count() {
+    const ROOM: u64 = 8000;
+    let name = format!("moe-first-token-{}", std::process::id());
+    let dir = Dir(std::env::temp_dir().join(name));
+    let mut c = config(true);
+    c.copy.blocks = 32;
+    // Too long to be read together, but both have their places when the first one is read.
+    c.join_prompts = 2;
+    c.disk = Some(DiskOptions {
+        shelf: ShelfConfig {
+            dir: dir.0.clone(),
+            keep: Keep::Run,
+            max_bytes: 1 << 30,
+            max_bytes_per_day: 1 << 40,
+            page: PAGE,
+            origin: "test".into(),
+        },
+        // Nobody asks the disk for the shorter ones.
+        min_tokens: 550,
+        rest: Duration::from_secs(1000),
+        under_way: UnderWay {
+            back: 16 << 10,
+            away: 4 << 10,
+        },
+    });
+    let mut t = Table::new(c, ROOM);
+    t.ask(ask(9, 600, 5));
+    t.play();
+    // What lies idle now is written when its memory is needed, and that takes a while.
+    t.stage.let_disk(0);
+    *t.squeeze.lock().unwrap() = Some((Did::Read(10, true), ROOM));
+    t.ask(ask(10, 500, 40));
+    t.ask(ask(11, 500, 40));
+    t.until("it is read", |t| t.did().contains(&Did::Read(10, true)));
+    (0..20).for_each(|_| t.round());
+    assert_eq!(after(&t.did(), 10), [], "nothing can be computed");
+    assert_eq!(t.engine.stats().first_token_passes, 0);
+    t.machine.taken.store(0, Relaxed);
+    t.stage.let_disk(u64::MAX);
+    t.play();
+    let did = t.did();
+    // The other one gave its memory back meanwhile and begins when this one has ended.
+    assert_eq!(after(&did, 10)[..2], [Did::Chain, Did::Pass(vec![10])]);
+    assert!(t.users[1..].iter().all(|u| u.got.len() == 40));
+    assert_eq!(t.engine.stats().first_token_passes, 0);
+}
+
+/// A request in the background, and how long it is silent at most beside the others.
+const SILENT: Duration = Duration::from_millis(50);
+
+fn beside_the_background(names: std::ops::Range<u32>, len: usize, max: u32) -> Table {
+    let mut t = Table::new(
+        EngineConfig {
+            background: true,
+            background_pass_after: SILENT,
+            ..config(true)
+        },
+        1 << 20,
+    );
+    t.ask(Request {
+        background: true,
+        ..ask(9, 300, 400)
+    });
+    t.until("it writes", |t| t.users[0].got.len() > 3);
+    names.for_each(|name| t.ask(ask(name, len, max)));
+    t.play();
+    t
+}
+
+/// The pass of the background is due at the moment the first prompt is read: both have theirs
+/// before the next prompt, the one somebody waits for first.
+#[test]
+fn a_pass_of_the_background_does_not_take_its_place() {
+    let t = beside_the_background(10..12, 500, 40);
+    let next = [
+        Did::Pass(vec![10]),
+        Did::Pass(vec![9]),
+        Did::Read(11, false),
+    ];
+    assert_eq!(after(&t.did(), 10)[..3], next);
+    assert_eq!(t.engine.stats().first_token_passes, 1);
+}
+
+/// Answers of one token to prompts of one step: writing begins anew in every round. Each has its
+/// pass at once, and still the background is not silent for longer than it may be.
+#[test]
+fn the_background_goes_on_beside_many_first_tokens() {
+    let names = 10..26;
+    let t = beside_the_background(names.clone(), 100, 1);
+    let did = t.did();
+    // Nothing waits behind the last one.
+    for name in names.start..names.end - 1 {
+        assert_eq!(after(&did, name)[0], Did::Pass(vec![name]));
+    }
+    assert_eq!(t.engine.stats().first_token_passes, 15);
+    let log = t.log();
+    let end = log.iter().rposition(|l| matches!(l.1, Did::Read(..)));
+    let passes = log[..=end.unwrap()].iter();
+    let own: Vec<Duration> = passes
+        .filter(|l| l.1 == Did::Pass(vec![9]))
+        .map(|l| l.0)
+        .collect();
+    let longest = own.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    // It is looked at in every round: a step of reading and the pass of the other one.
+    assert!(longest <= SILENT + PASS * 3, "{longest:?}");
+    assert!(own.len() >= 4 + 4, "{} passes", own.len());
+}
+
+/// The price of it for many answers of one token: a pass for each instead of one for several, so
+/// the last one waits longer. By less than a pass for each that was before it.
+#[test]
+fn many_answers_of_one_token_have_a_pass_each() {
+    let play = |on| {
+        let mut t = Table::new(config(on), 1 << 20);
+        (10..26).for_each(|name| t.ask(ask(name, 100, 1)));
+        t.play();
+        let did = t.did();
+        let passes = did.iter().filter(|d| matches!(d, Did::Pass(_))).count();
+        (passes, t.users[15].first.unwrap())
+    };
+    let (before, after) = (play(false), play(true));
+    assert_eq!(after.0, 16);
+    assert!(before.0 <= 4, "{before:?}");
+    assert!(after.1 > before.1 && after.1 < before.1 + PASS * 16);
+}
+
+/// One step of reading is longer than the pause, or there is none: the first token still comes
+/// before the pass of the background that is due, and before the next prompt.
+#[test]
+fn a_pause_that_is_over_does_not_cost_the_first_token_its_place() {
+    let ms = Duration::from_millis;
+    for (pause, long_pause, len) in [
+        (ms(0), ms(0), 100),
+        (ms(0), ms(0), 500),
+        (ms(5), ms(5), 500),
+        // Only the pause for long prompts is over.
+        (PAUSE, ms(0), 2100),
+        (PAUSE, ms(5), 2100),
+    ] {
+        let play = |on| {
+            let mut t = Table::new(
+                EngineConfig {
+                    background: true,
+                    // Due after every step.
+                    background_pass_after: ms(1),
+                    read_pause: pause,
+                    read_pause_long: long_pause,
+                    ..config(on)
+                },
+                1 << 20,
+            );
+            t.ask(Request {
+                background: true,
+                ..ask(9, 300, 400)
+            });
+            t.until("it writes", |t| t.users[0].got.len() > 3);
+            (10..12).for_each(|name| t.ask(ask(name, len, 40)));
+            t.play();
+            let next = after(&t.did(), 10)[..3].to_vec();
+            (next, t.engine.stats().first_token_passes)
+        };
+        let what = format!("{pause:?} {long_pause:?} {len}");
+        let read = Did::Read(11, len == 100);
+        let (own, background) = (Did::Pass(vec![10]), Did::Pass(vec![9]));
+        let (next, early) = play(false);
+        assert_eq!(next[..2], [background.clone(), read.clone()], "{what}");
+        assert_eq!(early, 0);
+        let (next, early) = play(true);
+        assert_eq!(next, [own, background, read], "{what}");
+        assert_eq!(early, 1, "{what}");
+    }
+}
+
+/// A pause that is over changes nothing where the first token does not go first: beside an answer
+/// that goes on, to the nanosecond, and before a request with priority. The background included.
+#[test]
+fn a_pause_that_is_over_gives_nobody_else_a_place() {
+    let play = |on, pause, running: bool| {
+        let mut t = Table::new(
+            EngineConfig {
+                background: true,
+                background_pass_after: SILENT,
+                priority: Priority::Asked,
+                read_pause: pause,
+                read_pause_long: pause,
+                ..config(on)
+            },
+            1 << 20,
+        );
+        t.ask(Request {
+            background: true,
+            ..ask(9, 300, 400)
+        });
+        t.until("it writes", |t| t.users[0].got.len() > 3);
+        if running {
+            t.ask(ask(8, 300, 400));
+            t.until("it writes", |t| t.users[1].got.len() > 3);
+        }
+        for name in 10..12 {
+            t.ask(Request {
+                urgent: !running && name == 11,
+                ..ask(name, 500, 40)
+            });
+            // The first one is being read when the other one comes.
+            let begun = |d: &Did| matches!(d, Did::Read(10, _));
+            t.until("it is read", |t| t.did().iter().any(begun));
+        }
+        t.play();
+        assert_eq!(t.engine.stats().first_token_passes, 0);
+        t.log()
+    };
+    for pause in [Duration::ZERO, Duration::from_millis(5)] {
+        for running in [true, false] {
+            let (log, before) = (play(true, pause, running), play(false, pause, running));
+            let did = |log: &Log| -> Vec<Did> { log.iter().map(|l| l.1.clone()).collect() };
+            assert_eq!(did(&log), did(&before), "{pause:?} {running}");
+            // Every look at the clock of the stage moves it by a nanosecond, and with priority
+            // there is one more.
+            let most = Duration::from_micros(u64::from(!running));
+            let apart = |(a, b): (&(Duration, Did), &(Duration, Did))| a.0.abs_diff(b.0) <= most;
+            assert!(log.iter().zip(&before).all(apart), "{pause:?} {running}");
+        }
+    }
+}
+
+/// Without a pause a group that does not fit into one pass has one pass, not one for everybody,
+/// before the next prompt; with a pause the passes it still owes come first.
+#[test]
+fn a_wide_group_has_the_passes_it_is_owed() {
+    let play = |on, pause| {
+        let joined = EngineConfig {
+            join_prompts: 4,
+            prefill_chunk: 512,
+            conversations_per_pass: 2,
+            read_pause: pause,
+            read_pause_long: pause,
+            ..config(on)
+        };
+        let mut t = Table::new(joined, 1 << 20);
+        (10..16).for_each(|name| t.ask(ask(name, 200, 40)));
+        t.play();
+        let did = t.did();
+        let read = did.iter().position(|d| matches!(d, Did::Together(_, true)));
+        let passes = did[read.unwrap() + 1..]
+            .iter()
+            .take_while(|d| matches!(d, Did::Pass(_)));
+        (passes.count(), t.engine.stats().first_token_passes)
+    };
+    assert_eq!(play(true, PAUSE), (2, 1));
+    assert_eq!(play(true, Duration::ZERO), (1, 1));
+    assert_eq!(play(false, Duration::ZERO), (1, 0));
+}
+
+/// The background copies a long text. The pass it has right after a first token takes no long
+/// chain, because a prompt nobody has begun to read waits behind it. It keeps that pass, it is not
+/// counted, and long chains come again when nobody waits. Switched off nothing changes.
+#[test]
+fn the_background_takes_no_block_before_a_prompt_that_waits() {
+    let ms = Duration::from_millis;
+    // Blocks of 32 rows are allowed but never worth it ([`moe_draft::CopyConfig::blocks`]): there
+    // the chains stay at four rows, and only the question to the backend shows the difference.
+    for (most, rows) in [(128, 32), (32, 4)] {
+        // A pass takes 7 ms and one for every row.
+        let copies =
+            |w: &[(Duration, Did)]| w[1].1 == Did::Pass(vec![9]) && w[1].0 - w[0].0 >= ms(7 + rows);
+        let play = |on, pause| {
+            let mut c = EngineConfig {
+                draft: Policy::FixedDepth(1),
+                background: true,
+                background_pass_after: ms(1),
+                read_pause: pause,
+                read_pause_long: pause,
+                ..config(on)
+            };
+            c.copy.max_rows = 4;
+            c.copy.blocks = most;
+            let mut t = Table::new(c, 1 << 20);
+            let mut long = ask(9, 300, 3000);
+            long.copy_texts = vec![cold(&long.prompt, 3000)];
+            long.background = true;
+            t.ask(long);
+            t.until("it copies", |t| t.log().windows(2).any(copies));
+            // Each is read in one step.
+            (10..12).for_each(|name| t.ask(ask(name, 100, 20)));
+            t.play();
+            let log = t.log();
+            let at = |name| log.iter().position(|l| l.1 == Did::Read(name, true));
+            let (first, second) = (at(10).unwrap(), at(11).unwrap());
+            assert!(log[second..].windows(2).any(copies), "it goes on");
+            let between = log[first..=second].windows(2);
+            let between: Vec<_> = between.map(|w| (w[1].1.clone(), copies(w))).collect();
+            (between, t.engine.stats().first_token_passes)
+        };
+        let (own, background) = (Did::Pass(vec![10]), Did::Pass(vec![9]));
+        let read = (Did::Read(11, true), false);
+        for pause in [PAUSE, Duration::ZERO] {
+            let (between, early) = play(true, pause);
+            let asked = between.iter().any(|d| d.0 == Did::Chain);
+            assert!(!asked, "{most} {pause:?} {between:?}");
+            let who: Vec<Did> = between.iter().map(|d| d.0.clone()).collect();
+            let all = [own.clone(), background.clone(), read.0.clone()];
+            assert_eq!(who, all, "{most} {pause:?}");
+            // Four rows are a pass like any other.
+            assert!(most == 32 || !between[1].1, "{pause:?} {between:?}");
+            assert_eq!(early, 1);
+        }
+        assert_eq!(play(false, PAUSE), (vec![read.clone()], 0));
+        let as_before = vec![(Did::Chain, false), (background, true), read];
+        assert_eq!(play(false, Duration::ZERO), (as_before, 0), "{most}");
+    }
 }

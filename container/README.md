@@ -48,6 +48,8 @@ refuses to start. For those, put one of these lists in the place of the four lin
       - --device-profile=radeon-8060s
 ```
 
+- **Numbered files (requires MoE 0.3.0 or later):** replace `--copy-blocks` with `--copy-numbered`; do not keep both.
+  Leave drafts on. The server also refuses blocks enabled by a profile or `--tuned` with this option.
 - **Another value for an option that is there,** such as `--join-prompts=1`: change its line. A second one is refused.
 - **`--accuracy=close` has weights of its own.** Make them once, before the start: `docker compose -f container/compose.yaml run
   --rm moe prepare --model /model --accuracy close`.

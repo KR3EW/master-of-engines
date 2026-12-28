@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use moe_draft::toy::{NoisePicker, TestRng, ToyConfig, ToyModel};
 use moe_draft::{
-    COPY_TEXT_TOKENS, ConversationId, CopyConfig, DraftRequest, Driver, DriverConfig, ModelDraft,
-    Policy, Row, RowModel, Stats, StopRules, Token, TokenPicker,
+    COPY_TEXT_TOKENS, ConversationId, CopyConfig, DraftRequest, Driver, DriverConfig, FinishReason,
+    ModelDraft, Policy, Row, RowModel, Stats, StopRules, Token, TokenPicker,
 };
 
 const VOCAB: u32 = 1_000_000;
@@ -286,6 +286,53 @@ fn texts_belong_to_one_conversation() {
     assert_eq!(driver.stats().copy.text_rows, before);
 }
 
+/// An end token in the middle of a chain or a block ends the answer there; an answer given up
+/// there leaves nothing behind for the next one under the same name.
+#[test]
+fn an_answer_ends_in_the_middle_of_a_chain() {
+    let (plain, numbered) = listing(1000, 200);
+    let texts = std::slice::from_ref(&plain);
+    for copy in copies() {
+        let (mut inside, mut widest) = (0, 0);
+        for end in (0..plain.len()).step_by(7).filter(|end| end % 6 != 5) {
+            let mut model = Script::default();
+            model.texts.insert(1, [&numbered[..], &plain].concat());
+            let mut driver = Driver::new(model, PICKER, config(copy));
+            let stop = StopRules {
+                eos: vec![plain[end]],
+                ..StopRules::max_new_tokens(5000)
+            };
+            driver.start_with_texts(1, &numbered, texts, stop).unwrap();
+            let mut last = 0;
+            while driver.active() > 0 {
+                last = driver.step().unwrap().rows;
+            }
+            assert_eq!(driver.generated(1).unwrap(), &plain[..=end]);
+            assert_eq!(driver.finish_reason(1), Some(FinishReason::Eos(plain[end])));
+            let beyond = numbered.len() + end;
+            inside += usize::from(driver.model().drafted.iter().any(|r| r.1 > beyond));
+            widest = widest.max(last);
+            // The same again, given up after some passes, and then to its end.
+            driver.remove(1).unwrap();
+            for passes in [Some(end / 7), None] {
+                let stop = StopRules::max_new_tokens(plain.len() as u64);
+                driver.start_with_texts(1, &numbered, texts, stop).unwrap();
+                for _ in 0..passes.unwrap_or(usize::MAX) {
+                    if driver.active() == 0 {
+                        break;
+                    }
+                    driver.step().unwrap();
+                }
+                let written = driver.remove(1).unwrap();
+                assert!(plain.starts_with(&written));
+                assert!(passes.is_some() || written == plain);
+            }
+        }
+        assert!(inside > 50, "{inside} ends in the middle of a chain");
+        assert_eq!(widest >= 32, copy.blocks > 0, "{widest} rows");
+    }
+}
+
 /// More than fits is left out, the oldest first; the answer is the same.
 #[test]
 fn too_much_text_is_left_out() {
@@ -295,4 +342,81 @@ fn too_much_text_is_left_out() {
     let used = |texts: &[Vec<Token>]| write(copy, &numbered, texts, &plain).0.copy.text_rows;
     assert!(used(&[large.clone(), plain.clone()]) > 200);
     assert_eq!(used(&[plain.clone(), large]), 0);
+}
+
+/// Lines that hold the same word, [`NAME`], between tokens of their own, without and with numbers.
+const NAME: Token = 50;
+const RENAMED: Token = 51;
+
+fn named(first: Token, n: u32) -> (Vec<Token>, Vec<Token>) {
+    let (mut plain, mut numbered) = listing(first, n);
+    plain.iter_mut().skip(3).step_by(6).for_each(|t| *t = NAME);
+    numbered
+        .iter_mut()
+        .skip(5)
+        .step_by(8)
+        .for_each(|t| *t = NAME);
+    (plain, numbered)
+}
+
+/// A word renamed in one place only is proposed once more, not in every line that follows: that
+/// the other view of the file has the old word too is no reason to go there.
+#[test]
+fn a_name_changed_once_is_proposed_once() {
+    let head: Vec<Token> = (500..512).collect();
+    let (plain, numbered) = named(1000, 40);
+    let text = [&head[..], &plain].concat();
+    let prompt = [&head[..], &[29, 30], &numbered].concat();
+    let mut answer = text.clone();
+    answer[head.len() + 3] = RENAMED;
+    for copy in copies() {
+        let (alone, _) = write(copy, &text, &[], &answer);
+        let (stats, rows) = write(copy, &prompt, std::slice::from_ref(&text), &answer);
+        let proposed = rows.iter().filter(|r| r.2 == RENAMED).count();
+        assert_eq!(proposed, usize::from(copy.edits), "{:?}", stats.copy);
+        assert!(
+            stats.passes <= alone.passes + 1,
+            "{} passes, {} with one view of the file",
+            stats.passes,
+            alone.passes
+        );
+    }
+}
+
+/// Where the copy goes over from a text into the prompt or back, the places in between were never
+/// copied: that the old name stands there is no evidence against renaming it from now on.
+#[test]
+fn places_that_were_never_copied_say_nothing() {
+    let (start, numbered_start) = listing(1000, 20);
+    let (end, numbered_end) = named(3000, 20);
+    let other: Vec<Token> = (0..60)
+        .map(|i| if i % 6 == 3 { NAME } else { 7000 + i })
+        .collect();
+    let renamed = |tokens: &[Token]| -> Vec<Token> {
+        let new = |&t: &Token| if t == NAME { RENAMED } else { t };
+        tokens.iter().map(new).collect()
+    };
+    let plain = [&start[..], &end].concat();
+    let numbered = [&numbered_start[..], &numbered_end].concat();
+    // From the text into the prompt, and from one text over the prompt into a later one.
+    let there = (
+        vec![plain.clone()],
+        [&other[..], &numbered].concat(),
+        [&start[..], &renamed(&numbered_end)].concat(),
+    );
+    let back = (
+        vec![start.clone(), [&other[..], &plain].concat()],
+        numbered.clone(),
+        [&start[..60], &numbered_start[80..], &renamed(&end)].concat(),
+    );
+    for (texts, prompt, answer) in [there, back] {
+        for copy in copies().into_iter().filter(|c| c.edits) {
+            let (stats, rows) = write(copy, &prompt, &texts, &answer);
+            let right = |r: &&(ConversationId, usize, Token)| {
+                r.2 == RENAMED && answer[r.1 - prompt.len()] == RENAMED
+            };
+            let proposed = rows.iter().filter(right).count();
+            assert!(proposed >= 18, "{proposed} of 19, {:?}", stats.copy);
+        }
+    }
 }

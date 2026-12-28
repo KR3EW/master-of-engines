@@ -730,7 +730,8 @@ pub enum Verdict {
     NotFaster,
     /// Better on average, but not beyond the spread of equal measurements.
     WithinNoise,
-    /// Faster, but in passes of other rows, which chance can do as well.
+    /// Faster or, beside a gain in something else, slower, but in passes of other rows, which
+    /// chance can do as well.
     OtherRows(String),
     /// Faster in one thing and slower in another.
     SlowerElsewhere(String),
@@ -821,8 +822,8 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
             Verdict::NotFaster
         };
     };
-    if let Some(measure) = slower(block, blocks, s.rounds) {
-        return Verdict::SlowerElsewhere(measure);
+    if let Some(loss) = slower(block, blocks, s.rounds, uneven) {
+        return loss;
     }
     if s.rounds && !allow_rounding {
         return Verdict::RoundsDifferently(best);
@@ -842,7 +843,8 @@ fn counts(measure: &str) -> bool {
 }
 
 /// A measure that got clearly worse; with other rounding, one that lost more than [`MOST_LOSS`].
-fn slower(block: &Block, blocks: &[&Block], rounds: bool) -> Option<String> {
+/// Where the passes have other rows (`uneven`), fewer tokens per second are unclear, no loss.
+fn slower(block: &Block, blocks: &[&Block], rounds: bool, uneven: bool) -> Option<Verdict> {
     let clearly = |m: &&String| {
         if rounds {
             return block.gain(m).is_some_and(|(p, ..)| p < -MOST_LOSS);
@@ -851,8 +853,15 @@ fn slower(block: &Block, blocks: &[&Block], rounds: bool) -> Option<String> {
         matches!((block.gain(m), noise), (Some((percent, _, true)), Some(n))
             if -percent >= LEAST && -percent > n.bar(1))
     };
-    let mut measures = block.before.values.keys().filter(|m| counts(m));
-    measures.find(clearly).cloned()
+    let measures = block.before.values.keys().filter(|m| counts(m));
+    let (by_rows, lost): (Vec<&String>, Vec<_>) = measures
+        .filter(clearly)
+        .partition(|m| uneven && by_speed(m));
+    match lost.first() {
+        Some(m) => Some(Verdict::SlowerElsewhere((*m).clone())),
+        None if by_rows.is_empty() => None,
+        None => Some(Verdict::OtherRows(block.rows_text().unwrap_or_default())),
+    }
 }
 
 /// The switches for writing that did not win alone, as one switch: together they may reach what
@@ -947,8 +956,11 @@ pub fn judge_together(block: &Block, blocks: &[&Block], names: &[&str]) -> Resul
             _ => return Err("other tokens than without them".into()),
         }
     }
-    if let Some(measure) = slower(block, blocks, rounds) {
-        return Err(format!("{measure} got worse"));
+    let uneven = block.uneven(rows_with(names));
+    match slower(block, blocks, rounds, uneven) {
+        Some(Verdict::SlowerElsewhere(measure)) => return Err(format!("{measure} got worse")),
+        Some(unclear) => return Err(unclear.text()),
+        None => {}
     }
     let gains = |m: &&String| {
         let noise = Noise::of(blocks.iter().copied(), m);
@@ -957,7 +969,6 @@ pub fn judge_together(block: &Block, blocks: &[&Block], names: &[&str]) -> Resul
     };
     let measures = block.before.values.keys().filter(|m| counts(m));
     let faster: Vec<&String> = measures.filter(gains).collect();
-    let uneven = block.uneven(rows_with(names));
     if faster.iter().any(|m| !(uneven && by_speed(m))) {
         Ok(())
     } else if !faster.is_empty() {
@@ -1127,6 +1138,12 @@ impl Block {
                 .collect(),
         };
         pairs.iter().any(|(a, b)| other_rows(a, b) > OTHER_ROWS)
+    }
+
+    /// Whether all four readings say how many rows their passes had.
+    pub fn counted(&self) -> bool {
+        let four = [&self.before, &self.first, &self.second, &self.after];
+        four.iter().all(|r| !r.rows.is_empty())
     }
 
     /// The rows of the passes in all four readings, if they are not alike, whatever the reason.
@@ -1581,6 +1598,57 @@ mod tests {
         assert!(judge_together(&all, &[&all], &["attn_fetch_users", "pass_rule"]).is_ok());
         let one = with_rows(block(TOGETHER_EN, 105.0, 0.1), [&a, &b, &a, &a]);
         assert!(judge_together(&one, &[&one], &["draft_group_kept"]).is_err());
+    }
+
+    /// Fewer tokens per second in passes of other rows are no more a loss than more of them are a
+    /// gain: beside a gain in something else that is unclear, and not on either.
+    #[test]
+    fn a_loss_from_other_rows_is_unclear() {
+        let (a, b) = (
+            [(4, 900, 26.0), (8, 100, 44.0)],
+            [(4, 400, 26.0), (8, 600, 44.0)],
+        );
+        let of = |rows: [&[(u64, u64, f64)]; 4], first_token: f64, tokens: f64| {
+            let mut b = block(LAST_FIRST, first_token, 0.1);
+            let speed = block(TOGETHER_EN, tokens, 0.1);
+            for (r, s) in [
+                (&mut b.before, speed.before),
+                (&mut b.first, speed.first),
+                (&mut b.second, speed.second),
+                (&mut b.after, speed.after),
+            ] {
+                r.values.extend(s.values);
+            }
+            with_rows(b, rows)
+        };
+        let uneven = of([&a, &b, &a, &a], 80.0, 95.0);
+        let v = verdict("join_prompts", &uneven);
+        assert!(matches!(v, Verdict::OtherRows(_)), "{v:?}");
+        let all = judge_together(&uneven, &[&uneven], &["join_prompts"]).unwrap_err();
+        assert!(all.starts_with("unclear"), "{all}");
+        // Equal rows, or a switch that is there to change them: a loss.
+        let lost = Verdict::SlowerElsewhere(TOGETHER_EN.into());
+        let even = of([&a, &a, &a, &a], 80.0, 95.0);
+        assert_eq!(verdict("join_prompts", &even), lost);
+        let all = judge_together(&even, &[&even], &["join_prompts"]).unwrap_err();
+        assert!(all.contains("got worse"), "{all}");
+        let chosen = judge_together(&uneven, &[&uneven], &["join_prompts", "pass_rule"]);
+        assert!(chosen.unwrap_err().contains("got worse"));
+        // The time until the first token knows no rows: worse there is a loss, whatever else is.
+        let mut late = of([&a, &b, &a, &a], 120.0, 95.0);
+        for (r, v) in [
+            (&mut late.before, 100.0),
+            (&mut late.first, 90.0),
+            (&mut late.second, 90.0),
+            (&mut late.after, 100.0),
+        ] {
+            r.values.insert(PASS[2].0.into(), v);
+        }
+        let lost = Verdict::SlowerElsewhere(LAST_FIRST.into());
+        assert_eq!(verdict("mtp_context", &late), lost);
+        // No gain at all stays that.
+        let none = of([&a, &b, &a, &a], 100.0, 95.0);
+        assert_eq!(verdict("join_prompts", &none), Verdict::NotFaster);
     }
 
     /// Of two that exclude each other only the better one can be on beneath a third.

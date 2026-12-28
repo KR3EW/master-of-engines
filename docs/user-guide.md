@@ -109,7 +109,7 @@ moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
 | Option | When |
 |---|---|
 | `--join-prompts 8` | several people ask at the same moment. Prompts are read together; the first one waits a little longer, the last one much shorter |
-| `--first-token-first on` | several people ask at the same moment and the first answer should begin at once. It does not wait while the next prompt is read |
+| `--first-token-first on` | needs MoE 0.3.0. Several people ask at the same moment and the first answer should begin sooner: its first token does not wait while the next prompt is read. With reasoning on that token is not visible yet, and with `--join-prompts 8` there is often no difference. [What to expect](several-users.md#who-waits-for-whom) |
 | `--priority asked` | you write while agents work. Requests with `"service_tier":"priority"` begin sooner |
 | `--background auto` | requests with `"service_tier":"flex"` run only while nobody else needs the machine |
 
@@ -168,6 +168,11 @@ moe serve --model "$MODEL" --kernel-cache "$CACHE" --device-profile radeon-8060s
 Stop the server first. **It puts the GPU and the memory under full load, and MoE does not watch the temperature.** Ctrl-C ends it at
 any time, and the same command goes on from there. The answers stay the same unless you add `--allow-rounding`.
 [All about tuning](tuning.md). Your result would [help us a lot](help-us-test.md).
+
+If your client shows the model files with line numbers and lets it write whole files again, `--copy-numbered` (needs MoE 0.3.0,
+off by default, not measured on a device) can copy the lines without their numbers. It does not go with `--copy-blocks`:
+`moe serve` refuses the two together, and `scripts/serve.sh` leaves out the `--copy-blocks` it would add.
+[How it works](device-profile.md).
 
 ## Stop
 

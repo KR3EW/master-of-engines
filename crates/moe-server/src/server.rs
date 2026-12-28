@@ -1956,7 +1956,7 @@ async fn chat_inner(
     }
 
     let waiting = Instant::now();
-    let permit = acquire_slot(inner, params.background).await?;
+    let mut permit = acquire_slot(inner, params.background).await?;
     log.queue = waiting.elapsed();
 
     let prediction = match &params.prediction {
@@ -1979,13 +1979,24 @@ async fn chat_inner(
 
     let mut copy_texts = Vec::new();
     if inner.config.copy_numbered && params.draft != Some(false) {
-        let files = crate::numbered::files(&params.chat);
-        if !files.is_empty() {
-            let shared = Arc::clone(inner);
-            let work = move || crate::numbered::encode(&files, &*shared.codec);
-            // Without them the answer is the same.
-            copy_texts = tokio::task::spawn_blocking(work).await.unwrap_or_default();
-        }
+        let chat = std::mem::take(&mut params.chat);
+        let shared = Arc::clone(inner);
+        // The slot goes along: this work runs to its end also when the client hangs up, and until
+        // then nobody else may begin the same.
+        let work = move || {
+            let files = crate::numbered::files(&chat);
+            let texts = crate::numbered::encode(&files, &*shared.codec);
+            (chat, texts, permit)
+        };
+        (params.chat, copy_texts, permit) =
+            tokio::task::spawn_blocking(work).await.map_err(|_| {
+                ApiError::new(
+                    500,
+                    "server_error",
+                    "internal_error",
+                    "Looking for numbered files failed.",
+                )
+            })?;
     }
 
     let events = inner
@@ -2248,5 +2259,37 @@ mod tests {
         ] {
             assert!(!constant_time_eq(given, expected), "{given:?} {expected:?}");
         }
+    }
+    /// Looking through up to a megabyte of text would hold up every other connection: not on the
+    /// thread that serves them, which here is the one of the test.
+    #[tokio::test]
+    async fn numbered_files_are_searched_beside_the_connections() {
+        let model = crate::ModelInfo {
+            id: "toy".to_owned(),
+            context_length: 4096,
+            capabilities: crate::Capabilities {
+                grammar: false,
+                logprobs: false,
+                max_top_logprobs: 0,
+                pictures: None,
+            },
+        };
+        let engine = Arc::new(crate::ToyEngine::new(model, crate::ToyScript::default()));
+        let config = Config {
+            copy_numbered: true,
+            ..Config::default()
+        };
+        let codec = Arc::new(crate::ToyCodec);
+        let server = Server::with_log(engine.clone(), codec, config, Arc::new(|_| {}));
+        let text = "1| a\n2| b\n3| c\n4| d\n";
+        let body = json!({"messages": [{"role": "user", "content": text}]});
+        let reply = chat(
+            State(Arc::clone(&server.inner)),
+            Request::new(Body::from(body.to_string())),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(engine.last_request().unwrap().copy_texts.len(), 2);
+        assert_eq!(crate::numbered::SEARCHES.get(), 0);
     }
 }

@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use common::{MODEL, capabilities, joined, say, start, start_with, test_config};
 use moe_server::{
-    Capabilities, Config, Grammar, ModelInfo, RecommendedSampling, Secret, Server, ToyCodec,
-    ToyEngine, ToyScript,
+    Capabilities, ChatCodec, CodecError, Config, Grammar, ModelInfo, OutputSplitter,
+    RecommendedSampling, Secret, Server, ToyCodec, ToyEngine, ToyScript,
 };
+use moe_tokenizer::EncodedPrompt;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
@@ -2413,4 +2414,87 @@ async fn numbered_files_are_given_to_copy_from() {
     }
     prompts.dedup();
     assert_eq!(prompts.len(), 1);
+}
+
+/// The toy codec, but plain text is encoded only once the other end of `gate` is dropped.
+struct GatedCodec {
+    entered: std::sync::atomic::AtomicBool,
+    gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ChatCodec for GatedCodec {
+    fn encode_text(&self, text: &str) -> Result<Option<Vec<u32>>, CodecError> {
+        self.entered.store(true, Ordering::SeqCst);
+        // An error is the sign to go on; a failed test drops the other end as well.
+        let _ = self.gate.lock().unwrap().recv();
+        ToyCodec.encode_text(text)
+    }
+    fn encode_chat(
+        &self,
+        request: &moe_tokenizer::ChatRequest,
+    ) -> Result<EncodedPrompt, CodecError> {
+        ToyCodec.encode_chat(request)
+    }
+    fn splitter(&self, start_in_thinking: bool) -> Box<dyn OutputSplitter + '_> {
+        // Holds nothing of the codec.
+        static TOY: ToyCodec = ToyCodec;
+        TOY.splitter(start_in_thinking)
+    }
+    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        ToyCodec.token_bytes(id)
+    }
+    fn reasoning_efforts(&self) -> Vec<String> {
+        ToyCodec.reasoning_efforts()
+    }
+    fn default_reasoning_effort(&self) -> Option<String> {
+        ToyCodec.default_reasoning_effort()
+    }
+}
+
+/// Work on the numbered files of a client that hung up goes on; until it ends it counts against
+/// the limit, so that hanging up again and again does not pile it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numbered_files_keep_the_slot_until_their_work_ends() {
+    // An ordinary request, and one in the background, which has a slot of its own.
+    for extra in [json!({}), json!({"service_tier": "flex"})] {
+        let (open, gate) = std::sync::mpsc::channel();
+        let codec = Arc::new(GatedCodec {
+            entered: false.into(),
+            gate: gate.into(),
+        });
+        let config = Config {
+            copy_numbered: true,
+            background: true,
+            max_concurrent: 1,
+            max_queue: 0,
+            ..test_config()
+        };
+        let server = start_with(say("ok"), config, capabilities(), codec.clone()).await;
+        let body = with(user("1| a\n2| b\n3| c\n4| d\n"), extra.clone()).to_string();
+        let id = [("X-Client-Request-Id", "gone")];
+        let stream = server
+            .open("POST", "/v1/chat/completions", &id, body.as_bytes())
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !codec.entered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the text was never encoded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(stream);
+        // Written when the request is dropped, while the text is still being encoded.
+        assert_eq!(server.chat_log("gone").await["end"], "cancelled");
+        let next = with(user("Hello"), extra);
+        let health = server.get("/health").await.json();
+        assert_eq!(health["requests"]["active"], 1, "{health}");
+        assert_eq!(server.post(&next).await.status, 429);
+
+        drop(open);
+        while server.get("/health").await.json()["requests"]["active"] != 0 {
+            assert!(Instant::now() < deadline, "the slot never came back");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.post(&next).await.status, 200);
+        let started = &server.engine.counters().started;
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
 }

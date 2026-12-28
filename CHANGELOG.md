@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+These changes have not been measured on a Radeon. Both new server options are off by default.
+
+- `moe serve --copy-numbered` can propose text from numbered files in user messages and tool results without
+  copying the line numbers. It still verifies every token. It needs drafts and does not work with `--copy-blocks`.
+  `scripts/serve.sh` leaves out its usual `--copy-blocks` when you ask for `--copy-numbered`.
+- With `--first-token-first on`, when no answer is underway, the server can write a first token before reading
+  the next waiting prompt. That token can be a control token: the first text may still come later.
+- `moe tune` now tests switches for two and four users according to the passes the selected rule can make.
+  It reports inconclusive comparisons when the mix of pass sizes changes too much. Old writing measurements
+  without row counts are discarded when resuming a tuning run.
+- `scripts/serve.sh` still starts for one user unless you specify `--users`. It now points this out at startup.
+  With `--accuracy close` it keeps `--pass-rule cost` and `--join-prompts 8` unless overridden. Conflicting
+  options such as `--pass-users` with `--pass-rule cost` now exit with status 2 even with `--print` or `--unit`.
+
 ## 0.2.6
 
 What is new since 0.2.5. Which versions are released is on the

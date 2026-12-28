@@ -170,7 +170,9 @@ says '"made":false,"name":"near-v0"'
 passed "moe prepare makes the weights of fast and near, and a second call nothing"
 
 # The real program takes what the script makes of these calls: it gets as far as the model, which is none.
-# More about the calls themselves: test-serve.sh.
+# That covers the parser and what is checked before the model is loaded. It does not cover share_passes,
+# which runs only after loading and refuses --pass-users and --draft-users beside --pass-rule cost or count.
+# serve.sh refuses these itself; for that and more about the calls: test-serve.sh.
 takes_the_options() {
   local plain more
   expect 1 "$S/serve.sh" "$HOME/models/m" --plan-only

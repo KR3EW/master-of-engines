@@ -27,7 +27,7 @@ passed() {
   echo "PASSED $n: $*"
 }
 # An installation of this version that is none.
-for version in 0.2.0 0.2.5 0.2.6; do
+for version in 0.2.0 0.2.5 0.2.6 0.3.0; do
   at="$W/$version/v"
   mkdir -p "$at/moe-kernel-cache-radeon-8060s/kernel-cache"
   ln -s v "$W/$version/current"
@@ -149,6 +149,57 @@ for version in 0.2.5 0.2.6; do
   call 0 "$M" --accuracy close
   if grep -q "Nearly all switches" <<<"$err"; then fail "it says that nearly all switches are on"; fi
   grep -qF "only --pass-rule cost and --join-prompts" <<<"$err" || fail "no word about what is on: $err"
+  # An option that is named can leave only one of the two, or none.
+  while IFS='|' read -r on own; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" --accuracy close $own
+    if [ "$on" = none ]; then
+      grep -qF "With --accuracy close and these options no switch of this script is on." <<<"$err" || fail "not that nothing is on with $own: $err"
+      if grep -q -e "only --" -e "--switches-off" <<<"$err"; then fail "it says that something is on with $own: $err"; fi
+    else
+      grep -qE "only $on (is|are) on, for several users" <<<"$err" || fail "not that only $on is on with $own: $err"
+    fi
+  done <<'EOF'
+none|--pass-rule=count --join-prompts=1
+none|--join-prompts 1 --pass-rule count --users 4
+none|--pass-users 3 --join-prompts=1
+--join-prompts|--pass-rule=count
+--join-prompts|--draft-users=2 --join-prompts=4
+--pass-rule cost|--join-prompts 1
+--pass-rule cost|--join-prompts=1 --pass-rule=cost
+--pass-rule cost and --join-prompts|--pass-rule cost --join-prompts 4
+EOF
+  # --copy-blocks is never added here, but who names it has it, and it is the one that can change words.
+  while IFS='|' read -r on own; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" --accuracy close $own
+    [[ "$out" = *" --accuracy close $own" ]] || fail "the options are not passed on as they are: $out"
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" --accuracy close $own
+    [ "$(grep -cE -- "--copy-blocks is on.*, because you named it. It can round differently" <<<"$err")" = 1 ] || fail "no word about --copy-blocks with $own: $err"
+    if grep -qF "no switch of this script" <<<"$err"; then fail "it says that nothing is on with $own: $err"; fi
+    if [ "$on" = none ]; then
+      grep -qF "only --copy-blocks is on" <<<"$err" || fail "not that only --copy-blocks is on with $own: $err"
+      if grep -qF -e "--switches-off" <<<"$err"; then fail "--switches-off would change nothing with $own: $err"; fi
+    else
+      grep -qE ", $on (is|are) on, for several users" <<<"$err" || fail "not that $on is on with $own: $err"
+      if grep -qF "only --" <<<"$err"; then fail "it says that nothing else is on with $own: $err"; fi
+    fi
+  done <<'EOF'
+--pass-rule cost and --join-prompts|--copy-blocks
+--pass-rule cost and --join-prompts|--users 4 --copy-blocks --copy-rows=4
+--join-prompts|--pass-rule=count --copy-blocks
+--pass-rule cost|--copy-blocks --join-prompts 1
+none|--copy-blocks --pass-rule count --join-prompts 1
+none|--pass-users=3 --join-prompts=1 --copy-blocks
+EOF
+  # Without copied rows there are no blocks.
+  for own in "--copy-blocks --copy-rows 0" "--copy-rows=0 --copy-blocks"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" --accuracy close $own
+    grep -qF "only --pass-rule cost and --join-prompts are on" <<<"$err" || fail "not that only two are on with $own: $err"
+    if grep -qF -e "--copy-blocks" <<<"$err"; then fail "it says that --copy-blocks is on with $own: $err"; fi
+  done
   call 0 "$M" --accuracy near
   grep -q "Nearly all switches" <<<"$err" || fail "no word about the switches: $err"
 done
@@ -199,6 +250,47 @@ for version in 0.2.5 0.2.6; do
   [ -z "$out" ] || fail "something was started: $out"
 done
 passed "calls that contradict themselves are refused, also for a command and a service"
+
+# --copy-numbered and --copy-blocks do not go together, so the script leaves out the one it adds.
+for version in 0.2.5 0.2.6; do
+  use "$version"
+  all="$S/$(file_of "$version") $kernels"
+  for more in "--copy-numbered" "--users 4 --copy-numbered" "--copy-numbered --copy-rows=4" "--grow-context --copy-numbered"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" $more
+    options "$all --pass-rule cost --join-prompts 8 $more"
+  done
+  call 0 --print "$M" --accuracy close --copy-numbered
+  options "radeon-8060s $kernels --pass-rule cost --join-prompts 8 --accuracy close --copy-numbered"
+  call 0 --unit "$M" --copy-numbered
+  grep -q -- '^ExecStart=.* "--join-prompts" "8" "--copy-numbered"$' <<<"$out" || fail "another service with --copy-numbered: $out"
+  for both in "--copy-numbered --copy-blocks" "--copy-blocks --users 4 --copy-numbered" "--accuracy=close --copy-blocks --copy-numbered" "--tuned --copy-numbered --copy-blocks"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    refused "--copy-numbered does not go with --copy-blocks" "$M" $both
+  done
+  call 2 --switches-off --print "$M" --copy-numbered --copy-blocks
+done
+passed "--copy-numbered goes without --copy-blocks, and both by name are refused"
+
+# The versions released so far do not know --copy-numbered. The script says so and changes nothing else.
+since="--copy-numbered is there from moe 0.3.0 on"
+for version in 0.2.0 0.2.5 0.2.6; do
+  use "$version"
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call 0 "$M" --copy-numbered; else call 0 "$mode" "$M" --copy-numbered; fi
+    [ "$(grep -cF -- "$since, and moe $version does not start with it" <<<"$err")" = 1 ] || fail "no word about the version, $version $mode: $err"
+    if grep -qF -- "$since" <<<"$out"; then fail "the word about the version is in the output of $mode"; fi
+    call 0 --print "$M"
+    if grep -qF -- "$since" <<<"$err"; then fail "a word about an option nobody named: $err"; fi
+  done
+done
+use 0.3.0
+call 0 --print "$M" --copy-numbered
+options "radeon-8060s $kernels --copy-numbered"
+if grep -qF -- "$since" <<<"$err"; then fail "0.3.0 is said not to know --copy-numbered: $err"; fi
+call 0 --help
+grep -qF -- "0.3.0" <<<"$out" || fail "the help does not say from which version on --copy-numbered is there"
+passed "a version without --copy-numbered is named, 0.3.0 is not"
 
 # The container has no script that chooses, so its file and the examples beside it have to say the
 # same as serve.sh would. One option per line, sorted.

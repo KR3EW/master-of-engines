@@ -56,13 +56,27 @@ proposals were wrong than right. The profile has it on.
 `--copy-numbered` of `moe serve` is for clients that show the model files with line numbers. An
 answer that writes such a file again leaves the numbers out, so every line used to end the copy.
 With the switch, at least four lines that count up (`12| text`, `12|text` or `12<tab>text`) in a
-message of the user or the result of a tool, also within JSON, can be copied without their numbers,
-as plain text and as a string in the arguments of a tool call. The prompt stays as it was sent, and
-every token is verified as before, so the output does not change. At most 256 KiB of files per
-request are taken, the newest first, and only for that request. System texts, earlier answers and
-pictures are left alone. It helps where whole files are written again, which is rare in most
-sessions, and has not been measured on a device; it is off by default. `text_rows` and
-`accepted_text_rows` under `copied_chains` count what came from there.
+message of the user or the result of a tool can be copied without their numbers, as plain text and
+as a string in the arguments of a tool call. Listings within JSON are found where the text is JSON
+as a whole, as many tools answer. JSON in the middle of other text, or with text before or behind
+it, is not taken apart. System messages, earlier answers and pictures are left alone.
+
+The server searches up to 1 MiB per request, newest messages first. It parses a text part as JSON
+only up to 512 KiB. It takes at most 64 files and 256 KiB in total, for this request only. The copy
+index has room for 131,072 extra tokens, counting both forms of the files and a separator per form.
+It works back from the newest file and stops at the first form that does not fit. A large file can
+therefore leave older files out of the index. None of these limits shortens the prompt.
+
+The prompt stays as it was sent, and every token is verified as before: the output is the same as
+without the switch, with otherwise the same settings (weights, profile, switches) and without
+`--copy-blocks`. With more to copy from, more of an answer would go through blocks, and they can
+change tokens. So the server refuses the two together before it loads the model, also where
+`--tuned` or a profile switches the blocks on. It refuses as well where drafts are off
+(`--draft off`, or `MOE_DRAFT=off` without a profile), because nothing is copied then.
+
+The switch helps where whole files are written again, which is rare in most sessions, and has not
+been measured on a device; it is off by default. `text_rows` and `accepted_text_rows` under
+`copied_chains` count what came from there.
 
 `--copy-blocks` (`"copy_blocks":true` in a profile) is the one switch here that **can change the
 output**. Where copies hold long enough to pay for it, 32 to 128 tokens are verified at once on

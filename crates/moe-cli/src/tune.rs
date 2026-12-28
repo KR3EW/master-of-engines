@@ -124,10 +124,36 @@ impl Progress {
     }
     /// What is there for this key; a damaged file counts as none.
     fn open(dir: &Path, key: &Key) -> Progress {
-        std::fs::read_to_string(Progress::file(dir, key))
+        let mut progress: Progress = std::fs::read_to_string(Progress::file(dir, key))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let old = progress.forget_uncounted();
+        if old > 0 {
+            say(&format!(
+                "{old} measurements of an earlier version do not say how many rows the passes \
+                 had; they are taken again"
+            ));
+        }
+        progress
+    }
+    /// Takes out what was measured before the rows of the passes were counted: without them
+    /// nobody knows whether wide passes occurred or a gain came from other rows. How many.
+    fn forget_uncounted(&mut self) -> usize {
+        let mut old = 0;
+        let mut keep = |stays: bool| {
+            old += usize::from(!stays);
+            stays
+        };
+        for work in self.users.values_mut() {
+            // Reading prompts has no such rows, and `--long` does not count them.
+            let prompts = |n: &str| rules::find(n).is_some_and(|s| s.part == Part::Prompts);
+            work.blocks.retain(|n, b| keep(b.counted() || prompts(n)));
+            for set in [&mut work.together, &mut work.small] {
+                *set = set.take().filter(|(_, b)| keep(b.counted()));
+            }
+        }
+        old
     }
     fn save(&self, dir: &Path, key: &Key) -> Result<(), String> {
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
@@ -1084,7 +1110,18 @@ fn candidates(
         let last = rules::needs_rule(s.name, users);
         (!s.quick, place(s).unwrap_or(first.len()), last, s.part)
     });
-    list
+    // But what a switch stands on comes before it: verdicts are made in this order, and one made
+    // too early takes a measurement on top of a later winner for an old one.
+    let mut out = Vec::new();
+    while !list.is_empty() {
+        let waits = |s: &Switch| {
+            let upon = rules::here(s, users).upon;
+            list.iter().any(|o| upon.contains(&o.name))
+        };
+        let next = list.iter().position(|s| !waits(s)).unwrap_or(0);
+        out.push(list.remove(next));
+    }
+    out
 }
 
 /// The switches with the largest computed gain for this number of users, in their order; none is
@@ -2853,8 +2890,9 @@ mod tests {
         let done = hidden.call(&gains, 500, None).0;
         let once: BTreeSet<&str> = done.iter().map(|d| &d.0[..]).collect();
         assert_eq!(once.len(), done.len(), "{done:?}");
+        assert_eq!(upon(&done, "expert_start_all_users"), ["pass_rule"]);
         let done = hidden.call(&gains, 500, None).0;
-        assert_eq!(upon(&done, "gdp_waves_users"), [""]);
+        assert_eq!(upon(&done, "expert_start_all_users"), [""]);
         // The rule lost after all: what was measured with it counts for nothing.
         let work = calls.progress.users.get_mut(&4).unwrap();
         let rule = work.blocks.get_mut("pass_rule").unwrap();
@@ -2863,6 +2901,75 @@ mod tests {
         assert!(!matches!(verdicts["eight_rows_quad8"], Verdict::Faster(_)));
         let (_, on, open) = calls.call(&gains, 500, None);
         assert!(on.is_empty() && open.is_none(), "{on:?} {open:?}");
+    }
+
+    /// Verdicts are made in the order of the list, so what a switch stands on has to come before
+    /// it, whatever a call asks for.
+    #[test]
+    fn what_a_switch_stands_on_comes_before_it() {
+        for users in [1, 2, 4, 8] {
+            for (quick, rounding) in [(false, false), (false, true), (true, false), (true, true)] {
+                let list = candidates(users, quick, rounding, &|s| rules::possible(s, users));
+                let place = |n: &str| list.iter().position(|s| s.name == n);
+                for (i, s) in list.iter().enumerate() {
+                    for u in rules::here(s, users).upon {
+                        let what = format!("{users} users, {quick}, {rounding}: {} on {u}", s.name);
+                        let known = rules::find(u).unwrap();
+                        match place(u) {
+                            Some(p) => assert!(p < i, "{what}"),
+                            None => assert!(
+                                quick && !known.quick || !rules::possible(known, users),
+                                "{what}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The other value of `eight_rows` wins, alone or as the better one: what stands on it is
+    /// measured on top of it, and its gain is still there in the calls after that.
+    #[test]
+    fn a_gain_on_top_of_a_late_winner_stays() {
+        let beneath = "pass_rule+eight_rows_quad4";
+        let on = ["pass_rule", "eight_rows_quad4", "gdp_waves_users"];
+        for quad8 in [0.0, 3.0] {
+            let gains = [
+                ("pass_rule", 5.0),
+                ("eight_rows_quad8", quad8),
+                ("eight_rows_quad4", 6.0),
+                ("gdp_waves_users", 4.0),
+            ];
+            let mut calls = Calls::new(4, 600);
+            // Of each call: on top of what it was measured, whether it is faster, and the rest.
+            let seen = [1, 2, 3].map(|_| {
+                let (done, now, open) = calls.call(&gains, 500, None);
+                let of: Vec<String> = upon(&done, "gdp_waves_users")
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let verdict = calls.progress.verdicts(4, false)["gdp_waves_users"].text();
+                (of.join(", "), verdict, now, open)
+            });
+            let want = |of: &str| {
+                (
+                    of.to_owned(),
+                    "faster by 3.8 %".to_owned(),
+                    on.to_vec(),
+                    None,
+                )
+            };
+            assert_eq!(seen, [want(beneath), want(""), want("")]);
+            // A state from before, in which it was measured too early.
+            let work = calls.progress.users.get_mut(&4).unwrap();
+            let block = work.blocks.get_mut("gdp_waves_users").unwrap();
+            block.upon = vec!["pass_rule".into()];
+            let done = calls.call(&gains, 500, None).0;
+            assert_eq!(upon(&done, "gdp_waves_users"), [beneath]);
+            let verdict = &calls.progress.verdicts(4, false)["gdp_waves_users"];
+            assert!(matches!(verdict, Verdict::Faster(_)), "{verdict:?}");
+        }
     }
 
     /// A wide switch that ended the program is left out, and the others go on.
@@ -2962,6 +3069,53 @@ mod tests {
         let p: Progress = serde_json::from_str(old).unwrap();
         assert_eq!(p.users[&1].not_together, ["join+moe_up"]);
         assert!(p.users[&1].small.is_none());
+    }
+
+    /// A state from before the rows were counted says nothing about wide passes: what it has of
+    /// writing is measured again, and nobody reads that the passes were too few.
+    #[test]
+    fn measurements_without_rows_are_taken_again() {
+        let gains = [("pass_rule", 5.0), ("eight_rows_quad8", 4.0)];
+        let mut calls = Calls::new(4, 600);
+        let (first, on, _) = calls.call(&gains, 500, None);
+        let (dir, key) = (calls.scratch.0.clone(), Key::sample());
+        let strip = |b: &mut Block| {
+            for r in [&mut b.before, &mut b.first, &mut b.second, &mut b.after] {
+                r.rows.clear();
+            }
+        };
+        let work = calls.progress.users.get_mut(&4).unwrap();
+        work.left_out.insert("mtp_context".into(), "why".into());
+        let whole = work.blocks["join_prompts"].clone();
+        work.blocks.values_mut().for_each(strip);
+        work.blocks.insert("join_prompts".into(), whole.clone());
+        work.together.iter_mut().for_each(|(_, b)| strip(b));
+        assert!(work.together.is_some());
+        // Passes that read prompts have no such rows, and `--long` counts none.
+        let mut bare = whole.clone();
+        strip(&mut bare);
+        let one = calls.progress.users.entry(1).or_default();
+        for n in ["gdp_beside", "join"] {
+            one.blocks.insert(n.into(), bare.clone());
+        }
+        one.small = Some(("join+moe_up".into(), bare.clone()));
+        one.long.insert(250_000, bare.clone());
+        calls.progress.save(&dir, &key).unwrap();
+
+        calls.progress = Progress::open(&dir, &key);
+        let one = &calls.progress.users[&1];
+        assert_eq!(one.blocks.keys().collect::<Vec<_>>(), ["gdp_beside"]);
+        assert!(one.small.is_none() && one.long.len() == 1);
+        let work = &calls.progress.users[&4];
+        assert_eq!(work.blocks, [("join_prompts".to_owned(), whole)].into());
+        assert!(work.together.is_none() && work.left_out.len() == 1);
+        for (name, verdict) in calls.progress.verdicts(4, false) {
+            assert!(!verdict.text().contains("too few"), "{name}: {verdict:?}");
+        }
+        let (again, now, open) = calls.call(&gains, 500, None);
+        assert_eq!((now, open), (on, None));
+        assert_eq!(again.len(), first.len() - 2, "{again:?}");
+        assert_eq!(upon(&again, "eight_rows_quad8"), ["pass_rule"]);
     }
 
     #[test]

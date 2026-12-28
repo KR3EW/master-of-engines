@@ -2,6 +2,9 @@
 //! rows of the backend. The answers are the same with `copy_numbered` and without, and with it
 //! they take fewer passes.
 
+#[path = "numbered/beside_first_token.rs"]
+mod beside_first_token;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +24,8 @@ const VOCAB: usize = 512;
 
 /// The answers a [`Scripted`] backend knows, by the last byte of the question.
 type Answers = HashMap<u8, Vec<u32>>;
+/// Hears of the rows of every pass and the tokens on the path of each, before they are answered.
+type Watch = Box<dyn FnMut(&[RowRequest], &[Vec<u32>]) + Send>;
 
 /// The toy backend with a mind of its own: it answers the last question with the answer known
 /// for it, computed from nothing but the tokens on the path of each row.
@@ -31,6 +36,7 @@ struct Scripted {
     pass: Vec<RowRequest>,
     /// Prompt tokens that were read, for each conversation in turn.
     read: Arc<Mutex<Vec<u32>>>,
+    watch: Option<Watch>,
 }
 
 impl Scripted {
@@ -86,6 +92,9 @@ impl Backend for Scripted {
             });
             out.push_row(&hidden, logits.as_deref(), None);
             paths.push(path);
+        }
+        if let Some(watch) = &mut self.watch {
+            watch(rows, &paths);
         }
         Ok(out)
     }
@@ -147,6 +156,7 @@ async fn serve(answers: &Answers, on: bool, users: usize, pass: Duration) -> The
         committed: HashMap::new(),
         pass: Vec::new(),
         read: Arc::clone(&read),
+        watch: None,
     };
     let config = EngineConfig {
         model_id: "toy".into(),

@@ -351,8 +351,11 @@ pub struct Args {
     priority: String,
     /// Copy files with line numbers also without them: where a message of the user or the result
     /// of a tool has at least four lines `12| text`, `12|text` or `12<tab>text` that count up,
-    /// an answer that writes the file again finds it as plain text and within JSON. The answers
-    /// are the same either way. Needs copied rows.
+    /// an answer that writes the file again finds it as plain text and within JSON. A message that
+    /// is JSON as a whole is looked through, JSON in the middle of other text is not. The answers
+    /// are the same as without the switch and with otherwise the same settings. Needs copied rows
+    /// and drafts (not `--draft off`), and is refused with `--copy-blocks`, also where `--tuned` or
+    /// a profile switches them on: blocks can change tokens.
     #[arg(long)]
     copy_numbered: bool,
     /// With --vision: longest side a picture is read with, in pixels (default 1540, the most the
@@ -503,12 +506,60 @@ fn grows_with_blocks(backend: &model::BackendArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// `--copy-numbered`, which is of use only where chains are copied at all.
-fn copies_numbered(args: &Args, backend: &model::BackendArgs) -> Result<bool, String> {
-    if args.copy_numbered && model::copy_rows(backend) == 0 {
+/// `--draft`, else what the device profile says, else `variable` (`MOE_DRAFT`).
+fn draft_policy(
+    args: &Args,
+    backend: &model::BackendArgs,
+    variable: Option<&str>,
+) -> Result<moe_engine::Policy, String> {
+    let text = args
+        .draft
+        .clone()
+        .or_else(|| backend.profile.as_ref().map(|p| p.policy()))
+        .or_else(|| variable.map(str::to_owned))
+        .unwrap_or_else(|| "gate".into());
+    model::parse_draft(&text).map_err(|error| {
+        if args.draft.is_none() && backend.profile.is_none() {
+            format!("MOE_DRAFT: {error}")
+        } else {
+            error
+        }
+    })
+}
+
+/// `--copy-numbered`, which is of use only where chains are copied at all, and keeps the tokens
+/// only without blocks: with more to copy from, more of an answer would be rounded their way.
+fn copies_numbered(
+    args: &Args,
+    backend: &model::BackendArgs,
+    variable: Option<&str>,
+) -> Result<bool, String> {
+    if !args.copy_numbered {
+        return Ok(false);
+    }
+    if model::copy_rows(backend) == 0 {
         return Err("--copy-numbered needs --copy-rows or --device-profile".into());
     }
-    Ok(args.copy_numbered)
+    if model::copy_blocks(backend) {
+        let instead = if backend.copy_blocks {
+            "leave out --copy-blocks"
+        } else if backend.tuned.is_some() {
+            "--tuned switched them on, leave it out"
+        } else {
+            "the device profile has them on, set \"copy_blocks\" to false there"
+        };
+        return Err(format!(
+            "--copy-numbered does not go with --copy-blocks, which can change tokens: {instead}"
+        ));
+    }
+    if draft_policy(args, backend, variable)? == moe_engine::Policy::Off {
+        return Err(
+            "--copy-numbered needs drafts, nothing is copied without them: leave out --draft off \
+             or MOE_DRAFT=off"
+                .into(),
+        );
+    }
+    Ok(true)
 }
 
 /// One sentence for the start log: what the free memory is enough for.
@@ -656,7 +707,8 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     backend.resolve_profile()?;
     grows_with_blocks(&backend)?;
-    let copy_numbered = copies_numbered(args, &backend)?;
+    let draft_variable = std::env::var("MOE_DRAFT").ok();
+    let copy_numbered = copies_numbered(args, &backend, draft_variable.as_deref())?;
     if backend.profile.is_some() && backend.vision.is_some() && !backend.rehearsal {
         // Known now, not after minutes of loading.
         return Err(
@@ -703,19 +755,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         Server::check_address(&config)
             .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
     }
-    let draft_text = args
-        .draft
-        .clone()
-        .or_else(|| backend.profile.as_ref().map(|p| p.policy()))
-        .or_else(|| std::env::var("MOE_DRAFT").ok())
-        .unwrap_or_else(|| "gate".into());
-    let draft = model::parse_draft(&draft_text).map_err(|error| {
-        if args.draft.is_none() && backend.profile.is_none() {
-            format!("MOE_DRAFT: {error}")
-        } else {
-            error
-        }
-    })?;
+    let draft = draft_policy(args, &backend, draft_variable.as_deref())?;
     // Without the file the server starts all the same and makes it when it is idle.
     let mut missing = None;
     if backend.rehearsal && backend.head_screen.take().is_some() {
@@ -1200,7 +1240,7 @@ mod tests {
         let on = |more: &[&str]| {
             let line = [&["serve", "--model", "m"], more].concat();
             let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
-            copies_numbered(&args, &args.backend)
+            copies_numbered(&args, &args.backend, None)
         };
         assert_eq!(on(&[]), Ok(false));
         assert_eq!(on(&["--copy-rows", "8"]), Ok(false));
@@ -1212,6 +1252,88 @@ mod tests {
             let e = on(none).unwrap_err();
             assert!(e.contains("--copy-rows"), "{e}");
         }
+    }
+
+    /// The arguments of a start with `--copy-numbered` for a model that does not exist: what is
+    /// refused before the load does not name the model.
+    fn numbered_start(more: &[&str]) -> Args {
+        let line = ["serve", "--model", "/nonexistent/model", "--copy-numbered"];
+        Line::try_parse_from([&line[..], more].concat())
+            .unwrap()
+            .args
+    }
+
+    /// Blocks round differently, whoever switched them on.
+    #[test]
+    fn numbered_files_do_not_go_with_blocks() {
+        let e = run(&numbered_start(&["--copy-rows", "8", "--copy-blocks"])).unwrap_err();
+        assert!(e.contains("leave out --copy-blocks"), "{e}");
+
+        // What `--tuned` puts there, with and without the switch among the measured ones.
+        let tuned = |switches: &[&'static str], more: &[&str]| {
+            let named = ["--device-profile", crate::profile::NAME];
+            let mut args = numbered_start(&[&named[..], more].concat());
+            let mut profile = crate::profile::preset().unwrap();
+            crate::tune_rules::apply(&mut profile, switches);
+            args.backend.tuned = Some(profile.to_string());
+            args
+        };
+        let e = run(&tuned(&["copy_blocks"], &[])).unwrap_err();
+        assert!(e.contains("--copy-blocks") && e.contains("--tuned"), "{e}");
+        let mut other = tuned(&["join"], &[]);
+        other.backend.resolve_profile().unwrap();
+        assert_eq!(copies_numbered(&other, &other.backend, None), Ok(true));
+
+        // A profile of one's own.
+        let mut profile = crate::profile::preset().unwrap();
+        profile["copy_blocks"] = true.into();
+        let file = std::env::temp_dir().join(format!("moe-numbered-{}.json", std::process::id()));
+        std::fs::write(&file, profile.to_string()).unwrap();
+        let said = run(&numbered_start(&[
+            "--device-profile",
+            file.to_str().unwrap(),
+        ]));
+        std::fs::remove_file(&file).unwrap();
+        let e = said.unwrap_err();
+        assert!(
+            e.contains("\"copy_blocks\"") && !e.contains("--tuned"),
+            "{e}"
+        );
+
+        // Without copied rows there are no blocks either, and nothing to copy.
+        let e = run(&tuned(&["copy_blocks"], &["--copy-rows", "0"])).unwrap_err();
+        assert!(e.contains("needs --copy-rows"), "{e}");
+    }
+
+    /// Without drafts no chain is copied. What counts is what the start would use.
+    #[test]
+    fn numbered_files_need_drafts() {
+        for off in ["off", "0"] {
+            let e = run(&numbered_start(&["--copy-rows", "8", "--draft", off])).unwrap_err();
+            assert!(e.contains("--copy-numbered needs drafts"), "{e}");
+        }
+        let with = |more: &[&str], variable| {
+            let mut args = numbered_start(more);
+            args.backend.resolve_profile().unwrap();
+            copies_numbered(&args, &args.backend, variable)
+        };
+        let rows = ["--copy-rows", "8"];
+        let e = with(&rows, Some("off")).unwrap_err();
+        assert!(e.contains("MOE_DRAFT"), "{e}");
+        assert_eq!(with(&rows, None), Ok(true));
+        assert_eq!(with(&rows, Some("2")), Ok(true));
+        // The command line and the profile win over the variable.
+        let named = [&rows[..], &["--draft", "gate"]].concat();
+        assert_eq!(with(&named, Some("off")), Ok(true));
+        let profile = ["--device-profile", crate::profile::NAME];
+        assert_eq!(with(&profile, Some("off")), Ok(true));
+        // Chains do not come from the draft sources.
+        let sources = [&rows[..], &["--draft-sources", "mtp"]].concat();
+        assert_eq!(with(&sources, None), Ok(true));
+        // Without the switch nothing changes.
+        let line = ["serve", "--model", "m", "--draft", "off", "--copy-blocks"];
+        let args = Line::try_parse_from(line).unwrap().args;
+        assert_eq!(copies_numbered(&args, &args.backend, None), Ok(false));
     }
 
     #[test]

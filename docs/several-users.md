@@ -130,11 +130,29 @@ or two of them then wait longer for their first token, those behind them less, s
 [Several users](device-profile.md#several-users).
 
 When nobody writes yet, the first answer also waits up to that pause: its prompt is read, and the server goes on with
-the next one. `--first-token-first on` (default `off`) gives it its first token at once. The next prompt waits for that
-one pass and no longer; while anybody writes nothing changes, and a request with
-[`--priority`](server.md#answers-somebody-waits-for) that waits is read first. The tokens are the same. Not measured on
-the device yet. Computed, a whole round takes about as long as before, or a little longer. A rate that counts from the
-first token of anybody looks lower with it, because that token comes sooner.
+the next one. `--first-token-first on` (default `off`, needs MoE 0.3.0) lets the server run a first writing pass
+before continuing with the next prompt. Once an answer is underway, the usual scheduling rules apply. This has not
+been measured on the device yet. We expect a whole round to take about as long as before, or a little longer.
+A rate measured from the first token can look lower just because that token comes sooner.
+
+What to expect of it:
+
+- **It is one pass, not the first word you see.** With reasoning on, the first token is the marker that opens the reasoning
+  (`[THINK]`), and it is not shown. The first visible text comes a pass later, after up to one more `--read-pause-ms` of
+  reading. One of the two pauses is gone, the other one stays.
+- **With `--join-prompts 8`, which `scripts/serve.sh` adds, it often changes nothing.** Short prompts that wait at the
+  same moment are read together, and their answers begin together. It counts only if other prompts are still unread then.
+- **Many requests for a single token get slower.** Writing begins anew with each of them, so each has a pass of its own
+  instead of one for several, and the last ones wait longer. Leave it off for those.
+- **[`--priority`](server.md#answers-somebody-waits-for):** with `asked` and `auto`, a waiting request marked with
+  `priority` prevents an unmarked answer from getting this extra preference. A short chat that `auto` prefers only
+  for its length does not. The time limit on reading still applies.
+- **`--background auto`:** if the request in the background is due for its pass at that moment, it has it right after the
+  first token, and the next prompt waits for both. That pass takes no long block of `--copy-blocks`. The order is the same
+  if reading the first prompt took longer than `--read-pause-ms`, or with `--read-pause-ms 0`.
+- **A group may need several passes.** If the answers do not all fit in one pass, the server normally schedules
+  more passes before it reads again. A background request that becomes due can take one of those later passes.
+  With `--read-pause-ms 0` the server reserves no extra passes for the rest of the group.
 
 ## Measured with 0.1.2
 
