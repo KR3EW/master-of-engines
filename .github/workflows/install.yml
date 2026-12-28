@@ -1,6 +1,7 @@
 # Do the scripts and the container work for somebody who comes along? Installs the published release
-# in fresh containers of distributions, starts its programs and removes them again, then builds the
-# container of container/ and lets the server in it answer with a tiny test model on the processor.
+# in fresh containers of distributions, starts its programs, lets `moe prepare` make the weights of a
+# tiny test model, and removes everything again. Then builds the container of container/ and lets the
+# server in it answer with the same model on the processor.
 #
 # There is no GPU here: this says that the programs start, not that they compute right or fast on
 # the device. Security notes: see ci.yml. Nothing is published.
@@ -101,7 +102,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install, start and remove the release
+      - name: Restore the tiny test model
+        if: matrix.what == 'all'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tiny-model
+          key: tiny-model-${{ runner.os }}-${{ hashFiles('.github/scripts/fetch-tiny-model.sh') }}
+
+      - name: Fetch and verify the tiny test model
+        if: matrix.what == 'all'
+        run: bash .github/scripts/fetch-tiny-model.sh tiny-model
+
+      - name: Install, start, prepare and remove the release
         env:
           IMAGE: ${{ matrix.image }}
           PREPARE: ${{ matrix.prepare }}
@@ -112,7 +124,7 @@ jobs:
             useradd --create-home visitor
             cd /
             exec setpriv --reuid visitor --regid visitor --clear-groups --no-new-privs \
-              bash /repo/.github/scripts/test-install.sh /repo/scripts "$WHAT"
+              bash /repo/.github/scripts/test-install.sh /repo/scripts "$WHAT" /repo/tiny-model
           ' | tee "$RUNNER_TEMP/output.txt"
           { echo '```'; grep -E '^(PASSED|ALL|FAILED)' "$RUNNER_TEMP/output.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
