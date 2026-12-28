@@ -36,8 +36,9 @@ One AMD Radeon 8060S with 128 GB. In brackets: the range we think possible.
   writing, `prefill.experts_beside` could change the reading of prompts by -0.6 to +2.8 %, and `write.fast.expert_start` = `all`
   a step of writing by about nothing (0.4 ms shorter to 0.5 ms longer).
 - **"Out of the box" is `moe serve` with the device profile, about the speed of 0.2.0.** The gains need switches that are off by
-  default. `moe tune` measures them on your machine and keeps only what helps; those of the last column need
-  `--allow-rounding`, the last two rows `--long`.
+  default. `scripts/serve.sh` and the container turn nearly all of them on, `write.fast.ahead` = `tables` and those of the last
+  column too, without having measured anything. `moe tune` measures them on your machine and keeps only what helps; those of the
+  last column need `--allow-rounding`, the last two rows `--long`.
 - **Two and more users** are counted from the first word of the first user, when others may still be waiting for theirs. Counted like
   that, 0.1.2 reached 106.7 with two users (measured). In German two users get about 100.
 - **Four and eight users gain mostly because all of them begin to write sooner,** not because each one writes faster.

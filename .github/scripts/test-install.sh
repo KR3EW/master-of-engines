@@ -45,7 +45,7 @@ if [ "$WHAT" = refuses ]; then
 fi
 
 expect 0 "$S/install.sh" --dry-run
-says "would install 0.2.5"
+says "would install 0.2.6"
 empty_home
 passed "--dry-run writes nothing"
 
@@ -78,8 +78,8 @@ for f in .cache/moe/x models/m/params.json .local/share/moe-models/y; do echo ke
 
 expect 0 "$S/install.sh"
 says "Installed"
-[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.5" ] || fail "the link does not start the program"
-passed "0.2.5 is installed and starts"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.6" ] || fail "the link does not start the program"
+passed "0.2.6 is installed and starts"
 
 M="$D/current/moe"
 expect 0 "$M" doctor
@@ -92,7 +92,7 @@ says "is installed already"
 passed "a second time changes nothing"
 
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
-says "$D/current/moe serve --model $HOME/models/m --device-profile $S/radeon-8060s-all.json"
+says "$D/current/moe serve --model $HOME/models/m --device-profile $S/radeon-8060s-all-0.2.6.json --kernel-cache"
 says "--pass-rule cost --join-prompts 8 --copy-blocks --users 4"
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --grow-context --pass-rule=count
 says "--join-prompts 8 --grow-context --pass-rule=count"
@@ -114,15 +114,9 @@ says "TimeoutStopSec=106"
 says "\"$HOME/models/a b%%c\""
 expect 0 "$S/serve.sh" --unit "$HOME/models/m"
 says "TimeoutStopSec=45"
-# The command came with 0.2.6. Without it the script says so instead of starting a server.
-if "$M" prepare --help >/dev/null 2>&1; then
-  expect 0 "$S/serve.sh" --prepare --print "$HOME/models/a b%c" --accuracy close
-  says "prepare --model"
-  says "--accuracy close"
-else
-  expect 1 "$S/serve.sh" --prepare "$HOME/models/m"
-  says "has no such command"
-fi
+expect 0 "$S/serve.sh" --prepare --print "$HOME/models/a b%c" --accuracy close
+says "prepare --model"
+says "--accuracy close"
 expect 2 "$S/serve.sh" --prepare --unit "$HOME/models/m"
 passed "serve.sh: command and service"
 
@@ -130,14 +124,38 @@ passed "serve.sh: command and service"
 got=0
 timeout 60 "$S/serve.sh" "$HOME/models/m" </dev/null >"$W/none.log" 2>&1 || got=$?
 sed 's/^/    /' "$W/none.log" | tail -n 5
+grep -q "closer weights are not made yet" "$W/none.log" || fail "no word about --prepare before the first start"
 [ "$got" -ne 0 ] && [ "$got" -ne 124 ] || fail "a model that is none ended with $got"
 passed "a model that is none is refused by the server (status $got)"
 
-expect 0 "$S/install.sh" --version 0.2.0
-says "before: 0.2.5"
-[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.0" ] || fail "0.2.0 is not in use"
+# Newer scripts with the version before: it does not start with a switch it does not know, so it has to get
+# its own file. A service that was written for it names that file, which therefore stays as it is.
+expect 0 "$S/install.sh" --version 0.2.5
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.5" ] || fail "0.2.5 is not in use"
+expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
+says "--device-profile $S/radeon-8060s-all.json --kernel-cache"
+says "--copy-blocks --users 4"
+[ "$(sha256sum <"$S/radeon-8060s-all.json" | cut -d ' ' -f 1)" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] ||
+  fail "the file of 0.2.5 was changed; put new switches into that of a newer version"
+expect 1 "$S/serve.sh" --prepare "$HOME/models/m"
+says "has no such command"
 expect 0 "$S/install.sh"
-[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.5" ] || fail "0.2.5 is not in use again"
+says "before: 0.2.5"
+says "serve.sh --prepare"
+expect 0 "$S/install.sh" --uninstall --version 0.2.5
+passed "0.2.5 with these scripts gets its own switches; the update to 0.2.6"
+
+expect 0 "$S/install.sh" --version 0.2.0
+says "before: 0.2.6"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.0" ] || fail "0.2.0 is not in use"
+expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
+says "moe 0.2.0 is installed"
+says "--device-profile radeon-8060s --kernel-cache $D/current/moe-kernel-cache-radeon-8060s/kernel-cache --users 4"
+if grep -qF -e --copy-blocks -e 8060s-all <<<"$out"; then fail "0.2.0 gets switches it does not know"; fi
+expect 0 "$S/serve.sh" --switches-off --print "$HOME/models/m"
+if grep -qF "is installed" <<<"$out"; then fail "a note nobody needs"; fi
+expect 0 "$S/install.sh"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.6" ] || fail "0.2.6 is not in use again"
 passed "to the old version and back"
 
 echo mine >"$D/versions/0.2.0/mine.txt"
@@ -146,31 +164,31 @@ expect 0 "$S/install.sh" --uninstall --version 0.2.0
 says "was changed after the installation"
 [ -f "$D/versions/0.2.0/mine.txt" ] && [ -f "$D/versions/0.2.0/NOTICE" ] || fail "a file of the user is gone"
 [ ! -e "$D/versions/0.2.0/moe" ] || fail "the program is still there"
-[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.5" ] || fail "the other version suffered"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.6" ] || fail "the other version suffered"
 expect 1 "$S/install.sh" --version 0.2.0
 says "Nothing was changed"
 passed "--uninstall leaves files that were added or changed"
 
 # A list that leads out of the directory is not followed.
-cp "$D/versions/0.2.5/installed.sha256" "$W/list"
-printf '%064d  ../../../../../models/m/params.json\n' 0 >>"$D/versions/0.2.5/installed.sha256"
-expect 0 "$S/install.sh" --uninstall --version 0.2.5
+cp "$D/versions/0.2.6/installed.sha256" "$W/list"
+printf '%064d  ../../../../../models/m/params.json\n' 0 >>"$D/versions/0.2.6/installed.sha256"
+expect 0 "$S/install.sh" --uninstall --version 0.2.6
 says "has no sound list"
-[ -e "$D/versions/0.2.5/moe" ] || fail "files were removed by a list that is not sound"
-cp "$W/list" "$D/versions/0.2.5/installed.sha256"
+[ -e "$D/versions/0.2.6/moe" ] || fail "files were removed by a list that is not sound"
+cp "$W/list" "$D/versions/0.2.6/installed.sha256"
 passed "a list that leads out of its directory is refused"
 
 if [ -d /proc/self ]; then
   # Something in the directory that runs for a while.
-  cp "$BASH" "$D/versions/0.2.5/busy"
-  "$D/versions/0.2.5/busy" -c 'while :; do sleep 1; done' &
+  cp "$BASH" "$D/versions/0.2.6/busy"
+  "$D/versions/0.2.6/busy" -c 'while :; do sleep 1; done' &
   sleeper=$!
   sleep 1
-  expect 1 "$S/install.sh" --uninstall --version 0.2.5
+  expect 1 "$S/install.sh" --uninstall --version 0.2.6
   says "is running"
   kill "$sleeper"
   wait "$sleeper" 2>/dev/null || true
-  rm -f "$D/versions/0.2.5/busy"
+  rm -f "$D/versions/0.2.6/busy"
   passed "nothing is removed while it runs"
 fi
 

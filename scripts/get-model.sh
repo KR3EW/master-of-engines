@@ -210,4 +210,5 @@ while read -r sum bytes name; do
 done <<<"$FILES"
 
 echo "The model is complete, and every file is right: $DIR"
-echo "Next: scripts/serve.sh \"$DIR\""
+echo "Next, once: scripts/serve.sh --prepare \"$DIR\" (closer weights; needs moe 0.2.6)"
+echo "Then:       scripts/serve.sh \"$DIR\""

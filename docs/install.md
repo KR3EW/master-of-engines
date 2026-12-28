@@ -39,7 +39,7 @@ scripts/install.sh --dry-run
 scripts/install.sh
 ```
 
-It loads release 0.2.5 (18 MB) from GitHub, compares it with a checksum written in the script and puts it into
+It loads release 0.2.6 (19 MB) from GitHub, compares it with a checksum written in the script and puts it into
 `~/.local/share/moe`, with a link `~/.local/bin/moe`. It needs no root and changes nothing else.
 
 | Option | |
@@ -54,8 +54,8 @@ The seven files of a release belong together. The kernel cache of another versio
 
 ```sh
 mkdir -p ~/moe && cd ~/moe
-B=https://github.com/KR3EW/master-of-engines/releases/download/v0.2.5
-curl -fL --remote-name-all "$B"/{SHA256SUMS,LICENSE,NOTICE,THIRD-PARTY-LICENSES.txt,moe,moe-bench,moe-kernel-cache-radeon-8060s-18f11af797eb.tar.xz}
+B=https://github.com/KR3EW/master-of-engines/releases/download/v0.2.6
+curl -fL --remote-name-all "$B"/{SHA256SUMS,LICENSE,NOTICE,THIRD-PARTY-LICENSES.txt,moe,moe-bench,moe-kernel-cache-radeon-8060s-38983cb5b211.tar.xz}
 
 sha256sum --check SHA256SUMS          # every line has to say OK
 chmod +x moe moe-bench
@@ -77,9 +77,10 @@ use are still those of your machine. There is no ready image; you build it from 
 first.
 
 ```sh
-docker build -t moe:0.2.5 -f container/Containerfile scripts
-MODEL_DIR=~/models/mistral5-nano RENDER_GID="$(stat -c %g /dev/dri/renderD128)" \
-  docker compose -f container/compose.yaml up
+docker build -t moe:0.2.6 -f container/Containerfile scripts
+export MODEL_DIR=~/models/mistral5-nano RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
+docker compose -f container/compose.yaml run --rm moe prepare --model /model    # once, see step 4
+docker compose -f container/compose.yaml up
 ```
 
 - The port is open on `127.0.0.1` of your machine only, the model can only be read. `MOE_PORT` sets another port.
@@ -159,7 +160,7 @@ By default MoE takes up to 85 GB, because it keeps finished conversations. `--ho
 
 | Take | If you want |
 |---|---|
-| [0.2.5](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.5) | the repairs and all options of this documentation. Nothing new in it has run on a device |
+| [0.2.6](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.6) | the repairs and all options of this documentation. Nothing new in it has run on a device |
 | [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0) | the last version with measured speed. It was measured with the build before its last changes |
 | [0.1.2](https://github.com/KR3EW/master-of-engines/releases/tag/v0.1.2) | the last version whose attached program was itself measured |
 
@@ -171,7 +172,9 @@ For an older version follow the README of that version; many options here are ne
 2. Stop the server with Ctrl-C and wait until it has ended.
 3. `git pull`, then `scripts/install.sh` again. The new version goes beside the old one; `scripts/install.sh --version 0.2.0` goes
    back. By hand: put the files of the new release into a new directory. Program and kernel cache always change together.
-4. If you use `--tuned`, run `moe tune` again. Its results hold for one version. Until then the server starts without them and
+4. **From 0.2.5 or older:** run `scripts/serve.sh --prepare` once, as in [step 4](#4-prepare-once). Since 0.2.6 the default is
+   `--accuracy fast`, and answers change. `--accuracy plain` keeps those of before and needs no file.
+5. If you use `--tuned`, run `moe tune` again. Its results hold for one version. Until then the server starts without them and
    says so.
 
 Conversations you kept with `--disk-keep restarts` are read again from their text once. The model stays.

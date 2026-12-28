@@ -10,7 +10,7 @@
 MoE runs large Mixture-of-Experts language models on your own machine, straight from the files the model vendor
 published. It is a single program with an OpenAI-compatible server, written from scratch in Rust and Vulkan.
 
-> **Status: 0.2.5, early.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S, 128 GB).
+> **Status: 0.2.6, early.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S, 128 GB).
 > **Nothing new in 0.2.2 or later has ever run on a real device**: our only test machine is broken. The last version with
 > measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0).
 > [You can help](docs/help-us-test.md).
@@ -28,8 +28,9 @@ You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of di
 ```sh
 git clone https://github.com/KR3EW/master-of-engines && cd master-of-engines
 scripts/install.sh --dry-run                     # looks at your system, changes nothing
-scripts/install.sh                               # loads 0.2.5 and checks it; no root needed
+scripts/install.sh                               # loads 0.2.6 and checks it; no root needed
 scripts/get-model.sh ~/models/mistral5-nano      # 63 GB; asks first
+scripts/serve.sh --prepare ~/models/mistral5-nano  # once: closer weights, ten minutes to an hour (estimated)
 scripts/serve.sh ~/models/mistral5-nano          # loading takes minutes
 ```
 

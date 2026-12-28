@@ -7,8 +7,8 @@ your machine is changed.
 There is no image to download. You build it yourself, and nothing for that needs the GPU:
 
 ```sh
-docker build -t moe:0.2.5 -f container/Containerfile scripts
-docker run --rm moe:0.2.5                 # moe doctor: opens no device
+docker build -t moe:0.2.6 -f container/Containerfile scripts
+docker run --rm moe:0.2.6                 # moe doctor: opens no device
 ```
 
 To run the server, see the first lines of [compose.yaml](compose.yaml). Among them is `moe prepare`, once before the first

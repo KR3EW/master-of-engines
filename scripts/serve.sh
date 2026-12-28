@@ -23,8 +23,8 @@ usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options
   --unit      write a systemd user service for the command to the output, start nothing
   --help      this text; those of the server: moe serve --help
 
-The switches are in scripts/radeon-8060s-all.json, --pass-rule cost, --join-prompts and, without
---grow-context, --copy-blocks. Some of them round differently, so single words of an answer can
+The switches are in scripts/radeon-8060s-all-0.2.6.json (for moe 0.2.5: radeon-8060s-all.json),
+--pass-rule cost, --join-prompts and, without --grow-context, --copy-blocks. Some of them round differently, so single words of an answer can
 differ from those without. With --tuned, --accuracy close or another version than 0.2.5 and 0.2.6 they
 stay off.
 
@@ -132,13 +132,23 @@ for option in "$@"; do
   esac
   previous="$option"
 done
-# The file fits these versions only.
-case "$("$moe" --version 2>/dev/null || true)" in
-"moe 0.2.5" | "moe 0.2.6") ;;
-*) SWITCHES=0 ;;
+# A version does not start with a switch it does not know, so each has a file of its own. The one of
+# 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
+version="$("$moe" --version 2>/dev/null || true)"
+switches=""
+case "$version" in
+"moe 0.2.6") switches=radeon-8060s-all-0.2.6.json ;;
+"moe 0.2.5") switches=radeon-8060s-all.json ;;
+*)
+  if [ "$SWITCHES" = 1 ]; then
+    echo "note     ${version:-an unknown version} is installed. The switches of this script are for moe 0.2.5 and" \
+      "0.2.6, so they stay off, and it can be slower. scripts/install.sh installs 0.2.6" >&2
+  fi
+  SWITCHES=0
+  ;;
 esac
 if [ "$SWITCHES" = 1 ]; then
-  profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/radeon-8060s-all.json"
+  profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$switches"
   [ -f "$profile" ] || die "$profile is missing. --switches-off does without it"
   case "$given" in *" --pass-rule "* | *" --pass-users "* | *" --draft-users "*) ;; *) more+=(--pass-rule cost) ;; esac
   case "$given" in *" --join-prompts "*) ;; *) more+=(--join-prompts 8) ;; esac
@@ -224,6 +234,17 @@ start)
   if [ "$SWITCHES" = 1 ]; then
     echo "Nearly all switches for speed are on. They have never run on a device; --switches-off starts without them." >&2
   fi
+  # Only a hint: whether a file fits this model, the server finds out itself.
+  case "$given" in
+  *" --accuracy "* | *" --pack-cache "* | *" --tier "* | *" --plan-only "*) ;;
+  *)
+    if [ "$version" = "moe 0.2.6" ] &&
+      ! compgen -G "${XDG_CACHE_HOME:-$HOME/.cache}/moe/fast-v1-*.moepack" >/dev/null; then
+      echo "The closer weights are not made yet: this start uses others, and the next one gives other answers." \
+        "To avoid that, stop here and run scripts/serve.sh --prepare first." >&2
+    fi
+    ;;
+  esac
   export MOE_HOST=127.0.0.1
   exec "${command[@]}"
   ;;

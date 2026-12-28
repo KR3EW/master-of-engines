@@ -14,7 +14,7 @@ name: moe
 
 services:
   moe:
-    image: moe:0.2.5
+    image: moe:0.2.6
     build:
       context: ../scripts
       dockerfile: ../container/Containerfile
@@ -24,7 +24,7 @@ services:
       - --model-id=mistral5-nano
       # Nearly all switches for speed on. They have never run on a device. To do without them, write
       # --device-profile=radeon-8060s and leave out the three options below it.
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.2.6.json
       - --pass-rule=cost
       - --join-prompts=8
       - --copy-blocks

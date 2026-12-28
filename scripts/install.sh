@@ -11,7 +11,7 @@ export LC_ALL=C
 umask 022
 
 REPO_URL="https://github.com/KR3EW/master-of-engines"
-DEFAULT_VERSION="0.2.5"
+DEFAULT_VERSION="0.2.6"
 # What the device profile was measured with. It takes no other version, not even a later one.
 MESA="26.3.2"
 CACHE_NAME="moe-kernel-cache-radeon-8060s"
@@ -26,7 +26,7 @@ usage: scripts/install.sh [--dry-run] [--version V] [--dir DIR] [--no-link]
        scripts/install.sh --uninstall [--version V] [--dir DIR] [--dry-run]
 
   --dry-run      look at the system and say what would be done; load and write nothing
-  --version V    the version to install or to remove: 0.2.5 (default) or 0.2.0,
+  --version V    the version to install or to remove: 0.2.6 (default), 0.2.5, or 0.2.0,
                  the last version whose speed was measured on a device
   --dir DIR      where to install (default: \$XDG_DATA_HOME/moe or ~/.local/share/moe)
   --no-link      do not make the link ~/.local/bin/moe
@@ -44,6 +44,10 @@ EOF
 # The SHA-256 of the file SHA256SUMS of a release, and the name of its kernel cache.
 release() {
   case "$1" in
+  0.2.6)
+    SUMS_SHA256="d3764136175524504bd2964f5c0465a9005aaea2ef4ffc3b00e47623bfa987a3"
+    CACHE_FILE="$CACHE_NAME-38983cb5b211.tar.xz"
+    ;;
   0.2.5)
     SUMS_SHA256="dffef10bac3c637e3e38deef024b4648c982f63b17e48ff18e7996d2a4015e5a"
     CACHE_FILE="$CACHE_NAME-18f11af797eb.tar.xz"
@@ -482,7 +486,7 @@ if [ "$UNINSTALL" = 1 ]; then
   uninstall
   exit 0
 fi
-release "$VERSION" || wrong_call "this script knows the versions 0.2.5 and 0.2.0, not $VERSION"
+release "$VERSION" || wrong_call "this script knows the versions 0.2.6, 0.2.5 and 0.2.0, not $VERSION"
 
 check_platform
 check_tools
@@ -517,4 +521,9 @@ if [ "$WARNINGS" -gt 0 ]; then
 else
   echo "Installed."
 fi
-echo "Next: scripts/get-model.sh loads the model (63 GB), scripts/serve.sh starts the server."
+echo "Next: scripts/get-model.sh loads the model (63 GB), if it is not there yet."
+if "$DIR/current/moe" prepare --help >/dev/null 2>&1; then
+  echo "Then once, while no server runs: scripts/serve.sh --prepare makes closer weights on this machine."
+  echo "Without it the first start answers with other weights than all later ones."
+fi
+echo "Then scripts/serve.sh starts the server."

@@ -1,6 +1,6 @@
 # MoE 0.2.0: old and new defaults
 
-The last version with measured speed. 0.2.2 to 0.2.5 are not measured. The device: Ryzen AI Max+ 395, Radeon 8060S, 128 GB,
+The last version with measured speed. 0.2.2 and later are not measured. The device: Ryzen AI Max+ 395, Radeon 8060S, 128 GB,
 about 90 W, RADV (Mesa 26.3.2).
 
 One program with the defaults of 0.1.2 and with those of 0.2.0, on December 23, 2026, one user, one start after the

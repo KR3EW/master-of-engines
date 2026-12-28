@@ -592,7 +592,7 @@ What they give, against our exact mode and against the published weights, is in 
   for both. The file of `--head-screen` serves every choice here.
 - **Other commands** (`moe generate`, `moe batch`) make a missing file first if `--accuracy` is named. Without it they use
   the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later.
-- **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all.json`, and with
+- **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.2.6.json`, and with
   `--prompt-weights original`.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
   `write` it is refused.
