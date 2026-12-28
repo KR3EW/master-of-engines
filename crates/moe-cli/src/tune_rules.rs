@@ -78,6 +78,7 @@ pub enum Need {
     Amount(&'static str, f64),
 }
 
+#[derive(Clone, Copy)]
 pub struct Switch {
     pub name: &'static str,
     pub part: Part,
@@ -442,6 +443,12 @@ pub const SWITCHES: &[Switch] = &[
         Write("mtp_context", "rows"),
         &[Amount(PASS[2].0, 0.3), Amount(PASS[3].0, 0.3)],
     ),
+    switch(
+        "draft_order_users",
+        Together,
+        Write("draft_order", "chains"),
+        &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
+    ),
     // Behind the others: what rounds differently shares no measurement with its neighbours.
     rounds(switch(
         "mul_add_waves_users",
@@ -568,12 +575,18 @@ pub fn apply(profile: &mut Value, names: &[&str]) {
     }
 }
 
+/// Passes of so many rows a reading needs before their mean time says anything.
+pub const ENOUGH: u64 = 20;
+
 /// What one set of runs gave.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub values: BTreeMap<String, f64>,
     /// Digest of the tokens of every answer.
     pub answers: BTreeMap<String, String>,
+    /// How many write passes had so many rows, and the milliseconds of one on average.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rows: BTreeMap<u64, (u64, f64)>,
 }
 
 impl Reading {
@@ -645,6 +658,9 @@ impl Likeness {
 
 impl Block {
     fn four(&self, measure: &str) -> Option<[f64; 4]> {
+        if measure == WIDE {
+            return self.wide();
+        }
         let v = |r: &Reading| r.values.get(measure).copied().filter(|v| *v > 0.0);
         Some([
             v(&self.before)?,
@@ -714,6 +730,8 @@ pub enum Verdict {
     NotFaster,
     /// Better on average, but not beyond the spread of equal measurements.
     WithinNoise,
+    /// Faster, but in passes of other rows, which chance can do as well.
+    OtherRows(String),
     /// Faster in one thing and slower in another.
     SlowerElsewhere(String),
     /// Answers with other tokens.
@@ -733,6 +751,9 @@ impl Verdict {
             Verdict::NotFaster => "not faster, or by too little".into(),
             Verdict::WithinNoise => "unclear: within the spread of equal measurements".into(),
             Verdict::SlowerElsewhere(m) => format!("faster, but {m} got worse"),
+            Verdict::OtherRows(rows) => format!(
+                "unclear: the passes had other rows, which alone changes the speed ({rows})"
+            ),
             Verdict::OtherTokens => "LOCKED: other tokens".into(),
             Verdict::MoreThanRounding(why) => format!("LOCKED: {why}"),
             Verdict::RoundsDifferently(g) => {
@@ -761,6 +782,8 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
     }
     let noise = |m: &str| Noise::of(blocks.iter().copied(), m);
     let (mut best, mut unclear, mut seen) = (None::<f64>, false, false);
+    let uneven = block.uneven(rows_with(&[s.name]));
+    let mut by_rows = false;
     for need in s.needs {
         let (Percent(measure, least) | Amount(measure, least)) = *need;
         let Some((percent, amount, agree)) = block.gain(measure) else {
@@ -777,6 +800,11 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
         }
         match noise(measure) {
             Some(n) if agree && percent > n.bar(s.needs.len()) => {
+                // The time of a pass is one of equal rows.
+                if uneven && by_speed(measure) {
+                    by_rows = true;
+                    continue;
+                }
                 best = Some(best.map_or(percent, |b| b.max(percent)));
             }
             _ => unclear = true,
@@ -785,6 +813,8 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
     let Some(best) = best else {
         return if !seen {
             Verdict::NotMeasured("the passes it changes did not occur".into())
+        } else if by_rows {
+            Verdict::OtherRows(block.rows_text().unwrap_or_default())
         } else if unclear {
             Verdict::WithinNoise
         } else {
@@ -798,6 +828,11 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
         return Verdict::RoundsDifferently(best);
     }
     Verdict::Faster(best)
+}
+
+/// Whether the number of rows of the passes changes this measure.
+fn by_speed(measure: &str) -> bool {
+    measure.ends_with("_per_s")
 }
 
 /// Whether a user notices this measure. The time of a pass is none: a switch that shares passes
@@ -879,15 +914,30 @@ pub fn together(verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
         .collect()
 }
 
-/// Those of [`Switch::upon`] that have won.
+/// Those of [`Switch::upon`] that have won, and of two that exclude each other the better one.
 pub fn won(s: &Switch, verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
-    let has = |n: &&&str| matches!(verdicts.get(**n), Some(Verdict::Faster(_)));
+    let gain = |n: &str| match verdicts.get(n) {
+        Some(Verdict::Faster(g)) => Some(*g),
+        _ => None,
+    };
+    let beaten = |n: &str| {
+        let other = |pair: &[&'static str; 2]| match pair {
+            [a, b] if *a == n => Some(*b),
+            [a, b] if *b == n => Some(*a),
+            _ => None,
+        };
+        let others = EITHER.iter().filter_map(other);
+        let mut others = others.filter(|o| s.upon.contains(o));
+        others.any(|o| gain(o) > gain(n))
+    };
+    let has = |n: &&&str| gain(n).is_some() && !beaten(n);
     s.upon.iter().filter(has).copied().collect()
 }
 
 /// Whether all winners at once are as good as they were one by one: the same tokens, nothing
 /// clearly slower and something clearly faster.
-pub fn judge_together(block: &Block, blocks: &[&Block], rounds: bool) -> Result<(), String> {
+pub fn judge_together(block: &Block, blocks: &[&Block], names: &[&str]) -> Result<(), String> {
+    let rounds = names.iter().any(|n| find(n).is_some_and(|s| s.rounds));
     if block.before.answers != block.after.answers || block.first.answers != block.second.answers {
         return Err("answers are not repeatable".into());
     }
@@ -900,21 +950,221 @@ pub fn judge_together(block: &Block, blocks: &[&Block], rounds: bool) -> Result<
     if let Some(measure) = slower(block, blocks, rounds) {
         return Err(format!("{measure} got worse"));
     }
-    let faster = block.before.values.keys().filter(|m| counts(m)).any(|m| {
+    let gains = |m: &&String| {
         let noise = Noise::of(blocks.iter().copied(), m);
         matches!((block.gain(m), noise), (Some((percent, _, true)), Some(n))
             if percent >= LEAST && percent > n.bar(1))
-    });
-    if faster {
+    };
+    let measures = block.before.values.keys().filter(|m| counts(m));
+    let faster: Vec<&String> = measures.filter(gains).collect();
+    let uneven = block.uneven(rows_with(names));
+    if faster.iter().any(|m| !(uneven && by_speed(m))) {
         Ok(())
+    } else if !faster.is_empty() {
+        Err(Verdict::OtherRows(block.rows_text().unwrap_or_default()).text())
     } else {
         Err("no gain beyond the noise".into())
     }
 }
 
+const RULE: &str = "pass_rule";
+
+/// A switch as it is measured with this many users. With two and four the rule that shares the
+/// passes comes first, and what depends on them is measured with the rule that won.
+pub fn here(s: &Switch, users: u32) -> Switch {
+    let (needs, upon): (&[Need], &[&str]) = match (users, s.name) {
+        // Both make drafts beside others pay.
+        (2, RULE) => (s.needs, &["draft_group_together"]),
+        (2 | 4, "draft_order_users") => {
+            (s.needs, &[RULE, "draft_group_together", "draft_group_kept"])
+        }
+        (4, "eight_rows_quad8" | "eight_rows_quad4" | "expert_start") => {
+            (&[Amount(WIDE, 1.0)], &[RULE])
+        }
+        (4, "draft_group_together" | "draft_group_kept" | "expert_start_all_users") => {
+            (s.needs, &[RULE])
+        }
+        // It takes the GDP input from the kernels for eight rows.
+        (4, "gdp_waves_users") => (
+            &[Amount(PASS[2].0, 0.3), Amount(WIDE, 1.0)],
+            &[RULE, "eight_rows_quad8", "eight_rows_quad4"],
+        ),
+        _ => (s.needs, s.upon),
+    };
+    Switch { needs, upon, ..*s }
+}
+
+/// Fewest rows of the passes a switch changes, where only [`RULE`] makes passes so wide: with
+/// four users no other rule drafts while all of them write.
+fn least_rows(name: &str, users: u32) -> Option<u64> {
+    match (users, name) {
+        (4, "eight_rows_quad8" | "eight_rows_quad4" | "expert_start" | "draft_order_users") => {
+            Some(5)
+        }
+        // Two drafts are the smallest group.
+        (4, "draft_group_together" | "draft_group_kept") => Some(6),
+        _ => None,
+    }
+}
+
+/// Whether a switch does nothing without `--pass-rule cost`.
+pub fn needs_rule(name: &str, users: u32) -> bool {
+    least_rows(name, users).is_some()
+}
+
+/// Whether the passes a switch changes can occur with this many users under any rule.
+pub fn possible(s: &Switch, users: u32) -> bool {
+    match s.name {
+        // At most four rows with two users, drafts included.
+        "eight_rows_quad8" | "eight_rows_quad4" | "expert_start" => users > 2,
+        // Eight users fill a pass without drafts. Nearly every pass has eight rows then, where
+        // both values of `expert_start` do the same.
+        "draft_group_together"
+        | "draft_group_kept"
+        | "draft_order_users"
+        | "expert_start_all_users" => users < 8,
+        _ => true,
+    }
+}
+
+/// Whether they do occur. `rule`: the measurement of `pass_rule`, if that has won. Both readings
+/// with it must have had such passes: the rule makes them only where they pay.
+pub fn occurs(s: &Switch, users: u32, rule: Option<&Block>) -> bool {
+    let seen = |least: u64, r: &Reading| {
+        let passes: u64 = r.rows.range(least..).map(|(_, (n, _))| n).sum();
+        passes >= ENOUGH
+    };
+    possible(s, users)
+        && least_rows(s.name, users).is_none_or(|least| {
+            rule.is_some_and(|b| seen(least, &b.first) && seen(least, &b.second))
+        })
+}
+
+/// These switches when one of them goes: what does nothing without it goes too.
+pub fn without(names: &[&'static str], goes: &str, users: u32) -> Vec<&'static str> {
+    let stays = |n: &&str| *n != goes && !(goes == RULE && needs_rule(n, users));
+    names.iter().copied().filter(stays).collect()
+}
+
+/// Mean time of the passes of five to eight rows, which go through the same kernels. Every number
+/// of rows weighs the same in all four readings, so more short passes are no gain.
+pub const WIDE: &str = "pass_5_to_8_rows_ms";
+
+/// What a switch does to the number of rows of the passes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rows {
+    /// Nothing: other rows are chance.
+    Same,
+    /// It makes drafts or their beginning cheaper, so there may be more of them in both readings.
+    Moved,
+    /// Other rows are what it is for, or its answers have other words.
+    Chosen,
+}
+
+fn rows_with(names: &[&str]) -> Rows {
+    let of = |n: &&str| match *n {
+        RULE => Rows::Chosen,
+        n if find(n).is_some_and(|s| s.rounds) => Rows::Chosen,
+        "draft_group_together" | "draft_group_kept" | "join_prompts" => Rows::Moved,
+        _ => Rows::Same,
+    };
+    names.iter().map(of).max().unwrap_or(Rows::Same)
+}
+
+/// Share of the passes that may have other rows between two readings. The same answer in passes
+/// of other rows takes another time without any switch; so few of them are worth less than
+/// [`LEAST`].
+const OTHER_ROWS: f64 = 0.1;
+
+impl Reading {
+    /// The share of every number of rows.
+    fn shares(&self) -> BTreeMap<u64, f64> {
+        let all: u64 = self.rows.values().map(|(n, _)| n).sum();
+        let share = |(rows, (n, _)): (&u64, &(u64, f64))| (*rows, *n as f64 / all.max(1) as f64);
+        self.rows.iter().map(share).collect()
+    }
+
+    /// For people: `4 rows 90 %, 8 rows 10 %`.
+    pub fn rows_text(&self) -> String {
+        let shares = self.shares();
+        let list = shares.iter().filter(|(_, s)| **s >= 0.005);
+        let text = |(rows, s): (&u64, &f64)| {
+            let many = if *rows == 1 { "" } else { "s" };
+            format!("{rows} row{many} {:.0} %", s * 100.0)
+        };
+        list.map(text).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// The share of the passes that have other rows in the one than in the other; none where nobody
+/// counted.
+fn other_rows(a: &Reading, b: &Reading) -> f64 {
+    if a.rows.is_empty() || b.rows.is_empty() {
+        return 0.0;
+    }
+    let (a, b) = (a.shares(), b.shares());
+    let of = |m: &BTreeMap<u64, f64>, n: &u64| m.get(n).copied().unwrap_or(0.0);
+    let all: std::collections::BTreeSet<&u64> = a.keys().chain(b.keys()).collect();
+    all.iter()
+        .map(|n| (of(&a, n) - of(&b, n)).abs())
+        .sum::<f64>()
+        / 2.0
+}
+
+impl Block {
+    /// Whether the readings differ in the rows of their passes by more than these switches
+    /// explain.
+    fn uneven(&self, rows: Rows) -> bool {
+        let equal = [(&self.before, &self.after), (&self.first, &self.second)];
+        let arms = [&self.before, &self.after];
+        let arms = arms.map(|a| [(a, &self.first), (a, &self.second)]);
+        let pairs: Vec<_> = match rows {
+            Rows::Chosen => Vec::new(),
+            Rows::Moved => equal.into(),
+            Rows::Same => equal
+                .into_iter()
+                .chain(arms.into_iter().flatten())
+                .collect(),
+        };
+        pairs.iter().any(|(a, b)| other_rows(a, b) > OTHER_ROWS)
+    }
+
+    /// The rows of the passes in all four readings, if they are not alike, whatever the reason.
+    pub fn rows_text(&self) -> Option<String> {
+        self.uneven(Rows::Same).then(|| {
+            format!(
+                "without {}; with {}; with {}; without {}",
+                self.before.rows_text(),
+                self.first.rows_text(),
+                self.second.rows_text(),
+                self.after.rows_text()
+            )
+        })
+    }
+
+    /// [`WIDE`] of before, after, first and second, over the numbers of rows all four have.
+    fn wide(&self) -> Option<[f64; 4]> {
+        let four = [&self.before, &self.after, &self.first, &self.second];
+        let (mut sums, mut weights) = ([0.0; 4], 0.0);
+        for rows in 5..=8 {
+            let all = four.map(|r| r.rows.get(&rows).filter(|p| p.0 >= ENOUGH));
+            if let [Some(a), Some(b), Some(x), Some(y)] = all {
+                let of = [a, b, x, y];
+                let weight = of.iter().map(|p| p.0).sum::<u64>() as f64;
+                weights += weight;
+                for (sum, (_, ms)) in sums.iter_mut().zip(of) {
+                    *sum += weight * ms;
+                }
+            }
+        }
+        (weights > 0.0).then(|| sums.map(|s| s / weights))
+    }
+}
+
 /// The gains of a block for people: every measure without, with, and the change in percent.
 pub fn table(block: &Block) -> Value {
-    let rows = block.before.values.keys().filter_map(|m| {
+    let wide = WIDE.to_owned();
+    let rows = block.before.values.keys().chain([&wide]).filter_map(|m| {
         let [a, b, x, y] = block.four(m)?;
         let (percent, ..) = block.gain(m)?;
         let round = |v: f64, by: f64| (v * by).round() / by;
@@ -935,6 +1185,7 @@ mod tests {
         Reading {
             values: values.iter().map(|(m, v)| ((*m).into(), *v)).collect(),
             answers: [("a".to_owned(), tokens.to_owned())].into(),
+            rows: BTreeMap::new(),
         }
     }
     /// Without: 100 and `100 + spread`; with: `v` and `v + spread`.
@@ -1040,8 +1291,8 @@ mod tests {
         kept.second.answers = b.first.answers.clone();
         kept.likeness = b.likeness.clone();
         assert_eq!(verdict("join", &kept), Verdict::OtherTokens);
-        assert!(judge_together(&kept, &[&kept], false).is_err());
-        assert!(judge_together(&kept, &[&kept], true).is_ok());
+        assert!(judge_together(&kept, &[&kept], &["join"]).is_err());
+        assert!(judge_together(&kept, &[&kept], &["mul_add"]).is_ok());
         b.second.answers.insert("a".into(), "y".into());
         assert_eq!(judge(s, &b, &[&b], true), Verdict::OtherTokens);
         let list: Vec<&str> = SWITCHES
@@ -1081,7 +1332,7 @@ mod tests {
             judge(s, &b, &[&b], true),
             Verdict::MoreThanRounding(_)
         ));
-        assert!(judge_together(&b, &[&b], true).is_err());
+        assert!(judge_together(&b, &[&b], &["copy_blocks"]).is_err());
         // It pays for no loss above four percent in another task.
         b.likeness = Some(l(2000, &[0.1]));
         for (lost, wins) in [(97.0, true), (95.0, false)] {
@@ -1111,7 +1362,7 @@ mod tests {
             verdict("gdp_beside", &b),
             Verdict::SlowerElsewhere(READ_SHORT.into())
         );
-        assert!(judge_together(&b, &[&b], false).is_err());
+        assert!(judge_together(&b, &[&b], &["gdp_beside"]).is_err());
     }
 
     /// One language is enough to win, unless the other one gets clearly slower.
@@ -1183,6 +1434,187 @@ mod tests {
             assert_eq!(of(None, Some(4.0), Verdict::OtherTokens), [b]);
             // Nobody knows yet: the winners are measured together anyway.
             assert_eq!(of(Some(4.0), Some(3.0), not_yet()), set(&[a, b]));
+        }
+    }
+
+    /// Both arms of a measurement: passes of so many rows, how many and how long, before, first,
+    /// second and after.
+    fn with_rows(mut b: Block, rows: [&[(u64, u64, f64)]; 4]) -> Block {
+        for (r, of) in [&mut b.before, &mut b.first, &mut b.second, &mut b.after]
+            .into_iter()
+            .zip(rows)
+        {
+            r.rows = of
+                .iter()
+                .map(|(n, count, ms)| (*n, (*count, *ms)))
+                .collect();
+        }
+        b
+    }
+
+    /// With two users no pass has more than four rows, whatever the rule. With four it takes the
+    /// rule, and passes that were seen.
+    #[test]
+    fn wide_passes_take_four_users_and_the_rule() {
+        let rule = |wide: u64, rows: u64| {
+            let (a, b) = ([(4, 1000, 26.0)], [(4, 900, 26.0), (rows, wide, 40.0)]);
+            with_rows(block(TOGETHER_EN, 105.0, 0.1), [&a, &b, &b, &a])
+        };
+        let of = |users, rule: Option<&Block>| -> Vec<&str> {
+            let names = [
+                "eight_rows_quad8",
+                "eight_rows_quad4",
+                "expert_start",
+                "draft_group_together",
+                "draft_group_kept",
+                "draft_order_users",
+            ];
+            let can = |n: &&str| occurs(find(n).unwrap(), users, rule);
+            names.into_iter().filter(can).collect()
+        };
+        let (seen, few) = (rule(100, 8), rule(19, 8));
+        let drafts = [
+            "draft_group_together",
+            "draft_group_kept",
+            "draft_order_users",
+        ];
+        for r in [None, Some(&seen), Some(&few)] {
+            assert_eq!(of(2, r), drafts);
+        }
+        assert!(of(4, None).is_empty());
+        assert!(of(4, Some(&few)).is_empty());
+        assert_eq!(of(4, Some(&seen)).len(), 6);
+        // Five rows are one draft: no group.
+        let one = of(4, Some(&rule(100, 5)));
+        assert!(one.contains(&"eight_rows_quad8") && one.contains(&"draft_order_users"));
+        assert!(!one.iter().any(|n| n.starts_with("draft_group")), "{one:?}");
+        // A measurement in which only one reading had them is none of what the rule does.
+        let mut once = seen.clone();
+        once.second.rows.remove(&8);
+        assert!(of(4, Some(&once)).is_empty());
+        // With eight as ever.
+        let eight = ["eight_rows_quad8", "eight_rows_quad4", "expert_start"];
+        assert_eq!(of(8, None), eight);
+        assert_eq!(of(8, Some(&seen)), eight);
+    }
+
+    /// Passes of five to eight rows go through the same kernels, but take different times. More
+    /// short ones among them are no gain.
+    #[test]
+    fn wide_passes_are_compared_at_equal_rows() {
+        let s = here(find("eight_rows_quad8").unwrap(), 4);
+        let judged = |without: [f64; 2], with: [f64; 2], share: [u64; 2]| {
+            let a = [(5, share[0], without[0]), (8, 400 - share[0], without[1])];
+            let b = [(5, share[1], with[0]), (8, 400 - share[1], with[1])];
+            let plain = block(TOGETHER_EN, 100.0, 0.0);
+            let b = with_rows(plain, [&a, &b, &b, &a]);
+            judge(&s, &b, &[&b, &b, &b], false)
+        };
+        assert!(!matches!(
+            judged([40.0, 48.0], [40.0, 48.0], [100, 300]),
+            Verdict::Faster(_)
+        ));
+        assert!(matches!(
+            judged([40.0, 48.0], [38.0, 46.0], [100, 300]),
+            Verdict::Faster(g) if g > 3.0 && g < 6.0
+        ));
+        // A gain that more long passes would hide.
+        assert!(matches!(
+            judged([40.0, 48.0], [38.0, 46.0], [300, 100]),
+            Verdict::Faster(_)
+        ));
+        // The threshold is that of eight users: one millisecond.
+        assert_eq!(
+            judged([40.0, 48.0], [39.2, 47.2], [200, 200]),
+            Verdict::NotFaster
+        );
+        // No number of rows that all four readings have.
+        let (a, b) = ([(5, 300, 40.0)], [(8, 300, 20.0)]);
+        let b = with_rows(block(TOGETHER_EN, 100.0, 0.0), [&a, &b, &b, &a]);
+        assert!(matches!(
+            judge(&s, &b, &[&b], false),
+            Verdict::NotMeasured(_)
+        ));
+        // With eight users nothing is different.
+        assert!(matches!(
+            here(find("eight_rows_quad8").unwrap(), 8).needs,
+            [Amount(m, l)] if *m == PASS[3].0 && *l == 1.0
+        ));
+    }
+
+    /// The same tokens in passes of other rows take another time without any switch.
+    #[test]
+    fn a_gain_from_other_rows_is_none() {
+        let (a, b) = (
+            [(4, 900, 26.0), (8, 100, 44.0)],
+            [(4, 400, 26.0), (8, 600, 44.0)],
+        );
+        let near = [(4, 860, 26.0), (8, 140, 44.0)];
+        let of = |name: &str, rows: [&[(u64, u64, f64)]; 4]| {
+            let b = with_rows(block(TOGETHER_EN, 105.0, 0.1), rows);
+            verdict(name, &b)
+        };
+        let faster = |v: &Verdict| matches!(v, Verdict::Faster(_));
+        assert!(faster(&of("attn_fetch_users", [&a, &a, &a, &a])));
+        assert!(faster(&of("attn_fetch_users", [&a, &near, &near, &a])));
+        for rows in [[&a[..], &b, &b, &a], [&a, &b, &a, &a], [&a, &a, &a, &b]] {
+            let v = of("attn_fetch_users", rows);
+            let text = v.text();
+            assert!(matches!(v, Verdict::OtherRows(_)), "{text}");
+            for part in ["4 rows 90 %", "8 rows 60 %", "without", "with"] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
+        // The rule is there to change them. Cheaper drafts change them as well, but then in both
+        // readings.
+        assert!(faster(&of("pass_rule", [&a, &b, &b, &a])));
+        assert!(faster(&of("draft_group_kept", [&a, &b, &b, &a])));
+        assert!(!faster(&of("draft_group_kept", [&a, &b, &a, &a])));
+        // What is no gain stays that, and the time until the first token knows no rows.
+        let b1 = with_rows(block(TOGETHER_EN, 100.2, 0.1), [&a, &b, &b, &a]);
+        assert_eq!(verdict("attn_fetch_users", &b1), Verdict::NotFaster);
+        let b2 = with_rows(block(LAST_FIRST, 80.0, 0.1), [&a, &b, &b, &a]);
+        assert!(faster(&verdict("join_prompts", &b2)));
+        // All winners at once by the same rule.
+        let all = with_rows(block(TOGETHER_EN, 105.0, 0.1), [&a, &b, &b, &a]);
+        assert!(judge_together(&all, &[&all], &["attn_fetch_users"]).is_err());
+        assert!(judge_together(&all, &[&all], &["attn_fetch_users", "pass_rule"]).is_ok());
+        let one = with_rows(block(TOGETHER_EN, 105.0, 0.1), [&a, &b, &a, &a]);
+        assert!(judge_together(&one, &[&one], &["draft_group_kept"]).is_err());
+    }
+
+    /// Of two that exclude each other only the better one can be on beneath a third.
+    #[test]
+    fn a_switch_stands_on_one_of_two_values() {
+        let s = here(find("gdp_waves_users").unwrap(), 4);
+        let list = |a, b| {
+            let list = [
+                ("pass_rule", 3.0),
+                ("eight_rows_quad8", a),
+                ("eight_rows_quad4", b),
+            ];
+            let list = list.map(|(n, g)| (n.to_owned(), Verdict::Faster(g)));
+            won(&s, &list.into())
+        };
+        assert_eq!(list(4.0, 2.0), ["pass_rule", "eight_rows_quad8"]);
+        assert_eq!(list(2.0, 4.0), ["pass_rule", "eight_rows_quad4"]);
+        for users in [1, 2, 4, 8] {
+            for s in SWITCHES {
+                let h = here(s, users);
+                assert_eq!(h.name, s.name);
+                // Nobody gets an easier threshold by the number of users.
+                assert_eq!(h.needs.len(), s.needs.len(), "{}", s.name);
+                for (a, b) in h.needs.iter().zip(s.needs) {
+                    let of = |n: &Need| match *n {
+                        Percent(_, l) => (0, l),
+                        Amount(_, l) => (1, l),
+                    };
+                    assert_eq!(of(a), of(b), "{}", s.name);
+                }
+                if users == 8 {
+                    assert_eq!(h.upon, s.upon);
+                }
+            }
         }
     }
 

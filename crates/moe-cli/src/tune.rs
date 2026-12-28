@@ -133,9 +133,107 @@ impl Progress {
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
         tuned::write(&Progress::file(dir, key), &text)
     }
+
+    /// What the measurements of this number of users say.
+    fn verdicts(&self, users: u32, rounding: bool) -> BTreeMap<String, Verdict> {
+        let none = Work::default();
+        let work = self.users.get(&users).unwrap_or(&none);
+        let blocks: Vec<&Block> = work.blocks.values().collect();
+        let mut out = BTreeMap::new();
+        let sampled = if users == 1 {
+            let long = rules::SWITCHES.iter().filter(|s| s.part == Part::Long);
+            sampling().into_iter().chain(long).collect()
+        } else {
+            Vec::new()
+        };
+        let list = candidates(users, false, rounding, &|s| rules::possible(s, users));
+        for s in list.into_iter().chain(sampled) {
+            let here = rules::here(s, users);
+            let rule = work.rule(&out);
+            let verdict = match (work.blocks.get(s.name), work.left_out.get(s.name)) {
+                _ if !rules::occurs(s, users, rule) => Verdict::NotMeasured(match rule {
+                    None => {
+                        "it changes only passes that pass_rule makes, and that has not won".into()
+                    }
+                    Some(_) => "with pass_rule there were too few of the passes it changes".into(),
+                }),
+                (_, Some(why)) => Verdict::NotMeasured(why.clone()),
+                (Some(b), _) if b.upon != rules::won(&here, &out) => {
+                    Verdict::NotMeasured("not yet beside the switches that have won".into())
+                }
+                (Some(b), _) => rules::judge(&here, b, &blocks, rounding),
+                (None, None) if s.part == Part::Long => {
+                    let long = long::verdict(work).map(|(v, _)| v);
+                    long.unwrap_or_else(|| Verdict::NotMeasured("only with --long".into()))
+                }
+                (None, None) if s.part == Part::Sampling => {
+                    Verdict::NotMeasured("only with --sampling".into())
+                }
+                (None, None) => Verdict::NotMeasured("not yet".into()),
+            };
+            out.insert(s.name.to_owned(), verdict);
+        }
+        out
+    }
+    /// The switches of a call as far as they occur by what is known now. A list without the rule
+    /// stays as it is.
+    fn possible_now(&self, call: Call, list: &[&'static Switch]) -> Vec<&'static Switch> {
+        if !list.iter().any(|s| s.name == "pass_rule") {
+            return list.to_vec();
+        }
+        let verdicts = self.verdicts(call.users, call.rounding);
+        let rule = self.users.get(&call.users);
+        let rule = rule.and_then(|w| w.rule(&verdicts));
+        let occur = |s: &Switch| rules::occurs(s, call.users, rule);
+        candidates(call.users, call.quick, call.rounding, &occur)
+    }
+
+    /// What is left of this list, in the order it is measured, each with the switches that are on
+    /// beside it: first what never was measured, then what was on top of other switches than have
+    /// won by now. But what others stand on comes before them.
+    fn left(
+        &self,
+        call: Call,
+        list: &[&'static Switch],
+    ) -> Vec<(&'static Switch, Vec<&'static str>)> {
+        let none = Work::default();
+        let work = self.users.get(&call.users).unwrap_or(&none);
+        let verdicts = self.verdicts(call.users, call.rounding);
+        let (mut new, mut again) = (Vec::new(), Vec::new());
+        for s in self.possible_now(call, list) {
+            let here = rules::here(s, call.users);
+            let upon = rules::won(&here, &verdicts);
+            match work.blocks.get(s.name) {
+                _ if work.left_out.contains_key(s.name) => {}
+                None => new.push((s, upon)),
+                Some(b) if b.upon != upon => again.push((s, upon)),
+                Some(_) => {}
+            }
+        }
+        let beneath = |s: &Switch| {
+            let stands = |(n, _): &(&Switch, _)| rules::here(n, call.users).upon.contains(&s.name);
+            new.iter().any(stands)
+        };
+        let (first, last): (Vec<_>, Vec<_>) = again.into_iter().partition(|(s, _)| beneath(s));
+        first.into_iter().chain(new).chain(last).collect()
+    }
+}
+
+/// What a call was asked for.
+#[derive(Clone, Copy)]
+struct Call {
+    users: u32,
+    quick: bool,
+    rounding: bool,
 }
 
 impl Work {
+    /// The measurement of `pass_rule`, if that has won.
+    fn rule(&self, verdicts: &BTreeMap<String, Verdict>) -> Option<&Block> {
+        let won = matches!(verdicts.get("pass_rule"), Some(Verdict::Faster(_)));
+        self.blocks.get("pass_rule").filter(|_| won)
+    }
+
     /// Locks what was being tried when the program ended without a word.
     fn after_a_crash(&mut self) -> Option<String> {
         let names = self.trying.take()?;
@@ -189,6 +287,8 @@ const PROMPTS: [(&str, usize, usize); 3] = [
     (rules::READ_LONG, 8000, 2),
 ];
 const WRITE_TOKENS: u32 = 256;
+/// Tokens of each user in the round before a measurement with `--pass-rule cost`.
+const LEARN_TOKENS: u32 = 64;
 /// Enough for the whole of a file that is given back.
 const FILE_TOKENS: u32 = 1000;
 
@@ -561,7 +661,7 @@ impl Prompts {
 }
 
 /// Which work a reading goes through.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Task {
     Prompts,
     Writing,
@@ -574,6 +674,9 @@ enum Task {
         sampling: bool,
     },
     Together,
+    /// The same with `--pass-rule cost`: that rule learns the times of the passes first, in a round
+    /// that is not measured.
+    ByCost,
 }
 
 impl Machine {
@@ -586,7 +689,12 @@ impl Machine {
     ) -> Result<(Reading, Texts), End> {
         let engine = self.engine()?;
         let (mut out, mut texts) = (Reading::default(), Texts::new());
+        let mut learnt = Vec::new();
         let measured: Result<(), End> = (|| {
+            if task == Task::ByCost {
+                self.learn(&engine, p, how)?;
+                learnt = engine.stats().passes_by_rows;
+            }
             let both = matches!(task, Task::Both { .. });
             if both || task == Task::Prompts {
                 self.read(&engine, p, how, &mut out, &mut texts)?;
@@ -600,7 +708,7 @@ impl Machine {
             if matches!(task, Task::Sampling | Task::Both { sampling: true, .. }) {
                 self.sampled(&engine, p, how.1, &mut out)?;
             }
-            if task == Task::Together {
+            if matches!(task, Task::Together | Task::ByCost) {
                 self.together(&engine, p, how, &mut out, &mut texts)?;
             }
             Ok(())
@@ -610,10 +718,10 @@ impl Machine {
         measured?;
         ended?;
         if task != Task::Prompts {
+            out.rows = passes(&stats.passes_by_rows, &learnt);
             for (measure, rows) in rules::PASS {
-                let bucket = stats.passes_by_rows.iter().find(|b| b.rows as u64 == rows);
-                if let Some(b) = bucket.filter(|b| b.passes >= 20) {
-                    let ms = b.seconds * 1e3 / b.passes as f64;
+                if let Some((_, ms)) = out.rows.get(&rows).filter(|r| r.0 >= rules::ENOUGH) {
+                    let ms = *ms;
                     out.put(measure, ms);
                 }
             }
@@ -761,6 +869,33 @@ impl Machine {
             out.put(rules::FILES, mean);
         }
         Ok(())
+    }
+
+    /// All users write a little, some in one language and some in the other. `--pass-rule cost`
+    /// decides by the times of the passes so far, and an engine begins with those of a table:
+    /// what it does until it knows better belongs to no switch.
+    fn learn(
+        &self,
+        engine: &moe_engine::Engine,
+        p: &Prompts,
+        (draw, stop): (Draw, &AtomicBool),
+    ) -> Result<(), End> {
+        let users = 0..self.users;
+        let texts = users.zip(p.users.iter().cycle());
+        let prompts: Vec<_> = texts.filter_map(|(u, (_, of))| of.get(u)).collect();
+        std::thread::scope(|scope| {
+            let write = |prompt: &Vec<u32>| {
+                let prompt = prompt.clone();
+                scope.spawn(move || answer(engine, prompt, LEARN_TOKENS, draw, stop).map(drop))
+            };
+            let all: Vec<_> = prompts.into_iter().map(write).collect();
+            let ended = |_| Err(End::Broken("a thread ended".into()));
+            let all: Vec<_> = all
+                .into_iter()
+                .map(|t| t.join().unwrap_or_else(ended))
+                .collect();
+            all.into_iter().collect()
+        })
     }
 
     /// All users ask at the same moment, twice in each language.
@@ -919,29 +1054,35 @@ fn check_device(cache: Option<PathBuf>) -> Result<BTreeMap<String, String>, Stri
     Ok(out)
 }
 
-/// The switches of a call, in order.
+/// The switches of a call, in order, as long as `--pass-rule cost` has not won.
 fn chosen(users: u32, quick: bool, rounding: bool) -> Vec<&'static Switch> {
+    candidates(users, quick, rounding, &|s| rules::occurs(s, users, None))
+}
+
+/// The switches of a call that `occur`, in order.
+fn candidates(
+    users: u32,
+    quick: bool,
+    rounding: bool,
+    occur: &dyn Fn(&Switch) -> bool,
+) -> Vec<&'static Switch> {
     let here = |s: &&Switch| {
         !matches!(s.part, Part::Sampling | Part::Long)
             && (s.part == Part::Together) == (users > 1)
             && (s.quick || !quick)
             && rules::asked_for(s.name, rounding)
+            && occur(s)
     };
-    // Passes of eight rows need eight users.
-    // From four users on the rule of the profile drafts for nobody.
-    let occurs = |s: &&Switch| {
-        (users == 8 || !(s.name.starts_with("eight_rows") || s.name == "expert_start"))
-            && (users < 4 || !s.name.starts_with("draft_group"))
-            // With eight users nearly every pass is one of eight rows, where both values do the same.
-            && (users < 8 || s.name != "expert_start_all_users")
-    };
-    let mut list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).filter(occurs).collect();
+    let mut list: Vec<&Switch> = rules::SWITCHES.iter().filter(here).collect();
     // What promises most comes first, because the time may be up after it. Then prompts and
     // writing apart: the time limit costs the least promising of each, and neighbours share the
-    // measurement without.
+    // measurement without. For the same reason those that need the rule are neighbours.
     let first = most_promising(users);
     let place = |s: &Switch| first.iter().position(|n| *n == s.name);
-    list.sort_by_key(|s| (!s.quick, place(s).unwrap_or(first.len()), s.part));
+    list.sort_by_key(|s| {
+        let last = rules::needs_rule(s.name, users);
+        (!s.quick, place(s).unwrap_or(first.len()), last, s.part)
+    });
     list
 }
 
@@ -986,14 +1127,20 @@ fn seconds_of(task: Task, users: u32) -> f64 {
         Task::Rounding => 2.0 * (read(900) + 0.8 * f64::from(FILE_TOKENS) / 130.0 + prose),
         Task::Sampling => 2.0 * (2.0 * prose + question),
         Task::Both { .. } => seconds_of(Task::Prompts, users) + seconds_of(Task::Writing, users),
-        Task::Together => {
+        Task::Together | Task::ByCost => {
             // From one word of a user to the next one of the same user.
             let word = match users {
                 2 => 0.020,
                 4 => 0.026,
                 _ => 0.053,
             };
-            4.0 * (f64::from(users) * read(PROSE_READ) + f64::from(WRITE_TOKENS) * word)
+            let round =
+                |tokens: u32| f64::from(users) * read(PROSE_READ) + f64::from(tokens) * word;
+            let learn = match task {
+                Task::ByCost => round(LEARN_TOKENS),
+                _ => 0.0,
+            };
+            learn + 4.0 * round(WRITE_TOKENS)
         }
     }
 }
@@ -1007,12 +1154,15 @@ fn fit(users: u32, list: &[&Switch], minutes: u32) -> usize {
     let limit = f64::from(minutes) * 60.0;
     let (mut now, mut longest) = (LOADING, LONGEST.as_secs_f64());
     let mut base = None;
+    // With the rule on, if it has won already.
+    let won = list.iter().any(|s| rules::needs_rule(s.name, users));
     for (i, s) in list.iter().enumerate() {
         if now + longest * f64::from(TIME_LEFT) > limit {
             return i;
         }
-        let task = task(s);
-        let shared = base == Some(task) && !s.rounds;
+        let by_rule = won && rules::here(s, users).upon.contains(&"pass_rule");
+        let task = task_upon(s, if by_rule { &["pass_rule"] } else { &[] }, users);
+        let shared = base == Some((task, by_rule)) && !s.rounds;
         let mut takes = seconds_of(task, users) * if shared { 3.0 } else { 4.0 };
         if new_kernels(s) {
             takes += PROOF;
@@ -1023,7 +1173,7 @@ fn fit(users: u32, list: &[&Switch], minutes: u32) -> usize {
         }
         now += takes;
         longest = longest.max(takes);
-        base = (!s.rounds).then_some(task);
+        base = (!s.rounds).then_some((task, by_rule));
     }
     list.len()
 }
@@ -1035,10 +1185,25 @@ fn names_of(list: &[&Switch]) -> String {
 
 /// Said before the model is loaded: what there is time for, and what has to wait.
 fn outlook(users: u32, list: &[&Switch], minutes: u32, quick: bool) -> String {
-    let (now, waiting) = list.split_at(fit(users, list, minutes));
     if list.is_empty() {
         return "every switch of this call is measured already".into();
     }
+    let more = |s: &&Switch| rules::needs_rule(s.name, users) && (s.quick || !quick);
+    let more: Vec<&Switch> = rules::SWITCHES.iter().filter(more).collect();
+    let open = list.iter().any(|s| s.name == "pass_rule") && !more.is_empty();
+    let more = if open {
+        format!(
+            ". If pass_rule wins, this follows, now or in the next call: {}",
+            names_of(&more)
+        )
+    } else {
+        String::new()
+    };
+    outlook_of(users, list, minutes, quick) + &more
+}
+
+fn outlook_of(users: u32, list: &[&Switch], minutes: u32, quick: bool) -> String {
+    let (now, waiting) = list.split_at(fit(users, list, minutes));
     if waiting.is_empty() {
         let all = names_of(now);
         return format!("computed, not measured: {minutes} minutes are enough for {all}");
@@ -1059,27 +1224,37 @@ fn outlook(users: u32, list: &[&Switch], minutes: u32, quick: bool) -> String {
     )
 }
 
-/// Said at the end: what no call has measured yet. `list`: the switches of this call, `all`: those
-/// of a call without `--quick`.
-fn still_open(work: &Work, list: &[&'static Switch], all: &[&'static Switch]) -> Option<String> {
-    let open = |s: &&&'static Switch| {
-        !work.blocks.contains_key(s.name) && !work.left_out.contains_key(s.name)
-    };
-    let here: Vec<&Switch> = list.iter().filter(open).copied().collect();
-    let in_list = |s: &&&'static Switch| list.iter().any(|l| l.name == s.name);
-    let rest = all.iter().filter(open).filter(|s| !in_list(s));
-    let rest: Vec<&Switch> = rest.copied().collect();
+/// Said at the end: what no call has measured yet. `here`: of the switches of this call, `all`: of
+/// those of a call without `--quick`.
+fn still_open(here: &[&'static Switch], all: &[&'static Switch]) -> Option<String> {
+    let in_call = |s: &&&'static Switch| here.iter().any(|l| l.name == s.name);
+    let rest: Vec<&Switch> = all.iter().filter(|s| !in_call(s)).copied().collect();
     let mut out = Vec::new();
     if !here.is_empty() {
         out.push(format!(
             "not measured yet: {}; the same command goes on with them",
-            names_of(&here)
+            names_of(here)
         ));
     }
     if !rest.is_empty() {
         out.push(format!("only without --quick: {}", names_of(&rest)));
     }
     (!out.is_empty()).then(|| out.join(". "))
+}
+
+/// The passes of an engine by their rows, without those `before`, and their mean milliseconds.
+fn passes(
+    all: &[moe_engine::PassBucket],
+    before: &[moe_engine::PassBucket],
+) -> BTreeMap<u64, (u64, f64)> {
+    let mean = |b: &moe_engine::PassBucket| {
+        let old = before.iter().find(|o| o.rows == b.rows);
+        let (n, s) = old.map_or((0, 0.0), |o| (o.passes, o.seconds));
+        let passes = b.passes.saturating_sub(n);
+        let ms = (b.seconds - s) * 1e3 / passes.max(1) as f64;
+        (passes > 0).then(|| (b.rows.into(), (passes, (ms * 1e4).round() / 1e4)))
+    };
+    all.iter().filter_map(mean).collect()
 }
 
 /// The switches of `--sampling`.
@@ -1099,9 +1274,21 @@ fn task(s: &Switch) -> Task {
     }
 }
 
+/// What a switch is measured with on top of others.
+fn task_upon(s: &Switch, upon: &[&'static str], users: u32) -> Task {
+    match task(s) {
+        Task::Together => task_of_all(users, &[upon, &[s.name]].concat()),
+        other => other,
+    }
+}
+
 /// What all winners together are measured with.
 fn task_of_all(users: u32, names: &[&str]) -> Task {
     if users > 1 {
+        // With eight users the rule hardly has a choice: passes are full without drafts.
+        if users < 8 && names.contains(&"pass_rule") {
+            return Task::ByCost;
+        }
         Task::Together
     } else {
         Task::Both {
@@ -1117,6 +1304,63 @@ fn round_differently(names: &[&str]) -> bool {
     list.any(|s| s.rounds)
 }
 
+/// What takes the four readings of a [`Block`]: the machine, or numbers in a test.
+trait Measure {
+    fn block(
+        &mut self,
+        run: &Run,
+        names: &[&'static str],
+        upon: &[&'static str],
+        task: Task,
+        base: Option<Reading>,
+    ) -> Result<Block, End>;
+}
+
+impl Measure for Machine {
+    /// Without, with, with, without. `base`: the measurement without that was just taken.
+    fn block(
+        &mut self,
+        run: &Run,
+        names: &[&'static str],
+        upon: &[&'static str],
+        task: Task,
+        base: Option<Reading>,
+    ) -> Result<Block, End> {
+        let writing = task != Task::Prompts;
+        let rounding = round_differently(names);
+        let draw = if rounding { Draw::Best } else { Draw::Usual };
+        let reading = |m: &Machine| match run.stop.load(Ordering::Relaxed) {
+            true => Err(End::Asked),
+            false => m.reading(task, &run.prompts, (draw, run.stop)),
+        };
+        // The measurement before was drawn with chance; these are not.
+        let before = match base.filter(|_| !rounding) {
+            Some(r) => r,
+            None => {
+                self.set(upon, writing)?;
+                reading(self)?.0
+            }
+        };
+        self.set(&[upon, names].concat(), writing)?;
+        let (first, with) = reading(self)?;
+        let (second, _) = reading(self)?;
+        self.set(upon, writing)?;
+        let (after, without) = reading(self)?;
+        let likeness = match rounding {
+            true => Some(self.likeness(&without, &with, run.stop)?),
+            false => None,
+        };
+        Ok(Block {
+            before,
+            first,
+            second,
+            after,
+            likeness,
+            upon: upon.iter().map(|n| (*n).to_owned()).collect(),
+        })
+    }
+}
+
 /// Everything one call needs beside the machine.
 struct Run<'a> {
     prompts: Prompts,
@@ -1130,6 +1374,8 @@ struct Run<'a> {
     quick: bool,
     /// The longest time one switch took.
     longest: Duration,
+    /// The clock.
+    now: &'a dyn Fn() -> Instant,
 }
 
 impl Run<'_> {
@@ -1137,53 +1383,10 @@ impl Run<'_> {
         self.progress.users.entry(self.users).or_default()
     }
 
-    /// Without, with, with, without. `base`: the measurement without that was just taken.
-    fn block(
-        &mut self,
-        m: &mut Machine,
-        names: &[&'static str],
-        upon: &[&'static str],
-        task: Task,
-        base: Option<Reading>,
-    ) -> Result<Block, End> {
-        let writing = task != Task::Prompts;
-        let rounding = round_differently(names);
-        let draw = if rounding { Draw::Best } else { Draw::Usual };
-        let reading = |m: &Machine| match self.stop.load(Ordering::Relaxed) {
-            true => Err(End::Asked),
-            false => m.reading(task, &self.prompts, (draw, self.stop)),
-        };
-        // The measurement before was drawn with chance; these are not.
-        let before = match base.filter(|_| !rounding) {
-            Some(r) => r,
-            None => {
-                m.set(upon, writing)?;
-                reading(m)?.0
-            }
-        };
-        m.set(&[upon, names].concat(), writing)?;
-        let (first, with) = reading(m)?;
-        let (second, _) = reading(m)?;
-        m.set(upon, writing)?;
-        let (after, without) = reading(m)?;
-        let likeness = match rounding {
-            true => Some(m.likeness(&without, &with, self.stop)?),
-            false => None,
-        };
-        Ok(Block {
-            before,
-            first,
-            second,
-            after,
-            likeness,
-            upon: upon.iter().map(|n| (*n).to_owned()).collect(),
-        })
-    }
-
-    /// [`Run::block`], with a note on disk that says what is being tried.
+    /// [`Measure::block`], with a note on disk that says what is being tried.
     fn tried(
         &mut self,
-        m: &mut Machine,
+        m: &mut impl Measure,
         names: &[&'static str],
         upon: &[&'static str],
         task: Task,
@@ -1191,7 +1394,7 @@ impl Run<'_> {
     ) -> Result<Block, End> {
         self.work().trying = Some(names.iter().map(|n| (*n).to_owned()).collect());
         self.progress.save(&self.dir, &self.key)?;
-        let block = self.block(m, names, upon, task, base);
+        let block = m.block(self, names, upon, task, base);
         // Kept only if the device or a rule ended it: the next call must not walk into it again.
         if !matches!(block, Err(End::Broken(_))) {
             self.work().trying = None;
@@ -1205,53 +1408,53 @@ impl Run<'_> {
     }
 
     fn verdicts_of(&self, users: u32) -> BTreeMap<String, Verdict> {
-        let none = Work::default();
-        let work = self.progress.users.get(&users).unwrap_or(&none);
-        let blocks: Vec<&Block> = work.blocks.values().collect();
-        let mut out = BTreeMap::new();
-        let sampled = if users == 1 {
-            let long = rules::SWITCHES.iter().filter(|s| s.part == Part::Long);
-            sampling().into_iter().chain(long).collect()
-        } else {
-            Vec::new()
-        };
-        let list = chosen(users, false, self.allow_rounding);
-        for s in list.into_iter().chain(sampled) {
-            let verdict = match (work.blocks.get(s.name), work.left_out.get(s.name)) {
-                (Some(b), _) if b.upon != rules::won(s, &out) => {
-                    Verdict::NotMeasured("not yet beside the switches that have won".into())
-                }
-                (Some(b), _) => rules::judge(s, b, &blocks, self.allow_rounding),
-                (None, Some(why)) => Verdict::NotMeasured(why.clone()),
-                (None, None) if s.part == Part::Long => {
-                    let long = long::verdict(work).map(|(v, _)| v);
-                    long.unwrap_or_else(|| Verdict::NotMeasured("only with --long".into()))
-                }
-                (None, None) if s.part == Part::Sampling => {
-                    Verdict::NotMeasured("only with --sampling".into())
-                }
-                (None, None) => Verdict::NotMeasured("not yet".into()),
-            };
-            out.insert(s.name.to_owned(), verdict);
-        }
-        out
+        self.progress.verdicts(users, self.allow_rounding)
     }
 
-    /// Every switch that is left, as far as the time goes.
-    fn switches(&mut self, m: &mut Machine, list: &[&'static Switch]) -> Result<(), End> {
+    /// Said at the end.
+    fn open(&self, list: &[&'static Switch]) -> Option<String> {
+        let left = |call: Call, list: &[&'static Switch]| -> Vec<&'static Switch> {
+            let left = self.progress.left(call, list);
+            left.into_iter().map(|(s, _)| s).collect()
+        };
+        let call = self.call();
+        let sampled = list.iter().any(|s| s.part == Part::Sampling);
+        let all = match sampled {
+            true => Vec::new(),
+            false => chosen(self.users, false, self.allow_rounding),
+        };
+        let whole = Call {
+            quick: false,
+            ..call
+        };
+        still_open(&left(call, list), &left(whole, &all))
+    }
+
+    fn call(&self) -> Call {
+        Call {
+            users: self.users,
+            quick: self.quick,
+            rounding: self.allow_rounding,
+        }
+    }
+
+    /// Every switch that is left, as far as the time goes. Whether `pass_rule` wins decides what
+    /// comes after it. Nothing is measured twice in one call.
+    fn switches(&mut self, m: &mut impl Measure, list: &[&'static Switch]) -> Result<(), End> {
         let mut base: Option<(Task, Vec<&'static str>, Reading)> = None;
-        for s in list {
-            let upon = rules::won(s, &self.verdicts());
-            let work = self.work();
-            let measured = work.blocks.get(s.name).is_some_and(|b| b.upon == upon);
-            if measured || work.left_out.contains_key(s.name) {
-                continue;
-            }
-            if Instant::now() + self.longest * TIME_LEFT > self.deadline {
+        let mut done = BTreeSet::new();
+        loop {
+            let left = self.progress.left(self.call(), list);
+            let next = left.into_iter().find(|(s, _)| !done.contains(s.name));
+            let Some((s, upon)) = next else {
+                break;
+            };
+            done.insert(s.name);
+            if (self.now)() + self.longest * TIME_LEFT > self.deadline {
                 say("the time is used up; the next call goes on with what is left");
                 break;
             }
-            let (from, task) = (Instant::now(), task(s));
+            let (from, task) = ((self.now)(), task_upon(s, &upon, self.users));
             let same = |(t, u, _): &(_, Vec<_>, _)| *t == task && *u == upon;
             let before = base.take().filter(same).map(|(_, _, r)| r);
             let beside = if upon.is_empty() { "" } else { " on top of " };
@@ -1261,12 +1464,16 @@ impl Run<'_> {
             if let Some(l) = &block.likeness {
                 say(&format!("{}: {}", s.name, l.text()));
             }
+            let rows = block.rows_text();
             self.work().blocks.insert(s.name.into(), block);
             self.progress.save(&self.dir, &self.key)?;
-            self.longest = self.longest.max(from.elapsed());
+            self.longest = self.longest.max((self.now)() - from);
             let verdict = &self.verdicts()[s.name];
-            let seconds = from.elapsed().as_secs();
+            let seconds = ((self.now)() - from).as_secs();
             say(&format!("{}: {} ({seconds} s)", s.name, verdict.text()));
+            if let Some(rows) = rows.filter(|_| !matches!(verdict, Verdict::OtherRows(_))) {
+                say(&format!("{}: rows of the passes: {rows}", s.name));
+            }
         }
         Ok(())
     }
@@ -1294,7 +1501,7 @@ impl Run<'_> {
     /// The switches for writing that are too small to win alone, if they win as one. They get a
     /// single measurement, once every switch for writing has its own: with another try for every
     /// set of them, chance would win more often.
-    fn small_ones(&mut self, m: &mut Machine) -> Result<Vec<&'static str>, End> {
+    fn small_ones(&mut self, m: &mut impl Measure) -> Result<Vec<&'static str>, End> {
         let work = self.progress.users.get(&self.users);
         let done = |s: &&Switch| {
             work.is_some_and(|w| w.blocks.contains_key(s.name) || w.left_out.contains_key(s.name))
@@ -1311,7 +1518,7 @@ impl Run<'_> {
 
     fn measure_small(
         &mut self,
-        m: &mut Machine,
+        m: &mut impl Measure,
         names: Vec<&'static str>,
     ) -> Result<Vec<&'static str>, End> {
         let list = names.join("+");
@@ -1321,15 +1528,15 @@ impl Run<'_> {
         }
         if work.small.is_none() {
             // The winners together come after it.
-            if Instant::now() + self.longest * 4 > self.deadline {
+            if (self.now)() + self.longest * 4 > self.deadline {
                 say("no time left to measure the small gains together; the next call goes on");
                 return Ok(Vec::new());
             }
             say(&format!("too small alone, now together: {list}"));
-            let from = Instant::now();
+            let from = (self.now)();
             // Its own measurement without: the last one had a part in choosing them.
             let block = self.tried(m, &names, &[], Task::Writing, None)?;
-            self.longest = self.longest.max(from.elapsed());
+            self.longest = self.longest.max((self.now)() - from);
             self.work().small = Some((list.clone(), block));
             self.progress.save(&self.dir, &self.key)?;
             if let Some((_, verdict)) = self.small_verdict() {
@@ -1353,7 +1560,7 @@ impl Run<'_> {
 
     /// All winners at once; without the weakest if they are not good together. Only a set that
     /// was measured as a whole is returned.
-    fn winners(&mut self, m: &mut Machine) -> Result<(Vec<&'static str>, Option<Block>), End> {
+    fn winners(&mut self, m: &mut impl Measure) -> Result<(Vec<&'static str>, Option<Block>), End> {
         let mut verdicts = self.verdicts_of(1);
         verdicts.extend(self.verdicts());
         let mut names = self.prompts_won_alone();
@@ -1388,7 +1595,7 @@ impl Run<'_> {
                 return Ok((names, Some(block)));
             }
             if !self.work().not_together.contains(&list) {
-                if Instant::now() + self.longest * 2 > self.deadline {
+                if (self.now)() + self.longest * 2 > self.deadline {
                     say(
                         "no time left to measure the winners together: only the best one is on; \
                          the next call goes on",
@@ -1401,14 +1608,13 @@ impl Run<'_> {
                     return Ok((names, block));
                 }
                 say(&format!("all winners together: {list}"));
-                let from = Instant::now();
-                let rounds = round_differently(&names);
+                let from = (self.now)();
                 let block = self.tried(m, &names, &[], task_of_all(self.users, &names), None)?;
-                self.longest = self.longest.max(from.elapsed());
+                self.longest = self.longest.max((self.now)() - from);
                 let work = self.work();
                 let mut blocks: Vec<&Block> = work.blocks.values().collect();
                 blocks.push(&block);
-                let good = rules::judge_together(&block, &blocks, rounds);
+                let good = rules::judge_together(&block, &blocks, &names);
                 match &good {
                     Ok(()) => work.together = Some((list, block.clone())),
                     Err(_) => work.not_together.push(list),
@@ -1429,6 +1635,9 @@ impl Run<'_> {
                     || small.contains(n) && weakest.is_some_and(|w| small.contains(&w))
             };
             names.retain(|n| !goes(n));
+            if let Some(weakest) = weakest {
+                names = rules::without(&names, weakest, self.users);
+            }
         }
         Ok((names, None))
     }
@@ -1446,8 +1655,15 @@ impl Run<'_> {
         let blocks = self.progress.users.get(&self.users).map(|w| &w.blocks);
         let mut measured = BTreeMap::new();
         for (name, verdict) in self.verdicts() {
-            let gains = blocks.and_then(|b| b.get(&name)).map(rules::table);
+            let block = blocks.and_then(|b| b.get(&name));
+            let gains = block.map(rules::table);
             let mut entry = json!({"verdict": verdict.text(), "gains": gains});
+            if let Some(b) = block.filter(|b| !b.upon.is_empty()) {
+                entry["on_top_of"] = json!(b.upon);
+            }
+            if let Some(rows) = block.and_then(Block::rows_text) {
+                entry["rows"] = rows.into();
+            }
             if let Some(l) = blocks.and_then(|b| b.get(&name)?.likeness.as_ref()) {
                 entry["verdict"] = format!("{}; {}", verdict.text(), l.text()).into();
                 entry["likeness"] = json!(l);
@@ -1657,12 +1873,14 @@ pub fn run(args: &Args) -> Result<String, String> {
     } else {
         chosen(args.users, args.quick, args.allow_rounding)
     };
-    if let Some(work) = progress.users.get(&args.users) {
-        let left =
-            |s: &&Switch| !work.blocks.contains_key(s.name) && !work.left_out.contains_key(s.name);
-        let left: Vec<&Switch> = list.iter().copied().filter(left).collect();
-        say(&outlook(args.users, &left, minutes, args.quick));
-    }
+    let call = Call {
+        users: args.users,
+        quick: args.quick,
+        rounding: args.allow_rounding,
+    };
+    let left = progress.left(call, &list);
+    let left: Vec<&Switch> = left.into_iter().map(|(s, _)| s).collect();
+    say(&outlook(args.users, &left, minutes, args.quick));
     say("loading the model; this takes minutes");
     let Some((mut machine, prompts)) = load(args, &line)? else {
         return again();
@@ -1680,21 +1898,17 @@ pub fn run(args: &Args) -> Result<String, String> {
         allow_rounding: args.allow_rounding,
         quick: args.quick,
         longest: LONGEST,
+        now: &Instant::now,
     };
     let watch = Watch::start(Path::new("/sys"));
     let done = run
         .switches(&mut machine, &list)
         .and_then(|()| run.winners(&mut machine));
     let sensors = watch.medians();
-    if !matches!(done, Err(End::Broken(_))) {
-        let all = if args.sampling {
-            list.clone()
-        } else {
-            chosen(args.users, false, args.allow_rounding)
-        };
-        if let Some(open) = still_open(run.work(), &list, &all) {
-            say(&open);
-        }
+    if !matches!(done, Err(End::Broken(_)))
+        && let Some(open) = run.open(&list)
+    {
+        say(&open);
     }
     match done {
         Ok((names, block)) => {
@@ -1952,6 +2166,7 @@ fn rehearse_steps(
         allow_rounding: true,
         quick: false,
         longest: Duration::ZERO,
+        now: &Instant::now,
     };
     let two = if users > 1 {
         ["join_prompts", "mtp_context"]
@@ -1984,7 +2199,12 @@ fn rehearse_steps(
     if blocks.len() != 2 || first.iter().any(|(n, b)| blocks.get(n) != Some(b)) {
         return Err("going on measured something again".into());
     }
-    let all = run.block(m, &two, &[], task_of_all(users, &two), None);
+    let rows = if users > 1 {
+        rehearse_rule(m, &run).map_err(text)?
+    } else {
+        serde_json::Value::Null
+    };
+    let all = m.block(&run, &two, &[], task_of_all(users, &two), None);
     let all = all.map_err(text)?;
     if users == 1 {
         // The part that is measured only on request, and its winner beside others.
@@ -1997,7 +2217,7 @@ fn rehearse_steps(
                 [_] => Task::Sampling,
                 _ => task_of_all(1, names),
             };
-            let b = run.block(m, names, &[], task, None).map_err(text)?;
+            let b = m.block(&run, names, &[], task, None).map_err(text)?;
             let values = &b.first.values;
             let both = [rules::TOP_P, rules::TOP_K].map(|m| values.contains_key(m));
             if both != [true, true] || values.contains_key(rules::WRITE) != (names.len() > 1) {
@@ -2016,7 +2236,7 @@ fn rehearse_steps(
         "copy_blocks"
     };
     let task = rules::find(other).map(task).ok_or("no such switch")?;
-    let rounded = run.block(m, &[other], &[], task, None).map_err(text)?;
+    let rounded = m.block(&run, &[other], &[], task, None).map_err(text)?;
     let like = rounded.likeness.as_ref().ok_or("nothing was compared")?;
     if like.answers == 0 || like.compared == 0 || like.gaps.len() > like.answers {
         return Err(format!("{other}: {}", like.text()));
@@ -2063,8 +2283,41 @@ fn rehearse_steps(
     let measures = |b: &Block| b.before.values.keys().cloned().collect::<Vec<_>>();
     Ok(
         json!({"measured": blocks.iter().map(|(n, b)| (n.clone(), measures(b))).collect::<BTreeMap<_, _>>(),
-        "together": measures(&all), "rounded": measures(&rounded)}),
+        "together": measures(&all), "rounded": measures(&rounded), "rows": rows}),
     )
+}
+
+/// The rule is on where it is said to be, and makes the passes that the switches measured with it
+/// need: without it no pass has more than four rows with two or four users, with it only four
+/// users have wider ones.
+fn rehearse_rule(m: &mut Machine, run: &Run) -> Result<serde_json::Value, End> {
+    let users = run.users;
+    let rule = ["pass_rule"];
+    let block = m.block(run, &rule, &[], task_of_all(users, &rule), None)?;
+    let widest = |r: &Reading| r.rows.keys().max().copied().unwrap_or(0);
+    let wide = [&block.before, &block.first, &block.second, &block.after].map(widest);
+    let want = match users {
+        2 => [4, 4, 4, 4],
+        4 => [4, 8, 8, 4],
+        _ => [8, 8, 8, 8],
+    };
+    if wide != want {
+        return Err(End::Broken(format!(
+            "{users} users: at most {wide:?} rows in a pass instead of {want:?}"
+        )));
+    }
+    let wide = rules::find("eight_rows_quad8").ok_or("no such switch".to_owned())?;
+    if rules::occurs(wide, users, Some(&block)) != (users > 2) {
+        return Err(End::Broken(format!("{users} users: passes for eight rows")));
+    }
+    if users == 4 {
+        let names = [wide.name];
+        let on = m.block(run, &names, &rule, task_upon(wide, &rule, users), None)?;
+        if rules::table(&on).get(rules::WIDE).is_none() || on.upon != rule {
+            return Err(End::Broken("the wide passes were not measured".into()));
+        }
+    }
+    Ok(json!({"without": block.before.rows, "with": block.first.rows}))
 }
 
 #[cfg(test)]
@@ -2257,6 +2510,22 @@ mod tests {
     #[test]
     fn the_end_says_what_is_still_open() {
         let (list, all) = (chosen(8, true, false), chosen(8, false, false));
+        let still_open = |work: &Work| {
+            let progress = Progress {
+                users: [(8, work.clone())].into(),
+                ..Progress::default()
+            };
+            let left = |quick, list: &[&'static Switch]| -> Vec<&Switch> {
+                let call = Call {
+                    users: 8,
+                    quick,
+                    rounding: false,
+                };
+                let left = progress.left(call, list);
+                left.into_iter().map(|(s, _)| s).collect()
+            };
+            super::still_open(&left(true, &list), &left(false, &all))
+        };
         let mut work = Work::default();
         let block = Block {
             before: Reading::default(),
@@ -2268,14 +2537,411 @@ mod tests {
         };
         work.blocks.insert("join_prompts".into(), block.clone());
         work.left_out.insert("mtp_context".into(), "why".into());
-        let text = still_open(&work, &list, &all).unwrap();
+        let text = still_open(&work).unwrap();
         assert!(text.starts_with("not measured yet: eight_rows_quad8, pass_rule; the same"));
         assert!(text.contains("only without --quick: expert_start, attn_fetch_users"));
         assert!(!text.contains("mtp_context") && !text.contains("join_prompts"));
         for s in &all {
             work.blocks.insert(s.name.into(), block.clone());
         }
-        assert_eq!(still_open(&work, &list, &all), None);
+        assert_eq!(still_open(&work), None);
+    }
+
+    /// A measurement of a [`Bench`]: the switches, those beneath them, and the task.
+    type Done = (String, String, Task);
+
+    /// A machine of numbers: what each switch gains, and how long a measurement takes.
+    struct Bench<'a> {
+        gains: &'a [(&'static str, f64)],
+        /// Passes of eight rows with `--pass-rule cost`, of 1000.
+        wide: u64,
+        /// Seconds of one measurement, and the clock it moves.
+        seconds: u64,
+        clock: &'a std::cell::Cell<Instant>,
+        /// Ends the program in the measurement of this switch.
+        breaks: Option<&'static str>,
+        /// Whose measurements differ so much that they hide the gain of others.
+        noisy: Option<&'static str>,
+        /// These two together make everybody wait.
+        clash: [&'static str; 2],
+        done: Vec<Done>,
+    }
+
+    impl Measure for Bench<'_> {
+        fn block(
+            &mut self,
+            _: &Run,
+            names: &[&'static str],
+            upon: &[&'static str],
+            task: Task,
+            _: Option<Reading>,
+        ) -> Result<Block, End> {
+            self.done.push((names.join("+"), upon.join("+"), task));
+            let time = Duration::from_secs(self.seconds);
+            self.clock.set(self.clock.get() + time);
+            if self.breaks.is_some_and(|b| names.contains(&b)) {
+                return Err(End::Broken("the device was lost".into()));
+            }
+            let reading = |on: &[&str], more: f64| {
+                let has = |n: &str| on.contains(&n);
+                let gain = |n: &&str| self.gains.iter().find(|g| g.0 == *n).map(|g| g.1);
+                let factor: f64 = on
+                    .iter()
+                    .filter_map(gain)
+                    .map(|g| 1.0 + g / 100.0)
+                    .product();
+                let mut r = Reading::default();
+                for m in [rules::TOGETHER_EN, rules::TOGETHER_DE] {
+                    r.put(m, 100.0 * factor + more);
+                }
+                let wait = if self.clash.iter().all(|n| has(n)) {
+                    2.0
+                } else {
+                    1.0
+                };
+                r.put(rules::LAST_FIRST, wait * 1000.0 / factor + more);
+                let wide = if has("pass_rule") { self.wide } else { 0 };
+                let ms = |v: f64| (v / factor * 1e4).round() / 1e4;
+                r.rows.insert(4, (1000 - wide, ms(26.0)));
+                r.put(rules::PASS[2].0, 26.0 / factor);
+                if wide > 0 {
+                    r.rows.insert(8, (wide, ms(48.0)));
+                }
+                r.answers.insert("a".into(), "t".into());
+                r
+            };
+            let with = [upon, names].concat();
+            let noise = if names == self.noisy.as_slice() {
+                40.0
+            } else {
+                0.01
+            };
+            Ok(Block {
+                before: reading(upon, 0.0),
+                first: reading(&with, 0.01),
+                second: reading(&with, 0.0),
+                after: reading(upon, noise),
+                likeness: None,
+                upon: upon.iter().map(|n| (*n).to_owned()).collect(),
+            })
+        }
+    }
+
+    /// One call of `moe tune` on a [`Bench`], with the state of the calls before. `minutes`: what
+    /// is left after loading.
+    struct Calls {
+        users: u32,
+        quick: bool,
+        minutes: u64,
+        noisy: Option<&'static str>,
+        clash: [&'static str; 2],
+        scratch: crate::kernels::Scratch,
+        progress: Progress,
+    }
+
+    impl Calls {
+        fn new(users: u32, minutes: u64) -> Calls {
+            let name = format!("moe-tune-calls-{:?}", std::thread::current().id());
+            Calls {
+                users,
+                quick: false,
+                minutes,
+                noisy: None,
+                clash: ["none"; 2],
+                scratch: crate::kernels::Scratch::new(&name),
+                progress: Progress::default(),
+            }
+        }
+
+        /// What was measured, in this order, and what is on in the end.
+        fn call(
+            &mut self,
+            gains: &[(&'static str, f64)],
+            wide: u64,
+            breaks: Option<&'static str>,
+        ) -> (Vec<Done>, Vec<&'static str>, Option<String>) {
+            let clock = std::cell::Cell::new(Instant::now());
+            let now = || clock.get();
+            let mut m = Bench {
+                gains,
+                wide,
+                seconds: 150,
+                clock: &clock,
+                breaks,
+                noisy: self.noisy,
+                clash: self.clash,
+                done: Vec::new(),
+            };
+            let stop = AtomicBool::new(false);
+            let work = self.progress.users.entry(self.users).or_default();
+            work.after_a_crash();
+            let mut run = Run {
+                prompts: Prompts {
+                    read: Vec::new(),
+                    write: Vec::new(),
+                    round: Vec::new(),
+                    users: Vec::new(),
+                    long: Vec::new(),
+                },
+                stop: &stop,
+                deadline: clock.get() + Duration::from_secs(60 * self.minutes),
+                dir: self.scratch.0.clone(),
+                key: Key::sample(),
+                progress: self.progress.clone(),
+                users: self.users,
+                allow_rounding: false,
+                quick: self.quick,
+                longest: LONGEST,
+                now: &now,
+            };
+            run.progress.save(&run.dir, &run.key).unwrap();
+            let list = chosen(self.users, self.quick, false);
+            let done = run.switches(&mut m, &list);
+            let on = done.and_then(|()| run.winners(&mut m));
+            let on = on.map_or(Vec::new(), |(names, _)| names);
+            assert!(clock.get() <= run.deadline, "the time was used up");
+            let open = run.open(&list);
+            // As the next call finds it.
+            self.progress = Progress::open(&run.dir, &run.key);
+            assert!(self.progress == run.progress, "not as written");
+            (m.done, on, open)
+        }
+    }
+
+    const RULE_ONLY: [&str; 6] = [
+        "draft_group_together",
+        "draft_group_kept",
+        "eight_rows_quad8",
+        "eight_rows_quad4",
+        "expert_start",
+        "draft_order_users",
+    ];
+
+    fn upon<'a>(done: &'a [Done], name: &str) -> Vec<&'a str> {
+        let of = done.iter().filter(|d| d.0 == name);
+        of.map(|d| &d.1[..]).collect()
+    }
+
+    /// What only passes of `--pass-rule cost` use is measured with it, once it has won and those
+    /// passes were seen, and never else.
+    #[test]
+    fn wide_switches_are_measured_with_the_rule_that_won() {
+        let (done, on, open) = Calls::new(4, 600).call(&[("pass_rule", 5.0)], 500, None);
+        for n in RULE_ONLY {
+            assert_eq!(upon(&done, n), ["pass_rule"], "{n}: {done:?}");
+        }
+        // Each once, none left, and the rule itself against nothing.
+        let names: BTreeSet<&str> = done.iter().map(|d| &d.0[..]).collect();
+        assert_eq!(names.len(), done.len(), "{done:?}");
+        assert_eq!(upon(&done, "pass_rule"), [""]);
+        assert_eq!((on, open), (vec!["pass_rule"], None));
+        // The old ones have their turn first, but for those that promise more.
+        let place = |n: &str| done.iter().position(|d| d.0 == n).unwrap();
+        assert!(place("pass_rule") < place("eight_rows_quad8"));
+        assert!(place("mtp_context") < place("eight_rows_quad4"));
+        for (gains, wide) in [
+            (&[][..], 500),
+            (&[("pass_rule", 5.0)], 0),
+            (&[("pass_rule", 5.0)], 19),
+        ] {
+            let mut calls = Calls::new(4, 600);
+            let (done, _, open) = calls.call(gains, wide, None);
+            assert!(
+                !done.iter().any(|d| RULE_ONLY.contains(&&d.0[..])),
+                "{done:?}"
+            );
+            assert_eq!(open, None);
+            let verdict = calls.progress.verdicts(4, false)["eight_rows_quad8"].text();
+            assert!(verdict.contains("pass_rule"), "{verdict}");
+        }
+        // Two users: at most four rows, so no kernels for more.
+        let (done, ..) = Calls::new(2, 600).call(&[("pass_rule", 5.0)], 0, None);
+        let wide = ["eight_rows_quad8", "eight_rows_quad4", "expert_start"];
+        assert!(!done.iter().any(|d| wide.contains(&&d.0[..])), "{done:?}");
+        assert_eq!(upon(&done, "draft_order_users"), ["pass_rule"]);
+    }
+
+    /// Two that shorten the same work are measured one on top of the other.
+    #[test]
+    fn no_gain_is_counted_twice() {
+        let gains = [
+            ("pass_rule", 5.0),
+            ("eight_rows_quad8", 4.0),
+            ("expert_start", 3.0),
+        ];
+        let (done, on, _) = Calls::new(4, 600).call(&gains, 500, None);
+        assert_eq!(
+            upon(&done, "gdp_waves_users"),
+            ["pass_rule+eight_rows_quad8"]
+        );
+        assert_eq!(upon(&done, "expert_start_all_users"), ["pass_rule"]);
+        assert_eq!(on, ["pass_rule", "eight_rows_quad8", "expert_start"]);
+        let gains = [("draft_group_together", 8.0), ("pass_rule", 5.0)];
+        let (done, on, _) = Calls::new(2, 600).call(&gains, 0, None);
+        assert_eq!(upon(&done, "pass_rule"), ["draft_group_together"]);
+        assert_eq!(on, ["pass_rule", "draft_group_together"]);
+        assert_eq!(
+            upon(&done, "draft_order_users"),
+            ["pass_rule+draft_group_together"]
+        );
+    }
+
+    /// With little time every call gets on, measures nothing twice, and the last one is done.
+    #[test]
+    fn short_calls_come_to_an_end() {
+        let gains = [("pass_rule", 5.0), ("eight_rows_quad8", 4.0)];
+        let all = Calls::new(4, 600).call(&gains, 500, None).0;
+        let all: BTreeSet<String> = all.into_iter().map(|d| d.0).collect();
+        let mut calls = Calls::new(4, 13);
+        let mut seen = Vec::new();
+        for i in 0..20 {
+            let (done, on, open) = calls.call(&gains, 500, None);
+            let sets = |d: &&Done| !d.0.contains('+');
+            let new: Vec<String> = done.iter().filter(sets).map(|d| d.0.clone()).collect();
+            assert!(new.iter().all(|n| !seen.contains(n)), "call {i}: {done:?}");
+            if new.is_empty() {
+                assert_eq!(open, None, "call {i}");
+                assert_eq!(on, ["pass_rule", "eight_rows_quad8"]);
+                break;
+            }
+            // Said as long as something is left.
+            seen.extend(new);
+            let left = all.iter().filter(|n| !n.contains('+') && !seen.contains(n));
+            let left = left.count();
+            assert_eq!(open.is_some(), left > 0, "call {i}: {open:?}");
+        }
+        let seen: BTreeSet<String> = seen.into_iter().collect();
+        let all: BTreeSet<String> = all.into_iter().filter(|n| !n.contains('+')).collect();
+        assert_eq!(seen, all);
+        // The next `--quick` call has the wide ones too.
+        let mut calls = Calls::new(4, 12);
+        calls.quick = true;
+        let first = calls.call(&gains, 500, None);
+        assert!(first.2.unwrap().contains("eight_rows_quad8"));
+        let second = calls.call(&gains, 500, None).0;
+        assert!(second[0].1 == "pass_rule", "{second:?}");
+    }
+
+    /// Something that has to be measured again waits for what never was, and is itself no gain.
+    #[test]
+    fn what_stands_on_another_choice_is_open_again() {
+        let gains = [("pass_rule", 5.0), ("eight_rows_quad8", 4.0)];
+        let mut calls = Calls::new(4, 600);
+        calls.call(&gains, 500, None);
+        let work = calls.progress.users.get_mut(&4).unwrap();
+        work.blocks.remove("mtp_context");
+        work.blocks.get_mut("gdp_waves_users").unwrap().upon.clear();
+        let verdict = &calls.progress.verdicts(4, false)["gdp_waves_users"];
+        assert!(matches!(verdict, Verdict::NotMeasured(_)), "{verdict:?}");
+        let done = calls.call(&gains, 500, None).0;
+        let names: Vec<&str> = done.iter().map(|d| &d.0[..]).collect();
+        assert_eq!(names, ["mtp_context", "gdp_waves_users"]);
+        // It ends the program when it is measured again: the old numbers do not bring it back.
+        let mut broken = Calls::new(4, 600);
+        let gains_all = [("gdp_waves_users", 9.0), ("eight_rows_quad8", 4.0)];
+        broken.call(&gains_all, 0, None);
+        let work = broken.progress.users.get_mut(&4).unwrap();
+        assert!(work.blocks["gdp_waves_users"].upon.is_empty());
+        work.trying = Some(vec!["gdp_waves_users".into()]);
+        let on = broken.call(&gains_all, 0, None).1;
+        assert!(on.is_empty(), "{on:?}");
+        // A later measurement hides the gain of the rule: what stood on it waits for the next
+        // call, or two could take turns until the time is up.
+        let mut hidden = Calls::new(4, 600);
+        hidden.noisy = Some("mtp_context");
+        let done = hidden.call(&gains, 500, None).0;
+        let once: BTreeSet<&str> = done.iter().map(|d| &d.0[..]).collect();
+        assert_eq!(once.len(), done.len(), "{done:?}");
+        let done = hidden.call(&gains, 500, None).0;
+        assert_eq!(upon(&done, "gdp_waves_users"), [""]);
+        // The rule lost after all: what was measured with it counts for nothing.
+        let work = calls.progress.users.get_mut(&4).unwrap();
+        let rule = work.blocks.get_mut("pass_rule").unwrap();
+        (rule.first, rule.second) = (rule.before.clone(), rule.after.clone());
+        let verdicts = calls.progress.verdicts(4, false);
+        assert!(!matches!(verdicts["eight_rows_quad8"], Verdict::Faster(_)));
+        let (_, on, open) = calls.call(&gains, 500, None);
+        assert!(on.is_empty() && open.is_none(), "{on:?} {open:?}");
+    }
+
+    /// A wide switch that ended the program is left out, and the others go on.
+    #[test]
+    fn a_wide_switch_that_ended_the_program_is_left_out() {
+        let gains = [("pass_rule", 5.0)];
+        let mut calls = Calls::new(4, 600);
+        let (done, ..) = calls.call(&gains, 500, Some("eight_rows_quad8"));
+        assert_eq!(done.last().unwrap().0, "eight_rows_quad8");
+        let (done, _, open) = calls.call(&gains, 500, Some("eight_rows_quad8"));
+        assert!(upon(&done, "eight_rows_quad8").is_empty() && open.is_none());
+        assert_eq!(upon(&done, "eight_rows_quad4"), ["pass_rule"]);
+    }
+
+    /// Without the rule the kernels for its passes do nothing, so they go with it.
+    #[test]
+    fn what_needs_the_rule_goes_with_it() {
+        let names = [
+            "join_prompts",
+            "pass_rule",
+            "eight_rows_quad8",
+            "attn_fetch_users",
+        ];
+        let without = |users, goes| rules::without(&names, goes, users);
+        assert_eq!(
+            without(4, "pass_rule"),
+            ["join_prompts", "attn_fetch_users"]
+        );
+        assert_eq!(without(8, "pass_rule").len(), 3);
+        assert_eq!(without(4, "join_prompts").len(), 3);
+        let mut calls = Calls::new(4, 600);
+        calls.clash = ["join_prompts", "pass_rule"];
+        let gains = [
+            ("join_prompts", 6.0),
+            ("pass_rule", 2.5),
+            ("eight_rows_quad8", 4.0),
+        ];
+        let (done, on, _) = calls.call(&gains, 500, None);
+        assert_eq!(on, ["join_prompts"], "{done:?}");
+        assert!(!done.iter().any(|d| d.0 == "join_prompts+eight_rows_quad8"));
+    }
+
+    /// The rule learns in a round of its own, in every reading of a measurement with it, and that
+    /// round is in none of the numbers.
+    #[test]
+    fn learning_the_times_is_not_measured() {
+        let (done, ..) = Calls::new(4, 600).call(&[("pass_rule", 5.0)], 500, None);
+        for (name, upon, task) in &done {
+            let rule = name.contains("pass_rule") || upon.contains("pass_rule");
+            assert_eq!(*task == Task::ByCost, rule, "{name}");
+        }
+        assert!(task_of_all(4, &["pass_rule", "join_prompts"]) == Task::ByCost);
+        assert!(task_of_all(4, &["join_prompts"]) == Task::Together);
+        // Eight users as before.
+        assert!(task_of_all(8, &["pass_rule"]) == Task::Together);
+        let bucket = |rows, passes, seconds| moe_engine::PassBucket {
+            rows,
+            passes,
+            seconds,
+        };
+        let learnt = [bucket(4, 40, 4.0), bucket(8, 30, 9.0)];
+        let all = [bucket(3, 2, 0.05), bucket(4, 140, 6.6), bucket(8, 30, 9.0)];
+        let rows = passes(&all, &learnt);
+        assert_eq!(rows, [(3, (2, 25.0)), (4, (100, 26.0))].into());
+        assert_eq!(passes(&all, &[])[&8], (30, 300.0));
+    }
+
+    /// The time that is said counts the readings that are taken, and says what may follow.
+    #[test]
+    fn a_call_says_that_more_may_follow() {
+        let list = chosen(4, false, false);
+        let text = outlook(4, &list, 45, false);
+        assert!(text.contains("45 minutes are enough"), "{text}");
+        assert!(
+            text.contains("If pass_rule wins") && text.contains("eight_rows_quad8"),
+            "{text}"
+        );
+        assert!(!outlook(8, &chosen(8, false, false), 45, false).contains("If pass_rule"));
+        let more = seconds_of(Task::ByCost, 4) - seconds_of(Task::Together, 4);
+        assert!((2.0..8.0).contains(&more), "{more}");
     }
 
     /// The less likely of the two words counts, and one that is not in the list is far away.

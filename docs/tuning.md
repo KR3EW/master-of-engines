@@ -32,8 +32,8 @@ The times are computed from the speed of 0.2.0, not measured. Near the limit not
 with what is left. The switch that promises most is measured first. Before the model is loaded, `moe tune` says how many
 switches it has time for and which have to wait, and at the end which are still open.
 
-- Without `--allow-rounding` one call should do for everything, except with eight users: there `mtp_context` waits for a
-  second one.
+- Without `--allow-rounding` one call should do for everything, with two exceptions. With eight users `mtp_context` waits
+  for a second one. With four users more switches follow if `--pass-rule cost` wins, and some of them can wait too.
 - With `--allow-rounding` one user may need a second call, and eight users do.
 - `--quick` with eight users has time for one switch only, `join_prompts`. It promises most there, by far. For everything
   else start without `--quick`.
@@ -92,9 +92,30 @@ other does not get clearly slower. `attn_fetch` and `attn_uniform` are measured 
 (`attn_fetch_users`, `attn_uniform_users`), because passes of four and eight rows spend more time in the attention. They
 need 1 % in one of the two languages, as do two more: `final_stretch_users` is `final_stretch_us` = 300, and
 `small_ones_users` is `host_read` = `lean`, `head_scan` = `copy` and `moe_up` = `first` at once, because each alone is too
-small to be seen. `expert_start` is measured with eight users only and has to make a pass of eight rows 1 ms shorter.
+small to be seen. `expert_start` is measured with eight users, and with four as described below, and has to make a pass 1 ms shorter.
 Its other value, `all`, is measured with one user (`expert_start_all`) and with two or four (`expert_start_all_users`), and
 needs 1 %.
+
+**What depends on `--pass-rule cost`** (two and four users). Only this rule lets four users draft while all of them write,
+and only then has a pass more than four rows. So with four users `eight_rows`, `expert_start` = `early`, `draft_group` and
+`draft_order_users` (`draft_order`) are measured only if the rule has won, and only if such passes were seen in both
+measurements with it. The rule is then on in all four measurements of these switches, and also in those of
+`expert_start_all_users` and `gdp_waves_users`, because they shorten the same work; `gdp_waves_users` is measured with the
+better value of `eight_rows` on as well, if one has won. If the rule leaves the set of winners, those that need it go too.
+Two users never have more than four rows in a pass, so `eight_rows` and `early` are not measured there. The rule itself is
+measured on top of `draft_group` = `together` there, if that has won, and `draft_order_users` on top of both. Before each
+measurement with the rule everybody writes 64 tokens that are not counted: the rule decides by the times of the passes and
+has to learn them first.
+
+If the rule does not win alone, a switch that would only make it worth it is not found.
+
+**Passes with other rows.** The same answer can go through passes of other sizes from one run to the next, and that alone
+changed the speed of one user by up to 4.4 %. `moe tune` writes down how many passes had how many rows. If more than a tenth of them
+differ between two measurements, more tokens per second are no gain: the verdict is `unclear: the passes had other rows`,
+with the shares of all four. `--pass-rule cost` is there to change them and is judged as before, as is what rounds
+differently. `draft_group` may change them, but then alike in both measurements. The time of a pass is always compared at
+equal rows; for five to eight rows with four users it is `pass_5_to_8_rows_ms`, with the same threshold of 1 ms.
+
 `ahead_tables` and `ahead_draft`, two values of one switch, are measured with one user only, because they do nothing with
 several.
 
