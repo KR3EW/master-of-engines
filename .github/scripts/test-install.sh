@@ -2,12 +2,23 @@
 # Installs a release for real, starts its programs, and removes it again. For install.yml: runs in a
 # fresh container of a distribution, as a user without rights, and needs the network.
 #
-# usage: test-install.sh <directory with install.sh, serve.sh and get-model.sh>
+# usage: test-install.sh <directory with install.sh, serve.sh and get-model.sh> all <tiny test model>
 #        test-install.sh <directory> refuses     where the C library is too old for the programs
+#
+# The tiny model is the one of fetch-tiny-model.sh. "moe prepare" wants 8 GB of free memory for it too;
+# with less this test fails, it never leaves the step out.
 set -euo pipefail
 export LC_ALL=C
 S="$(cd "$1" && pwd)"
 WHAT="${2:-all}"
+case "$WHAT" in
+all) TINY="$(cd "${3:?the directory of the tiny test model is missing}" && pwd)" ;;
+refuses) ;;
+*)
+  echo "all or refuses, not $WHAT" >&2
+  exit 2
+  ;;
+esac
 W="$(mktemp -d)"
 export HOME="$W/home"
 unset XDG_DATA_HOME XDG_CACHE_HOME MOE_INSTALL_DIR MOE_HOST
@@ -127,6 +138,36 @@ sed 's/^/    /' "$W/none.log" | tail -n 5
 grep -q "closer weights are not made yet" "$W/none.log" || fail "no word about --prepare before the first start"
 [ "$got" -ne 0 ] && [ "$got" -ne 124 ] || fail "a model that is none ended with $got"
 passed "a model that is none is refused by the server (status $got)"
+
+# The released program makes the weights, without a GPU. The other file, that of --head-screen, does not
+# exist for a model this small.
+grep MemAvailable /proc/meminfo 2>/dev/null || true
+packs() { (cd "$HOME/.cache/moe" && find . -name '*.moepack' | sort | xargs ls -i && find . -name '*.moepack' | sort | xargs sha256sum); }
+one_pack() {
+  [ "$(find "$HOME/.cache/moe" -name "$1-*.moepack" -size +0 | wc -l)" -eq 1 ] || fail "not one file of $1: $(ls -l "$HOME/.cache/moe")"
+}
+expect 0 "$S/serve.sh" --prepare "$TINY" --head-screen off
+says '"event":"prepared"'
+says '"made":true,"name":"fast-v1"'
+one_pack fast-v1
+fast="$(packs)"
+printf '%s\n' "$fast"
+expect 0 "$M" prepare --model "$TINY" --head-screen off
+says '"made":false,"name":"fast-v1"'
+[ "$(packs)" = "$fast" ] || fail "a second call wrote something: $(packs)"
+expect 0 "$M" prepare --model "$TINY" --head-screen off --accuracy near
+says '"made":true,"name":"near-v0"'
+one_pack near-v0
+one_pack fast-v1
+both="$(packs)"
+printf '%s\n' "$both"
+while read -r line; do
+  grep -qxF -- "$line" <<<"$both" || fail "near changed the file of fast: $line"
+done <<<"$fast"
+expect 0 "$M" prepare --model "$TINY" --head-screen off --accuracy near
+says '"made":false,"name":"near-v0"'
+[ "$(packs)" = "$both" ] || fail "a second call wrote something: $(packs)"
+passed "moe prepare makes the weights of fast and near, and a second call nothing"
 
 # Newer scripts with the version before: it does not start with a switch it does not know, so it has to get
 # its own file. A service that was written for it names that file, which therefore stays as it is.
