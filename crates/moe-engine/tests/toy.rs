@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use moe_engine::stage::Stage;
 use moe_engine::toy::ToyBackend;
 use moe_engine::{
     Engine, EngineConfig, Event, Finish, PassRule, Policy, Priority, Request, SamplerParams,
@@ -1987,61 +1988,127 @@ fn beside(config: EngineConfig, users: &[Request]) -> (Vec<Vec<u32>>, moe_engine
     (got, shared.stats())
 }
 
+/// [`beside`], with the clock and the arrivals in the hands of the test: every round of the worker
+/// takes `each`, and the others come `later` rounds after the first one. Also how many tokens the
+/// first one had when the last one had its first thousand.
+fn beside_on_stage(
+    config: EngineConfig,
+    users: &[Request],
+    each: Duration,
+    later: u32,
+) -> (Vec<Vec<u32>>, moe_engine::EngineStats, usize) {
+    let stage = Arc::new(Stage::default());
+    let rounds = stage.rounds();
+    let engine = Engine::start_on_stage(ToyBackend::new(VOCAB, 3), config, stage).unwrap();
+    // Goes before the engine does.
+    let mut rounds = rounds;
+    let mut running = vec![engine.generate(users[0].clone()).unwrap()];
+    for _ in 0..later {
+        rounds.go(each);
+    }
+    running.extend(
+        users[1..]
+            .iter()
+            .map(|r| engine.generate(r.clone()).unwrap()),
+    );
+    let mut got = vec![Vec::new(); users.len()];
+    let mut open = users.len();
+    let mut first_had = None;
+    while open > 0 {
+        rounds.go(each);
+        for (answer, got) in running.iter().zip(&mut got) {
+            while let Ok(event) = answer.try_recv() {
+                match event {
+                    Event::Token { id, .. } => got.push(id),
+                    Event::Prompt { .. } => {}
+                    Event::End(_) => open -= 1,
+                }
+            }
+        }
+        if first_had.is_none() && got[users.len() - 1].len() >= 1000 {
+            first_had = Some(got[0].len());
+        }
+    }
+    (got, engine.stats(), first_had.unwrap())
+}
+
 /// Somebody waits for one answer beside three others: it is written faster at the beginning, all
-/// of them have the tokens they have alone, and the others never stop.
+/// of them have the tokens they have alone, and the others never stop. How often it goes first
+/// depends on how long a pass takes and on who came when, so the test sets both.
 #[test]
 fn an_answer_somebody_waits_for_begins_sooner() {
-    let users: Vec<Request> = (0..4)
-        .map(|i| Request {
-            urgent: i == 3,
-            ..request(
-                &prompt(160 + i, 30),
-                3000,
-                SamplerParams::greedy(),
-                u64::from(i),
-            )
-        })
-        .collect();
-    let alone: Vec<Vec<u32>> = users
+    let users = |urgent: fn(u32) -> bool| -> Vec<Request> {
+        (0..4)
+            .map(|i| Request {
+                urgent: urgent(i),
+                ..request(
+                    &prompt(160 + i, 30),
+                    3000,
+                    SamplerParams::greedy(),
+                    u64::from(i),
+                )
+            })
+            .collect()
+    };
+    let (nobody, last, all) = (users(|_| false), users(|i| i == 3), users(|_| true));
+    let alone: Vec<Vec<u32>> = nobody
         .iter()
         .map(|r| run(&engine(Policy::Off), r.clone()).0)
         .collect();
-    let config = |priority| EngineConfig {
-        draft: Policy::Off,
-        max_active: 4,
-        conversations_per_pass: 8,
-        serial_prompts: true,
-        priority,
-        ..EngineConfig::default()
-    };
-    let (got, stats) = beside(config(Priority::Off), &users);
-    assert_eq!(got, alone);
-    assert_eq!(stats.priority_passes, 0);
-    for priority in [Priority::Asked, Priority::Auto] {
-        let (got, stats) = beside(config(priority), &users);
-        assert_eq!(got, alone);
-        // Two passes for itself and one for all, for the first thousand tokens and no more; a
-        // slow machine has more for all, because nobody is left out for long.
-        println!("{priority:?}: {} passes", stats.priority_passes);
+    let (off, asked, auto) = (Priority::Off, Priority::Asked, Priority::Auto);
+    // Who asks, the milliseconds of a round, and how many rounds the others come after the first;
+    // then the passes for those that go first, and the tokens the first one has by the time the
+    // last one has a thousand.
+    for (what, priority, users, each, later, passes, first_has) in [
+        ("switched off", off, &last, 1, 0, 0..=0, 995..=1005),
+        // Two passes for itself and one for all, for the first thousand tokens and no more.
+        ("asked", asked, &last, 1, 0, 664..=668, 330..=340),
+        ("auto", auto, &last, 1, 0, 664..=668, 330..=340),
+        // Nobody is left out for more than a quarter of a second: slow passes, more for all.
+        ("slow", asked, &last, 200, 0, 498..=502, 495..=505),
+        ("very slow", asked, &last, 300, 0, 0..=0, 995..=1005),
+        // Nobody asks, or everybody: the same pace for all.
+        ("nobody", asked, &nobody, 1, 0, 0..=0, 995..=1005),
+        ("everybody", asked, &all, 1, 0, 0..=5, 995..=1005),
+        // Who came sooner has its thousand sooner, and then the others go first until they have
+        // theirs: two passes of three while they write the three hundred they are behind.
+        (
+            "nobody, one sooner",
+            asked,
+            &nobody,
+            1,
+            300,
+            0..=0,
+            1295..=1305,
+        ),
+        (
+            "everybody, one sooner",
+            asked,
+            &all,
+            1,
+            300,
+            198..=205,
+            1095..=1105,
+        ),
+    ] {
+        let config = EngineConfig {
+            draft: Policy::Off,
+            max_active: 4,
+            conversations_per_pass: 8,
+            serial_prompts: true,
+            priority,
+            ..EngineConfig::default()
+        };
+        let each = Duration::from_millis(each);
+        let (got, stats, had) = beside_on_stage(config, users, each, later);
+        println!("{what}: {} passes, {had} tokens", stats.priority_passes);
+        assert_eq!(got, alone, "{what}");
         assert!(
-            (300..=668).contains(&stats.priority_passes),
-            "{}",
+            passes.contains(&stats.priority_passes),
+            "{what}: {} passes",
             stats.priority_passes
         );
-    }
-    // Nobody asks, or everybody: the same pace for all.
-    for urgent in [false, true] {
-        let users: Vec<Request> = users
-            .iter()
-            .map(|r| Request {
-                urgent,
-                ..r.clone()
-            })
-            .collect();
-        let (got, stats) = beside(config(Priority::Asked), &users);
-        assert_eq!(got, alone);
-        // Those that came first pass the thousand first.
-        assert!(stats.priority_passes < 100, "{}", stats.priority_passes);
+        assert!(first_has.contains(&had), "{what}: {had} tokens");
     }
 }
 
@@ -2087,35 +2154,70 @@ fn the_three_rules_go_together() {
     }
 }
 
-/// `auto` also helps a short conversation beside one of 100,000 tokens, `asked` does not.
+/// `auto` also helps a short conversation beside one of 100,000 tokens, `asked` does not. The test
+/// sets how long a round takes and who comes when, as the one above.
 #[test]
 fn a_short_conversation_goes_before_a_very_long_one() {
-    let users = [
-        request(&prompt(1, 100_000), 2500, SamplerParams::greedy(), 1),
-        request(&prompt(2, 300), 2500, SamplerParams::greedy(), 2),
-    ];
-    let mut texts = Vec::new();
-    for (priority, passes) in [
-        (Priority::Off, 0..=0),
-        (Priority::Asked, 0..=0),
-        (Priority::Auto, 300..=668),
+    let users = |long: usize, short: usize| {
+        [
+            request(&prompt(1, long), 2500, SamplerParams::greedy(), 1),
+            request(&prompt(2, short), 2500, SamplerParams::greedy(), 2),
+        ]
+    };
+    let config = |priority| EngineConfig {
+        draft: Policy::Off,
+        max_active: 2,
+        serial_prompts: true,
+        context_length: 131_072,
+        priority,
+        ..EngineConfig::default()
+    };
+    let (off, asked, auto) = (Priority::Off, Priority::Asked, Priority::Auto);
+    let with_alone = |users: [Request; 2]| {
+        let alone = users.each_ref().map(|r| {
+            let engine = Engine::start(ToyBackend::new(VOCAB, 3), config(off)).unwrap();
+            run(&engine, r.clone()).0
+        });
+        (users, alone)
+    };
+    let very_long = with_alone(users(100_000, 300));
+    let long = with_alone(users(90_000, 300));
+    let both_long = with_alone(users(100_000, 30_000));
+    // Whose tokens, the milliseconds of a round, and how many rounds the short one comes later;
+    // then the passes for it, and the tokens the long one has by the time it has a thousand.
+    for (what, priority, (users, alone), each, later, passes, long_has) in [
+        ("switched off", off, &very_long, 1, 0, 0..=0, 1000..=1010),
+        ("nobody asks", asked, &very_long, 1, 0, 0..=0, 1000..=1010),
+        // Two passes for itself and one for both, for the first thousand tokens and no more.
+        ("auto", auto, &very_long, 1, 0, 664..=668, 333..=343),
+        // The long one is not left out for more than a quarter of a second.
+        ("slow", auto, &very_long, 200, 0, 498..=502, 500..=510),
+        ("very slow", auto, &very_long, 300, 0, 0..=0, 1000..=1010),
+        // The long one writes already, or is done before the short one has its thousand.
+        ("later", auto, &very_long, 1, 2000, 664..=668, 770..=780),
+        (
+            "much later",
+            auto,
+            &very_long,
+            1,
+            4000,
+            111..=121,
+            2500..=2500,
+        ),
+        // It has to be very long, and the other one at most a quarter of it. The long one writes
+        // while 30,000 tokens are read.
+        ("not so long", auto, &long, 1, 0, 0..=0, 1000..=1010),
+        ("not so short", auto, &both_long, 1, 0, 0..=0, 1460..=1480),
     ] {
-        let config = EngineConfig {
-            draft: Policy::Off,
-            max_active: 2,
-            serial_prompts: true,
-            context_length: 131_072,
-            priority,
-            ..EngineConfig::default()
-        };
-        let (got, stats) = beside(config, &users);
-        println!("{priority:?}: {} passes", stats.priority_passes);
+        let each = Duration::from_millis(each);
+        let (got, stats, had) = beside_on_stage(config(priority), users, each, later);
+        println!("{what}: {} passes, {had} tokens", stats.priority_passes);
+        assert_eq!(&got, alone, "{what}");
         assert!(
             passes.contains(&stats.priority_passes),
-            "{priority:?} {}",
+            "{what}: {} passes",
             stats.priority_passes
         );
-        texts.push(got);
+        assert!(long_has.contains(&had), "{what}: {had} tokens");
     }
-    assert!(texts.iter().all(|t| *t == texts[0]));
 }
