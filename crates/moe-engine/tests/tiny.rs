@@ -88,6 +88,7 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         stop_sequences: Vec::new(),
         logprobs: None,
         prediction: Vec::new(),
+        copy_texts: Vec::new(),
         cache_key: None,
         draft: None,
         pass_rule: None,

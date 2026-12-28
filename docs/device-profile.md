@@ -53,6 +53,17 @@ a word was renamed or a field added, the same change is proposed where the sourc
 tokens again. It counts the places that stayed unchanged and stops as soon as more of its
 proposals were wrong than right. The profile has it on.
 
+`--copy-numbered` of `moe serve` is for clients that show the model files with line numbers. An
+answer that writes such a file again leaves the numbers out, so every line used to end the copy.
+With the switch, at least four lines that count up (`12| text`, `12|text` or `12<tab>text`) in a
+message of the user or the result of a tool, also within JSON, can be copied without their numbers,
+as plain text and as a string in the arguments of a tool call. The prompt stays as it was sent, and
+every token is verified as before, so the output does not change. At most 256 KiB of files per
+request are taken, the newest first, and only for that request. System texts, earlier answers and
+pictures are left alone. It helps where whole files are written again, which is rare in most
+sessions, and has not been measured on a device; it is off by default. `text_rows` and
+`accepted_text_rows` under `copied_chains` count what came from there.
+
 `--copy-blocks` (`"copy_blocks":true` in a profile) is the one switch here that **can change the
 output**. Where copies hold long enough to pay for it, 32 to 128 tokens are verified at once on
 the path that reads prompts, which makes long unchanged passages much faster. That path rounds

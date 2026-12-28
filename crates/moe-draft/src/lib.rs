@@ -64,7 +64,7 @@ mod stop;
 pub mod toy;
 
 pub use clock::{Clock, ManualClock, MonotonicClock, SharedClock};
-pub use copy::{CopyConfig, CopyStats};
+pub use copy::{COPY_TEXT_TOKENS, CopyConfig, CopyStats};
 pub use driver::{
     Driver, DriverConfig, Error, MAX_CANDIDATES, MAX_PROPOSAL_NODES, MAX_SOURCES, PassReport,
     Policy, generate, next_accepted,

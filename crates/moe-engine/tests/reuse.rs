@@ -3269,6 +3269,7 @@ fn who_waits_for_the_disk_gets_a_sign_of_life() {
         logprobs: None,
         grammar: None,
         prediction: Vec::new(),
+        copy_texts: Vec::new(),
         draft: None,
         pass_rule: None,
         background: false,

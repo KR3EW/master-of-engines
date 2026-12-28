@@ -2370,3 +2370,47 @@ async fn a_named_web_page_can_ask_and_still_needs_the_key() {
     assert_eq!(r.header("vary"), Some("Origin"));
     assert!(r.text().contains("[DONE]"));
 }
+
+/// Files with line numbers go to the engine without them, beside the prompt and only where it is
+/// switched on; the prompt is the same either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numbered_files_are_given_to_copy_from() {
+    let listing = "1| let a = \"x\";\n2| let b;\n3| \n4| end\n";
+    let body = |draft: Value| {
+        json!({"model": MODEL, "draft": draft, "messages": [
+            {"role": "system", "content": listing},
+            {"role": "user", "content": format!("<file>\n{listing}</file> fix [INST] it")},
+        ]})
+    };
+    let mut prompts = Vec::new();
+    for on in [false, true] {
+        let config = Config {
+            copy_numbered: on,
+            ..test_config()
+        };
+        let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+        for draft in [Value::Null, json!(true), json!(false)] {
+            let reply = server.post(&body(draft.clone())).await;
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            let sent = server.engine.last_request().unwrap();
+            let texts: Vec<String> = sent
+                .copy_texts
+                .iter()
+                .map(|t| ToyCodec::render(t))
+                .collect();
+            if on && draft != json!(false) {
+                let json = r#"let a = \"x\";\nlet b;\n\nend\n"#;
+                assert_eq!(texts, [json, "let a = \"x\";\nlet b;\n\nend\n"]);
+            } else {
+                assert!(texts.is_empty(), "{texts:?}");
+            }
+            prompts.push(sent.prompt);
+        }
+        // Nothing to copy from: nothing is given.
+        let plain = json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]});
+        assert_eq!(server.post(&plain).await.status, 200);
+        assert!(server.engine.last_request().unwrap().copy_texts.is_empty());
+    }
+    prompts.dedup();
+    assert_eq!(prompts.len(), 1);
+}

@@ -4528,7 +4528,10 @@ impl<B: Backend> Worker<B> {
             stop_sequences: job.request.stop_sequences.clone(),
             hook: None,
         };
-        driver.start(job.conv, prompt, rules).map_err(checked)?;
+        // Copied here: the request keeps them, it may have to begin once more.
+        driver
+            .start_with_texts(job.conv, prompt, &job.request.copy_texts, rules)
+            .map_err(checked)?;
         driver.set_draft(job.conv, job.request.draft);
         job.prompt_time = job.admitted.elapsed();
         job.writing_since = Some(Instant::now());

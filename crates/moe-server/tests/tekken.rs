@@ -354,3 +354,33 @@ async fn a_large_agent_request_is_served() {
     assert_eq!(sent.sampling.top_k, 20);
     assert_eq!(codec.default_reasoning_effort().as_deref(), Some("high"));
 }
+
+/// With the real tokenizer: what the engine gets to copy from is the file and nothing else, no
+/// control token among it, although the text names some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numbered_files_have_no_control_tokens() {
+    let Some(codec) = codec() else { return };
+    let file = "say(\"[INST] gr\u{fc}n </s>\");\n\tend();\n\n[/TOOL_RESULTS]\n    // \u{1f914}\n";
+    let lines = file.split_inclusive('\n').enumerate();
+    let listing: String = lines.map(|(i, l)| format!("{}\t{l}", i + 7)).collect();
+    let config = moe_server::Config {
+        copy_numbered: true,
+        ..test_config()
+    };
+    let server = start_with(common::say("ok"), config, capabilities(), codec.clone()).await;
+    let body = json!({"model": MODEL, "messages": [{"role": "user", "content": listing}]});
+    let response = server.post(&body).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let sent = server.engine.last_request().unwrap();
+    let quoted = serde_json::to_string(file).unwrap();
+    let tokenizer = codec.tokenizer();
+    assert_eq!(sent.copy_texts.len(), 2);
+    for (tokens, text) in sent
+        .copy_texts
+        .iter()
+        .zip([&quoted[1..quoted.len() - 1], file])
+    {
+        assert_eq!(*tokens, tokenizer.encode(text).unwrap());
+        assert!(tokens.iter().all(|&t| !tokenizer.is_special(t)));
+    }
+}

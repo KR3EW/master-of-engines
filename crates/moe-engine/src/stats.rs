@@ -463,6 +463,8 @@ impl EngineStats {
             "rows": self.copied.rows,
             "accepted_rows": self.copied.accepted,
             "broken": self.copied.broken,
+            "text_rows": self.copied.text_rows,
+            "accepted_text_rows": self.copied.text_accepted,
         });
         value["draft_steps_left_out"] = json!(self.sure_passes);
         value["cost_profile"] = json!(self.cost_profile);

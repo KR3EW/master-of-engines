@@ -15,7 +15,7 @@
 //! the same bits as single rows (see [`CopyConfig::max_rows`]).
 
 use crate::edits::Edits;
-use crate::lookup::LookupIndex;
+use crate::lookup::{LookupIndex, Match};
 use crate::model::Token;
 
 /// Settings of the copy rule. The default is off.
@@ -55,8 +55,20 @@ const BLOCK: f64 = 3.0;
 const BLOCK_ROW: f64 = 0.0165;
 const BLOCK_BROKEN: f64 = 0.7;
 
+/// Most tokens of the texts beside the prompt that a conversation can copy from
+/// ([`Driver::start_with_texts`](crate::Driver::start_with_texts)), their ends included.
+pub const COPY_TEXT_TOKENS: usize = 1 << 17;
+
+/// Stands behind every text beside the prompt. No token: it never matches, and chains end at it.
+const GAP: Token = Token::MAX;
+
 /// How far from the break of a run its continuation is looked for, in tokens.
 const NEAR: usize = 48;
+
+/// Longest repetition compared, and earlier places looked at, where a run may go on in a text
+/// beside the prompt or back in the prompt.
+const LONGEST: usize = 32;
+const PLACES: usize = 64;
 
 /// What an older prediction counts against the next one.
 const KEEP: f64 = 0.99;
@@ -179,6 +191,11 @@ pub struct CopyStats {
     pub accepted: u64,
     /// Chains that ended with a wrong token.
     pub broken: u64,
+    /// Of `rows`, those copied from a text beside the prompt
+    /// ([`Driver::start_with_texts`](crate::Driver::start_with_texts)).
+    pub text_rows: u64,
+    /// Of those, rows whose token was accepted.
+    pub text_accepted: u64,
 }
 
 /// What one conversation is copying from.
@@ -208,8 +225,10 @@ pub(crate) struct CopyState {
     won: f64,
     /// Passes so far by [`IN_CHAIN`] and [`ELSEWHERE`], or what blocks were worth in them.
     passes: f64,
-    /// Tokens of the prompt.
+    /// Tokens of the prompt, with the texts in front of it.
     prompt: usize,
+    /// Where each of the texts in front of the prompt ends.
+    texts: Vec<usize>,
     edits: Edits,
     /// Inside the new text of an edit: which one, and how many of its tokens are written.
     inside: Option<(usize, usize)>,
@@ -222,14 +241,29 @@ pub(crate) struct CopyState {
     pub(crate) single: bool,
     /// Tokens for the next pass after the mandatory row.
     pub(crate) chain: Vec<Token>,
+    /// They are from a text in front of the prompt.
+    pub(crate) from_text: bool,
 }
 
 impl CopyState {
-    pub(crate) fn new(cfg: &CopyConfig, prompt: &[Token]) -> Self {
+    /// The texts come first: among equal repetitions the prompt wins, as without them.
+    pub(crate) fn new(cfg: &CopyConfig, texts: &[Vec<Token>], prompt: &[Token]) -> Self {
         let mut index = LookupIndex::new(cfg.min_match);
+        let mut room = COPY_TEXT_TOKENS;
+        let fits = |t: &&Vec<Token>| {
+            let left = room.checked_sub(t.len() + 1);
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let kept = texts.iter().rev().take_while(fits).count();
+        let mut ends = Vec::with_capacity(kept);
+        for text in &texts[texts.len() - kept..] {
+            index.extend(text);
+            ends.push(index.tokens().len());
+            index.push(GAP);
+        }
         index.extend(prompt);
         Self {
-            index,
             at: None,
             confirmed: 0,
             carried: 0,
@@ -242,13 +276,16 @@ impl CopyState {
             block: 0,
             won: 0.0,
             passes: 0.0,
-            prompt: prompt.len(),
+            prompt: index.tokens().len(),
+            texts: ends,
+            index,
             edits: Edits::default(),
             inside: None,
             from: usize::MAX,
             changed: 0,
             single: false,
             chain: Vec::new(),
+            from_text: false,
         }
     }
 
@@ -266,6 +303,23 @@ impl CopyState {
             let chained = self.at.is_some() && self.chained(cfg);
             if !block {
                 self.passes += if chained { IN_CHAIN } else { ELSEWHERE };
+            }
+            // The run breaks. Where that is a line number in the prompt, the same file without
+            // them goes on, and the other way round.
+            if let Some(at) = self.at.filter(|_| self.inside.is_none())
+                && next.is_some_and(|step| step.token != t)
+                && let Some(m) = self.other_side(at, t)
+            {
+                if self.confirmed >= cfg.start || self.resumed {
+                    self.held *= KEEP;
+                    self.broken = self.broken * KEEP + 1.0;
+                }
+                (self.at, self.confirmed) = (Some(m.end + 1), m.len + 1);
+                (self.carried, self.place) = (0, m.end + 1);
+                (self.broke, self.resumed) = (None, false);
+                self.since += 1;
+                self.index.push(t);
+                continue;
             }
             match (self.at, next) {
                 (Some(at), Some(step)) if step.token == t => {
@@ -352,6 +406,22 @@ impl CopyState {
         }
     }
 
+    /// For a run that ends at `at` in the prompt: the longest repetition in the texts beside it
+    /// of what was written since the last wrong token, if it goes on with `next`. For one in the
+    /// texts: the same in the prompt.
+    fn other_side(&self, at: usize, next: Token) -> Option<Match> {
+        let texts = *self.texts.last()?;
+        let source = self.index.tokens();
+        let mut found = Vec::new();
+        let limit = self.since.min(LONGEST);
+        self.index.matches_of(source, limit, PLACES, &mut found);
+        found.retain(|m| {
+            m.end < self.prompt && (m.end < texts) != (at < texts) && source[m.end + 1] == next
+        });
+        // The latest of the longest, as everywhere.
+        found.into_iter().rev().max_by_key(|m| m.len)
+    }
+
     /// Learns the change between the last break and the `n` newest tokens, which repeat the
     /// source up to `end`.
     fn learn(&mut self, end: usize, n: usize) {
@@ -376,9 +446,12 @@ impl CopyState {
             return None;
         }
         let newest = &tokens[tokens.len() - n..];
+        // Behind the end of a text stands another one.
+        let last = self.texts.iter().find(|&&end| broke <= end);
+        let last = *last.unwrap_or(&tokens.len());
         // The change ends where the source first repeats what was written since.
         (broke + n - 1..=broke + n + NEAR)
-            .take_while(|end| end + n < tokens.len())
+            .take_while(|&end| end + n < tokens.len() && end < last)
             .find(|&end| tokens[end + 1 - n..=end] == *newest)
     }
 
@@ -434,7 +507,9 @@ impl CopyState {
         let hold = (held + 1.0) / (held + broken + 2.0);
         // What the block may lose: what the blocks won, and a small part of all passes of this
         // text. How long it will be is taken from what is left of the source.
-        let left = self.prompt.saturating_sub(self.place + ahead) as f64 / 8.0;
+        let text = self.texts.iter().find(|&&end| self.at < Some(end));
+        let end = *text.unwrap_or(&self.prompt);
+        let left = end.saturating_sub(self.place + ahead) as f64 / 8.0;
         let passes = self.passes + ahead as f64 * IN_CHAIN;
         let purse = self.won + LOSS + LOSS_SHARE * (passes + left);
         cfg.block_rows(confirmed, hold, purse, most)
@@ -447,6 +522,7 @@ impl CopyState {
         self.single = false;
         self.chain.clear();
         let Some(at) = self.at else { return };
+        self.from_text = self.texts.last().is_some_and(|&end| at < end);
         let start = if self.resumed { cfg.resume } else { cfg.start };
         let rows = cfg.rows_from(self.confirmed, start);
         let wide = self.confirmed >= cfg.wide_rows && cfg.wide_pays(self.hold(), price);
@@ -477,19 +553,21 @@ impl CopyState {
         }
         if len > 0 && !edited {
             self.chain.clear();
-            let from = crate::lookup::Match {
+            let from = Match {
                 end: at,
                 len: self.confirmed,
             };
             self.index.continuation(from, len, &mut self.chain);
         }
+        let end = self.chain.iter().position(|&t| t == GAP);
+        self.chain.truncate(end.unwrap_or(usize::MAX));
         // The source ended early: too short for a block, too long for a pass.
         if block > 0 && self.chain.len() + 1 < BLOCKS[0] {
             self.chain.truncate(short.saturating_sub(1));
         } else if block > 0 {
             self.block = self.chain.len() + 1;
         }
-        self.single = self.chain.is_empty() && short == 1;
+        self.single = self.chain.is_empty() && short == 1 && end.is_none();
     }
 }
 
@@ -530,7 +608,7 @@ mod tests {
         let prompt: Vec<Token> = (100..1100).collect();
         // Copies `runs` pieces of `run` tokens with one changed token between them.
         let after = |run: usize, runs: usize, price: f64| {
-            let mut s = CopyState::new(&cfg, &prompt);
+            let mut s = CopyState::new(&cfg, &[], &prompt);
             for k in 0..runs {
                 let from = k * (run + 1);
                 s.observe(&cfg, &prompt[from..from + run]);
@@ -546,7 +624,7 @@ mod tests {
         assert_eq!(after(80, 6, 2.0), 4);
         // The first copy has to hold for a while; without the wide chain it never matters.
         assert_eq!(after(14, 0, 1.8), 4);
-        let mut s = CopyState::new(&cfg, &prompt);
+        let mut s = CopyState::new(&cfg, &[], &prompt);
         s.observe(&cfg, &prompt[..60]);
         s.plan(&cfg, 99, 1.8);
         assert_eq!(s.chain, prompt[60..67]);
@@ -572,7 +650,7 @@ mod tests {
                 edits,
                 ..CopyConfig::rows(4)
             };
-            let mut s = CopyState::new(&cfg, &prompt);
+            let mut s = CopyState::new(&cfg, &[], &prompt);
             let (mut at, mut rows, mut passes) = (0, 0, 0);
             while at < output.len() {
                 s.plan(&cfg, output.len() - at - 1, 2.0);
@@ -611,7 +689,7 @@ mod tests {
                 wide_rows,
                 ..CopyConfig::rows(4)
             };
-            let mut s = CopyState::new(&cfg, &prompt);
+            let mut s = CopyState::new(&cfg, &[], &prompt);
             let (mut at, mut seen) = (0, Vec::new());
             while at < output.len() {
                 s.plan(&cfg, output.len() - at - 1, price);
@@ -668,7 +746,7 @@ mod tests {
                 ..CopyConfig::up_to(8)
             };
             let mut blocks = |prices: [f64; 2]| {
-                let mut s = CopyState::new(&cfg, &prompt);
+                let mut s = CopyState::new(&cfg, &[], &prompt);
                 let (mut at, mut seen) = (0, Vec::new());
                 while at < output.len() {
                     let price = prices[random(2) as usize];
@@ -711,7 +789,7 @@ mod tests {
         let source: Vec<Token> = (100..4100).collect();
         // Every block ends at its `right`-th token; between them the copy runs on.
         let run = |right: usize| {
-            let mut s = CopyState::new(&cfg, &source);
+            let mut s = CopyState::new(&cfg, &[], &source);
             let (mut at, mut blocks, mut worst) = (0, 0, 0f64);
             while at < source.len() - 200 {
                 let rows = s.chain.len() + 1;
@@ -747,7 +825,7 @@ mod tests {
             ..CopyConfig::rows(64)
         };
         let prompt: Vec<Token> = (100..200).collect();
-        let mut s = CopyState::new(&cfg, &prompt);
+        let mut s = CopyState::new(&cfg, &[], &prompt);
         s.observe(&cfg, &prompt[20..27]);
         s.plan(&cfg, 99, 2.0);
         assert!(s.chain.is_empty(), "seven tokens are not enough");
@@ -778,7 +856,7 @@ mod tests {
         let cfg = CopyConfig::rows(4);
         let prompt: Vec<Token> = (100..300).collect();
         let run = |written: &[Token], cfg: &CopyConfig| {
-            let mut s = CopyState::new(cfg, &prompt);
+            let mut s = CopyState::new(cfg, &[], &prompt);
             s.observe(cfg, written);
             s.plan(cfg, 99, 2.0);
             s.chain
@@ -810,10 +888,74 @@ mod tests {
         assert_eq!(run(&w, &cfg), prompt[53..56]);
     }
 
+    /// A chain ends where its text ends, blocks too, and what follows is not taken for the
+    /// same text behind a change.
+    #[test]
+    fn a_chain_ends_with_its_text() {
+        let texts: [Vec<Token>; 2] = [(1000..3000).collect(), (3000..5000).collect()];
+        let prompt: Vec<Token> = (5000..7000).collect();
+        for blocks in [0, 128] {
+            let cfg = CopyConfig {
+                blocks,
+                edits: true,
+                ..CopyConfig::up_to(8)
+            };
+            for text in &texts {
+                let mut s = CopyState::new(&cfg, &texts, &prompt);
+                let mut longest = 0;
+                let mut at = 0;
+                while at < text.len() {
+                    // All of a chain is right, and the token behind it.
+                    let n = (s.chain.len() + 1).min(text.len() - at);
+                    s.observe(&cfg, &text[at..at + n]);
+                    at += n;
+                    s.plan(&cfg, 999, 1.2);
+                    assert!(text[at..].starts_with(&s.chain), "{:?}", s.chain);
+                    assert!(s.block == 0 || s.block == s.chain.len() + 1);
+                    longest = longest.max(s.chain.len() + 1);
+                }
+                assert_eq!(longest > 8, blocks > 0, "{longest}");
+                assert!(!s.single, "nothing begins behind the end");
+                let next = if text[0] == 1000 { &texts[1] } else { &prompt };
+                // The first one ends the run, eight more begin another.
+                for t in &next[..8] {
+                    s.observe(&cfg, &[*t]);
+                    s.plan(&cfg, 999, 1.2);
+                    assert!(s.chain.is_empty(), "{:?}", s.chain);
+                }
+                s.observe(&cfg, &next[8..9]);
+                s.plan(&cfg, 999, 1.2);
+                assert!(next[9..].starts_with(&s.chain) && !s.chain.is_empty());
+            }
+        }
+    }
+
+    /// The newest texts stay, whole; what does not fit is left out, with all in front of it.
+    #[test]
+    fn the_texts_are_bounded() {
+        let cfg = CopyConfig::rows(4);
+        let text = |first: Token, n: usize| -> Vec<Token> { (first..).take(n).collect() };
+        let kept = |texts: &[Vec<Token>]| {
+            let s = CopyState::new(&cfg, texts, &[1, 2, 3]);
+            assert!(s.index.tokens().len() <= COPY_TEXT_TOKENS + 3);
+            assert_eq!(s.prompt, s.index.tokens().len());
+            assert!(s.index.tokens().ends_with(&[1, 2, 3]));
+            s.texts.len()
+        };
+        let small = text(5, 10);
+        assert_eq!(kept(&[]), 0);
+        assert_eq!(kept(&[text(5, COPY_TEXT_TOKENS - 1)]), 1);
+        assert_eq!(kept(&[text(5, COPY_TEXT_TOKENS)]), 0);
+        assert_eq!(kept(&[small.clone(), text(5, COPY_TEXT_TOKENS - 1)]), 1);
+        let large = text(5, COPY_TEXT_TOKENS);
+        assert_eq!(kept(&[small.clone(), large, small.clone()]), 1);
+        assert_eq!(kept(&[small.clone(), small]), 2);
+    }
+
     #[test]
     fn a_text_without_repetition_gets_no_chain() {
         let cfg = CopyConfig::rows(8);
-        let mut s = CopyState::new(&cfg, &[1, 2, 3]);
+        let mut s = CopyState::new(&cfg, &[], &[1, 2, 3]);
         for t in 10..500 {
             s.observe(&cfg, &[t]);
             s.plan(&cfg, 99, 2.0);

@@ -332,6 +332,12 @@ pub struct Request {
     /// used as a draft source only: where it is right the answer comes faster, where it is
     /// wrong nothing changes. Empty: no prediction.
     pub prediction: Vec<u32>,
+    /// Texts the output may repeat besides the prompt, for example a file of the prompt without
+    /// its line numbers. Copied chains ([`EngineConfig::copy`]) may follow each of them to its
+    /// end; without such chains they are not used. The model never reads them, and the output is
+    /// the same with and without. At most [`moe_draft::COPY_TEXT_TOKENS`] tokens count, the last
+    /// texts first.
+    pub copy_texts: Vec<Vec<u32>>,
     /// A key the client gave for its conversation (`prompt_cache_key`, or `user`). A held
     /// conversation last used under the same key is reused first; one under another key is
     /// never taken over, only copied. `None`: placement by the longest common prefix alone.
@@ -367,6 +373,7 @@ impl Request {
             stop_sequences: Vec::new(),
             logprobs: None,
             prediction: Vec::new(),
+            copy_texts: Vec::new(),
             cache_key: None,
             draft: None,
             pass_rule: None,

@@ -343,6 +343,21 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         prompt: &[Token],
         stop: StopRules,
     ) -> Result<(), Error<M::Error>> {
+        self.start_with_texts(conversation, prompt, &[], stop)
+    }
+
+    /// Like [`Driver::start`], with texts that the output may copy besides the prompt, for
+    /// example a file of the prompt without its line numbers ([`DriverConfig::copy`]). Copied
+    /// chains alone look at them: they are no part of the conversation, the model never reads
+    /// them, and no chain goes on from one text into another or into the prompt. At most
+    /// [`crate::COPY_TEXT_TOKENS`] tokens are kept, the last texts first.
+    pub fn start_with_texts(
+        &mut self,
+        conversation: ConversationId,
+        prompt: &[Token],
+        texts: &[Vec<Token>],
+        stop: StopRules,
+    ) -> Result<(), Error<M::Error>> {
         let Some((_, head)) = prompt.split_last() else {
             return Err(Error::EmptyPrompt);
         };
@@ -379,7 +394,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             pays: DraftPays::default(),
             drafted: false,
             copy: (self.cfg.copy.on() && self.cfg.policy != Policy::Off && finish.is_none())
-                .then(|| CopyState::new(&self.cfg.copy, prompt)),
+                .then(|| CopyState::new(&self.cfg.copy, texts, prompt)),
         });
         Ok(())
     }
@@ -852,6 +867,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             });
             if cand.primary == COPY {
                 stats.copy.rows += 1;
+                stats.copy.text_rows += u64::from(conv.copy.as_ref().is_some_and(|c| c.from_text));
             } else {
                 bump(
                     &mut stats.sources[cand.primary as usize].rows_by_depth,
@@ -920,6 +936,8 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 let cand = &s.cands[s.row_cand[next as usize] as usize];
                 if cand.primary == COPY {
                     stats.copy.accepted += 1;
+                    let text = conv.copy.as_ref().is_some_and(|c| c.from_text);
+                    stats.copy.text_accepted += u64::from(text);
                 } else {
                     if gate.step_cost(cand.primary as usize) <= 0.0 {
                         free_rows += 1;

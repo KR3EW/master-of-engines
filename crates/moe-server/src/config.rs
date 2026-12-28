@@ -58,6 +58,9 @@ pub struct Config {
     /// Heed `service_tier: "priority"` and `"fast"`: such an answer begins sooner while others
     /// write. Off: the field is accepted and ignored.
     pub priority: bool,
+    /// Give the engine the numbered files of a request without their line numbers to copy from
+    /// ([`crate::GenerateRequest::copy_texts`]). It changes neither the prompt nor the answer.
+    pub copy_numbered: bool,
     /// Requests that may wait for a free slot.
     pub max_queue: usize,
     /// Longest wait for a free slot.
@@ -98,6 +101,7 @@ impl Default for Config {
             max_concurrent: 1,
             background: false,
             priority: false,
+            copy_numbered: false,
             max_queue: 16,
             queue_timeout: Duration::from_secs(60),
             idle_timeout: None,

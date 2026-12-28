@@ -266,6 +266,7 @@ impl Server {
             "max_concurrent": config.max_concurrent,
             "background": config.background,
             "priority": config.priority,
+            "copy_numbered": config.copy_numbered,
             "max_queue": config.max_queue,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
@@ -1976,6 +1977,17 @@ async fn chat_inner(
         },
     };
 
+    let mut copy_texts = Vec::new();
+    if inner.config.copy_numbered && params.draft != Some(false) {
+        let files = crate::numbered::files(&params.chat);
+        if !files.is_empty() {
+            let shared = Arc::clone(inner);
+            let work = move || crate::numbered::encode(&files, &*shared.codec);
+            // Without them the answer is the same.
+            copy_texts = tokio::task::spawn_blocking(work).await.unwrap_or_default();
+        }
+    }
+
     let events = inner
         .engine
         .generate(GenerateRequest {
@@ -1994,6 +2006,7 @@ async fn chat_inner(
             logprobs: params.logprobs,
             grammar: params.grammar.clone(),
             prediction,
+            copy_texts,
             draft: params.draft,
             pass_rule: params.pass_rule.clone(),
             background: params.background,

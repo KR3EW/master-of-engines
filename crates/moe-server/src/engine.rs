@@ -139,6 +139,10 @@ pub struct GenerateRequest {
     /// tokens. An engine may use it as a draft source; it must not change the
     /// output. Empty if the request had none.
     pub prediction: Vec<u32>,
+    /// Texts the answer may repeat although they are not in the prompt in this form: files of
+    /// this request without their line numbers ([`crate::Config::copy_numbered`]). For copied
+    /// drafts only, each text for itself; they must not change the output. Usually empty.
+    pub copy_texts: Vec<Vec<u32>>,
     /// Request field `draft`: whether to compute draft rows for this request; `None` leaves
     /// it to the engine. It must not change the output.
     pub draft: Option<bool>,

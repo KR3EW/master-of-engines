@@ -101,6 +101,7 @@ fn a_client_that_does_not_read_holds_up_nobody() {
         logprobs: None,
         grammar: None,
         prediction: Vec::new(),
+        copy_texts: Vec::new(),
         draft: None,
         pass_rule: None,
         background: false,

@@ -2264,7 +2264,7 @@ pub fn parse_draft(value: &str) -> Result<Policy, String> {
 }
 
 /// `--copy-rows`, else what the device profile says.
-fn copy_rows(args: &BackendArgs) -> usize {
+pub(crate) fn copy_rows(args: &BackendArgs) -> usize {
     args.copy_rows
         .or(args.profile.as_ref().map(|p| p.copy_rows))
         .unwrap_or(0)

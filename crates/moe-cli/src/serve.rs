@@ -349,6 +349,12 @@ pub struct Args {
     /// are the same either way.
     #[arg(long, default_value = "off", value_parser = ["off", "asked", "auto"])]
     priority: String,
+    /// Copy files with line numbers also without them: where a message of the user or the result
+    /// of a tool has at least four lines `12| text`, `12|text` or `12<tab>text` that count up,
+    /// an answer that writes the file again finds it as plain text and within JSON. The answers
+    /// are the same either way. Needs copied rows.
+    #[arg(long)]
+    copy_numbered: bool,
     /// With --vision: longest side a picture is read with, in pixels (default 1540, the most the
     /// model takes). A photo of 4032 x 3024 takes 2352 tokens at 1540 and 1064 at 1024, and the
     /// encoder about a third of the time; small print may become unreadable.
@@ -497,6 +503,14 @@ fn grows_with_blocks(backend: &model::BackendArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// `--copy-numbered`, which is of use only where chains are copied at all.
+fn copies_numbered(args: &Args, backend: &model::BackendArgs) -> Result<bool, String> {
+    if args.copy_numbered && model::copy_rows(backend) == 0 {
+        return Err("--copy-numbered needs --copy-rows or --device-profile".into());
+    }
+    Ok(args.copy_numbered)
+}
+
 /// One sentence for the start log: what the free memory is enough for.
 fn room_message(
     room: moe_vk::backend::memory::ConversationRoom,
@@ -642,6 +656,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     backend.resolve_profile()?;
     grows_with_blocks(&backend)?;
+    let copy_numbered = copies_numbered(args, &backend)?;
     if backend.profile.is_some() && backend.vision.is_some() && !backend.rehearsal {
         // Known now, not after minutes of loading.
         return Err(
@@ -842,6 +857,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         _ => moe_engine::Priority::Off,
     };
     config.priority = engine_config.priority != moe_engine::Priority::Off;
+    config.copy_numbered = copy_numbered;
     engine_config.read_in_turns = args.read_in_turns == "on";
     if engine_config.background && engine_config.max_held < 2 {
         return Err(
@@ -1177,6 +1193,25 @@ mod tests {
             (false, true)
         );
         assert!(sources(&["--draft-sources", "none"]).is_err());
+    }
+
+    #[test]
+    fn numbered_files_are_copied_when_asked_for() {
+        let on = |more: &[&str]| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
+            copies_numbered(&args, &args.backend)
+        };
+        assert_eq!(on(&[]), Ok(false));
+        assert_eq!(on(&["--copy-rows", "8"]), Ok(false));
+        assert_eq!(on(&["--copy-rows", "8", "--copy-numbered"]), Ok(true));
+        for none in [
+            &["--copy-numbered"][..],
+            &["--copy-numbered", "--copy-rows", "0"],
+        ] {
+            let e = on(none).unwrap_err();
+            assert!(e.contains("--copy-rows"), "{e}");
+        }
     }
 
     #[test]
