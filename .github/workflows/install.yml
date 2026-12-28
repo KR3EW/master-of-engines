@@ -16,6 +16,7 @@ on:
       - scripts/**
       - container/**
       - .github/scripts/test-install.sh
+      - .github/scripts/test-serve.sh
       - .github/scripts/test-container.sh
       - .github/scripts/fetch-tiny-model.sh
       - .github/workflows/install.yml
@@ -24,6 +25,7 @@ on:
       - scripts/**
       - container/**
       - .github/scripts/test-install.sh
+      - .github/scripts/test-serve.sh
       - .github/scripts/test-container.sh
       - .github/scripts/fetch-tiny-model.sh
       - .github/workflows/install.yml
@@ -53,7 +55,10 @@ jobs:
           persist-credentials: false
 
       - name: shellcheck
-        run: shellcheck scripts/*.sh .github/scripts/test-install.sh .github/scripts/test-container.sh
+        run: shellcheck scripts/*.sh .github/scripts/test-install.sh .github/scripts/test-serve.sh .github/scripts/test-container.sh
+
+      - name: What serve.sh makes of a call, and whether the examples for the container are the same
+        run: .github/scripts/test-serve.sh
 
       - name: systemd reads the service of serve.sh
         run: |

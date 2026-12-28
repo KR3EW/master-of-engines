@@ -15,6 +15,48 @@ To run the server, see the first lines of [compose.yaml](compose.yaml). Among th
 start: it makes closer weights and a file for faster writing, 3.5 GB in the volume `moe-cache`. `docker compose down
 --volumes` removes them, and they have to be made again.
 
+### Other options
+
+Write options for `moe serve` into the list `command` of [compose.yaml](compose.yaml), each once and with `=`. It is for one
+user; for more, add `--users=2`, `4` or `8`. Some options do not go with the switches that are there, and the server then
+refuses to start. For those, put one of these lists in the place of the four lines from `--device-profile` to `--copy-blocks`:
+
+```yaml
+# like scripts/serve.sh --accuracy close
+      - --device-profile=radeon-8060s
+      - --pass-rule=cost
+      - --join-prompts=8
+      - --accuracy=close
+# like scripts/serve.sh --users 2 --grow-context --max-context 262144
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.2.6.json
+      - --pass-rule=cost
+      - --join-prompts=8
+      - --users=2
+      - --grow-context
+      - --max-context=262144
+# like scripts/serve.sh --users 4 --pass-users 3
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.2.6.json
+      - --join-prompts=8
+      - --copy-blocks
+      - --users=4
+      - --pass-users=3
+# like scripts/serve.sh --users 4 --tuned
+      - --device-profile=radeon-8060s
+      - --users=4
+      - --tuned
+# like scripts/serve.sh --switches-off
+      - --device-profile=radeon-8060s
+```
+
+- **Another value for an option that is there,** such as `--join-prompts=1`: change its line. A second one is refused.
+- **`--accuracy=close` has weights of its own.** Make them once, before the start: `docker compose -f container/compose.yaml run
+  --rm moe prepare --model /model --accuracy close`.
+- **`--tuned` uses only what `moe tune` measured** for the same number of users. Stop the server, then call it in the container,
+  first without and then with `--users 4` (not tried in a container yet): `docker compose -f container/compose.yaml run --rm moe
+  tune --model /model --kernel-cache /opt/moe/kernel-cache`.
+
+## Good to know
+
 - **The kernel is always that of your machine.** What `moe doctor` says about its version holds in the container too.
 - **The port is open on `127.0.0.1` only,** the model is mounted read-only, and the server does not run as root.
 - **If only you can read the model** and your number (`id -u`) is not 1000, set `MOE_UID` to it.

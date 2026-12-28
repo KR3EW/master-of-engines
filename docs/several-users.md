@@ -23,6 +23,10 @@ moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
 moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" --users 8 --max-context 24576
 ```
 
+`scripts/serve.sh "$MODEL" --users 4` fills in profile and cache and adds `--pass-rule cost` and `--join-prompts 8`. **Without
+`--users` it is a server for one user too,** and says so when it starts. For the container see
+[its options](../container/README.md#other-options).
+
 `--users` takes 1, 2, 4 or 8 and is the largest number, not a fixed one: a server started for
 eight serves a single user with drafts as a server for one does. More requests than that wait in a
 queue (`MOE_MAX_QUEUE`, `MOE_QUEUE_TIMEOUT_S`). The answer to a request does not depend on who

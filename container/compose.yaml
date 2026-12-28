@@ -23,13 +23,16 @@ services:
       - --model=/model
       - --model-id=mistral5-nano
       # Nearly all switches for speed on. They have never run on a device. To do without them, write
-      # --device-profile=radeon-8060s and leave out the three options below it.
+      # --device-profile=radeon-8060s and leave out the three options below it. They have to change as
+      # well for --tuned, --accuracy=close, --pass-users, --draft-users, and --grow-context with several
+      # users: container/README.md has the lists.
       - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.2.6.json
       - --pass-rule=cost
       - --join-prompts=8
       - --copy-blocks
       - --kernel-cache=/opt/moe/kernel-cache
-      # More options of "moe serve" go here, for example:
+      # More options of "moe serve" go here, each only once. As it is, one answer is written at a time
+      # and further requests wait. For more people, 2, 4 or 8:
       # - --users=4
 
     environment:

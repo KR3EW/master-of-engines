@@ -24,9 +24,16 @@ usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options
   --help      this text; those of the server: moe serve --help
 
 The switches are in scripts/radeon-8060s-all-0.2.6.json (for moe 0.2.5: radeon-8060s-all.json),
---pass-rule cost, --join-prompts and, without --grow-context, --copy-blocks. Some of them round differently, so single words of an answer can
-differ from those without. With --tuned, --accuracy close or another version than 0.2.5 and 0.2.6 they
-stay off.
+--pass-rule cost, --join-prompts and --copy-blocks. Some of them round differently, so single words
+of an answer can differ from those without.
+  - With --tuned or another version than 0.2.5 and 0.2.6 they stay off.
+  - With --accuracy close only --pass-rule cost and --join-prompts are on. They change no token.
+  - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
+    add it yourself.
+  - An option you name yourself wins.
+
+The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
+or 8; it then keeps fewer finished conversations in memory.
 
 Everything after MODEL_DIR goes to moe serve as it is, for example:
 
@@ -56,6 +63,7 @@ wrong_call() {
 
 MODE=start
 SWITCHES=1
+CLOSE=0
 PREPARE=0
 while :; do
   case "${1:-}" in
@@ -81,6 +89,12 @@ case "${1:-}" in
   shift
   ;;
 esac
+
+for option in "$@"; do
+  case "$option" in
+  --switches-off | --print | --unit | --prepare) wrong_call "$option has to come before the directory of the model and all other options" ;;
+  esac
+done
 
 install="${MOE_INSTALL_DIR:-$data/moe}"
 # "current" stays in the path, so that a service goes on with the version of an update.
@@ -123,15 +137,35 @@ done
 # The switches. An option that is named in the call wins over the one from here.
 profile=radeon-8060s
 more=()
-given=" "
-previous=""
+given=" " # the names of the options, and the call with every value behind a "="
+call=""
 for option in "$@"; do
-  given="$given${option%%=*} "
-  case "$previous=$option" in
-  --accuracy=close | *=--accuracy=close | *=--tuned) SWITCHES=0 ;;
+  word="${option//[[:space:]]/_}"
+  case "$word" in
+  -*)
+    given="$given${word%%=*} "
+    call="$call $word"
+    ;;
+  *) call="$call=$word" ;;
   esac
-  previous="$option"
 done
+call="$call "
+has() { case "$given" in *" $1 "*) ;; *) return 1 ;; esac }
+is() { case "$call" in *" $1 "*) ;; *) return 1 ;; esac }
+if has --tuned; then SWITCHES=0; fi
+if is --accuracy=close; then CLOSE=1; fi
+
+# moe refuses these as well, but the second only after minutes of loading, and a service all of them
+# only when it is started.
+for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks; do
+  case "$given" in *" $name "*" $name "* | *" $name $name "*) wrong_call "$name is there twice" ;; esac
+done
+if { has --pass-users || has --draft-users; } && { is --pass-rule=cost || is --pass-rule=count; }; then
+  wrong_call "--pass-users and --draft-users belong to --pass-rule limits"
+fi
+if has --grow-context && has --copy-blocks && has --users && ! is --users=1 && ! is --copy-rows=0; then
+  wrong_call "--copy-blocks does not go with --grow-context for several users"
+fi
 # A version does not start with a switch it does not know, so each has a file of its own. The one of
 # 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
 version="$("$moe" --version 2>/dev/null || true)"
@@ -148,11 +182,16 @@ case "$version" in
   ;;
 esac
 if [ "$SWITCHES" = 1 ]; then
-  profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$switches"
-  [ -f "$profile" ] || die "$profile is missing. --switches-off does without it"
-  case "$given" in *" --pass-rule "* | *" --pass-users "* | *" --draft-users "*) ;; *) more+=(--pass-rule cost) ;; esac
-  case "$given" in *" --join-prompts "*) ;; *) more+=(--join-prompts 8) ;; esac
-  case "$given" in *" --grow-context "* | *" --copy-blocks "* | *" --copy-rows "*) ;; *) more+=(--copy-blocks) ;; esac
+  # --accuracy close is refused with other kernels than those of the built-in profile.
+  if [ "$CLOSE" = 0 ]; then
+    profile="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$switches"
+    [ -f "$profile" ] || die "$profile is missing. --switches-off does without it"
+  fi
+  has --pass-rule || has --pass-users || has --draft-users || more+=(--pass-rule cost)
+  has --join-prompts || more+=(--join-prompts 8)
+  # The two above change no token. This one does, so it is not added where it was not on before:
+  # with --grow-context (with several users moe refuses it there) and --accuracy close.
+  [ "$CLOSE" = 1 ] || has --grow-context || has --copy-blocks || has --copy-rows || more+=(--copy-blocks)
 fi
 
 # Without a name of its own the model would be called like its directory.
@@ -231,8 +270,15 @@ EOF
   ;;
 start)
   echo "Starting on 127.0.0.1. Loading takes minutes; Ctrl-C stops the server." >&2
-  if [ "$SWITCHES" = 1 ]; then
+  if [ "$SWITCHES$CLOSE" = 11 ]; then
+    echo "With --accuracy close only --pass-rule cost and --join-prompts are on, for several users. They have never" \
+      "run on a device; --switches-off starts without them." >&2
+  elif [ "$SWITCHES" = 1 ]; then
     echo "Nearly all switches for speed are on. They have never run on a device; --switches-off starts without them." >&2
+  fi
+  if ! has --users && ! has --plan-only && ! has --help && ! has -h; then
+    echo "For one user: one answer is written at a time, further requests wait. For more people add --users 2, 4 or 8;" \
+      "fewer finished conversations then stay in memory." >&2
   fi
   # Only a hint: whether a file fits this model, the server finds out itself.
   case "$given" in

@@ -1,9 +1,9 @@
 # Finding the switches that help on your machine
 
 `moe` has switches for the Radeon 8060S that should make it faster and are off in the program. `scripts/serve.sh` and the
-container turn nearly all of them on that go together, without having measured anything (`--switches-off`, `--tuned` and
-`--accuracy close` do not). Of those that are new in 0.2.6 `write.fast.ahead` = `tables` is on there. Its value
-`draft`, `prefill.experts_beside` and the value `all` of `write.fast.expert_start` are off even there: calculated, they bring little
+container turn nearly all of them on that go together, without having measured anything (with `--switches-off` or `--tuned`
+none, with `--accuracy close` only `--pass-rule cost` and `--join-prompts`). Of those that are new in 0.2.6
+`write.fast.ahead` = `tables` is on there. Its value `draft`, `prefill.experts_beside` and the value `all` of `write.fast.expert_start` are off even there: calculated, they bring little
 or nothing. **None of the switches
 has ever run on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are
 only counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.

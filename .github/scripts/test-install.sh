@@ -107,11 +107,11 @@ says "$D/current/moe serve --model $HOME/models/m --device-profile $S/radeon-806
 says "--pass-rule cost --join-prompts 8 --copy-blocks --users 4"
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --grow-context --pass-rule=count
 says "--join-prompts 8 --grow-context --pass-rule=count"
-for off in --tuned "--accuracy close" --accuracy=close; do
-  # shellcheck disable=SC2086 # two words on purpose
-  expect 0 "$S/serve.sh" --print "$HOME/models/m" $off
-  says "--device-profile radeon-8060s --kernel-cache"
-done
+expect 0 "$S/serve.sh" --print "$HOME/models/m" --tuned
+says "--device-profile radeon-8060s --kernel-cache $D/current/moe-kernel-cache-radeon-8060s/kernel-cache --tuned"
+expect 0 "$S/serve.sh" --print "$HOME/models/m" --accuracy=close
+says "--device-profile radeon-8060s --kernel-cache"
+says "--pass-rule cost --join-prompts 8 --accuracy=close"
 expect 0 "$S/serve.sh" --switches-off --print "$HOME/models/m" --users 4
 says "--device-profile radeon-8060s --kernel-cache $D/current/moe-kernel-cache-radeon-8060s/kernel-cache --users 4"
 says "MOE_HOST=127.0.0.1"
@@ -169,6 +169,22 @@ says '"made":false,"name":"near-v0"'
 [ "$(packs)" = "$both" ] || fail "a second call wrote something: $(packs)"
 passed "moe prepare makes the weights of fast and near, and a second call nothing"
 
+# The real program takes what the script makes of these calls: it gets as far as the model, which is none.
+# More about the calls themselves: test-serve.sh.
+takes_the_options() {
+  local plain more
+  expect 1 "$S/serve.sh" "$HOME/models/m" --plan-only
+  plain="$(tail -n 1 <<<"$out")"
+  for more in "--users 4" "--accuracy close" "--users 4 --accuracy=close" "--accuracy close --pass-users 3" \
+    "--grow-context" "--users 2 --grow-context" "--grow-context --copy-blocks" "--users 4 --tuned"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    expect 1 "$S/serve.sh" "$HOME/models/m" --plan-only $more
+    [ "$(tail -n 1 <<<"$out")" = "$plain" ] || fail "refused for its options: $more"
+  done
+}
+takes_the_options
+passed "0.2.6 takes the options serve.sh gives it"
+
 # Newer scripts with the version before: it does not start with a switch it does not know, so it has to get
 # its own file. A service that was written for it names that file, which therefore stays as it is.
 expect 0 "$S/install.sh" --version 0.2.5
@@ -176,6 +192,7 @@ expect 0 "$S/install.sh" --version 0.2.5
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
 says "--device-profile $S/radeon-8060s-all.json --kernel-cache"
 says "--copy-blocks --users 4"
+takes_the_options
 [ "$(sha256sum <"$S/radeon-8060s-all.json" | cut -d ' ' -f 1)" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] ||
   fail "the file of 0.2.5 was changed; put new switches into that of a newer version"
 expect 1 "$S/serve.sh" --prepare "$HOME/models/m"

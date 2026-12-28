@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# What scripts/serve.sh makes of a call, for the versions it has switches for, and whether the
+# examples for the container are the same. Needs no network, no GPU, no model and no release: the
+# program is a stand-in that says its version and with what it was called.
+#
+# usage: test-serve.sh
+set -euo pipefail
+export LC_ALL=C
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+W="$(mktemp -d)"
+# A copy, so that no character of the way here changes how a command is written.
+S="$W/scripts"
+cp -R "$ROOT/scripts" "$S"
+export HOME="$W/home"
+unset XDG_DATA_HOME XDG_CACHE_HOME MOE_HOST
+M="$HOME/model"
+mkdir -p "$M"
+echo '{}' >"$M/params.json"
+n=0
+
+fail() {
+  echo "FAILED: $*" >&2
+  exit 1
+}
+passed() {
+  n=$((n + 1))
+  echo "PASSED $n: $*"
+}
+# An installation of this version that is none.
+for version in 0.2.0 0.2.5 0.2.6; do
+  at="$W/$version/v"
+  mkdir -p "$at/moe-kernel-cache-radeon-8060s/kernel-cache"
+  ln -s v "$W/$version/current"
+  cat >"$at/moe" <<EOF
+#!/bin/sh
+if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
+EOF
+  chmod +x "$at/moe"
+done
+use() {
+  export MOE_INSTALL_DIR="$W/$1"
+  kernels="--kernel-cache $W/$1/current/moe-kernel-cache-radeon-8060s/kernel-cache"
+}
+# Calls serve.sh, which has to end with this status: $out is its output, $err what it says beside it.
+call() {
+  local want="$1" got=0
+  shift
+  out="$("$S/serve.sh" "$@" 2>"$W/err" </dev/null)" || got=$?
+  err="$(cat "$W/err")"
+  [ "$got" = "$want" ] || fail "status $got, expected $want: serve.sh $* $out $err"
+}
+# The options from the profile on, which is all that serve.sh decides.
+options() { [ "$out" = "MOE_HOST=127.0.0.1 $MOE_INSTALL_DIR/current/moe serve --model $M --device-profile $1" ] || fail "not $1: $out"; }
+
+# What was there before must stay as it is, for both versions: services name these files and options.
+file_of() { if [ "$1" = 0.2.5 ]; then echo radeon-8060s-all.json; else echo "radeon-8060s-all-$1.json"; fi; }
+for version in 0.2.5 0.2.6; do
+  use "$version"
+  all="$S/$(file_of "$version") $kernels"
+  call 0 --print "$M"
+  options "$all --pass-rule cost --join-prompts 8 --copy-blocks"
+  call 0 --print "$M" --users 4
+  options "$all --pass-rule cost --join-prompts 8 --copy-blocks --users 4"
+  call 0 --print "$M" --users=4 --join-prompts=1 --pass-users=3
+  options "$all --copy-blocks --users=4 --join-prompts=1 --pass-users=3"
+  for growing in "--grow-context" "--users 2 --grow-context"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" $growing
+    options "$all --pass-rule cost --join-prompts 8 $growing"
+  done
+  call 0 --print "$M" --grow-context --copy-blocks
+  options "$all --pass-rule cost --join-prompts 8 --grow-context --copy-blocks"
+  call 0 --unit "$M"
+  start="ExecStart=\"$MOE_INSTALL_DIR/current/moe\" \"serve\" \"--model\" \"$M\" \"--device-profile\" \"$S/$(file_of "$version")\""
+  start="$start \"--kernel-cache\" \"${kernels#* }\" \"--pass-rule\" \"cost\" \"--join-prompts\" \"8\" \"--copy-blocks\""
+  grep -qxF -- "$start" <<<"$out" || fail "another service for $version: $out"
+  for off in "--switches-off --print|" "--print|--tuned" "--print|--users 4 --tuned" "--switches-off --print|--accuracy close"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 ${off%|*} "$M" ${off#*|}
+    more="${off#*|}"
+    options "radeon-8060s $kernels${more:+ $more}"
+  done
+done
+use 0.2.0
+call 0 --print "$M" --users 4
+options "radeon-8060s $kernels --users 4"
+sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1; }
+[ "$(sum <"$S/radeon-8060s-all.json")" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] &&
+  [ "$(sum <"$S/radeon-8060s-all-0.2.6.json")" = a6fdf306bb00d53465ced376d81668a6d2ae4d3c7d090df82247311b62f022aa ] ||
+  fail "the switches of a released version were changed; put new ones into a file for a newer version"
+passed "0.2.5 and 0.2.6 get the switches and the service they had, 0.2.0 none"
+
+# One user stays the default, and a start says so. A command or a service that is only written does not.
+hint="further requests wait"
+for version in 0.2.5 0.2.6; do
+  use "$version"
+  for more in "" "--port 9000" "--tuned" "--accuracy=close" "--grow-context"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" $more
+    [ "$(grep -cF "$hint" <<<"$err")" = 1 ] || fail "no word about --users: serve.sh $more"
+    grep -q '^CALLED serve ' <<<"$out" || fail "nothing was started: $out"
+    if grep -q -e --users <<<"$out"; then fail "a number of users nobody asked for"; fi
+  done
+  for more in "--users 1" "--users=1" "--users 4" "--users=4" --plan-only --help; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" $more
+    if grep -qF "$hint" <<<"$err$out"; then fail "a hint nobody needs: serve.sh $more"; fi
+  done
+  for only in --print --unit "--prepare --print" --prepare; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 $only "$M"
+    [ -z "$err" ] || fail "serve.sh $only says: $err"
+    if grep -qF "$hint" <<<"$out"; then fail "the hint is in the output of $only"; fi
+  done
+done
+passed "a start without --users says that one answer is written at a time"
+
+# --accuracy close needs the kernels of the built-in profile. How users share passes and prompts goes
+# with it and changes no token; --copy-blocks does, and takes memory, so it stays off.
+for version in 0.2.5 0.2.6; do
+  use "$version"
+  preset="radeon-8060s $kernels"
+  for close in "--accuracy close" "--accuracy=close" "--users 4 --accuracy close" "--accuracy=close --grow-context --users=2"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" $close
+    options "$preset --pass-rule cost --join-prompts 8 $close"
+  done
+  for own in "--pass-rule=count" "--pass-rule count" "--draft-users 2" "--pass-users=3"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" --accuracy close $own
+    options "$preset --join-prompts 8 --accuracy close $own"
+  done
+  for own in "--join-prompts 1" "--join-prompts=4"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" --accuracy close $own
+    options "$preset --pass-rule cost --accuracy close $own"
+  done
+  # Without switches is without these two as well.
+  call 0 --switches-off --print "$M" --accuracy close
+  options "$preset --accuracy close"
+  for off in "--tuned --accuracy close" "--accuracy=close --tuned"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" $off
+    options "$preset $off"
+  done
+  call 0 --unit "$M" --accuracy close
+  grep -qF -- '"radeon-8060s" "--kernel-cache" ' <<<"$out" || fail "another profile in the service: $out"
+  grep -qF -- '"--pass-rule" "cost" "--join-prompts" "8" "--accuracy" "close"' <<<"$out" || fail "the service lacks two options: $out"
+  call 0 "$M" --accuracy close
+  if grep -q "Nearly all switches" <<<"$err"; then fail "it says that nearly all switches are on"; fi
+  grep -qF "only --pass-rule cost and --join-prompts" <<<"$err" || fail "no word about what is on: $err"
+  call 0 "$M" --accuracy near
+  grep -q "Nearly all switches" <<<"$err" || fail "no word about the switches: $err"
+done
+use 0.2.0
+call 0 --print "$M" --accuracy close
+options "radeon-8060s $kernels --accuracy close"
+passed "--accuracy close keeps --pass-rule cost and --join-prompts, unless they are named or nothing is wanted"
+
+# Calls that contradict themselves end here, before minutes of loading or as a service that never starts.
+refused() {
+  local why="$1" mode
+  shift
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call 2 "$@"; else call 2 "$mode" "$@"; fi
+    [ -z "$out" ] || fail "something was written or started: $out"
+    grep -qF -- "$why" <<<"$err" || fail "not the reason, $why: $err"
+  done
+}
+for version in 0.2.5 0.2.6; do
+  use "$version"
+  for limit in "--pass-users 3" "--draft-users=2"; do
+    for rule in "--pass-rule cost" --pass-rule=cost --pass-rule=count; do
+      # shellcheck disable=SC2086 # several words on purpose
+      refused "belong to --pass-rule limits" "$M" $rule $limit
+    done
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" --pass-rule=limits $limit
+  done
+  for many in "--users 2" --users=8; do
+    # shellcheck disable=SC2086 # several words on purpose
+    refused "--copy-blocks does not go with --grow-context" "$M" --copy-blocks $many --grow-context
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" --copy-blocks $many --grow-context --copy-rows 0
+  done
+  for one in "" "--users 1" --users=1; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 --print "$M" --copy-blocks --grow-context $one
+  done
+  refused "--users is there twice" "$M" --users 2 --users=4
+  refused "--accuracy is there twice" "$M" --accuracy=close --port 9000 --accuracy near
+  refused "--tuned is there twice" "$M" --tuned --tuned
+  # Behind the directory it would go to the server, with everything still on.
+  refused "--switches-off has to come before" "$M" --switches-off
+  refused "--switches-off has to come before" --users 4 --switches-off
+  call 2 "$M" --users 4 --unit
+  call 2 "$M" --print
+  call 2 --prepare "$M" --print
+  [ -z "$out" ] || fail "something was started: $out"
+done
+passed "calls that contradict themselves are refused, also for a command and a service"
+
+# The container has no script that chooses, so its file and the examples beside it have to say the
+# same as serve.sh would. One option per line, sorted.
+use 0.2.6
+of_serve() {
+  # shellcheck disable=SC2086 # several words on purpose
+  if [ "$1" = --switches-off ]; then call 0 --switches-off --print "$M"; else call 0 --print "$M" $1; fi
+  sed -e 's/^.* --device-profile /--device-profile /' -e "s# $kernels##" -e "s#$S/##" -e 's/ --/\n--/g' <<<"$out" | tr ' ' '=' | sort
+}
+of_yaml() { sed -n -E 's/^ *- (--[^ ]+)$/\1/p' | sed 's#/usr/local/share/moe/##' | grep -vE '^--(model|model-id|kernel-cache)=' | sort; }
+same() { [ "$2" = "$3" ] || fail "$1: the container has"$'\n'"$2"$'\n'"and serve.sh"$'\n'"$3"; }
+same compose.yaml "$(of_yaml <"$ROOT/container/compose.yaml")" "$(of_serve "")"
+examples=0
+while IFS= read -r like; do
+  example="$(awk -v head="# like scripts/serve.sh $like" '$0 == head { on = 1; next } /^(#|```|$)/ { on = 0 } on' "$ROOT/container/README.md")"
+  same "container/README.md, $like" "$(of_yaml <<<"$example")" "$(of_serve "$like")"
+  examples=$((examples + 1))
+done < <(sed -n 's/^# like scripts\/serve.sh //p' "$ROOT/container/README.md")
+for need in "--accuracy close" --tuned --grow-context --pass-users --switches-off; do
+  grep -q -e "^# like scripts/serve.sh .*$need" "$ROOT/container/README.md" || fail "container/README.md has no example with $need"
+done
+passed "the container starts as serve.sh does, and so do the $examples examples in its README"
+
+echo "ALL $n PASSED"
