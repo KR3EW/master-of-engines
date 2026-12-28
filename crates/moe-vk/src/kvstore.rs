@@ -294,6 +294,8 @@ pub struct KvStore {
     pass: PassLayout,
     /// Coarse copies of the indexer keys ([`coarse`]).
     coarse: Option<coarse::Coarse>,
+    /// Page tables made ahead for passes that may come.
+    pub(crate) early: crate::attn::early::Early,
     /// Counters.
     pub stats: StoreStats,
 }
@@ -322,6 +324,7 @@ impl KvStore {
             convs: HashMap::new(),
             pass: PassLayout::default(),
             coarse: None,
+            early: Default::default(),
             stats: StoreStats::default(),
         })
     }
@@ -791,6 +794,46 @@ impl KvStore {
         }
         self.pass = layout;
         Ok(&self.pass)
+    }
+
+    /// The copy that brings pending slot `slot` to row `row` of a conversation, in the pages it
+    /// has.
+    pub(crate) fn copy_to(&self, id: u64, row: u64, slot: u32) -> Option<CommitCopy> {
+        let conv = self.convs.get(&id)?;
+        let pt = u64::from(self.shape.page_tokens);
+        let page = *conv.pages.get(usize::try_from(row / pt).ok()?)?;
+        Some(CommitCopy {
+            slot,
+            buffer: self.locate(page).0,
+            idx_word: self.idx_at(page, row % pt).1 as u32,
+            kv_word: self.kv_at(page, row % pt).1 as u32,
+            conversation: id,
+            position: conv.first + row,
+        })
+    }
+
+    /// What [`KvStore::plan_pass`] will lay out for a chain of `rows` rows once the conversation
+    /// holds `committed`, if it goes on in the pages it has. Nothing is planned.
+    pub(crate) fn chain_layout(&self, id: u64, committed: u32, rows: u32) -> Option<PassLayout> {
+        let conv = self.convs.get(&id)?;
+        let pages = committed.div_ceil(self.shape.page_tokens) as usize;
+        if rows == 0 || rows > self.shape.max_rows || pages != conv.pages.len() {
+            return None;
+        }
+        Some(PassLayout {
+            rows: (0..rows)
+                .map(|i| RowLayout {
+                    group: 0,
+                    committed,
+                    path: (0..=i).collect(),
+                })
+                .collect(),
+            groups: vec![GroupLayout {
+                conversation: id,
+                committed,
+                pages: conv.pages.clone(),
+            }],
+        })
     }
 
     /// The layout of the last planned pass.

@@ -9,7 +9,7 @@
 use super::*;
 
 /// Words of the table buffer and counts of a pass.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct PageTables {
     /// First word and words, for every part that is written.
     pub(super) parts: Vec<(u32, Vec<u32>)>,
@@ -83,6 +83,22 @@ pub(super) fn page_tables(
     pass: &PassLayout,
     src: &AttnSources,
 ) -> Result<PageTables> {
+    // Also without the sieve: a pass that failed must not leave its copies as made.
+    let from = store.coarse_begin();
+    tables_from(l, Some(gpu), store, pass, src, from)
+}
+
+/// [`page_tables`] with the length `from` which rows use the sieve. As long as no conversation of
+/// the pass is that long, the tables depend on nothing but `l`, `pass`, `src` and the shape of the
+/// store, nothing is changed, and `gpu` is not needed.
+pub(super) fn tables_from(
+    l: &AttnLayout,
+    gpu: Option<&Gpu>,
+    store: &mut KvStore,
+    pass: &PassLayout,
+    src: &AttnSources,
+    from: Option<u32>,
+) -> Result<PageTables> {
     let s = l.shape;
     let ppb = src.tile_cap;
     let live = pass.rows.len() as u32;
@@ -135,7 +151,7 @@ pub(super) fn page_tables(
     // Page tables and tiles. A page that several conversations share at
     // the same place becomes one tile for all their rows.
     let mut tiles = vec![Tiles::default(); src.buffers];
-    let mut sieved = sieve::Sieved::new(src.sieve.is_some(), store, src.buffers);
+    let mut sieved = sieve::Sieved::new(src.sieve.is_some(), from, src.buffers);
     for (g, group) in pass.groups.iter().enumerate() {
         let mut list = Vec::with_capacity(group.pages.len() * 2);
         let through =
@@ -151,7 +167,9 @@ pub(super) fn page_tables(
                 let count = l.page.min(group.committed - first);
                 if count == l.page {
                     if through && sieved.tile(store, *page, first, select_mask[g]) {
-                        store.check_copied(gpu, *page)?;
+                        if let Some(gpu) = gpu {
+                            store.check_copied(gpu, *page)?;
+                        }
                         continue;
                     }
                     sieved.want(store, *page, group.committed);

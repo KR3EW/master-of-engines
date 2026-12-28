@@ -47,6 +47,8 @@ use crate::store_format::{read_glsl, record_words, rounds_queries, write_glsl};
 
 #[path = "attn_direct.rs"]
 pub mod direct;
+#[path = "attn_early.rs"]
+pub(crate) mod early;
 #[path = "attn_sieve.rs"]
 pub mod sieve;
 #[path = "attn_tile.rs"]
@@ -1914,11 +1916,31 @@ impl AttnOp {
         }
         let pass: PassLayout = store.plan_pass(rows)?.clone();
         let l = self.layout;
-        let made = tiles::page_tables(&l, gpu, store, &pass, src)?;
+        let made = early::take(&l, gpu, store, &pass, src)?;
         for (at, words) in &made.parts {
             gpu.write_u32(tab, u64::from(*at), words)?;
         }
         Ok(made.prepared)
+    }
+
+    /// The words of the tables of a step that may come next, and its live units. Nothing is
+    /// planned or written.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn tables_for(
+        &self,
+        store: &mut KvStore,
+        next: early::Next,
+        src: &AttnSources,
+    ) -> Option<(Vec<(u32, Vec<u32>)>, Vec<u32>)> {
+        let made = early::tables(&self.layout, store, next, src)?;
+        Some((made.parts, made.prepared.counts))
+    }
+
+    /// Makes the tables of a step that may come next ([`early`]). Changes nothing else.
+    pub(crate) fn foresee(&self, store: &mut KvStore, next: early::Next, src: &AttnSources) {
+        if src.buffers == store.buffers() {
+            early::make(&self.layout, store, next, src);
+        }
     }
 
     /// The positions row `row` of the last pass attended over (`n` is its

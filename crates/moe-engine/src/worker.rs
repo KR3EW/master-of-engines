@@ -269,6 +269,8 @@ impl Gone {
 /// The backend and everything that mirrors its state.
 pub(crate) struct Core<B: Backend> {
     pub(crate) backend: B,
+    /// What the backend had counted before this engine.
+    write_times_before: moe_core::WriteTimes,
     pub(crate) convs: HashMap<u64, ConvRec<B::Checkpoint>>,
     pub(crate) options: PassOptions,
     /// Rows and chosen tokens of the most recent writing pass.
@@ -426,6 +428,7 @@ impl<B: Backend> Core<B> {
     /// A core without conversations.
     pub(crate) fn new(backend: B, options: PassOptions) -> Self {
         Core {
+            write_times_before: backend.write_times(),
             backend,
             convs: HashMap::new(),
             options,
@@ -881,7 +884,8 @@ impl<B: Backend> RowModel for Adapter<B> {
                 return Err(ModelError::Sample(message));
             }
         }
-        // With what was computed together with the draft before.
+        // With what was computed together with the draft before, without the draft behind it.
+        self.ahead_s -= core.backend.behind_seconds();
         let seconds = self.clock.seconds() - started + self.ahead_s;
         core.counters.pass_seconds += seconds;
         let n = rows.len().clamp(1, 64);
@@ -1008,7 +1012,8 @@ impl<B: Backend> RowModel for Adapter<B> {
             match result {
                 Ok((probabilities, tokens)) => {
                     self.ahead_s = core.backend.ahead_seconds();
-                    let seconds = (self.clock.seconds() - started - self.ahead_s).max(0.0);
+                    let behind = core.backend.behind_seconds();
+                    let seconds = (self.clock.seconds() - started - self.ahead_s + behind).max(0.0);
                     drafts.push(core.drafted(row, probabilities, &tokens, seconds));
                 }
                 // A failed draft costs speed, not correctness: write on without it.
@@ -5126,6 +5131,7 @@ impl<B: Backend> Worker<B> {
             mtp_confidence_sum: core.counters.mtp_confidence_sum,
             prefill_seconds: core.counters.prefill_seconds,
             pass_seconds: core.counters.pass_seconds,
+            write_times: core.backend.write_times().since(&core.write_times_before),
             mtp_seconds: core.counters.mtp_seconds,
             passes_by_rows: core
                 .counters

@@ -878,6 +878,20 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
 - `first_token`: time from a request's arrival to its first token (`requests`, `mean_s`, `max_s`,
   `last_s`);
 - times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).
+  `pass_seconds` and `mtp_seconds` are the time of the calls, with what the processor prepares and
+  reads for them. **The time in which the GPU has nothing to do is in them,** so what is left between
+  them is not that time;
+- `write_times`: where the time of writing went, by one clock that runs from mark to mark, so nothing
+  is missing or counted twice. `device_seconds`: from handing work over until the processor knows it is
+  done. The other four are the time in which the GPU waits: `read_seconds` (reading the results),
+  `engine_seconds` (accepting tokens, handing them out, choosing the next rows), `tables_seconds`
+  (writing what the next step reads) and `submit_seconds` (handing it over). `waiting_ms_per_pass` is
+  their sum for one pass with its draft, `device_ms_per_pass` the rest of it. `passes`, `drafts` and
+  `submissions` count the steps; `pauses` are longer times without a call (over 50 ms), which are
+  waiting for requests and in none of the sums. Prompts and the warm-up are not in here either.
+  `tables_ahead` and `tables_late` count page tables with
+  [`write.fast.ahead`](device-profile.md): made while the GPU computed, or in front of the step.
+  `drafts_ready` and `drafts_unused` count the drafts computed behind a pass.
 
 ## Tests
 

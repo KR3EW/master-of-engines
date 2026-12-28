@@ -62,6 +62,11 @@ pub struct FastChoice {
     /// After a pass the host reads its results from a cached buffer and leaves the
     /// kernels' own counters alone.
     pub host_lean: bool,
+    /// The page tables of the next step are made while the device computes this one
+    /// ([`crate::attn::early`]). No kernel depends on it.
+    pub tables_ahead: bool,
+    /// ... and the draft goes behind the pass in one submission ([`crate::backend`]).
+    pub draft_ahead: bool,
     /// Attention kernel with the key read once per lane.
     pub attn_kloop: bool,
     /// Records per workgroup of the wide gather (`0`: the standard gather).
@@ -153,6 +158,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
         ("router", vec!["std".into(), "group".into()]),
         ("router_next", vec!["std".into(), "free".into()]),
         ("host_read", vec!["std".into(), "lean".into()]),
+        ("ahead", vec!["std".into(), "tables".into(), "draft".into()]),
         ("update_copy", vec!["std".into(), "none".into()]),
         ("attn_chunk", vec!["std".into(), "kloop".into()]),
         ("attn_gather", gather),
@@ -268,6 +274,10 @@ impl FastChoice {
                 ("router", n) => c.router_group = n == "group",
                 ("router_next", n) => c.router_free = n == "free",
                 ("host_read", n) => c.host_lean = n == "lean",
+                ("ahead", n) => {
+                    c.tables_ahead = n != "std";
+                    c.draft_ahead = n == "draft";
+                }
                 ("update_copy", n) => c.no_update = n == "none",
                 ("attn_chunk", n) => c.attn_kloop = n == "kloop",
                 ("attn_gather", "std") => c.attn_gather = 0,
@@ -322,6 +332,8 @@ impl FastChoice {
             (self.attn_together, "attn_fetch", "together"),
             (self.router_free, "router_next", "free"),
             (self.host_lean, "host_read", "lean"),
+            (self.tables_ahead, "ahead", "tables"),
+            (self.draft_ahead, "ahead", "draft"),
             (self.no_update, "update_copy", "none"),
         ] {
             if on {

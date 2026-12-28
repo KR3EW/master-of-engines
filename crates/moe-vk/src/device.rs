@@ -8,6 +8,7 @@ use crate::ahead::AheadReport;
 use crate::audit;
 use crate::counters::{Counters, PassStats};
 use crate::error::{Error, Result, vk_err};
+use crate::pace::Mark;
 use ash::{Device, Entry, Instance, vk};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1510,6 +1511,8 @@ pub struct Gpu {
     abort_bound: AbortBound,
     /// Counters over everything this device ran.
     pub counters: Counters,
+    /// Where the time between submissions of writing goes.
+    pub(crate) pace: crate::pace::Pace,
 }
 
 // SAFETY: every Vulkan object in here is owned by this value and only reached
@@ -1530,6 +1533,16 @@ const GUARD_WORDS: u64 = 4;
 const GUARD_TOKEN: u64 = 0;
 const GUARD_END: u64 = 1;
 const GUARD_START: u64 = 2;
+
+/// What is left of an expected time after `spent` nanoseconds; `0` stays "not known".
+fn still_expected(expected: u64, spent: u128) -> u64 {
+    if expected == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(expected).saturating_sub(spent))
+        .unwrap_or(expected)
+        .max(1)
+}
 
 fn guard_word(submission: usize, which: u64) -> u64 {
     submission as u64 * GUARD_WORDS + which
@@ -1633,6 +1646,7 @@ impl Gpu {
                     cfg,
                     abort_bound,
                     counters: Counters::default(),
+                    pace: Default::default(),
                 })
             }
             Err(e) => {
@@ -2490,6 +2504,15 @@ impl Gpu {
             Some(book) if audit::phase() < 4 => book,
             _ => &self.admitted,
         }
+    }
+
+    /// Whether every kernel of a recording may run in a bundle now.
+    pub(crate) fn proven(&self, rec: &Recorded) -> bool {
+        !audit::active()
+            || rec
+                .used
+                .iter()
+                .all(|id| self.evidence().get(id) == Some(&3))
     }
 
     /// Begins a further proof: its bundled round takes only kernels that ran alone in both of
@@ -3460,6 +3483,18 @@ impl Gpu {
     /// abort limit ends the run with [`Error::SafetyStop`] (in
     /// [`RunMode::Measured`] the remaining submissions are not sent).
     pub fn run(&mut self, rec: &Recorded, mode: RunMode) -> Result<PassStats> {
+        self.run_meanwhile(rec, mode, &mut || {})
+    }
+
+    /// Like [`Gpu::run`]; `meanwhile` runs after every submission while the device computes, on
+    /// this thread, which would only wait. It has to be short: the wait begins behind it, and its
+    /// time counts for the limits like that of the device.
+    pub(crate) fn run_meanwhile(
+        &mut self,
+        rec: &Recorded,
+        mode: RunMode,
+        meanwhile: &mut dyn FnMut(),
+    ) -> Result<PassStats> {
         for b in &rec.buffers {
             self.buf(*b)?;
         }
@@ -3494,6 +3529,7 @@ impl Gpu {
             // The counters follow the plan, as the callers expect of a run;
             // what was skipped is counted in the walk.
             walk.skipped_submissions += rec.cbs.len() as u64;
+            meanwhile();
             for id in &rec.used {
                 *walk.rounds.entry(*id).or_default() |= 1 << walk.round;
             }
@@ -3532,16 +3568,20 @@ impl Gpu {
                 let cbs = [*cb];
                 let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
                 // SAFETY: recorded, non-pending commands. No cleanup or reuse on uncertain completion.
+                self.pace.mark(Mark::Ready);
                 let (start_submit, ns, result) = unsafe {
                     let t = Instant::now();
-                    let result = self
-                        .device
-                        .queue_submit(self.queue, &si, *fence)
-                        .and_then(|()| {
-                            let left = u128::from(limit).saturating_sub(t.elapsed().as_nanos());
-                            let expected = rec.expected[s].load(Ordering::Relaxed);
-                            self.await_expected(&[*fence], left as u64, expected)
-                        });
+                    let mut result = self.device.queue_submit(self.queue, &si, *fence);
+                    if result.is_ok() {
+                        self.pace.mark(Mark::Sent);
+                        meanwhile();
+                        let spent = t.elapsed().as_nanos();
+                        let left = u128::from(limit).saturating_sub(spent);
+                        let expected = rec.expected[s].load(Ordering::Relaxed);
+                        let expected = still_expected(expected, spent);
+                        result = self.await_expected(&[*fence], left as u64, expected);
+                        self.pace.mark(Mark::Done);
+                    }
                     (t, t.elapsed().as_nanos(), result)
                 };
                 if let Err(e) = result {
@@ -3590,14 +3630,21 @@ impl Gpu {
                     for (s, (cb, fence)) in rec.cbs.iter().zip(&rec.fences).enumerate() {
                         let cbs = [*cb];
                         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                        self.pace.mark(Mark::Ready);
                         let t = Instant::now();
                         if let Err(e) = self.device.queue_submit(self.queue, &si, *fence) {
                             return Err(self.device_err("queue submit", e));
                         }
+                        self.pace.mark(Mark::Sent);
+                        meanwhile();
+                        let spent = t.elapsed().as_nanos();
+                        let left = u128::from(wait_ns).saturating_sub(spent) as u64;
                         let expected = rec.expected[s].load(Ordering::Relaxed);
-                        if let Err(e) = self.await_expected(&[*fence], wait_ns, expected) {
+                        let expected = still_expected(expected, spent);
+                        if let Err(e) = self.await_expected(&[*fence], left, expected) {
                             return Err(self.unfinished("wait for fence", e));
                         }
+                        self.pace.mark(Mark::Done);
                         let secs = t.elapsed().as_secs_f64();
                         rec.took(s, (secs * 1e9) as u64);
                         self.device
@@ -3619,6 +3666,7 @@ impl Gpu {
                     }
                 }
                 RunMode::Batched => {
+                    self.pace.mark(Mark::Ready);
                     for (s, (cb, fence)) in rec.cbs.iter().zip(&rec.fences).enumerate() {
                         let cbs = [*cb];
                         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
@@ -3630,10 +3678,15 @@ impl Gpu {
                             return Err(self.device_err("queue submit", e));
                         }
                     }
+                    self.pace.mark(Mark::Sent);
+                    meanwhile();
                     if !rec.fences.is_empty() {
-                        if let Err(e) = self.await_fences(&rec.fences, wait_ns) {
+                        let spent = start.elapsed().as_nanos();
+                        let left = u128::from(wait_ns).saturating_sub(spent) as u64;
+                        if let Err(e) = self.await_fences(&rec.fences, left) {
                             return Err(self.unfinished("wait for fences", e));
                         }
+                        self.pace.mark(Mark::Done);
                         self.device
                             .reset_fences(&rec.fences)
                             .map_err(vk_err("reset fences"))?;
@@ -3697,7 +3750,11 @@ impl Gpu {
 
     /// Hands three recorded sequences over in one submission with one fence, and waits for it
     /// ([`Gpu::record_link`] made the middle one). All limits of [`Gpu::run`] hold for the whole.
-    pub(crate) fn run_joined(&mut self, parts: [&Recorded; 3]) -> Result<PassStats> {
+    pub(crate) fn run_joined(
+        &mut self,
+        parts: [&Recorded; 3],
+        meanwhile: &mut dyn FnMut(),
+    ) -> Result<PassStats> {
         for part in parts {
             for b in &part.buffers {
                 self.buf(*b)?;
@@ -3721,6 +3778,7 @@ impl Gpu {
             && !crate::null_driver::takes_submissions()
         {
             walk.skipped_submissions += 1;
+            meanwhile();
             stats.seconds = vec![0.0];
             stats.finish(0.0, self.cfg.budget_s);
             self.counters.add_pass(&stats);
@@ -3762,6 +3820,7 @@ impl Gpu {
         let cbs = parts.map(|p| p.cbs[0]);
         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
         let fence = last.fences[0];
+        self.pace.mark(Mark::Ready);
         let start = Instant::now();
         // SAFETY: recorded command buffers, none pending: every earlier run waited for its
         // fence. The fence is unsignalled.
@@ -3772,9 +3831,12 @@ impl Gpu {
             }
             return Err(self.device_err("queue submit", e));
         }
-        let left = u128::from(limit).saturating_sub(start.elapsed().as_nanos()) as u64;
+        self.pace.mark(Mark::Sent);
+        meanwhile();
+        let spent = start.elapsed().as_nanos();
+        let left = u128::from(limit).saturating_sub(spent) as u64;
         // The link never runs alone: its expected time is that of the whole.
-        let expected = link.expected[0].load(Ordering::Relaxed);
+        let expected = still_expected(link.expected[0].load(Ordering::Relaxed), spent);
         // SAFETY: the fence belongs to the submission above.
         let waited = unsafe { self.await_expected(&[fence], left, expected) };
         let ns = start.elapsed().as_nanos();
@@ -3785,6 +3847,7 @@ impl Gpu {
             }
             return Err(self.unfinished("wait for fence", e));
         }
+        self.pace.mark(Mark::Done);
         // SAFETY: the wait above confirmed completion.
         unsafe { self.device.reset_fences(&[fence]) }.map_err(vk_err("reset fence"))?;
         let checked = match guard {

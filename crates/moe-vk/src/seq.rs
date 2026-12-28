@@ -593,6 +593,19 @@ impl Program {
         rows: u32,
         mode: RunMode,
     ) -> Result<PassStats> {
+        self.run_meanwhile(gpu, counts, rows, mode, &mut || {})
+    }
+
+    /// [`Program::run`] with work for the time in which the device computes
+    /// ([`Gpu::run_meanwhile`]).
+    pub(crate) fn run_meanwhile(
+        &self,
+        gpu: &mut Gpu,
+        counts: &[u32],
+        rows: u32,
+        mode: RunMode,
+        meanwhile: &mut dyn FnMut(),
+    ) -> Result<PassStats> {
         for (i, c) in counts.iter().enumerate() {
             if *c > self.capacity.get(i).copied().unwrap_or(0) {
                 return Err(Error::Range(format!(
@@ -603,7 +616,7 @@ impl Program {
         }
         let control = self.plan.control(counts, rows)?;
         gpu.write_u32(self.ctl, 0, &control.words)?;
-        let mut stats = gpu.run(&self.rec, mode)?;
+        let mut stats = gpu.run_meanwhile(&self.rec, mode, meanwhile)?;
         stats.weight_bytes = control.weight_bytes;
         stats.dispatches = control.live_dispatches;
         gpu.counters.add_weight_bytes(control.weight_bytes);
@@ -614,16 +627,17 @@ impl Program {
     }
 
     /// Two programs of one submission each and the commands `link` between them, handed over
-    /// in one submission: the first for one live row, the second for `rows`.
+    /// in one submission, each with its counts and live rows.
     pub(crate) fn run_joined(
         gpu: &mut Gpu,
-        (first, first_counts): (&Program, &[u32]),
+        (first, first_counts, first_rows): (&Program, &[u32], u32),
         link: &Recorded,
         (second, counts, rows): (&Program, &[u32], u32),
+        meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
         let mut weights = 0;
         let mut dispatches = 0;
-        for (p, counts, rows) in [(first, first_counts, 1), (second, counts, rows)] {
+        for (p, counts, rows) in [(first, first_counts, first_rows), (second, counts, rows)] {
             let most = |i: usize| p.capacity.get(i).copied().unwrap_or(0);
             if counts.iter().enumerate().any(|(i, &c)| c > most(i)) {
                 return Err(Error::Range("more live units than recorded".into()));
@@ -633,7 +647,7 @@ impl Program {
             weights += control.weight_bytes;
             dispatches += control.live_dispatches;
         }
-        let mut stats = gpu.run_joined([&first.rec, link, &second.rec])?;
+        let mut stats = gpu.run_joined([&first.rec, link, &second.rec], meanwhile)?;
         let recorded = stats.dispatches;
         stats.weight_bytes = weights;
         stats.dispatches = dispatches;

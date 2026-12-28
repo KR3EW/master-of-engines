@@ -254,10 +254,13 @@ pub struct EngineStats {
     pub mtp_confidence_sum: f64,
     /// Seconds in prefill steps.
     pub prefill_seconds: f64,
-    /// Seconds in writing passes (forward and sampling).
+    /// Seconds in writing passes (forward and sampling), with what the host prepares in front of
+    /// them and reads behind them: the device waits in a part of this ([`Self::write_times`]).
     pub pass_seconds: f64,
-    /// Seconds in MTP draft calls.
+    /// Seconds in MTP draft calls, counted like `pass_seconds`.
     pub mtp_seconds: f64,
+    /// Where the time of writing went, by the clock of the backend.
+    pub write_times: moe_core::WriteTimes,
     /// Writing passes by row count: how often and how long (the device profile of the gate
     /// can be read off these).
     pub passes_by_rows: Vec<PassBucket>,
@@ -444,6 +447,7 @@ impl EngineStats {
                 self.prefill_seconds + self.reuse_seconds,
             ),
         });
+        value["write_times"] = write_times(&self.write_times);
         value["fruitless_passes"] = json!(self.fruitless_passes);
         value["pictures"] = json!({
             "encoded": self.pictures_encoded,
@@ -460,6 +464,27 @@ impl EngineStats {
         value["cost_profile"] = json!(self.cost_profile);
         value
     }
+}
+
+fn write_times(t: &moe_core::WriteTimes) -> Value {
+    let per_pass = |s: f64| (t.passes > 0).then(|| s * 1e3 / t.passes as f64);
+    json!({
+        "passes": t.passes,
+        "drafts": t.drafts,
+        "submissions": t.submissions,
+        "device_seconds": t.device_s,
+        "read_seconds": t.read_s,
+        "engine_seconds": t.engine_s,
+        "tables_seconds": t.tables_s,
+        "submit_seconds": t.submit_s,
+        "device_ms_per_pass": per_pass(t.device_s),
+        "waiting_ms_per_pass": per_pass(t.waiting_s()),
+        "pauses": t.pauses,
+        "tables_ahead": t.tables_ahead,
+        "tables_late": t.tables_late,
+        "drafts_ready": t.drafts_ready,
+        "drafts_unused": t.drafts_unused,
+    })
 }
 
 /// `part / whole`, or `None` without a whole.

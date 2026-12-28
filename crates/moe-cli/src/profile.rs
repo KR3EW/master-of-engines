@@ -84,6 +84,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("wave_load", &["ahead"]),
     ("expert_start", &["early", "all"]),
     ("host_read", &["lean"]),
+    ("ahead", &["tables", "draft"]),
     ("mul_add", &["fma"]),
 ];
 
@@ -490,6 +491,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut v = preset.clone();
     v["join"] = true.into();
     add("switches-join".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    // The two between a pass and the draft behind it.
+    let mut v = preset.clone();
+    v["write"]["fast"]["ahead"] = "draft".into();
+    add("draft-behind".into(), &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     // The products of the write path with one rounding per weight.
     let mut v = preset.clone();
     v["write"]["fast"]["mul_add"] = "fma".into();

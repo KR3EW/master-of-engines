@@ -330,6 +330,66 @@ impl StateSize {
     }
 }
 
+/// Where the time of writing went ([`Backend::write_times`]): one clock that runs from mark to
+/// mark, so that the parts add up to the whole. While `device_s` does not run, the device has
+/// nothing to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WriteTimes {
+    /// Calls that computed rows of answers.
+    pub passes: u64,
+    /// Calls that drafted.
+    pub drafts: u64,
+    /// Submissions of both.
+    pub submissions: u64,
+    /// From handing work over until the host knows that it is done.
+    pub device_s: f64,
+    /// From there until its results are read.
+    pub read_s: f64,
+    /// Between two calls: accepting rows, handing out tokens, choosing the next rows.
+    pub engine_s: f64,
+    /// From the call until its tables are written.
+    pub tables_s: f64,
+    /// Handing work over.
+    pub submit_s: f64,
+    /// Longer times without a call, which are waiting for requests and in none of the above.
+    pub pauses: u64,
+    /// Page tables that were made while the device computed, and those made in front of a pass.
+    pub tables_ahead: u64,
+    /// See `tables_ahead`.
+    pub tables_late: u64,
+    /// Drafts that were computed behind the pass before them, and those nobody asked for.
+    pub drafts_ready: u64,
+    /// See `drafts_ready`.
+    pub drafts_unused: u64,
+}
+
+impl WriteTimes {
+    /// Seconds in which the device waited for the host.
+    pub fn waiting_s(&self) -> f64 {
+        self.read_s + self.engine_s + self.tables_s + self.submit_s
+    }
+
+    /// What was added since `before`.
+    #[must_use]
+    pub fn since(&self, before: &WriteTimes) -> WriteTimes {
+        WriteTimes {
+            passes: self.passes - before.passes,
+            drafts: self.drafts - before.drafts,
+            submissions: self.submissions - before.submissions,
+            device_s: self.device_s - before.device_s,
+            read_s: self.read_s - before.read_s,
+            engine_s: self.engine_s - before.engine_s,
+            tables_s: self.tables_s - before.tables_s,
+            submit_s: self.submit_s - before.submit_s,
+            pauses: self.pauses - before.pauses,
+            tables_ahead: self.tables_ahead - before.tables_ahead,
+            tables_late: self.tables_late - before.tables_late,
+            drafts_ready: self.drafts_ready - before.drafts_ready,
+            drafts_unused: self.drafts_unused - before.drafts_unused,
+        }
+    }
+}
+
 /// A backend: weights plus the state of its conversations.
 pub trait Backend {
     /// Error type of the backend.
@@ -495,8 +555,19 @@ pub trait Backend {
             .collect()
     }
 
+    /// Where the time of the writing passes and drafts went since the backend was opened.
+    fn write_times(&self) -> WriteTimes {
+        WriteTimes::default()
+    }
+
     /// Seconds of the last draft that went into the pass behind it ([`Backend::expect_pair`]).
     fn ahead_seconds(&self) -> f64 {
+        0.0
+    }
+
+    /// Seconds of the last pass that went into the draft behind it, or of the last draft that
+    /// went into the pass before it: the caller moves them from one to the other.
+    fn behind_seconds(&self) -> f64 {
         0.0
     }
 

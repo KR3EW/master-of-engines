@@ -224,6 +224,12 @@ impl<B: Backend> Backend for Shared<B> {
     fn ahead_seconds(&self) -> f64 {
         self.lock().ahead_seconds()
     }
+    fn behind_seconds(&self) -> f64 {
+        self.lock().behind_seconds()
+    }
+    fn write_times(&self) -> moe_core::WriteTimes {
+        self.lock().write_times()
+    }
     fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
         self.lock().set_draft_shortlist(conversation, tokens);
     }

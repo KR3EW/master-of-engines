@@ -465,9 +465,8 @@ pub(super) struct Sieved {
 }
 
 impl Sieved {
-    pub(super) fn new(on: bool, store: &mut KvStore, buffers: usize) -> Sieved {
-        // Also without the sieve: a pass that failed must not leave its copies as made.
-        let from = store.coarse_begin();
+    /// `from`: what [`KvStore::coarse_begin`] said for this pass.
+    pub(super) fn new(on: bool, from: Option<u32>, buffers: usize) -> Sieved {
         Sieved {
             from: from.filter(|_| on),
             tiles: vec![Tiles::default(); buffers],

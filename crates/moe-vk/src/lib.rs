@@ -66,6 +66,7 @@ pub mod moe_block;
 pub mod mtp;
 pub mod norm;
 pub mod null_driver;
+mod pace;
 pub mod pack;
 pub mod pictures;
 #[path = "prefill_mod.rs"]

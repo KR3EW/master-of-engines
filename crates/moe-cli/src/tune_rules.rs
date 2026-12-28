@@ -242,6 +242,19 @@ pub const SWITCHES: &[Switch] = &[
         Write("wave_load", "ahead"),
         &[Percent(WRITE, 1.0)],
     ),
+    // For one user only: with several, most passes begin with other rows than the last.
+    switch(
+        "ahead_tables",
+        Writing,
+        Write("ahead", "tables"),
+        &[Percent(WRITE, 1.0)],
+    ),
+    switch(
+        "ahead_draft",
+        Writing,
+        Write("ahead", "draft"),
+        &[Percent(WRITE, 1.0)],
+    ),
     // The state of a GDP layer runs beside its input product or beside the experts, and with the
     // second the shared expert has only half of the routed ones beside it. So each of the three is
     // measured on top of those before it.
@@ -465,7 +478,8 @@ const BOTH: [(&str, [&str; 2]); 2] = [
 ];
 
 /// Switches that exclude each other: the one that gains more stays.
-const EITHER: [[&str; 2]; 5] = [
+const EITHER: [[&str; 2]; 6] = [
+    ["ahead_tables", "ahead_draft"],
     ["draft_group_kept", "draft_group_together"],
     ["small_experts", "expert_space"],
     ["eight_rows_quad4", "eight_rows_quad8"],

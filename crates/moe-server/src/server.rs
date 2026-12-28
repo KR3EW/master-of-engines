@@ -939,6 +939,8 @@ const NOT_COUNTERS: &[&str] = &[
     "conversations",
     "longest_s",
     "ms_per_pass",
+    "device_ms_per_pass",
+    "waiting_ms_per_pass",
     "computed_tokens_per_s",
     "effective_tokens_per_s",
 ];
@@ -1037,7 +1039,27 @@ fn add_rates(change: &mut serde_json::Map<String, serde_json::Value>) {
             ),
         ),
     ];
-    for (key, value) in rates {
+    let per_pass = |names: &[&str]| {
+        let passes = change.get("passes").and_then(serde_json::Value::as_f64)?;
+        let of = |k: &&str| change.get(*k).and_then(serde_json::Value::as_f64);
+        let seconds: f64 = names.iter().filter_map(of).sum();
+        (passes > 0.0).then(|| (seconds * 1e6 / passes).round() / 1e3)
+    };
+    let waits = [
+        "read_seconds",
+        "engine_seconds",
+        "tables_seconds",
+        "submit_seconds",
+    ];
+    let writing = change.contains_key("device_seconds");
+    let rates = rates.into_iter().chain([
+        (
+            "device_ms_per_pass",
+            per_pass(&["device_seconds"]).filter(|_| writing),
+        ),
+        ("waiting_ms_per_pass", per_pass(&waits).filter(|_| writing)),
+    ]);
+    for (key, value) in rates.collect::<Vec<_>>() {
         if let Some(value) = value {
             change.insert(key.into(), json!(value));
         }
@@ -2114,9 +2136,13 @@ mod tests {
         };
         let before = json!({"prompt_rates": rates(8000, 4.0, 0),
             "passes_by_rows": passes(&[(1, 10, 0.2), (4, 100, 3.0)]),
+            "write_times": {"passes": 100, "drafts": 0, "device_seconds": 2.0,
+                "engine_seconds": 0.05, "tables_seconds": 0.04, "waiting_ms_per_pass": 0.9},
             "parked": {"conversations": 3, "bytes": 900}});
         let after = json!({"prompt_rates": rates(8100, 4.5, 900),
             "passes_by_rows": passes(&[(1, 10, 0.2), (2, 5, 0.11), (4, 120, 3.62)]),
+            "write_times": {"passes": 110, "drafts": 0, "device_seconds": 2.2,
+                "engine_seconds": 0.052, "tables_seconds": 0.043, "waiting_ms_per_pass": 0.86},
             "parked": {"conversations": 1, "bytes": 300}});
         assert_eq!(
             counter_delta(&before, &after),
@@ -2124,6 +2150,9 @@ mod tests {
                 "prompt_rates": {"computed_tokens": 100, "computed_seconds": 0.5,
                     "computed_tokens_per_s": 200.0, "reused_tokens": 900,
                     "effective_tokens_per_s": 2000.0},
+                "write_times": {"passes": 10, "device_seconds": 0.2, "engine_seconds": 0.002,
+                    "tables_seconds": 0.003, "device_ms_per_pass": 20.0,
+                    "waiting_ms_per_pass": 0.5},
                 "passes_by_rows": [
                     {"rows": 2, "passes": 5, "seconds": 0.11, "ms_per_pass": 22.0},
                     {"rows": 4, "passes": 20, "seconds": 0.62, "ms_per_pass": 31.0}],

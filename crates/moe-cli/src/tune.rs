@@ -2093,7 +2093,7 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 20);
+        assert_eq!(names(1, false).len(), 22);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
         assert_eq!(names(8, false).len(), 11);
@@ -2235,7 +2235,8 @@ mod tests {
             // The promising one at least.
             assert!(of(users, true, true).0.len() < chosen(users, true, true).len());
         }
-        assert!(of(1, false, true).0.len() < 6);
+        // 21 of the 28 with those that round fit; a second call takes the others.
+        assert_eq!(of(1, false, true).0.len(), 7);
         // What docs/tuning.md says.
         for users in [1, 2, 4] {
             let (waiting, text) = of(users, false, false);

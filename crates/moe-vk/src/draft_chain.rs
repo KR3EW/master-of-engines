@@ -5,11 +5,11 @@ use super::*;
 use crate::device::{Cmd, Recorded};
 
 #[derive(Debug)]
-struct Step {
-    commit: (usize, BufferId),
-    src: AttnSources,
-    tab: BufferId,
-    base: usize,
+pub(super) struct Step {
+    pub(super) commit: (usize, BufferId),
+    pub(super) src: AttnSources,
+    pub(super) tab: BufferId,
+    pub(super) base: usize,
 }
 #[derive(Debug)]
 pub(super) struct Chain {
@@ -72,27 +72,49 @@ void main() {
 }
 ";
 impl Chain {
-    /// The chain, the link and a pass, in one submission.
+    pub(super) fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// Draws and results of its steps.
+    pub(super) fn io(&self) -> BufferId {
+        self.io
+    }
+
+    /// Pool buffers of the stores it was recorded for.
+    pub(super) fn buffers(&self) -> &[usize] {
+        &self.buffers
+    }
+
+    pub(super) fn counts(&self, live: u32) -> Vec<u32> {
+        self.counts.resolve(live)
+    }
+
+    /// The attention sources of its steps.
+    pub(super) fn sources(&self) -> impl Iterator<Item = &AttnSources> {
+        self.steps.iter().map(|s| &s.src)
+    }
+
+    /// The chain, the link and a pass (its program, counts and rows), in one submission.
     pub(super) fn run_before(
         &self,
         gpu: &mut Gpu,
         first: &[u32],
-        pass: &Program,
-        counts: &[u32],
-        rows: u32,
+        pass: (&Program, &[u32], u32),
+        meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
         let link = self
             .link
             .as_ref()
             .ok_or_else(|| Error::Plan("no link behind the chain".into()))?;
-        Program::run_joined(gpu, (&self.program, first), link, (pass, counts, rows))
+        Program::run_joined(gpu, (&self.program, first, 1), link, pass, meanwhile)
     }
 }
 // Separate draw inputs and output snapshots: [all params | all results | all hidden].
-const PARAM: u64 = 32;
+pub(super) const PARAM: u64 = 32;
 const RESULT: u64 = 8;
 
-fn fits_chain(page: u64, used: u64, steps: usize, private: bool) -> bool {
+pub(super) fn fits_chain(page: u64, used: u64, steps: usize, private: bool) -> bool {
     private && used > 0 && used + (steps as u64) < page
 }
 
@@ -164,6 +186,7 @@ impl VkBackend {
             return Ok(false);
         }
         if let Some(old) = m.chains.remove(&depth) {
+            self.behind.drop_links(&mut self.gpu);
             old.free(&mut self.gpu);
         }
         match self.record_chain(depth) {
@@ -612,11 +635,26 @@ impl VkBackend {
         let counts = self.prepare_chain(id, token, hidden, draws)?;
         let m = self
             .mtp
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| Error::Plan("missing draft".into()))?;
-        let stats = m.chains[&depth]
-            .program
-            .run(&mut self.gpu, &counts, 1, self.opts.mode)?;
+        // The pass that takes these tokens, while the device drafts them.
+        let mut look = self.kernels.fast.tables_ahead;
+        let mut ahead = early::Ahead {
+            attn: &mut self.attn,
+            mtp: Some((&m.op, &mut m.store)),
+            programs: &self.programs,
+        };
+        let stats = m.chains[&depth].program.run_meanwhile(
+            &mut self.gpu,
+            &counts,
+            1,
+            self.opts.mode,
+            &mut || {
+                if std::mem::take(&mut look) {
+                    ahead.behind_draft(id, depth as u32);
+                }
+            },
+        )?;
         for a in &mut self.attn {
             a.deferred.clear();
         }
@@ -624,11 +662,15 @@ impl VkBackend {
             m.deferred.clear();
         }
         self.last.add(&stats);
+        self.chain_took(depth, &stats.seconds);
         let out = self.read_chain(id, depth, picked)?;
         // The proof at the start, and the walk that lists the kernels.
         let proving = crate::audit::active() && crate::audit::phase() < 4;
         if self.join && depth == 1 && (proving || self.gpu.config().cache_walk.is_some()) {
             self.probe_link()?;
+        }
+        if self.kernels.fast.draft_ahead && (proving || self.gpu.config().cache_walk.is_some()) {
+            self.probe_behind(depth)?;
         }
         Ok(out)
     }
@@ -652,6 +694,7 @@ impl VkBackend {
             .ok_or_else(|| Error::Plan("missing draft".into()))?;
         if m.chains.get(&depth).is_none_or(|p| p.buffers != now) {
             if let Some(old) = m.chains.remove(&depth) {
+                self.behind.drop_links(&mut self.gpu);
                 old.free(&mut self.gpu);
             }
             let chain = self.record_chain(depth)?;
@@ -711,7 +754,12 @@ impl VkBackend {
     }
 
     /// What the last chain of `depth` steps left behind.
-    fn read_chain(&mut self, id: u64, depth: usize, picked: bool) -> Result<PickedDraft> {
+    pub(super) fn read_chain(
+        &mut self,
+        id: u64,
+        depth: usize,
+        picked: bool,
+    ) -> Result<PickedDraft> {
         let m = self
             .mtp
             .as_ref()

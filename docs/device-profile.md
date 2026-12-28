@@ -118,6 +118,18 @@ Three more switches with the same output either way; the preset has the second:
   cached buffer and skips the counters of the kernels, so the statistics have no number for the
   bytes of the experts. Until 0.2.4 passes of five and more rows still read the hidden states from the memory of
   the GPU.
+- `write.fast.ahead` = `tables` makes the page tables of the next step while the GPU computes this one, for
+  every number of tokens that may be accepted. A step takes them only if they are for exactly this step, else
+  it makes them as before, so no bit of an answer depends on it. For one conversation that writes; with
+  several nothing changes. `write_times` in the [counters](server.md#engine-counters) says how long the GPU
+  waits and how many tables were ready. No new kernel. Not measured on a device yet.
+- `write.fast.ahead` = `draft` does that too, and the pass takes the draft behind it with it: both go to the
+  GPU in one submission, and two small kernels in between find out how many tokens were accepted and choose
+  what the draft reads. One wait less for each pass. The draft is the one it would have been, but for the list of
+  words it chooses from, which is one pass older. An answer keeps its tokens, because every draft is verified.
+  It does so after two drafts with the same number of steps. A draft nobody asks for, as at the end of an answer,
+  was for nothing (`drafts_unused`), and the next eight passes then go alone. For one conversation that writes with
+  drafts of the model. With `join`, a draft that is ready goes first. Not measured on a device yet.
 
 The preset proposes one or two draft rows per pass, whichever its confidence and the measured
 times make faster, with a shortlist, tiled GDP input and quad GDP state. The draft head scores a compact panel of 32768 frequent rows

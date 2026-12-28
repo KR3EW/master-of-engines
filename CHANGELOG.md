@@ -13,7 +13,8 @@
 - **Conversations saved with `--disk-keep restarts` are read again from their text,** once after the update, and once more if the
   weights are packed only after the first start.
 - **Take the kernel cache of this version,** which comes with the release. That of 0.2.5 does not fit, and the device profile
-  does not start with it: 100 modules are new, all for `--accuracy near`. The other 1,560 are those of 0.2.5, byte for byte.
+  does not start with it: 102 modules are new, 100 for `--accuracy near` and two for `write.fast.ahead` = `draft`. The other 1,560 are
+  those of 0.2.5, byte for byte.
 
 ### What changes by itself
 
@@ -26,6 +27,8 @@
   the end of the long work.
 - **The log says how long the packing still takes** (`minutes_left`), and `"state":"ready"` when everything is there.
 - **`moe tune` packs the weights first if they are missing,** so that it measures what the server will use.
+- **`/v1/moe/stats` says how long the GPU waits for the processor:** `engine.write_times`, and the same for each request in the
+  log. Until now this time was hidden in `pass_seconds` and `mtp_seconds`. See [the counters](docs/server.md#engine-counters).
 - `moe tune` measures switches that fill the same gap (`gdp_beside`, `experts_beside`, `moe_beside`) one on top of the other, so
   that each is on only if it adds something.
 
@@ -45,6 +48,11 @@
 
 ### New switches, off until you turn them on
 
+- `write.fast.ahead` = `tables`, for one user: the page tables of the next step are made while the GPU computes this one.
+  It changes no bit of an answer. `moe tune` measures it.
+- `write.fast.ahead` = `draft`, for one user: that, and the pass takes the draft behind it into its submission, so the GPU waits
+  once less for each pass. The tokens of an answer stay the same. `moe tune` measures it.
+- Neither value of `write.fast.ahead` has run on a device.
 - `write.fast.expert_start` = `all`: as `early`, in passes of two to four rows too, so for one user with drafts and for a few
   users. The bits are the same. It has not run on a device, and it can be slower; `moe tune` measures it.
 - `prefill.experts_beside`: the routed experts of a layer start beside the recurrent mixer in front of them when a

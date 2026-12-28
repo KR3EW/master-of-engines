@@ -94,6 +94,8 @@ const SWITCHES: &[(&str, Place)] = &[
     ("expert_start=early", Write("expert_start", "early")),
     ("expert_start=all", Write("expert_start", "all")),
     ("host_read", Write("host_read", "lean")),
+    ("ahead=tables", Write("ahead", "tables")),
+    ("ahead=draft", Write("ahead", "draft")),
     ("mul_add", Write("mul_add", "fma")),
     ("join", Profile("join", || true.into())),
     (
@@ -189,6 +191,7 @@ fn whole_sets() -> Vec<Vec<&'static str>> {
             one(3, "draft_group=together", "draft_group=kept"),
             // The wider one in the first set, which the sets with growing memory repeat.
             one(0, "expert_start=all", "expert_start=early"),
+            one(3, "ahead=tables", "ahead=draft"),
         ];
         out.push(
             SWITCHES

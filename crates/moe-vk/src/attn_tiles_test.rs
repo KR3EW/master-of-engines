@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::hint::black_box;
 use std::time::Instant;
 
+use super::super::early;
 use super::*;
 use crate::device::{DeviceConfig, WALK_DEVICES, WalkDevice};
 use crate::kvstore::{StoreExport, StoreShape};
@@ -451,6 +452,153 @@ fn tables_are_the_same_whatever_happened() {
             "{what}: {seen:?}"
         );
     }
+}
+
+/// Passes of a few conversations in any order, with the tables of what may follow made behind
+/// each: those that are taken are word for word the ones made in front of the pass, and those of
+/// every other outcome are not.
+#[test]
+fn tables_made_ahead_are_those_of_the_pass() {
+    if !alone("tables_made_ahead_are_those_of_the_pass") {
+        return;
+    }
+    let mut gpu = device();
+    let l = layout(64);
+    let (mut used, mut late, mut others, mut crossed) = (0, 0, 0, 0);
+    for seed in 0..60 {
+        let mut d = Dice(seed);
+        let coarse = d.one_of(&[None, None, None, Some(0), Some(3000)]);
+        let mut store = new_store(&mut gpu, 200, coarse);
+        store.early.on = true;
+        if seed % 5 == 4 {
+            store.set_window(Some(4096));
+        }
+        for id in 1..=3 {
+            store.open(id).unwrap();
+            let rows = d.one_of(&[1, 250, 2040, 2300, 2990, 5000]);
+            store.append_rows(&mut gpu, id, rows).unwrap();
+        }
+        let mut id = 1;
+        for _ in 0..200 {
+            // Now and then something between two passes that nobody foresaw.
+            match d.below(30) {
+                0 => id = 1 + d.below(3),
+                1 => {
+                    let len = store.len(id).unwrap();
+                    store.truncate(id, len - d.below(len.min(300))).unwrap();
+                }
+                2 => {
+                    store.fork(id, 9).unwrap();
+                    if d.below(2) == 0 {
+                        store.separate(&mut gpu, id).unwrap();
+                    }
+                    store.close(9).unwrap();
+                }
+                3 => {
+                    store.append_rows(&mut gpu, id, 1 + d.below(600)).unwrap();
+                }
+                _ => {}
+            }
+            if store.len(id).unwrap() == 0 {
+                store.append_rows(&mut gpu, id, 5).unwrap();
+            }
+            let live = 1 + d.below(4) as u32;
+            let mut rows: Vec<StoreRow> = (0..live)
+                .map(|i| StoreRow {
+                    conversation: id,
+                    parent: i.checked_sub(1),
+                })
+                .collect();
+            if live > 2 && d.below(9) == 0 {
+                // A branch, which is never foreseen.
+                rows[2].parent = Some(0);
+            }
+            let src = sources(&l, &store, d.one_of(&[200, 200, 200, 150]));
+            let pass = store.plan_pass(&rows).unwrap().clone();
+            let want = before(&l, &mut store.clone(), &pass, &src).unwrap();
+            let had: Vec<_> = (store.early.tables().into_iter())
+                .filter(|(p, _)| **p != pass)
+                .map(|(_, t)| t.clone())
+                .collect();
+            let hits = store.early.used;
+            let made = early::take(&l, &gpu, &mut store, &pass, &src).unwrap();
+            assert_eq!(made, want);
+            if store.early.used > hits {
+                assert!(had.iter().all(|other| *other != want));
+                others += had.len();
+            }
+            store
+                .coarse_ran(&gpu, made.prepared.coarse_keys, 0)
+                .unwrap();
+            // Behind it, while the device would compute.
+            store.early.clear();
+            let held = store.rows(id).unwrap() as u32;
+            let src = sources(&l, &store, 200);
+            let known = store.clone();
+            for accepted in 1..=live {
+                for rows in 1..=4 {
+                    let next = early::Next {
+                        conversation: id,
+                        committed: held + accepted,
+                        rows,
+                    };
+                    early::make(&l, &mut store, next, &src);
+                }
+            }
+            assert_eq!(known.pass(), store.pass(), "looking ahead plans nothing");
+            assert_eq!(known.stats, store.stats);
+            let accepted = 1 + d.below(u64::from(live)) as u32;
+            let chain = if rows.get(2).is_some_and(|r| r.parent == Some(0)) {
+                1
+            } else {
+                accepted
+            };
+            crossed += u32::from(held / 256 != (held + chain) / 256);
+            let kept: Vec<u32> = (0..chain).collect();
+            store.commit(&mut gpu, &kept).unwrap();
+        }
+        used += store.early.used;
+        late += store.early.late;
+        // Without the sieve only what nobody could foresee is made late.
+        assert!(coarse.is_some() || store.early.used > 100, "{seed}");
+        store.free(&mut gpu);
+    }
+    println!("{used} taken, {late} made late, {others} others differ, {crossed} new pages");
+    assert!(used > 4000 && late > 1000 && others > 20_000 && crossed > 50);
+}
+
+/// Tables of another outcome under the name of the right one do not get through.
+#[test]
+#[cfg(debug_assertions)]
+fn wrong_tables_are_noticed() {
+    if !alone("wrong_tables_are_noticed") {
+        return;
+    }
+    let mut gpu = device();
+    let l = layout(64);
+    let mut store = new_store(&mut gpu, 200, None);
+    store.early.on = true;
+    store.open(1).unwrap();
+    store.append_rows(&mut gpu, 1, 2100).unwrap();
+    let src = sources(&l, &store, 200);
+    for committed in [2100, 2101] {
+        let next = early::Next {
+            conversation: 1,
+            committed,
+            rows: 1,
+        };
+        early::make(&l, &mut store, next, &src);
+    }
+    store.early.swap(0, 1);
+    let row = StoreRow {
+        conversation: 1,
+        parent: None,
+    };
+    let pass = store.plan_pass(&[row]).unwrap().clone();
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        early::take(&l, &gpu, &mut store, &pass, &src)
+    }));
+    assert!(taken.is_err());
 }
 
 /// A conversation of `tokens` whose pages ascend, or lie anywhere.

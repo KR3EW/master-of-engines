@@ -81,10 +81,14 @@ use crate::trunk::{
 };
 use crate::trunkgen::{Epilogue, RT_NONE, RT_WORDS, TrunkKey};
 
+#[path = "draft_behind.rs"]
+pub mod draft_behind;
 #[path = "draft_chain.rs"]
 mod draft_chain;
 #[path = "draft_group.rs"]
 pub mod draft_group;
+#[path = "backend_early.rs"]
+mod early;
 #[path = "backend_image.rs"]
 mod image;
 #[path = "later_proof.rs"]
@@ -847,6 +851,8 @@ pub struct VkBackend {
     /// Live counts of the chain that goes before the pass being prepared.
     joint: Option<Vec<u32>>,
     ahead: Option<draft_chain::Ahead>,
+    outlook: early::Outlook,
+    behind: draft_behind::Behind,
     ahead_s: f64,
     /// Time of the last draft of one step by itself, and joined passes since then.
     chain_alone_s: Option<f64>,
@@ -1469,6 +1475,8 @@ impl VkBackend {
             pair_alone_s: None,
             joined_in_row: 0,
             joined_passes: 0,
+            outlook: Default::default(),
+            behind: Default::default(),
             grouped: (0, 0),
             joined_missed: 0,
             params,
@@ -1521,6 +1529,7 @@ impl VkBackend {
                 ));
             }
         }
+        backend.select_tables_ahead();
         Ok(backend)
     }
 
@@ -1784,6 +1793,8 @@ impl VkBackend {
             p.free(&mut self.gpu);
         }
         self.kernels.fast = fast;
+        self.select_tables_ahead();
+        self.behind.clear(&mut self.gpu);
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
@@ -2882,6 +2893,16 @@ impl VkBackend {
         let stage = stage_for(live)?;
         let trace = self.trace.is_some();
         self.ensure_program(stage, trace)?;
+        self.forget_behind();
+        let context = mtp_rows.is_some_and(|m| m.rows.len() == rows.len());
+        let ready = if context && self.outlook.whole && !logits {
+            let ready = self.prepare_behind(rows, draws)?;
+            // It may have made room for a longer context.
+            self.ensure_program(stage, trace)?;
+            ready
+        } else {
+            None
+        };
         let d = self.model.desc.dim;
         // Tokens and the GDP row table.
         let mut tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
@@ -2994,6 +3015,7 @@ impl VkBackend {
                     u64::from(q.rows) * u64::from(q.format.row_words(q.cols)) * 4;
             }
         }
+        let joined = self.joint.is_some();
         let head = self
             .heads
             .get(&stage)
@@ -3006,18 +3028,69 @@ impl VkBackend {
                 _ => head.matrix_bytes(),
             };
         }
-        let chain = self.mtp.as_ref().and_then(|m| m.chains.get(&1));
-        let joined = self.joint.is_some();
-        let stats = match (self.joint.take(), chain) {
-            (Some(first), Some(chain)) => {
-                chain.run_before(&mut self.gpu, &first, &prog.program, &counts, live)?
+        let mut mtp = self.mtp.as_mut().map(|m| (&m.op, &mut m.store, &m.chains));
+        let chain = mtp.as_ref().and_then(|(_, _, chains)| chains.get(&1));
+        let behind = ready
+            .as_ref()
+            .and_then(|r| mtp.as_ref().and_then(|(_, _, chains)| chains.get(&r.depth)));
+        // The steps that may come behind this pass, while the device computes it.
+        let depth = if joined { 1 } else { self.outlook.depth };
+        let drafted = joined || self.outlook.drafted;
+        let steps: Vec<&AttnSources> = mtp
+            .as_ref()
+            .and_then(|(_, _, chains)| chains.get(&depth))
+            .filter(|_| drafted && ready.is_none())
+            .map_or_else(Vec::new, |c| c.sources().collect());
+        let then = match (drafted, self.join) {
+            // The draft is computed already.
+            _ if ready.is_some() => vec![depth as u32 + 1],
+            (true, false) => vec![],
+            (true, true) => vec![2],
+            (false, _) if live == 1 => vec![1],
+            (false, _) => vec![live, 1],
+        };
+        let mut look = (self.kernels.fast.tables_ahead && !trace)
+            .then(|| early::one_chain(rows))
+            .flatten();
+        let mut ahead = early::Ahead {
+            attn: &mut self.attn,
+            mtp: mtp.as_mut().map(|(op, store, _)| (*op, &mut **store)),
+            programs: &self.programs,
+        };
+        let mut meanwhile = || {
+            if let Some((conversation, rows)) = look.take() {
+                ahead.behind_pass(conversation, rows, &steps, &then);
             }
-            _ => prog
-                .program
-                .run(&mut self.gpu, &counts, live, self.opts.mode)?,
+        };
+        let stats = match (self.joint.take(), chain) {
+            (Some(first), Some(chain)) => chain.run_before(
+                &mut self.gpu,
+                &first,
+                (&prog.program, &counts, live),
+                &mut meanwhile,
+            )?,
+            _ if ready.is_some() => {
+                let r = ready.as_ref().ok_or_else(|| Error::Plan("draft".into()))?;
+                let behind = behind.ok_or_else(|| Error::Plan("missing draft".into()))?;
+                Program::run_joined(
+                    &mut self.gpu,
+                    (&prog.program, &counts, live),
+                    self.behind.recorded(r),
+                    (behind.program(), r.counts(), 1),
+                    &mut meanwhile,
+                )?
+            }
+            _ => prog.program.run_meanwhile(
+                &mut self.gpu,
+                &counts,
+                live,
+                self.opts.mode,
+                &mut meanwhile,
+            )?,
         };
         if stage == 2 {
             match stats.seconds.as_slice() {
+                _ if ready.is_some() => {}
                 [one] if !joined => self.pair_alone_s = Some(*one),
                 // Slower than the two by themselves were: apart again.
                 [one] if !self.join_untimed && decode_one::retires(*one) => self.join = false,
@@ -3207,6 +3280,13 @@ impl VkBackend {
             self.decode_pack.revoke(&self.tuning, stage);
             self.drop_decode(stage);
         }
+        self.handed(stage, rows.len(), ready.is_some(), joined)?;
+        if !joined {
+            self.pass_took(rows.len(), &stats.seconds, ready.as_ref());
+        }
+        if let Some(ready) = ready {
+            self.keep_behind(ready, rows, &hidden)?;
+        }
         Ok(SubOut {
             hidden,
             stage,
@@ -3250,6 +3330,7 @@ impl VkBackend {
         let Some(p) = self.pending.take() else {
             return Ok(());
         };
+        self.forget_behind();
         for (conv, (len, mtp_len)) in &p.provisional {
             for a in &mut self.attn {
                 a.store.truncate(*conv, *len)?;
@@ -3325,6 +3406,9 @@ impl VkBackend {
         } else {
             self.prefill_chains(&rows, options)
         };
+        if !chains.is_empty() {
+            self.gpu.pace.leave();
+        }
         let mut on_prefill = vec![false; n];
         for (_, idx) in &chains {
             for i in idx {
@@ -3347,6 +3431,7 @@ impl VkBackend {
             }
         }
         let stage_max = MAX_STAGE as usize;
+        self.outlook.whole = write_idx.len() == n && n <= stage_max;
         if write_idx.len() > stage_max {
             // Every conversation must be one chain.
             let mut last: HashMap<ConversationId, usize> = HashMap::new();
@@ -3501,7 +3586,7 @@ impl VkBackend {
                     if !want_logits
                         && ch.iter().any(|c| c.fallback.is_some())
                         && let Some(specs) = specs.as_deref()
-                        && head.screens(specs)
+                        && (head.screens(specs) || self.behind.full_again)
                     {
                         let head = self
                             .heads
@@ -3662,7 +3747,18 @@ impl VkBackend {
         }
         if let Some(m) = &mut self.mtp {
             let copies = m.store.commit_deferred(&mut self.gpu, mtp_rows)?;
-            m.deferred.extend(copies);
+            match self.behind.placed.take() {
+                None => m.deferred.extend(copies),
+                // The draft behind the pass has made the first ones, and its own rows took the
+                // first slot; those behind them it may have written over.
+                Some(placed) => {
+                    let made = copies.len().min(placed.len());
+                    if copies[..made] != placed[..made] {
+                        return Err(Error::Check("the rows of the pass went elsewhere".into()));
+                    }
+                    m.deferred.extend_from_slice(&copies[made..]);
+                }
+            }
         }
         Ok(())
     }
@@ -4217,6 +4313,7 @@ impl VkBackend {
         mut picker: Option<&mut dyn DraftPicker>,
     ) -> Result<PickedDraft> {
         self.ahead_s = 0.0;
+        self.outlook.draft_of(steps);
         self.check_idle(conversation)?;
         let end = self.conv(conversation)?.tokens.len() + steps;
         self.within_proof(end as u64)?;
@@ -4246,6 +4343,7 @@ impl VkBackend {
         let mut draft = PickedDraft::default();
         let mut token = first_token;
         let mut result = Ok(());
+        self.behind.seconds = 0.0;
         // A picker that draws like the sampler with a key the device knows:
         // the head draws on the device with the same noise, and only token
         // and confidence come back.
@@ -4253,6 +4351,14 @@ impl VkBackend {
             .as_ref()
             .and_then(|p| p.sampling(conversation))
             .filter(|(params, _)| device_drawable(params));
+        if let Some((params, seed)) = &device_draw {
+            let draws: Vec<_> = (0..steps)
+                .map(|k| sample_spec(params, *seed, (len + 1 + k) as Position))
+                .collect();
+            if let Some(draft) = self.take_behind(conversation, first_token, &draws, true) {
+                return Ok(draft);
+            }
+        }
         if (picker.is_none() || device_draw.is_some())
             && self.can_chain(conversation, steps)
             && self.chain_fits(conversation, steps)?
@@ -4455,6 +4561,20 @@ fn commit_counts(
     tab: BufferId,
     counts: &mut [u32],
 ) -> Result<()> {
+    let table = commit_table(store, deferred, base, counts)?;
+    if !deferred.is_empty() {
+        gpu.write_u32(tab, 0, &table)?;
+    }
+    Ok(())
+}
+
+/// The words of the commit table of one store; sets its counts.
+fn commit_table(
+    store: &KvStore,
+    deferred: &[CommitCopy],
+    base: usize,
+    counts: &mut [u32],
+) -> Result<Vec<u32>> {
     let nbuf = store.buffers();
     let mut table = vec![0u32; nbuf * COMMIT_CAP * 4];
     let mut n = vec![0usize; nbuf];
@@ -4467,13 +4587,10 @@ fn commit_counts(
         table[at..at + 3].copy_from_slice(&[c.slot, c.idx_word, c.kv_word]);
         n[b] += 1;
     }
-    if !deferred.is_empty() {
-        gpu.write_u32(tab, 0, &table)?;
-    }
     for (b, count) in n.iter().enumerate() {
         counts[base + b] = *count as u32;
     }
-    Ok(())
+    Ok(table)
 }
 
 /// Dispatch stages in a list.
@@ -4663,7 +4780,10 @@ impl Backend for VkBackend {
     }
 
     fn forward(&mut self, rows: &[RowRequest], options: &PassOptions) -> Result<PassOutput> {
-        self.forward_impl(rows, options, &[]).map(|(o, _)| o)
+        self.asked(false);
+        let pass = self.forward_impl(rows, options, &[]).map(|(o, _)| o);
+        self.answered(false);
+        pass
     }
 
     fn commit(&mut self, rows: &[u32]) -> Result<()> {
@@ -4811,6 +4931,7 @@ impl Backend for VkBackend {
         if specs.len() != rows.len() {
             return Err(Error::Range("forward_picked: one entry per row".into()));
         }
+        self.asked(false);
         // Rows the device cannot draw for (nucleus filter, logit bias) need
         // their logits on the host.
         // The screened head may draw with a nucleus filter, if few rows have one and no row
@@ -4912,7 +5033,7 @@ impl Backend for VkBackend {
                     ..*r
                 })
                 .collect();
-            let full = self.forward(&again, options)?;
+            let (full, _) = self.forward_impl(&again, options, &[])?;
             for (i, spec) in specs.iter().enumerate() {
                 if let (Some(spec), None) = (spec, &picks[i]) {
                     let logits = full
@@ -4928,6 +5049,7 @@ impl Backend for VkBackend {
         }
         // Logits go back only to the rows that asked for them.
         let output = strip_logits(output, rows, self.model.desc.dim, self.model.desc.vocab);
+        self.answered(false);
         Ok(PickedPass { output, picks })
     }
 
@@ -5035,7 +5157,10 @@ impl Backend for VkBackend {
         first_token: TokenId,
         steps: usize,
     ) -> Result<MtpDraft> {
-        let draft = self.draft_impl(conversation, first_token, steps, None)?;
+        self.asked(true);
+        let draft = self.draft_impl(conversation, first_token, steps, None);
+        self.answered(true);
+        let draft = draft?;
         Ok(MtpDraft {
             hidden: draft.hidden,
             tokens: draft.tokens,
@@ -5049,7 +5174,10 @@ impl Backend for VkBackend {
         steps: usize,
         picker: &mut dyn DraftPicker,
     ) -> Result<PickedDraft> {
-        self.draft_impl(conversation, first_token, steps, Some(picker))
+        self.asked(true);
+        let draft = self.draft_impl(conversation, first_token, steps, Some(picker));
+        self.answered(true);
+        draft
     }
 
     fn drafts_together(&self) -> usize {
@@ -5061,12 +5189,19 @@ impl Backend for VkBackend {
         asks: &[moe_core::DraftAsk],
         picker: &mut dyn DraftPicker,
     ) -> Result<Vec<PickedDraft>> {
-        if let Some(all) = self.draft_together(asks, picker)? {
-            return Ok(all);
-        }
-        asks.iter()
-            .map(|a| self.draft_impl(a.conversation, a.first_token, a.steps, Some(&mut *picker)))
-            .collect()
+        self.asked(true);
+        let drafts = match self.draft_together(asks, picker) {
+            Ok(Some(all)) => Ok(all),
+            Ok(None) => asks
+                .iter()
+                .map(|a| {
+                    self.draft_impl(a.conversation, a.first_token, a.steps, Some(&mut *picker))
+                })
+                .collect(),
+            Err(e) => Err(e),
+        };
+        self.answered(true);
+        drafts
     }
 
     /// The MTP head draws draft tokens of the conversation from these tokens
@@ -5080,6 +5215,14 @@ impl Backend for VkBackend {
 
     fn ahead_seconds(&self) -> f64 {
         self.ahead_s
+    }
+
+    fn behind_seconds(&self) -> f64 {
+        self.behind.seconds
+    }
+
+    fn write_times(&self) -> moe_core::WriteTimes {
+        self.times()
     }
 
     fn set_draft_shortlist(&mut self, conversation: ConversationId, tokens: &[TokenId]) {
