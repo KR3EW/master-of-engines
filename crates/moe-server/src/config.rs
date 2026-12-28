@@ -45,6 +45,9 @@ pub struct Config {
     pub api_key: Option<Secret>,
     /// Allow binding to an address other than loopback without a key.
     pub allow_unauthenticated: bool,
+    /// Web pages whose scripts may use the server from inside a browser, as the browser names them
+    /// (`https://chat.example`, `http://localhost:3000`). Empty: none, no CORS header is sent.
+    pub cors_origins: Vec<String>,
     /// Largest accepted request body in bytes.
     pub max_body_bytes: usize,
     /// Generations that run at the same time.
@@ -90,6 +93,7 @@ impl Default for Config {
             port: 8080,
             api_key: None,
             allow_unauthenticated: false,
+            cors_origins: Vec::new(),
             max_body_bytes: 16 * 1024 * 1024,
             max_concurrent: 1,
             background: false,
@@ -169,6 +173,12 @@ pub const VARIABLES: &[(&str, &str, bool, &str)] = &[
         "longest wait for a slot",
     ),
     (
+        "MOE_CORS_ORIGINS",
+        "(none)",
+        false,
+        "web pages that may ask from inside a browser, separated by commas",
+    ),
+    (
         "MOE_IDLE_TIMEOUT_S",
         "0",
         false,
@@ -238,6 +248,30 @@ fn parse<T: std::str::FromStr>(name: &str, value: &str, expected: &str) -> Resul
         .map_err(|_| ConfigError(format!("{name}: expected {expected}")))
 }
 
+/// An origin as browsers send it: scheme, host and a port that is not the usual one, nothing else.
+/// Not `*` and not `null`, which stand for pages nobody named.
+fn is_origin(text: &str) -> bool {
+    let usual = [("http://", ":80"), ("https://", ":443")];
+    let rest = usual
+        .iter()
+        .find_map(|(scheme, port)| Some((text.strip_prefix(scheme)?, port)));
+    let Some((rest, usual)) = rest else {
+        return false;
+    };
+    // The colons of an IPv6 address stand in brackets.
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, Some(port)),
+        _ => (rest, None),
+    };
+    let named = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._".contains(&b);
+    let host_fits = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(address) => address.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => !host.is_empty() && host.bytes().all(named),
+    };
+    let plain = |p: &str| p.parse::<u16>().is_ok_and(|n| n > 0 && n.to_string() == p);
+    host_fits && port.is_none_or(plain) && !rest.ends_with(usual)
+}
+
 fn check(ok: bool, name: &str, expected: &str) -> Result<(), ConfigError> {
     if ok {
         Ok(())
@@ -288,6 +322,17 @@ impl Config {
                         "0" | "false" | "off" => false,
                         _ => return Err(ConfigError(format!("{n}: expected 1 or 0"))),
                     }
+                }
+                "MOE_CORS_ORIGINS" => {
+                    let list = value.split(',').map(str::trim).filter(|o| !o.is_empty());
+                    config.cors_origins = list.map(str::to_owned).collect();
+                    check(
+                        config.cors_origins.iter().all(|o| is_origin(o)),
+                        n,
+                        "origins as a browser sends them, separated by commas, such as \
+                         https://chat.example,http://localhost:3000 (small letters, no path, \
+                         no / at the end, no :80 or :443 where it is usual, no *)",
+                    )?;
                 }
                 "MOE_MAX_BODY_BYTES" => {
                     config.max_body_bytes = parse(n, &value, "a number of bytes")?;
@@ -403,6 +448,42 @@ mod tests {
             .iter()
             .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn only_origins_a_browser_sends_are_taken() {
+        let of = |v: &str| Config::from_vars(vars(&[("MOE_CORS_ORIGINS", v)]), &[]);
+        assert_eq!(
+            of(" https://chat.example, http://localhost:3000,http://[::1]:8000 ")
+                .unwrap()
+                .cors_origins,
+            [
+                "https://chat.example",
+                "http://localhost:3000",
+                "http://[::1]:8000"
+            ]
+        );
+        assert!(of("").unwrap().cors_origins.is_empty());
+        for bad in [
+            "*",
+            "null",
+            "chat.example",
+            "https://*.example",
+            "https://chat.example/",
+            "https://Chat.example",
+            "https://chat.example:443",
+            "http://localhost:080",
+            "http://localhost:",
+            "http://",
+            "http://a b",
+            "http://[::1",
+            "file://x",
+            "https://user@chat.example",
+            "https://good.example,*",
+        ] {
+            let error = of(bad).unwrap_err();
+            assert!(error.0.starts_with("MOE_CORS_ORIGINS"), "{bad}: {error}");
+        }
     }
 
     #[test]

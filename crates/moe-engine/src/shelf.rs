@@ -639,6 +639,11 @@ impl Shelf {
         self.held.push(point.clone());
     }
 
+    /// How many are held.
+    pub(crate) fn held(&self) -> usize {
+        self.held.len()
+    }
+
     /// Ends one [`Shelf::hold`].
     pub fn release(&mut self, name: &Name) {
         if let Some(i) = self.held.iter().position(|p| p.name == *name) {

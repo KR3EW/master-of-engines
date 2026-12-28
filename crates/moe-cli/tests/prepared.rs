@@ -114,6 +114,13 @@ fn one_command_makes_the_files_and_says_whether_it_did() {
     let more = ["--accuracy", "plain", "--head-screen", "off"];
     let (ok, said, _) = prepare(base, 100, &model, &more);
     assert!(ok && said["weights"].is_null());
+    // Another choice gets a file of its own.
+    let more = ["--accuracy", "near", "--head-screen", "off"];
+    let (ok, said, log) = prepare(base, 100, &model, &more);
+    assert!(ok, "{log}");
+    assert_eq!(said["weights"]["name"], "near-v0");
+    assert_eq!(said["weights"]["made"], true);
+    assert!(std::fs::read(&file).unwrap() == whole);
 }
 
 struct Server {

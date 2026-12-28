@@ -12,11 +12,12 @@
   both while it is idle, and the next start uses them. If you used `--accuracy fast` before, the file is there already.
 - **Conversations saved with `--disk-keep restarts` are read again from their text,** once after the update, and once more if the
   weights are packed only after the first start.
+- **Take the kernel cache of this version,** which comes with the release. That of 0.2.5 does not fit, and the device profile
+  does not start with it: 100 modules are new, all for `--accuracy near`. The other 1,560 are those of 0.2.5, byte for byte.
 
 ### What changes by itself
 
-- **The kernels for the new weights** are those `--accuracy fast` had in 0.2.5. The kernel cache has 100 modules more, all for
-  `--accuracy near`; the other 1,560 are those of 0.2.5, byte for byte. Take the cache of this version.
+- **The kernels for the new weights** are those `--accuracy fast` had in 0.2.5.
 - **0.12 GB more memory,** so with some numbers of users and contexts
   [one finished conversation less](docs/several-users.md#context-and-memory) stays in memory. Where that does not fit, the start goes on
   with `plain` and says so, unless `fast` was asked for by name. That is the case for eight users with 65536 tokens each together with
@@ -37,6 +38,10 @@
   3.1 GB, made like that of `fast`: `moe prepare --accuracy near`.
 - `moe prepare`: makes the files a server otherwise makes in idle time. Needs no device, uses all cores, ends with an error if
   something could not be made.
+- `moe logits`: writes every logit at chosen positions of given token sequences, on the paths a server uses, so that anybody can
+  [measure the accuracy](docs/measure-accuracy.md) of MoE with any weights and switches. It has run on a processor only.
+- `MOE_CORS_ORIGINS`: web pages that may ask [from inside a browser](docs/server.md#web-pages-in-a-browser). Off by default, and only for
+  origins you name.
 
 ### New switches, off until you turn them on
 

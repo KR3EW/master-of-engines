@@ -2267,3 +2267,106 @@ async fn shutdown_lets_running_answers_finish_within_the_grace_period() {
     let lines = logs.lock().unwrap().join("\n");
     assert!(lines.contains("shutdown_timeout"), "{lines}");
 }
+
+/// Without a list nothing about web pages is sent, and a question of a browser is what it was
+/// before: a method that is not allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_web_page_is_let_in_unless_it_is_named() {
+    let ask = [
+        ("Origin", "https://chat.example"),
+        ("Access-Control-Request-Method", "POST"),
+    ];
+    let silent = |r: &common::HttpResponse| {
+        assert_eq!(r.header("access-control-allow-origin"), None);
+        assert_eq!(r.header("access-control-allow-methods"), None);
+    };
+    let server = start(say("Hi")).await;
+    let r = server
+        .send("OPTIONS", "/v1/chat/completions", &ask, b"")
+        .await;
+    assert_eq!((r.status, r.header("vary")), (405, None));
+    silent(&r);
+
+    let config = Config {
+        cors_origins: vec!["http://localhost:3000".into(), "https://a.example".into()],
+        ..test_config()
+    };
+    let server = start_with(say("Hi"), config, capabilities(), Arc::new(ToyCodec)).await;
+    for other in [
+        "https://chat.example",
+        "https://a.example.evil.example",
+        "http://a.example",
+        "https://a.example:8443",
+        "null",
+    ] {
+        let ask = [("Origin", other), ask[1]];
+        let r = server
+            .send("OPTIONS", "/v1/chat/completions", &ask, b"")
+            .await;
+        assert_eq!(r.status, 405, "{other}");
+        silent(&r);
+        let body = user("Hallo").to_string();
+        let r = server
+            .send("POST", "/v1/chat/completions", &ask[..1], body.as_bytes())
+            .await;
+        // The browser keeps the answer from the page; other programs need no origin.
+        assert_eq!((r.status, r.header("vary")), (200, Some("Origin")));
+        silent(&r);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_web_page_can_ask_and_still_needs_the_key() {
+    let page = "http://localhost:3000";
+    let config = Config {
+        api_key: Some(Secret("s3cret".into())),
+        cors_origins: vec!["https://a.example".into(), page.into()],
+        ..test_config()
+    };
+    let server = start_with(say("Hi"), config, capabilities(), Arc::new(ToyCodec)).await;
+    let path = "/v1/chat/completions";
+    // The question comes without the key and starts nothing.
+    let r = server
+        .send(
+            "OPTIONS",
+            path,
+            &[
+                ("Origin", page),
+                ("Access-Control-Request-Method", "POST"),
+                (
+                    "Access-Control-Request-Headers",
+                    "authorization, content-type, x-stainless-os",
+                ),
+            ],
+            b"",
+        )
+        .await;
+    assert_eq!(r.status, 204);
+    assert_eq!(r.header("access-control-allow-origin"), Some(page));
+    assert_eq!(r.header("access-control-allow-methods"), Some("GET, POST"));
+    assert_eq!(
+        r.header("access-control-allow-headers"),
+        Some("authorization, content-type, x-stainless-os")
+    );
+    assert_eq!(r.header("access-control-allow-credentials"), None);
+    assert!(server.engine.last_request().is_none());
+
+    let origin = ("Origin", page);
+    let body = with(user("Hallo"), json!({"stream": true})).to_string();
+    // Without the key: refused, and the page can read why.
+    let r = server.send("POST", path, &[origin], body.as_bytes()).await;
+    assert_eq!(r.status, 401);
+    assert_eq!(r.header("access-control-allow-origin"), Some(page));
+    assert!(server.engine.last_request().is_none());
+    // An OPTIONS request that is no question of a browser does not get past the key.
+    let r = server.send("OPTIONS", path, &[origin], b"").await;
+    assert_eq!(r.status, 401);
+    let key = ("Authorization", "Bearer s3cret");
+    let r = server
+        .send("POST", path, &[origin, key], body.as_bytes())
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("access-control-allow-origin"), Some(page));
+    assert_eq!(r.header("vary"), Some("Origin"));
+    assert!(r.text().contains("[DONE]"));
+}

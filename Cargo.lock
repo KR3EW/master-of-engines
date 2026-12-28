@@ -697,6 +697,7 @@ dependencies = [
  "moe-vk",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

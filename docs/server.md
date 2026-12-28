@@ -729,6 +729,7 @@ request. Values in a request always win over defaults.
 | `MOE_PORT` | `8080` | no | Port; `0` picks a free one |
 | `MOE_API_KEY` | unset | no | If set, every route except `/health` needs `Authorization: Bearer <key>`. Compared in constant time, never logged |
 | `MOE_ALLOW_UNAUTHENTICATED` | `0` | no | `1` allows a bind outside loopback without `MOE_API_KEY`. Reported at start (`unauthenticated_bind`) |
+| `MOE_CORS_ORIGINS` | unset | no | Web pages whose scripts may use the server from inside a browser, separated by commas (see "Web pages in a browser"). Unset: none |
 | `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
 | `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024). `moe serve` takes the number the engine shares its passes between if this is unset: 4, or `--users` (default 1) with a device profile. Leave it unset there: the memory is planned for `--users` |
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
@@ -762,6 +763,21 @@ including `0.0.0.0`) unless one of these is true:
 The refusal is an error at start (`refusing to serve on <address> without a key: …`) from both
 `Server::bind` and `Server::serve`, not a silent fallback to loopback. `/health` stays open with a key as well; it shows the model, limits and
 defaults, never content.
+
+### Web pages in a browser
+
+A browser lets the script of a page read answers of another server only if that server names the page (CORS). MoE names
+none unless `MOE_CORS_ORIGINS` lists it:
+
+```sh
+MOE_CORS_ORIGINS=http://localhost:3000,https://chat.example moe serve ...
+```
+
+- An entry is an origin as browsers send it: scheme, host, and the port if it is not the usual one. No path, no `/` at the end.
+  It has to match exactly. `*` and `null` are refused at the start: with them any page you open could use the model.
+- **Whoever can put scripts on a listed page can use the server** from the browsers of its visitors, as far as those reach it. With
+  `MOE_API_KEY` the page needs the key too; only the question a browser asks beforehand (`OPTIONS`) is answered without it.
+- It is about browsers only and no protection against other programs, which need no permission of this kind.
 
 ## Log
 

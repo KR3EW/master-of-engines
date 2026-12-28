@@ -80,8 +80,8 @@ values. We have not tried every program. Three things help:
   vendors that do not take it back, and then long answers are read again.
 - **If a program gets an error 400,** the message names the field MoE does not support, for example a
   `frequency_penalty` other than 0. Switch that off in the program.
-- **Web pages that ask from inside the browser do not work,** because MoE sends no CORS headers. Programs with a server of their
-  own do.
+- **Web pages that ask from inside the browser** need your permission: name the address of the page as the browser shows it, for
+  example `MOE_CORS_ORIGINS=http://localhost:3000`. Off by default. Programs with a server of their own do not need it.
 
 ### From another computer, or from a container
 

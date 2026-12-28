@@ -10,6 +10,7 @@ mod generate;
 mod inspect;
 mod kernels;
 mod limit;
+mod logits;
 mod model;
 mod oom;
 mod prepare;
@@ -62,6 +63,9 @@ enum Command {
     /// Make the files `moe serve` otherwise makes while it is idle, so that already its first start
     /// has the closer weights and writes faster. Needs no device; best while no server runs.
     Prepare(ahead::Args),
+    /// Write every logit at chosen places of given token sequences, computed as a server with the same
+    /// options computes them: for comparing the accuracy with other engines (docs/measure-accuracy.md).
+    Logits(Box<logits::Args>),
     /// Load a model once and answer a list of prompts with different draft settings, one JSON
     /// line per run (Vulkan backend; for measurements).
     Batch(batch::Args),
@@ -94,6 +98,7 @@ fn main() -> ExitCode {
         Command::Generate(args) => generate::run(args),
         Command::Serve(args) => serve::run(args),
         Command::Prepare(args) => ahead::run(args),
+        Command::Logits(args) => logits::run(args),
         Command::Batch(args) => batch::run(args),
         Command::Kernels(args) => kernels::run(args),
         Command::Rehearse(args) => rehearse::run(args),

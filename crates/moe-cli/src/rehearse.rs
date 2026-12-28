@@ -32,6 +32,9 @@ pub struct Args {
     /// With `grow` among the switches: the longest conversation, in tokens.
     #[arg(long, conflicts_with = "tune")]
     context: Option<u32>,
+    /// Write logits with these switches (`moe logits`) instead of opening a server.
+    #[arg(long, conflicts_with = "tune")]
+    logits: bool,
     /// Go through what `moe tune` does between its measurements instead.
     #[arg(long, conflicts_with = "with")]
     tune: bool,
@@ -359,6 +362,23 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut serve = arguments(&model, &file, args.users, &with)?;
     if let Some(context) = args.context {
         serve.backend.max_context = context;
+    }
+    if args.logits {
+        // A prompt of the prompt path and one too short for it.
+        let input = scratch.0.join("input.json");
+        let ids: Vec<u32> = (0..600).map(|i| 1000 + i).collect();
+        let text = json!([{"ids": ids, "positions": [590, 591, 600]}, {"ids": ids[..9]}]);
+        std::fs::write(&input, text.to_string()).map_err(|e| e.to_string())?;
+        for rows in [1, 4, 8] {
+            crate::logits::run(&crate::logits::Args {
+                model: model.clone(),
+                input: input.clone(),
+                out: scratch.0.join(format!("logits-{rows}")),
+                rows,
+                backend: serve.backend.clone(),
+            })?;
+        }
+        return Ok(json!({"event": "rehearsed_logits", "with": with}).to_string());
     }
     crate::serve::run(&serve)?;
     let contexts = contexts_that_fit(serve)?;

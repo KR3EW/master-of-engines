@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -261,6 +261,7 @@ impl Server {
             "model": models.first().map(|model| model.id.clone()),
             "context_length": models.first().map(|model| model.context_length),
             "auth": config.api_key.is_some(),
+            "cors_origins": config.cors_origins,
             "max_body_bytes": config.max_body_bytes,
             "max_concurrent": config.max_concurrent,
             "background": config.background,
@@ -542,7 +543,39 @@ fn request_id(inner: &Inner, headers: &HeaderMap) -> String {
     }
 }
 
-/// Runs in front of every route: request id, key check, log line.
+/// Headers a page may read besides those every page may.
+const READABLE: &str = "x-request-id, retry-after, x-moe-ignored, x-moe-adjusted";
+
+/// The origin of a request, if it is one of [`Config::cors_origins`].
+fn listed_origin(config: &Config, headers: &HeaderMap) -> Option<HeaderValue> {
+    let origin = headers.get(header::ORIGIN)?;
+    let listed = config.cors_origins.iter();
+    let mut listed = listed.filter(|o| o.as_bytes() == origin.as_bytes());
+    listed.next().map(|_| origin.clone())
+}
+
+/// The answer to the question of a browser whether a page may send a request. It comes without the
+/// key, which the browser never sends with the question; the request itself needs it.
+fn preflight(headers: &HeaderMap) -> Response {
+    let mut response = Response::default();
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    let answer = response.headers_mut();
+    answer.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST"),
+    );
+    // Client libraries send headers of their own, which the server ignores.
+    if let Some(asked) = headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+        answer.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, asked.clone());
+    }
+    answer.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    response
+}
+
+/// Runs in front of every route: request id, web pages, key check, log line.
 async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next: Next) -> Response {
     let started = Instant::now();
     let id = request_id(&inner, request.headers());
@@ -551,6 +584,10 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
     inner.stats.requests.fetch_add(1, Ordering::Relaxed);
     request.extensions_mut().insert(RequestId(id.clone()));
 
+    let origin = listed_origin(&inner.config, request.headers());
+    let asks = origin.is_some()
+        && request.method() == Method::OPTIONS
+        && (request.headers()).contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     let authorized = match &inner.config.api_key {
         Some(key) if path != "/health" => request
             .headers()
@@ -559,7 +596,9 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
             .is_some_and(|given| constant_time_eq(given, key.0.as_bytes())),
         _ => true,
     };
-    let mut response = if authorized {
+    let mut response = if asks {
+        preflight(request.headers())
+    } else if authorized {
         next.run(request).await
     } else {
         let mut response = error_response(&ApiError::new(
@@ -577,6 +616,21 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
         response
             .headers_mut()
             .insert(HeaderName::from_static("x-request-id"), value);
+    }
+    if !inner.config.cors_origins.is_empty() {
+        // Whoever stores answers must not give one page what was meant for another.
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    if let Some(origin) = origin {
+        // Errors too: a page has to be able to read why.
+        let headers = response.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(READABLE),
+        );
     }
     if response.extensions().get::<Logged>().is_none() {
         let status = response.status().as_u16();

@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::ops::{Add, AddAssign};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -72,6 +72,14 @@ pub struct Stage {
     /// Conversations it asked the disk for, and the look at which one was last put in its place.
     asked: AtomicU64,
     placed: AtomicU64,
+    /// Answers of the disk thread the worker gets in one look, and those left of this look.
+    a_look: AtomicU64,
+    left: AtomicU64,
+    /// The worker got as many as it may in the last look: there can be more.
+    short: AtomicBool,
+    /// Most states the disk thread ever held that nobody would release.
+    strays: AtomicU64,
+    stray_answers: AtomicU64,
 }
 
 impl std::fmt::Debug for Stage {
@@ -94,6 +102,11 @@ impl Default for Stage {
             looks: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             placed: AtomicU64::new(0),
+            a_look: AtomicU64::new(u64::MAX),
+            left: AtomicU64::new(u64::MAX),
+            short: AtomicBool::new(false),
+            strays: AtomicU64::new(0),
+            stray_answers: AtomicU64::new(0),
         }
     }
 }
@@ -120,9 +133,40 @@ impl Stage {
     pub fn let_disk(&self, orders: u64) {
         self.disk.store(orders, Relaxed);
     }
+    /// How many answers of the disk thread the worker gets each time it looks at the disk: all at
+    /// the beginning. With few of them a conversation comes back over many rounds, as from a real
+    /// disk, and anything can happen in between.
+    pub fn let_answers(&self, a_look: u64) {
+        self.a_look.store(a_look, Relaxed);
+    }
+    /// Pages and states that came while nobody waited for them, and conversations that could not be
+    /// read. With files nobody damages there are none: somebody would get what belongs to another
+    /// question, and at best read again what is on disk.
+    pub fn stray_answers(&self) -> u64 {
+        self.stray_answers.load(Relaxed)
+    }
+    /// Most states the disk thread ever held at once besides the one it writes and the one it
+    /// found last. Their files would be kept until the program ends.
+    pub fn held_for_nobody(&self) -> u64 {
+        self.strays.load(Relaxed)
+    }
+    pub(crate) fn holds(&self, strays: usize) {
+        self.strays.fetch_max(strays as u64, Relaxed);
+    }
+    /// Whether the worker gets one more answer in this look.
+    pub(crate) fn one_more_answer(&self) -> bool {
+        let left = self.left.load(Relaxed);
+        self.short.store(left == 0, Relaxed);
+        self.left.store(left.saturating_sub(1), Relaxed);
+        left > 0
+    }
     /// Orders that lie there and that the disk has not done, as of the last look of the worker.
     pub fn disk_owes(&self) -> u64 {
         self.kept.load(Relaxed)
+    }
+    /// Whether answers of the disk may lie there that the worker has not got yet.
+    pub fn answers_wait(&self) -> bool {
+        self.short.load(Relaxed)
     }
     /// How often the worker has looked at the disk. Between two looks it may call the director any
     /// number of times.
@@ -230,6 +274,8 @@ pub(crate) enum AtDisk {
     Looks,
     Asks,
     Places,
+    /// Something came that fits no question, or could not be read.
+    Strays,
 }
 
 pub(crate) fn at_disk(what: AtDisk) {
@@ -237,8 +283,12 @@ pub(crate) fn at_disk(what: AtDisk) {
         return;
     };
     match what {
-        AtDisk::Looks => _ = stage.looks.fetch_add(1, Relaxed),
+        AtDisk::Looks => {
+            stage.looks.fetch_add(1, Relaxed);
+            stage.left.store(stage.a_look.load(Relaxed), Relaxed);
+        }
         AtDisk::Asks => _ = stage.asked.fetch_add(1, Relaxed),
+        AtDisk::Strays => _ = stage.stray_answers.fetch_add(1, Relaxed),
         AtDisk::Places => stage.placed.store(stage.disk_looks(), Relaxed),
     }
 }

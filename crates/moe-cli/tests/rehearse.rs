@@ -333,3 +333,33 @@ fn only_one_place_asks_for_the_memory_of_the_machine() {
     }
     assert_eq!(seen, [1, 1, 1, 1, 1, 0, 0]);
 }
+
+/// `moe logits` goes the way of a server, so with the preset, with everything that goes together, and
+/// with memory that grows it needs no kernel the list does not have.
+#[test]
+fn logits_need_no_other_kernels() {
+    let Some(model) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
+        eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+        return;
+    };
+    let tekken = Path::new(&model).join("tekken.json");
+    let list = String::from_utf8(moe(&["--list"]).stdout).unwrap();
+    let whole = list.lines().filter(|l| l.starts_with("1\t"));
+    let whole = whole.map(|l| l.split('\t').nth(1).unwrap_or_default());
+    let mut sets: Vec<&str> = whole.filter(|s| s.matches('+').count() > 10).collect();
+    assert!(sets.len() > 10);
+    sets.extend([
+        "",
+        "accuracy=plain",
+        "accuracy=near",
+        "accuracy=close",
+        "prompt_weights=original",
+    ]);
+    side_by_side(sets.len(), |i| {
+        let tekken = tekken.to_str().unwrap();
+        let done = moe(&["--logits", "--with", sets[i], "--tekken", tekken]);
+        let log = String::from_utf8_lossy(&done.stderr);
+        let end: Vec<&str> = log.lines().rev().take(3).collect();
+        assert!(done.status.success(), "`{}`: {end:#?}", sets[i]);
+    });
+}

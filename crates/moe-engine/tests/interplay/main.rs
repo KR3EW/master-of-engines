@@ -111,6 +111,12 @@ struct Scene {
     chunk: usize,
     /// Microseconds it takes to read a token.
     token_us: u64,
+    /// What the disk reads comes over many looks, not all in one.
+    piecemeal: bool,
+    /// A disk that hangs does so for good, and once a conversation is asked for.
+    at_worst: bool,
+    /// Other programs take their most as soon as an answer was set back for memory.
+    squeeze: bool,
 }
 
 impl Scene {
@@ -155,12 +161,20 @@ impl Scene {
             ]),
             chunk: r.of(&[128, 512, 2048]),
             token_us: r.of(&[10, 100, 700]),
+            // Drawn last: the scenes from before stay what they were in everything else.
+            piecemeal: r.one_in(2),
+            at_worst: r.one_in(2),
+            squeeze: r.one_in(2),
         }
     }
 
     /// Tokens there is room for whatever other programs take.
     fn sure(&self) -> u64 {
-        self.room - if self.pressure { self.room / 4 } else { 0 }
+        match (self.pressure, self.squeeze) {
+            (false, _) => self.room,
+            (true, false) => self.room - self.room / 4,
+            (true, true) => self.room / 2,
+        }
     }
 
     fn engine(&self, dir: &Path, machine: &Arc<Machine>, stage: &Arc<Stage>) -> Engine {
@@ -277,6 +291,8 @@ struct Play {
     hangs_for_good: bool,
     /// When a slow one does something again.
     disk_next: Duration,
+    /// Conversations it was asked for before it hung.
+    asked: u64,
     /// The round in which this part of the run stops, whoever is there.
     stop_at: Option<u64>,
     /// When it was asked to stop, and the time given for saving.
@@ -288,6 +304,10 @@ struct Play {
     /// When the last client left: how often the worker had looked at the disk, and what it had
     /// asked it for.
     alone: Option<(u64, u64)>,
+    /// Files that nobody gives up were found once.
+    strays: bool,
+    /// So was an answer that fits no question.
+    stray: bool,
 }
 
 impl Play {
@@ -318,12 +338,15 @@ impl Play {
             disk_hangs: false,
             hangs_for_good: false,
             disk_next: Duration::ZERO,
+            asked: 0,
             stop_at: None,
             stopped: None,
             quiet_since: None,
             trace: 0,
             requests: 0,
             alone: None,
+            strays: false,
+            stray: false,
             scene,
         }
     }
@@ -350,7 +373,8 @@ impl Play {
         }
         self.leave();
         self.nobody_fetches();
-        self.disturb();
+        self.nobody_holds();
+        self.disturb(engine);
         self.ask(engine);
         self.watch(engine);
         self.maybe_stop(engine);
@@ -398,7 +422,8 @@ impl Play {
 
     /// Clients leave that hear nothing yet too, for example while the disk is asked for them.
     fn leave(&mut self) {
-        let (now, busy) = (self.stage.time(), self.stage.disk_owes() > 0);
+        let now = self.stage.time();
+        let busy = self.stage.disk_owes() > 0 || self.stage.answers_wait();
         for c in &mut self.clients {
             let Some(open) = c.open.as_mut().filter(|o| !o.left) else {
                 continue;
@@ -430,6 +455,19 @@ impl Play {
         if self.stage.last_placed() > since + 1 {
             self.alone = Some((looks, asked));
             self.find("fetched for nobody", "all clients had left");
+        }
+    }
+
+    /// Files nobody reads or writes are held for nobody: they could never be deleted. And the disk
+    /// answers what it was asked, nothing else.
+    fn nobody_holds(&mut self) {
+        if !self.stray && self.stage.stray_answers() > 0 {
+            self.stray = true;
+            self.find("answer to another question", "from the disk");
+        }
+        if !self.strays && self.stage.held_for_nobody() > 0 {
+            self.strays = true;
+            self.find("held for nobody", "files that are never given up");
         }
     }
 
@@ -519,8 +557,20 @@ impl Play {
     }
 
     /// The disk and the other programs.
-    fn disturb(&mut self) {
+    fn disturb(&mut self, engine: &Engine) {
         let r = &mut self.rng;
+        if self.scene.piecemeal {
+            self.stage.let_answers(r.of(&[0, 1, 1, 2, 5]));
+        }
+        let asked = self.stage.fetches_asked();
+        if self.scene.disk == Disk::Hangs && self.scene.at_worst && asked > self.asked {
+            // The question was answered, the conversation does not come.
+            self.asked = asked;
+            if r.one_in(2) {
+                (self.disk_hangs, self.hangs_for_good) = (true, true);
+                self.stage.let_disk(0);
+            }
+        }
         match self.scene.disk {
             Disk::Slow => {
                 // One order at a time, or many that have gathered.
@@ -552,6 +602,9 @@ impl Play {
             m.stuck.store(r.of(&[0, 0, 1]), Relaxed);
             let room = self.scene.room;
             m.taken.store(r.of(&[0, room / 8, room / 4]), Relaxed);
+        }
+        if self.scene.pressure && self.scene.squeeze && engine.stats().room_restarts > 0 {
+            self.machine.taken.store(self.scene.room / 2, Relaxed);
         }
     }
 
@@ -692,6 +745,7 @@ impl Play {
         if !save.is_zero() {
             engine.save_until(self.stage.now() + save);
         }
+        self.stage.let_answers(u64::MAX);
         engine.ask_to_stop();
         self.stopped = Some((self.stage.time(), save));
     }
@@ -765,6 +819,7 @@ fn run(seed: u64, name: &str) -> Seen {
             p.stop_at = (part < scene.restarts).then(|| p.rounds + p.rng.below(3000));
         }
         stage.let_disk(u64::MAX);
+        stage.let_answers(u64::MAX);
         let engine: Arc<OnceLock<Weak<Engine>>> = Arc::default();
         let (theirs, played, rounds) = (engine.clone(), play.clone(), Arc::new(AtomicU64::new(0)));
         let count = rounds.clone();

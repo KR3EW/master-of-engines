@@ -333,7 +333,7 @@ fn file_bytes(checkpoint: &MistralCheckpoint, recipe: &Recipe) -> Result<u64, St
     Ok(plan.map_err(|e| e.to_string())?.file_bytes())
 }
 
-fn has_room(free: Option<u64>, bytes: u64) -> Result<(), String> {
+pub(crate) fn has_room(free: Option<u64>, bytes: u64) -> Result<(), String> {
     match free {
         Some(free) if free < bytes.saturating_add(crate::prepare::SPARE_BYTES) => Err(format!(
             "only {} MB are free on the disk, {} MB are needed",
@@ -481,6 +481,25 @@ pub fn choose(
             Ok(None)
         }
     }
+}
+
+/// [`choose`] for a measurement: the weights a server has once its files are there, made first if
+/// they are missing. An error instead of others in their place.
+pub fn choose_exactly(model: &Path, args: &mut BackendArgs) -> Result<(), String> {
+    let wanted = wanted(args)?.map(|w| w.recipe);
+    if !args.calibrate {
+        args.accuracy = effective(args);
+    }
+    choose(model, args, false)?;
+    let got = args.packed.as_ref().map(|p| &p.recipe);
+    if got.map(Recipe::hash) == wanted.as_ref().map(Recipe::hash) {
+        return Ok(());
+    }
+    let name = wanted.map_or_else(|| "the usual packing".to_owned(), |r| r.name);
+    Err(format!(
+        "the weights `{name}` are not there and could not be made (see above); nothing is measured \
+         with others. --accuracy plain needs no file"
+    ))
 }
 
 /// Whether a start with the weights of `recipe` is within the memory limit, with the fewest

@@ -3407,6 +3407,8 @@ impl<B: Backend> Worker<B> {
                         let _ = core.backend.close(conv);
                         f.conv = None;
                     }
+                } else {
+                    stage::at_disk(stage::AtDisk::Strays);
                 }
             }
             Answer::State(words, work) => {
@@ -3451,11 +3453,14 @@ impl<B: Backend> Worker<B> {
                             let _ = core.backend.close(conv);
                         }
                     }
+                } else {
+                    stage::at_disk(stage::AtDisk::Strays);
                 }
                 release_fetched(disk, waiting, looked_up, blocked);
             }
             Answer::Gone(_) => {}
             Answer::Failed => {
+                stage::at_disk(stage::AtDisk::Strays);
                 disk.counters.fetch_errors += 1;
                 if let Some(conv) = disk.fetching.as_ref().and_then(|f| f.conv) {
                     let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));

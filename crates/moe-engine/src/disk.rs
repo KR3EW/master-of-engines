@@ -457,6 +457,9 @@ impl<R> Disk<R> {
     pub(crate) fn answer(&mut self) -> Option<Answer> {
         if let Some(stage) = stage::current() {
             self.play(&stage);
+            if !stage.one_more_answer() {
+                return None;
+            }
         }
         let answer = self.answers.try_recv().ok()?;
         self.heard = Instant::now();
@@ -625,7 +628,12 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
     // What the engine believes to be there: conversation and state.
     let mut known: HashMap<u64, Point> = HashMap::new();
     let mut planned = 0;
+    let stage = stage::current();
     loop {
+        if let Some(stage) = &stage {
+            let owned = usize::from(writing.is_some()) + usize::from(found.is_some());
+            stage.holds(shelf.held().saturating_sub(owned));
+        }
         let order = match waiting.pop_front() {
             Some(order) => order,
             None => {

@@ -179,7 +179,7 @@ fn chains_of(args: &model::BackendArgs) -> &'static str {
 /// The driver, for [`disk_origin`]: it makes the machine code of the kernels, so another build can
 /// round differently. A conversation saved without this line (before 0.2.3) counts as one of
 /// another driver.
-fn driver_of(backend: &model::AnyBackend) -> String {
+pub(crate) fn driver_of(backend: &model::AnyBackend) -> String {
     match backend {
         model::AnyBackend::Reference(_) => driver_line(None),
         model::AnyBackend::Vulkan(vk) => driver_line(Some(&vk.gpu().caps().driver())),

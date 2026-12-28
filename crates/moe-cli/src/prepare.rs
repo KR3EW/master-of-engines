@@ -144,7 +144,7 @@ fn pass(
 }
 
 /// Writes the file so that it is complete or absent.
-fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
