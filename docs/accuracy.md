@@ -297,7 +297,8 @@ eight questions: the loss of that engine, and ours at the same positions.
 - `close` is ahead of Loom, Gufo and Crucible, outside the range. Against libosmos the difference is within it: neither
   is shown to be better.
 - When reading, `fast` (now 0.0069) is ahead of Crucible (0.0138), outside the range.
-- Eight questions are few. The texts of the others were written on the device, our values are computed.
+- Eight questions are few. The texts of the others were written on the device, our values are computed. `near` was not computed on
+  these texts.
 
 ## Computed: the texts and the reference of strix.jreb.nl
 
@@ -312,17 +313,23 @@ one bucket for all others. The values from there were measured on a device, Dece
 | | KL divergence (95 %) | Same best token | Measured or computed |
 |---|---:|---:|---|
 | Gufo 0.44.0 | 0.0015 (0.0013 to 0.0016) | 98.1 % | measured on a device |
-| Loom 0.3.0 | 0.0015 (0.0013 to 0.0017) | 98.0 % | measured on a device |
+| Loom 0.3.0, UD-Q4_K_XL and Q8_0 (the same values) | 0.0015 (0.0013 to 0.0017) | 98.0 % | measured on a device |
+| Loom 0.3.0, Ciru CROWN | 0.0017 (0.0015 to 0.0019) | 97.8 % | measured on a device |
+| faf 2.1.1, near-native | 0.0018 (0.0016 to 0.0021) | 97.9 % | measured on a device |
 | libosmos 0.35.5 | 0.0037 (0.0033 to 0.0043) | 96.7 % | measured on a device |
 | **MoE, `--accuracy close`** | 0.0049 (0.0042 to 0.0057) | 96.4 % | **computed** on a CPU |
 | **MoE, `--accuracy near`** | 0.0063 (0.0059 to 0.0068) | 95.7 % | **computed** on a CPU |
 | **MoE, `--accuracy fast`** | 0.0086 (0.0078 to 0.0095) | 95.1 % | **computed** on a CPU |
+| Loom 0.3.0, Ciru MASTERCLASS | 0.0097 (0.0089 to 0.0105) | 94.6 % | measured on a device |
 | **MoE, `--accuracy plain`** | 0.0144 (0.0130 to 0.0160) | 94.3 % | **computed** on a CPU |
 | Crucible 0.51.2 | 0.0146 (0.0132 to 0.0161) | 93.9 % | measured on a device |
 | *our tier `exact`: the original on the FP8 grid* | *0.0035 (0.0031 to 0.0040)* | *96.8 %* | *computed on a CPU* |
 | *the original in BF16, computed by us* | *0.0012 (0.0010 to 0.0013)* | *98.2 %* | *computed on a CPU* |
 
-- **MoE is less accurate here than Gufo and Loom,** with every `--accuracy`. `close` comes near libosmos: the two ranges just touch.
+- **MoE is less accurate here than Gufo, faf and Loom with three of its four sets of weights,** with every `--accuracy`. libosmos has
+  a lower value than all of ours too; only its range and that of `close` just touch.
+- **The table has every result for this model published there** as of December 28. They hold for the versions and weights named; the
+  engines have newer ones. The 95 % ranges are ours, from the values per window.
 - **Two readings of the same files.** The vendor ships most dense matrices in BF16 with scales for FP8. This reference uses the BF16
   values as they are; our tier `exact`, and everything packed from it, first rounds them to the FP8 grid as the vendor's software
   does. That alone is 0.0035 here, so no `--accuracy` of MoE can come below about that.

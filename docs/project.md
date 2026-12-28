@@ -12,8 +12,9 @@ can check yourself.**
   compromise.
 - **Accuracy stands next to speed.** We measure how far the fast mode is from our own exact mode, which computes with the
   published weights, and publish what we find, the worse values too: mean `KL(exact ‖ fast)` of 0.013 to 0.020 nats for reading
-  English, 0.016 for reading German, 0.028 for generating English. Answers in the chat format, the most common use, are not
-  measured yet. These are our own measurements with small samples, not confirmed by others.
+  English, 0.016 for reading German, 0.028 for generating English. That was measured with the weights of 0.1.0 to 0.2.0, now
+  `--accuracy plain`; those of the default since 0.2.6, `fast`, are closer, but only by
+  [computation](accuracy.md#computed-fast-near-and-close). Answers in the chat format, the most common use, are not measured yet. These are our own measurements with small samples, not confirmed by others.
   [All values, method and limits](accuracy.md#measured-the-fast-mode).
 - **The exact mode is checked against the vendor.** Run on the CPU, it matches the model code the vendor published, computed in
   FP32: all 40 blocks with the original weights, on three short texts with 128 positions, mean KL below 1e-9. Longer texts,
@@ -62,7 +63,7 @@ the leaderboard is where it has to be shown, under the same rules for everyone.
 - **The first start is long.** With the model files not in memory the server of 0.1.2 was ready after 3.1 and 5.0 minutes in the two
   starts we measured.
 - **Text only.** With the device profile it reads no images.
-- **No newer version is measured.** Nothing new in 0.2.2 to 0.2.5 has run on a device. The programs attached to 0.2.0 and later
+- **No newer version is measured.** Nothing new in 0.2.2 or later has run on a device. The programs attached to 0.2.0 and later
   have not run on the device either.
 - **Linux 7.3 to 7.3.10 and the release candidates of 7.4 can hang the GPU of this chip**
   ([ROCm/amdgpu#251](https://github.com/ROCm/amdgpu/issues/251)). We know of no such report with MoE, but cannot rule it out.

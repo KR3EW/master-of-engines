@@ -292,7 +292,7 @@ therefore starts only on versions it was checked with, to the letter; there is n
 | Driver | State |
 |---|---|
 | RADV of Mesa 26.3.2 | accepted: measured on the device |
-| RADV of Mesa 26.3.3 | **not accepted yet.** It gives all 1494 kernels of 0.2.2 and 0.2.3 the same machine code as 26.3.2, but its run on the device is missing. The kernels that 0.2.4 and 0.2.5 changed or added are not compared yet |
+| RADV of Mesa 26.3.3 | **not accepted yet.** It gives all 1494 kernels of 0.2.2 and 0.2.3 the same machine code as 26.3.2, but its run on the device is missing. The kernels that 0.2.4 and later versions changed or added are not compared yet |
 | every other | refused |
 
 The list is in [`drivers.rs`](../crates/moe-vk/src/drivers.rs). A version with the same machine code
@@ -671,7 +671,7 @@ nothing about these kernels on a Vulkan driver:**
 
 | Kernels | Used by | What the CI checks instead | On the device |
 |---|---|---|---|
-| Matrix kernels that read prompts | every prompt with the profile | `tests/live_rows.rs`: with plain loops in place of the instruction. Translation and list of modules | No test of their own. Those of 0.2.0 run there in every start; the forms behind switches that came later never did |
+| Matrix kernels that read prompts | every prompt with the profile | `tests/live_rows.rs`: with plain loops in place of the instruction. Translation and list of modules | No test of their own. Those of 0.2.0 run there in every start; the forms behind switches that came later and those of `--accuracy near` never did |
 | Matrix path of the picture encoder | `--vision` | the path without the instruction, and both on the processor | `the_matrix_instruction_multiplies_known_numbers` and `the_matrix_kernels_match_the_reference_and_repeat` in `tests/vision.rs`; not run yet |
 | Products of FP8 by whole waves | `--accuracy close` with two and more rows | the same products on the processor | `waves_of_fp8_match_the_twin` in `tests/close_kernels.rs`; not run yet |
 

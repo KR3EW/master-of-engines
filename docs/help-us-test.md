@@ -24,8 +24,9 @@ AMD Ryzen AI Max+ with Radeon 8060S and 128 GB, Linux, and RADV of Mesa 26.3.2. 
 
 Every step alone is already useful. Stop wherever you like.
 
-1. **[Install](install.md) and start it** with `scripts/serve.sh`, which turns all switches on. Does it start, and does it answer? If
-   not, the message it ends with is what we need, and whether `scripts/serve.sh --switches-off` does.
+1. **[Install](install.md) and start it** with `scripts/serve.sh`, which turns nearly all switches on. From 0.2.6 on, run
+   `scripts/serve.sh --prepare` once before; without it the first start uses other weights (`--accuracy plain`). Does it start, and
+   does it answer? If not, the message it ends with is what we need, and whether `scripts/serve.sh --switches-off` does.
 2. **Ask it something** and look at `timings` in the answer.
 3. **Measure the plain version,** with the server running and nobody else using it:
 

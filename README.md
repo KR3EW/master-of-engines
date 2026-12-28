@@ -33,7 +33,7 @@ scripts/get-model.sh ~/models/mistral5-nano      # 63 GB; asks first
 scripts/serve.sh ~/models/mistral5-nano          # loading takes minutes
 ```
 
-`serve.sh` turns on **all switches for speed**. They have never run on a real GPU, and some change single words of an answer.
+`serve.sh` turns on **nearly all switches for speed**. They have never run on a real GPU, and some change single words of an answer.
 If the server does not start, is slow or writes nonsense: `scripts/serve.sh --switches-off ~/models/mistral5-nano`.
 
 Then ask something:
@@ -67,7 +67,8 @@ four or more users. ‡ is not ranked, "–" is not measured.
 MoE 0.2.0 did not run in that comparison. Against the settings of 0.1.2, on other texts, [we measured](docs/measurements-0.2.0.md)
 7 to 8 % more when writing prose, 10 to 14 % when editing and 13 to 21 % when reading. The other engines have new versions
 too, which we have not measured. All rows, settings and how to repeat it:
-[the full comparison](docs/comparison.md). For 0.2.5 there is only a forecast, [calculated and not measured](docs/expected-speed.md).
+[the full comparison](docs/comparison.md). For the newest version there is only a forecast,
+[calculated and not measured](docs/expected-speed.md).
 
 ## What it can do
 
@@ -78,7 +79,8 @@ too, which we have not measured. All rows, settings and how to repeat it:
 - **Very long conversations**, up to a million tokens, that move to disk when memory runs short. New and off by default.
 - **No converted download.** The published files are packed on your machine while they load.
 - **Named approximations.** The fast mode stores most matrices in 4 to 8 bits; [how far that is from the
-  original](docs/accuracy.md) is published, the worse values too. No expert the model selects is skipped.
+  original](docs/accuracy.md) is published, the worse values too, and where other engines are closer. No expert the model
+  selects is skipped.
 - **Drafts that cannot do harm.** MoE guesses ahead to be faster, and the model checks every token before you see it.
 - **Careful with the machine.** Memory is checked before the weights are uploaded, and work on the GPU that takes
   longer than 0.3 seconds stops the engine.
