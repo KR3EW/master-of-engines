@@ -1,5 +1,5 @@
 //! The tier `fast` from a precision recipe of `moe-pack`: the Vulkan backend
-//! loaded with recipe `fast-v0` or `dense8-v0` against the reference
+//! loaded with recipe `fast-v0`, `near-v0` or `dense8-v0` against the reference
 //! backend loaded with the same recipe. Both compute with the same weights
 //! (the device decodes the 8-bit block scales of the packer exactly), so
 //! logits stay within the tolerance of the model specification, every
@@ -187,6 +187,17 @@ fn fast_v0_matches_the_reference_with_the_same_recipe() {
             c,
             "fast-v0",
             "fast_v0_matches_the_reference_with_the_same_recipe",
+        );
+    }
+}
+
+#[test]
+fn near_v0_matches_the_reference_with_the_same_recipe() {
+    for c in [Checkpoint::Tiny, Checkpoint::TinyX32] {
+        run(
+            c,
+            "near-v0",
+            "near_v0_matches_the_reference_with_the_same_recipe",
         );
     }
 }

@@ -1,7 +1,7 @@
 # Accuracy: what is measured and how to read it
 
 Speed without accuracy is not a result. The device profile uses the tier `fast`, since 0.2.6 with the weights of
-[`--accuracy fast`](#computed-fast-and-close); its deviation
+[`--accuracy fast`](#computed-fast-near-and-close); its deviation
 from the tier `exact` belongs next to the speed. What is measured so far, and what is not, is
 listed [below](#measured-the-fast-mode). Without a profile the tier is `exact`.
 The crate `moe-eval` produces that number. This page says what it measures, how, and what the
@@ -239,10 +239,10 @@ proves that they cannot win. Shortcuts without a proof exist only in the draft h
 kernels measured here. Generating German text was not measured, and prompts beyond 2,048 tokens were only sampled with
 two pairs of texts.
 
-## Computed: `fast` and `close`
+## Computed: `fast`, `near` and `close`
 
 ***Computed on the CPU with the packed weights, not yet confirmed on the device. `fast` is the default of the device profile since
-0.2.6, on the strength of these computed values.** The kernels of the device round differently from this computation, and the speed of `close` is not measured.*
+0.2.6, on the strength of these computed values.** The kernels of the device round differently from this computation, and the speed of `near` and `close` is not measured.*
 
 What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`, in nats. `plain` is the packing of
 0.2.0 and of the series above.
@@ -253,6 +253,7 @@ What [`--accuracy`](device-profile.md#accuracy) gives, against the tier `exact`,
 | `plain` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0129 (0.0107 to 0.0152) | 0.0113 | 96.2 % | 3.63 GB |
 | **`fast`, default since 0.2.6** | `packed` | 0.0069 (0.0055 to 0.0083) | 0.0067 (0.0057 to 0.0078) | 0.0050 | 97.3 % | 3.68 GB |
 | `fast` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0061 (0.0051 to 0.0071) | 0.0042 | 97.6 % | 3.68 GB |
+| `near` | `packed` | not computed | 0.0041 (0.0035 to 0.0048) | 0.0033 | 97.7 % | 3.95 GB |
 | `close` | `packed` | 0.0024 (0.0018 to 0.0031) | 0.0023 (0.0019 to 0.0028) | 0.0022 | 98.3 % | 4.43 GB |
 | `close` | `original` | 0.0008 (0.0007 to 0.0010) | 0.0021 (0.0016 to 0.0025) | 0.0018 | 98.4 % | 4.43 GB |
 
@@ -263,6 +264,8 @@ writes itself: there the choice of `--accuracy` matters most, and `--prompt-weig
 sizes of the matrices, for one row without a draft. Nothing in this table is measured on the device, and it says nothing about
 speed.
 
+- **`near`** was computed on the texts for writing only, and not with `original`. Paired with `fast` it is closer by 0.0026
+  (0.0021 to 0.0031), paired with `close` it is farther by 0.0018 (0.0016 to 0.0021).
 - **Reading:** 574 positions in 24 texts, German and English prose, code and chats. The value is a lower bound from the
   20 most likely tokens, computed as for the other engines in the comparison. Over all 7,496 positions of these texts
   and the whole vocabulary it is higher: 0.0161, 0.0075 and 0.0029, and 0.0010 with the original weights.
@@ -301,7 +304,7 @@ eight questions: the loss of that engine, and ours at the same positions.
 ***Computed on the CPU, not yet confirmed on the device. Off by default (`--prompt-weights original`).***
 
 The prompt path multiplies with FP16 copies of the dense weights. They can be made from the published weights instead of
-the packed ones: the same bytes on the device, the same kernels. The numbers are in the [table above](#computed-fast-and-close).
+the packed ones: the same bytes on the device, the same kernels. The numbers are in the [table above](#computed-fast-near-and-close).
 
 - **What the model writes gains less than what it reads.** Without `--copy-blocks` no written token comes straight from the
   prompt path: the last token of a prompt and every written token go through the packed weights. The conversation

@@ -7,8 +7,12 @@
 //! sums is the one of the standard plan, so the bits stay.
 use super::{DenseVariant, Epilogue, ProdKey, Result, RowPlan, TrunkKey, WeightFormat};
 
-/// Form key of the output product; the name of a `-bfe` tile variant switches it on.
-pub const FORM: &str = "i6-e4m4/c1536/l32/m3072/narrow-write";
+/// Form keys of the output product by its bits; the name of a `-bfe` tile variant switches it on.
+/// The usual weights and `--accuracy fast` have 6 bits, `near` has 8.
+pub const FORMS: [(u8, &str); 2] = [
+    (6, "i6-e4m4/c1536/l32/m3072/narrow-write"),
+    (8, "i8-e4m4/c1536/l32/m3072/narrow-write"),
+];
 
 /// Return the key used for the grid and the pipeline source, if enabled.
 pub fn select(
@@ -23,7 +27,6 @@ pub fn select(
     };
     if m != 3072
         || p.cols != 1536
-        || p.format != WeightFormat::int_e4m4(6)
         || p.plan != plan
         || !p.strict
         || !matches!(
@@ -37,7 +40,13 @@ pub fn select(
     {
         return Ok(None);
     }
-    let Some((_, variant)) = forms.iter().find(|(form, _)| form == FORM) else {
+    let Some((_, name)) = FORMS
+        .iter()
+        .find(|(bits, _)| p.format == WeightFormat::int_e4m4(*bits))
+    else {
+        return Ok(None);
+    };
+    let Some((_, variant)) = forms.iter().find(|(form, _)| form == name) else {
         return Ok(None);
     };
     if !matches!(
@@ -103,8 +112,18 @@ mod tests {
             },
         };
         let forms = |n: &str| -> Result<Vec<(String, DenseVariant)>> {
-            Ok(vec![(FORM.to_string(), dense_variant(n)?)])
+            Ok(vec![(FORMS[0].1.to_string(), dense_variant(n)?)])
         };
+        // Each number of bits asks for its own form.
+        let eight = ProdKey {
+            format: WeightFormat::int_e4m4(8),
+            ..p
+        };
+        assert!(select(eight, 3072, &forms("tile4-bfe")?)?.is_none());
+        let form = vec![(FORMS[1].1.to_string(), dense_variant("wave2")?)];
+        let (_, id, s) = select(eight, 3072, &form)?.unwrap();
+        assert!(id.ends_with("/narrow32") && s.contains("#define BITS 8\n"));
+        assert!(select(p, 3072, &form)?.is_none());
         for rows in [1, 2, 3, 4, 8] {
             for (name, g) in [("tile2-bfe", 2), ("tile4-bfe", 4), ("rowvec-g4-bfe", 4)] {
                 let (key, id, s) = select(ProdKey { rows, ..p }, 3072, &forms(name)?)?.unwrap();

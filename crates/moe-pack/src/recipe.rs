@@ -243,6 +243,10 @@ const CLOSE_V0: &str = include_str!("../recipes/close-v0.json");
 /// `moe serve --accuracy fast` packs.
 const FAST_V1: &str = include_str!("../recipes/fast-v1.json");
 
+/// `fast-v1` with one bit more for the inputs of every recurrent layer and 8 bits for their
+/// outputs: what `moe serve --accuracy near` packs.
+const NEAR_V0: &str = include_str!("../recipes/near-v0.json");
+
 /// `true` if `name` matches `pattern`, in which `*` stands for any (possibly empty) run of
 /// characters. Every other character stands for itself.
 pub fn name_matches(pattern: &str, name: &str) -> bool {
@@ -270,7 +274,14 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 
 impl Recipe {
     /// Names of the recipes that ship with the crate.
-    pub const BUILTIN: [&'static str; 5] = ["exact", "dense8-v0", "close-v0", "fast-v1", "fast-v0"];
+    pub const BUILTIN: [&'static str; 6] = [
+        "exact",
+        "dense8-v0",
+        "close-v0",
+        "near-v0",
+        "fast-v1",
+        "fast-v0",
+    ];
 
     /// A built-in recipe by name.
     pub fn builtin(name: &str) -> Option<Recipe> {
@@ -278,6 +289,7 @@ impl Recipe {
             "exact" => Some(Recipe::exact()),
             "dense8-v0" => Some(Recipe::dense8_v0()),
             "close-v0" => Recipe::from_json(CLOSE_V0).ok(),
+            "near-v0" => Recipe::from_json(NEAR_V0).ok(),
             "fast-v1" => Recipe::from_json(FAST_V1).ok(),
             "fast-v0" => Some(Recipe::fast_v0()),
             _ => None,
@@ -522,6 +534,7 @@ mod tests {
             ("exact", include_str!("../recipes/exact.json")),
             ("dense8-v0", include_str!("../recipes/dense8-v0.json")),
             ("close-v0", CLOSE_V0),
+            ("near-v0", NEAR_V0),
             ("fast-v1", FAST_V1),
             ("fast-v0", include_str!("../recipes/fast-v0.json")),
         ];
@@ -561,6 +574,38 @@ mod tests {
                     of(&old, name, class)
                 };
                 assert_eq!(of(&new, name, class), want, "{name} {class:?}");
+            }
+        }
+    }
+
+    /// `near-v0` is `fast-v1` with more bits in two classes, and the draft head of all the others.
+    #[test]
+    fn near_v0_has_more_bits_in_two_classes() {
+        let (old, new) = (
+            Recipe::builtin("fast-v1").unwrap(),
+            Recipe::builtin("near-v0").unwrap(),
+        );
+        for class in TensorClass::ALL {
+            for name in [
+                "layers.36.attention.wq.weight",
+                "layers.7.routed_expert_down_proj.weight",
+                "mtp_layers.0.routed_expert_up_proj.weight",
+            ] {
+                let of = |r: &Recipe| {
+                    r.format_for(&TensorTraits {
+                        name,
+                        class,
+                        has_fp8_scales: false,
+                    })
+                };
+                let want = match class {
+                    // The draft head has rules of its own, which come first.
+                    _ if name.starts_with("mtp_") => of(&old),
+                    TensorClass::GdpInput => PackFormat::Int5,
+                    TensorClass::GdpOutput => PackFormat::Int8,
+                    _ => of(&old),
+                };
+                assert_eq!(of(&new), want, "{name} {class:?}");
             }
         }
     }

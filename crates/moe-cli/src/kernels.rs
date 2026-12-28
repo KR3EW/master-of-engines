@@ -164,6 +164,8 @@ pub fn run(args: &Args) -> Result<String, String> {
                             let screened = name.starts_with(profile::SCREENED);
                             let accuracy = if name.starts_with(profile::CLOSE) {
                                 Some(Accuracy::Close)
+                            } else if name.starts_with(profile::NEAR) {
+                                Some(Accuracy::Near)
                             } else {
                                 name.starts_with(profile::FAST).then_some(Accuracy::Fast)
                             };

@@ -110,6 +110,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("accuracy=plain", Line(&["--accuracy", "plain"])),
     // The default; asked for by name it stays also where it does not fit ([`DEFAULTS`]).
     ("accuracy=fast", Line(&["--accuracy", "fast"])),
+    ("accuracy=near", Line(&["--accuracy", "near"])),
     ("accuracy=close", Line(&["--accuracy", "close"])),
     (
         "prompt_weights=original",
@@ -246,7 +247,9 @@ fn combinations() -> Vec<Vec<&'static str>> {
         ] {
             out.push([&names[..], lines].concat());
         }
-        out.push([&set[..], &["accuracy=plain"]].concat());
+        for weights in ["accuracy=plain", "accuracy=near"] {
+            out.push([&set[..], &[weights]].concat());
+        }
     }
     out
 }
@@ -469,7 +472,7 @@ mod tests {
         assert_eq!(
             changes,
             [
-                false, true, true, true, false, true, true, false, true, true
+                false, true, true, true, false, true, true, true, false, true, true, true
             ]
         );
         // The weights of `--accuracy fast` meet every way to shape the products of a pass:

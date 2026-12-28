@@ -139,16 +139,17 @@ To be fast, MoE stores most matrices with fewer bits than the original. You choo
 | Option | Closeness to the original | Price |
 |---|---|---|
 | none, or `--accuracy fast` | mean KL divergence 0.007 while writing | about 1 % slower than `plain`, a file of 2.8 GB |
+| `--accuracy near` | 0.004 | about 5 to 6 % slower than `plain`, 0.4 GB more memory, a file of 3.1 GB |
 | `--accuracy close` | 0.002 | about 12 % slower than `plain`, 1 GB more memory, a file of 3.7 GB |
 | `--accuracy plain` | 0.015, the answers of 0.2.0 to 0.2.5 | no file |
 | `--prompt-weights original` | also reads prompts closer to the original | none at run time; not with `--grow-context` |
 
 Smaller is closer, 0 is the same. Closeness was computed on a processor and the price from the sizes; neither is measured on a
-device yet. The file is made once: by `moe prepare --model "$MODEL"` before a start (with `--accuracy close` for that one), or by the
+device yet. The file is made once: by `moe prepare --model "$MODEL"` before a start (with `--accuracy near` or `close` for those), or by the
 server while nobody asks for anything. Until it is there, a start uses `plain` and says so; it is used **from the next start on**, and
 a running server never changes its weights. With `--disk-keep restarts`, conversations saved with other weights are read again
 from their text, once.
-More: [accuracy](accuracy.md#computed-fast-and-close).
+More: [accuracy](accuracy.md#computed-fast-near-and-close).
 
 ## Make it faster: `moe tune`
 

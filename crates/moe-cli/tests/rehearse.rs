@@ -130,10 +130,21 @@ fn fault(users: &str, with: &str, refused: &str, tekken: &str) -> Option<String>
         return Some(end());
     }
     let said: Value = serde_json::from_slice(&done.stdout).unwrap();
+    // `near` beside the copy blocks needs both of the switches that take less memory, and nothing
+    // that takes more.
+    let near = ["accuracy=near", "copy_blocks"]
+        .iter()
+        .all(|s| with.contains(s))
+        && !with.contains("head_screen=off")
+        && !(with.contains("half_gdp")
+            && with.contains("half_streams")
+            && !with.contains("draft_group=together"));
     // The contexts whose memory plan fits. Growing memory has one of its own.
     let mut contexts = vec![8192, 16384, 20480, 24576, 32768, 49152, 65536];
     if with.contains("grow=") {
         contexts.clear();
+    } else if users == "8" && near {
+        contexts.pop();
     } else if users == "8"
         && ["accuracy=close", "copy_blocks"]
             .iter()

@@ -142,13 +142,14 @@ pub struct BackendArgs {
     pub check_weights: bool,
     /// How close the answers are to the original model. `fast` (the default with
     /// `--device-profile`): rounded for the inputs they get, with more bits for the two matrices
-    /// around the experts, 50 MB more per pass than `plain`. `close`: closer still, for about an
-    /// eighth more bytes per token. `plain`: rounded without looking at inputs, the answers of
-    /// 0.2.0 to 0.2.5; needs no file.
-    /// `fast` and `close` need a file of 3 to 4 GB, made once on this machine: by `moe prepare`, or
-    /// by `moe serve`, which starts at once with `plain`, makes it while it is idle and uses it from
-    /// the next start on; other commands make it first if the option is named. It stays in the
-    /// directory of `--pack-cache`, or in `$XDG_CACHE_HOME/moe` or `~/.cache/moe`.
+    /// around the experts, 50 MB more per pass than `plain`. `near`: closer, with more bits in the
+    /// recurrent layers, for about a tenth more bytes per token. `close`: closer still, for about
+    /// an eighth more. `plain`: rounded without looking at inputs, the answers of 0.2.0 to 0.2.5;
+    /// needs no file. The others need a file of 3 to 4 GB, made once on this machine: by
+    /// `moe prepare`, or by `moe serve`, which starts at once with `plain`, makes it while it is
+    /// idle and uses it from the next start on; other commands make it first if the option is
+    /// named. It stays in the directory of `--pack-cache`, or in `$XDG_CACHE_HOME/moe` or
+    /// `~/.cache/moe`.
     #[arg(long, value_enum)]
     pub accuracy: Option<crate::calibrate::Accuracy>,
     /// The rounding of `--accuracy` for the recipe of `--tier`, whatever it is.

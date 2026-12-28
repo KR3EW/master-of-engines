@@ -15,7 +15,8 @@
 
 ### What changes by itself
 
-- **The kernels for the new weights** are those `--accuracy fast` had in 0.2.5. The list of modules is the same.
+- **The kernels for the new weights** are those `--accuracy fast` had in 0.2.5. The kernel cache has 100 modules more, all for
+  `--accuracy near`; the other 1,560 are those of 0.2.5, byte for byte. Take the cache of this version.
 - **0.12 GB more memory,** so with some numbers of users and contexts
   [one finished conversation less](docs/several-users.md#context-and-memory) stays in memory. Where that does not fit, the start goes on
   with `plain` and says so, unless `fast` was asked for by name. That is the case for eight users with 65536 tokens each together with
@@ -29,6 +30,11 @@
 
 ### New
 
+- **`--accuracy near`,** between `fast` and `close`: 5 bits for the inputs of the recurrent layers and 8 bits for their outputs, the
+  rest as with `fast`. Computed on a processor over 7,680 written positions, the mean KL divergence from the exact weights is
+  0.0041, after 0.0151 with `plain`, 0.0067 with `fast` and 0.0023 with `close`. Calculated, one user writes 5 to 6 % slower than with
+  `plain`. **It has not run on a device.** It goes with all switches of the profile, which `close` does not, and needs a file of
+  3.1 GB, made like that of `fast`: `moe prepare --accuracy near`.
 - `moe prepare`: makes the files a server otherwise makes in idle time. Needs no device, uses all cores, ends with an error if
   something could not be made.
 

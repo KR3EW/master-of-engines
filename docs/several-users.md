@@ -52,14 +52,18 @@ empty machine, the second how much memory the plan has with `--hold 1`, the smal
 
 Both come from the plan, not from runs with every combination, and hold for the default `--accuracy fast`.
 `--accuracy plain`, which is also what a start has before the weights of `fast` are packed, takes 0.12 GB
-less and holds one finished conversation more in seven of the twenty cases. With `--accuracy close` the plan takes
+less and holds one finished conversation more in seven of the twenty cases. With `--accuracy near` it takes 0.27 GB more than
+with `fast` and holds as many conversations in all twenty cases. With `--accuracy close` the plan takes
 0.9 GB more: up to one finished conversation less, and no room for eight users with 65536 tokens
 each, where the start goes on with `--accuracy fast`. With `--copy-blocks` there is no room for
 eight users with 65536 tokens each either; that start is refused unless `--head-screen off`,
 `prefill.half_gdp` or `prefill.half_streams` frees the memory. `prefill.half_streams` alone does
 not free enough for that start with `fast`, so it goes on with `plain`, and is refused if `--accuracy fast` is
 asked for by name. It is refused as well with `write.fast.draft_group` = `together`, which takes 0.08 GB; `prefill.half_gdp` or `--head-screen off`
-does. Every other pair of switches fits with `fast` wherever it fits with `plain`. Without `--hold` the plan takes
+does. Every other pair of switches fits with `fast` wherever it fits with `plain`.
+Eight users with 65536 tokens each and `--copy-blocks` fit with `near` in two cases: with `--head-screen off`, or with
+`prefill.half_gdp` and `prefill.half_streams` together and without `draft_group` = `together`. With `--head-screen off`
+and `draft_group` = `together` one of the two `prefill` switches is needed. Else the start goes on with `fast` where that fits. Without `--hold` the plan takes
 81 to 85 GB. 0.6 GB of it are for the [screen of the output matrix](device-profile.md#screening-the-output-matrix);
 `--head-screen off` frees them.
 

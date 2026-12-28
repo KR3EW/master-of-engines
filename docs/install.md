@@ -116,7 +116,7 @@ scripts/serve.sh --prepare ~/models/mistral5-nano        # by hand: ./moe prepar
 ```
 
 This makes two files in `~/.cache/moe`: weights that are rounded for the inputs they get, so that
-[answers are closer to the original](accuracy.md#computed-fast-and-close) (2.8 GB), and a file with which MoE writes faster
+[answers are closer to the original](accuracy.md#computed-fast-near-and-close) (2.8 GB), and a file with which MoE writes faster
 (0.5 GB). It runs on the processor and needs no GPU, but 8 GB of free memory; do it while no server runs. How long it takes on
 this machine is not measured (an Apple M5 needed 48 minutes beside other work): expect ten minutes to an hour. It says how far it is, and at the end whether it worked.
 
@@ -181,7 +181,7 @@ Conversations you kept with `--disk-keep restarts` are read again from their tex
 `scripts/install.sh --uninstall` removes what the script installed and nothing else. What is left, you delete yourself:
 
 - `~/moe`, if you installed by hand;
-- `~/.cache/moe` (or `$XDG_CACHE_HOME/moe`): files MoE made, 3.5 GB, or about 7 GB if you use `--accuracy close` too;
+- `~/.cache/moe` (or `$XDG_CACHE_HOME/moe`): files MoE made, 3.5 GB, and 3 to 4 GB more for each other `--accuracy` you use;
 - the directory you gave to `--disk-dir` or `--pack-cache`, if you did;
 - the model.
 

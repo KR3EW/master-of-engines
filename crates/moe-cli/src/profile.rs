@@ -102,6 +102,8 @@ pub const CLOSE: &str = "close";
 /// Names of the settings with the weights of `--accuracy fast` begin with this, and go on with the
 /// name of the setting they repeat.
 pub const FAST: &str = "accurate-";
+/// The same for `--accuracy near`.
+pub const NEAR: &str = "near-";
 
 /// Everything the profile accepts, as name, profile text, context and chunk capacity: what the
 /// list of modules must cover (`moe kernels`). The preset with every context and chunk, and every
@@ -664,25 +666,23 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             }
         }
     }
-    // `--accuracy fast`: two small matrices have another format, whose kernels depend on the
+    // `--accuracy fast` and `near`: some matrices have another format, whose kernels depend on the
     // switches but not on the context, the chunk or the format of the memory. So every profile
     // above once.
     let mut seen = std::collections::BTreeSet::new();
     let own = [CLOSE, SCREENED, SEEING];
-    let twins: Vec<_> = out
+    let base: Vec<_> = out
         .iter()
         .filter(|(name, ..)| !own.iter().any(|p| name.starts_with(p)))
         .filter(|(_, text, ..)| seen.insert(text.clone()))
-        .map(|(name, text, ..)| {
-            (
-                format!("{FAST}{name}"),
-                text.clone(),
-                CONTEXTS[3],
-                CHUNKS[0],
-            )
-        })
+        .map(|(name, text, ..)| (name.clone(), text.clone()))
         .collect();
-    out.extend(twins);
+    for prefix in [FAST, NEAR] {
+        out.extend(base.iter().map(|(name, text)| {
+            let name = format!("{prefix}{name}");
+            (name, text.clone(), CONTEXTS[3], CHUNKS[0])
+        }));
+    }
     Ok(out)
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -1067,6 +1067,13 @@ const LATENT_FORMS: [(&str, [&str; 4]); 2] = [
     ("i8-e4m4/c768/m3072", ["mirror", "wave2", "wave4", "wave2"]),
 ];
 
+/// The output of the recurrent mixer in 8 bits, as `--accuracy near` has it, by the kernels it has
+/// in 6 bits.
+const OUTPUT_FORM: (&str, [&str; 4]) = (
+    "i8-e4m4/c1536/l32/m3072/narrow-write",
+    ["tile4-bfe", "wave2", "wave2", "wave2"],
+);
+
 impl BackendArgs {
     pub fn resolve_profile(&mut self) -> Result<(), String> {
         let named = self.head_screen.take();
@@ -1108,8 +1115,13 @@ impl BackendArgs {
                     serde_json::json!({"1": one, "2": "wave2", "4": "wave2", "8": "wave2"});
             }
         }
-        use crate::calibrate::Accuracy::{Close, Fast};
-        if matches!(accuracy, Some(Fast | Close)) {
+        use crate::calibrate::Accuracy::{Close, Fast, Near};
+        if accuracy == Some(Near) {
+            let (form, [one, two, four, eight]) = OUTPUT_FORM;
+            profile.write["dense_by_form"][form] =
+                serde_json::json!({"1": one, "2": two, "4": four, "8": eight});
+        }
+        if matches!(accuracy, Some(Fast | Near | Close)) {
             for (form, [one, two, four, eight]) in LATENT_FORMS {
                 profile.write["dense_by_form"][form] =
                     serde_json::json!({"1": one, "2": two, "4": four, "8": eight});

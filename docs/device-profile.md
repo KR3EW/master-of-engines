@@ -538,17 +538,18 @@ without it;** `--accuracy plain` gives the weights and answers of 0.2.0 to 0.2.5
 | `--accuracy` | Weights | Bytes read per pass | Speed |
 |---|---|---|---|
 | `fast` (default) | `fast-v1`: as `fast-v0`, but 8 bits for the projections around the routed experts; rounded for the inputs they get | 50 MB more | not measured; by the bytes alone under 1 % slower for one user |
+| `near` | `near-v0`: as `fast-v1`, but 5 bits for the inputs of the recurrent layers and 8 bits for their outputs; rounded for its inputs | 315 MB more | not measured; calculated 5 to 6 % slower for one user, 3 to 4 % for eight |
 | `close` | `close-v0`: what the vendor ships in FP8 stays on that grid, most of the rest gets 5 to 8 bits, rounded for its inputs | 800 MB more | not measured; by the bytes alone 12 % slower for one user |
 | `plain` | `fast-v0`, rounded without looking at inputs | as in 0.2.0 | as in 0.2.0, with its answers |
 
-What they give is in [accuracy.md](accuracy.md#computed-fast-and-close).
+What they give is in [accuracy.md](accuracy.md#computed-fast-near-and-close).
 
 - **`moe prepare --model DIR`** makes the file, and that of `--head-screen`, before a start: without a
   device, with all cores, and with an error if something is missing in the end. What is there and right
   is not made again. `--accuracy`, `--pack-cache` and `--head-screen` mean what they mean for the server.
-- **The first start waits for nothing.** `fast` and `close` need a file that is made on this machine
+- **The first start waits for nothing.** `fast`, `near` and `close` need a file that is made on this machine
   from the checkpoint. Without it `moe serve` starts with the weights it has: the usual packing, or
-  for `close` the file of `fast` if there is one. While nobody asks for anything, built-in texts go
+  for `near` and `close` the file of `fast` if there is one. While nobody asks for anything, built-in texts go
   through the exact model on four processor cores with low priority, and every matrix is rounded
   for the inputs it gets. A request interrupts this within some ten milliseconds. **The next start
   uses the file.** The weights never change while a server runs.
@@ -567,17 +568,20 @@ What they give is in [accuracy.md](accuracy.md#computed-fast-and-close).
 - **All switches of the write path work with `fast`.** `eight_rows`, `mul_add` and `moe_up` have kernels for its two
   8-bit matrices, for every number of rows. Their bits were compared on the processor, not on the device. `wave_load`
   leaves these two as they are: it exists for 5 and 6 bits.
-- **Space.** 2.8 GB for `fast` and 3.7 GB for `close`, in the directory of `--pack-cache`, or in
+- **Space.** 2.8 GB for `fast`, 3.1 GB for `near` and 3.7 GB for `close`, in the directory of `--pack-cache`, or in
   `$XDG_CACHE_HOME/moe` or `~/.cache/moe`. The work needs 8 GB of free host memory. Nothing is
   downloaded, and no weights are part of a release.
 - **Device memory.** `fast` takes 0.12 GB more than `plain`. Where that does not fit and nobody asked for
-  `fast` by name, the start goes on with `plain` and says so. `close` takes 1.0 GB more. Every number of users and every context of the
+  `fast` by name, the start goes on with `plain` and says so. `near` takes 0.39 GB more than `plain`; where that is too much, the start
+  goes on with `fast` ([where that is](several-users.md#context-and-memory)). `close` takes 1.0 GB more. Every number of users and every context of the
   profile fits, except eight users with 65536 tokens each: there the start goes on with `fast`.
 - **Both files in one idle time.** A server makes the file of `--head-screen` first, in about three minutes, and
   then the weights. So whoever restarts in between has the first already. `moe prepare` needs one pass over the texts
   for both. The file of `--head-screen` serves every choice here.
 - **Other commands** (`moe generate`, `moe batch`) make a missing file first if `--accuracy` is named. Without it they use
   the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later.
+- **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all.json`, and with
+  `--prompt-weights original`.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
   `write` it is refused.
 - **Repeatable.** The same checkpoint, recipe and revision give the same bytes; neither the

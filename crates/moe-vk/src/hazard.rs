@@ -405,13 +405,18 @@ const POOL_BINDING: usize = 5;
 /// write from their push constants: no range one writes meets a range of the other. For any
 /// inputs and strides; every range counts up to the largest number of rows of a pass.
 ///
-/// One of the two may be the projections of a recurrent mixer (`/conv-`): they store their rows
-/// the same way. Besides, they move the window of the convolution in the state pool
-/// ([`POOL_BINDING`]), so the other one must not have that buffer as its input or output.
+/// One of the two may be the projections of a recurrent mixer (`/conv-`, or the tile in its place,
+/// `mixer-input/`, with the same bindings and push constants): they store their rows the same way.
+/// Besides, they move the window of the convolution in the state pool ([`POOL_BINDING`]), so the
+/// other one must not have that buffer as its input or output.
 fn products_apart(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
     const ROWS: u64 = crate::trunk::MAX_STAGE as u64;
+    // The one width the tile reads; its name does not say it.
+    const TILE_COLUMNS: u64 = 3072;
     // Input and output of a product, in words of its buffers.
-    let conv = |name: &str| name.starts_with("trunk-prod/") && name.contains("/conv-");
+    let tile = |name: &str| name.starts_with("mixer-input/") && !name.contains("-joined");
+    let conv =
+        |name: &str| tile(name) || (name.starts_with("trunk-prod/") && name.contains("/conv-"));
     let on_pool = |c: &DispatchKey, o: &DispatchKey| o.1[2..=3].contains(&c.1[POOL_BINDING]);
     match names.map(conv) {
         [true, true] => return false,
@@ -424,9 +429,12 @@ fn products_apart(a: &DispatchKey, b: &DispatchKey, names: [&str; 2]) -> bool {
             || conv(name)
             || (name.starts_with("trunk-prod/")
                 && (name.contains("/store") || name.contains("/act-")));
-        let cols: u64 = name
-            .split('/')
-            .find_map(|p| p.strip_prefix('c').and_then(|n| n.parse().ok()))?;
+        let cols: u64 = if tile(name) {
+            TILE_COLUMNS
+        } else {
+            name.split('/')
+                .find_map(|p| p.strip_prefix('c').and_then(|n| n.parse().ok()))?
+        };
         let p = |i: usize| u64::from(k.2[i]);
         // The rows of a segment start at word 8.
         stores.then(|| {
@@ -1287,44 +1295,52 @@ void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[i] + 1.0; }
             buffers[POOL_BINDING] = BufferId(7);
             (PipelineId(p), buffers, pc) as DispatchKey
         };
-        let names = [
-            "trunk-prod/i8-e4m4/c3072/r8/strict/store/tile-g4",
-            "trunk-prod/i5-e4m4/c3072/r8/strict/conv-c16896-k4/tile-g4",
-        ];
+        let product = "trunk-prod/i8-e4m4/c3072/r8/strict/store/tile-g4";
         let rows = crate::trunk::MAX_STAGE;
         let input = 3072 * rows;
         // Router: reads [0, input), writes behind both inputs. Projections: read the second input.
         let router = key(1, 512, 0, 2 * input, 1280);
         let behind = 2 * input + (rows - 1) * 1280 + 512;
-        assert!(products_apart(
-            &router,
-            &key(2, 18_528, input, behind, 18_528),
-            names
-        ));
-        assert!(!products_apart(
-            &router,
-            &key(2, 18_528, input, behind - 1, 18_528),
-            names
-        ));
-        assert!(!products_apart(
-            &router,
-            &key(2, 18_528, 2 * input, behind, 18_528),
-            names
-        ));
-        // A product that reads or writes the state pool may meet the window.
-        for binding in [2, 3] {
-            let mut other = router;
-            other.1[binding] = BufferId(7);
-            let conv = key(2, 18_528, input, behind, 18_528);
-            assert!(!products_apart(&other, &conv, names));
-            assert!(!products_apart(&conv, &other, [names[1], names[0]]));
+        for projections in [
+            "trunk-prod/i5-e4m4/c3072/r8/strict/conv-c16896-k4/tile-g4",
+            "mixer-input/r8/g8-p4/stricttrue/i5-d5",
+            "mixer-input/r8/g8-p4/stricttrue",
+        ] {
+            let names = [product, projections];
+            assert!(products_apart(
+                &router,
+                &key(2, 18_528, input, behind, 18_528),
+                names
+            ));
+            assert!(!products_apart(
+                &router,
+                &key(2, 18_528, input, behind - 1, 18_528),
+                names
+            ));
+            assert!(!products_apart(
+                &router,
+                &key(2, 18_528, 2 * input, behind, 18_528),
+                names
+            ));
+            // A product that reads or writes the state pool may meet the window.
+            for binding in [2, 3] {
+                let mut other = router;
+                other.1[binding] = BufferId(7);
+                let conv = key(2, 18_528, input, behind, 18_528);
+                assert!(!products_apart(&other, &conv, names));
+                assert!(!products_apart(&conv, &other, [names[1], names[0]]));
+            }
+            let two = [names[1], names[1]];
+            assert!(!products_apart(
+                &router,
+                &key(2, 18_528, input, behind, 18_528),
+                two
+            ));
         }
-        let two = [names[1], names[1]];
-        assert!(!products_apart(
-            &router,
-            &key(2, 18_528, input, behind, 18_528),
-            two
-        ));
+        // With the shortcut products in it the tile writes more than these ranges say.
+        let good = key(2, 18_528, input, behind, 18_528);
+        let joined = "mixer-input/r8/g8-p4-joined/stricttrue/i5-d8";
+        assert!(!products_apart(&router, &good, [product, joined]));
     }
 
     /// The experts beside the projections of a mixer, in both orders: excused by ranges and

@@ -33,6 +33,9 @@ pub enum Accuracy {
     /// About the bytes and the speed of the usual weights: rounded for the inputs they get, with
     /// more bits for the two small matrices around the experts.
     Fast,
+    /// Between `fast` and `close`: more bits in the recurrent layers, with all switches of the
+    /// profile. About a tenth more bytes per token.
+    Near,
     /// More bits where rounding hurts most: about an eighth more bytes per token.
     Close,
     /// The weights as they are packed without texts, as in 0.2.0.
@@ -91,10 +94,15 @@ fn wanted(args: &BackendArgs) -> Result<Option<Wanted>, String> {
             named: true,
         }));
     }
-    let fast = for_inputs(Recipe::builtin("fast-v1").ok_or("no recipe fast-v1")?);
     let Some((accuracy, named)) = chosen(args, DEFAULT) else {
         return Ok(None);
     };
+    let builtin = |name: &str| {
+        Recipe::builtin(name)
+            .map(for_inputs)
+            .ok_or_else(|| format!("no recipe {name}"))
+    };
+    let fast = builtin("fast-v1")?;
     Ok(match accuracy {
         Accuracy::Plain => None,
         Accuracy::Fast => Some(Wanted {
@@ -102,8 +110,13 @@ fn wanted(args: &BackendArgs) -> Result<Option<Wanted>, String> {
             instead: None,
             named,
         }),
+        Accuracy::Near => Some(Wanted {
+            recipe: builtin("near-v0")?,
+            instead: Some(fast),
+            named,
+        }),
         Accuracy::Close => Some(Wanted {
-            recipe: for_inputs(Recipe::builtin("close-v0").ok_or("no recipe close-v0")?),
+            recipe: builtin("close-v0")?,
             instead: Some(fast),
             named,
         }),
@@ -970,10 +983,10 @@ mod tests {
                 has_fp8_scales: false,
             })
         };
-        let close = Recipe::builtin("close-v0").unwrap();
-        assert_eq!(head(close), head(Recipe::fast_v0()));
-        let fast = Recipe::builtin("fast-v1").unwrap();
-        assert_eq!(head(fast), head(Recipe::fast_v0()));
+        for name in ["fast-v1", "near-v0", "close-v0"] {
+            let recipe = Recipe::builtin(name).unwrap();
+            assert_eq!(head(recipe), head(Recipe::fast_v0()), "{name}");
+        }
     }
 
     #[test]
