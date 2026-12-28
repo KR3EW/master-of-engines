@@ -63,7 +63,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Usually about 35 minutes on macOS; a slow runner there took more than 45.
+    timeout-minutes: 70
     permissions:
       contents: read
     strategy:
