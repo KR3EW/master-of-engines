@@ -99,9 +99,18 @@ comparison; its values are those of 0.1.2 times the gain we [measured on other t
 <details>
 <summary><b>The same numbers as a table</b></summary>
 
-\
+| | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writing, one user (mean of five tasks) | – | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 |
+| Editing a file | ≈ 140 (+10 %) | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 |
+| Reading 8k tokens | ≈ 1,710 (+17 %) | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 |
+| 4 users, together | – | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 |
+| 8 users, together | – | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 |
+| First word of a chat, ms (lower is better) | – | 991 | 903 | 1,000 ‡ | **568** | 729 | 908 |
 
-"–" is not measured.
+Tokens per second unless marked **ms**. † Calculated, not measured here. “–” means no result.
+“First word” refers to the first piece of reasoning text. In this chat test faf returned no text, so its
+1,000 ms ‡ measures the time until the request ended.
 
 </details>
 

@@ -683,6 +683,27 @@ class Charts(SiteCase):
         found.feed(self.page())
         return found
 
+    def test_readme_table_has_the_six_chart_rows(self):
+        table = source("README.md").split("The same numbers as a table", 1)[1].split("</details>", 1)[0]
+        rows = [line for line in table.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 8)  # headings, separator, six tasks
+        speed = self.texts["docs/comparison.md"].split("## Speed\n", 1)[1]
+        actual = speed.split("\n## ", 1)[0].splitlines()
+        for prefix in ("| | MoE", "| Writing, one user", "| Editing a file", "| Reading 8k tokens",
+                       "| 4 users, together", "| 8 users, together", "| First word of a chat"):
+            # The charts omit Super Roc, the last column in the full comparison.
+            row, = (line for line in actual if line.startswith(prefix))
+            self.assertIn(row.rsplit("|", 2)[0] + "|", rows)
+
+    def test_no_first_word_is_not_ranked(self):
+        # In this run faf returned no text. Its time is the end of the request.
+        row, = (line for line in self.texts["docs/comparison.md"].splitlines()
+                if line.startswith("| First word of a chat"))
+        self.assertEqual(row.split("|")[5].strip(), "1,000 ‡")
+        self.assertIn("1,000 ‡", self.page())
+        for mode in ("light", "dark", "light-narrow", "dark-narrow"):
+            self.assertIn("faf 1,000 not ranked", source("docs/images/speed-" + mode + ".svg"))
+
     def test_every_bar_has_the_value_of_the_table(self):
         # Read here in another way than front.py does it.
         lines = self.texts["docs/comparison.md"].split("\n")

@@ -34,10 +34,10 @@ winner.
 | 2 users, together | – | 106.7 | **119.1** | 109.0 ‡ | 112.7 | 101.3 | 82.0 | 84.6 |
 | 4 users, together | – | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 | 80.2 |
 | 8 users, together | – | 122.1 | **178.2** | 147.2 ‡ | – | 135.6 | 125.3 | 78.1 |
-| First word of a chat, ms (lower is better) | – | 991 | 903 | 1,000 | **568** | 729 | 908 | 792 |
+| First word of a chat, ms (lower is better) | – | 991 | 903 | 1,000 ‡ | **568** | 729 | 908 | 792 |
 | First word, 4 users, ms, 95th percentile (lower is better) | – | 2,092 | 2,065 | 2,158 | **584** | 1,457 | 1,632 | 1,495 |
 | First word, 8 users, ms, 95th percentile (lower is better) | – | 4,450 | 4,169 | 4,828 | – | **2,818** | 3,020 | 3,291 |
-| Start until the first token, s, all starts (lower is better) | – | 187 to 426 | **95 to 107** | 123 to 178 | 126 to 137 | 127 to 140 | 133 to 135 | 90 to 177 |
+| Start, s, benchmark runs (lower is better) | – | 187 to 426 | **95 to 107** | 123 to 178 | 126 to 137 | 127 to 140 | 133 to 135 | 90 to 177 |
 
 † Calculated, not measured in this comparison: the value of 0.1.2 in this table times the gain in brackets, which we
 measured with both on the same texts. "–" means that no gain was measured.
@@ -50,6 +50,13 @@ numbers but do not rank them. With eight slots it used up the memory of this mac
 sentence of 24 tokens. The short `max_tokens` of our requests triggered this, so it is a side effect of our test, not
 a trick. Counting only the tokens before that sentence, faf wrote 95.7 / 110.4 / 119.6 tokens per second with 2 / 4 /
 8 users; MoE over the same length 106.4 / 113.0 / 111.7. On the short answer faf reached 100.3 and MoE 95.0.
+
+“First word” means the first piece of text the server sent. In these runs it was reasoning, not the answer.
+In the single-user chat test, with a limit of 16 tokens, faf returned just one token and no text in any of the
+five runs. Its 1,000 ms ‡ is the time to the end of the request, not a time to first text.
+
+Start times include loading the model and waiting for the first text (for faf, the end of the request without
+text). The MoE range excludes a separate diagnostic run under CPU load that took 465 seconds.
 
 Loom was measured with up to four users.
 
@@ -119,7 +126,8 @@ with one user. All 24 answers of each run had the same tokens.
 - **Settings:** chosen by us from each project's documentation for this model and machine, with speculative decoding
   on. The authors have not checked them.
 - **Method:** one engine at a time, memory cleared and the machine cooled down in between, medians, English prompts,
-  the same sampling settings per task. Every reading prompt is new, so that caches cannot help. The start includes
+  the same sampling parameters sent per task. We did not set `top_k` or verify that every server applied the same
+  defaults. Each reading prompt is new. The start includes
   loading the model from hard disks. Most of the tokens in the writing rows are reasoning, for every engine: the runs
   stop before most answers begin.
 
