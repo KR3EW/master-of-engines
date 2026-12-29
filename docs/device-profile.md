@@ -85,9 +85,10 @@ differently from the one that writes. On 672 positions of ordinary German and En
 divergence from the exact weights was 0.01398 nats, that of the writing path 0.01380: 0.00018
 more (95 percent range 0.00003 to 0.00033), and 5 of the 672 most likely tokens differed. A
 single token can therefore come out differently than without the switch, and what follows it
-too. The same request still repeats itself: where blocks begin depends on the text alone, not on
-times. The switch works for one conversation that writes alone and is off by default. While another
-prompt is being read, or where memory is short, chains stay at eight rows.
+too. For a conversation writing alone with enough memory and no interruptions, the text determines
+where blocks begin, not the time taken by earlier passes. Reading a prompt, sharing a pass or running
+short of memory can shorten a chain and shift later blocks. Repeating the request under a different
+load can therefore change the output. The switch is off by default in `moe serve`.
 
 Three more switches with the same output either way; the preset has the second:
 

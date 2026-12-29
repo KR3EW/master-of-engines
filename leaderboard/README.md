@@ -336,7 +336,10 @@ the value of the row, with its tier and the accuracy of the generating path in t
 the approximation switches, the accuracy on both paths, the origin of the tokens, the rates while reasoning and while
 answering, the share of reused prompt tokens, several users, the power limit, the drafting statistics if reported, and
 the series in other languages in a collapsed section with their difference to English. A rate that was mostly copied
-from the context is marked, comes last and never counts as the best known value.
+from the context is marked, comes last and never counts as the best known value. A `ttft-chat` series with the mark
+`token-not-visible` (at least one run had no text) keeps its value but is shown as "end of answer, no text": it never
+counts as the best known first token, and no difference between languages is computed with it. For format 0.2, which
+has no marks, the page says that this was not recorded.
 
 Not built yet: one line per result group with the median of the medians and the range, the "outdated" category
 (files of suite 0.1 are in formats that are not ranked anyway), and the ratio to a comparison engine for single devices. The state shown

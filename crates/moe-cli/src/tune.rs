@@ -67,8 +67,8 @@ pub struct Args {
     minutes: Option<u32>,
     /// Also measure and switch on what is faster but rounds differently: `copy_blocks`,
     /// `mul_add` (alone and with `gdp_waves`), `small_experts`, `half_gdp`, `half_streams` and `half_experts`. Answers may
-    /// then have other words than without --tuned, where two words are nearly equally likely;
-    /// the same request still gives the same answer.
+    /// then have other words than without --tuned, where two words are nearly equally likely.
+    /// With `copy_blocks`, changes in load can move block boundaries and change the answer.
     #[arg(long)]
     allow_rounding: bool,
     /// Weights that read prompts, as for `moe serve`. What is found holds for both; every switch
@@ -283,9 +283,9 @@ fn say_what_can_change(users: u32) {
     say(
         "--allow-rounding: switches that round differently are measured too. With one of them on, \
          an answer can have another word than without it where two words are nearly equally \
-         likely, and from there on it can be another answer. The same request still gives the \
-         same answer. This command does not measure how close the answers are to the original \
-         model. What each switch changes:",
+         likely, and from there on it can be another answer. With copy_blocks, changes in load \
+         can move block boundaries and change the answer. This command does not measure how \
+         close the answers are to the original model. What each switch changes:",
     );
     for (name, what) in rules::ASKED_FOR {
         let together = rules::find(name).is_some_and(|s| s.part == Part::Together);
@@ -1955,9 +1955,9 @@ pub fn run(args: &Args) -> Result<String, String> {
             say(&format!("written: {}", file.display()));
             if let Some(l) = block.as_ref().and_then(|b| b.likeness.as_ref()) {
                 say(&format!(
-                    "a switch that rounds differently is on; with all of them, {}. The same \
-                     request still gives the same answer. A call without --allow-rounding takes \
-                     them out again",
+                    "a switch that rounds differently is on; with all of them, {}. If copy_blocks \
+                     is on, a change in load can change the answer. A call without \
+                     --allow-rounding takes them out again",
                     l.text()
                 ));
             }

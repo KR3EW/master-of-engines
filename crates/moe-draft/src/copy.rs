@@ -42,8 +42,9 @@ pub struct CopyConfig {
     pub edits: bool,
     /// Most rows of a block: a chain that the backend computes on its prompt path, for one
     /// conversation alone; below 32 there are none. **The output can change**: the prompt path
-    /// rounds differently from single rows. Where blocks begin and how long they are depends
-    /// on the tokens only, never on measured times, so the same request repeats itself.
+    /// rounds differently from single rows. When writing alone with enough memory and no
+    /// interruptions, the tokens alone determine the blocks. Shortening a chain can shift
+    /// later blocks and change the output under a different load.
     pub blocks: usize,
 }
 
@@ -492,6 +493,12 @@ impl CopyState {
         (self.held + 1.0) / (self.held + self.broken + 2.0)
     }
 
+    /// What the blocks won so far, and the passes so far.
+    #[cfg(test)]
+    pub(crate) fn booked(&self) -> (f64, f64) {
+        (self.won, self.passes)
+    }
+
     /// Books the pass that brought `tokens` tokens if it was a block, against the passes of
     /// eight rows that would have brought them. Whether it was one.
     fn settle(&mut self, tokens: usize) -> bool {
@@ -542,6 +549,16 @@ impl CopyState {
             None => 0,
         };
         (1..rows).find(|&k| block(k) > 0).unwrap_or(rows)
+    }
+
+    /// Cuts the planned chain to `len` tokens. A block is booked by the rows it still has; below
+    /// the smallest one the chain takes the write path, and no block is booked.
+    pub(crate) fn cut(&mut self, len: usize) {
+        self.chain.truncate(len);
+        if self.block > 0 {
+            let rows = self.chain.len() + 1;
+            self.block = if rows < BLOCKS[0] { 0 } else { rows };
+        }
     }
 
     /// Prepares the chain of the next pass, at most `budget` tokens. `price`: what a pass of

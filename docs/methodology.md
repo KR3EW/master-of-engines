@@ -418,7 +418,9 @@ commands. This section states how the first implementation reads the rules above
   the reasoning part) that is generated but never streamed as text. With one token allowed, as in the reading
   scenarios, the answer then has no visible token at all. If `usage` reports exactly one generated token and no text
   arrived, the arrival of the finish reason counts as the time of that token, and the run is marked
-  `token-not-visible` (in the result file: `marks` of the scenario).
+  `token-not-visible` (in the result file: `marks` of the scenario). If any counted run of `ttft-chat` has this
+  mark, the leaderboard shows the value but does not use it as a best time or compare it across languages.
+  The reading rate in single-token `prefill-*` scenarios still counts.
 - **Cold reading.** Every prompt of a cold scenario begins with a nonce, and the handbook passage rotates from run to
   run. An engine cannot be told through this interface to switch its prompt cache off; the nonce makes a prefix cache
   miss instead.
@@ -457,7 +459,11 @@ report (`moe-bench-report-<label>.json`) only, because the result format has no 
 | `abort-recovery` | Closing the connection in the middle of a long answer, then the time to first token of the next request. |
 
 `moe-bench compare` runs two endpoints in alternation, run by run (A B A B), and prints medians, ranges and the
-ratio for every series; its verdict counts the English series only, without tasks that copy.
+ratio for each comparable metric. If either series has a counted run marked `token-not-visible`, the table
+shows both `ttft_ms` values without a ratio or winner. Outside `prefill-*`, the same goes for `prefill_tok_s` and
+`effective_prefill_tok_s`, which divide by that time. The single-token `prefill-*` scenarios keep their reading
+comparison and their place in the verdict. The verdict counts English series only. It excludes
+copying tasks and any series whose key metric is a time to first token marked this way.
 
 ### Measuring an engine you use every day
 

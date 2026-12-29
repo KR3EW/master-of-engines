@@ -355,7 +355,9 @@ the packed ones: the same bytes on the device, the same kernels. The numbers are
   0.0009) and by 0.0002 with `close` (0.0001 to 0.0003). With `fast` and `close` the loss falls too, but within its 95 % range.
 - **Reading is the same with every `--accuracy`,** because the prompt then never meets the packed matrices of the trunk.
 - **With `--copy-blocks`** long copied passages of an answer are checked on the prompt path, so with the original weights
-  too. The same request still gives the same answer. Not measured together.
+  too. When one conversation runs alone with enough memory and no interruptions, the same tokens determine
+  the same blocks. Under a different load, block boundaries can move and the answer can change. We have not
+  measured `--copy-blocks` together with `--prompt-weights original`.
 - **Short prompts gain nothing.** A conversation with fewer than 32 tokens before the last one is read by the write path.
   Every later message of it is read by the prompt path, with all that came before.
 - **Not read through the copies:** the routed experts, which are never packed and have their published values on both

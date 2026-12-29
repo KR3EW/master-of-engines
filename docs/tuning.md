@@ -153,11 +153,13 @@ not even measured. They compute the same sums with another rounding:
 the two is on.
 
 **What can change:** where two words are nearly equally likely, the other one can be chosen, and from there on it is
-another answer. The same request still gives the same answer every time.
+another answer. With `copy_blocks`, sharing the server or running short of memory can move block boundaries
+and change the answer under a different load.
 
 The rule of equal tokens cannot hold here. In its place, with answers written without chance:
 
-- Two runs with the switch give the same tokens, as do two without.
+- Two runs with the switch give the same tokens, as do two without. For `copy_blocks`, run this check with one
+  conversation, enough memory and no interruptions.
 - Where an answer parts from the one without the switch, the model is asked again without the switch, with the text up to
   there. Both words have to be within 0.5 in log probability of the best one. Between two ways to round, no
   difference in 15,236 places of real text was larger than 0.4.

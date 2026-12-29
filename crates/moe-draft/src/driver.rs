@@ -25,6 +25,9 @@ use crate::model::{
 use crate::stats::{SourceStats, Stats, bump, bump_claim};
 use crate::stop::{FinishReason, StopRules, StopState};
 
+#[cfg(test)]
+mod booking;
+
 /// Largest number of nodes read from one proposal.
 pub const MAX_PROPOSAL_NODES: usize = 64;
 /// Largest number of candidate rows kept per conversation and pass.
@@ -622,8 +625,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 let extra = conv.copy_extra && left_over > 0;
                 left_over -= usize::from(extra);
                 let share = copy_room(n_active) / n_active + usize::from(extra);
-                copy.chain
-                    .truncate(if copies { valid.min(share) } else { 0 });
+                copy.cut(if copies { valid.min(share) } else { 0 });
                 if !copy.chain.is_empty() {
                     copying = true;
                     conv.copied = copy.chain.len();
@@ -1090,7 +1092,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 let own = share + usize::from(conv.copy_extra);
                 extra -= usize::from(conv.copy_extra);
                 if let Some(copy) = &mut conv.copy {
-                    copy.chain.truncate(own);
+                    copy.cut(own);
                     copied += copy.chain.len();
                 }
             }

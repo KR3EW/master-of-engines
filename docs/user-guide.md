@@ -49,7 +49,7 @@ Without `"stream":true` the answer comes in one piece. The model thinks before i
 | `reasoning_effort` | `low`, `high` (default) or `max`. with `low` the model thinks less, so the answer usually begins sooner |
 | `max_tokens` | the longest answer, thinking included. If it is small, you may get only thoughts |
 | `temperature` | 0 always takes the most likely word. Without it the values the vendor recommends are used |
-| `seed` | the same request with the same seed gives the same answer |
+| `seed` | the same seed repeats the random numbers used for sampling. With [`--copy-blocks`](device-profile.md), a change in load can still change the answer |
 
 ## Connect your programs
 

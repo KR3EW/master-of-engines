@@ -247,15 +247,24 @@ def sort_key(document):
     return (copied, -float(median), document["engine"]["name"], document["result_id"])
 
 
+def without_text(scenario):
+    """True for a chat series in which at least one answer had no text: that run was timed at the
+    end of the answer, not at the first token. The file does not say which run, so the whole series
+    counts as such. A reading scenario asks for a single token, so there the mark is no flaw."""
+    return scenario["id"] == "ttft-chat" and "token-not-visible" in scenario.get("marks", [])
+
+
 def best_known(documents_with_category):
     """{(model, class, tier, scenario): (median, document)} over the English series of
-    the rows that count for a ranking."""
+    the rows that count for a ranking. The end of an answer without text is no first token."""
     best = {}
     for category, document in documents_with_category:
         if category not in RANKED_CATEGORIES:
             continue
         for scenario in document["scenarios"]:
             if language_of(scenario) != RANKED_LANGUAGE or validate.mostly_copied(scenario):
+                continue
+            if without_text(scenario):
                 continue
             key = (document["model"]["name"], document["hardware"]["class_id"], document["settings"]["tier"],
                    scenario["id"])
@@ -428,7 +437,12 @@ def users_cell(document):
 
 def marks_text(scenario):
     small = []
-    if "token-not-visible" in scenario.get("marks", []):
+    if without_text(scenario):
+        small.append('<small><span class="tag warn">end of answer, no text</span></small>')
+    elif scenario["id"] == "ttft-chat" and language_of(scenario) is None:
+        # Format 0.2 knows neither languages nor marks.
+        small.append('<small>text or end of answer: not recorded</small>')
+    elif "token-not-visible" in scenario.get("marks", []):
         small.append('<small><span class="tag">token not visible</span></small>')
     if "short-window" in scenario.get("marks", []):
         small.append('<small><span class="tag warn">under one second</span></small>')
@@ -549,9 +563,12 @@ def additional_cell(document):
             digits = digits_for(item["unit"])
             line = "<code>%s</code> %s %s" % (esc(item["id"]), esc(number(item["median"], digits)), esc(item["unit"]))
             english = scenario_of(document, item["id"])
-            if english is not None and float(english["median"]) > 0:
+            comparable = english is not None and not without_text(english) and not without_text(item)
+            if comparable and float(english["median"]) > 0:
                 change = (float(item["median"]) / float(english["median"]) - 1.0) * 100.0
                 line += " (%s%s %% vs. English)" % ("+" if change >= 0 else "", esc(number(change, 1)))
+            if without_text(item):
+                line += marks_text(item)
             if "draft" in item:
                 line += "<small>%s</small>" % esc(", ".join(draft_text(item["draft"])))
             out.append("<li>%s</li>" % line)
@@ -771,7 +788,9 @@ interface only. Such results are in a table of their own and can never be confir
 <dd><em>Throttling unknown</em> means the benchmark tool could not measure whether the machine throttled; it is not
 a claim that it did not. <em>Noisy</em> marks a value whose runs spread by more than 5 %. <em>Token not
 visible</em> marks a scenario in which the single generated token never appeared as text; it was timed at the end of
-the answer.</dd>
+the answer. <em>End of answer, no text</em> marks the same in the chat test, for at least one run of the series: the
+value is no time to a first token, so it never counts as best known and gets no difference to English. Files of format
+0.2 do not record whether text arrived.</dd>
 </dl>
 """
 

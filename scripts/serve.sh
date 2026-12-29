@@ -23,15 +23,16 @@ usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options
   --unit      write a systemd user service for the command to the output, start nothing
   --help      this text; those of the server: moe serve --help
 
-The switches are in scripts/radeon-8060s-all-0.2.6.json (for moe 0.2.5: radeon-8060s-all.json),
---pass-rule cost, --join-prompts and --copy-blocks. Some of them round differently, so single words
-of an answer can differ from those without.
-  - With --tuned or another version than 0.2.5 and 0.2.6 they stay off.
+The switches are in scripts/radeon-8060s-all-0.3.0.json (for moe 0.2.6: radeon-8060s-all-0.2.6.json,
+for 0.2.5: radeon-8060s-all.json), --pass-rule cost, --join-prompts and --copy-blocks. Some of them
+round differently, so single words of an answer can differ from those without.
+  - With --tuned or another version than 0.2.5, 0.2.6 and 0.3.0 they stay off.
   - With --accuracy close only --pass-rule cost and --join-prompts are on. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
   - With --copy-numbered, --copy-blocks stays off, and naming both is refused. moe has
     --copy-numbered from 0.3.0 on; 0.2.5 and 0.2.6 do not start with it.
+  - --copy-numbered and --first-token-first, both new in 0.3.0, are on only if you name them.
   - An option you name yourself wins.
 
 The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
@@ -176,12 +177,13 @@ fi
 version="$("$moe" --version 2>/dev/null || true)"
 switches=""
 case "$version" in
+"moe 0.3.0") switches=radeon-8060s-all-0.3.0.json ;;
 "moe 0.2.6") switches=radeon-8060s-all-0.2.6.json ;;
 "moe 0.2.5") switches=radeon-8060s-all.json ;;
 *)
   if [ "$SWITCHES" = 1 ]; then
-    echo "note     ${version:-an unknown version} is installed. The switches of this script are for moe 0.2.5 and" \
-      "0.2.6, so they stay off, and it can be slower. scripts/install.sh installs 0.2.6" >&2
+    echo "note     ${version:-an unknown version} is installed. The switches of this script are for moe 0.2.5," \
+      "0.2.6 and 0.3.0, so they stay off, and it can be slower. scripts/install.sh installs 0.2.6" >&2
   fi
   SWITCHES=0
   ;;
@@ -326,7 +328,7 @@ start)
   case "$given" in
   *" --accuracy "* | *" --pack-cache "* | *" --tier "* | *" --plan-only "*) ;;
   *)
-    if [ "$version" = "moe 0.2.6" ] &&
+    if { [ "$version" = "moe 0.2.6" ] || [ "$version" = "moe 0.3.0" ]; } &&
       ! compgen -G "${XDG_CACHE_HOME:-$HOME/.cache}/moe/fast-v1-*.moepack" >/dev/null; then
       echo "The closer weights are not made yet: this start uses others, and the next one gives other answers." \
         "To avoid that, stop here and run scripts/serve.sh --prepare first." >&2

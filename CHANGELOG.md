@@ -15,6 +15,10 @@ These changes have not been measured on a Radeon. Both new server options are of
 - `scripts/serve.sh` still starts for one user unless you specify `--users`. It now points this out at startup.
   With `--accuracy close` it keeps `--pass-rule cost` and `--join-prompts 8` unless overridden. Conflicting
   options such as `--pass-users` with `--pass-rule cost` now exit with status 2 even with `--print` or `--unit`.
+- When the engine shortens a planned copy block, it now charges its copy budget only for the rows it checks
+  as a block. It no longer counts a short writing pass as a failed block.
+- `moe-bench compare` and the leaderboard no longer treat the end of an answer without text as a winning
+  time to first token. The measured values remain visible.
 
 ## 0.2.6
 

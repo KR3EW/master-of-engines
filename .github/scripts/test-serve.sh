@@ -52,9 +52,9 @@ call() {
 # The options from the profile on, which is all that serve.sh decides.
 options() { [ "$out" = "MOE_HOST=127.0.0.1 $MOE_INSTALL_DIR/current/moe serve --model $M --device-profile $1" ] || fail "not $1: $out"; }
 
-# What was there before must stay as it is, for both versions: services name these files and options.
+# What was there before must stay as it is, for every version: services name these files and options.
 file_of() { if [ "$1" = 0.2.5 ]; then echo radeon-8060s-all.json; else echo "radeon-8060s-all-$1.json"; fi; }
-for version in 0.2.5 0.2.6; do
+for version in 0.2.5 0.2.6 0.3.0; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
   call 0 --print "$M"
@@ -88,11 +88,67 @@ sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; 
 [ "$(sum <"$S/radeon-8060s-all.json")" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] &&
   [ "$(sum <"$S/radeon-8060s-all-0.2.6.json")" = a6fdf306bb00d53465ced376d81668a6d2ae4d3c7d090df82247311b62f022aa ] ||
   fail "the switches of a released version were changed; put new ones into a file for a newer version"
-passed "0.2.5 and 0.2.6 get the switches and the service they had, 0.2.0 none"
+cmp -s "$S/radeon-8060s-all-0.2.6.json" "$S/radeon-8060s-all-0.3.0.json" || fail "0.3.0 has other settings than 0.2.6"
+passed "0.2.5, 0.2.6 and 0.3.0 get their switches and their service, 0.2.0 none"
+
+# A version without a file of its own starts without switches and says so. One that has a file says
+# nothing of the kind, and what is new in 0.3.0 is on only for who names it.
+off="so they stay off"
+use 0.2.0
+call 0 "$M"
+grep -qF -- "0.2.5, 0.2.6 and 0.3.0, $off" <<<"$err" || fail "no word that the switches stay off: $err"
+if grep -qF "Nearly all switches" <<<"$err"; then fail "it says that nearly all switches are on: $err"; fi
+for version in 0.2.5 0.2.6 0.3.0; do
+  use "$version"
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call 0 "$M"; else call 0 "$mode" "$M"; fi
+    if grep -qF -- "$off" <<<"$err"; then fail "the switches are said to be off, $version $mode: $err"; fi
+    if grep -q -e --copy-numbered -e --first-token-first <<<"$out"; then fail "an option nobody named, $version $mode: $out"; fi
+  done
+  call 0 "$M"
+  [ "$out" = "CALLED serve --model $M --device-profile $S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-blocks" ] ||
+    fail "another start of $version: $out"
+  grep -qF "Nearly all switches" <<<"$err" || fail "no word that the switches are on, $version: $err"
+done
+call 0 --print "$M" --first-token-first on
+options "$S/radeon-8060s-all-0.3.0.json $kernels --pass-rule cost --join-prompts 8 --copy-blocks --first-token-first on"
+passed "a start has the switches of its version, and nothing new by itself"
+
+# Versions that have "moe prepare" say so as long as its weights are not there. 0.2.5 does not have it.
+closer="run scripts/serve.sh --prepare first"
+for version in 0.2.6 0.3.0; do
+  use "$version"
+  for more in "" "--users 4" "--tuned"; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" $more
+    [ "$(grep -cF -- "$closer" <<<"$err")" = 1 ] || fail "no word about --prepare, $version $more: $err"
+  done
+  for more in "--accuracy near" "--pack-cache $W/packs" "--tier exact" --plan-only; do
+    # shellcheck disable=SC2086 # several words on purpose
+    call 0 "$M" $more
+    if grep -qF -- "$closer" <<<"$err"; then fail "a word about --prepare nobody needs, $version $more: $err"; fi
+  done
+done
+for version in 0.2.0 0.2.5; do
+  use "$version"
+  call 0 "$M"
+  if grep -qF -- "$closer" <<<"$err"; then fail "$version has no --prepare: $err"; fi
+done
+packs="$W/cache/moe"
+mkdir -p "$packs"
+: >"$packs/fast-v1-0.moepack"
+for version in 0.2.6 0.3.0; do
+  use "$version"
+  export XDG_CACHE_HOME="$W/cache"
+  call 0 "$M"
+  unset XDG_CACHE_HOME
+  if grep -qF -- "$closer" <<<"$err"; then fail "the weights are there, $version: $err"; fi
+done
+passed "0.2.6 and 0.3.0 say when --prepare was not run yet"
 
 # One user stays the default, and a start says so. A command or a service that is only written does not.
 hint="further requests wait"
-for version in 0.2.5 0.2.6; do
+for version in 0.2.5 0.2.6 0.3.0; do
   use "$version"
   for more in "" "--port 9000" "--tuned" "--accuracy=close" "--grow-context"; do
     # shellcheck disable=SC2086 # several words on purpose
@@ -117,7 +173,7 @@ passed "a start without --users says that one answer is written at a time"
 
 # --accuracy close needs the kernels of the built-in profile. How users share passes and prompts goes
 # with it and changes no token; --copy-blocks does, and takes memory, so it stays off.
-for version in 0.2.5 0.2.6; do
+for version in 0.2.5 0.2.6 0.3.0; do
   use "$version"
   preset="radeon-8060s $kernels"
   for close in "--accuracy close" "--accuracy=close" "--users 4 --accuracy close" "--accuracy=close --grow-context --users=2"; do
@@ -218,7 +274,7 @@ refused() {
     grep -qF -- "$why" <<<"$err" || fail "not the reason, $why: $err"
   done
 }
-for version in 0.2.5 0.2.6; do
+for version in 0.2.5 0.2.6 0.3.0; do
   use "$version"
   for limit in "--pass-users 3" "--draft-users=2"; do
     for rule in "--pass-rule cost" --pass-rule=cost --pass-rule=count; do
@@ -252,7 +308,7 @@ done
 passed "calls that contradict themselves are refused, also for a command and a service"
 
 # --copy-numbered and --copy-blocks do not go together, so the script leaves out the one it adds.
-for version in 0.2.5 0.2.6; do
+for version in 0.2.5 0.2.6 0.3.0; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
   for more in "--copy-numbered" "--users 4 --copy-numbered" "--copy-numbered --copy-rows=4" "--grow-context --copy-numbered"; do
@@ -286,7 +342,7 @@ for version in 0.2.0 0.2.5 0.2.6; do
 done
 use 0.3.0
 call 0 --print "$M" --copy-numbered
-options "radeon-8060s $kernels --copy-numbered"
+options "$S/radeon-8060s-all-0.3.0.json $kernels --pass-rule cost --join-prompts 8 --copy-numbered"
 if grep -qF -- "$since" <<<"$err"; then fail "0.3.0 is said not to know --copy-numbered: $err"; fi
 call 0 --help
 grep -qF -- "0.3.0" <<<"$out" || fail "the help does not say from which version on --copy-numbered is there"

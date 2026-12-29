@@ -486,6 +486,110 @@ class Statements(SiteCase):
         self.assertIn("9.8 tok/s", page.row_text[legacy])
 
 
+def chat_series(document, language="en"):
+    """The chat series of a document in one language."""
+    return next(item for item in document["scenarios"]
+                if item["id"] == "ttft-chat" and item["language"] == language)
+
+
+class FirstToken(SiteCase):
+    """A chat answer without text was timed at its end. That is no time to a first token."""
+
+    def pair(self, end=700.0, text=800.0):
+        """Two rows of one ranking: account-a with an answer without text, account-b with text."""
+        def chat(value, marks):
+            def mutate(document):
+                runs = [value - 2, value - 1, value, value + 1, value + 2]
+                document["scenarios"] = [item for item in document["scenarios"] if item["id"] != "ttft-chat"]
+                document["scenarios"].append(examples.scenario("ttft-chat", runs, language="en", **marks))
+            return mutate
+        marked = self.add(variant(examples.base_document, "account-a", engine_hash="end",
+                                  mutate=chat(end, {"marks": ["token-not-visible"]})))
+        visible = self.add(variant(examples.base_document, "account-b", engine_hash="text", mutate=chat(text, {})))
+        return marked, visible
+
+    def rows(self):
+        status, output, page_text = self.build()
+        self.assertEqual(status, 0, output)
+        page = parse(page_text)
+        self.assertEqual(page.errors, [])
+        return {name: " ".join(text.split()) for name, text in page.row_text.items()}
+
+    def test_an_answer_without_text_is_never_the_best_first_token(self):
+        marked, visible = self.pair()
+        rows = self.rows()
+        self.assertIn("best known 800", rows[visible])
+        self.assertIn("best known 800", rows[marked])
+        self.assertNotIn("best known 700", rows[visible] + rows[marked])
+        self.assertIn("700 ms", rows[marked])  # the value stays readable
+
+    def test_only_answers_without_text_give_no_best_first_token(self):
+        def mark(document):
+            chat_series(document)["marks"] = ["token-not-visible"]
+
+        document = variant(examples.base_document, "account-a", mutate=mark)
+        best = build_site.arrange([("x", document)])[3]
+        self.assertIsNone(build_site.best_for(best, document, "ttft-chat"))
+        # One token is what a reading scenario asks for: its mark changes nothing there.
+        for name in ("prefill-512", "prefill-8k"):
+            self.assertIn("token-not-visible", build_site.scenario_of(document, name)["marks"])
+            self.assertIsNotNone(build_site.best_for(best, document, name))
+
+    def test_the_end_of_an_answer_is_named_as_such(self):
+        marked, visible = self.pair()
+        rows = self.rows()
+        self.assertIn("end of answer, no text", rows[marked])
+        self.assertNotIn("end of answer, no text", rows[visible])
+        # Both reading columns keep their label, the chat column has the new one instead.
+        self.assertEqual([rows[name].count("token not visible") for name in (marked, visible)], [2, 2])
+
+    def test_other_languages_compare_only_first_tokens_with_first_tokens(self):
+        for english, german in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(english=english, german=german):
+                def mutate(document):
+                    document["scenarios"].append(examples.scenario("ttft-chat", [700.0] * 5, language="de"))
+                    for language, without_text in (("en", english), ("de", german)):
+                        if without_text:
+                            chat_series(document, language)["marks"] = ["token-not-visible"]
+
+                cell = build_site.additional_cell(variant(examples.base_document, mutate=mutate))
+                entry = re.search(r"<li><code>ttft-chat</code>(.*?)</li>", cell).group(1)
+                self.assertIn("700 ms", entry)
+                self.assertEqual("end of answer, no text" in entry, german)
+                self.assertEqual("(-12.5 % vs. English)" in entry, not english and not german)
+                self.assertEqual("vs. English" in entry, not english and not german)
+                # Reading in German keeps its difference, although both series have the mark.
+                self.assertIn("<code>prefill-512</code> 100.1 tok/s (-0.1 % vs. English)</li>", cell)
+
+    def test_the_page_explains_the_label(self):
+        legend = " ".join(" ".join(parse(build_site.LEGEND).text).split())
+        self.assertIn("End of answer, no text", legend)
+        explained = legend.split("End of answer, no text")[1]
+        self.assertIn("at least one run", explained)  # the file does not say which run
+        self.assertIn("never counts as best known", explained)
+
+    def test_files_of_older_formats_stay_readable_and_say_what_is_known(self):
+        def mark(document):
+            chat_series(document)["marks"] = ["token-not-visible"]
+
+        def add_chat(document):
+            document["scenarios"].append(examples.scenario("ttft-chat", [700.0] * 5))
+            for name in ("language", "sampling_preset"):
+                del document["scenarios"][-1][name]
+
+        old = self.add(variant(examples.legacy_format_0_3_document, "account-a", engine_hash="03", mutate=mark))
+        oldest = self.add(variant(examples.legacy_format_0_2_document, "account-b", engine_hash="02", mutate=add_chat))
+        plain = self.add(variant(examples.legacy_format_0_3_document, "account-c", engine_hash="03b"))
+        rows = self.rows()
+        self.assertIn("800 ms", rows[old])
+        self.assertIn("end of answer, no text", rows[old])
+        # Format 0.2 has no marks: nobody can tell whether text arrived.
+        self.assertIn("700 ms", rows[oldest])
+        self.assertIn("text or end of answer: not recorded", rows[oldest])
+        for text in ("end of answer", "not recorded"):
+            self.assertNotIn(text, rows[plain])
+
+
 class Bounds(SiteCase):
     def test_bound_from_device_profile_and_model_card(self):
         self.add_card(examples.example_model_card())

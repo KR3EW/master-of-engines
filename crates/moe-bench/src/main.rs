@@ -1110,6 +1110,19 @@ fn series_label(result: &ScenarioResult) -> String {
     format!("{}/{}", result.def.id, result.lang.code())
 }
 
+/// True if this metric is taken from the time to the first token and one of the two has a run
+/// in which that token never appeared as text. Its time is the end of the answer then, which
+/// cannot be compared with the arrival of text. The reading rates of `prefill-*` still count:
+/// one token is all those scenarios ask for.
+fn first_token_not_visible(metric: &str, a: &ScenarioResult, b: &ScenarioResult) -> bool {
+    let affected = match metric {
+        "ttft_ms" => true,
+        "prefill_tok_s" | "effective_prefill_tok_s" => a.def.kind != Kind::Prefill,
+        _ => false,
+    };
+    affected && (a.token_not_visible() || b.token_not_visible())
+}
+
 fn comparison(
     a: &[ScenarioResult],
     b: &[ScenarioResult],
@@ -1189,7 +1202,9 @@ fn comparison(
                 })
             };
             let (one, two) = (sum_a.get(metric), sum_b.get(metric));
+            let not_visible = first_token_not_visible(metric, result_a, result_b);
             let (ratio, better) = match (one, two) {
+                _ if not_visible => (None, "-".to_owned()),
                 (Some(x), Some(y)) if y.median > 0.0 && x.median > 0.0 => {
                     let ratio = x.median / y.median;
                     let a_wins = if higher_is_better(metric) {
@@ -1219,7 +1234,11 @@ fn comparison(
                 cell(one),
                 cell(two),
                 ratio.map_or("-".to_owned(), |r| format!("{r:.3}")),
-                better
+                if not_visible {
+                    "- (token-not-visible)"
+                } else {
+                    &better
+                }
             ));
             rows.push(json!({
                 "scenario": result_a.def.id, "language": result_a.lang.code(), "metric": metric, "unit": unit_of(metric),
@@ -1229,21 +1248,27 @@ fn comparison(
     }
     lines.push("~ marks a metric whose spread is above the noise limit.".into());
     // The verdict compares the English series only; other languages are shown above. A task
-    // that one of the two mostly copied says nothing about writing and stays out.
+    // that one of the two mostly copied says nothing about writing and stays out. So does a
+    // time to the first token that is really the end of an answer without text.
     let (mut compared, mut a_better, mut a_clear) = (0, 0, 0);
     for (result_a, result_b) in a
         .iter()
         .zip(b)
         .filter(|(result_a, _)| result_a.lang == Lang::RANKED)
     {
-        if let Some(reason) = result_a.copying().or_else(|| result_b.copying()) {
+        let key = result_a.def.kind.key_metric();
+        let not_visible = first_token_not_visible(key, result_a, result_b);
+        if let Some(reason) = result_a
+            .copying()
+            .or_else(|| result_b.copying())
+            .or(not_visible.then_some("token-not-visible"))
+        {
             lines.push(format!(
                 "{} is not in the verdict ({reason}).",
                 result_a.def.id
             ));
             continue;
         }
-        let key = result_a.def.kind.key_metric();
         let (sum_a, sum_b) = (result_a.summaries(suite), result_b.summaries(suite));
         if let (Some(x), Some(y)) = (sum_a.get(key), sum_b.get(key)) {
             compared += 1;
@@ -1442,6 +1467,147 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("moe-bench: {error}");
             ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::slice::from_ref;
+
+    use super::*;
+    use moe_bench::client::{Outcome, StreamTiming, Usage};
+    use moe_bench::runner::record_of;
+
+    /// An answer that ended at `finish_s`, with its first text at `text_s`, if it had any.
+    fn answer(text_s: Option<f64>, finish_s: f64) -> StreamTiming {
+        let mut timing = StreamTiming::empty(Outcome::Complete, finish_s);
+        timing.first_content_s = text_s;
+        timing.last_content_s = text_s;
+        timing.last_token_s = text_s;
+        timing.finish_s = Some(finish_s);
+        timing.usage = Some(Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 1,
+            cached_tokens: Some(0),
+            reasoning_tokens: None,
+            draft: None,
+        });
+        timing
+    }
+
+    fn series(suite: &Suite, id: &str, answers: &[StreamTiming]) -> ScenarioResult {
+        let def = suite.select(id).expect("scenario").remove(0);
+        let runs = answers
+            .iter()
+            .map(|timing| record_of(timing, def.max_tokens))
+            .collect();
+        ScenarioResult {
+            def,
+            lang: Lang::En,
+            warmup: vec![],
+            runs,
+            failed: vec![],
+        }
+    }
+
+    /// Table and JSON rows of `moe-bench compare` for one scenario.
+    fn compared(id: &str, a: &[StreamTiming], b: &[StreamTiming]) -> (String, Vec<Value>) {
+        let suite = Suite::builtin().expect("suite");
+        let (a, b) = (series(&suite, id, a), series(&suite, id, b));
+        comparison(&[a], &[b], &suite, "left", "right")
+    }
+
+    fn row<'a>(rows: &'a [Value], metric: &str) -> &'a Value {
+        rows.iter()
+            .find(|row| row["metric"] == metric)
+            .expect("metric row")
+    }
+
+    fn assert_no_first_token_winner(table: &str, rows: &[Value]) {
+        for metric in ["ttft_ms", "prefill_tok_s", "effective_prefill_tok_s"] {
+            let row = row(rows, metric);
+            assert_eq!(row["better"], "-", "{metric}\n{table}");
+            assert!(row["ratio_a_over_b"].is_null(), "{metric}\n{table}");
+            let name = format!(" {metric} [");
+            let line = table.lines().find(|line| line.contains(&name));
+            assert!(
+                line.is_some_and(|line| line.ends_with(" -  - (token-not-visible)")),
+                "{metric}\n{table}"
+            );
+        }
+        let summary = &rows.last().expect("summary")["summary"];
+        assert_eq!(summary["scenarios_compared"], 0, "{table}");
+        assert_eq!(summary["a_better"], 0, "{table}");
+        assert_eq!(summary["a_better_in_every_run"], 0, "{table}");
+        assert!(
+            table.contains("ttft-chat is not in the verdict (token-not-visible)."),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn the_end_of_an_answer_without_text_never_wins_the_first_token() {
+        let (end, text) = (answer(None, 1.0), answer(Some(1.015), 1.02));
+        for (a, b) in [(&end, &text), (&text, &end), (&end, &end)] {
+            let (table, rows) = compared("ttft-chat", from_ref(a), from_ref(b));
+            assert_no_first_token_winner(&table, &rows);
+        }
+        // The measured values stay in the table and in the file.
+        let (table, rows) = compared("ttft-chat", &[end], &[text]);
+        assert!(table.contains("1000.00") && table.contains("1015.00"));
+        assert_eq!(row(&rows, "ttft_ms")["a"]["median"], 1000.0);
+        assert_eq!(row(&rows, "ttft_ms")["b"]["median"], 1015.0);
+        assert_eq!(table.matches("985.22 (985.22 .. 985.22)").count(), 2);
+        for metric in ["prefill_tok_s", "effective_prefill_tok_s"] {
+            assert_eq!(row(&rows, metric)["a"]["median"], 1000.0);
+            assert_eq!(row(&rows, metric)["b"]["median"], 985.222);
+        }
+    }
+
+    #[test]
+    fn one_answer_without_text_takes_the_whole_series_out() {
+        let text = |first: f64| answer(Some(first), first + 0.01);
+        let mixed = [text(1.0), answer(None, 1.0), text(1.0)];
+        let visible = [text(1.1), text(1.1), text(1.1)];
+        for (a, b) in [(&mixed, &visible), (&visible, &mixed)] {
+            let (table, rows) = compared("ttft-chat", a, b);
+            assert_no_first_token_winner(&table, &rows);
+        }
+    }
+
+    #[test]
+    fn text_that_arrives_with_the_end_of_the_answer_still_wins() {
+        let (table, rows) = compared(
+            "ttft-chat",
+            &[answer(Some(1.0), 1.0)],
+            &[answer(Some(1.015), 1.02)],
+        );
+        for (metric, ratio) in [
+            ("ttft_ms", 0.985),
+            ("prefill_tok_s", 1.015),
+            ("effective_prefill_tok_s", 1.015),
+        ] {
+            assert_eq!(row(&rows, metric)["better"], "left", "{metric}\n{table}");
+            assert_eq!(row(&rows, metric)["ratio_a_over_b"], ratio, "{table}");
+        }
+        assert!(table.contains("left is better in 1 of 1 scenarios"));
+        assert!(!table.contains("token-not-visible"), "{table}");
+    }
+
+    #[test]
+    fn a_reading_rate_from_a_token_without_text_still_counts() {
+        for (first, ttft_winner) in [(None, "-"), (Some(1.0), "left")] {
+            for id in ["prefill-512", "prefill-2k", "prefill-8k", "prefill-18k"] {
+                let (table, rows) =
+                    compared(id, &[answer(first, 1.0)], &[answer(Some(1.015), 1.02)]);
+                for metric in ["prefill_tok_s", "effective_prefill_tok_s"] {
+                    assert_eq!(row(&rows, metric)["better"], "left", "{table}");
+                    assert_eq!(row(&rows, metric)["ratio_a_over_b"], 1.015, "{table}");
+                }
+                assert!(table.contains("left is better in 1 of 1 scenarios"));
+                assert_eq!(row(&rows, "ttft_ms")["better"], ttft_winner, "{table}");
+            }
         }
     }
 }
