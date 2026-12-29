@@ -97,6 +97,9 @@ off="so they stay off"
 use 0.2.0
 call 0 "$M"
 grep -qF -- "0.2.5, 0.2.6 and 0.3.0, $off" <<<"$err" || fail "no word that the switches stay off: $err"
+default="$(sed -n 's/^DEFAULT_VERSION="\(.*\)"$/\1/p' "$S/install.sh")"
+[ "$default" = 0.3.0 ] || fail "install.sh installs ${default:-nothing known}; the container below is compared with 0.3.0"
+grep -qF -- "scripts/install.sh installs $default" <<<"$err" || fail "serve.sh names another version than install.sh installs: $err"
 if grep -qF "Nearly all switches" <<<"$err"; then fail "it says that nearly all switches are on: $err"; fi
 for version in 0.2.5 0.2.6 0.3.0; do
   use "$version"
@@ -350,7 +353,13 @@ passed "a version without --copy-numbered is named, 0.3.0 is not"
 
 # The container has no script that chooses, so its file and the examples beside it have to say the
 # same as serve.sh would. One option per line, sorted.
-use 0.2.6
+use 0.3.0
+for file in container/Containerfile container/compose.yaml container/README.md .github/workflows/install.yml docs/install.md; do
+  images="$(grep -oE 'moe:[0-9]+[.][0-9]+[.][0-9]+' "$ROOT/$file" | sort -u)"
+  [ "$images" = moe:0.3.0 ] || fail "$file names another image: $images"
+done
+grep -qx "COPY install.sh $(file_of 0.3.0) /usr/local/share/moe/" "$ROOT/container/Containerfile" ||
+  fail "the image does not get the switches of 0.3.0"
 of_serve() {
   # shellcheck disable=SC2086 # several words on purpose
   if [ "$1" = --switches-off ]; then call 0 --switches-off --print "$M"; else call 0 --print "$M" $1; fi

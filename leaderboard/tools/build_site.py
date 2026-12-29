@@ -17,7 +17,8 @@ What it does:
    resources, light and dark by the reader's system setting. The style is site.css.
    Above the tables stand, if the repository has docs/comparison.md, what MoE is and how to
    start it, and the comparison of engines from that file. With docs/accuracy.md too there
-   are charts of both (front.py). The page takes text and values from the files, so they
+   are charts of both (front.py), and below the measured speed the forecast of
+   docs/expected-speed.md in a section of its own. The page takes text and values from the files, so they
    exist once, and is not built if a table is not as the charts expect.
    The comparison is our own measurement and never part of the community tables.
 
@@ -49,7 +50,7 @@ sys.path.insert(0, HERE)
 import front  # noqa: E402  (needs the path set up above)
 import validate  # noqa: E402
 import validate_formats  # noqa: E402
-from front import COMPARISON_FILE, REPOSITORY_URL, comparison_link, esc, inline  # noqa: E402,F401
+from front import COMPARISON_FILE, REPOSITORY_URL, comparison_link, esc, scroll_box  # noqa: E402,F401
 
 # The scenario that orders the tables, and the further speed columns. English series only.
 RANK_SCENARIO = ("decode-long", "Generate, long")
@@ -687,11 +688,6 @@ def state_cell(document, single_classes):
     return "<td>%s%s</td>" % (esc(state), extra)
 
 
-def scroll_box(label):
-    """A wide table scrolls by itself; with the keyboard too, so it can take the focus."""
-    return '<div class="scroll" role="region" tabindex="0" aria-label="Table: %s">' % esc(label)
-
-
 def table(category, rows, single_classes, best, cards):
     rank_name, rank_label = RANK_SCENARIO
     head = [
@@ -804,54 +800,17 @@ COMPARISON_URL = REPOSITORY_URL + "/blob/main/docs/comparison.md"
 COMPARISON_END = "## Repeat it"
 
 
-def comparison_table(lines, label):
-    head, body = front.table_cells(lines, COMPARISON_FILE)
-    own = [cell.startswith(front.OWN_ENGINE) for cell in head]
-    out = [scroll_box(label), '<table class="wide">' if len(head) > 5 else "<table>", "<thead><tr>"]
-    out += ['<th scope="col"%s>%s</th>' % (' class="own"' if mine else "", inline(cell)) for cell, mine in zip(head, own)]
-    out.append("</tr></thead><tbody>")
-    for row in body:
-        out.append('<tr><th scope="row">%s</th>' % inline(row[0]))
-        out += ['<td class="num%s">%s</td>' % (" own" if mine else "", inline(cell)) for cell, mine in zip(row[1:], own[1:])]
-        out.append("</tr>")
-    out.append("</tbody></table></div>")
-    return out
-
-
 def comparison_section(text):
     """docs/comparison.md as one section: headings, paragraphs, lists and tables."""
     text = text.split("\n" + COMPARISON_END + "\n")[0]
     out = ['<section class="comparison" id="comparison">']
-    title, prose = "comparison", []
-
-    def flush():
-        """Text between headings and tables; in two columns if there is more than one piece of it."""
-        if prose:
-            pieces = sum(max(1, piece.count("<li>")) for piece in prose)
-            out.append('<div class="prose%s">%s</div>' % (" wide" if pieces > 1 else "", "\n".join(prose)))
-            del prose[:]
-
-    for block in front.blocks(text):
-        lines = block.split("\n")
-        if lines[0].startswith("#"):
-            flush()
-            level = len(lines[0]) - len(lines[0].lstrip("#"))
-            title = lines[0].lstrip("# ")
-            out.append("<h%d>%s</h%d>" % (level + 1, inline(title), level + 1))
-        elif lines[0].startswith("|"):
-            flush()
-            out += comparison_table(lines, title)
-        elif lines[0].startswith("- "):
-            prose.append("<ul>%s</ul>" % "".join("<li>%s</li>" % inline(entry) for entry in front.list_entries(block)))
-        else:
-            prose.append("<p>%s</p>" % inline(front.joined(block)))
-    flush()
+    out += front.document(text, "comparison", COMPARISON_FILE)
     out.append('<p><a href="%s">Steps to repeat this measurement</a></p>' % esc(COMPARISON_URL))
     out.append("</section>")
     return out
 
 
-def render(documents, cards=None, comparison=None, accuracy=None):
+def render(documents, cards=None, comparison=None, accuracy=None, forecast=None):
     if accuracy is not None and comparison is None:
         raise validate.UsageError("%s is missing, but the charts of the page need it" % COMPARISON_FILE)
     cards = cards or {}
@@ -879,7 +838,7 @@ def render(documents, cards=None, comparison=None, accuracy=None):
     if comparison is None:
         out += ["<header>", "<h1>MoE leaderboard</h1>", "</header>", "<main>", '<div class="board">']
     else:
-        above, rest = front.front(comparison, accuracy)
+        above, rest = front.front(comparison, accuracy, forecast)
         out += above
         out += comparison_section(rest)
         out += ['<div class="board">', '<h2 id="leaderboard">Community leaderboard</h2>']
@@ -985,7 +944,8 @@ def main(argv=None):
             sys.stderr.write("error: invalid result files or model cards; the page was not built\n")
             return 1
         page = render(
-            documents, cards, front.load(options.repo, COMPARISON_FILE), front.load(options.repo, front.ACCURACY_FILE))
+            documents, cards, front.load(options.repo, COMPARISON_FILE), front.load(options.repo, front.ACCURACY_FILE),
+            front.load(options.repo, front.FORECAST_FILE))
         try:
             os.makedirs(options.out, exist_ok=True)
             target = os.path.join(options.out, "index.html")

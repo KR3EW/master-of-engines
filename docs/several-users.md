@@ -29,8 +29,8 @@ moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
 
 `--users` takes 1, 2, 4 or 8 and is the largest number, not a fixed one: a server started for
 eight serves a single user with drafts as a server for one does. More requests than that wait in a
-queue (`MOE_MAX_QUEUE`, `MOE_QUEUE_TIMEOUT_S`). The answer to a request does not depend on who
-else is served.
+queue (`MOE_MAX_QUEUE`, `MOE_QUEUE_TIMEOUT_S`). With `--copy-blocks`, starting another request
+can shorten a block. This can change rounding and individual words, even with the same seed.
 
 ## Context and memory
 

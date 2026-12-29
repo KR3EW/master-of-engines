@@ -15,6 +15,7 @@ on:
     paths:
       - scripts/**
       - container/**
+      - docs/install.md
       - .github/scripts/test-install.sh
       - .github/scripts/test-serve.sh
       - .github/scripts/test-container.sh
@@ -24,6 +25,7 @@ on:
     paths:
       - scripts/**
       - container/**
+      - docs/install.md
       - .github/scripts/test-install.sh
       - .github/scripts/test-serve.sh
       - .github/scripts/test-container.sh
@@ -146,7 +148,7 @@ jobs:
           persist-credentials: false
 
       - name: Build the container
-        run: docker build --tag moe:0.2.6 --file container/Containerfile scripts
+        run: docker build --tag moe:0.3.0 --file container/Containerfile scripts
 
       - name: Restore the tiny test model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -159,5 +161,5 @@ jobs:
 
       - name: Start it
         run: |
-          bash .github/scripts/test-container.sh moe:0.2.6 tiny-model | tee "$RUNNER_TEMP/output.txt"
+          bash .github/scripts/test-container.sh moe:0.3.0 tiny-model | tee "$RUNNER_TEMP/output.txt"
           { echo '```'; grep -E '^(PASSED|ALL|FAILED|IMAGE)' "$RUNNER_TEMP/output.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

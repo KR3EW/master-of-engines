@@ -32,9 +32,10 @@ the files the model vendor published, packs them on your machine and serves them
 One program, written from scratch in Rust and Vulkan.
 
 > [!IMPORTANT]
-> **Status: 0.2.6, early.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S, 128 GB).
-> **Nothing new in 0.2.2 or later has ever run on a real device**: our only test machine is broken. The last version with
-> measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0).
+> **Status: 0.3.0, early and not measured.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S,
+> 128 GB). **Nothing new in 0.2.2 or later has ever run on a real device**: our only test machine is broken. The last version with
+> measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0). For 0.3.0 there is only an
+> [expected speed](#expected-speed-of-030-calculated-not-measured), kept apart from the measured values.
 > [**You can help us measure.**](docs/help-us-test.md)
 
 ## Quick start
@@ -46,7 +47,7 @@ You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of di
 git clone https://github.com/KR3EW/master-of-engines && cd master-of-engines
 
 scripts/install.sh --dry-run                       # looks at your system, changes nothing
-scripts/install.sh                                 # loads 0.2.6 and checks it; no root needed
+scripts/install.sh                                 # loads 0.3.0 and checks it; no root needed
 scripts/get-model.sh ~/models/mistral5-nano        # 63 GB; asks first
 scripts/serve.sh --prepare ~/models/mistral5-nano  # once, before the first start
 scripts/serve.sh ~/models/mistral5-nano            # loading takes minutes
@@ -71,7 +72,7 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 | | |
 |---|---|
 | **Chat, tools, reasoning** | through the OpenAI interface, with streaming. Most programs that accept a custom address should work |
-| **Up to eight people at once** | who else is being served does not change your answer |
+| **Up to eight people at once** | each conversation has its own context; with `--copy-blocks`, changes in load can change individual words |
 | **Follow-up questions** | read only what is new. Finished conversations stay in memory until their place is needed |
 | **Very long conversations** | up to a million tokens, moved to disk when memory runs short. New and off by default |
 | **No converted download** | the published files are packed on your machine |
@@ -84,7 +85,7 @@ If you need many models, other graphics cards or Windows today, another engine w
 ## How fast is it?
 
 **MoE is not the fastest engine.** It keeps up when one person writes, and is clearly behind at reading prompts and with
-four or more users.
+four or more users. That is what we measured with 0.1.2. The chart and the table show no value of MoE 0.3.0.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/speed-dark-narrow.svg">
@@ -115,8 +116,41 @@ Tokens per second unless marked **ms**. † Calculated, not measured here. “�
 </details>
 
 The other engines have new versions too, which we have not measured. All rows, settings and how to repeat it:
-[the full comparison](docs/comparison.md). For the newest version there is only a forecast,
-[calculated and not measured](docs/expected-speed.md).
+[the full comparison](docs/comparison.md).
+
+### Expected speed of 0.3.0: calculated, not measured
+
+These estimates use older measurements and counts of the work the switches could save. **No speedup over 0.2.6 is claimed.**
+The GPU code is unchanged. The figures are for a Radeon 8060S with 128 GB, about 90 W and `--accuracy fast`.
+
+**Writing.** Rates exclude the first prompt. For several users we count all their tokens from the first to the last across users.
+Parentheses show estimated ranges. “Out of the box” means `moe serve` with the device profile alone, not `scripts/serve.sh`.
+
+| Tokens per second | Out of the box | Best switches, same tokens | Plus switches that can change single tokens |
+|---|---:|---:|---:|
+| Writing a long answer, one user (mostly reasoning) | 81 | 81 to 82 | no value |
+| Writing free English prose, one user | 65 to 68 | 65 to 69 | no value |
+| Writing free German prose, one user | 59 to 64 | 59 to 65 | no value |
+| Editing a file, one user | 140 | 147 (142 to 150) | 191 (186 to 196) |
+| 2 users, together | no value | 113 (106 to 115) | no value |
+| 4 users, together | 120 | 143 (134 to 144) | 146 (142 to 154) |
+| 8 users, together | 126 | 169 (149 to 175) | 178 (163 to 190) |
+| Writing in a conversation of 250,000 tokens | 58 | 63 | not calculated |
+| Writing in a conversation of 533,000 tokens | 47 | 50 to 54 | not calculated |
+
+The script and container enable most switches, including ones that can change the answer. The estimate of 191 for file edits
+requires `--copy-blocks`, which cannot be used with `--copy-numbered`. Do not add gains across switches.
+
+**Reading 8k tokens, one user, tokens per second.** These are three scenarios. Reading can also get slower. The last row assumes
+independent savings at their upper estimates. None of our three checks against older runs fully confirmed this method.
+
+| Assumption | Same tokens | Plus switches that round differently |
+|---|---:|---:|
+| No switch helps | 1,710 | 1,710 |
+| Revised middle estimates | 1,790 | 1,860 |
+| Every switch reaches its upper estimate | 1,990 | 2,120 |
+
+[Assumptions, switches and the earlier measurements](docs/expected-speed.md)
 
 ## How close to the original?
 

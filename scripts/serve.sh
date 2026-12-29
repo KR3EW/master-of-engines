@@ -183,7 +183,7 @@ case "$version" in
 *)
   if [ "$SWITCHES" = 1 ]; then
     echo "note     ${version:-an unknown version} is installed. The switches of this script are for moe 0.2.5," \
-      "0.2.6 and 0.3.0, so they stay off, and it can be slower. scripts/install.sh installs 0.2.6" >&2
+      "0.2.6 and 0.3.0, so they stay off, and it can be slower. scripts/install.sh installs 0.3.0" >&2
   fi
   SWITCHES=0
   ;;

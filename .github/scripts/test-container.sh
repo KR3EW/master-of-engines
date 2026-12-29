@@ -18,7 +18,7 @@ passed() {
 }
 
 docker run --rm "$IMAGE"
-[ "$(docker run --rm "$IMAGE" --version)" = "moe 0.2.6" ] || fail "another version"
+[ "$(docker run --rm "$IMAGE" --version)" = "moe 0.3.0" ] || fail "another version"
 passed "moe doctor and moe --version"
 
 inside="$(docker run --rm --entrypoint bash "$IMAGE" -c '
@@ -28,6 +28,11 @@ printf '%s\n' "$inside"
 grep -qx mesa-vulkan-drivers-26.3.2-3.fc44 <<<"$inside" || fail "another Mesa"
 grep -qx 1000 <<<"$inside" || fail "not the user 1000"
 passed "Mesa 26.3.2, and not root"
+
+switches="$(sed -n 's/^ *- --device-profile=//p' "$HERE/container/compose.yaml")"
+docker run --rm --entrypoint cat "$IMAGE" "$switches" | cmp - "$HERE/scripts/${switches##*/}" ||
+  fail "the image does not have the switches compose.yaml names: $switches"
+passed "the switches are in the image: ${switches##*/}"
 
 # Every library the driver needs is there.
 missing="$(docker run --rm --entrypoint ldd "$IMAGE" /usr/lib64/libvulkan_radeon.so | grep 'not found' || true)"

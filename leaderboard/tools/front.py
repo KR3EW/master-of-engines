@@ -1,10 +1,11 @@
-"""The upper part of the page: what MoE is, how to start it, and the charts.
+"""The upper part of the page: what MoE is, how to start it, the charts and the forecast.
 
 Standard library only. The values of the charts are read from docs/comparison.md and
 docs/accuracy.md while the page is built, so every number exists once. What the page says in
 words of its own is tied to a sentence of those files (see FACTS). If a table, a row, a mark or
 such a sentence is not as expected, the build stops with an error: a wrong chart is worse than
-an old page.
+an old page. The forecast is docs/expected-speed.md as it is, in a section of its own, and never
+part of a chart.
 
 Every text from the files is escaped before it is written into the page.
 """
@@ -20,7 +21,10 @@ REPOSITORY_URL = "https://github.com/KR3EW/master-of-engines"
 DOCS_URL = REPOSITORY_URL + "/blob/main/"
 COMPARISON_FILE = os.path.join("docs", "comparison.md")
 ACCURACY_FILE = os.path.join("docs", "accuracy.md")
+FORECAST_FILE = os.path.join("docs", "expected-speed.md")
 OWN_ENGINE = "MoE "
+# The current release. A test compares it with the README and with the title of the forecast.
+VERSION = "0.3.0"
 
 
 def esc(value):
@@ -193,7 +197,9 @@ def expert_grid():
     return out
 
 
-def head():
+def head(forecast=False):
+    expected = ('<a href="#expected">The expected speed</a> is calculated and stands apart from the measured values. '
+                if forecast else "")
     out = [
         '<a class="skip" href="#start">Skip to the content</a>',
         '<header class="top">',
@@ -215,18 +221,23 @@ def head():
         "</header>",
         '<section class="status" aria-labelledby="status">',
         '<h2 id="status">Status</h2>',
-        "<p><strong>Nothing new in 0.2.2 or later has ever run on a real device,</strong> because we have no working test "
+        '<p>The current version is <a href="%s/releases/tag/v%s">%s</a>. <strong>Its speed is not measured. '
+        "Nothing new in 0.2.2 or later has ever run on a real device,</strong> because we have no working test "
         'machine at the moment. The last version with measured speed is <a href="%s/releases/tag/v0.2.0">0.2.0</a>. '
-        '<a href="%sdocs/help-us-test.md">You can help us test.</a></p>' % (REPOSITORY_URL, DOCS_URL),
+        '%s<a href="%sdocs/help-us-test.md">You can help us test.</a></p>'
+        % (REPOSITORY_URL, VERSION, VERSION, REPOSITORY_URL, expected, DOCS_URL),
         "</section>",
     ]
     return out
 
 
-def contents(charts):
+def contents(charts, forecast=False):
     entries = [("start", "Quick start")]
     if charts:
-        entries += [("speed", "Speed"), ("accuracy", "Accuracy")]
+        entries.append(("speed", "Speed"))
+        if forecast:
+            entries.append(("expected", "Expected speed"))
+        entries.append(("accuracy", "Accuracy"))
     entries += [("comparison", "Full comparison"), ("leaderboard", "Community leaderboard")]
     links = "".join('<li><a href="#%s">%s</a></li>' % entry for entry in entries)
     return ['<nav class="contents" aria-label="On this page"><ul>%s</ul></nav>' % links]
@@ -390,7 +401,8 @@ def speed_section(text):
     out = [
         '<section class="speed" aria-labelledby="speed">',
         '<h2 id="speed">Speed: MoE is not the fastest engine</h2>',
-        '<div class="opening"><p>This is about MoE 0.1.2. %s</p>' % inline(joined(summary[0])[len(HEADLINE) :]),
+        '<div class="opening"><p>This is about MoE 0.1.2, not about the current MoE %s. %s</p>'
+        % (VERSION, inline(joined(summary[0])[len(HEADLINE) :])),
         "<p>Measured by us on %s, one engine after the other, on the same machine with the same prompts. "
         '<a href="#comparison">All rows, settings and how close the answers are</a></p></div>' % esc(measured.group(1)),
         '<div class="charts">',
@@ -414,6 +426,98 @@ def speed_section(text):
         "</section>",
     ]
     return out, text.replace(summary[0], "", 1)
+
+
+# --------------------------------------------------------------------------------------
+# A file under docs/ as part of the page
+# --------------------------------------------------------------------------------------
+
+
+def scroll_box(label):
+    """A wide table scrolls by itself; with the keyboard too, so it can take the focus."""
+    return '<div class="scroll" role="region" tabindex="0" aria-label="Table: %s">' % esc(label)
+
+
+def document_table(lines, label, source):
+    head_cells, body = table_cells(lines, source)
+    own = [content.startswith(OWN_ENGINE) for content in head_cells]
+    out = [scroll_box(label), '<table class="wide">' if len(head_cells) > 5 else "<table>", "<thead><tr>"]
+    out += ['<th scope="col"%s>%s</th>' % (' class="own"' if mine else "", inline(content))
+            for content, mine in zip(head_cells, own)]
+    out.append("</tr></thead><tbody>")
+    for row in body:
+        out.append('<tr><th scope="row">%s</th>' % inline(row[0]))
+        out += ['<td class="num%s">%s</td>' % (" own" if mine else "", inline(content))
+                for content, mine in zip(row[1:], own[1:])]
+        out.append("</tr>")
+    out.append("</tbody></table></div>")
+    return out
+
+
+def document(text, label, source):
+    """Headings, paragraphs, lists, tables and quotes of a Markdown text; headings one level lower."""
+    out, prose, title = [], [], label
+
+    def flush():
+        """Text between headings and tables; in two columns if there is more than one piece of it."""
+        if prose:
+            pieces = sum(max(1, piece.count("<li>")) for piece in prose)
+            out.append('<div class="prose%s">%s</div>' % (" wide" if pieces > 1 else "", "\n".join(prose)))
+            del prose[:]
+
+    for block in blocks(text):
+        lines = block.split("\n")
+        if lines[0].startswith("#"):
+            flush()
+            level = len(lines[0]) - len(lines[0].lstrip("#"))
+            title = lines[0].lstrip("# ")
+            out.append("<h%d>%s</h%d>" % (level + 1, inline(title), level + 1))
+        elif lines[0].startswith("|"):
+            flush()
+            out += document_table(lines, title, source)
+        elif lines[0].startswith("> "):
+            flush()
+            out.append('<p class="notice">%s</p>' % inline(joined("\n".join(line.lstrip("> ") for line in lines))))
+        elif lines[0].startswith("- "):
+            prose.append("<ul>%s</ul>" % "".join("<li>%s</li>" % inline(entry) for entry in list_entries(block)))
+        else:
+            prose.append("<p>%s</p>" % inline(joined(block)))
+    flush()
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# Forecast
+# --------------------------------------------------------------------------------------
+
+FORECAST_TITLE = re.compile(r"# (Expected speed of (\d+\.\d+\.\d+))")
+FORECAST_WARNING = "> **Calculated, not measured.**"
+
+
+def forecast_version(text):
+    """The version the forecast is about, as its title says."""
+    match = FORECAST_TITLE.fullmatch(text.split("\n", 1)[0].strip())
+    if match is None:
+        fail(FORECAST_FILE, "the title does not say of which version the expected speed is")
+    return match.group(2)
+
+
+def forecast_section(text):
+    """The whole file, whatever rows and columns it has. It has to begin with the warning and to hold a table."""
+    version = forecast_version(text)
+    body = text.split("\n", 1)[1] if "\n" in text else ""
+    parts = blocks(body)
+    if not parts or not parts[0].startswith(FORECAST_WARNING):
+        fail(FORECAST_FILE, "the warning [Calculated, not measured.] is not right below the title")
+    if not any(part.startswith("|") for part in parts):
+        fail(FORECAST_FILE, "there is no table")
+    if "```" in body or any(line.startswith("# ") for line in body.split("\n")):
+        fail(FORECAST_FILE, "a second title or a block of code has no place on the page")
+    title = "Expected speed of %s: calculated, not measured" % version
+    out = ['<section class="comparison" aria-labelledby="expected">', '<h2 id="expected">%s</h2>' % esc(title)]
+    out += document(body, title, FORECAST_FILE)
+    out.append("</section>")
+    return out
 
 
 # --------------------------------------------------------------------------------------
@@ -535,14 +639,18 @@ def load(repo, name):
         raise validate.UsageError("%s can not be read: %s" % (name, type(error).__name__))
 
 
-def front(comparison, accuracy):
+def front(comparison, accuracy, forecast=None):
     """(HTML of everything above the full comparison, text that is left for it)."""
-    out = head()
-    out += contents(accuracy is not None)
+    # Without the charts of what is measured there is no forecast either.
+    forecast = None if accuracy is None else forecast
+    out = head(forecast is not None)
+    out += contents(accuracy is not None, forecast is not None)
     out.append("<main>")
     out += quick_start()
     if accuracy is None:
         return out, comparison
     check_facts({COMPARISON_FILE: comparison, ACCURACY_FILE: accuracy})
     speed, rest = speed_section(comparison)
+    if forecast is not None:
+        speed += forecast_section(forecast)
     return out + speed + accuracy_section(accuracy), rest

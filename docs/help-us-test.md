@@ -4,6 +4,8 @@
 not turn on any more. Since then we have built switches that should make MoE faster, and nobody knows whether they do. If you
 have the right machine, an hour of it would tell us more than we can compute.
 
+The version to test is **0.3.0**. It has never run on a real device.
+
 ## Read this first
 
 > - **It is full load for the GPU and the memory, for up to 45 minutes.** We do not know why our machine failed, and we cannot rule out
@@ -24,7 +26,7 @@ AMD Ryzen AI Max+ with Radeon 8060S and 128 GB, Linux, and RADV of Mesa 26.3.2. 
 
 Every step alone is already useful. Stop wherever you like.
 
-1. **[Install](install.md) and start it** with `scripts/serve.sh`, which turns nearly all switches on. From 0.2.6 on, run
+1. **[Install](install.md) and start it** with `scripts/serve.sh`, which turns nearly all switches on. Run
    `scripts/serve.sh --prepare` once before; without it the first start uses other weights (`--accuracy plain`). Does it start, and
    does it answer? If not, the message it ends with is what we need, and whether `scripts/serve.sh --switches-off` does.
 2. **Ask it something** and look at `timings` in the answer.

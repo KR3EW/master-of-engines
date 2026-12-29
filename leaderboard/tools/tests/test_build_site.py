@@ -911,8 +911,83 @@ class Charts(SiteCase):
         self.assertIn("Nothing new in 0.2.2 or later has ever run on a real device", text)
         self.assertIn("The last version with measured speed is 0.2.0", text)
         self.assertIn("computed on a CPU", text)
+        self.assertIn("The current version is %s . Its speed is not measured." % front.VERSION, text)
+        self.assertIn("This is about MoE 0.1.2, not about the current MoE %s." % front.VERSION, text)
         # The paragraph that moved up is on the page once.
         self.assertEqual(text.count("it was never alone in front"), 1)
+
+
+class Forecast(Charts):
+    """The forecast stands below the measured speed, apart from it, with whatever rows and columns it has."""
+
+    TEXT = (
+        "# Expected speed of 9.8.7\n\n> **Calculated, not measured.** No device\n> has run it.\n\nOne <machine>.\n\n"
+        "| Tokens per second | Usual | Best |\n|---|---:|---:|\n| Writing | 4321 to 4322 | **5432** |\n\n"
+        "## Several users\n\n| | Usual |\n|---|---:|\n| 2 users | no value |\n\n- [measured](comparison.md)\n- lower\n"
+    )
+
+    def setUp(self):
+        Charts.setUp(self)
+        self.texts["docs/expected-speed.md"] = self.TEXT
+
+    def test_it_stands_apart_below_the_measured_speed(self):
+        page_text = self.page()
+        page = parse(page_text)
+        self.assertEqual((page.errors, page.stack), ([], []))
+        order = [page_text.index('id="%s"' % name) for name in ("speed", "expected", "accuracy", "comparison")]
+        self.assertEqual(order, sorted(order))
+        section = page_text[page_text.index('aria-labelledby="expected"') : page_text.index('aria-labelledby="accuracy"')]
+        self.assertIn('<h2 id="expected">Expected speed of 9.8.7: calculated, not measured</h2>', section)
+        self.assertIn('<p class="notice"><strong>Calculated, not measured.</strong> No device has run it.</p>', section)
+        self.assertIn("One &lt;machine&gt;.", section)
+        self.assertIn('<td class="num">4321 to 4322</td>', section)
+        self.assertIn("<h3>Several users</h3>", section)
+        self.assertIn('<td class="num">no value</td>', section)
+        self.assertIn('href="%sdocs/comparison.md"' % front.DOCS_URL, section)
+        # Its numbers are nowhere else, above all in no chart.
+        for value in ("4321", "5432"):
+            self.assertEqual((page_text.count(value), section.count(value)), (1, 1))
+        self.assertEqual(page_text.count('href="#expected"'), 2)
+
+    def test_a_forecast_that_is_not_marked_stops_the_build(self):
+        for old, new, expected in (
+            ("# Expected speed of 9.8.7", "# Expected speed", "of which version"),
+            ("# Expected speed of 9.8.7", "# Speed of 9.8.7", "of which version"),
+            ("> **Calculated, not measured.**", "> **Measured.**", "warning"),
+            ("> **Calculated, not measured.** No device\n> has run it.\n\n", "", "warning"),
+            ("| 4321 to 4322 |", "|", "different length"),
+            ("- lower", "```\nx\n```", "block of code"),
+        ):
+            with self.subTest(old=old, new=new):
+                self.refused("docs/expected-speed.md", old, new, expected)
+        self.texts["docs/expected-speed.md"] = self.TEXT.replace("|", "/")
+        self.write()
+        self.assertEqual(self.build()[0], 2)
+
+    def test_without_the_file_nothing_points_to_it(self):
+        del self.texts["docs/expected-speed.md"]
+        self.assertNotIn("#expected", self.page())
+
+
+class CurrentVersion(unittest.TestCase):
+    """README, page and forecast are about the same version."""
+
+    def test_the_readme_names_it_and_says_that_it_is_not_measured(self):
+        readme = source("README.md")
+        self.assertIn("**Status: %s, early and not measured.**" % front.VERSION, readme)
+        self.assertIn("# loads %s and checks it" % front.VERSION, readme)
+        self.assertLess(readme.index("The same numbers as a table"),
+                        readme.index("### Expected speed of %s: calculated, not measured" % front.VERSION))
+
+    def test_the_readme_shows_both_projection_tables_unchanged(self):
+        section = source("README.md").split("### Expected speed of ", 1)[1].split("\n## ", 1)[0]
+        forecast = source("docs/expected-speed.md").split("\n## Scenario projections", 1)[1].split("\n## ", 1)[0]
+        rows = [line for line in forecast.splitlines() if line.startswith("|")]
+        self.assertEqual(sum(line.startswith("|---") for line in rows), 2)
+        self.assertEqual([line for line in section.splitlines() if line.startswith("|")], rows)
+
+    def test_the_forecast_is_about_it(self):
+        self.assertEqual(front.forecast_version(source("docs/expected-speed.md")), front.VERSION)
 
 
 class FrontPage(SiteCase):
@@ -925,6 +1000,9 @@ class FrontPage(SiteCase):
         with open(os.path.join(self.out, "index.html"), encoding="utf-8") as handle:
             self.text = handle.read()
         self.parsed = parse(self.text)
+
+    def test_it_has_the_forecast(self):
+        self.assertEqual(self.text.count('<h2 id="expected">'), 1)
 
     def test_it_has_the_charts_and_no_foreign_parts(self):
         found = Bars()

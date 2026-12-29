@@ -21,9 +21,9 @@
 
 | | |
 |---|---|
-| [Comparison](comparison.md) | seven engines on one machine, measured, and how to repeat it |
+| [Comparison](comparison.md) | seven engines on one machine, measured with MoE 0.1.2, and how to repeat it |
 | [Measurements of 0.2.0](measurements-0.2.0.md), [of 0.1.2](measurements-0.1.2.md) | our own versions, measured |
-| [Expected speed of 0.3.0](expected-speed.md) | a forecast: calculated, not measured |
+| [Expected speed of 0.3.0](expected-speed.md) | the current version. A forecast: calculated, not measured |
 | [Accuracy](accuracy.md) | how far the fast mode is from the original weights |
 | [Measure the accuracy yourself](measure-accuracy.md) | `moe logits`: all logits at positions you name, and how to compare them |
 | [Methodology](methodology.md) | how the benchmark works, and what it cannot do |

@@ -56,7 +56,7 @@ if [ "$WHAT" = refuses ]; then
 fi
 
 expect 0 "$S/install.sh" --dry-run
-says "would install 0.2.6"
+says "would install 0.3.0"
 empty_home
 passed "--dry-run writes nothing"
 
@@ -89,8 +89,8 @@ for f in .cache/moe/x models/m/params.json .local/share/moe-models/y; do echo ke
 
 expect 0 "$S/install.sh"
 says "Installed"
-[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.6" ] || fail "the link does not start the program"
-passed "0.2.6 is installed and starts"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.3.0" ] || fail "the link does not start the program"
+passed "0.3.0 is installed and starts"
 
 M="$D/current/moe"
 expect 0 "$M" doctor
@@ -103,7 +103,7 @@ says "is installed already"
 passed "a second time changes nothing"
 
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
-says "$D/current/moe serve --model $HOME/models/m --device-profile $S/radeon-8060s-all-0.2.6.json --kernel-cache"
+says "$D/current/moe serve --model $HOME/models/m --device-profile $S/radeon-8060s-all-0.3.0.json --kernel-cache"
 says "--pass-rule cost --join-prompts 8 --copy-blocks --users 4"
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --grow-context --pass-rule=count
 says "--join-prompts 8 --grow-context --pass-rule=count"
@@ -142,7 +142,7 @@ passed "a model that is none is refused by the server (status $got)"
 # The released program makes the weights, without a GPU. The other file, that of --head-screen, does not
 # exist for a model this small.
 grep MemAvailable /proc/meminfo 2>/dev/null || true
-packs() { (cd "$HOME/.cache/moe" && find . -name '*.moepack' | sort | xargs ls -i && find . -name '*.moepack' | sort | xargs sha256sum); }
+packs() { (cd "${XDG_CACHE_HOME:-$HOME/.cache}/moe" && find . -name '*.moepack' | sort | xargs ls -i && find . -name '*.moepack' | sort | xargs sha256sum); }
 one_pack() {
   [ "$(find "$HOME/.cache/moe" -name "$1-*.moepack" -size +0 | wc -l)" -eq 1 ] || fail "not one file of $1: $(ls -l "$HOME/.cache/moe")"
 }
@@ -173,21 +173,56 @@ passed "moe prepare makes the weights of fast and near, and a second call nothin
 # That covers the parser and what is checked before the model is loaded. It does not cover share_passes,
 # which runs only after loading and refuses --pass-users and --draft-users beside --pass-rule cost or count.
 # serve.sh refuses these itself; for that and more about the calls: test-serve.sh.
+# More options to try can be named; $plain is what the program says about the model.
+plain=""
 takes_the_options() {
-  local plain more
+  local more
   expect 1 "$S/serve.sh" "$HOME/models/m" --plan-only
   plain="$(tail -n 1 <<<"$out")"
   for more in "--users 4" "--accuracy close" "--users 4 --accuracy=close" "--accuracy close --pass-users 3" \
-    "--grow-context" "--users 2 --grow-context" "--grow-context --copy-blocks" "--users 4 --tuned"; do
+    "--grow-context" "--users 2 --grow-context" "--grow-context --copy-blocks" "--users 4 --tuned" "$@"; do
     # shellcheck disable=SC2086 # several words on purpose
     expect 1 "$S/serve.sh" "$HOME/models/m" --plan-only $more
     [ "$(tail -n 1 <<<"$out")" = "$plain" ] || fail "refused for its options: $more"
   done
 }
-takes_the_options
-passed "0.2.6 takes the options serve.sh gives it"
+takes_the_options --copy-numbered "--users 4 --copy-numbered" "--first-token-first on"
+passed "0.3.0 takes the options serve.sh gives it"
 
-# Newer scripts with the version before: it does not start with a switch it does not know, so it has to get
+# From 0.2.6: with these scripts it keeps its own switches. After the update a service that was written for it
+# still starts, and the weights it made are used again.
+export XDG_CACHE_HOME="$W/update"
+mkdir "$XDG_CACHE_HOME"
+expect 0 "$S/install.sh" --version 0.2.6
+says "before: 0.3.0"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.6" ] || fail "0.2.6 is not in use"
+expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
+says "--device-profile $S/radeon-8060s-all-0.2.6.json --kernel-cache"
+says "--pass-rule cost --join-prompts 8 --copy-blocks --users 4"
+takes_the_options
+[ "$(sha256sum <"$S/radeon-8060s-all-0.2.6.json" | cut -d ' ' -f 1)" = a6fdf306bb00d53465ced376d81668a6d2ae4d3c7d090df82247311b62f022aa ] ||
+  fail "the file of 0.2.6 was changed; put new switches into that of a newer version"
+expect 0 "$S/serve.sh" --prepare "$TINY" --head-screen off
+says '"made":true,"name":"fast-v1"'
+old="$(packs)"
+expect 0 "$S/install.sh"
+says "before: 0.2.6"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.3.0" ] || fail "0.3.0 is not in use after the update"
+expect 0 "$S/serve.sh" --print "$HOME/models/m"
+says "--device-profile $S/radeon-8060s-all-0.3.0.json --kernel-cache"
+expect 1 "$S/serve.sh" "$HOME/models/m" --plan-only
+plain="$(tail -n 1 <<<"$out")"
+expect 1 "$M" serve --model "$HOME/models/m" --device-profile "$S/radeon-8060s-all-0.2.6.json" \
+  --kernel-cache "$D/current/moe-kernel-cache-radeon-8060s/kernel-cache" --pass-rule cost --join-prompts 8 --copy-blocks --plan-only
+[ "$(tail -n 1 <<<"$out")" = "$plain" ] || fail "0.3.0 does not take what a service of 0.2.6 gives it"
+expect 0 "$S/serve.sh" --prepare "$TINY" --head-screen off
+says '"made":false,"name":"fast-v1"'
+[ "$(packs)" = "$old" ] || fail "the weights of 0.2.6 were made again: $(packs)"
+expect 0 "$S/install.sh" --uninstall --version 0.2.6
+unset XDG_CACHE_HOME
+passed "0.2.6 with these scripts gets its own switches; the update to 0.3.0 keeps its weights and its service"
+
+# An older version: it does not start with a switch it does not know, so it has to get
 # its own file. A service that was written for it names that file, which therefore stays as it is.
 expect 0 "$S/install.sh" --version 0.2.5
 [ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.5" ] || fail "0.2.5 is not in use"
@@ -203,10 +238,10 @@ expect 0 "$S/install.sh"
 says "before: 0.2.5"
 says "serve.sh --prepare"
 expect 0 "$S/install.sh" --uninstall --version 0.2.5
-passed "0.2.5 with these scripts gets its own switches; the update to 0.2.6"
+passed "0.2.5 with these scripts gets its own switches; the update to 0.3.0"
 
 expect 0 "$S/install.sh" --version 0.2.0
-says "before: 0.2.6"
+says "before: 0.3.0"
 [ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.0" ] || fail "0.2.0 is not in use"
 expect 0 "$S/serve.sh" --print "$HOME/models/m" --users 4
 says "moe 0.2.0 is installed"
@@ -215,7 +250,7 @@ if grep -qF -e --copy-blocks -e 8060s-all <<<"$out"; then fail "0.2.0 gets switc
 expect 0 "$S/serve.sh" --switches-off --print "$HOME/models/m"
 if grep -qF "is installed" <<<"$out"; then fail "a note nobody needs"; fi
 expect 0 "$S/install.sh"
-[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.6" ] || fail "0.2.6 is not in use again"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.3.0" ] || fail "0.3.0 is not in use again"
 passed "to the old version and back"
 
 echo mine >"$D/versions/0.2.0/mine.txt"
@@ -224,31 +259,31 @@ expect 0 "$S/install.sh" --uninstall --version 0.2.0
 says "was changed after the installation"
 [ -f "$D/versions/0.2.0/mine.txt" ] && [ -f "$D/versions/0.2.0/NOTICE" ] || fail "a file of the user is gone"
 [ ! -e "$D/versions/0.2.0/moe" ] || fail "the program is still there"
-[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.2.6" ] || fail "the other version suffered"
+[ "$("$HOME/.local/bin/moe" --version)" = "moe 0.3.0" ] || fail "the other version suffered"
 expect 1 "$S/install.sh" --version 0.2.0
 says "Nothing was changed"
 passed "--uninstall leaves files that were added or changed"
 
 # A list that leads out of the directory is not followed.
-cp "$D/versions/0.2.6/installed.sha256" "$W/list"
-printf '%064d  ../../../../../models/m/params.json\n' 0 >>"$D/versions/0.2.6/installed.sha256"
-expect 0 "$S/install.sh" --uninstall --version 0.2.6
+cp "$D/versions/0.3.0/installed.sha256" "$W/list"
+printf '%064d  ../../../../../models/m/params.json\n' 0 >>"$D/versions/0.3.0/installed.sha256"
+expect 0 "$S/install.sh" --uninstall --version 0.3.0
 says "has no sound list"
-[ -e "$D/versions/0.2.6/moe" ] || fail "files were removed by a list that is not sound"
-cp "$W/list" "$D/versions/0.2.6/installed.sha256"
+[ -e "$D/versions/0.3.0/moe" ] || fail "files were removed by a list that is not sound"
+cp "$W/list" "$D/versions/0.3.0/installed.sha256"
 passed "a list that leads out of its directory is refused"
 
 if [ -d /proc/self ]; then
   # Something in the directory that runs for a while.
-  cp "$BASH" "$D/versions/0.2.6/busy"
-  "$D/versions/0.2.6/busy" -c 'while :; do sleep 1; done' &
+  cp "$BASH" "$D/versions/0.3.0/busy"
+  "$D/versions/0.3.0/busy" -c 'while :; do sleep 1; done' &
   sleeper=$!
   sleep 1
-  expect 1 "$S/install.sh" --uninstall --version 0.2.6
+  expect 1 "$S/install.sh" --uninstall --version 0.3.0
   says "is running"
   kill "$sleeper"
   wait "$sleeper" 2>/dev/null || true
-  rm -f "$D/versions/0.2.6/busy"
+  rm -f "$D/versions/0.3.0/busy"
   passed "nothing is removed while it runs"
 fi
 

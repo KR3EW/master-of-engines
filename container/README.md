@@ -7,8 +7,8 @@ your machine is changed.
 There is no image to download. You build it yourself, and nothing for that needs the GPU:
 
 ```sh
-docker build -t moe:0.2.6 -f container/Containerfile scripts
-docker run --rm moe:0.2.6                 # moe doctor: opens no device
+docker build -t moe:0.3.0 -f container/Containerfile scripts
+docker run --rm moe:0.3.0                 # moe doctor: opens no device
 ```
 
 To run the server, see the first lines of [compose.yaml](compose.yaml). Among them is `moe prepare`, once before the first
@@ -28,14 +28,14 @@ refuses to start. For those, put one of these lists in the place of the four lin
       - --join-prompts=8
       - --accuracy=close
 # like scripts/serve.sh --users 2 --grow-context --max-context 262144
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.2.6.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.0.json
       - --pass-rule=cost
       - --join-prompts=8
       - --users=2
       - --grow-context
       - --max-context=262144
 # like scripts/serve.sh --users 4 --pass-users 3
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.2.6.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.0.json
       - --join-prompts=8
       - --copy-blocks
       - --users=4

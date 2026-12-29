@@ -8,6 +8,10 @@ or nothing. **None of the switches
 has ever run on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are
 only counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.
 
+0.3.0 has the same switches as 0.2.6. Its two new options of `moe serve`, `--copy-numbered` and `--first-token-first`, are off everywhere
+unless you name them, and `moe tune` does not measure them. What an older version measured does not count for 0.3.0: run
+`moe tune` again after the update.
+
 ```sh
 moe tune  --model "$MODEL" --kernel-cache "$CACHE"           # up to 45 minutes
 moe serve --model "$MODEL" --kernel-cache "$CACHE" --device-profile radeon-8060s --tuned
