@@ -32,9 +32,10 @@ The times are computed from the speed of 0.2.0, not measured. Near the limit not
 with what is left. The switch that promises most is measured first. Before the model is loaded, `moe tune` says how many
 switches it has time for and which have to wait, and at the end which are still open.
 
-- Without `--allow-rounding` one call should do for everything, with two exceptions. With eight users `mtp_context` waits
-  for a second one. With four users more switches follow if `--pass-rule cost` wins, and some of them can wait too.
-- With `--allow-rounding` one user may need a second call, and eight users do.
+- Without `--allow-rounding` one call should do for everything, with two exceptions. With eight users four switches may
+  have to wait: `small_ones_users`, `eight_rows_quad4`, `gdp_waves_users` and `mtp_context`. With four users more switches
+  follow if `--pass-rule cost` wins, and some of them can wait too.
+- With `--allow-rounding` one or four users may need a second call, and eight users may need three calls.
 - `--quick` with eight users has time for one switch only, `join_prompts`. It promises most there, by far. For everything
   else start without `--quick`.
 

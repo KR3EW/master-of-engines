@@ -1,8 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-These changes have not been measured on a Radeon. Both new server options are off by default.
+**This version has not run on a Radeon.** Both new server options are off by default.
+The speed estimates in the release notes are calculations, not device measurements.
+
+### Before you update from 0.2.6
+
+- Install the kernel cache supplied with this release. The kernels have not changed.
+- If you use `--tuned`, run `moe tune` again. Tuning starts from scratch. Neither choices nor unfinished runs carry over.
+- With `--disk-keep restarts`, expect the first request in each saved conversation to read the conversation again.
+  If you go back, 0.2.6 cannot reuse conversations or tuning results saved by 0.3.0 either.
+- As in 0.2.6, the device profile defaults to `--accuracy fast`. A correction to our earlier advice: with `--copy-blocks`,
+  a change in load can move block boundaries and change individual words even with the same seed.
+
+### What changed
 
 - `moe serve --copy-numbered` can propose text from numbered files in user messages and tool results without
   copying the line numbers. It still verifies every token. It needs drafts and does not work with `--copy-blocks`.
@@ -10,15 +22,14 @@ These changes have not been measured on a Radeon. Both new server options are of
 - With `--first-token-first on`, when no answer is underway, the server can write a first token before reading
   the next waiting prompt. That token can be a control token: the first text may still come later.
 - `moe tune` now tests switches for two and four users according to the passes the selected rule can make.
-  It reports inconclusive comparisons when the mix of pass sizes changes too much. Old writing measurements
-  without row counts are discarded when resuming a tuning run.
+  It reports inconclusive comparisons when the mix of pass sizes changes too much.
 - `scripts/serve.sh` still starts for one user unless you specify `--users`. It now points this out at startup.
   With `--accuracy close` it keeps `--pass-rule cost` and `--join-prompts 8` unless overridden. Conflicting
   options such as `--pass-users` with `--pass-rule cost` now exit with status 2 even with `--print` or `--unit`.
 - When the engine shortens a planned copy block, it now charges its copy budget only for the rows it checks
-  as a block. It no longer counts a short writing pass as a failed block.
+  as a block. It no longer counts a short writing pass as a failed block. This affected 0.2.1-rc.1 through 0.2.6.
 - `moe-bench compare` and the leaderboard no longer treat the end of an answer without text as a winning
-  time to first token. The measured values remain visible.
+  time to first token. This affected versions since 0.1.0. The measured values remain visible.
 
 ## 0.2.6
 
