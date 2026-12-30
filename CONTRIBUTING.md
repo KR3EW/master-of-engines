@@ -75,6 +75,7 @@ python3 -m unittest discover -s leaderboard/tools/tests -t leaderboard/tools
 
 The CI also runs the tests of `moe-vk` on a software Vulkan device (lavapipe, Linux) with the tiny test model;
 locally they need a Vulkan driver and `glslc` (see [crates/moe-vk/README.md](crates/moe-vk/README.md)).
+Without them these tests skip themselves, and cargo still counts them as passed: look for `SKIP` with `-- --show-output`.
 What that device cannot run is listed under
 [Not covered by the CI](docs/device-profile.md#not-covered-by-the-ci).
 
@@ -124,6 +125,13 @@ MOE_INTERPLAY_FROM=126 MOE_INTERPLAY_RUNS=1 cargo test -p moe-engine --test inte
 ```
 
 If you repair something it did not find, take the repair out again and extend the scenes until it does.
+
+These scenes leave `--probe-widths` off. If you change who writes in a pass or what a pass is expected to cost, run its tests too:
+
+```sh
+cargo test -p moe-draft --test probe
+cargo test -p moe-engine --test probe_widths
+```
 
 ## Benchmarks
 

@@ -22,7 +22,7 @@ use crate::model::{
     ConversationId, DraftRequest, DraftSource, DraftToken, ModelDraft, Proposal, Row, RowModel,
     Token, TokenPicker,
 };
-use crate::stats::{SourceStats, Stats, bump, bump_claim};
+use crate::stats::{SourceStats, Stats, bump, bump_claim, count_probe};
 use crate::stop::{FinishReason, StopRules, StopState};
 
 #[cfg(test)]
@@ -276,6 +276,8 @@ pub struct Driver<M: RowModel, P: TokenPicker> {
     tickets: u64,
     /// The conversation that is in every pass ([`Driver::set_first`]).
     first: Option<ConversationId>,
+    /// The next pass tries a width ([`Driver::probe_next`]).
+    probe: bool,
     stats: Stats,
     scratch: Scratch,
     report: PassReport,
@@ -308,6 +310,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             conversations: Vec::new(),
             tickets: 0,
             first: None,
+            probe: false,
             stats,
             scratch: Scratch::default(),
             report: PassReport::default(),
@@ -454,6 +457,13 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         self.first = conversation;
     }
 
+    /// The next pass, and only that one, tries a width: it has the row of every conversation it
+    /// takes ([`Driver::set_shares`]) and no other, so that its time is that of the width.
+    /// Counted in [`Stats::width_probes`]. With copy blocks a different schedule can change tokens.
+    pub fn probe_next(&mut self) {
+        self.probe = true;
+    }
+
     fn index_of(&self, conversation: ConversationId) -> Option<usize> {
         self.conversations.iter().position(|c| c.id == conversation)
     }
@@ -546,11 +556,13 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             conversations,
             tickets,
             first,
+            probe: trying,
             stats,
             scratch: s,
             report,
             clock,
         } = self;
+        let trying = std::mem::take(trying);
         report.rows = 0;
         report.tokens.clear();
         report.finished.clear();
@@ -597,9 +609,11 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         };
         // Copied chains stay within the share of their conversation, so that nobody writes
         // slower because another one copies; alone it is the whole pass.
-        let copies = running == 1
-            || (running == n_active
-                && matches!(cfg.policy, Policy::FixedDepth(1..) | Policy::OneOrTwo));
+        // A pass that tries a width has none, like the narrower ones it stands among.
+        let copies = !trying
+            && (running == 1
+                || (running == n_active
+                    && matches!(cfg.policy, Policy::FixedDepth(1..) | Policy::OneOrTwo)));
         let copy_room = |n: usize| cfg.copy.most_rows(running).saturating_sub(n);
         let drafts = |conv: &Conversation| {
             policy != Policy::Off
@@ -743,6 +757,9 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         // 2. Choose the rows.
         s.selected.clear();
         match policy {
+            // The rows of the conversations alone: the time of the pass is that of the width.
+            // The drafts are not to blame, so nothing is learned about whether they pay.
+            _ if trying => {}
             // Copied rows are sure; the others keep one drafted row each where there is room.
             _ if copying => {
                 let copied = |c: &Cand| c.primary == COPY;
@@ -886,8 +903,13 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         model
             .run_pass(&s.rows, picker, &mut s.picked)
             .map_err(Error::Model)?;
+        let measured = gate.width_measurements(s.rows.len());
         if let Some(t) = started {
             gate.observe_pass(s.rows.len(), clock.seconds() - t + model.ahead_seconds());
+        }
+        if trying {
+            let measured = gate.width_measurements(s.rows.len()) > measured;
+            count_probe(&mut stats.width_probes, s.rows.len(), measured);
         }
         if s.picked.len() != s.rows.len() {
             return Err(Error::ModelOutput {

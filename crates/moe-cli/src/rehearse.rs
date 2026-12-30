@@ -70,6 +70,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("gdp_beside", Prefill("gdp_beside")),
     ("small_experts", Prefill("small_experts")),
     ("expert_space", Prefill("expert_space")),
+    ("compact_experts", Prefill("compact_experts")),
     ("expert_lean", Prefill("expert_lean")),
     ("expert_blocks", Prefill("expert_blocks")),
     ("dense_blocks", Prefill("dense_blocks")),
@@ -77,6 +78,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("half_gdp", Prefill("half_gdp")),
     ("half_streams", Prefill("half_streams")),
     ("half_experts", Prefill("half_experts")),
+    ("direct_kv", Prefill("direct_kv")),
     ("eight_rows=quad4", Write("eight_rows", "quad4")),
     ("eight_rows=quad8", Write("eight_rows", "quad8")),
     ("gdp_waves", Write("gdp_waves", "w32")),
@@ -165,6 +167,9 @@ fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
     if has("small_experts") && has("expert_space") {
         return Some("small_experts does not go with expert_space");
     }
+    if has("small_experts") && has("compact_experts") {
+        return Some("small_experts does not go with compact_experts");
+    }
     let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | Write(..)));
     if with.contains(&"accuracy=close") && with.iter().any(kernels) {
         return Some("--accuracy close goes with the kernels of the profile");
@@ -186,6 +191,7 @@ fn whole_sets() -> Vec<Vec<&'static str>> {
         let one = |i: u32, a: &'static str, b: &'static str| if bits >> i & 1 == 0 { b } else { a };
         let left_out = [
             one(0, "small_experts", "expert_space"),
+            one(0, "-", "compact_experts"),
             one(1, "eight_rows=quad4", "eight_rows=quad8"),
             one(2, "mul_add", "-"),
             one(3, "draft_group=together", "draft_group=kept"),

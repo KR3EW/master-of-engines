@@ -1,0 +1,87 @@
+{
+  "threaded": {
+    "seed": 5000,
+    "runs": 120,
+    "requests": 2503,
+    "findings": 0,
+    "events": {
+      "saved": 915,
+      "fetched": 166,
+      "given-up": 202,
+      "evicted": 4226,
+      "paused": 3441,
+      "stopped": 31,
+      "background": 55,
+      "drafts": 505557
+    }
+  },
+  "simulated_clock": {
+    "seed": 1000300,
+    "runs": 6000,
+    "requests": 96802,
+    "findings": 0,
+    "events": {
+      "probes of 3": 1285,
+      "probes of 4": 142,
+      "probes of 5": 1727,
+      "probes of 6": 492,
+      "probes of 7": 93,
+      "probes of 8": 38,
+      "probes measured": 3777,
+      "engines with 9+ tries of a width": 103,
+      "probes, first token first on": 1611,
+      "probes, join on": 1814,
+      "probes, background on": 708,
+      "probes, priority on": 2339,
+      "probes, engine read together": 495,
+      "probes, engine had first token passes": 1232,
+      "probes, engine short of memory": 1025,
+      "probes, engine fetched from disk": 712,
+      "probes after a restart": 925,
+      "probes, engine copied": 1063,
+      "probes, engine had blocks": 773,
+      "probes, requests ask for rules": 1052,
+      "copied passes": 3091536,
+      "copied rows accepted": 9989007,
+      "copied chains broken": 220539,
+      "copied from texts": 114304,
+      "passes over eight rows": 34284,
+      "written to disk": 33131,
+      "back from disk": 4894,
+      "left while the disk was at it": 329,
+      "given up on the disk": 4975,
+      "closed for memory": 41796,
+      "paused for memory": 1350,
+      "set back for memory": 10081,
+      "ended for memory": 1002,
+      "background stopped": 216,
+      "read together": 762,
+      "read in between": 48151,
+      "first token first": 3140,
+      "drafts for several": 982519,
+      "drafts accepted": 22108034,
+      "continued": 38104
+    }
+  },
+  "controls": {
+    "runs_per_case": 1500,
+    "unchanged": {},
+    "stop_four_tokens_late": {
+      "refused": 149,
+      "wrong_answer": 3
+    },
+    "broken_resume": {
+      "stalled": 65
+    },
+    "probe_with_waiting_prompt": {
+      "probe_not_alone": 14
+    },
+    "no_probe_limit": {
+      "too_many_probes": 2264
+    },
+    "probe_with_draft_or_copy_rows": {
+      "probe_not_alone": 526,
+      "too_many_probes": 74
+    }
+  }
+}

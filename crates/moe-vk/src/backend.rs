@@ -4350,7 +4350,7 @@ impl VkBackend {
         let device_draw = picker
             .as_ref()
             .and_then(|p| p.sampling(conversation))
-            .filter(|(params, _)| device_drawable(params));
+            .filter(|(params, _)| draft_drawable(params));
         if let Some((params, seed)) = &device_draw {
             let draws: Vec<_> = (0..steps)
                 .map(|k| sample_spec(params, *seed, (len + 1 + k) as Position))
@@ -5765,10 +5765,18 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     parts
 }
 
-/// Whether the head can draw for these sampler settings on the device (no
-/// nucleus filter, no logit bias).
-fn device_drawable(params: &moe_sample::SamplerParams) -> bool {
+/// Keep the draft path unchanged: using a short list instead of the full
+/// draft head can change the proposal, even for a greedy draw.
+fn draft_drawable(params: &moe_sample::SamplerParams) -> bool {
     params.top_p >= 1.0 && params.logit_bias.is_empty()
+}
+
+/// The target head chooses a greedy maximum before applying any filters.
+/// Invalid parameters still go to the host for the sampler's error.
+fn device_drawable(params: &moe_sample::SamplerParams) -> bool {
+    params.logit_bias.is_empty()
+        && (params.top_p == 1.0 || params.temperature == 0.0)
+        && params.validate().is_ok()
 }
 
 /// The draw of the head for the sampler, the seed and the position of the
@@ -5828,5 +5836,42 @@ pub fn matrix_ref(m: MatRef, plan: RowPlan) -> MatrixRef {
         rows: m.rows,
         cols: m.cols,
         plan,
+    }
+}
+
+#[cfg(test)]
+mod draw_tests {
+    use super::device_drawable;
+    use moe_sample::SamplerParams;
+
+    #[test]
+    fn greedy_target_does_not_need_logits_for_a_nucleus_filter() {
+        let mut p = SamplerParams {
+            top_p: 0.9,
+            top_k: 17,
+            min_p: 0.1,
+            ..SamplerParams::greedy()
+        };
+        for mass in [0.9, f32::MIN_POSITIVE, 1.0] {
+            p.top_p = mass;
+            assert!(device_drawable(&p), "top_p={mass}");
+            assert_eq!(super::draft_drawable(&p), mass == 1.0);
+            // Greedy ties use the lower token id, before any filter.
+            let pick = moe_sample::sample(&[0.0, 2.0, 2.0], &p, 4, 17).unwrap();
+            assert_eq!(pick.token, 1);
+        }
+        for mass in [0.0, -0.5, 1.1, f32::NAN] {
+            p.top_p = mass;
+            assert!(!device_drawable(&p));
+        }
+        p.top_p = 0.9;
+        p.temperature = 1.0;
+        assert!(!device_drawable(&p));
+        p.temperature = 0.0;
+        p.min_p = f32::NAN;
+        assert!(!device_drawable(&p));
+        p.min_p = 0.1;
+        p.logit_bias.push((1, f32::NEG_INFINITY));
+        assert!(!device_drawable(&p));
     }
 }

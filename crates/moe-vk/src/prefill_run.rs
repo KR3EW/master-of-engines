@@ -41,6 +41,7 @@ use crate::trunkgen::TrunkKey;
 
 use super::PageRun;
 use super::attn::{PfAttnKernel, PfAttnKey};
+use super::f16::attn::direct_kv;
 use super::gdpseq::GdpKernel;
 use super::kern::{
     PC_UNIT_OFFSET, PfDownKey, PfEpilogue, PfKey, PfProdKey, RouteLayout, RowSource, Tiling,
@@ -211,6 +212,10 @@ pub struct PrefillOptions {
     /// With `pair` = `H128v` and the record of the profile: spare values between the packed inner
     /// rows of the experts ([`super::f16::record::spaced`]).
     pub expert_space: bool,
+    /// With `pair` = `H128v` and the record of the profile: the buffer between the two expert
+    /// products holds their packed rows only ([`super::f16::record::InnerRows`]). Not with
+    /// `small_experts` or `audit`.
+    pub compact_experts: bool,
     /// With `pair` = `H128v` and the record of the profile: the packed activations of the first
     /// product in blocks of 16 x 16 ([`super::f16::pair::blocks`]).
     pub expert_blocks: bool,
@@ -225,6 +230,10 @@ pub struct PrefillOptions {
     /// Store the outputs of the routed experts as FP16 until they are added ([`super::half`]).
     /// With `pair` = `H128v` and the record of the profile. Rounds differently.
     pub half_experts: bool,
+    /// Pack the keys and values of earlier positions straight from their pages instead of copying
+    /// them into the mirror first ([`super::f16::attn::direct_kv`]). With the union attention on
+    /// packed records. Chunks it does not fit take the copies and say why. The same bits.
+    pub direct_kv: bool,
 }
 
 impl Default for PrefillOptions {
@@ -291,15 +300,50 @@ impl Default for PrefillOptions {
             ppair: false,
             last_only: false,
             expert_space: false,
+            compact_experts: false,
             expert_lean: false,
             expert_blocks: false,
             even_rows: false,
             half_gdp: false,
             half_streams: false,
             half_experts: false,
+            direct_kv: false,
             expert_slice: None,
         }
     }
+}
+
+impl PrefillOptions {
+    /// Words of the buffer between the two expert products, without the error flag: for the
+    /// memory plan and for the allocation.
+    pub(crate) fn inner_words(&self, pairs: u64, hidden: u64) -> u64 {
+        if self.compact_experts {
+            super::f16::record::InnerRows::compact_words(pairs, self.expert_space)
+        } else {
+            pairs * hidden
+        }
+    }
+
+    /// Refuses `compact_experts` beside what uses the place it gives up: other pairs keep unpacked
+    /// rows or read elsewhere, small tiles have addresses of their own, and a check looks at
+    /// unpacked copies of the first rows.
+    pub(crate) fn check_compact(&self) -> Result<()> {
+        if self.compact_experts
+            && (self.pair != Some(super::f16::pair::Choice::H128v)
+                || self.small_experts
+                || self.audit.is_some())
+        {
+            return Err(compact_err());
+        }
+        Ok(())
+    }
+}
+
+fn compact_err() -> Error {
+    region_err(
+        "compact_experts needs the pair h128v, its record and packed operands, without small \
+         expert tiles and without copies for checks",
+    )
 }
 
 /// Where the state of a chunk comes from and goes to.
@@ -361,6 +405,8 @@ struct Seg {
     new: Vec<Vec<PageRun>>,
     /// Pages of its MTP rows.
     mtp: Option<Vec<PageRun>>,
+    /// With `direct_kv`, where it fits: the stretches of `old`, per attention layer.
+    direct: Option<Vec<Vec<direct_kv::Run>>>,
 }
 
 /// Words of the snapshot table of a chunk, and of the tables of all parts of a shared one.
@@ -731,12 +777,14 @@ pub struct ChunkReport {
     pub keys_scored: u64,
     /// Seconds spent planning and recording.
     pub prepare_s: f64,
+    /// With `direct_kv`: what of it this chunk did.
+    pub direct_kv: Option<direct_kv::Done>,
 }
 
 impl ChunkReport {
     /// As JSON.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "rows": self.rows,
             "base": self.base,
             "submissions": self.run.submissions,
@@ -756,7 +804,11 @@ impl ChunkReport {
             "selecting_rows": self.selecting_rows,
             "keys_scored": self.keys_scored,
             "prepare_s": self.prepare_s,
-        })
+        });
+        if let Some(done) = &self.direct_kv {
+            out["direct_kv"] = done.to_json();
+        }
+        out
     }
 }
 
@@ -996,6 +1048,13 @@ impl Prefill {
             }
         }
         let watched = opts.capture_streams || opts.audit.is_some();
+        opts.check_compact()?;
+        // The size of the buffer is that of these records.
+        if opts.compact_experts
+            && !super::f16::record::accepts(&model.moe.experts_shape(), generation.layout)
+        {
+            return Err(compact_err());
+        }
         if opts.half_gdp
             && (watched
                 || !(opts.pdense_x && opts.pdense_wide && opts.pgdp_fold)
@@ -1018,6 +1077,12 @@ impl Prefill {
         if (opts.half_gdp || opts.half_streams || opts.half_experts) && !super::f16::compile_only()
         {
             gpu.check_half_buffers()?;
+        }
+        let packs = |u: super::f16::attn::UnionOptions| direct_kv::fits(&u.products);
+        if opts.direct_kv && !opts.attn_union.is_some_and(packs) {
+            return Err(region_err(
+                "direct_kv needs the attention over packed records (p64 or p64m)",
+            ));
         }
         let regions = PfRegions::new(model, rows, opts.half_gdp, opts.half_streams)?;
         let a = attn_shape(desc, &desc.attn);
@@ -1084,7 +1149,7 @@ impl Prefill {
             } else {
                 (u64::from(qb) * ctx).max(4) * 4
             },
-            (pairs * u64::from(es.hidden)).max(4) * 4 + flag,
+            opts.inner_words(pairs, u64::from(es.hidden)).max(4) * 4 + flag,
             (pairs * u64::from(es.latent)).max(4) * 4 + flag,
             u64::from(route.words()) * 4,
             (moe_layers.max(1) * 4) * 4,
@@ -2181,10 +2246,13 @@ impl Prefill {
                             packed,
                             direct,
                             vector,
-                            space,
-                            o.expert_lean,
-                            o.half_experts,
-                            o.expert_blocks,
+                            super::f16::record::Form {
+                                space,
+                                lean: o.expert_lean,
+                                half: o.half_experts,
+                                blocks: o.expert_blocks,
+                                compact: o.compact_experts,
+                            },
                         )?
                     }
                 } else if !generation.is_standard() {
@@ -2255,6 +2323,19 @@ impl Prefill {
         let mut ups = Vec::new();
         let mut actives = Vec::new();
         let mut downs = Vec::new();
+        // Packed pairs have 4096 inner values, all of them.
+        let inner = pack.map(|_| {
+            super::f16::record::InnerRows::of(o.max_rows * es.top_k, space, o.compact_experts)
+        });
+        // The kernels take their bounds from the number of pairs, not from the buffer. Behind the
+        // rows is the error flag; buffers end at a multiple of 16 bytes.
+        if let Some(i) = &inner
+            && gpu.buffer_bytes(self.eh)? != (i.words * 4 + 4).next_multiple_of(16)
+        {
+            return Err(region_err(
+                "the buffer between the expert products has another size than its rows",
+            ));
+        }
         // Preserve the full scan, offsets, part size and costs. Only
         // suppress work whose indirect Y count is provably zero.
         let parts = if matches!(
@@ -2308,6 +2389,9 @@ impl Prefill {
                 pc[4] = 0;
                 pc[11] = if self.audit.is_some() { 256 } else { 0 };
             }
+            if let Some(i) = &inner {
+                i.write_at(&mut pc);
+            }
             ups.push(Piece::plain(
                 Stage::Indirect {
                     work: Work {
@@ -2344,13 +2428,9 @@ impl Prefill {
             if self.pair.is_some() {
                 pc[7] = o.max_rows * es.top_k;
                 pc[8] = ms.experts;
-                if pack.is_some() {
-                    pc[4] = if space {
-                        super::f16::record::spaced_base(pc[7])
-                    } else {
-                        pc[7] * es.hidden
-                    };
-                }
+            }
+            if let Some(i) = &inner {
+                i.read_at(&mut pc);
             }
             if let Some((lb, ap, _)) = listed {
                 actives.push(Piece::plain(
@@ -2831,6 +2911,7 @@ impl Prefill {
                 old: Vec::new(),
                 new: Vec::new(),
                 mtp: None,
+                direct: None,
             });
             tokens.extend_from_slice(p.tokens);
             table.push(p.snapshots.len() as u32);
@@ -2871,6 +2952,14 @@ impl Prefill {
             truncate_all(stores);
             return Err(e);
         }
+        let fallback = match self.opts.direct_kv.then(|| self.stretches(gpu, &segs)) {
+            Some(Ok(runs)) => {
+                segs[0].direct = Some(runs);
+                None
+            }
+            Some(Err(why)) => Some(why),
+            None => None,
+        };
         let cx = Cx {
             model,
             arena: &model.arena,
@@ -2889,6 +2978,14 @@ impl Prefill {
                     report.trunk_bytes += p.weight_bytes;
                     report.dense_macs += p.macs_per_row * u64::from(rows);
                 }
+            }
+            if self.opts.direct_kv {
+                let a = &self.attention;
+                let kv = u64::from(self.opts.max_context) * u64::from(a.idx_dim) * 4;
+                let pieces = groups.iter().flat_map(|g| &g.pieces);
+                let mirror = (self.mirror, kv);
+                let done = direct_kv::count(pieces, mirror, 2 * a.head_dim, fallback);
+                report.direct_kv = Some(done);
             }
             // With re-planning, the first plan cuts at a quarter of the budget:
             // its first submissions run before any measurement of this chunk.
@@ -2923,6 +3020,32 @@ impl Prefill {
             truncate_all(stores);
         }
         result
+    }
+
+    /// With `direct_kv`: whether the whole path takes the copies, whatever the chunk.
+    fn never_direct(&self) -> Option<direct_kv::Fallback> {
+        direct_kv::never(self.opts.store, self.audit.is_some())
+    }
+
+    /// Where the packing kernel finds the rows before the chunk, per attention layer; or why
+    /// all layers of the chunk take the copies.
+    fn stretches(
+        &self,
+        gpu: &Gpu,
+        segs: &[Seg],
+    ) -> std::result::Result<Vec<Vec<direct_kv::Run>>, direct_kv::Fallback> {
+        if let Some(why) = self.never_direct() {
+            return Err(why);
+        }
+        let [seg] = segs else {
+            return Err(direct_kv::Fallback::Parts);
+        };
+        let words = 2 * self.attention.head_dim;
+        let bytes = |b| gpu.buffer_bytes(b).ok();
+        let layers = seg.old.iter();
+        layers
+            .map(|pages| direct_kv::stretches(pages, seg.base, words, bytes))
+            .collect()
     }
 
     /// Room in the stores for the rows of one part, and where its earlier rows are.
@@ -4306,6 +4429,7 @@ impl Prefill {
                             &segs[0].old[*index],
                             0,
                             false,
+                            segs[0].direct.is_none(),
                         )?);
                     }
                     if !i.checked_sub(1).is_some_and(paired_at) {
@@ -4435,6 +4559,7 @@ impl Prefill {
                                 &seg.old[*index],
                                 0,
                                 false,
+                                true,
                             )?);
                         }
                         let (rows, selecting) = (seg.rows, ends(seg) > topk);
@@ -4710,6 +4835,15 @@ impl Prefill {
                                             &label,
                                             super::f16::attn::Part::All,
                                         )?);
+                                        if q0 + sub == 0
+                                            && o.direct_kv
+                                            && self.never_direct().is_none()
+                                        {
+                                            let with = self.pack_runs(
+                                                gpu, kernels, seg, *index, ubufs.wh, &label,
+                                            )?;
+                                            direct_kv::replace(pieces, with)?;
+                                        }
                                         if let Some(pipe) = packed_divide {
                                             let Some(Stage::Work(divide)) =
                                                 pieces.last_mut().map(|p| &mut p.stage)
@@ -4774,6 +4908,7 @@ impl Prefill {
                                 &seg.new[*index],
                                 0,
                                 true,
+                                true,
                             )?);
                         }
                     }
@@ -4804,6 +4939,7 @@ impl Prefill {
                             &ash,
                             &segs[0].new[*index],
                             0,
+                            true,
                             true,
                         )?);
                     }
@@ -5312,15 +5448,59 @@ impl Prefill {
             ));
             // Store index q holds position q + 1.
             if let Some(runs) = &seg.mtp {
-                pieces.extend(self.move_runs(gpu, kernels, &a, runs, 1, true)?);
+                pieces.extend(self.move_runs(gpu, kernels, &a, runs, 1, true, true)?);
             }
         }
         Ok(Group { label, pieces })
     }
 
+    /// Packs the records of a part for the attention: the earlier ones from their pages, those of
+    /// the chunk from the mirror. All of them from there if the chunk took the copies, by the
+    /// same kernel, so that a path only ever uses one.
+    fn pack_runs(
+        &self,
+        gpu: &mut Gpu,
+        kernels: &mut Kernels,
+        seg: &Seg,
+        index: usize,
+        packed: BufferId,
+        label: &str,
+    ) -> Result<Vec<Piece>> {
+        let words = 2 * self.attention.head_dim;
+        let kv_off = self.opts.max_context * self.attention.idx_dim;
+        let base = seg.base as u32;
+        let (pages, first) = match &seg.direct {
+            Some(layers) => (&layers[index][..], base),
+            None => (&[][..], 0),
+        };
+        let new = direct_kv::Run {
+            buffer: self.mirror,
+            word: kv_off + first * words,
+            first,
+            rows: base + seg.rows - first,
+        };
+        let (id, glsl) = direct_kv::source(words)?;
+        let pipe = match gpu.known_pipeline(&id) {
+            Some(p) => p,
+            None => gpu.pipeline(&id, &kernels.compiler.spirv(&glsl)?)?,
+        };
+        let cost = &self.opts.cost;
+        Ok(direct_kv::pieces(
+            pipe,
+            words,
+            pages,
+            new,
+            packed,
+            self.params,
+            cost,
+            label,
+        ))
+    }
+
     /// The rows of runs from their pages to the mirror, or back (`save`); a row lies there at
     /// its position in the run plus `shift`. Copies for `F32` stores, otherwise kernels that
-    /// convert the records.
+    /// convert the records. Without `kv` only the keys of the indexer.
+    #[allow(clippy::too_many_arguments)]
     fn move_runs(
         &self,
         gpu: &mut Gpu,
@@ -5329,16 +5509,18 @@ impl Prefill {
         runs: &[PageRun],
         shift: u64,
         save: bool,
+        kv: bool,
     ) -> Result<Vec<Piece>> {
         let format = self.opts.store;
         let kv_off = self.opts.max_context * shape.idx_dim;
         let mut out = Vec::with_capacity(2 * runs.len());
         for (n, run) in runs.iter().enumerate() {
             let row = run.first + shift;
-            for (kv, (buffer, word), values, base) in [
+            let both = [
                 (false, run.idx, shape.idx_dim, 0),
                 (true, run.kv, 2 * shape.head_dim, u64::from(kv_off)),
-            ] {
+            ];
+            for (kv, (buffer, word), values, base) in both.into_iter().filter(|b| kv || !b.0) {
                 if !format.packed() {
                     let mirror = (self.mirror, (base + row * u64::from(values)) * 4);
                     let page = (buffer, word * 4);

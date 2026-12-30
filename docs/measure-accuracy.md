@@ -19,7 +19,7 @@ Stop the server first: the command loads the model itself.
   all that follow are computed one by one on the path that writes answers, with your next token instead of a drawn one.
 - **The options are those of `moe serve`** for weights, kernels and memory: `--accuracy`, `--prompt-weights`, `--max-context`,
   `--grow-context`, `--device-profile` with a profile file. To measure with all switches for speed, name
-  `scripts/radeon-8060s-all-0.3.0.json` as the profile (with MoE 0.2.6 the file with that number).
+  `scripts/radeon-8060s-all-0.3.1.json` as the profile (with another version the file with its number).
 - **The weights are those you asked for, or it is an error.** A server answers with the usual weights as long as the file of
   `--accuracy fast` is missing. This command makes the file first (that can take an hour; `moe prepare` does it beforehand).
 - **It goes on after an interruption.** Finished files stay, the same call computes the rest. With other options, another version or
@@ -85,6 +85,9 @@ for (at, p), (at_q, q) in zip(one, other):
 print(f"{len(kl)} positions, KL {np.mean(kl):.6f}, median {np.median(kl):.6f}, "
       f"largest {np.max(kl):.4f}, same best token {100 * np.mean(same):.2f} %")
 ```
+
+**To compare two switches, keep the weights the same:** name one `--accuracy` for both, for example `plain`. If a switch should change
+no bit, compare the `sha256` of the files in the two `manifest.json` instead: they have to be equal.
 
 **The reference** has to come from somewhere:
 

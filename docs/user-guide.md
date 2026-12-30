@@ -3,8 +3,9 @@
 How to work with MoE once it is [installed](install.md). Every option and field in detail is in the
 [server reference](server.md).
 
-This guide is for MoE 0.3.0. **That version has not run on a real device,** so nothing here about its speed is measured:
-[what we expect](expected-speed.md), [what we measured with older versions](comparison.md).
+This guide is for MoE 0.3.1. **That version has not run on a real device,** so nothing here about its speed is measured:
+[what we expect](expected-speed.md), [what we measured with older versions](comparison.md),
+[what was checked without a device](verification-0.3.1.md).
 
 The examples call `moe` directly. `MODEL` is the directory of the model, `CACHE` the kernel cache, here as `scripts/install.sh`
 puts it:
@@ -113,7 +114,8 @@ even with the same seed.
 | Option | When |
 |---|---|
 | `--join-prompts 8` | several people ask at the same moment. Prompts are read together; the first one waits a little longer, the last one much shorter |
-| `--first-token-first on` | new in 0.3.0, off by default, not measured on a device. Several people ask at the same moment and the first answer should begin sooner: its first token does not wait while the next prompt is read. With reasoning on that token is not visible yet, and with `--join-prompts 8` there is often no difference. [What to expect](several-users.md#who-waits-for-whom) |
+| `--first-token-first on` | off by default, not measured on a device. Several people ask at the same moment and the first answer should begin sooner: its first token does not wait while the next prompt is read. With reasoning on that token is not visible yet, and with `--join-prompts 8` there is often no difference. [What to expect](several-users.md#who-waits-for-whom) |
+| `--pass-rule cost --probe-widths` | the server's initial estimates keep some users waiting while others write. The server occasionally tries a pass with all writers (up to eight), one row each, to learn what it costs. New in 0.3.1, off by default, not measured on a device. [How it decides](several-users.md#trying-wider-passes) |
 | `--priority asked` | you write while agents work. Requests with `"service_tier":"priority"` begin sooner |
 | `--background auto` | requests with `"service_tier":"flex"` run only while nobody else needs the machine |
 
@@ -173,8 +175,8 @@ Stop the server first. **It puts the GPU and the memory under full load, and MoE
 any time, and the same command goes on from there. The answers stay the same unless you add `--allow-rounding`.
 [All about tuning](tuning.md). Your result would [help us a lot](help-us-test.md).
 
-If your client shows the model files with line numbers and lets it write whole files again, `--copy-numbered` (new in 0.3.0,
-off by default, not measured on a device) can copy the lines without their numbers. It does not go with `--copy-blocks`:
+If your client shows the model files with line numbers and lets it write whole files again, `--copy-numbered` (off by
+default, not measured on a device) can copy the lines without their numbers. It does not go with `--copy-blocks`:
 `moe serve` refuses the two together, and `scripts/serve.sh` leaves out the `--copy-blocks` it would add.
 [How it works](device-profile.md).
 

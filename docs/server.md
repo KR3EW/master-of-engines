@@ -58,7 +58,7 @@ A field with the value `null` counts as absent.
 | `stop` | A string or up to 16 strings. Applied by the server to the answer text (not to reasoning or tool arguments); the stop string is not part of the answer; the generation is cancelled |
 | `seed` | Integer |
 | `temperature` | 0 to 100; 0 is greedy. Absent: see "Sampling defaults" |
-| `top_p` | Above 0, at most 1 |
+| `top_p` | Above 0, at most 1. Without effect at `temperature` 0 |
 | `top_k` | Integer, 0 = off |
 | `min_p` | 0 to 1, 0 = off |
 | `reasoning_effort` | A string. The efforts a model has are listed by its tokenizer file (`low`, `high`, `max` for Mistral 5 Nano; default `high`) and shown in `/health`. A name the model does not have is mapped, not refused: see "Reasoning effort" |
@@ -71,8 +71,8 @@ A field with the value `null` counts as absent.
 | `user` | Used as the cache key when there is no `prompt_cache_key` (hashed in its own name space, so it never equals a `prompt_cache_key`). The request header `X-Client-Request-Id` is not used for this: clients send a new one with every request |
 | `prediction` | `{"type": "content", "content": …}` with a string or a list of `{"type": "text", "text": …}` parts: the answer the client expects (for example a file it is about to have edited). The engine uses it as a draft source: tokens of the prediction are checked in the same pass as the answer, so a good prediction makes the answer faster and a wrong one changes nothing. The answer is always the one the request would get without it |
 | `return_progress` | With `stream: true`: prompt reading progress as SSE comment lines (`: prompt_progress processed=… total=… cached=…`) |
-| `draft` | `true` or `false`: compute draft rows for this request or not. `true` also drafts while more users write than the server is set to draft for, as far as the rows of a pass allow. Absent: the engine decides. The answer is the same either way |
-| `pass_rule` | `limits`, `count` or `cost`: how the writing requests share the rows of a pass (see the device profile). It replaces the setting of the server only while every writing request asks for the same. The answer is the same either way |
+| `draft` | `true` or `false`: compute draft rows for this request or not. `true` also drafts while more users write than the server is set to draft for, as far as the rows of a pass allow. Absent: the engine decides. The answer is the same either way; with `--copy-blocks` single tokens can differ |
+| `pass_rule` | `limits`, `count` or `cost`: how the writing requests share the rows of a pass (see the device profile). It replaces the setting of the server only while every writing request asks for the same. The answer is the same either way; with `--copy-blocks` single tokens can differ |
 | `service_tier` | With `moe serve --background auto` the value `"flex"`: nobody waits for this answer. See "Requests in the background". With `--priority asked` or `auto` also `"priority"` and `"fast"`: somebody waits for it. See "Answers somebody waits for". Everything else: accepted and ignored |
 | `return_token_ids` | `true` adds the ids of the generated tokens: `choices[0].token_ids` in every stream chunk (the tokens since the previous chunk; a chunk can carry none or several) and in the answer without a stream. Absent or `false`: no such field |
 | `continue_final_message` | The last message, an assistant message, is the start of the answer (same as `prefix: true` on that message) |
@@ -474,7 +474,8 @@ with 503.
 others. While another request is there it stops: a writing one after the current pass, with its
 state kept; one whose prompt is read after the current submission, and it goes on from the last
 chunk. Then it runs on at full speed. Its tokens and those of the others are the same as without a
-pause. One request at a time runs in the background, the next one waits. While it is open
+pause, unless `--copy-blocks` is on: then a pause can move a block and change single tokens. One
+request at a time runs in the background, the next one waits. While it is open
 one finished conversation less is held, so at least two are needed (`--hold 2`), and if memory runs
 short it is the first to end, with an error. While others take longer than ten seconds, it gets a
 pass of its own now and then, so that its client sees that it goes on. The default is `off`: the
@@ -516,7 +517,8 @@ of them down. `moe serve --priority asked` heeds `service_tier: "priority"` (or 
 For its first 1,000 tokens, thinking included, such an answer gets two passes for itself for each one it shares with the
 others, and its prompt is read before those of others that wait. After that all write at the same pace again.
 `--priority auto` does the same for conversations of at most a quarter of the longest one beside them, if that one has
-100,000 tokens or more. The default is `off`. The tokens are the same in every case.
+100,000 tokens or more. The default is `off`. The tokens are the same in every case, except that
+with `--copy-blocks` another order of passes can change single ones.
 
 Computed, not measured, 480 tokens beside agents with 500,000 tokens each:
 
@@ -535,7 +537,7 @@ Computed, not measured, 480 tokens beside agents with 500,000 tokens each:
   "Long prompts beside others".
 - **With the other settings:** `flex` gives way to everybody. An answer past `--long-answer-after` keeps its row in every pass.
   All others follow the rule above. `prefill.priority_passes` in `/v1/moe/stats` counts the passes.
-- **With `--first-token-first on`** (needs MoE 0.3.0) a waiting marked request prevents an unmarked answer from
+- **With `--first-token-first on`** a waiting marked request prevents an unmarked answer from
   getting the extra first pass, even with `auto`. The time limit on reading still applies. A short chat that `auto`
   prefers only for its length can wait for that pass, or for several passes if a group starts writing together.
 
@@ -881,6 +883,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   before a prompt that waited, `--first-token-first`; one that begins several answers counts once);
 - `first_token`: time from a request's arrival to its first token (`requests`, `mean_s`, `max_s`,
   `last_s`);
+- `width_probes`, only with [`--probe-widths`](several-users.md#trying-wider-passes): for each number of rows (`rows`) the
+  passes that tried it (`passes`) and those of them whose time counted (`measured`);
 - times (`prefill_seconds`, `pass_seconds`, `mtp_seconds`) and seeds (`seeds_chosen`, `last_seed`).
   `pass_seconds` and `mtp_seconds` are the time of the calls, with what the processor prepares and
   reads for them. **The time in which the GPU has nothing to do is in them,** so what is left between

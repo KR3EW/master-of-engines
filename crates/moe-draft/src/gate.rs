@@ -266,6 +266,60 @@ impl DraftPays {
 /// How much faster a narrower pass must be before conversations take turns.
 const WIDTH_GAIN: f64 = 1.03;
 
+/// At most one pass in so many tries a width ([`Gate::probe_width`]).
+const PROBE_EVERY: u32 = 16;
+
+/// After this many observations the median replaces the starting table.
+/// A former winner may still need a second look after a transient slowdown.
+const PROBE_ENOUGH: usize = 8;
+
+/// Tries of one width, whether or not their times counted.
+const PROBE_TRIES: u32 = 16;
+
+/// The last times of passes with one row count.
+#[derive(Debug, Clone, Copy, Default)]
+struct WidthTimes {
+    last: [f64; PROBE_ENOUGH],
+    seen: u64,
+    tries: u32,
+    /// The full width won a regular decision, even if it still used the starting table.
+    won: bool,
+    skipped: u32,
+}
+
+impl WidthTimes {
+    fn known(&self) -> bool {
+        self.seen >= PROBE_ENOUGH as u64
+    }
+
+    /// The median, once there are enough: the first use of a program or a hiccup in a few of them
+    /// would otherwise keep a width from getting a chance to win.
+    fn usual(&self) -> Option<f64> {
+        let mut sorted = self.last;
+        sorted.sort_unstable_by(f64::total_cmp);
+        let mid = PROBE_ENOUGH / 2;
+        self.known().then(|| (sorted[mid - 1] + sorted[mid]) / 2.0)
+    }
+}
+
+/// State of [`Gate::probe_width`].
+#[derive(Debug, Clone, Default)]
+struct WidthProbes {
+    /// Passes asked about since the last try.
+    since: u32,
+    /// By row count.
+    times: Vec<WidthTimes>,
+}
+
+impl WidthProbes {
+    fn of(&mut self, rows: usize) -> &mut WidthTimes {
+        if self.times.len() < rows {
+            self.times.resize(rows, WidthTimes::default());
+        }
+        &mut self.times[rows - 1]
+    }
+}
+
 /// A candidate row offered to [`Gate::select`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateCandidate {
@@ -359,6 +413,8 @@ pub struct Gate {
     profile: Option<CostProfile>,
     /// Observed pass times by row count: (decayed weight, decayed sum).
     observed: Vec<(f64, f64)>,
+    /// Tries passes of all writing conversations now and then ([`Gate::set_width_probes`]).
+    widths: Option<WidthProbes>,
 }
 
 #[derive(PartialEq)]
@@ -403,6 +459,7 @@ impl Gate {
             conversation_weight: DEFAULT_CONVERSATION_WEIGHT,
             profile: None,
             observed: Vec::new(),
+            widths: None,
         };
         gate.set_cost_table(cost);
         gate
@@ -430,6 +487,7 @@ impl Gate {
     pub fn set_cost_profile(&mut self, profile: Option<CostProfile>) {
         self.profile = profile;
         self.observed.clear();
+        self.set_width_probes(self.widths.is_some());
     }
 
     /// The device profile the gate plans with, if any.
@@ -570,11 +628,78 @@ impl Gate {
     /// all of them unless a narrower pass is clearly better, since with fewer they take turns.
     pub fn best_width(&self, running: usize, most: usize) -> usize {
         let all = running.min(most).max(1);
-        let rate = |n: usize| n as f64 / self.expected_pass_seconds(n);
+        let rate = |n: usize| n as f64 / self.width_seconds(n);
         let clear = (1..all).filter(|&n| rate(n) > rate(all) * WIDTH_GAIN);
         clear
             .max_by(|&a, &b| rate(a).total_cmp(&rate(b)))
             .unwrap_or(all)
+    }
+
+    /// What a pass of `rows` conversations takes, for [`best_width`](Self::best_width): with
+    /// width probes its own times alone as soon as there are enough of them.
+    fn width_seconds(&self, rows: usize) -> f64 {
+        let times = self.widths.as_ref().and_then(|w| w.times.get(rows - 1));
+        times
+            .and_then(WidthTimes::usual)
+            .unwrap_or_else(|| self.expected_pass_seconds(rows))
+    }
+
+    /// Switches [`probe_width`](Self::probe_width) on or off (the default) and forgets what it
+    /// has measured.
+    pub fn set_width_probes(&mut self, on: bool) {
+        self.widths = on.then(WidthProbes::default);
+    }
+
+    /// The width to try in the pass that comes, if one is due: all of the `running`
+    /// conversations, at most `most`, where [`best_width`](Self::best_width) takes fewer by a
+    /// guess. The gate only learns the times of passes that are computed, so a width that its
+    /// profile holds for too dear would never be corrected.
+    ///
+    /// Ask once per eligible pass. At most one in 16 tries a width, up to 16 tries per width.
+    /// After eight measurements retry only a width previously chosen as the full width,
+    /// at most once in 64 missed opportunities at that width. Never probe a subset.
+    /// `None` without a profile: the linear table always takes all of them.
+    pub fn probe_width(&mut self, running: usize, most: usize) -> Option<usize> {
+        self.profile.as_ref()?;
+        let all = running.min(most).max(1);
+        if all > 64 {
+            return None;
+        }
+        let narrower = self.best_width(running, most) < all;
+        let widths = self.widths.as_mut()?;
+        widths.since = widths.since.saturating_add(1);
+        let due = widths.since >= PROBE_EVERY;
+        let times = widths.of(all);
+        if !narrower {
+            times.won = true;
+            times.skipped = 0;
+            return None;
+        }
+        if times.tries >= PROBE_TRIES {
+            return None;
+        }
+        if times.known() {
+            times.skipped = times.skipped.saturating_add(1);
+            if !times.won || times.skipped < 64 {
+                return None;
+            }
+        }
+        if !due {
+            return None;
+        }
+        times.skipped = 0;
+        times.tries += 1;
+        widths.since = 0;
+        Some(all)
+    }
+
+    /// Passes of `rows` rows whose time counted since the width probes were switched on.
+    pub fn width_measurements(&self, rows: usize) -> u64 {
+        let times = self
+            .widths
+            .as_ref()
+            .and_then(|w| w.times.get(rows.max(1) - 1));
+        times.map_or(0, |t| t.seen)
     }
 
     /// Records that `source` reported `seconds` for a proposal of `steps`
@@ -664,6 +789,12 @@ impl Gate {
             let o = &mut self.observed[rows - 1];
             o.0 = o.0 * PROFILE_DECAY + 1.0;
             o.1 = o.1 * PROFILE_DECAY + seconds;
+            if let Some(widths) = &mut self.widths {
+                let times = widths.of(rows);
+                times.last[times.seen as usize % PROBE_ENOUGH] = seconds;
+                times.seen += 1;
+                times.skipped = 0;
+            }
         }
         let n = rows as f64;
         let d = self.cfg.cost_decay.clamp(0.0, 1.0);

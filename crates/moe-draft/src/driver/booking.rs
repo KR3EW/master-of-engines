@@ -223,6 +223,27 @@ fn a_block_that_another_one_displaces_costs_nothing() {
     b.finish();
 }
 
+/// A pass that tries a width computes no copied rows: chains planned for it count neither as
+/// copied nor as broken.
+#[test]
+fn a_pass_that_tries_a_width_books_no_copy() {
+    let mut b = Bench::new();
+    b.copy(1, 600, &[]);
+    b.copy(2, 600, &[]);
+    // Two share the rows of a pass: one copied row for each.
+    while b.planned(1) < 2 || b.planned(2) < 2 {
+        assert_eq!(b.driver.active(), 2, "both copy");
+        b.pass();
+    }
+    let before = b.driver.stats().copy.clone();
+    b.driver.probe_next();
+    let did = b.pass();
+    assert_eq!((did[&1], did[&2]), ((1, 1), (1, 1)));
+    assert_eq!(b.driver.stats().copy, before);
+    b.finish();
+    assert!(b.driver.stats().copy.passes > before.passes);
+}
+
 /// Cut to a smaller block, it is booked by the rows that were computed, right or wrong.
 #[test]
 fn a_smaller_block_costs_its_own_rows() {

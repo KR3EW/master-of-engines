@@ -40,6 +40,8 @@ struct Timed {
     rows: Vec<Row>,
     /// Rows, drafted rows and draft steps so far.
     seen: (usize, usize, usize),
+    /// Rows and drafted rows of each pass.
+    passes: Vec<(usize, usize)>,
 }
 
 impl RowModel for Timed {
@@ -58,7 +60,9 @@ impl RowModel for Timed {
     ) -> Result<(), String> {
         self.clock.pass(self.pass[rows.len() - 1]);
         self.seen.0 += rows.len();
-        self.seen.1 += rows.iter().filter(|r| r.parent.is_some()).count();
+        let drafted = rows.iter().filter(|r| r.parent.is_some()).count();
+        self.seen.1 += drafted;
+        self.passes.push((rows.len(), drafted));
         self.rows = rows.to_vec();
         picked.extend(rows.iter().map(|r| {
             let script = &self.scripts[r.conversation as usize].0;
@@ -131,6 +135,7 @@ fn write(
         clock: Arc::clone(&clock),
         rows: Vec::new(),
         seen: (0, 0, 0),
+        passes: Vec::new(),
     };
     let cfg = DriverConfig {
         policy: if by_cost {
@@ -239,5 +244,65 @@ fn the_width_of_a_pass_follows_its_time() {
         );
         let lens = out.texts.iter().map(Vec::len);
         assert_eq!(lens.collect::<Vec<_>>(), [300; 6]);
+    }
+}
+
+/// A pass that tries a width ([`Driver::probe_next`]) has the row of every conversation and no
+/// other, even with a sure draft for each at hand and room for it. That the drafts got no row says
+/// nothing about them: the next ones are asked for as before.
+#[test]
+fn a_pass_that_tries_a_width_has_no_drafts_and_does_not_blame_them() {
+    let scripts: Vec<_> = (0..4).map(|c| script(c + 1, 0.95)).collect();
+    let clock = Arc::new(Hand::default());
+    let model = Timed {
+        scripts: scripts.clone(),
+        pass: EIGHTS.to_vec(),
+        steps: at_once,
+        clock: Arc::clone(&clock),
+        rows: Vec::new(),
+        seen: (0, 0, 0),
+        passes: Vec::new(),
+    };
+    let cfg = DriverConfig {
+        policy: Policy::OneOrTwo,
+        max_rows_per_pass: 8,
+        measure_pass_time: true,
+        by_cost: true,
+        ..DriverConfig::default()
+    };
+    let picker = NoisePicker {
+        seed: 1,
+        temperature: 0.0,
+    };
+    let mut driver = Driver::new(model, picker, cfg);
+    driver.set_clock(clock);
+    let gate = driver.gate_mut();
+    gate.set_cost_profile(CostProfile::new(EIGHTS.map(|ms| ms * 1e-3).to_vec()));
+    gate.set_width_probes(true);
+    gate.set_step_cost(0, 0.8e-3);
+    for (c, s) in scripts.iter().enumerate() {
+        let stop = StopRules::max_new_tokens(400);
+        driver.start(c as u64, &[s.0[0].0], stop).unwrap();
+    }
+    for _ in 0..40 {
+        driver.probe_next();
+        driver.step().unwrap();
+    }
+    assert_eq!(driver.model().passes, [(4, 0); 40]);
+    assert_eq!(driver.model().seen.2, 4 * 40, "drafts asked for");
+    let tried = driver.stats().width_probes.clone();
+    let all = moe_draft::WidthProbe {
+        rows: 4,
+        passes: 40,
+        measured: 40,
+    };
+    assert_eq!(tried, [all]);
+    // Only the pass it was asked for.
+    driver.run().unwrap();
+    assert!(driver.model().passes[40].1 > 0, "drafts have rows again");
+    assert_eq!(driver.stats().width_probes, tried);
+    for (c, s) in scripts.iter().enumerate() {
+        let text = driver.generated(c as u64).unwrap();
+        assert!(text.len() == 400 && text.iter().zip(&s.0[1..]).all(|(a, b)| *a == b.0));
     }
 }

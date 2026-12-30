@@ -119,7 +119,7 @@ impl VkBackend {
             let len = c.tokens.len();
             let known = picker
                 .sampling(a.conversation)
-                .filter(|(params, _)| device_drawable(params));
+                .filter(|(params, _)| draft_drawable(params));
             let fits = a.steps == 1
                 && (a.first_token as usize) < self.model.desc.vocab
                 && len > 0

@@ -119,8 +119,14 @@ fn picked_tokens_and_drafts_equal_the_logit_path_and_the_reference() {
             let (mut same_logit, mut same_ref) = (0, 0);
             let steps = 10;
             for at in (all.len()..).take(steps) {
+                // A client may supply top_p even for a greedy target. Alternate
+                // both settings on the same history, leaving the drafter alone.
+                let mut target = params.clone();
+                if target.temperature == 0.0 && at % 2 == 0 {
+                    target.top_p = 0.9;
+                }
                 let spec = PickSpec {
-                    params: &params,
+                    params: &target,
                     seed: 4,
                     position: at as u64,
                 };
@@ -129,8 +135,16 @@ fn picked_tokens_and_drafts_equal_the_logit_path_and_the_reference() {
                     .unwrap();
                 assert!(picked.output.logits(0).is_none(), "no logit row back");
                 let mine = picked.picks[0].clone().unwrap().unwrap().token;
+                let read = vk.last.host_read_bytes;
                 vk.commit(&[0]).unwrap();
                 let full = vk.forward(&one(2, at - 1, token, true), &mtp).unwrap();
+                if target.temperature == 0.0 {
+                    // The same pass reads eight result words instead of the vocabulary.
+                    assert_eq!(
+                        read + 4 * vk.desc().vocab as u64,
+                        vk.last.host_read_bytes + 32
+                    );
+                }
                 let host = moe_core::pick_from_logits(full.logits(0).unwrap(), &spec)
                     .unwrap()
                     .token;

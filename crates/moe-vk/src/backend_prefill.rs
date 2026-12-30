@@ -1334,7 +1334,7 @@ pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
     } else {
         qb * ctx
     };
-    let experts_buf = r * top_k * (hidden + latent);
+    let experts_buf = opts.prefill.inner_words(r * top_k, hidden) + r * top_k * latent;
     // The rounding class device-f16: the FP16 weight scratch and the copies
     // of the check of its bound.
     let f16 = if opts.prefill.rounding == crate::prefill::f16::PrefillRounding::DeviceF16 {
@@ -1469,7 +1469,7 @@ pub(super) fn trace_chunk(
             })
         })
         .collect();
-    let line = serde_json::json!({
+    let mut line = serde_json::json!({
         "unix_s": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64()),
@@ -1487,6 +1487,9 @@ pub(super) fn trace_chunk(
         "rates_before": rates(before),
         "rates_after": rates(after),
     });
+    if let Some(done) = &report.direct_kv {
+        line["direct_kv"] = done.to_json();
+    }
     if writeln!(file, "{line}").is_err() {
         *trace = None;
     }

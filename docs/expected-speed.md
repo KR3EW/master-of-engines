@@ -1,10 +1,10 @@
-# Expected speed of 0.3.0
+# Expected speed of 0.3.1
 
-> **Calculated, not measured.** Nothing new in 0.2.2 or later has run on a device, 0.3.0 included.
+> **Calculated, not measured.** Nothing new in 0.2.2 or later has run on a device, 0.3.1 included.
 > Measured values exist only for older versions. They are listed separately below the projections.
 
-**We do not claim that 0.3.0 is faster than 0.2.6.** Its code for the GPU is the same, and `scripts/serve.sh` turns on the same
-switches. So the first table is the one of 0.2.6, without its row for reading 8k tokens, which we calculated again.
+**We do not claim that 0.3.1 is faster than 0.3.0.** Both tables are those of 0.3.0, and nothing new in 0.3.1 is counted in them. The
+section on 0.3.1 below says why. The first table goes back to 0.2.6. Reading 8k tokens was calculated again for 0.3.0.
 
 ## Scenario projections (calculated, not measured)
 
@@ -34,7 +34,7 @@ range of measurements.
   `--allow-rounding` there, the last two rows `--long`.
 - **Other accuracy modes, also calculated:** `plain`, which a server uses until the weights are packed, writes about 1 % faster. `near` is
   5 to 6 % slower than `plain` for one user and 3 to 4 % for eight.
-- **191 for editing a file needs `--copy-blocks`.** It does not go together with the new `--copy-numbered`.
+- **191 for editing a file needs `--copy-blocks`.** It does not go together with `--copy-numbered`.
 - **Four and eight users gain mostly because all of them begin to write sooner,** not because each one writes faster.
 
 ### Reading 8k tokens: three uncertain scenarios
@@ -60,10 +60,25 @@ One user, tokens per second:
 - **This replaces the 1,970 on the page of 0.2.6.** It assumed that unconfirmed gains arrive in full.
 - We draw no ranking against other engines from these values.
 
-## What is new in 0.3.0, replayed on a processor
+## What is new in 0.3.1: no value for its speed
 
-Both new options are off by default, also in `scripts/serve.sh`. The replays below ran without the model and without a GPU. **They give no
-tokens per second, and none can be derived from them.**
+The three new switches are off by default, also in `scripts/serve.sh`. The GPU programs of 0.3.0 are unchanged, byte for byte. Nine new
+ones run only with the first two switches.
+
+- **`prefill.compact_experts`** makes a buffer smaller. That frees memory. The chunks stay as large as before, so we expect no speedup from
+  the switch alone.
+- **`prefill.direct_kv`** can skip a copy when a conversation goes on. How long that copy takes on the device is not measured.
+- **`--probe-widths`** tries wider passes when several people write. Whether they are faster on the device is the open question, and
+  every try costs time.
+- **One change works by itself:** at temperature zero and without logit bias, a valid `top_p` below 1 no longer forces a
+  transfer of all target logits to the CPU. We have not measured the time saved.
+
+What we could check without a GPU, memory and correctness, is on [a page of its own](verification-0.3.1.md).
+
+## What came with 0.3.0, replayed on a processor
+
+Both options are off by default, also in `scripts/serve.sh`. The replays below are those of 0.3.0, not repeated for 0.3.1. They ran without
+the model and without a GPU. **They give no tokens per second, and none can be derived from them.**
 
 ### `--copy-numbered`
 

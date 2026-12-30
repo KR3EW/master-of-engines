@@ -1,0 +1,29 @@
+--- a/crates/moe-engine/tests/interplay/main.rs
++++ b/crates/moe-engine/tests/interplay/main.rs
+@@ -139,5 +139,5 @@
+     fn new(seed: u64) -> Scene {
+         let mut r = Rng(seed.wrapping_mul(0x1_0001));
+-        let users = r.of(&[1, 2, 2, 3, 4, 4, 8]);
++        let users = r.of(&[5, 6, 8]);
+         let longest = r.of(&[600, 1500, 3000]);
+         Scene {
+@@ -229,4 +229,11 @@
+         let config = EngineConfig {
+             draft: self.policy,
++            pass_rule: moe_engine::PassRule::Cost,
++            probe_widths: true,
++            cost: moe_engine::CostChoice::Given(moe_engine::DeviceCost {
++                name: "cost-model".into(),
++                profile: moe_draft::CostProfile::new(vec![0.020,0.022,0.025,0.0288,0.044,0.046,0.048,0.0538]).unwrap(),
++                draft_step_s: 0.002, draft_step_list_s: None, max_rows: Some(4),
++            }),
+             prefill_chunk: self.chunk,
+             context_length: 49_152,
+@@ -808,4 +815,7 @@
+         ("drafts accepted", t.accepted_draft_rows),
+         ("continued", t.cache_hits),
++        ("probes5", t.width_probes.as_ref().unwrap().iter().filter(|p| p.rows==5).map(|p| p.passes).sum()),
++        ("probes6", t.width_probes.as_ref().unwrap().iter().filter(|p| p.rows==6).map(|p| p.passes).sum()),
++        ("measured", t.width_probes.as_ref().unwrap().iter().map(|p| p.measured).sum()),
+     ]
+ }

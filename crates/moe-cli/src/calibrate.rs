@@ -961,6 +961,47 @@ mod tests {
         }
     }
 
+    /// The same profile can now leave room for a different recipe. Compare kernels with a
+    /// fixed recipe, not just the same command line and number of users.
+    #[test]
+    fn compact_experts_can_make_room_for_closer_weights() {
+        let Some(model) = tiny() else { return };
+        let dir = moe_format::testing::TempDir::new("moe-compact-room").unwrap();
+        let shapes = dir.path().join("model");
+        crate::kernels::write_headers(&shapes).unwrap();
+        std::fs::copy(model.join("tekken.json"), shapes.join("tekken.json")).unwrap();
+        let path = dir.path().join("profile.json");
+        for compact in [false, true] {
+            let mut profile = crate::profile::preset().unwrap();
+            profile["prefill"]["compact_experts"] = compact.into();
+            std::fs::write(&path, profile.to_string()).unwrap();
+            let mut a = args(
+                dir.path(),
+                &[
+                    "--device-profile",
+                    path.to_str().unwrap(),
+                    "--users",
+                    "8",
+                    "--max-context",
+                    "65536",
+                    "--prefill-chunk",
+                    "12288",
+                ],
+            );
+            a.resolve_profile().unwrap();
+            let plan = planned_for(&shapes, &a).unwrap();
+            assert_eq!(
+                plan.as_ref().map(|p| p.recipe.name.as_str()),
+                compact.then_some("fast-v1")
+            );
+            a.accuracy = Some(Accuracy::Plain);
+            assert!(planned_for(&shapes, &a).unwrap().is_none());
+            a.accuracy = Some(Accuracy::Near);
+            let near = wanted(&a).unwrap().unwrap();
+            assert_eq!(fits(&shapes, &a, &near.recipe, true), compact);
+        }
+    }
+
     /// The file of 0.2.1-rc.1 is known as such, not used, and a new one is made beside it.
     #[test]
     fn the_file_of_an_earlier_fast_is_made_anew() {

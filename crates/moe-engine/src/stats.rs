@@ -267,6 +267,9 @@ pub struct EngineStats {
     /// Writing passes by row count: how often and how long (the device profile of the gate
     /// can be read off these).
     pub passes_by_rows: Vec<PassBucket>,
+    /// Passes that tried a width, by the rows they had; `None` without
+    /// [`crate::EngineConfig::probe_widths`].
+    pub width_probes: Option<Vec<moe_draft::WidthProbe>>,
     /// Name of the device profile the draft gate started from, if any.
     pub cost_profile: Option<String>,
     /// Seeds the engine chose itself.
@@ -468,6 +471,10 @@ impl EngineStats {
         });
         value["draft_steps_left_out"] = json!(self.sure_passes);
         value["cost_profile"] = json!(self.cost_profile);
+        if let Some(probes) = &self.width_probes {
+            let probe = |p: &moe_draft::WidthProbe| json!({"rows": p.rows, "passes": p.passes, "measured": p.measured});
+            value["width_probes"] = probes.iter().map(probe).collect();
+        }
         value
     }
 }

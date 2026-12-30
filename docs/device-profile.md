@@ -33,7 +33,8 @@ prompts were read at 1,670 to 1,680 instead of 1,390 to 1,470 tokens per second.
 tokens. With several users the switches are not measured, and neither is anything that came after that build.
 
 The switches further down that are off by default have never run on a device. [`moe tune`](tuning.md) measures them on
-yours, and `--tuned` switches on the ones that helped.
+yours, and `--tuned` switches on the ones that helped. Two it does not measure:
+[`compact_experts` and `direct_kv`](#trying-compact_experts-and-direct_kv).
 
 While the output repeats the conversation (edited files, corrected or quoted text), up to
 eight rows per pass verify the copied tokens. A chain starts after eight repeated tokens and
@@ -88,7 +89,9 @@ single token can therefore come out differently than without the switch, and wha
 too. For a conversation writing alone with enough memory and no interruptions, the text determines
 where blocks begin, not the time taken by earlier passes. Reading a prompt, sharing a pass or running
 short of memory can shorten a chain and shift later blocks. Repeating the request under a different
-load can therefore change the output. The switch is off by default in `moe serve`.
+load can therefore change the output. Since 0.3.1, requests at temperature 0 with a valid `top_p` below 1 and no logit
+bias can also use the block head. Their answers can differ from those of 0.3.0. The switch is off by default in `moe serve`;
+`scripts/serve.sh` usually adds it.
 
 Three more switches with the same output either way; the preset has the second:
 
@@ -190,8 +193,17 @@ worst that sums in FP32 can do, in any order and with every step rounded to eith
 are those of the exact scores. For fewer than 4096 new prompt tokens the chunk limit is 4096; otherwise
 it is 10240. `--prefill-chunk` accepts 4096, 8192, 10240 and 12288. Every chunk reads
 nearly all experts once, so a larger limit can save a pass, but it needs more
-workspace: the memory plan refuses 12288 at the longest context. Prefix hits count
+workspace: at 65,536 tokens, 12288 may fit with `compact_experts` where it otherwise exceeds
+memory. Check `--plan-only` for your user count, switches and accuracy setting. Prefix hits count
 only the remaining input. These limits do not pad the last chunk.
+
+`prefill.direct_kv` packs earlier keys and values directly from their pages. It skips an intermediate
+copy, not the allocation: new rows and the draft layer still use the buffer. It needs `p64` or `p64m`.
+The direct path is for one conversation per chunk, `f32` pages covering the whole prefix in at most
+64 contiguous runs per layer, and no audit. Other chunks still copy the prefix. With the option on,
+`--prefill-trace` reports `direct_kv.page_rows`, `kv_bytes_copied` and `fallback` for each finished chunk.
+`kv_bytes_written_back` counts bytes written back to pages, not bytes avoided. A first chunk with no prefix
+has no old rows to pack. This option is off by default and has not been timed on a device.
 
 The attention joins four rows at a time, counted from the start of the unread input.
 All chunk limits are multiples of four for this reason. They gave the same
@@ -255,6 +267,18 @@ No speed is measured.
 otherwise lie 8 KiB apart and compete for the same places of the cache. It needs `h128v`, takes no
 more memory and keeps every output bit. It is off by default and does not go together with
 `small_experts`.
+
+`prefill.compact_experts` makes the buffer between the two expert products as large as the packed
+inner rows in it. It is sized for unpacked rows otherwise, and half of it is never written, or
+45 percent with `expert_space`. With chunks of 10,240 rows and the rest that joins them, that is 881 MB
+less, or 798 MB with `expert_space`. For fixed weights only the addresses change, not the order of sums.
+The extra room can let the default `fast` fit instead of `plain`, or a requested `near` or `close`
+fit instead of falling back to `fast`. That can change answers, sometimes only after the next restart
+when the packed weights are ready. Compare with `--accuracy plain` on both sides and check the
+weight recipe in the startup log. `--plan-only` checks a memory budget, not output equality.
+It needs `h128v`, is off by default and cannot be used with `small_experts` or an audit.
+Restart to change it or, while it is on, to change `expert_space`. Neither output equality nor
+speed has been tested on a device.
 
 `prefill.expert_lean` changes how the paired expert products come to their operands. Weights are
 decoded with a product of two FP16 numbers instead of a sum in the exponent field, no lane asks
@@ -321,6 +345,30 @@ change these settings; the output bits are the same with each:
   `radeon-8060s.rows3.json`. Take all entries of that file or none.
 - `"draft": 2` proposes two draft rows; `"one_or_two": true` with it chooses between one
   and two in every pass, from the confidence of the draft head and the measured times.
+
+### Trying `compact_experts` and `direct_kv`
+
+Both are new in 0.3.1, off everywhere, also in `scripts/serve.sh`, and have never run on a device. They need a profile file of your own.
+`scripts/serve.sh` takes none, so call `moe serve` yourself. In a checkout of this version:
+
+```sh
+python3 - <<'EOF'
+import json
+profile = json.load(open("scripts/radeon-8060s-all-0.3.1.json"))
+profile["prefill"]["compact_experts"] = True      # or direct_kv; one at a time
+json.dump(profile, open("trial.json", "w"), indent=2)
+EOF
+moe serve --model "$MODEL" --device-profile trial.json --kernel-cache "$CACHE" --accuracy plain --plan-only
+```
+
+- **Look at the plan first,** then start without `--plan-only`. Compare with the unchanged file, also with `--accuracy plain`: else the
+  freed memory can bring other weights, and you compare those.
+- **Check the output before the time.** [`moe logits`](measure-accuracy.md) with each of the two files has to give the same `sha256` for
+  every window. For `direct_kv` the first position must lie more than one chunk into the text, else there is nothing earlier to
+  pack: use `--prefill-chunk 4096` and more than 8,192 tokens in front of it. `--prefill-trace FILE` says whether the pages were used.
+- **Keep `even_rows` on,** as in that file. Without it the rows some of these kernels stage in workgroup memory are not at the multiple of 16 bytes
+  Vulkan asks for, as in the built-in profile.
+- **To go back,** start with the profile you had before. Version 0.3.0 refuses a file that has either key, even with `false`.
 
 ## Versions of the driver
 
@@ -551,8 +599,9 @@ without it. Rows whose list becomes too long use the full matrix.
 - **Space.** What `moe` keeps in the directory takes at most 9 GB together with the cache of packed
   weights there; the files used longest ago go first, none that was used within a day.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
-- **Not used** in a pass where a row asks for `logprobs`, `top_k`, `logit_bias` or `top_p` below
-  1: these need every logit.
+- **Not used** when a row needs every logit, for example for `logprobs` or `logit_bias`.
+  In the usual mode, sampling with an effective `top_k` or with `top_p` below 1 bypasses the
+  screen. At temperature zero neither filter applies. The draft path keeps its previous restrictions.
 
 With `write.fast.head_rank` = `free` (off by default, never run on a device), passes in which at most three rows have a
 `top_k` or a `top_p` use it too. The token is drawn without them first. Then every token whose bound reaches the logit of
@@ -618,7 +667,7 @@ What they give, against our exact mode and against the published weights, is in 
   for both. The file of `--head-screen` serves every choice here.
 - **Other commands** (`moe generate`, `moe batch`) make a missing file first if `--accuracy` is named. Without it they use
   the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later.
-- **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.3.0.json`, and with
+- **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.3.1.json`, and with
   `--prompt-weights original`.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or
   `write` it is refused.
@@ -651,13 +700,16 @@ Every write pass holds at most one row per user, plus one draft row each if draf
   tokens per second together; if fewer than all do so by more than 3 %, they take turns. A user
   drafts only while the drafted row and the draft step have lately brought more than their time,
   and the surest rows get the places, up to eight rows in all. Where drafts do not pay, all
-  users draft once in 64 passes to notice when they do. Tokens are the same under every rule.
+  users draft once in 64 passes to notice when they do. Separately, [the optional `--probe-widths`
+  switch](several-users.md#trying-wider-passes) occasionally tries all writers together, up to eight.
+
+With `--copy-blocks`, changing the schedule can change individual tokens through rounding.
 
 An answer that takes longer than `--long-answer-after` seconds (off by default, counted from
 the start of its request) gets a token in every pass, one answer at a time, the oldest first.
 With more than four writing users a pass then has four rows, and the others take turns in the
 three that are left. Clients often wait a fixed time for a long answer, a summary of a whole
-conversation for example; the others write more slowly meanwhile. Nobody's tokens change.
+conversation for example; the others write more slowly meanwhile.
 Such an answer is not left out for one with `--priority` either (`docs/server.md`).
 
 A request can override the choice of drafts with `"draft": true` or `false`. Where a text is
@@ -716,7 +768,11 @@ nothing about these kernels on a Vulkan driver:**
 [`moe tune`](tuning.md) checks the matrix instruction and the FP8 products on the device before it measures, with the kernels of the
 release and without `glslc`. The kernels for pictures are not in the kernel cache yet, so only the test covers them.
 
-The three tests named here skip themselves on lavapipe. The CI allows that for exactly these three and these reasons
+`prefill.direct_kv` packs its rows without matrix instructions, so its test, `tests/direct_kv.rs`, can run on lavapipe. The kernels of
+`prefill.compact_experts` do use them and belong to the first row of the table: `tests/compact_experts.rs` checks how large the
+buffers are and what is refused, not what the kernels compute.
+
+The three tests named in the table skip themselves on lavapipe. The CI allows that for exactly these three and these reasons
 (`ALLOW_SKIP` in `.github/workflows/ci.yml`); any other skipped test fails it. On a device with 32 lanes, `glslc` and the
 matrix instruction they run, and a line that starts with `SKIP` means that they did not:
 

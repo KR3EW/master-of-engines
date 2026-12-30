@@ -214,6 +214,13 @@ pub fn of(name: &str, pc: &[u32; PC_WORDS]) -> Option<[Use; BINDINGS]> {
             let to = Span::one(base + p(5) * words, p(7) * words);
             set(3, vec![], vec![to]);
         }
+        // Records of a run, from words of a page or of the mirror to FP16 pairs.
+        "pf16" if part(1) == "attn-pack-run" => {
+            let words = number(name, "kv")?;
+            let half = words / 2;
+            set(3, vec![Span::one(p(6), p(7) * words)], vec![]);
+            set(4, vec![], vec![Span::one(p(5) * half, p(7) * half)]);
+        }
         _ => return None,
     }
     Some(out)
@@ -278,6 +285,16 @@ mod tests {
         let clear = Span::bytes(18_432, 18_432 + 16);
         assert!(place.read.unwrap()[0].meets(&clear));
         assert!(!u.read.unwrap()[0].meets(&clear));
+        let run = "pf16/attn-pack-run/kv512";
+        let page = one(run, 3);
+        assert_eq!(page.read, Some(vec![Span::one(6000, 7000 * 512)]));
+        assert_eq!(page.written, Some(vec![]));
+        let packed = one(run, 4);
+        assert_eq!(packed.read, Some(vec![]));
+        assert_eq!(
+            packed.written,
+            Some(vec![Span::one(5000 * 256, 7000 * 256)])
+        );
         // The buffers nothing is known of count as a whole; other kernels are not known at all.
         assert!(one("gdp-quad/r8/e3727c5ac", 1).written.is_none());
         assert!(of("attn-chunk/x", &pc).is_none());

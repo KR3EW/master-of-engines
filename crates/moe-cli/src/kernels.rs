@@ -436,4 +436,212 @@ mod tests {
         }
         assert!(parse_part("4/4").is_ok_and(|p| (p.k, p.n) == (4, 4)));
     }
+
+    /// The driver that computes nothing changes what the whole process says of its disk and
+    /// memory, so a test with it runs in a process of its own. Whether this is that one.
+    fn alone(test: &str) -> bool {
+        const ALONE: &str = "MOE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let done = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("kernels::tests::{test}"), "--exact"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        let ran = done.status.success() && said.contains("1 passed");
+        assert!(ran, "{said}{}", String::from_utf8_lossy(&done.stderr));
+        false
+    }
+
+    /// A backend at the real shape on the driver that computes nothing, whose finished chunks are
+    /// described in a file.
+    struct Traced {
+        vk: moe_vk::backend::VkBackend,
+        trace: PathBuf,
+        seen: usize,
+        _dir: moe_format::testing::TempDir,
+    }
+
+    impl Traced {
+        fn open(direct: bool, more: &[&str]) -> Traced {
+            Self::with_experts(direct, false, more)
+        }
+
+        fn with_experts(direct: bool, compact: bool, more: &[&str]) -> Traced {
+            use clap::Parser as _;
+            moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+            let root = moe_format::testing::TempDir::new("direct-kv").unwrap();
+            let dir = root.path().join("headers");
+            write_headers(&dir).unwrap();
+            let mut text = profile::preset().unwrap();
+            text["prefill"]["direct_kv"] = direct.into();
+            text["prefill"]["compact_experts"] = compact.into();
+            text["prefill"]["expert_space"] = compact.into();
+            let file = root.path().join("profile.json");
+            std::fs::write(&file, text.to_string()).unwrap();
+            let trace = root.path().join("trace.jsonl");
+            let line = ["x".as_ref(), "--device-profile".as_ref(), file.as_os_str()];
+            let line = line.into_iter().chain(more.iter().map(AsRef::as_ref));
+            let mut args = Options::try_parse_from(line).unwrap().backend;
+            args.accuracy = Some(crate::calibrate::Accuracy::Plain);
+            args.resolve_profile().unwrap();
+            args.kernel_cache = None;
+            args.head_screen = None;
+            args.prefill_trace = Some(trace.clone());
+            args.kernel_access =
+                std::sync::Arc::new(moe_vk::cache_list::parse_access(profile::ACCESS).unwrap());
+            let device = moe_vk::device::WALK_DEVICES[0].name.to_owned();
+            args.cache_walk = Some(moe_vk::device::WalkDevice::Named(device));
+            let (vk, _) = crate::model::load_vulkan(&dir, &args, args.max_context).unwrap();
+            let mut out = Traced {
+                vk,
+                trace,
+                seen: 0,
+                _dir: root,
+            };
+            out.chunks();
+            out
+        }
+
+        fn request(&self, conversation: u64, n: usize) -> moe_core::prefill::PrefillRequest {
+            moe_core::prefill::PrefillRequest {
+                conversation,
+                tokens: (0..n as u32).map(|i| 1000 + i * 7919 % 60_000).collect(),
+                checkpoints_at: Vec::new(),
+                outputs: Vec::new(),
+                options: moe_core::PassOptions { mtp_context: true },
+                chunk: 4096,
+            }
+        }
+
+        fn read(&mut self, conversation: u64, n: usize) -> Vec<Value> {
+            use moe_core::Backend as _;
+            let request = self.request(conversation, n);
+            let mut task = self.vk.prefill_begin(request).unwrap();
+            while !self.vk.prefill_step(&mut task).unwrap().done {}
+            self.chunks()
+        }
+
+        /// First position, rows and `direct_kv` of the chunks finished since the last call.
+        fn chunks(&mut self) -> Vec<Value> {
+            let text = std::fs::read_to_string(&self.trace).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let new = lines[self.seen..].iter().map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                json!([v["base"], v["rows"], v["direct_kv"]])
+            });
+            let new = new.collect();
+            self.seen = lines.len();
+            new
+        }
+    }
+
+    /// Records of the eight attention layers, and their bytes.
+    const LAYERS: u64 = 8;
+    const RECORD: u64 = 2048;
+
+    /// Of `runs` stretches per layer with `base` records, and `new` rows. The draft layer keeps
+    /// rows too, but none for position 0.
+    fn direct(runs: u64, base: u64, new: u64) -> Value {
+        let drafts = new - u64::from(base == 0);
+        json!({"page_dispatches": runs * LAYERS, "page_rows": base * LAYERS,
+               "mirror_rows": new * LAYERS, "kv_bytes_copied": 0,
+               "kv_bytes_written_back": (new * LAYERS + drafts) * RECORD, "fallback": null})
+    }
+
+    /// The same with copies, where the one kernel packs `packed` records from the mirror.
+    fn copied(base: u64, new: u64, packed: u64, why: &str) -> Value {
+        json!({"page_dispatches": 0, "page_rows": 0,
+               "mirror_rows": packed * LAYERS, "kv_bytes_copied": base * LAYERS * RECORD,
+               "kv_bytes_written_back": new * (LAYERS + 1) * RECORD, "fallback": why})
+    }
+
+    /// `prefill.direct_kv` at the real shape: which chunks read their pages, and that no earlier
+    /// key or value is copied then; also after a prompt that was given up.
+    #[test]
+    fn earlier_keys_and_values_come_from_their_pages() {
+        use moe_core::Backend as _;
+        if !alone("earlier_keys_and_values_come_from_their_pages") {
+            return;
+        }
+        let mut t = Traced::open(true, &["--max-context", "24576", "--users", "2"]);
+        t.vk.open(1).unwrap();
+        let got = t.read(1, 5000);
+        assert_eq!(
+            got,
+            [
+                json!([0, 4096, direct(0, 0, 4096)]),
+                json!([4096, 904, direct(1, 4096, 904)])
+            ]
+        );
+        // In the middle of a page, and of a group of 16.
+        assert_eq!(t.read(1, 77), [json!([5000, 77, direct(1, 5000, 77)])]);
+        // Another conversation takes the pages behind it: two stretches from then on.
+        t.vk.open(2).unwrap();
+        t.read(2, 600);
+        assert_eq!(t.read(1, 300), [json!([5077, 300, direct(1, 5077, 300)])]);
+        let [last] = &t.read(1, 80)[..] else {
+            panic!("one chunk")
+        };
+        assert_eq!(*last, json!([5377, 80, direct(2, 5377, 80)]));
+        // Given up between two submissions: the rows go back, and the next prompt is whole.
+        let request = t.request(1, 900);
+        let mut task = t.vk.prefill_begin(request).unwrap();
+        for _ in 0..6 {
+            assert!(!t.vk.prefill_step(&mut task).unwrap().done);
+        }
+        assert_eq!(t.vk.prefill_abort(task).unwrap(), 5457);
+        assert!(t.chunks().is_empty());
+        let [again] = &t.read(1, 900)[..] else {
+            panic!("one chunk")
+        };
+        assert_eq!(*again, json!([5457, 900, direct(2, 5457, 900)]));
+        // Two prompts in one chunk take the copies.
+        for (c, n) in [(3, 100), (4, 200)] {
+            t.vk.open(c).unwrap();
+            t.read(c, n);
+        }
+        let both = [t.request(3, 40), t.request(4, 50)];
+        let mut tasks = t.vk.prefill_begin_joint(&both).unwrap().expect("one chunk");
+        while !t.vk.prefill_step_joint(&mut tasks).unwrap()[0].done {}
+        assert_eq!(t.chunks()[0][2], copied(300, 90, 390, "parts"));
+    }
+
+    /// One prefix with the smaller expert buffer, including the spaced variant.
+    #[test]
+    fn direct_kv_and_compact_experts_share_a_chunk() {
+        use moe_core::Backend as _;
+        if !alone("direct_kv_and_compact_experts_share_a_chunk") {
+            return;
+        }
+        let mut t = Traced::with_experts(true, true, &["--max-context", "24576"]);
+        t.vk.open(1).unwrap();
+        assert_eq!(t.read(1, 5000)[1], json!([4096, 904, direct(1, 4096, 904)]));
+        assert_eq!(t.read(1, 77), [json!([5000, 77, direct(1, 5000, 77)])]);
+    }
+
+    /// Off, nothing is said of it; and pages of another format take the copies.
+    #[test]
+    fn direct_kv_is_asked_for_and_says_when_it_is_not_used() {
+        use moe_core::Backend as _;
+        if !alone("direct_kv_is_asked_for_and_says_when_it_is_not_used") {
+            return;
+        }
+        let mut t = Traced::open(false, &["--max-context", "24576"]);
+        t.vk.open(1).unwrap();
+        let off = [json!([0, 4096, null]), json!([4096, 904, null])];
+        assert_eq!(t.read(1, 5000), off);
+        for (format, want) in [
+            ("f32", direct(1, 4096, 904)),
+            ("fp8", copied(4096, 904, 0, "format")),
+        ] {
+            let more = ["--max-context", "131072", "--grow-context"];
+            let more = [&more[..], &["--conversation-format", format]].concat();
+            let mut t = Traced::open(true, &more);
+            t.vk.open(1).unwrap();
+            assert_eq!(t.read(1, 5000)[1], json!([4096, 904, want]), "{format}");
+        }
+    }
 }

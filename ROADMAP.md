@@ -1,6 +1,6 @@
 # Roadmap
 
-The plan as of December 27, 2026. It changes as measurements come in; numbers decide. There are no dates here, and nothing on this
+The plan as of December 30, 2026. It changes as measurements come in; numbers decide. There are no dates here, and nothing on this
 page is a promise.
 
 ## Where we are
@@ -22,7 +22,9 @@ page is a promise.
 ## Next
 
 1. **Measure.** Everything new in 0.2.2 and later has been tested, but not on a device. Until our own machine is replaced,
-   [your measurements](docs/help-us-test.md) are the fastest way there. What does not help goes out again.
+   [your measurements](docs/help-us-test.md) are the fastest way there. What does not help goes out again. For the two new
+   switches for prompts in 0.3.1, `compact_experts` and `direct_kv`, equal output comes first and time second;
+   [what is open](docs/verification-0.3.1.md).
 2. **Read prompts faster, and serve several users faster.** There we are clearly behind.
 3. **More versions of the driver.** Today only Mesa 26.3.2 is accepted. Others follow once they have been checked on the device.
 

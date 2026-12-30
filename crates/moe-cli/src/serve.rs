@@ -299,6 +299,13 @@ pub struct Args {
     /// only where it pays. `pass_rule` in all requests at once overrides it.
     #[arg(long, value_parser = ["count", "limits", "cost"])]
     pass_rule: Option<String>,
+    /// With `--pass-rule cost`: try passes of all writing users now and then, even where the times
+    /// known so far speak for fewer. Only the full width is retried after a slowdown. At most
+    /// one pass in 16, at most 16 per width, none while a prompt waits or is read. Off by default. The
+    /// measured times decide, so users may write in wider passes than without it. With
+    /// `--copy-blocks`, changes in scheduling can change individual tokens.
+    #[arg(long)]
+    probe_widths: bool,
     /// Rule `limits`: most writing users with whom drafts are computed (default 1); with
     /// more, every user gets one row per pass. All drafting users get the same depth, as far
     /// as eight rows allow. A request overrides it with `draft: true` or `false`.
@@ -433,6 +440,7 @@ impl Args {
     fn sharing(&self) -> Sharing {
         Sharing {
             pass_rule: self.pass_rule.clone(),
+            probe_widths: self.probe_widths,
             pass_users: self.pass_users,
             draft_users: self.draft_users,
             read_pause_ms: self.read_pause_ms,
@@ -470,6 +478,7 @@ impl Args {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Sharing {
     pass_rule: Option<String>,
+    probe_widths: bool,
     pass_users: Option<u32>,
     draft_users: Option<u32>,
     read_pause_ms: Option<u32>,
@@ -479,6 +488,23 @@ pub(crate) struct Sharing {
 }
 
 impl Sharing {
+    fn rule(&self) -> Result<moe_engine::PassRule, String> {
+        use moe_engine::PassRule;
+        let limited = self.pass_users.is_some() || self.draft_users.is_some();
+        let rule = match self.pass_rule.as_deref().map(PassRule::from_name) {
+            Some(Some(PassRule::Count | PassRule::Cost)) if limited => {
+                return Err("--pass-users and --draft-users belong to --pass-rule limits".into());
+            }
+            Some(rule) => rule.ok_or("unknown --pass-rule")?,
+            None if limited => PassRule::Limits,
+            None => PassRule::Count,
+        };
+        if self.probe_widths && rule != PassRule::Cost {
+            return Err("--probe-widths belongs to --pass-rule cost".into());
+        }
+        Ok(rule)
+    }
+
     /// With these switches of `moe tune`.
     pub(crate) fn of(switches: &[&str]) -> Sharing {
         let mut out = Sharing::default();
@@ -620,15 +646,8 @@ pub(crate) fn share_passes(
     users: usize,
 ) -> Result<(), String> {
     use moe_engine::PassRule;
-    let limited = args.pass_users.is_some() || args.draft_users.is_some();
-    config.pass_rule = match args.pass_rule.as_deref().map(PassRule::from_name) {
-        Some(Some(PassRule::Count | PassRule::Cost)) if limited => {
-            return Err("--pass-users and --draft-users belong to --pass-rule limits".into());
-        }
-        Some(rule) => rule.ok_or("unknown --pass-rule")?,
-        None if limited => PassRule::Limits,
-        None => PassRule::Count,
-    };
+    config.pass_rule = args.rule()?;
+    config.probe_widths = args.probe_widths;
     config.max_active = users;
     config.max_held = crate::profile::HELD;
     config.serial_prompts = true;
@@ -706,6 +725,18 @@ pub fn run(args: &Args) -> Result<String, String> {
         crate::tuned::allow_close()?;
     }
     backend.resolve_profile()?;
+    // Older plans ignore scheduling options. Only validate them for a start or a new probe.
+    if !args.plan_only || args.probe_widths {
+        if backend.profile.is_some() || backend.users.is_some() {
+            args.sharing().rule()?;
+        } else if args.shares_passes() {
+            return Err(
+                "--pass-rule, --probe-widths, --pass-users, --draft-users, --read-pause-ms, \
+                 --join-prompts and --first-token-first need --users or --device-profile"
+                    .into(),
+            );
+        }
+    }
     grows_with_blocks(&backend)?;
     let draft_variable = std::env::var("MOE_DRAFT").ok();
     let copy_numbered = copies_numbered(args, &backend, draft_variable.as_deref())?;
@@ -845,12 +876,6 @@ pub fn run(args: &Args) -> Result<String, String> {
         let users = backend.users.unwrap_or(1) as usize;
         share_passes(&mut engine_config, &args.sharing(), users)?;
         config.max_concurrent = users;
-    } else if args.shares_passes() {
-        return Err(
-            "--pass-rule, --pass-users, --draft-users, --read-pause-ms, --join-prompts and \
-             --first-token-first need --users or --device-profile"
-                .into(),
-        );
     }
     if let Some(held) = backend.hold {
         log(&json!({"event": "held_conversations", "most": held, "limit": args.hold}));
@@ -1488,5 +1513,71 @@ mod tests {
         ] {
             assert!(shared(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn planning_without_probes_still_ignores_scheduling_options() {
+        let plan = |extra: &[&str]| {
+            let line = [&["serve", "--model", "missing", "--plan-only"], extra].concat();
+            run(&Line::try_parse_from(line).unwrap().args).unwrap_err()
+        };
+        // Both reach the same model check as before, not a scheduler error.
+        assert_eq!(plan(&["--join-prompts", "4"]), plan(&[]));
+        assert_eq!(
+            plan(&["--users", "4", "--pass-rule", "count", "--pass-users", "3"]),
+            plan(&["--users", "4"])
+        );
+    }
+
+    #[test]
+    fn a_plan_rejects_width_probes_without_cost_before_reading_the_model() {
+        let line = [
+            "serve",
+            "--model",
+            "missing",
+            "--users",
+            "8",
+            "--plan-only",
+            "--probe-widths",
+        ];
+        let args = Line::try_parse_from(line).unwrap().args;
+        let error = run(&args).unwrap_err();
+        assert!(
+            error.contains("--probe-widths belongs to --pass-rule cost"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn widths_are_probed_when_asked_for_and_only_by_cost() {
+        let probes = |more: &[&str]| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
+            assert_eq!(args.shares_passes(), !more.is_empty());
+            let mut config = moe_engine::EngineConfig::default();
+            share_passes(&mut config, &args.sharing(), 8)?;
+            Ok::<_, String>(config.probe_widths)
+        };
+        assert_eq!(probes(&[]), Ok(false));
+        assert_eq!(probes(&["--pass-rule", "cost"]), Ok(false));
+        assert_eq!(probes(&["--pass-rule", "cost", "--probe-widths"]), Ok(true));
+        for other in [
+            &["--probe-widths"][..],
+            &["--probe-widths", "--pass-rule", "count"],
+            &["--probe-widths", "--pass-rule", "limits"],
+            &["--probe-widths", "--pass-users", "3"],
+        ] {
+            let said = probes(other).unwrap_err();
+            assert!(said.contains("--pass-rule cost"), "{said}");
+        }
+        // What `moe tune` found never brings it, but the rule may come from there.
+        let every: Vec<_> = crate::tune_rules::SWITCHES.iter().map(|s| s.name).collect();
+        assert!(!Sharing::of(&every).probe_widths);
+        let line = ["serve", "--model", "m", "--probe-widths"];
+        let mut args = Line::try_parse_from(line).unwrap().args;
+        args.take_options(&["pass_rule"]);
+        let mut config = moe_engine::EngineConfig::default();
+        share_passes(&mut config, &args.sharing(), 8).unwrap();
+        assert!(config.probe_widths);
     }
 }

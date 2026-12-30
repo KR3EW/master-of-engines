@@ -12,8 +12,8 @@ own column, but it did not run in this comparison: its values (†) are calculat
 The section on 0.2.0 below shows how.
 
 **MoE 0.2.2 and later are not in this comparison.** Nothing new in them has run on a device, so their
-speed is not known. That includes the current version, 0.3.0. All values of MoE here are of 0.1.2 and 0.2.0. What we
-expect of MoE 0.3.0 is calculated and has [a page of its own](expected-speed.md).
+speed is not known. That includes the current version, 0.3.1. All values of MoE here are of 0.1.2 and 0.2.0. What we
+expect of MoE 0.3.1 is calculated and has [a page of its own](expected-speed.md).
 
 ## Speed
 

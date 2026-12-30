@@ -20,6 +20,7 @@
   <a href="#quick-start"><b>Quick start</b></a> &nbsp;·&nbsp;
   <a href="docs/user-guide.md">User guide</a> &nbsp;·&nbsp;
   <a href="#how-fast-is-it">Speed</a> &nbsp;·&nbsp;
+  <a href="#checked-for-031-without-a-gpu">Checks</a> &nbsp;·&nbsp;
   <a href="#how-close-to-the-original">Accuracy</a> &nbsp;·&nbsp;
   <a href="https://kr3ew.github.io/master-of-engines/">Leaderboard</a> &nbsp;·&nbsp;
   <a href="https://github.com/KR3EW/master-of-engines/discussions">Discussions</a>
@@ -32,13 +33,18 @@ the files the model vendor published, packs them on your machine and serves them
 One program, written from scratch in Rust and Vulkan.
 
 > [!IMPORTANT]
-> **Status: 0.3.0, early and not measured.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S,
+> **Status: 0.3.1, early and not measured.** One model (Mistral 5 Nano) on one kind of machine (AMD Strix Halo with Radeon 8060S,
 > 128 GB). **Nothing new in 0.2.2 or later has ever run on a real device**: our only test machine is broken. The last version with
-> measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0). For 0.3.0 there is only an
-> [expected speed](#expected-speed-of-030-calculated-not-measured), kept apart from the measured values.
+> measured speed is [0.2.0](https://github.com/KR3EW/master-of-engines/releases/tag/v0.2.0). For 0.3.1 we show an
+> [expected speed](#expected-speed-of-031-calculated-not-measured), kept apart from the measured values, and
+> [what we checked without a GPU](#checked-for-031-without-a-gpu).
 > [**You can help us measure.**](docs/help-us-test.md)
 
 ## Quick start
+
+The installer and container in the `v0.3.1` source archive still pin 0.3.0. They need the checksums of the finished
+release. For 0.3.1, use the [release files](https://github.com/KR3EW/master-of-engines/releases) or the installer
+on `main` once it names 0.3.1. Check with `scripts/install.sh --dry-run` first.
 
 You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of disk space for the model.
 [All requirements](#requirements)
@@ -47,7 +53,7 @@ You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of di
 git clone https://github.com/KR3EW/master-of-engines && cd master-of-engines
 
 scripts/install.sh --dry-run                       # looks at your system, changes nothing
-scripts/install.sh                                 # loads 0.3.0 and checks it; no root needed
+scripts/install.sh                                 # loads 0.3.0 and checks it in this source archive
 scripts/get-model.sh ~/models/mistral5-nano        # 63 GB; asks first
 scripts/serve.sh --prepare ~/models/mistral5-nano  # once, before the first start
 scripts/serve.sh ~/models/mistral5-nano            # loading takes minutes
@@ -63,6 +69,7 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 > [!NOTE]
 > `serve.sh` turns on **nearly all switches for speed**. They have never run on a real GPU, and some change single words of
 > an answer. If the server does not start, is slow or writes nonsense: `scripts/serve.sh --switches-off ~/models/mistral5-nano`.
+> The three new switches of 0.3.1 stay off.
 
 `--prepare` packs closer weights on your machine, in ten minutes to an hour (estimated). By hand, in a container, or if something goes wrong: [installation](docs/install.md). Everything after that:
 [user guide](docs/user-guide.md).
@@ -85,7 +92,7 @@ If you need many models, other graphics cards or Windows today, another engine w
 ## How fast is it?
 
 **MoE is not the fastest engine.** It keeps up when one person writes, and is clearly behind at reading prompts and with
-four or more users. That is what we measured with 0.1.2. The chart and the table show no value of MoE 0.3.0.
+four or more users. That is what we measured with 0.1.2. The chart and the table show no value of MoE 0.3.1.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/speed-dark-narrow.svg">
@@ -118,10 +125,11 @@ Tokens per second unless marked **ms**. † Calculated, not measured here. “�
 The other engines have new versions too, which we have not measured. All rows, settings and how to repeat it:
 [the full comparison](docs/comparison.md).
 
-### Expected speed of 0.3.0: calculated, not measured
+### Expected speed of 0.3.1: calculated, not measured
 
-These estimates use older measurements and counts of the work the switches could save. **No speedup over 0.2.6 is claimed.**
-The GPU code is unchanged. The figures are for a Radeon 8060S with 128 GB, about 90 W and `--accuracy fast`.
+These estimates use older measurements and counts of the work the switches could save. **They are the values of 0.3.0: we claim
+no speedup for 0.3.1,** and nothing new in it is counted. The figures are for a Radeon 8060S with 128 GB, about 90 W and
+`--accuracy fast`.
 
 **Writing.** Rates exclude the first prompt. For several users we count all their tokens from the first to the last across users.
 Parentheses show estimated ranges. “Out of the box” means `moe serve` with the device profile alone, not `scripts/serve.sh`.
@@ -151,6 +159,45 @@ independent savings at their upper estimates. None of our three checks against o
 | Every switch reaches its upper estimate | 1,990 | 2,120 |
 
 [Assumptions, switches and the earlier measurements](docs/expected-speed.md)
+
+## Checked for 0.3.1, without a GPU
+
+> **Nothing in this section ran on a GPU.** It shows a memory plan and simulations on a processor, no speed.
+
+0.3.1 has three new switches, all off until you turn them on: `compact_experts` and `direct_kv` in the
+[device profile](https://github.com/KR3EW/master-of-engines/blob/main/docs/device-profile.md), and
+[`--probe-widths`](https://github.com/KR3EW/master-of-engines/blob/main/docs/several-users.md#trying-wider-passes) for several users.
+[Everything that changed](https://github.com/KR3EW/master-of-engines/blob/main/CHANGELOG.md).
+
+### Planned memory
+
+| GPU memory in the plan, GB | Profile switches off | Both on | Less |
+|---|---:|---:|---:|
+| 0.3.0 script profile, 8 users with 65,536 tokens each | 84.75 | 83.95 | 0.80 |
+| Built-in profile, normal start | 83.82 | 82.94 | 0.88 |
+| Built-in profile, 8 users with 65,536 tokens each, larger chunks (12,288) | 85.61 | 84.56 | 1.05 |
+
+Only the smaller plan in the last row falls below the 85 GB limit. All of the saving comes from
+`compact_experts`. The weights are the same on both sides of a row. For the built-in profile we set `--accuracy plain` and
+`even_rows`, and in the last row one finished conversation is kept. How much memory a device really uses is not measured.
+
+### Simulations
+
+| On a processor | How many | Result |
+|---|---:|---:|
+| Random server runs: users come, leave, wait and run out of memory | 25,000 runs, 354,198 requests | no wrong answer |
+| Starts with pairs of switches, for 1, 2, 4 and 8 users | 5,812 | no failure |
+| GPU programs searched for conflicting memory accesses | 1,671, including 9 new | none found with modeled inputs |
+| Compact against old memory layout of the experts | 4,358,144 words | same bits |
+
+The server runs use a toy model, 5,000 of them with `--probe-widths`. The startup driver records work but does not
+compute answers. A separate CPU replay of direct KV packing matched all 3,901,952 half-words.
+
+The race checks reached every listed access in the nine new programs, but not in all older ones. Artificial addresses
+produced conflicts in 174 older programs. Separately, four new expert variants without `even_rows` violate Vulkan
+alignment rule VUID 08986. The comparison profiles use `even_rows`. CPU checks cannot predict driver behavior or speed.
+
+[What was checked, how, and what is still open](https://github.com/KR3EW/master-of-engines/blob/main/docs/verification-0.3.1.md)
 
 ## How close to the original?
 

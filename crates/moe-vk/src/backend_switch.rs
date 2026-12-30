@@ -28,6 +28,14 @@ impl VkBackend {
         if to.prefill.expert_lean {
             self.gpu.check_small_f16()?;
         }
+        // The memory plan of the start counts one of the two sizes.
+        if to.prefill.compact_experts != self.opts.prefill.compact_experts
+            || (to.prefill.compact_experts
+                && to.prefill.expert_space != self.opts.prefill.expert_space)
+        {
+            return Err(Error::Plan("compact_experts needs a new start".into()));
+        }
+        to.prefill.check_compact()?;
         if to.prefill.half_gdp || to.prefill.half_streams || to.prefill.half_experts {
             self.gpu.check_half_buffers()?;
         }
@@ -50,6 +58,7 @@ impl VkBackend {
         p.half_gdp = to.prefill.half_gdp;
         p.half_streams = to.prefill.half_streams;
         p.half_experts = to.prefill.half_experts;
+        p.direct_kv = to.prefill.direct_kv;
         self.kernels.compiler.set_even_rows(p.even_rows);
         let copies = p.pdense_resident && from.pdense_blocks != p.pdense_blocks;
         // Gives the expert buffers new places, and with them every folded plan its end.

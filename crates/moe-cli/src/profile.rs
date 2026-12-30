@@ -119,8 +119,8 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             Profile::parse(&text).map_err(|e| format!("{name}: {e}"))?;
             for &context in contexts {
                 for chunk in chunks.iter().filter(|c| (**c as u32) < context) {
-                    if (context, *chunk) == (65536, 12288) {
-                        continue; // Refused by the memory plan.
+                    if (context, *chunk) == (65536, 12288) && name != "compact" {
+                        continue; // Cover this boundary with the smaller expert buffer below.
                     }
                     out.push((
                         format!("{name}/c{context}/p{chunk}"),
@@ -186,6 +186,12 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut space = preset.clone();
     space["prefill"]["expert_space"] = true.into();
     add("expert-space".into(), &space, &CONTEXTS[3..4], &CHUNKS)?;
+    // Records packed from their pages: one kernel more, the same for every context.
+    let mut pages = preset.clone();
+    pages["prefill"]["direct_kv"] = true.into();
+    add("direct-kv".into(), &pages, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    pages["long_conversation_format"] = "f32".into();
+    add("grow-direct-kv".into(), &pages, &GROWN[..1], &CHUNKS[..1])?;
     // Fewer instructions per weight, and dense products from blocks: alone, with whatever moves the
     // same kernels, and beside the steps that cut a product.
     let mut v = preset.clone();
@@ -278,6 +284,25 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             let name = format!("blocks-cross-{i}{}", u8::from(even));
             add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
         }
+    }
+    // The buffer between the expert products without the place nobody uses. Beside the spare values
+    // the first product is another one, so with everything that shapes it; without them both
+    // are the usual ones.
+    let mut v = preset.clone();
+    v["prefill"]["compact_experts"] = true.into();
+    add("compact".into(), &v, &CONTEXTS[3..4], &CHUNKS)?;
+    add("compact".into(), &v, &[65536], &[12288])?;
+    v["prefill"]["expert_space"] = true.into();
+    for bits in 0..8usize {
+        let mut v = v.clone();
+        for (i, key) in ["expert_lean", "expert_blocks", "even_rows"]
+            .iter()
+            .enumerate()
+        {
+            v["prefill"][*key] = (bits >> i & 1 == 1).into();
+        }
+        let name = format!("compact-cross-{bits:03b}");
+        add(name, &v, &CONTEXTS[3..4], &CHUNKS[..1])?;
     }
     // The same for the outputs of the experts, with everything that shapes their second product.
     for (i, more) in experts.iter().enumerate() {
@@ -787,6 +812,10 @@ struct Prompt {
     /// Spare values between the packed inner rows of the experts. No output bit depends on it.
     #[serde(default)]
     expert_space: bool,
+    /// Only the packed inner rows between expert products. The sums are unchanged for fixed
+    /// weights, but the memory saved can make a different recipe fit.
+    #[serde(default)]
+    compact_experts: bool,
     /// Expert products with fewer instructions per weight. No output bit depends on it.
     #[serde(default)]
     expert_lean: bool,
@@ -808,6 +837,10 @@ struct Prompt {
     /// The outputs of the routed experts as FP16 until they are added. Rounds differently.
     #[serde(default)]
     half_experts: bool,
+    /// Keys and values of earlier positions packed straight from their pages. No output bit
+    /// depends on it.
+    #[serde(default)]
+    direct_kv: bool,
 }
 /// See [`moe_vk::stir::Stir`].
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -861,6 +894,13 @@ impl Profile {
                     .into(),
             );
         }
+        if p.small_experts && p.compact_experts {
+            return Err(
+                "device profile: small_experts does not go with compact_experts: the small \
+                        expert kernels keep their rows in the place it gives up"
+                    .into(),
+            );
+        }
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
@@ -880,6 +920,7 @@ impl Profile {
             || ((p.expert_lean || p.expert_blocks) && p.pair != "h128v")
             || (p.moe_beside && !p.pdense_x)
             || (p.expert_space && p.pair != "h128v")
+            || (p.compact_experts && p.pair != "h128v")
             || ((p.gdp_beside || p.experts_beside) && !(p.pdense_wide && p.gdp_fold))
             || (p.small_experts && !p.pdense_x)
             || (p.half_gdp && !(p.pdense_wide && p.gdp_fold))
@@ -1029,6 +1070,7 @@ impl Profile {
         p.pgdp_fold = self.prefill.gdp_fold;
         p.index_coop = self.prefill.sieve;
         p.expert_space = self.prefill.expert_space;
+        p.compact_experts = self.prefill.compact_experts;
         p.expert_lean = self.prefill.expert_lean;
         p.expert_blocks = self.prefill.expert_blocks;
         p.pdense_blocks = self.prefill.dense_blocks;
@@ -1036,6 +1078,7 @@ impl Profile {
         p.half_gdp = self.prefill.half_gdp;
         p.half_streams = self.prefill.half_streams;
         p.half_experts = self.prefill.half_experts;
+        p.direct_kv = self.prefill.direct_kv;
         p.tail_rows = if self.prefill.sieve { TAIL } else { 0 };
         p.pdense_x = self.prefill.pdense_x;
         p.pair = Some(match self.prefill.pair.as_str() {
@@ -1289,6 +1332,37 @@ mod tests {
         assert_eq!(readers(None), 0);
         assert_eq!(readers(Some(8)), 8);
         assert_eq!(readers(Some(5000)), MAX_LOAD_READERS);
+    }
+
+    /// The smaller buffer between the expert products is off unless a profile asks for it, and
+    /// refused beside everything that uses the place it gives up.
+    #[test]
+    fn compact_experts_are_asked_for_and_refused_where_they_do_not_fit() {
+        let with = |keys: &[(&str, Value)]| {
+            let mut v: Value = serde_json::from_str(PRESET).unwrap();
+            for (key, value) in keys {
+                v["prefill"][*key] = value.clone();
+            }
+            let mut o = VkOptions::default();
+            Profile::parse(&v.to_string())?.configure(&mut o)?;
+            Ok::<_, String>(o.prefill)
+        };
+        let on = || ("compact_experts", Value::from(true));
+        assert!(!with(&[]).unwrap().compact_experts);
+        let p = with(&[on()]).unwrap();
+        assert!(p.compact_experts && !p.expert_space);
+        let p = with(&[on(), ("expert_space", true.into())]).unwrap();
+        assert!(p.compact_experts && p.expert_space);
+        let e = with(&[on(), ("small_experts", true.into())]).unwrap_err();
+        assert!(
+            e.contains("small_experts does not go with compact_experts"),
+            "{e}"
+        );
+        for pair in ["h128x", "h128r"] {
+            assert!(with(&[("pair", pair.into())]).is_ok(), "{pair}");
+            let e = with(&[on(), ("pair", pair.into())]).unwrap_err();
+            assert!(e.contains("unsupported device profile"), "{pair}: {e}");
+        }
     }
 
     /// The screen comes with the profile, in the default directory; the command line can name

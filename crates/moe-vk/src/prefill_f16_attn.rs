@@ -57,6 +57,8 @@ use crate::prefill::plan::{Group, Recorded, no_hook, plan};
 use crate::pvariant::f16::F16Variant;
 use moe_twin::attn::AttnShape;
 
+#[path = "prefill_direct_kv.rs"]
+pub mod direct_kv;
 #[path = "prefill_attn_packed.rs"]
 mod packed;
 #[path = "prefill_attn_packed_index.rs"]

@@ -8,9 +8,10 @@ or nothing. **None of the switches
 has ever run on a device.** Their results were compared bit by bit on a software driver or on a processor, their gains are
 only counted or computed. Whether they help, nobody knows. `moe tune` finds out on your machine and writes down the ones that do.
 
-0.3.0 has the same switches as 0.2.6. Its two new options of `moe serve`, `--copy-numbered` and `--first-token-first`, are off everywhere
-unless you name them, and `moe tune` does not measure them. What an older version measured does not count for 0.3.0: run
-`moe tune` again after the update.
+`moe tune` of 0.3.1 measures the same switches as that of 0.3.0. **It does not measure these, and they are off unless you ask for them:** `--copy-numbered`,
+`--first-token-first`, and what is new in 0.3.1: `--probe-widths`, `prefill.compact_experts` and `prefill.direct_kv`
+([how to try the last two](device-profile.md#trying-compact_experts-and-direct_kv)). What an older version measured does not count
+for 0.3.1: run `moe tune` again after the update.
 
 ```sh
 moe tune  --model "$MODEL" --kernel-cache "$CACHE"           # up to 45 minutes
@@ -24,7 +25,7 @@ everything else that runs makes the measurement less certain.
 |---|---|
 | `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes; with `--users` those that matter most there |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
-| `--sampling` | only what helps requests with `top_p` or `top_k` (`head_rank`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
+| `--sampling` | only what helps requests with `top_p` or `top_k` at a temperature above 0 (`head_rank`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
 | `--long` | only what helps very long conversations (`index_sieve`), at 250,000 and 500,000 tokens; [see below](#very-long-conversations) |
 | `--long-text FILE` | a text of yours for `--long` instead of those of this program |
 | `--minutes N` | another time limit |

@@ -13,6 +13,7 @@ import base64
 import contextlib
 import copy
 import hashlib
+import html
 import io
 import json
 import os
@@ -969,13 +970,98 @@ class Forecast(Charts):
         self.assertNotIn("#expected", self.page())
 
 
+def page_section(page_text, name):
+    """The HTML of the section with this heading."""
+    return page_text.split('aria-labelledby="%s"' % name, 1)[1].split("</section>", 1)[0]
+
+
+def html_rows(text):
+    """The rows of all tables of a piece of HTML, as lists of plain cells."""
+    rows = [re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", row, re.S) for row in re.findall(r"<tr>(.*?)</tr>", text, re.S)]
+    return [[html.unescape(re.sub(r"<[^>]+>", "", cell)) for cell in row] for row in rows]
+
+
+def markdown_rows(text):
+    """The same for a piece of Markdown."""
+    rows = [line.strip().strip("|").split("|") for line in text.splitlines() if line.startswith("|") and "---" not in line]
+    return [[re.sub(r"\*\*|`", "", cell).strip() for cell in row] for row in rows]
+
+
+class Checks(Charts):
+    """The checks without a GPU stand in the README and, the same, on the page: apart from every speed."""
+
+    HEADING = "## " + front.CHECKS_TITLE
+
+    def setUp(self):
+        Charts.setUp(self)
+        for name in ("README.md", "docs/expected-speed.md"):
+            self.texts[name] = source(name)
+
+    def test_page_and_readme_have_the_same_tables(self):
+        page_text = self.page()
+        readme = self.texts["README.md"]
+        checks = markdown_rows(front.section(readme, self.HEADING, "README.md"))
+        self.assertEqual(len(checks), 9)  # two headings, three starts, four simulations
+        self.assertEqual(html_rows(page_section(page_text, "checks")), checks)
+        forecast = markdown_rows(readme.split("### Expected speed of ", 1)[1].split("\n## ", 1)[0])
+        self.assertEqual(len(forecast), 14)
+        self.assertEqual(html_rows(page_section(page_text, "expected"))[:14], forecast)
+
+    def test_they_stand_apart_with_their_warning(self):
+        page_text = self.page()
+        order = [page_text.index('id="%s"' % name) for name in ("speed", "expected", "checks", "accuracy")]
+        self.assertEqual(order, sorted(order))
+        section = page_section(page_text, "checks")
+        self.assertIn('<p class="notice"><strong>Nothing in this section ran on a GPU.</strong>', section)
+        self.assertIn('href="%s"' % front.CHECKS_DETAILS, section)
+        self.assertNotIn("tokens per second", section.lower())
+        self.assertEqual(page_text.count('href="#checks"'), 2)
+
+    def test_another_value_changes_its_own_section_only(self):
+        before = self.page()
+        for name, section, old, new in (
+            ("docs/expected-speed.md", "expected", "| 81 | 81 to 82 |", "| 987 | 81 to 82 |"),
+            ("README.md", "checks", "| 84.75 |", "| 98.75 |"),
+        ):
+            with self.subTest(section=section):
+                self.assertEqual(self.texts[name].count(old), 1)
+                kept = self.texts[name]
+                self.texts[name] = kept.replace(old, new)
+                after = self.page()
+                self.texts[name] = kept
+                one, other = page_section(before, section), page_section(after, section)
+                self.assertNotEqual(one, other)
+                self.assertEqual(before.replace(one, ""), after.replace(other, ""))
+
+    def test_checks_that_are_not_marked_stop_the_build(self):
+        for old, new, expected in (
+            (self.HEADING, "## Checked for 9.8.7, without a GPU", "once, found it 0"),
+            ("> **Nothing in this section ran on a GPU.**", "> **All good.**", "warning"),
+            ("### Simulations", "### Runs", "Simulations"),
+            ("| 84.75 |", "|", "different length"),
+            ("verification-%s.md" % front.VERSION, "verification.md", "details"),
+        ):
+            with self.subTest(old=old):
+                self.refused("README.md", old, new, expected)
+
+    def test_without_a_readme_nothing_points_to_them(self):
+        del self.texts["README.md"]
+        self.assertNotIn("#checks", self.page())
+
+
 class CurrentVersion(unittest.TestCase):
     """README, page and forecast are about the same version."""
+
+    def test_the_saved_memory_is_the_difference(self):
+        _, rows = front.only_table(source("README.md"), "### Planned memory", "README.md")
+        for name, off, on, less in rows:
+            self.assertAlmostEqual(float(off) - float(on), float(less), places=6, msg=name)
 
     def test_the_readme_names_it_and_says_that_it_is_not_measured(self):
         readme = source("README.md")
         self.assertIn("**Status: %s, early and not measured.**" % front.VERSION, readme)
-        self.assertIn("# loads %s and checks it" % front.VERSION, readme)
+        default = source("scripts/install.sh").split('DEFAULT_VERSION="', 1)[1].split('"', 1)[0]
+        self.assertIn("# loads %s and checks it" % default, readme)
         self.assertLess(readme.index("The same numbers as a table"),
                         readme.index("### Expected speed of %s: calculated, not measured" % front.VERSION))
 
@@ -1003,6 +1089,9 @@ class FrontPage(SiteCase):
 
     def test_it_has_the_forecast(self):
         self.assertEqual(self.text.count('<h2 id="expected">'), 1)
+
+    def test_it_has_the_checks(self):
+        self.assertEqual(self.text.count('<h2 id="checks">'), 1)
 
     def test_it_has_the_charts_and_no_foreign_parts(self):
         found = Bars()

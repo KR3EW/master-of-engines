@@ -4,7 +4,7 @@
 not turn on any more. Since then we have built switches that should make MoE faster, and nobody knows whether they do. If you
 have the right machine, an hour of it would tell us more than we can compute.
 
-The version to test is **0.3.0**. It has never run on a real device.
+The version to test is **0.3.1**. It has never run on a real device. [What was checked without one, and what is open](verification-0.3.1.md).
 
 ## Read this first
 
@@ -13,7 +13,7 @@ The version to test is **0.3.0**. It has never run on a real device.
 > - **Do not do it on a machine you cannot do without.** Save your work, close everything else, and make sure the cooling is good.
 > - **MoE does not watch the temperature.** That is left to the firmware. Keep an eye on it, for example with `sensors`, and stop with
 >   Ctrl-C whenever you do not like what you see.
-> - The new parts have run on a software driver and on processors only, never on this GPU. A piece of work that takes longer than 0.3
+> - The new parts have run on a software driver or on processors only, never on this GPU. A piece of work that takes longer than 0.3
 >   seconds stops the engine, but a hanging GPU can still take the desktop with it.
 > - You do this at your own risk; the [license](../LICENSE) excludes any warranty.
 
@@ -30,7 +30,8 @@ Every step alone is already useful. Stop wherever you like.
    `scripts/serve.sh --prepare` once before; without it the first start uses other weights (`--accuracy plain`). Does it start, and
    does it answer? If not, the message it ends with is what we need, and whether `scripts/serve.sh --switches-off` does.
 2. **Ask it something** and look at `timings` in the answer.
-3. **Measure the plain version,** with the server running and nobody else using it:
+3. **Measure this start,** with the server running and nobody else using it. If you have the time, do the same after a start with
+   `scripts/serve.sh --switches-off`, and say which numbers belong to which:
 
    ```sh
    ~/.local/share/moe/current/moe-bench run --url http://127.0.0.1:8080 --model mistral5-nano \
@@ -49,7 +50,13 @@ Every step alone is already useful. Stop wherever you like.
    It loads the model once, tries each switch against the same work without it, and checks that the answers keep the same
    words. Ctrl-C ends it at any time; what was measured stays. [How it decides](tuning.md#what-it-does).
 
-If you have more time: `--users 8 --quick` measures the switch we expect most of.
+If you have more time:
+
+- `moe tune` with `--users 8 --quick` measures the switch we expect most of.
+- **What is new in 0.3.1 is not in `moe tune`.** For `prefill.compact_experts` and `prefill.direct_kv` the first question is whether the
+  output stays the same, then the time: [how to try them](device-profile.md#trying-compact_experts-and-direct_kv). For `--probe-widths` we need
+  a server with several people writing, with and without it, and `width_probes` from
+  [`/v1/moe/stats`](server.md#engine-counters).
 
 ## How to send it
 

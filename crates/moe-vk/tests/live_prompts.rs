@@ -56,6 +56,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("small_experts", "expert pair requires device-f16"),
     ("expert_lean", "expert pair requires device-f16"),
     ("expert_space", "expert pair requires device-f16"),
+    ("compact_experts", "expert pair requires device-f16"),
     ("expert_blocks", "expert pair requires device-f16"),
     ("pdense_resident", "resident copies require device-f16"),
     ("pdense_next", "resident copies require device-f16"),
@@ -67,6 +68,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("half_gdp", "halves between kernels need the packed"),
     ("half_streams", "halves between kernels need the packed"),
     ("half_experts", "halves between kernels need the packed"),
+    ("direct_kv", "direct_kv needs the attention over packed"),
 ];
 
 /// Switches that are taken here and change neither a kernel nor the number of starts: they are
@@ -160,11 +162,13 @@ fn switches() -> Vec<(&'static str, Set)> {
         last_only: _,
         expert_lean: _,
         expert_space: _,
+        compact_experts: _,
         expert_blocks: _,
         even_rows: _,
         half_gdp: _,
         half_streams: _,
         half_experts: _,
+        direct_kv: _,
     } = PrefillOptions::default();
     fn union(o: &mut PrefillOptions, text: &str) {
         o.attn_union = Some(UnionOptions::parse(text).unwrap());
@@ -256,6 +260,10 @@ fn switches() -> Vec<(&'static str, Set)> {
             o.pair = Some(Choice::H128v);
             o.expert_space = true;
         }),
+        ("compact_experts", |o| {
+            o.pair = Some(Choice::H128v);
+            o.compact_experts = true;
+        }),
         ("expert_blocks", |o| {
             o.pair = Some(Choice::H128v);
             o.expert_blocks = true;
@@ -264,6 +272,7 @@ fn switches() -> Vec<(&'static str, Set)> {
         ("half_gdp", |o| o.half_gdp = true),
         ("half_streams", |o| o.half_streams = true),
         ("half_experts", |o| o.half_experts = true),
+        ("direct_kv", |o| o.direct_kv = true),
     ]
 }
 

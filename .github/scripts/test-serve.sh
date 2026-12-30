@@ -27,7 +27,7 @@ passed() {
   echo "PASSED $n: $*"
 }
 # An installation of this version that is none.
-for version in 0.2.0 0.2.5 0.2.6 0.3.0; do
+for version in 0.2.0 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
   at="$W/$version/v"
   mkdir -p "$at/moe-kernel-cache-radeon-8060s/kernel-cache"
   ln -s v "$W/$version/current"
@@ -54,7 +54,7 @@ options() { [ "$out" = "MOE_HOST=127.0.0.1 $MOE_INSTALL_DIR/current/moe serve --
 
 # What was there before must stay as it is, for every version: services name these files and options.
 file_of() { if [ "$1" = 0.2.5 ]; then echo radeon-8060s-all.json; else echo "radeon-8060s-all-$1.json"; fi; }
-for version in 0.2.5 0.2.6 0.3.0; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
   call 0 --print "$M"
@@ -81,45 +81,57 @@ for version in 0.2.5 0.2.6 0.3.0; do
     options "radeon-8060s $kernels${more:+ $more}"
   done
 done
-use 0.2.0
-call 0 --print "$M" --users 4
-options "radeon-8060s $kernels --users 4"
+for version in 0.2.0 0.3.10; do
+  use "$version"
+  call 0 --print "$M" --users 4
+  options "radeon-8060s $kernels --users 4"
+done
 sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1; }
 [ "$(sum <"$S/radeon-8060s-all.json")" = 41c4161e82879341b1be0005ebed6099e0887351019ffef66794e31e56564768 ] &&
   [ "$(sum <"$S/radeon-8060s-all-0.2.6.json")" = a6fdf306bb00d53465ced376d81668a6d2ae4d3c7d090df82247311b62f022aa ] ||
   fail "the switches of a released version were changed; put new ones into a file for a newer version"
-cmp -s "$S/radeon-8060s-all-0.2.6.json" "$S/radeon-8060s-all-0.3.0.json" || fail "0.3.0 has other settings than 0.2.6"
-passed "0.2.5, 0.2.6 and 0.3.0 get their switches and their service, 0.2.0 none"
+for version in 0.3.0 0.3.1; do
+  cmp -s "$S/radeon-8060s-all-0.2.6.json" "$S/$(file_of "$version")" || fail "$version has other settings than 0.2.6"
+done
+passed "0.2.5, 0.2.6, 0.3.0 and 0.3.1 get their switches and their service, 0.2.0 and 0.3.10 none"
 
 # A version without a file of its own starts without switches and says so. One that has a file says
-# nothing of the kind, and what is new in 0.3.0 is on only for who names it.
+# nothing of the kind, and what is new in 0.3.0 or 0.3.1 is on only for who names it.
 off="so they stay off"
 use 0.2.0
 call 0 "$M"
-grep -qF -- "0.2.5, 0.2.6 and 0.3.0, $off" <<<"$err" || fail "no word that the switches stay off: $err"
+grep -qF -- "0.2.5, 0.2.6, 0.3.0 and 0.3.1, $off" <<<"$err" || fail "no word that the switches stay off: $err"
+# These scripts can know a version before install.sh installs it, but never the other way round.
 default="$(sed -n 's/^DEFAULT_VERSION="\(.*\)"$/\1/p' "$S/install.sh")"
-[ "$default" = 0.3.0 ] || fail "install.sh installs ${default:-nothing known}; the container below is compared with 0.3.0"
-grep -qF -- "scripts/install.sh installs $default" <<<"$err" || fail "serve.sh names another version than install.sh installs: $err"
+case "$default" in
+0.3.0 | 0.3.1) ;;
+*) fail "install.sh installs ${default:-nothing known}, and this test does not know its switches" ;;
+esac
+grep -qF -- "scripts/install.sh installs a version that has them" <<<"$err" || fail "no word about how to get the switches: $err"
 if grep -qF "Nearly all switches" <<<"$err"; then fail "it says that nearly all switches are on: $err"; fi
-for version in 0.2.5 0.2.6 0.3.0; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
   use "$version"
   for mode in --print --unit start; do
     if [ "$mode" = start ]; then call 0 "$M"; else call 0 "$mode" "$M"; fi
     if grep -qF -- "$off" <<<"$err"; then fail "the switches are said to be off, $version $mode: $err"; fi
-    if grep -q -e --copy-numbered -e --first-token-first <<<"$out"; then fail "an option nobody named, $version $mode: $out"; fi
+    if grep -q -e --copy-numbered -e --first-token-first -e --probe-widths <<<"$out"; then fail "an option nobody named, $version $mode: $out"; fi
   done
   call 0 "$M"
   [ "$out" = "CALLED serve --model $M --device-profile $S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-blocks" ] ||
     fail "another start of $version: $out"
   grep -qF "Nearly all switches" <<<"$err" || fail "no word that the switches are on, $version: $err"
 done
-call 0 --print "$M" --first-token-first on
-options "$S/radeon-8060s-all-0.3.0.json $kernels --pass-rule cost --join-prompts 8 --copy-blocks --first-token-first on"
+for version in 0.3.0 0.3.1; do
+  use "$version"
+  call 0 --print "$M" --first-token-first on
+  options "$S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-blocks --first-token-first on"
+done
+if grep -l -e compact_experts -e direct_kv "$S"/*.json; then fail "a setting that is new in 0.3.1 is in a file above"; fi
 passed "a start has the switches of its version, and nothing new by itself"
 
 # Versions that have "moe prepare" say so as long as its weights are not there. 0.2.5 does not have it.
 closer="run scripts/serve.sh --prepare first"
-for version in 0.2.6 0.3.0; do
+for version in 0.2.6 0.3.0 0.3.1; do
   use "$version"
   for more in "" "--users 4" "--tuned"; do
     # shellcheck disable=SC2086 # several words on purpose
@@ -140,18 +152,18 @@ done
 packs="$W/cache/moe"
 mkdir -p "$packs"
 : >"$packs/fast-v1-0.moepack"
-for version in 0.2.6 0.3.0; do
+for version in 0.2.6 0.3.0 0.3.1; do
   use "$version"
   export XDG_CACHE_HOME="$W/cache"
   call 0 "$M"
   unset XDG_CACHE_HOME
   if grep -qF -- "$closer" <<<"$err"; then fail "the weights are there, $version: $err"; fi
 done
-passed "0.2.6 and 0.3.0 say when --prepare was not run yet"
+passed "0.2.6, 0.3.0 and 0.3.1 say when --prepare was not run yet"
 
 # One user stays the default, and a start says so. A command or a service that is only written does not.
 hint="further requests wait"
-for version in 0.2.5 0.2.6 0.3.0; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
   use "$version"
   for more in "" "--port 9000" "--tuned" "--accuracy=close" "--grow-context"; do
     # shellcheck disable=SC2086 # several words on purpose
@@ -176,7 +188,7 @@ passed "a start without --users says that one answer is written at a time"
 
 # --accuracy close needs the kernels of the built-in profile. How users share passes and prompts goes
 # with it and changes no token; --copy-blocks does, and takes memory, so it stays off.
-for version in 0.2.5 0.2.6 0.3.0; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
   use "$version"
   preset="radeon-8060s $kernels"
   for close in "--accuracy close" "--accuracy=close" "--users 4 --accuracy close" "--accuracy=close --grow-context --users=2"; do
@@ -277,7 +289,7 @@ refused() {
     grep -qF -- "$why" <<<"$err" || fail "not the reason, $why: $err"
   done
 }
-for version in 0.2.5 0.2.6 0.3.0; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
   use "$version"
   for limit in "--pass-users 3" "--draft-users=2"; do
     for rule in "--pass-rule cost" --pass-rule=cost --pass-rule=count; do
@@ -311,7 +323,7 @@ done
 passed "calls that contradict themselves are refused, also for a command and a service"
 
 # --copy-numbered and --copy-blocks do not go together, so the script leaves out the one it adds.
-for version in 0.2.5 0.2.6 0.3.0; do
+for version in 0.2.5 0.2.6 0.3.0 0.3.1; do
   use "$version"
   all="$S/$(file_of "$version") $kernels"
   for more in "--copy-numbered" "--users 4 --copy-numbered" "--copy-numbered --copy-rows=4" "--grow-context --copy-numbered"; do
@@ -343,23 +355,60 @@ for version in 0.2.0 0.2.5 0.2.6; do
     if grep -qF -- "$since" <<<"$err"; then fail "a word about an option nobody named: $err"; fi
   done
 done
-use 0.3.0
-call 0 --print "$M" --copy-numbered
-options "$S/radeon-8060s-all-0.3.0.json $kernels --pass-rule cost --join-prompts 8 --copy-numbered"
-if grep -qF -- "$since" <<<"$err"; then fail "0.3.0 is said not to know --copy-numbered: $err"; fi
+for version in 0.3.0 0.3.1; do
+  use "$version"
+  call 0 --print "$M" --copy-numbered
+  options "$S/$(file_of "$version") $kernels --pass-rule cost --join-prompts 8 --copy-numbered"
+  if grep -qF -- "$since" <<<"$err"; then fail "$version is said not to know --copy-numbered: $err"; fi
+done
 call 0 --help
-grep -qF -- "0.3.0" <<<"$out" || fail "the help does not say from which version on --copy-numbered is there"
-passed "a version without --copy-numbered is named, 0.3.0 is not"
+grep -qF -- "--copy-numbered from 0.3.0 on" <<<"$out" || fail "the help does not say from which version on --copy-numbered is there"
+passed "a version without --copy-numbered is named, 0.3.0 and 0.3.1 are not"
+
+# --probe-widths is there from 0.3.1 on and only for --pass-rule cost, which is on unless something else is named.
+since="--probe-widths is there from moe 0.3.1 on"
+for version in 0.2.0 0.2.5 0.2.6 0.3.0; do
+  use "$version"
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call 0 "$M" --probe-widths; else call 0 "$mode" "$M" --probe-widths; fi
+    [ "$(grep -cF -- "$since, and moe $version does not start with it" <<<"$err")" = 1 ] || fail "no word about the version, $version $mode: $err"
+    if grep -qF -- "$since" <<<"$out"; then fail "the word about the version is in the output of $mode"; fi
+  done
+done
+use 0.3.1
+all="$S/$(file_of 0.3.1) $kernels"
+call 0 --print "$M" --users 4 --probe-widths
+options "$all --pass-rule cost --join-prompts 8 --copy-blocks --users 4 --probe-widths"
+if grep -qF -- "$since" <<<"$err"; then fail "0.3.1 is said not to know --probe-widths: $err"; fi
+call 0 --print "$M" --pass-rule=cost --probe-widths
+options "$all --join-prompts 8 --copy-blocks --pass-rule=cost --probe-widths"
+call 0 --print "$M" --accuracy close --probe-widths
+options "radeon-8060s $kernels --pass-rule cost --join-prompts 8 --accuracy close --probe-widths"
+# What "moe tune" found can bring the rule, so the program decides.
+call 0 --print "$M" --tuned --probe-widths
+options "radeon-8060s $kernels --tuned --probe-widths"
+call 0 --switches-off --print "$M" --pass-rule cost --probe-widths
+options "radeon-8060s $kernels --pass-rule cost --probe-widths"
+for other in "--pass-rule count" --pass-rule=limits "--pass-users 3" --draft-users=2 "--tuned --pass-rule=count"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  refused "--probe-widths belongs to --pass-rule cost" "$M" --users 4 --probe-widths $other
+done
+call 2 --switches-off --print "$M" --probe-widths
+grep -qF -- "--probe-widths belongs to --pass-rule cost" <<<"$err" || fail "not the reason: $err"
+refused "--probe-widths is there twice" "$M" --probe-widths --users 4 --probe-widths
+call 0 --help
+grep -qF -- "--probe-widths" <<<"$out" || fail "the help does not name --probe-widths"
+passed "--probe-widths is off, goes with --pass-rule cost only, and older versions are named"
 
 # The container has no script that chooses, so its file and the examples beside it have to say the
-# same as serve.sh would. One option per line, sorted.
-use 0.3.0
+# same as serve.sh would, for the version that install.sh puts into it. One option per line, sorted.
+use "$default"
 for file in container/Containerfile container/compose.yaml container/README.md .github/workflows/install.yml docs/install.md; do
   images="$(grep -oE 'moe:[0-9]+[.][0-9]+[.][0-9]+' "$ROOT/$file" | sort -u)"
-  [ "$images" = moe:0.3.0 ] || fail "$file names another image: $images"
+  [ "$images" = "moe:$default" ] || fail "$file names another image: $images"
 done
-grep -qx "COPY install.sh $(file_of 0.3.0) /usr/local/share/moe/" "$ROOT/container/Containerfile" ||
-  fail "the image does not get the switches of 0.3.0"
+grep -qx "COPY install.sh $(file_of "$default") /usr/local/share/moe/" "$ROOT/container/Containerfile" ||
+  fail "the image does not get the switches of $default"
 of_serve() {
   # shellcheck disable=SC2086 # several words on purpose
   if [ "$1" = --switches-off ]; then call 0 --switches-off --print "$M"; else call 0 --print "$M" $1; fi
@@ -377,6 +426,6 @@ done < <(sed -n 's/^# like scripts\/serve.sh //p' "$ROOT/container/README.md")
 for need in "--accuracy close" --tuned --grow-context --pass-users --switches-off; do
   grep -q -e "^# like scripts/serve.sh .*$need" "$ROOT/container/README.md" || fail "container/README.md has no example with $need"
 done
-passed "the container starts as serve.sh does, and so do the $examples examples in its README"
+passed "the container of $default starts as serve.sh does, and so do the $examples examples in its README"
 
 echo "ALL $n PASSED"

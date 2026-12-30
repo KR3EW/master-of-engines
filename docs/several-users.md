@@ -59,7 +59,9 @@ Both come from the plan, not from runs with every combination, and hold for the 
 less and holds one finished conversation more in seven of the twenty cases. With `--accuracy near` it takes 0.27 GB more than
 with `fast` and holds as many conversations in all twenty cases. With `--accuracy close` the plan takes
 0.9 GB more: up to one finished conversation less, and no room for eight users with 65536 tokens
-each, where the start goes on with `--accuracy fast`. With `--copy-blocks` there is no room for
+each, where the start goes on with `--accuracy fast`.
+
+The following limits assume `prefill.compact_experts` is **off**. With `--copy-blocks` there is no room for
 eight users with 65536 tokens each either; that start is refused unless `--head-screen off`,
 `prefill.half_gdp` or `prefill.half_streams` frees the memory. `prefill.half_streams` alone does
 not free enough for that start with `fast`, so it goes on with `plain`, and is refused if `--accuracy fast` is
@@ -70,6 +72,10 @@ Eight users with 65536 tokens each and `--copy-blocks` fit with `near` in two ca
 and `draft_group` = `together` one of the two `prefill` switches is needed. Else the start goes on with `fast` where that fits. Without `--hold` the plan takes
 81 to 85 GB. 0.6 GB of it are for the [screen of the output matrix](device-profile.md#screening-the-output-matrix);
 `--head-screen off` frees them.
+
+Alternatively, `prefill.compact_experts` can make room for eight users at 65536 with `--copy-blocks`.
+Check `--plan-only` with the actual profile. The smaller buffer can also change which weights fit;
+see [the device profile](device-profile.md).
 
 Next to the plan the GPU needs 4 GB of room and the machine 16 GB of available memory. A start
 that does not find them ends with `not started:` and the reason, before the weights are
@@ -130,7 +136,7 @@ or two of them then wait longer for their first token, those behind them less, s
 [Several users](device-profile.md#several-users).
 
 When nobody writes yet, the first answer also waits up to that pause: its prompt is read, and the server goes on with
-the next one. `--first-token-first on` (default `off`, needs MoE 0.3.0) lets the server run a first writing pass
+the next one. `--first-token-first on` (default `off`) lets the server run a first writing pass
 before continuing with the next prompt. Once an answer is underway, the usual scheduling rules apply. This has not
 been measured on the device yet. We expect a whole round to take about as long as before, or a little longer.
 A rate measured from the first token can look lower just because that token comes sooner.
@@ -153,6 +159,33 @@ What to expect of it:
 - **A group may need several passes.** If the answers do not all fit in one pass, the server normally schedules
   more passes before it reads again. A background request that becomes due can take one of those later passes.
   With `--read-pause-ms 0` the server reserves no extra passes for the rest of the group.
+
+### Trying wider passes
+
+With `--users 8 --pass-rule cost`, six people may be writing while the server takes only four
+at a time. If it never tries six rows, its estimate for six may stay too high. `--probe-widths`
+lets it try one row per writer, without extra rows for drafts or copies. It is off by default.
+
+```sh
+scripts/serve.sh "$MODEL" --users 8 --probe-widths      # the script adds --pass-rule cost
+```
+
+The server tries at most once in 16 eligible passes, never while a prompt waits or is being read.
+After eight valid measurements the median of the last eight replaces the initial estimate.
+Once the full width has won a regular decision, even on the initial estimate, the server can
+retry it after a slowdown. With eight measurements already available, a retry requires 64 eligible
+opportunities at that width without a fresh measurement of it. Regular passes count by their total
+rows, including drafts and copies. Probes only try the full width, never a subset: with six writers
+and room for all six, the server will not probe four. A bad estimate for four can persist until
+four-row passes run again.
+After 16 total attempts at a width, probes for it stop until restart.
+Regular passes still update the times. Without a cost profile the server does not probe.
+Specify `--pass-rule cost` explicitly even with `--tuned`: if the tuning file is ignored and the
+rule falls back to `count`, the server rejects the option. With `--copy-blocks`, a different schedule
+can change individual tokens. A probe costs time. The net effect on a device is not yet known.
+
+With the option on, `/v1/moe/stats` reports `width_probes` by actual row count (`rows`, `passes`,
+`measured`). To return to the usual scheduling, restart without `--probe-widths`.
 
 ## Measured with 0.1.2
 

@@ -218,6 +218,12 @@ fn took(drawn: &[u32], tokens: &[u32]) -> usize {
     n
 }
 
+fn behind_specs(specs: Option<&[SampleSpec]>, live: usize) -> bool {
+    // The draft uses the first row's parameters. A greedy target may now draw on device
+    // even when draft_drawable will keep the caller from taking the prepared draft.
+    specs.is_some_and(|s| s.len() == live && s.first().is_some_and(|d| d.top_p >= 1.0))
+}
+
 impl VkBackend {
     /// Whether a draft behind the pass of these rows is worth preparing, and of how many steps.
     fn behind_depth(&self, rows: &[SubRow], specs: Option<&[SampleSpec]>) -> Option<usize> {
@@ -247,7 +253,7 @@ impl VkBackend {
             && m.chain_enabled
             && self.opts.draft_shortlist_in_step
             && self.draft_lists.contains_key(&id)
-            && specs.is_some_and(|s| s.len() == live)
+            && behind_specs(specs, live)
             && self.trace.is_none()
             && !self.opts.gpu_timestamps
             && !m.store.has_coarse()
@@ -758,6 +764,15 @@ type Commands = (Vec<Cmd>, Vec<BufferId>, BufferId);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_greedy_target_does_not_prepare_an_unusable_draft() {
+        let mut s = SampleSpec::greedy();
+        assert!(behind_specs(Some(&[s]), 1));
+        s.top_p = 0.9;
+        assert!(!behind_specs(Some(&[s]), 1));
+        assert!(!behind_specs(Some(&[s, s]), 2));
+    }
 
     #[test]
     fn a_row_counts_as_long_as_every_row_before_drew_its_token() {

@@ -17,7 +17,8 @@ result from the read bandwidth. Someone with the same device can start from a sh
 user names, network addresses or paths, and the validator rejects any string that looks like one (the same
 patterns as for result files) and any field named like one.
 
-> Status: format only. No program writes this file yet.
+> Status: format only. No program writes this file yet. It is not the file `moe serve --device-profile` takes: that one holds
+> the settings of the engine, see the [Radeon 8060S profile](../device-profile.md).
 
 ## Fields
 

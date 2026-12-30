@@ -1908,6 +1908,7 @@ impl<B: Backend> Worker<B> {
                 }
             }
         }
+        driver.gate_mut().set_width_probes(config.probe_widths);
         if drafting {
             // Cannot fail: the driver takes far more sources than these.
             if config.lookup {
@@ -4802,6 +4803,24 @@ impl<B: Backend> Worker<B> {
         if long.is_some() {
             conversations = conversations.min(LONG_PLACES);
         }
+        let by_cost = self.pass_rule() == PassRule::Cost;
+        // A width is tried ([`EngineConfig::probe_widths`]) only where nobody waits behind the
+        // pass to be read and the rule alone decides who is in it.
+        if self.config.probe_widths
+            && by_cost
+            && !first
+            && !short
+            && long.is_none()
+            && aside.is_empty()
+            && !self.reading()
+        {
+            let most = self.config.max_rows_per_pass.min(COST_ROWS);
+            let running = self.driver.active();
+            if let Some(all) = self.driver.gate_mut().probe_width(running, most) {
+                conversations = all;
+                self.driver.probe_next();
+            }
+        }
         // A block only where the backend can take it now: not beside a prompt being read.
         let mut blocks = self.config.copy.blocks;
         if blocks > 0 {
@@ -4814,7 +4833,6 @@ impl<B: Backend> Worker<B> {
         self.driver.set_blocks(blocks);
         self.driver.set_first(long);
         self.driver.set_shares(conversations, drafting, drafts);
-        let by_cost = self.pass_rule() == PassRule::Cost;
         let rows = match by_cost {
             true => self.config.max_rows_per_pass.min(COST_ROWS),
             false => self.max_draft_rows,
@@ -5200,6 +5218,10 @@ impl<B: Backend> Worker<B> {
                     seconds,
                 })
                 .collect(),
+            width_probes: self
+                .config
+                .probe_widths
+                .then(|| driver.width_probes.clone()),
             cost_profile: self
                 .driver
                 .gate()

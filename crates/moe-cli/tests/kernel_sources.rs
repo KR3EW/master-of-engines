@@ -261,6 +261,10 @@ fn every_kernel_runs_alone_in_two_rounds() {
         // Memory that grows with the conversations warms up at its first size.
         ("grow-f32/c131072/p4096", "1"),
         ("grow-fp8/c131072/p4096", "1"),
+        ("direct-kv/c24576/p4096", "1"),
+        ("direct-kv/c24576/p4096", "8"),
+        ("compact-cross-111/c24576/p4096", "8"),
+        ("compact/c65536/p12288", "1"),
     ] {
         let dir = TempDir::new("warm-rounds").unwrap();
         let text = moe_kernels(

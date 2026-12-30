@@ -1,0 +1,747 @@
+[
+  {
+    "completed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30
+    ],
+    "sets": [
+      {
+        "kernels": 215,
+        "other_kernels": 1,
+        "with": [
+          "gdp_beside"
+        ]
+      },
+      {
+        "kernels": 221,
+        "other_kernels": 7,
+        "with": [
+          "pdense_live"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 10,
+        "with": [
+          "head_scan"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 2,
+        "with": [
+          "expert_lean"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_fetch"
+        ]
+      },
+      {
+        "kernels": 216,
+        "other_kernels": 4,
+        "with": [
+          "small_experts"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 6,
+        "with": [
+          "dense_blocks"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 2,
+        "with": [
+          "expert_blocks"
+        ]
+      },
+      {
+        "kernels": 215,
+        "other_kernels": 1,
+        "with": [
+          "join"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 2,
+        "with": [
+          "expert_space"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 8,
+        "with": [
+          "moe_up"
+        ]
+      },
+      {
+        "kernels": 210,
+        "other_kernels": 0,
+        "with": [
+          "expert_start_all"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 5,
+        "with": [
+          "wave_load"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "ahead_tables"
+        ]
+      },
+      {
+        "kernels": 216,
+        "other_kernels": 2,
+        "with": [
+          "ahead_draft"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "experts_beside"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "moe_beside"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "draft_order"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 18,
+        "with": [
+          "even_rows"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 4,
+        "with": [
+          "half_gdp"
+        ]
+      },
+      {
+        "kernels": 216,
+        "other_kernels": 13,
+        "with": [
+          "half_streams"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 2,
+        "with": [
+          "half_experts"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_uniform"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "gdp_waves"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add_waves"
+        ]
+      },
+      {
+        "kernels": 229,
+        "other_kernels": 15,
+        "with": [
+          "head_rank"
+        ]
+      },
+      {
+        "kernels": 239,
+        "other_kernels": 135,
+        "with": [
+          "gdp_beside",
+          "pdense_live",
+          "head_scan",
+          "expert_lean",
+          "attn_fetch",
+          "dense_blocks",
+          "expert_blocks",
+          "join",
+          "expert_space",
+          "moe_up",
+          "expert_start_all",
+          "wave_load",
+          "ahead_draft",
+          "experts_beside",
+          "moe_beside",
+          "draft_order",
+          "even_rows",
+          "half_gdp",
+          "half_streams",
+          "half_experts",
+          "attn_uniform",
+          "mul_add_waves",
+          "head_rank"
+        ]
+      },
+      {
+        "kernels": 239,
+        "other_kernels": 80,
+        "with": [
+          "gdp_beside",
+          "pdense_live",
+          "head_scan",
+          "expert_lean",
+          "attn_fetch",
+          "small_experts",
+          "dense_blocks",
+          "expert_blocks",
+          "join",
+          "moe_up",
+          "expert_start_all",
+          "wave_load",
+          "ahead_tables",
+          "experts_beside",
+          "moe_beside",
+          "draft_order",
+          "even_rows",
+          "half_gdp",
+          "half_streams",
+          "half_experts",
+          "attn_uniform",
+          "gdp_waves",
+          "head_rank"
+        ]
+      }
+    ],
+    "total": 31,
+    "users": 1
+  },
+  {
+    "completed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "sets": [
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add_users"
+        ]
+      },
+      {
+        "kernels": 223,
+        "other_kernels": 9,
+        "with": [
+          "draft_group_together"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "draft_group_kept"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 9,
+        "with": [
+          "eight_rows_quad8"
+        ]
+      },
+      {
+        "kernels": 213,
+        "other_kernels": 0,
+        "with": [
+          "expert_start"
+        ]
+      },
+      {
+        "kernels": 210,
+        "other_kernels": 0,
+        "with": [
+          "expert_start_all_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_fetch_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_uniform_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 18,
+        "with": [
+          "small_ones_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 9,
+        "with": [
+          "eight_rows_quad4"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "gdp_waves_users"
+        ]
+      },
+      {
+        "kernels": 218,
+        "other_kernels": 4,
+        "with": [
+          "mtp_context"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "draft_order_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add_waves_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 82,
+        "with": [
+          "draft_group_kept",
+          "expert_start_all_users",
+          "attn_fetch_users",
+          "attn_uniform_users",
+          "small_ones_users",
+          "eight_rows_quad4",
+          "mtp_context",
+          "draft_order_users",
+          "mul_add_waves_users"
+        ]
+      },
+      {
+        "kernels": 226,
+        "other_kernels": 94,
+        "with": [
+          "mul_add_users",
+          "draft_group_together",
+          "eight_rows_quad8",
+          "expert_start",
+          "attn_fetch_users",
+          "attn_uniform_users",
+          "small_ones_users",
+          "mtp_context",
+          "draft_order_users"
+        ]
+      }
+    ],
+    "total": 17,
+    "users": 2
+  },
+  {
+    "completed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "sets": [
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add_users"
+        ]
+      },
+      {
+        "kernels": 232,
+        "other_kernels": 18,
+        "with": [
+          "draft_group_together"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "draft_group_kept"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 9,
+        "with": [
+          "eight_rows_quad8"
+        ]
+      },
+      {
+        "kernels": 213,
+        "other_kernels": 0,
+        "with": [
+          "expert_start"
+        ]
+      },
+      {
+        "kernels": 210,
+        "other_kernels": 0,
+        "with": [
+          "expert_start_all_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_fetch_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_uniform_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 18,
+        "with": [
+          "small_ones_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 9,
+        "with": [
+          "eight_rows_quad4"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "gdp_waves_users"
+        ]
+      },
+      {
+        "kernels": 218,
+        "other_kernels": 4,
+        "with": [
+          "mtp_context"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "draft_order_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add_waves_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 82,
+        "with": [
+          "draft_group_kept",
+          "expert_start_all_users",
+          "attn_fetch_users",
+          "attn_uniform_users",
+          "small_ones_users",
+          "eight_rows_quad4",
+          "mtp_context",
+          "draft_order_users",
+          "mul_add_waves_users"
+        ]
+      },
+      {
+        "kernels": 235,
+        "other_kernels": 103,
+        "with": [
+          "mul_add_users",
+          "draft_group_together",
+          "eight_rows_quad8",
+          "expert_start",
+          "attn_fetch_users",
+          "attn_uniform_users",
+          "small_ones_users",
+          "mtp_context",
+          "draft_order_users"
+        ]
+      }
+    ],
+    "total": 17,
+    "users": 4
+  },
+  {
+    "completed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "sets": [
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add_users"
+        ]
+      },
+      {
+        "kernels": 232,
+        "other_kernels": 18,
+        "with": [
+          "draft_group_together"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "draft_group_kept"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 9,
+        "with": [
+          "eight_rows_quad8"
+        ]
+      },
+      {
+        "kernels": 213,
+        "other_kernels": 0,
+        "with": [
+          "expert_start"
+        ]
+      },
+      {
+        "kernels": 210,
+        "other_kernels": 0,
+        "with": [
+          "expert_start_all_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_fetch_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 1,
+        "with": [
+          "attn_uniform_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 18,
+        "with": [
+          "small_ones_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 9,
+        "with": [
+          "eight_rows_quad4"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "gdp_waves_users"
+        ]
+      },
+      {
+        "kernels": 218,
+        "other_kernels": 4,
+        "with": [
+          "mtp_context"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 0,
+        "with": [
+          "draft_order_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 71,
+        "with": [
+          "mul_add_waves_users"
+        ]
+      },
+      {
+        "kernels": 214,
+        "other_kernels": 82,
+        "with": [
+          "draft_group_kept",
+          "expert_start_all_users",
+          "attn_fetch_users",
+          "attn_uniform_users",
+          "small_ones_users",
+          "eight_rows_quad4",
+          "mtp_context",
+          "draft_order_users",
+          "mul_add_waves_users"
+        ]
+      },
+      {
+        "kernels": 235,
+        "other_kernels": 103,
+        "with": [
+          "mul_add_users",
+          "draft_group_together",
+          "eight_rows_quad8",
+          "expert_start",
+          "attn_fetch_users",
+          "attn_uniform_users",
+          "small_ones_users",
+          "mtp_context",
+          "draft_order_users"
+        ]
+      }
+    ],
+    "total": 17,
+    "users": 8
+  }
+]

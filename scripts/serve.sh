@@ -23,16 +23,19 @@ usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options
   --unit      write a systemd user service for the command to the output, start nothing
   --help      this text; those of the server: moe serve --help
 
-The switches are in scripts/radeon-8060s-all-0.3.0.json (for moe 0.2.6: radeon-8060s-all-0.2.6.json,
-for 0.2.5: radeon-8060s-all.json), --pass-rule cost, --join-prompts and --copy-blocks. Some of them
-round differently, so single words of an answer can differ from those without.
-  - With --tuned or another version than 0.2.5, 0.2.6 and 0.3.0 they stay off.
+The switches are in scripts/radeon-8060s-all-0.3.1.json (0.3.0 and 0.2.6 have files of the same kind
+with their number, 0.2.5 has radeon-8060s-all.json), --pass-rule cost, --join-prompts and --copy-blocks.
+Some of them round differently, so single words of an answer can differ from those without.
+  - With --tuned or another version than 0.2.5, 0.2.6, 0.3.0 and 0.3.1 they stay off.
   - With --accuracy close only --pass-rule cost and --join-prompts are on. They change no token.
   - With --grow-context all but --copy-blocks are on. It rounds differently; for one user you can
     add it yourself.
   - With --copy-numbered, --copy-blocks stays off, and naming both is refused. moe has
     --copy-numbered from 0.3.0 on; 0.2.5 and 0.2.6 do not start with it.
   - --copy-numbered and --first-token-first, both new in 0.3.0, are on only if you name them.
+  - All three switches that are new in 0.3.1 are off. --probe-widths is on if you name it; it needs
+    --pass-rule cost. compact_experts and direct_kv are settings of a device profile and in none of
+    the files here: docs/device-profile.md.
   - An option you name yourself wins.
 
 The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
@@ -160,7 +163,7 @@ if is --accuracy=close; then CLOSE=1; fi
 
 # moe refuses these as well, but the second only after minutes of loading, and a service all of them
 # only when it is started.
-for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks; do
+for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks --probe-widths; do
   case "$given" in *" $name "*" $name "* | *" $name $name "*) wrong_call "$name is there twice" ;; esac
 done
 if { has --pass-users || has --draft-users; } && { is --pass-rule=cost || is --pass-rule=count; }; then
@@ -172,27 +175,41 @@ fi
 if has --copy-numbered && has --copy-blocks; then
   wrong_call "--copy-numbered does not go with --copy-blocks"
 fi
+# Without a rule in the call it is cost from below. With --switches-off it is not, and with --tuned
+# only moe knows.
+if has --probe-widths && ! is --pass-rule=cost; then
+  if has --pass-rule || has --pass-users || has --draft-users || { [ "$SWITCHES" = 0 ] && ! has --tuned; }; then
+    wrong_call "--probe-widths belongs to --pass-rule cost"
+  fi
+fi
 # A version does not start with a switch it does not know, so each has a file of its own. The one of
 # 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
 version="$("$moe" --version 2>/dev/null || true)"
 switches=""
 case "$version" in
+"moe 0.3.1") switches=radeon-8060s-all-0.3.1.json ;;
 "moe 0.3.0") switches=radeon-8060s-all-0.3.0.json ;;
 "moe 0.2.6") switches=radeon-8060s-all-0.2.6.json ;;
 "moe 0.2.5") switches=radeon-8060s-all.json ;;
 *)
   if [ "$SWITCHES" = 1 ]; then
     echo "note     ${version:-an unknown version} is installed. The switches of this script are for moe 0.2.5," \
-      "0.2.6 and 0.3.0, so they stay off, and it can be slower. scripts/install.sh installs 0.3.0" >&2
+      "0.2.6, 0.3.0 and 0.3.1, so they stay off, and it can be slower. scripts/install.sh installs a version that has them" >&2
   fi
   SWITCHES=0
   ;;
 esac
-# Only a word about it: the option stays in the call, and the program refuses it itself.
+# Only a word about these: the option stays in the call, and the program refuses it itself.
 case "$version" in
 "moe 0.1."* | "moe 0.2."*)
   ! has --copy-numbered ||
     echo "note     --copy-numbered is there from moe 0.3.0 on, and $version does not start with it" >&2
+  ;;
+esac
+case "$version" in
+"moe 0.1."* | "moe 0.2."* | "moe 0.3.0")
+  ! has --probe-widths ||
+    echo "note     --probe-widths is there from moe 0.3.1 on, and $version does not start with it" >&2
   ;;
 esac
 if [ "$SWITCHES" = 1 ]; then
@@ -328,7 +345,7 @@ start)
   case "$given" in
   *" --accuracy "* | *" --pack-cache "* | *" --tier "* | *" --plan-only "*) ;;
   *)
-    if { [ "$version" = "moe 0.2.6" ] || [ "$version" = "moe 0.3.0" ]; } &&
+    if { [ "$version" = "moe 0.2.6" ] || [ "$version" = "moe 0.3.0" ] || [ "$version" = "moe 0.3.1" ]; } &&
       ! compgen -G "${XDG_CACHE_HOME:-$HOME/.cache}/moe/fast-v1-*.moepack" >/dev/null; then
       echo "The closer weights are not made yet: this start uses others, and the next one gives other answers." \
         "To avoid that, stop here and run scripts/serve.sh --prepare first." >&2

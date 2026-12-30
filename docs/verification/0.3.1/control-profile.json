@@ -1,0 +1,204 @@
+{
+  "awake": {
+    "awake_us": 1000,
+    "every_us": 4000
+  },
+  "chain": true,
+  "copy_edits": true,
+  "copy_rows": 8,
+  "direct": true,
+  "draft": 2,
+  "head_screen": true,
+  "keep_shortlist": true,
+  "load_readers": 8,
+  "one": true,
+  "one_or_two": true,
+  "patient_rehearsal": true,
+  "prefill": {
+    "attn_merged": true,
+    "chunk": 10240,
+    "even_rows": true,
+    "gdp_fold": true,
+    "next": true,
+    "pair": "h128v",
+    "pdense_wide": true,
+    "pdense_x": true,
+    "pmix": false,
+    "ppair": true,
+    "resident": true,
+    "sieve": true
+  },
+  "prefill_first": true,
+  "write": {
+    "dense": {
+      "1": "std",
+      "2": "mirror-word",
+      "4": "tile-shuffle",
+      "8": "tile4-bfe@w32"
+    },
+    "dense_by_form": {
+      "fp8-e8m0/c12288": {
+        "1": "mirror",
+        "2": "mirror",
+        "4": "tile-rowvec",
+        "8": "tile-rowvec"
+      },
+      "fp8-e8m0/c3072": {
+        "1": "mirror",
+        "2": "mirror",
+        "4": "tile4",
+        "8": "tile-rowvec"
+      },
+      "fp8-e8m0/c4096": {
+        "1": "std",
+        "2": "tile2",
+        "4": "tile-rowvec",
+        "8": "tile-rowvec"
+      },
+      "i4-e4m4/c3072": {
+        "1": "std",
+        "2": "tile4",
+        "4": "tile-rowvec",
+        "8": "tile2-bfe@w32"
+      },
+      "i5-e4m4/c12288": {
+        "1": "mirror-bfe@w32",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i5-e4m4/c3072": {
+        "1": "std",
+        "2": "tile2",
+        "4": "tile4",
+        "8": "tile4-bfe@w32"
+      },
+      "i5-e4m4/c3072/m12288": {
+        "1": "tile2-bfe@w32",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i5-e4m4/c3072/m4096": {
+        "1": "std",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i5-e4m4/c3072/m768": {
+        "1": "tile2-bfe",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i5-e4m4/c4096": {
+        "1": "std",
+        "2": "tile2",
+        "4": "tile-rowvec",
+        "8": "tile4-bfe@w32"
+      },
+      "i5-e4m4/c4096/m3072": {
+        "1": "std",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i5-e4m4/c768": {
+        "1": "mirror",
+        "2": "mirror",
+        "4": "tile4",
+        "8": "tile4-bfe@w32"
+      },
+      "i5-e4m4/c768/m3072": {
+        "1": "mirror-bfe",
+        "2": "wave2",
+        "4": "wave4",
+        "8": "wave2"
+      },
+      "i5-e4m4/c768/m3072/compact-write": {
+        "1": "std",
+        "2": "std",
+        "4": "std",
+        "8": "std"
+      },
+      "i6-e4m4/c1536/l32/m3072/narrow-write": {
+        "1": "tile4-bfe",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i6-e4m4/c3072": {
+        "1": "std",
+        "2": "tile2",
+        "4": "tile4",
+        "8": "tile4-bfe@w32"
+      },
+      "i6-e4m4/c4096": {
+        "1": "std",
+        "2": "tile2",
+        "4": "tile4",
+        "8": "tile4-bfe@w32"
+      },
+      "i6-e4m4/c4096/m3072": {
+        "1": "std",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i8-e4m4/c3072": {
+        "1": "std",
+        "2": "mirror",
+        "4": "tile-rowvec",
+        "8": "tile4-bfe@w32"
+      },
+      "i8-e4m4/c3072/m512": {
+        "1": "std",
+        "2": "wave2",
+        "4": "wave2",
+        "8": "wave2"
+      },
+      "i8-e4m4/c768": {
+        "1": "mirror",
+        "2": "tile2",
+        "4": "mirror",
+        "8": "tile4-bfe@w32"
+      }
+    },
+    "expert": {
+      "1": "t64+dg2",
+      "2": "t64+dg2-live-mix-weave",
+      "4": "t64+dg2-live-mix-weave-wide",
+      "8": "t64+dg2-live-mix-weave-wide"
+    },
+    "fast": {
+      "attn_chunk": "kloop",
+      "attn_gather": "wide8",
+      "dattn_block": "block",
+      "dattn_direct": "auto",
+      "dattn_tile": "wave",
+      "dattn_wide": "quad",
+      "decode_order": "wide",
+      "draft_panel": "32768",
+      "draft_rows": "one",
+      "gdp_input": "tile-any",
+      "gdp_state": "quad-wide",
+      "head_rows": "keep",
+      "router": "group",
+      "router_next": "free",
+      "update_copy": "none"
+    },
+    "gdp": {
+      "1": "std",
+      "2": "mirror",
+      "4": "tile-shuffle",
+      "8": "tile-rowvec"
+    },
+    "generation": {
+      "dense": "standard",
+      "expert": "G-slice-128",
+      "gdp": "standard"
+    },
+    "moe_kernel_tuning": 1,
+    "name": "radeon-8060s"
+  }
+}

@@ -5,7 +5,7 @@ docs/accuracy.md while the page is built, so every number exists once. What the 
 words of its own is tied to a sentence of those files (see FACTS). If a table, a row, a mark or
 such a sentence is not as expected, the build stops with an error: a wrong chart is worse than
 an old page. The forecast is docs/expected-speed.md as it is, in a section of its own, and never
-part of a chart.
+part of a chart. The same holds for the checks without a GPU, a section of README.md.
 
 Every text from the files is escaped before it is written into the page.
 """
@@ -22,9 +22,10 @@ DOCS_URL = REPOSITORY_URL + "/blob/main/"
 COMPARISON_FILE = os.path.join("docs", "comparison.md")
 ACCURACY_FILE = os.path.join("docs", "accuracy.md")
 FORECAST_FILE = os.path.join("docs", "expected-speed.md")
+README_FILE = "README.md"
 OWN_ENGINE = "MoE "
 # The current release. A test compares it with the README and with the title of the forecast.
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 def esc(value):
@@ -197,9 +198,10 @@ def expert_grid():
     return out
 
 
-def head(forecast=False):
+def head(forecast=False, checks=False):
     expected = ('<a href="#expected">The expected speed</a> is calculated and stands apart from the measured values. '
                 if forecast else "")
+    expected += '<a href="#checks">What we checked without a GPU</a> says nothing about speed. ' if checks else ""
     out = [
         '<a class="skip" href="#start">Skip to the content</a>',
         '<header class="top">',
@@ -221,7 +223,7 @@ def head(forecast=False):
         "</header>",
         '<section class="status" aria-labelledby="status">',
         '<h2 id="status">Status</h2>',
-        '<p>The current version is <a href="%s/releases/tag/v%s">%s</a>. <strong>Its speed is not measured. '
+        '<p>The current version is <a href="%s/blob/main/docs/verification-%s.md">%s</a>. <strong>Its speed is not measured. '
         "Nothing new in 0.2.2 or later has ever run on a real device,</strong> because we have no working test "
         'machine at the moment. The last version with measured speed is <a href="%s/releases/tag/v0.2.0">0.2.0</a>. '
         '%s<a href="%sdocs/help-us-test.md">You can help us test.</a></p>'
@@ -231,12 +233,14 @@ def head(forecast=False):
     return out
 
 
-def contents(charts, forecast=False):
+def contents(charts, forecast=False, checks=False):
     entries = [("start", "Quick start")]
     if charts:
         entries.append(("speed", "Speed"))
         if forecast:
             entries.append(("expected", "Expected speed"))
+        if checks:
+            entries.append(("checks", "Checks"))
         entries.append(("accuracy", "Accuracy"))
     entries += [("comparison", "Full comparison"), ("leaderboard", "Community leaderboard")]
     links = "".join('<li><a href="#%s">%s</a></li>' % entry for entry in entries)
@@ -521,6 +525,32 @@ def forecast_section(text):
 
 
 # --------------------------------------------------------------------------------------
+# Checks without a GPU
+# --------------------------------------------------------------------------------------
+
+CHECKS_TITLE = "Checked for %s, without a GPU" % VERSION
+CHECKS_WARNING = "> **Nothing in this section ran on a GPU.**"
+CHECKS_TABLES = ("### Planned memory", "### Simulations")
+CHECKS_DETAILS = "%sdocs/verification-%s.md" % (DOCS_URL, VERSION)
+
+
+def checks_section(readme):
+    """The section of the README on the checks of this version; with its warning, both tables and the way to the details."""
+    body = section(readme, "## " + CHECKS_TITLE, README_FILE)
+    if not body.strip().startswith(CHECKS_WARNING):
+        fail(README_FILE, "the warning [Nothing in this section ran on a GPU.] is not right below the heading of the checks")
+    for heading in CHECKS_TABLES:
+        only_table(body, heading, README_FILE)
+    if "](%s)" % CHECKS_DETAILS not in body:
+        fail(README_FILE, "the checks do not link to the page with the details")
+    out = ['<section class="comparison" aria-labelledby="checks">', '<h2 id="checks">%s</h2>' % esc(CHECKS_TITLE)]
+    # In the README the tables stand one level deeper than in a file of their own.
+    out += document(re.sub(r"(?m)^### ", "## ", body), CHECKS_TITLE, README_FILE)
+    out.append("</section>")
+    return out
+
+
+# --------------------------------------------------------------------------------------
 # Accuracy
 # --------------------------------------------------------------------------------------
 
@@ -628,7 +658,7 @@ def accuracy_section(text):
 
 
 def load(repo, name):
-    """The text of a file under docs/, or None if the repository has no such file."""
+    """The text of a file the page is made from, or None if the repository has no such file."""
     path = os.path.join(repo, name)
     if not os.path.isfile(path):
         return None
@@ -639,12 +669,13 @@ def load(repo, name):
         raise validate.UsageError("%s can not be read: %s" % (name, type(error).__name__))
 
 
-def front(comparison, accuracy, forecast=None):
+def front(comparison, accuracy, forecast=None, readme=None):
     """(HTML of everything above the full comparison, text that is left for it)."""
-    # Without the charts of what is measured there is no forecast either.
+    # Without the charts of what is measured there are no forecast and no checks either.
     forecast = None if accuracy is None else forecast
-    out = head(forecast is not None)
-    out += contents(accuracy is not None, forecast is not None)
+    readme = None if accuracy is None else readme
+    out = head(forecast is not None, readme is not None)
+    out += contents(accuracy is not None, forecast is not None, readme is not None)
     out.append("<main>")
     out += quick_start()
     if accuracy is None:
@@ -653,4 +684,6 @@ def front(comparison, accuracy, forecast=None):
     speed, rest = speed_section(comparison)
     if forecast is not None:
         speed += forecast_section(forecast)
+    if readme is not None:
+        speed += checks_section(readme)
     return out + speed + accuracy_section(accuracy), rest

@@ -133,6 +133,12 @@ pub struct EngineConfig {
     pub max_draft_rows: Option<usize>,
     /// How the writing conversations share the rows of a pass.
     pub pass_rule: PassRule,
+    /// With [`PassRule::Cost`]: now and then a pass takes all writing conversations although the
+    /// times known so far speak for fewer. The full width can be tried again after a slowdown
+    /// ([`moe_draft::Gate::probe_width`]). Without probes the starting estimate for a wide pass
+    /// may never be corrected. Off by default. Needs a cost profile; the other
+    /// rules never probe. With copy blocks a different schedule can change individual tokens.
+    pub probe_widths: bool,
     /// With [`PassRule::Limits`]: most conversations in one writing pass; with more, they take
     /// turns.
     pub conversations_per_pass: usize,
@@ -277,6 +283,7 @@ impl Default for EngineConfig {
             max_rows_per_pass: 16,
             max_draft_rows: None,
             pass_rule: PassRule::Limits,
+            probe_widths: false,
             conversations_per_pass: usize::MAX,
             long_answer_after: Duration::ZERO,
             draft_conversations: usize::MAX,

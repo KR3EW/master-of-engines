@@ -7,7 +7,7 @@
 //! * Drawing on the device: `argmax(logit / T + noise)` with the keyed noise
 //!   of `moe-sample`, bit for bit, for greedy decoding, temperature, `top_k`
 //!   and `min_p`. Only the chosen token (and a few status words) return to
-//!   the host. `top_p` and log-probabilities need the logits on the host
+//!   the host. Log-probabilities and unscreened non-greedy nucleus draws need host logits
 //!   ([`Fallback::LogitsToCpu`]).
 //! * [`HeadMethod::Presorted`]: a lower-resolution copy of the matrix gives
 //!   proven bounds per token; only the tokens that can still win are
@@ -1049,7 +1049,7 @@ pub struct SampleSpec {
     pub temperature: f32,
     /// Keep the `top_k` best tokens; 0 turns the filter off.
     pub top_k: u32,
-    /// Nucleus mass; anything below 1 needs the logits on the host.
+    /// Nucleus mass; ignored for greedy draws.
     pub top_p: f32,
     /// Keep tokens with at least `min_p` times the largest probability.
     pub min_p: f32,
@@ -1076,7 +1076,7 @@ impl SampleSpec {
 /// Why a row has no token from the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fallback {
-    /// The parameters need the whole logit row on the host (`top_p`, or
+    /// The parameters need the whole logit row on the host (a nucleus filter in sampling, or
     /// parameters the device does not take). The row is in the logit buffer.
     LogitsToCpu,
     /// More tied candidates than the list holds; the logit row is in the

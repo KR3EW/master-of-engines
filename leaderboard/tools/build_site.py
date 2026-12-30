@@ -18,8 +18,9 @@ What it does:
    Above the tables stand, if the repository has docs/comparison.md, what MoE is and how to
    start it, and the comparison of engines from that file. With docs/accuracy.md too there
    are charts of both (front.py), and below the measured speed the forecast of
-   docs/expected-speed.md in a section of its own. The page takes text and values from the files, so they
-   exist once, and is not built if a table is not as the charts expect.
+   docs/expected-speed.md and the checks without a GPU from README.md, each in a section of its own.
+   The page takes text and values from the files, so they exist once, and is not built if a table is
+   not as the page expects.
    The comparison is our own measurement and never part of the community tables.
 
 Rankings and every speed column use the English series only. Series in other languages
@@ -810,7 +811,7 @@ def comparison_section(text):
     return out
 
 
-def render(documents, cards=None, comparison=None, accuracy=None, forecast=None):
+def render(documents, cards=None, comparison=None, accuracy=None, forecast=None, readme=None):
     if accuracy is not None and comparison is None:
         raise validate.UsageError("%s is missing, but the charts of the page need it" % COMPARISON_FILE)
     cards = cards or {}
@@ -838,7 +839,7 @@ def render(documents, cards=None, comparison=None, accuracy=None, forecast=None)
     if comparison is None:
         out += ["<header>", "<h1>MoE leaderboard</h1>", "</header>", "<main>", '<div class="board">']
     else:
-        above, rest = front.front(comparison, accuracy, forecast)
+        above, rest = front.front(comparison, accuracy, forecast, readme)
         out += above
         out += comparison_section(rest)
         out += ['<div class="board">', '<h2 id="leaderboard">Community leaderboard</h2>']
@@ -945,7 +946,7 @@ def main(argv=None):
             return 1
         page = render(
             documents, cards, front.load(options.repo, COMPARISON_FILE), front.load(options.repo, front.ACCURACY_FILE),
-            front.load(options.repo, front.FORECAST_FILE))
+            front.load(options.repo, front.FORECAST_FILE), front.load(options.repo, front.README_FILE))
         try:
             os.makedirs(options.out, exist_ok=True)
             target = os.path.join(options.out, "index.html")

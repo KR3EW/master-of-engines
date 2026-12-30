@@ -47,6 +47,17 @@ impl SourceStats {
     }
 }
 
+/// Passes that tried a width ([`Driver::probe_next`](crate::Driver::probe_next)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WidthProbe {
+    /// Rows the passes really had.
+    pub rows: usize,
+    /// How many such passes ran.
+    pub passes: u64,
+    /// Of those, passes whose time counted (not the first use of a program, not a hiccup).
+    pub measured: u64,
+}
+
 /// Counters of a [`Driver`](crate::Driver).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
@@ -72,6 +83,8 @@ pub struct Stats {
     pub copy: crate::copy::CopyStats,
     /// Passes whose draft step was left out ([`crate::DriverConfig::sure_source`]).
     pub sure_passes: u64,
+    /// Passes that tried a width, by their rows.
+    pub width_probes: Vec<WidthProbe>,
 }
 
 impl Stats {
@@ -110,6 +123,20 @@ pub(crate) fn bump_claim(stats: &mut SourceStats, depth: u32, bin: usize, hit: b
     if hit {
         stats.scored_hits_by_claim[i] += 1;
     }
+}
+
+/// Counts a pass that tried a width.
+pub(crate) fn count_probe(probes: &mut Vec<WidthProbe>, rows: usize, measured: bool) {
+    let at = probes.partition_point(|p| p.rows < rows);
+    if probes.get(at).is_none_or(|p| p.rows != rows) {
+        let new = WidthProbe {
+            rows,
+            ..WidthProbe::default()
+        };
+        probes.insert(at, new);
+    }
+    probes[at].passes += 1;
+    probes[at].measured += u64::from(measured);
 }
 
 pub(crate) fn bump(v: &mut Vec<u64>, depth: u32) {

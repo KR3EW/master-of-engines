@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1
+
+**This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes
+25,000 simulated runs, per-module coverage, memory plans and instructions for repeating the checks.
+These are not speed measurements. The three new switches are off by default.
+
+- At temperature zero, a valid `top_p` below 1 no longer forces the target head to send all logits back
+  to the CPU when there is no logit bias. Greedy selection ignores the nucleus filter. Draft selection is unchanged.
+  This is automatic. With `--copy-blocks`, these requests can now use the block head too. Its rounding can change
+  individual tokens compared with 0.3.0.
+- `prefill.compact_experts` reduces the temporary space between the two expert products during prompt reading.
+  `prefill.direct_kv` can skip copying the prefix of a conversation before packing it. Both [profile options](docs/device-profile.md)
+  are off by default. They do not change the chunk size. The smaller buffer can let the server use closer weights
+  instead of falling back to a smaller recipe. That can change answers. For comparisons use `--accuracy plain` on both sides.
+- `moe serve --pass-rule cost --probe-widths` occasionally tries a wider pass instead of relying on the initial
+  time estimate. Off by default. With `--copy-blocks`, changes in scheduling can change individual tokens.
+- Use the kernel cache for this build even if the new switches are off. The list of kernels has changed.
+  If you use `--tuned`, run `moe tune` again. Tuning results and saved conversations are version-specific.
+- To go back to 0.3.0, use its binaries, kernel cache, profile and state directory. Drop `--probe-widths` and
+  remove both new profile keys entirely: 0.3.0 rejects even `false`. Restart with the old options.
+
 ## 0.3.0
 
 **This version has not run on a Radeon.** Both new server options are off by default.
