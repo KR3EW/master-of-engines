@@ -42,9 +42,8 @@ One program, written from scratch in Rust and Vulkan.
 
 ## Quick start
 
-The installer and container in the `v0.3.1` source archive still pin 0.3.0. They need the checksums of the finished
-release. For 0.3.1, use the [release files](https://github.com/KR3EW/master-of-engines/releases) or the installer
-on `main` once it names 0.3.1. Check with `scripts/install.sh --dry-run` first.
+Use the installer from `main` for [0.3.1](https://github.com/KR3EW/master-of-engines/releases/tag/v0.3.1).
+The installer in the tagged source archive predates the release checksums and still installs 0.3.0.
 
 You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of disk space for the model.
 [All requirements](#requirements)
@@ -53,7 +52,7 @@ You need Linux on x86-64, **Mesa 26.3.2** (exactly this version) and 63 GB of di
 git clone https://github.com/KR3EW/master-of-engines && cd master-of-engines
 
 scripts/install.sh --dry-run                       # looks at your system, changes nothing
-scripts/install.sh                                 # loads 0.3.0 and checks it in this source archive
+scripts/install.sh                                 # loads 0.3.1 and checks it; no root needed
 scripts/get-model.sh ~/models/mistral5-nano        # 63 GB; asks first
 scripts/serve.sh --prepare ~/models/mistral5-nano  # once, before the first start
 scripts/serve.sh ~/models/mistral5-nano            # loading takes minutes

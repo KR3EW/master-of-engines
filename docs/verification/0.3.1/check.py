@@ -79,14 +79,41 @@ def plans():
         check(a['fits_max_device_bytes'] == (case == 'default') and b['fits_max_device_bytes'], case + ' fit')
 
 
+def assets(directory):
+    records = data('assets')
+    names = ['LICENSE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt', 'moe', 'moe-bench',
+             'moe-kernel-cache-radeon-8060s-970861122b2c.tar.xz']
+    check(set(records) == set(names + ['SHA256SUMS']), 'release files')
+    sums = ''.join(f"{records[n]['sha256']}  {n}\n" for n in sorted(names)).encode('ascii')
+    digest = hashlib.sha256(sums).hexdigest()
+    check(digest == '9b98ac1a635cd601361c8bdb85712686cd1bde7d1f210cb820ffa2e4918caa91'
+          and records['SHA256SUMS'] == {'bytes': len(sums), 'sha256': digest}, 'release manifest')
+    if directory is not None:
+        for name, record in records.items():
+            path = directory / name
+            check(path.is_file() and not path.is_symlink() and path.stat().st_size == record['bytes'], name)
+            check(hashlib.sha256(path.read_bytes()).hexdigest() == record['sha256'], name)
+        print('All seven release files match.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--assets', type=Path, help='also read the seven downloaded release files')
     parser.add_argument('--cache', type=Path, help='also read the extracted kernel-cache directory')
     args = parser.parse_args()
     runs = data('interplay')
     check(set(runs) == {'standard', 'wide'}, 'scenarios')
     check(sum(r['runs'] for r in runs.values()) == 25000 and
           sum(r['requests'] for r in runs.values()) == 354198, 'simulation totals')
+    repeats = data('repeats')
+    deltas = {'standard': {'given up on the disk': 1, 'written to disk': -1},
+              'wide': {'written to disk': 1, 'back from disk': 1, 'continued': 1}}
+    check(repeats.keys() == runs.keys(), 'repeat suites')
+    for name, run in runs.items():
+        expected = run['events'].copy()
+        for event, delta in deltas[name].items():
+            expected[event] += delta
+        check(repeats[name] == dict(run, events=expected), name + ' repeat')
     extra = data('supplement')
     events = extra['simulated_clock']['events']
     check(sum(events[f'probes of {i}'] for i in range(3, 9)) == events['probes measured'] == 3777,
@@ -106,6 +133,7 @@ def main():
           and all(t['completed'] == list(range(t['total'])) for t in tuning), 'tuning rehearsal')
     plans()
     kernels(args.cache)
+    assets(args.assets)
     print('0.3.1: counts, plans and module list agree.' + (' Cache bytes match.' if args.cache else ''))
 
 

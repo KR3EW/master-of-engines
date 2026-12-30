@@ -7,15 +7,36 @@ of memory in use. Neither result predicts tokens per second.
 [Data and checks](verification/0.3.1/) · [Changes and rollback](../CHANGELOG.md) · [Speed estimates](expected-speed.md)
 · [Earlier device measurements](measurements-0.2.0.md) · [How to submit a real result](../leaderboard/README.md)
 
+## What ran in GitHub Actions
+
+All five [workflows](verification/0.3.1/ci.json) passed on [the release commit](https://github.com/KR3EW/master-of-engines/commit/970861122b2c1bcd2869d4aee7ba3c64bc3fedc7).
+The first attempt had a cancelled macOS kernel job. The [completed run](https://github.com/KR3EW/master-of-engines/actions/runs/52736407598)
+includes the retry. The leaderboard submission job only runs on pull requests. The installer at this commit still
+used 0.3.0 downloads. These results do not cover the later installer update.
+
+Two checks exercised **software Vulkan (Mesa lavapipe)**, not a Radeon:
+
+- [Direct KV packing](https://github.com/KR3EW/master-of-engines/actions/runs/52736407598/job/163245579898):
+  the two scheduling budgets produced four and eight dispatches. Both matched the expected buffer with zero words different.
+- [Token selection](https://github.com/KR3EW/master-of-engines/actions/runs/52736407598/job/163245578817):
+  all ten steps in each of four cases matched both the full-logit path and the reference. This does not establish
+  that every prompt or setting produces identical tokens.
+
 ## Repeat the checks
 
-Use a clean checkout of `v0.3.1`. From its root, Python 3.9 or newer can check the published totals, the paired
-plans and the module hashes against the versioned kernel list. The second command also reads every expected SPIR-V
-file from the extracted release cache. Neither runs a shader or downloads a file.
+Use the [tagged source](https://github.com/KR3EW/master-of-engines/tree/v0.3.1) for the engine tests. The tag and the
+checkout that adds the installer have the same engine sources. The latter also includes the repeat counts and
+[SHA-256 hashes and sizes](verification/0.3.1/assets.json) of the seven [release files](https://github.com/KR3EW/master-of-engines/releases/tag/v0.3.1).
+
+From the repository root, Python 3.9 or newer can check the totals, paired plans and module hashes against the
+versioned kernel list. The second command reads every expected SPIR-V file from the extracted cache. The third
+command needs the updated checker from the installer checkout and the original downloads, before extraction.
+None of the commands runs a shader, executes the downloads or contacts the network.
 
 ```sh
 python3 docs/verification/0.3.1/check.py
 python3 docs/verification/0.3.1/check.py --cache /path/to/moe-kernel-cache-radeon-8060s/kernel-cache
+python3 docs/verification/0.3.1/check.py --assets /path/to/downloads
 ```
 
 This is a consistency check, not independent evidence that a test ran. The commands below run the tests themselves.
@@ -67,7 +88,10 @@ git apply -R docs/verification/0.3.1/wide.diff
 
 Repeating the wide run with the patch gave the same request and probe counts and passed again. Three event counts
 changed by one: disk writes 35,917 to 35,918, disk reads 7,497 to 7,498 and continuations 41,439 to 41,440.
-We do not require byte-identical diagnostic logs. The repeat is not in the totals above.
+We also repeated the standard run from the release commit in a fresh build directory. All 20 tests passed, with
+258,732 requests again. Disk writes changed from 99,298 to 99,297 and abandoned disk operations from 13,122 to
+13,123. All other event counts matched. [Repeat counters](verification/0.3.1/repeats.json) are separate from the
+totals above. Use a different `CARGO_TARGET_DIR` for each checkout to avoid reusing a patched test binary.
 
 ### Additional randomized checks
 

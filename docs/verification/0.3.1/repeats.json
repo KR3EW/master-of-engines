@@ -1,0 +1,49 @@
+{
+  "standard": {
+    "events": {
+      "back from disk": 16574,
+      "background stopped": 679,
+      "closed for memory": 122351,
+      "continued": 103455,
+      "drafts accepted": 34563692,
+      "drafts for several": 1346728,
+      "ended for memory": 8353,
+      "first token first": 5859,
+      "given up on the disk": 13123,
+      "left while the disk was at it": 1394,
+      "paused for memory": 8426,
+      "read in between": 48514,
+      "read together": 1105,
+      "set back for memory": 9032,
+      "written to disk": 99297
+    },
+    "requests": 258732,
+    "runs": 20000,
+    "seed": 0
+  },
+  "wide": {
+    "events": {
+      "back from disk": 7498,
+      "background stopped": 251,
+      "closed for memory": 50617,
+      "continued": 41440,
+      "drafts accepted": 11718139,
+      "drafts for several": 623212,
+      "ended for memory": 2833,
+      "first token first": 2179,
+      "given up on the disk": 6353,
+      "left while the disk was at it": 479,
+      "measured": 263,
+      "paused for memory": 3191,
+      "probes5": 235,
+      "probes6": 23,
+      "read in between": 24635,
+      "read together": 405,
+      "set back for memory": 4754,
+      "written to disk": 35918
+    },
+    "requests": 95466,
+    "runs": 5000,
+    "seed": 0
+  }
+}

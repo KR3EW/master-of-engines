@@ -1,0 +1,71 @@
+{
+  "commit": "970861122b2c1bcd2869d4aee7ba3c64bc3fedc7",
+  "branch": "pre/0.3.1",
+  "workflows": {
+    "ci": {
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/52736407598",
+      "passed": 38,
+      "skipped": []
+    },
+    "install": {
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/52736407681",
+      "passed": 6,
+      "skipped": []
+    },
+    "leaderboard-check": {
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/52736407688",
+      "passed": 1,
+      "skipped": [
+        "submission"
+      ]
+    },
+    "secrets": {
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/52736407529",
+      "passed": 3,
+      "skipped": []
+    },
+    "workflows-lint": {
+      "url": "https://github.com/KR3EW/master-of-engines/actions/runs/52736407686",
+      "passed": 3,
+      "skipped": []
+    }
+  },
+  "direct_kv": {
+    "url": "https://github.com/KR3EW/master-of-engines/actions/runs/52736407598/job/163245579898",
+    "cases": [
+      {
+        "dispatches": 4,
+        "words_different": 0
+      },
+      {
+        "dispatches": 8,
+        "words_different": 0
+      }
+    ]
+  },
+  "backend_picked": {
+    "url": "https://github.com/KR3EW/master-of-engines/actions/runs/52736407598/job/163245578817",
+    "cases": [
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      },
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      },
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      },
+      {
+        "equal_to_logit_path": 10,
+        "equal_to_reference": 10,
+        "steps": 10
+      }
+    ]
+  }
+}

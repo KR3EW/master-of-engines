@@ -14,7 +14,7 @@ name: moe
 
 services:
   moe:
-    image: moe:0.3.0
+    image: moe:0.3.1
     build:
       context: ../scripts
       dockerfile: ../container/Containerfile
@@ -26,7 +26,7 @@ services:
       # --device-profile=radeon-8060s and leave out the three options below it. They have to change as
       # well for --tuned, --accuracy=close, --pass-users, --draft-users, and --grow-context with several
       # users: container/README.md has the lists.
-      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.0.json
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.1.json
       - --pass-rule=cost
       - --join-prompts=8
       - --copy-blocks

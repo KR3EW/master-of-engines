@@ -18,7 +18,7 @@ passed() {
 }
 
 docker run --rm "$IMAGE"
-[ "$(docker run --rm "$IMAGE" --version)" = "moe 0.3.0" ] || fail "another version"
+[ "$(docker run --rm "$IMAGE" --version)" = "moe 0.3.1" ] || fail "another version"
 passed "moe doctor and moe --version"
 
 inside="$(docker run --rm --entrypoint bash "$IMAGE" -c '

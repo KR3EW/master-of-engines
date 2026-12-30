@@ -223,7 +223,7 @@ def head(forecast=False, checks=False):
         "</header>",
         '<section class="status" aria-labelledby="status">',
         '<h2 id="status">Status</h2>',
-        '<p>The current version is <a href="%s/blob/main/docs/verification-%s.md">%s</a>. <strong>Its speed is not measured. '
+        '<p>The current version is <a href="%s/releases/tag/v%s">%s</a>. <strong>Its speed is not measured. '
         "Nothing new in 0.2.2 or later has ever run on a real device,</strong> because we have no working test "
         'machine at the moment. The last version with measured speed is <a href="%s/releases/tag/v0.2.0">0.2.0</a>. '
         '%s<a href="%sdocs/help-us-test.md">You can help us test.</a></p>'
