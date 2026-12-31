@@ -4,7 +4,7 @@
 > Measured values exist only for older versions. They are listed separately below the projections.
 
 **We do not claim that 0.3.1 is faster than 0.3.0.** Both tables are those of 0.3.0, and nothing new in 0.3.1 is counted in them. The
-section on 0.3.1 below says why. The first table goes back to 0.2.6. Reading 8k tokens was calculated again for 0.3.0.
+section on 0.3.1 below says why. The first table goes back to 0.2.6, except for the row on code, which is new. Reading 8k tokens was calculated again for 0.3.0.
 
 ## Scenario projections (calculated, not measured)
 
@@ -16,6 +16,7 @@ range of measurements.
 | Writing a long answer, one user (mostly reasoning) | 81 | 81 to 82 | no value |
 | Writing free English prose, one user | 65 to 68 | 65 to 69 | no value |
 | Writing free German prose, one user | 59 to 64 | 59 to 65 | no value |
+| Writing code, one user | 75 to 76 | 76 to 78 | no value |
 | Editing a file, one user | 140 | 147 (142 to 150) | 191 (186 to 196) |
 | 2 users, together | no value | 113 (106 to 115) | no value |
 | 4 users, together | 120 | 143 (134 to 144) | 146 (142 to 154) |
@@ -32,6 +33,9 @@ range of measurements.
 - **"Best switches"** are off in the program. `scripts/serve.sh` and the container turn nearly all of them on, those of the last column
   too, without having measured anything. [`moe tune`](tuning.md) measures them on your machine and keeps what helps. The last column needs
   `--allow-rounding` there, the last two rows `--long`.
+- **Writing code is new here, replayed on December 31, 2026.** The draft rule of 0.3.1 ran on a processor over ten given texts, mostly source
+  code, with the times per pass measured on the device with 0.2.0. Lookup and copying were off. It is code the model
+  was given, not code it made up, so your own can be slower or faster.
 - **Other accuracy modes, also calculated:** `plain`, which a server uses until the weights are packed, writes about 1 % faster. `near` is
   5 to 6 % slower than `plain` for one user and 3 to 4 % for eight.
 - **191 for editing a file needs `--copy-blocks`.** It does not go together with `--copy-numbered`.

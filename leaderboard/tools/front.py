@@ -204,7 +204,7 @@ def head(forecast=False, checks=False):
     expected += '<a href="#checks">What we checked without a GPU</a> says nothing about speed. ' if checks else ""
     out = [
         '<a class="skip" href="#start">Skip to the content</a>',
-        '<header class="top">',
+        '<header class="top"><div class="inside">',
         '<div class="intro">',
         '<h1>%s<span class="vh">MoE - </span><span class="name">Master of Engines</span></h1>' % WORDMARK,
         '<p class="lead">Runs large Mixture-of-Experts language models on your own machine, straight from the files '
@@ -220,7 +220,7 @@ def head(forecast=False, checks=False):
     ]
     out += expert_grid()
     out += [
-        "</header>",
+        "</div></header>",
         '<section class="status" aria-labelledby="status">',
         '<h2 id="status">Status</h2>',
         '<p>The current version is <a href="%s/releases/tag/v%s">%s</a>. <strong>Its speed is not measured. '
@@ -234,9 +234,12 @@ def head(forecast=False, checks=False):
 
 
 def contents(charts, forecast=False, checks=False):
-    entries = [("start", "Quick start")]
+    entries = [("race", "The race")] if charts else []
     if charts:
-        entries.append(("speed", "Speed"))
+        entries += [("newer", "Every engine today")] + [("feel", "Feel the speed")] * forecast + [("works", "How it works")] * checks
+    entries.append(("start", "Quick start"))
+    if charts:
+        entries.append(("speed", "Measured in December"))
         if forecast:
             entries.append(("expected", "Expected speed"))
         if checks:
@@ -295,6 +298,8 @@ SPEED_HEADING = "## Speed"
 # (row of the table, title of the chart, what is measured)
 SPEED_CHARTS = (
     ("Writing, one user (mean of five tasks)", "Writing", "One user, mean of five tasks"),
+    ("Writing prose after 18k tokens", "Prose", "One user, after 18k tokens"),
+    ("Writing code after 18k tokens", "Code", "One user, after 18k tokens"),
     ("Editing a file", "Editing a file", "One user"),
     ("Reading 8k tokens", "Reading 8k tokens", "One user"),
     ("4 users, together", "Four users", "All of them together"),
@@ -404,11 +409,12 @@ def speed_section(text):
         fail(COMPARISON_FILE, "the short version or the date of the measurement is not where the page looks for it")
     out = [
         '<section class="speed" aria-labelledby="speed">',
-        '<h2 id="speed">Speed: MoE is not the fastest engine</h2>',
+        '<h2 id="speed">What we measured on December 23</h2>',
         '<div class="opening"><p>This is about MoE 0.1.2, not about the current MoE %s. %s</p>'
         % (VERSION, inline(joined(summary[0])[len(HEADLINE) :])),
         "<p>Measured by us on %s, one engine after the other, on the same machine with the same prompts. "
         '<a href="#comparison">All rows, settings and how close the answers are</a></p></div>' % esc(measured.group(1)),
+        '<details class="more"><summary>Show the measured charts, with MoE 0.1.2</summary>',
         '<div class="charts">',
     ]
     for title, what, values in speed_data(text):
@@ -427,6 +433,7 @@ def speed_section(text):
         "</dl>",
         "</div>",
         "</div>",
+        "</details>",
         "</section>",
     ]
     return out, text.replace(summary[0], "", 1)
@@ -475,7 +482,8 @@ def document(text, label, source):
             flush()
             level = len(lines[0]) - len(lines[0].lstrip("#"))
             title = lines[0].lstrip("# ")
-            out.append("<h%d>%s</h%d>" % (level + 1, inline(title), level + 1))
+            name = ' id="newer-versions"' if lines[0].startswith("## Newer versions") else ""
+            out.append("<h%d%s>%s</h%d>" % (level + 1, name, inline(title), level + 1))
         elif lines[0].startswith("|"):
             flush()
             out += document_table(lines, title, source)
@@ -488,6 +496,14 @@ def document(text, label, source):
             prose.append("<p>%s</p>" % inline(joined(block)))
     flush()
     return out
+
+
+def folded(parts, heading, summary):
+    """The parts from this heading on, folded; all of them as they are if there is no such heading."""
+    at = next((index for index, part in enumerate(parts) if part.startswith("<h3") and heading in part), None)
+    if at is None:
+        return parts
+    return parts[:at] + ['<details class="more"><summary>%s</summary>' % esc(summary)] + parts[at:] + ["</details>"]
 
 
 # --------------------------------------------------------------------------------------
@@ -519,7 +535,7 @@ def forecast_section(text):
         fail(FORECAST_FILE, "a second title or a block of code has no place on the page")
     title = "Expected speed of %s: calculated, not measured" % version
     out = ['<section class="comparison" aria-labelledby="expected">', '<h2 id="expected">%s</h2>' % esc(title)]
-    out += document(body, title, FORECAST_FILE)
+    out += folded(document(body, title, FORECAST_FILE), "What is new in", "Everything behind these numbers, and what was measured before")
     out.append("</section>")
     return out
 
@@ -671,16 +687,23 @@ def load(repo, name):
 
 def front(comparison, accuracy, forecast=None, readme=None):
     """(HTML of everything above the full comparison, text that is left for it)."""
+    import show  # it uses this module
+
     # Without the charts of what is measured there are no forecast and no checks either.
     forecast = None if accuracy is None else forecast
     readme = None if accuracy is None else readme
     out = head(forecast is not None, readme is not None)
     out += contents(accuracy is not None, forecast is not None, readme is not None)
     out.append("<main>")
-    out += quick_start()
     if accuracy is None:
-        return out, comparison
+        return out + quick_start(), comparison
     check_facts({COMPARISON_FILE: comparison, ACCURACY_FILE: accuracy})
+    out += show.race_section(comparison) + show.newer_section(comparison)
+    if forecast is not None:
+        out += show.feel_section(forecast)
+    if readme is not None:
+        out += show.pictures_section(readme)
+    out += quick_start()
     speed, rest = speed_section(comparison)
     if forecast is not None:
         speed += forecast_section(forecast)

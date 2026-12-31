@@ -22,7 +22,7 @@
   <a href="#how-fast-is-it">Speed</a> &nbsp;·&nbsp;
   <a href="#checked-for-031-without-a-gpu">Checks</a> &nbsp;·&nbsp;
   <a href="#how-close-to-the-original">Accuracy</a> &nbsp;·&nbsp;
-  <a href="https://kr3ew.github.io/master-of-engines/">Leaderboard</a> &nbsp;·&nbsp;
+  <a href="https://kr3ew.github.io/master-of-engines/#race"><b>Watch the race</b></a> &nbsp;·&nbsp;
   <a href="https://github.com/KR3EW/master-of-engines/discussions">Discussions</a>
 </p>
 
@@ -90,25 +90,58 @@ If you need many models, other graphics cards or Windows today, another engine w
 
 ## How fast is it?
 
-**MoE is not the fastest engine.** It keeps up when one person writes, and is clearly behind at reading prompts and with
-four or more users. That is what we measured with 0.1.2. The chart and the table show no value of MoE 0.3.1.
+**Calculated, not measured:** this is where the newest version of every engine should stand today. Against the MoE we measured on
+December 23, 0.3.1 should write about 8 % faster, edit files 16 to 51 %, and serve eight people 38 to 46 % faster. It is still not the
+fastest engine: the others gained too, and for prose and code most of them are ahead.
+[Watch the engines race in real time](https://kr3ew.github.io/master-of-engines/#race) on the project page.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/newer-dark-narrow.svg">
+  <source media="(max-width: 600px)" srcset="docs/images/newer-light-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/newer-dark.svg">
+  <img src="docs/images/newer-light.svg" alt="Six charts of where the newest version of each engine should stand, calculated. The same numbers are in the table below." width="100%">
+</picture>
+
+<details>
+<summary><b>The same numbers as a table</b></summary>
+
+| | MoE 0.3.1 | Crucible 0.63.0 | faf 3.0.0 | Loom 0.3.0 | Gufo 0.46.0 | libosmos 0.39.3 |
+|---|---:|---:|---:|---:|---:|---:|
+| Writing prose after 18k tokens | 73 | 76 to 81 | 83 | 67.1 | 84 | 63 |
+| Writing code after 18k tokens | 79 | 101 to 107 | 90 | 77.4 | 95 | 67 |
+| Editing a file | 147 to 191 | 107.0 § | 128.7 § | 159.8 | 141.9 § | 76.5 § |
+| Reading 8k tokens | 1,710 to 1,860 | 2,260 to 2,290 | 1,630 § | 2,388 | 2,140 | 1,763 § |
+| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,200 | 1,780 § |
+| 4 users, together | 143 to 146 | up to 199 | 180 | 163.6 | 108.4 § | 112 to 128 |
+| 8 users, together | 169 to 178 | up to 232 | 182 | – | 135.6 § | 125 to 144 |
+
+Tokens per second, higher is better. With a range for MoE, the upper value needs switches that can change single tokens. § An older version, as
+measured on December 23: nobody reported a gain we can use for this task, so the newest one is probably faster. “–” means never measured.
+
+</details>
+
+[Where every number comes from](docs/comparison.md#newer-versions-calculated-not-measured)
+
+<details>
+<summary><b>What we measured on December 23, with MoE 0.1.2</b></summary>
+
+MoE 0.1.2 kept up when one person wrote, and was clearly behind at reading prompts and with four or more users.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/speed-dark-narrow.svg">
   <source media="(max-width: 600px)" srcset="docs/images/speed-light-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
-  <img src="docs/images/speed-light.svg" alt="Six bar charts of the speed of MoE beside Crucible, faf, Loom, Gufo and libosmos. The same numbers are in the table below." width="100%">
+  <img src="docs/images/speed-light.svg" alt="Eight bar charts of the speed of MoE beside Crucible, faf, Loom, Gufo and libosmos. The same numbers are in the table below." width="100%">
 </picture>
 
 <sub>**Bold** is the best ranked value. ‡ Shown, but not ranked: a side effect of our test. MoE 0.2.0 did not run in this
 comparison; its values are those of 0.1.2 times the gain we [measured on other texts](docs/measurements-0.2.0.md).</sub>
 
-<details>
-<summary><b>The same numbers as a table</b></summary>
-
 | | MoE 0.2.0 † | MoE 0.1.2 | Crucible | faf | Loom | Gufo | libosmos |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Writing, one user (mean of five tasks) | – | 77.6 | **79.7** | 76.9 ‡ | 76.3 | 68.6 | 53.8 |
+| Writing prose after 18k tokens | – | 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 | 48.0 |
+| Writing code after 18k tokens | – | 73.0 | **79.7** | 68.9 ‡ | 77.4 | 69.6 | 50.9 |
 | Editing a file | ≈ 140 (+10 %) | 126.7 | 107.0 | 128.7 | **159.8** | 141.9 | 76.5 |
 | Reading 8k tokens | ≈ 1,710 (+17 %) | 1,454 | 1,871 | 1,630 | **2,388** | 1,733 | 1,763 |
 | 4 users, together | – | 119.0 | 152.8 | 128.9 ‡ | **163.6** | 108.4 | 105.9 |
@@ -119,15 +152,14 @@ Tokens per second unless marked **ms**. † Calculated, not measured here. “�
 “First word” refers to the first piece of reasoning text. In this chat test faf returned no text, so its
 1,000 ms ‡ measures the time until the request ended.
 
-</details>
+All rows, settings and how to repeat it: [the full comparison](docs/comparison.md).
 
-The other engines have new versions too, which we have not measured. All rows, settings and how to repeat it:
-[the full comparison](docs/comparison.md).
+</details>
 
 ### Expected speed of 0.3.1: calculated, not measured
 
-These estimates use older measurements and counts of the work the switches could save. **They are the values of 0.3.0: we claim
-no speedup for 0.3.1,** and nothing new in it is counted. The figures are for a Radeon 8060S with 128 GB, about 90 W and
+These estimates use older measurements and counts of the work the switches could save. **They are the values of 0.3.0, plus a new row for
+code: we claim no speedup for 0.3.1,** and nothing new in it is counted. The figures are for a Radeon 8060S with 128 GB, about 90 W and
 `--accuracy fast`.
 
 **Writing.** Rates exclude the first prompt. For several users we count all their tokens from the first to the last across users.
@@ -138,6 +170,7 @@ Parentheses show estimated ranges. “Out of the box” means `moe serve` with t
 | Writing a long answer, one user (mostly reasoning) | 81 | 81 to 82 | no value |
 | Writing free English prose, one user | 65 to 68 | 65 to 69 | no value |
 | Writing free German prose, one user | 59 to 64 | 59 to 65 | no value |
+| Writing code, one user | 75 to 76 | 76 to 78 | no value |
 | Editing a file, one user | 140 | 147 (142 to 150) | 191 (186 to 196) |
 | 2 users, together | no value | 113 (106 to 115) | no value |
 | 4 users, together | 120 | 143 (134 to 144) | 146 (142 to 154) |
@@ -194,8 +227,8 @@ compute answers. A separate CPU replay of direct KV packing matched all 3,901,95
 
 The race checks reached every listed access in the nine new programs, but not in all older ones. Artificial addresses
 produced conflicts in 174 older programs. Separately, 148 programs violate Vulkan alignment rule
-VUID 08986, and the built-in profile reads prompts with 30 of them. With `even_rows`, as in
-the comparison profiles, none does. CPU checks cannot predict driver behavior or speed.
+VUID 08986, and the built-in profile reads prompts with 30 of them (corrected on December 31, 2026: this page said four). With
+`even_rows`, as in the comparison profiles, none does. CPU checks cannot predict driver behavior or speed.
 
 [What was checked, how, and what is still open](https://github.com/KR3EW/master-of-engines/blob/main/docs/verification-0.3.1.md)
 

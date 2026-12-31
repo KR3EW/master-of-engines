@@ -2,6 +2,7 @@
 #
 # - Runs only for changes to the leaderboard, the comparison, the forecast, the accuracy or the README (its section on
 #   checks) on main, and by hand. Pull requests never publish.
+# - The page has one small script of its own (leaderboard/tools/site.js), allowed by its hash; it reaches nothing outside the page.
 # - The build validates every result file first and fails if one is invalid, or if a table the charts are
 #   drawn from looks different; it uses the Python standard library only and installs nothing.
 # - The build job can only read the repository. Only the deploy job may publish, and it

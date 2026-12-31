@@ -49,6 +49,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import front  # noqa: E402  (needs the path set up above)
+import show  # noqa: E402
 import validate  # noqa: E402
 import validate_formats  # noqa: E402
 from front import COMPARISON_FILE, REPOSITORY_URL, comparison_link, esc, scroll_box  # noqa: E402,F401
@@ -348,6 +349,10 @@ with open(os.path.join(HERE, "site.css"), encoding="utf-8") as _handle:
 POLICY = "default-src 'none'; style-src 'sha256-%s'; base-uri 'none'; form-action 'none'" % (
     base64.b64encode(hashlib.sha256(STYLE.encode("utf-8")).digest()).decode("ascii")
 )
+with open(os.path.join(HERE, "site.js"), encoding="utf-8") as _handle:
+    SCRIPT = _handle.read()
+SCRIPT_POLICY = POLICY.replace("; base-uri", "; script-src 'sha256-%s'; base-uri" % (
+    base64.b64encode(hashlib.sha256(SCRIPT.encode("utf-8")).digest()).decode("ascii")), 1)
 DESCRIPTION = "Runs large Mixture-of-Experts language models on your own machine, straight from the published files."
 # For the preview other sites show next to a link; the page itself loads nothing.
 PREVIEW = "https://raw.githubusercontent.com/KR3EW/master-of-engines/main/docs/images/social-preview.png"
@@ -805,7 +810,8 @@ def comparison_section(text):
     """docs/comparison.md as one section: headings, paragraphs, lists and tables."""
     text = text.split("\n" + COMPARISON_END + "\n")[0]
     out = ['<section class="comparison" id="comparison">']
-    out += front.document(text, "comparison", COMPARISON_FILE)
+    out += front.folded(front.document(text, "comparison", COMPARISON_FILE), "Newer versions",
+                        "Newer versions, closeness to the original, 0.2.0 and how it was tested")
     out.append('<p><a href="%s">Steps to repeat this measurement</a></p>' % esc(COMPARISON_URL))
     out.append("</section>")
     return out
@@ -818,12 +824,13 @@ def render(documents, cards=None, comparison=None, accuracy=None, forecast=None,
     tree, withdrawn, single_classes, best = arrange(documents)
     shown = sum(len(rows) for by_class in tree.values() for by_cat in by_class.values() for rows in by_cat.values())
     title = "MoE leaderboard" if comparison is None else "MoE - Master of Engines"
+    moving = comparison is not None and accuracy is not None
     out = [
         "<!DOCTYPE html>",
         '<html lang="en">',
         "<head>",
         '<meta charset="utf-8">',
-        '<meta http-equiv="Content-Security-Policy" content="%s">' % POLICY,
+        '<meta http-equiv="Content-Security-Policy" content="%s">' % (SCRIPT_POLICY if moving else POLICY),
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         "<title>%s</title>" % title,
     ]
@@ -893,9 +900,14 @@ def render(documents, cards=None, comparison=None, accuracy=None, forecast=None,
     out.append("<footer><ul>%s</ul>" % "".join(
         '<li><a href="%s/blob/main/%s">%s</a></li>' % (REPOSITORY_URL, path, label) for path, label in links))
     out.append(
-        "<p>%s. Result files are dedicated to the public domain (CC0 1.0). This page uses no scripts, "
-        "no cookies and no external resources.</p></footer>" % esc(counts)
+        "<p>%s. Result files are dedicated to the public domain (CC0 1.0). This page %s "
+        "no cookies and no external resources.</p></footer>"
+        % (esc(counts), "works without its one small script, and it uses" if moving else "uses no scripts,")
     )
+    if moving:
+        # The first element is no script but data; the policy allows exactly the second one.
+        out.append('<script type="application/json" id="page-data">%s</script>' % show.data(comparison, forecast))
+        out.append("<script>%s</script>" % SCRIPT)
     out.append("</body>")
     out.append("</html>")
     return "\n".join(out) + "\n"

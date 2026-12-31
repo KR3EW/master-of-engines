@@ -317,7 +317,7 @@ Questions about the method itself (scenarios, tolerances, new hardware classes) 
 
 ## The page
 
-`tools/build_site.py` turns the files under `results/` into one static page: plain HTML and CSS, no JavaScript, light
+`tools/build_site.py` turns the files under `results/` into one static page: HTML and CSS, complete without JavaScript (one small script of its own makes it move), light
 and dark. It validates every result file with `validate.py` and every model card with `validate_formats.py` first and
 writes nothing if one is invalid. Per model and hardware class it lists the result files by state (`confirmed`,
 `reproduced-1`, `submitted`), with separate tables for single devices, for results without measured accuracy, for
