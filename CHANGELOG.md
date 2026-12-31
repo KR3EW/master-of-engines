@@ -58,6 +58,13 @@ Fixed, all of it also in 0.3.1:
   `--disk-keep restarts` an interrupted start could leave an empty key file, and a power cut pages without their end.
 - `moe generate` and programs without a guard took a healthy device for a lost one if several submissions together took longer
   than `--fence-timeout`, and did not notice a single submission above the limit.
+- With `--grow-context`, `moe serve` ended with "safety stop" when memory was short for a moment. Now a finished conversation gives
+  up its place, or the request waits.
+- With `--disk-dir`, a conversation that had to come from disk could wait 20 seconds while the server had idle work to do, and beside
+  a long prompt it was not fetched at all.
+- With `--open-at` and two or more users, a request that overtook others could end the server.
+- With several users: whoever leaves the queue no longer blocks those behind, a prompt that waits for the disk no longer holds up the
+  answers of others, and a paused background answer no longer takes memory promised to someone else.
 - `moe tune` took a damaged file of results for an empty one and lost all measurements, among them which switch had ended the
   program. The file is kept now. A second Ctrl-C, a short call after a long one, and a change of the power settings no longer
   spoil the result either.
