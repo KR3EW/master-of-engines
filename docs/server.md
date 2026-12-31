@@ -186,6 +186,35 @@ run after the answer is out, in submissions of at most 32 MiB. Host memory holds
 wrote; it is never logged, it is gone when the server stops, and it is written to disk only if
 you name a directory for that (`--disk-dir`, below).
 
+### Who can learn what from reuse
+
+Conversations share the memory of a common beginning, and whoever asks sees it: `cached_tokens` and
+`prompt_progress` say how many tokens were not read again, and the first word comes sooner. Someone who
+may use the server can therefore send a guess of how a conversation of somebody else begins and learn
+whether, and up to about which token, it is right. No text is handed out, and an answer never depends on
+it. This is how the server works by default, with or without different cache keys: a key decides which
+conversation is taken first, not who may share. For one person or people who trust each other that is
+fine.
+
+`moe serve --separate-keys` ends it. It has not run on a Radeon yet.
+
+- A request goes on only from what was read under the same `prompt_cache_key` (or, without one, the same
+  `user`), on the device, in host memory (`--park-bytes`) and on disk (`--disk-dir`).
+- **A request without a key reuses nothing and leaves nothing behind.** Every turn of such a chat is read
+  from the start, which takes minutes for a long one. Check that your client sends a key.
+- What `--read-first` reads is shared by all keys. Put nothing there that not everybody may know.
+- **The key is the only thing that separates.** The server does not check who sends it, so it must be hard to
+  guess: a long random text for each user, not a name. If the people themselves are not to be trusted
+  with that, let a proxy set it.
+- The same beginning is read, kept and written to disk once for each key. That costs time and memory.
+- It does not go with `--vision`.
+
+What it does not hide, and neither does the default: all share one machine, so the time an answer takes, how
+long a conversation stays, and messages about missing memory show how much others ask. `/v1/moe/stats`
+has the sums over all users, among them the number and the tokens of the held conversations; with a single
+one that is its length. Do not let people reach that address who must not know it. On disk, sizes and times
+of files can be seen by whoever can read the directory.
+
 ### Beginnings that are read first
 
 Every chat of a client starts with the same system prompt and the same tools. After a start of the

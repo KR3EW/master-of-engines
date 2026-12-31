@@ -3,6 +3,8 @@
 
 use moe_core::{PICTURE_TOKENS, StateImage};
 
+use crate::worker::visible;
+
 /// Checkpoints a conversation takes along into host memory.
 const PARKED_POINTS: usize = 4;
 
@@ -97,6 +99,8 @@ pub(crate) struct Parked {
 pub(crate) struct Lot {
     pub(crate) parked: Vec<Parked>,
     pub(crate) max_bytes: u64,
+    /// [`crate::EngineConfig::separate_keys`].
+    pub(crate) separate: bool,
     pub(crate) dropped: u64,
 }
 
@@ -115,6 +119,9 @@ impl Lot {
     ) -> Option<(usize, usize, usize)> {
         let mut best = None;
         for (i, p) in self.parked.iter().enumerate() {
+            if !visible(self.separate, p.key, key) {
+                continue;
+            }
             let common = p.image.common(prompt).min(limit);
             let Some(point) = p.image.points.iter().rposition(|q| q.len <= common) else {
                 continue;
@@ -132,9 +139,11 @@ impl Lot {
     }
 
     /// Whether a conversation read up to `tokens` is here already, with its end as a point.
-    pub(crate) fn covers(&mut self, tokens: &[u32], clock: u64) -> bool {
+    pub(crate) fn covers(&mut self, tokens: &[u32], key: Option<u64>, clock: u64) -> bool {
+        let separate = self.separate;
         let found = self.parked.iter_mut().find(|p| {
-            p.image.common(tokens) == tokens.len()
+            visible(separate, p.key, key)
+                && p.image.common(tokens) == tokens.len()
                 && p.image.points.iter().any(|q| q.len == tokens.len())
         });
         if let Some(p) = found {
@@ -158,7 +167,8 @@ impl Lot {
     /// it and goes; then the least valuable ones go until the rest fits.
     pub(crate) fn add(&mut self, mut new: Parked, clock: u64) {
         self.parked.retain(|old| {
-            let inside = old.image.common(&new.image.tokens) == old.image.tokens.len();
+            let same = !self.separate || old.key == new.key;
+            let inside = same && old.image.common(&new.image.tokens) == old.image.tokens.len();
             if inside {
                 for q in &old.image.points {
                     let points = &mut new.image.points;
@@ -297,7 +307,7 @@ mod tests {
         assert_eq!(lot.best(&long, 79, None), Some((0, 1, 40)));
         assert_eq!(lot.best(&long[..20], 19, None), Some((0, 0, 8)));
         assert_eq!(lot.best(&[7; 20], 19, None), None);
-        assert!(lot.covers(&long, 3) && !lot.covers(&long[..41], 3));
+        assert!(lot.covers(&long, None, 3) && !lot.covers(&long[..41], None, 3));
     }
 
     #[test]

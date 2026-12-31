@@ -126,6 +126,9 @@ state, also while the first is still being written. A cache key is not needed. P
 first and what differs, such as the name of the user, at the end. Reuse begins
 at a whole group of rows, so a few tokens before the difference are read again.
 
+This also means that a user can find out whether somebody else has sent a certain beginning. If your users must
+not, see [who can learn what from reuse](server.md#who-can-learn-what-from-reuse) and `--separate-keys`.
+
 ## Who waits for whom
 
 Prompts are read one after the other. While others write, reading stops at least every 200 ms

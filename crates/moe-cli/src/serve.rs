@@ -272,6 +272,13 @@ pub struct Args {
     /// May be given up to eight times. Needs room for finished conversations.
     #[arg(long, value_name = "FILE")]
     read_first: Vec<PathBuf>,
+    /// Reuse what was read only for requests with the same `prompt_cache_key` (or `user`), so
+    /// that nobody learns from `cached_tokens` or from the time to the first word what others
+    /// have asked. A request without a key reads its whole prompt every time. What --read-first
+    /// reads is shared by all. Keys must be hard to guess. Off: every common beginning is shared.
+    /// Not with --vision.
+    #[arg(long)]
+    separate_keys: bool,
     /// With --device-profile radeon-8060s: switch on what `moe tune` found faster on this
     /// machine. Results of another device, driver, version of moe or power setting are not
     /// used, and the log says so.
@@ -762,6 +769,9 @@ pub fn run(args: &Args) -> Result<String, String> {
         log(&json!({"event": "linux", "warning": warning}));
     }
     // Before the model is loaded, like everything that can be wrong with the arguments.
+    if args.separate_keys && backend.vision.is_some() {
+        return Err("--separate-keys does not go with --vision: a picture is computed once for all who send it".into());
+    }
     if args.read_first.len() > crate::begin::MOST {
         return Err(format!(
             "--read-first: at most {} files",
@@ -930,6 +940,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         );
     }
     choose_sources(&mut engine_config, &args.draft_sources);
+    engine_config.separate_keys = args.separate_keys;
     engine_config.pictures = backend.vision.is_some();
     engine_config.picture_side = args.vision_side;
     if engine_config.pictures && std::env::var_os("MOE_MAX_BODY_BYTES").is_none() {

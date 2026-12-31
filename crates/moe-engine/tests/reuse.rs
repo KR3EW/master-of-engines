@@ -1885,6 +1885,8 @@ struct Limits {
     pieces: bool,
     /// Milliseconds between two signs of life for those who wait.
     tell: u64,
+    /// Nothing is shared between cache keys.
+    separate: bool,
 }
 
 impl Default for Limits {
@@ -1902,6 +1904,7 @@ impl Default for Limits {
             background: false,
             pieces: false,
             tell: 10_000,
+            separate: false,
         }
     }
 }
@@ -1950,6 +1953,7 @@ fn setup_disk_on(
         exact_reuse: Some(exact()),
         disk,
         disk_silence: std::time::Duration::from_millis(limits.silence),
+        separate_keys: limits.separate,
         ..EngineConfig::default()
     };
     let engine = match stage {
@@ -3447,5 +3451,197 @@ fn nothing_is_fetched_for_a_client_that_left() {
             assert_eq!((e.disk_fetched, e.disk_errors), (1, 0), "{case}");
             assert!(e.disk_fetched_tokens >= 1900, "{case}: {e:?}");
         }
+    }
+}
+
+/// Nothing is shared between cache keys ([`EngineConfig::separate_keys`]).
+fn setup_separate(held: usize, exact_reuse: Option<ExactReuse>, max_parked_bytes: u64) -> Setup {
+    let counters = Arc::new(Counters::default());
+    let engine = Engine::start(
+        Rounding::new(counters.clone(), (held + 1).max(3), CAPACITY.max(8 * held)),
+        EngineConfig {
+            draft: Policy::Off,
+            prefill_chunk: 10_240,
+            context_length: 49_152,
+            max_active: 1,
+            max_held: held,
+            exact_reuse,
+            max_parked_bytes,
+            separate_keys: true,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    Setup { engine, counters }
+}
+
+impl Setup {
+    /// The answer, the reused and the computed prompt tokens of a request under `key`.
+    fn ask_as(&self, key: Option<u64>, prompt: &[u32]) -> (Vec<u32>, usize, u64) {
+        self.ask_with(prompt, |r| r.cache_key = key)
+    }
+
+    fn ask_with(&self, prompt: &[u32], more: impl FnOnce(&mut Request)) -> (Vec<u32>, usize, u64) {
+        let before = self.counters.prompt_rows.load(Relaxed);
+        let (tokens, summary) = begin(self, prompt, more).collect().unwrap();
+        assert_eq!(summary.finish, Finish::Length);
+        let rows = self.counters.prompt_rows.load(Relaxed) - before;
+        (tokens, summary.cached_tokens as usize, rows)
+    }
+}
+
+/// Whoever sends the prompt of another key learns nothing: no token is reused and all of them are
+/// computed. Each key goes on with its own.
+#[test]
+fn separate_keys_find_nothing_of_each_other() {
+    let prompt = chat(&text(900, 6000), 901, 200);
+    let all = prompt.len() as u64 - 1;
+    let right = cold(&prompt);
+    for (exact_reuse, parked) in [(Some(exact()), 0), (Some(exact()), 1 << 30), (None, 0)] {
+        let rounds = exact_reuse.is_some();
+        // Room for all: a turn may be a copy.
+        let s = setup_separate(8, exact_reuse, parked);
+        for key in [1, 2, 3] {
+            let (tokens, cached, rows) = s.ask_as(Some(key), &prompt);
+            assert_eq!((cached, rows), (0, all), "key {key} saw another one");
+            assert_eq!(tokens, right);
+        }
+        for key in [2, 1, 3] {
+            let (tokens, cached, _) = s.ask_as(Some(key), &prompt);
+            assert!(cached >= 6000, "key {key} lost its own: {cached}");
+            assert!(!rounds || tokens == right);
+        }
+        assert_eq!(s.engine.stats().fork_errors, 0);
+    }
+}
+
+/// Without a key nothing is reused, not even what came without a key before, and nothing stays.
+#[test]
+fn a_request_without_a_key_reuses_nothing_and_leaves_nothing() {
+    let prompt = chat(&text(910, 3000), 911, 100);
+    let s = setup_separate(4, Some(exact()), 1 << 30);
+    for key in [None, None, Some(1), None] {
+        let (tokens, cached, rows) = s.ask_as(key, &prompt);
+        assert_eq!((cached, rows), (0, prompt.len() as u64 - 1), "{key:?}");
+        assert_eq!(tokens, cold(&prompt));
+    }
+    assert_eq!(s.engine.stats().held, 1);
+}
+
+/// A beginning of the operator is there for every key and is never taken over or changed; what a
+/// key adds to it stays its own.
+#[test]
+fn a_common_beginning_is_shared_and_stays_common() {
+    let system = text(920, 6000);
+    for parked in [0, 1 << 30] {
+        let s = setup_separate(6, Some(exact()), parked);
+        s.ask_with(&chat(&system, 921, 1), |r| r.common = true);
+        for key in [1, 2, 3] {
+            let prompt = chat(&system, 930, 300);
+            let (tokens, cached, _) = s.ask_as(Some(key), &prompt);
+            assert_eq!(cached, 6000, "key {key}");
+            assert_eq!(tokens, cold(&prompt));
+            assert!(s.ask_as(Some(key), &prompt).1 > 6200);
+        }
+        // The operator's own prompts do not see what the keys have added either.
+        let (_, cached, _) = s.ask_with(&chat(&system, 930, 300), |r| r.common = true);
+        assert_eq!(cached, 6000);
+    }
+}
+
+/// The same in host memory: one place on the device, so that all but the last one are parked.
+#[test]
+fn separate_keys_find_nothing_of_each_other_in_host_memory() {
+    let prompt = chat(&text(940, 3000), 941, 100);
+    let other = chat(&text(942, 3000), 943, 100);
+    let s = setup_separate(1, Some(exact()), 1 << 30);
+    s.ask_as(Some(1), &prompt);
+    s.ask_as(Some(2), &other);
+    s.ask_as(Some(2), &chat(&text(944, 3000), 945, 100));
+    assert!(s.engine.stats().parks >= 1);
+    assert_eq!(s.ask_as(Some(3), &prompt).1, 0);
+    // The one of key 3 goes there too and replaces nothing.
+    s.ask_as(Some(2), &chat(&text(946, 3000), 947, 100));
+    for key in [1, 3] {
+        assert!(s.ask_as(Some(key), &prompt).1 >= 3000, "key {key}");
+    }
+    assert_eq!(s.ask_as(Some(4), &prompt).1, 0);
+}
+
+/// And on disk. What another key holds in memory does not keep a request from its own files.
+#[test]
+fn separate_keys_find_nothing_of_each_other_on_disk() {
+    let dir = Shelved::new("separate");
+    let limits = Limits {
+        separate: true,
+        ..Limits::default()
+    };
+    let s = setup_disk(6000, Some(&dir), &limits);
+    let prompt = chat(&text(950, 3000), 951, 100);
+    let right = cold(&prompt);
+    let away = |seed: u64| {
+        for i in 0..2 {
+            let filler = chat(&text(seed + i, 3000), i, 100);
+            assert_eq!(s.ask_as(Some(9), &filler).1, 0);
+        }
+    };
+    s.ask_as(Some(1), &prompt);
+    away(960);
+    let (tokens, cached, _) = s.ask_as(Some(2), &prompt);
+    assert_eq!((tokens, cached), (right.clone(), 0));
+    assert_eq!(s.engine.stats().disk_fetched, 0);
+    // Key 2 has it in memory now, key 1 only on disk.
+    let (tokens, cached, _) = s.ask_as(Some(1), &prompt);
+    assert_eq!(tokens, right);
+    assert!(cached >= 3000, "key 1 did not find its own: {cached}");
+    assert_eq!(s.engine.stats().disk_fetched, 1);
+    away(970);
+    assert_eq!(s.ask_as(Some(3), &prompt).1, 0);
+    assert_eq!(s.ask_as(None, &prompt).1, 0);
+}
+
+/// The numbers of the places of a picture are the same for everybody, and so are its vectors.
+#[test]
+fn separate_keys_do_not_go_with_pictures() {
+    let started = Engine::start(
+        Rounding::new(Arc::new(Counters::default()), 3, CAPACITY),
+        EngineConfig {
+            separate_keys: true,
+            pictures: true,
+            ..EngineConfig::default()
+        },
+    );
+    assert!(started.is_err());
+}
+
+/// Whatever another key asks, a key sees the same as if it were alone: the reused tokens of every
+/// request are equal, also of those that part from earlier ones at any place, so that the points
+/// a prompt leaves for later do not follow a stranger's text either.
+#[test]
+fn a_key_sees_the_same_with_and_without_others() {
+    let base = text(980, 3000);
+    let prompts: Vec<Vec<u32>> = (0..24u64)
+        .map(|i| {
+            let mut p = base[..500 + (mix(981, i) % 2400) as usize].to_vec();
+            p.extend(text(990 + i, 150));
+            p
+        })
+        .collect();
+    for (exact_reuse, held) in [(Some(exact()), 100), (None, 100)] {
+        let seen = |others: bool| -> Vec<usize> {
+            let s = setup_separate(held, exact_reuse.clone(), 0);
+            let ask = |i: usize| {
+                if others {
+                    // What comes next, and something that goes on from it.
+                    s.ask_as(Some(1), &prompts[i]);
+                    s.ask_as(Some(1), &turn(&prompts[i], &[7; 9], i as u64, 90));
+                }
+                s.ask_as(Some(2), &prompts[i]).1
+            };
+            (0..prompts.len()).map(ask).collect()
+        };
+        let alone = seen(false);
+        assert_eq!(seen(true), alone);
+        assert!(alone.iter().filter(|c| **c > 0).count() > 8, "{alone:?}");
     }
 }
