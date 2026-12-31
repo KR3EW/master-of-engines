@@ -769,14 +769,14 @@ struct MtpState {
     /// Programs of one draft step (hidden from the input or from the
     /// previous step).
     drafts: HashMap<bool, PassProgram>,
-    /// A chain that does not fit one submission: its depth and buffers.
-    chain_refused: Option<(usize, Vec<usize>)>,
+    /// Chains that do not fit one submission: depth, and the buffers they were recorded for.
+    chain_refused: HashMap<usize, Vec<usize>>,
     chain_enabled: bool,
     chains: HashMap<usize, draft_chain::Chain>,
-    /// Steps for several conversations by their most rows, and one that does not fit one
+    /// Steps for several conversations by their most rows, and those that do not fit one
     /// submission.
     groups: HashMap<u32, draft_group::Group>,
-    group_refused: Option<(u32, Vec<usize>)>,
+    group_refused: HashMap<u32, Vec<usize>>,
 }
 
 /// The MTP rows of a sub-pass.
@@ -882,6 +882,9 @@ pub struct VkBackend {
     mtp: Option<MtpState>,
     convs: HashMap<ConversationId, Conv>,
     pending: Option<Pending>,
+    /// Conversations with a row of which nobody knows whether it is in its page
+    /// ([`settle_copies`]). They can only be closed.
+    damaged: std::collections::HashSet<ConversationId>,
     released: Arc<Mutex<Vec<u32>>>,
     trace: Option<Trace>,
     opts: VkOptions,
@@ -1417,11 +1420,11 @@ impl VkBackend {
                     head: None,
                     deferred: Vec::new(),
                     drafts: HashMap::new(),
-                    chain_refused: None,
+                    chain_refused: HashMap::new(),
                     chain_enabled: false,
                     chains: HashMap::new(),
                     groups: HashMap::new(),
-                    group_refused: None,
+                    group_refused: HashMap::new(),
                 })
             }
             _ => None,
@@ -1501,6 +1504,7 @@ impl VkBackend {
             mtp,
             convs: HashMap::new(),
             pending: None,
+            damaged: Default::default(),
             released: Arc::new(Mutex::new(Vec::new())),
             trace: None,
             opts,
@@ -1708,6 +1712,7 @@ impl VkBackend {
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu)
         }
+        self.forget_refusals();
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
@@ -1715,7 +1720,6 @@ impl VkBackend {
             for (_, group) in m.groups.drain() {
                 group.free(&mut self.gpu);
             }
-            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu)
             }
@@ -1767,6 +1771,8 @@ impl VkBackend {
                 "kernel tuning: commit the pending rows first".into(),
             ));
         }
+        // A pass that ran ahead was computed by the kernels that go.
+        self.discard()?;
         let (generations, slices) =
             check_tuning(&tuning, &self.model, self.opts.any_expert_generation)?;
         if generations != self.generations && !self.convs.is_empty() {
@@ -1799,6 +1805,7 @@ impl VkBackend {
         self.kernels.fast = fast;
         self.select_tables_ahead();
         self.behind.clear(&mut self.gpu);
+        self.forget_refusals();
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
@@ -1806,7 +1813,6 @@ impl VkBackend {
             for (_, group) in m.groups.drain() {
                 group.free(&mut self.gpu);
             }
-            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu);
             }
@@ -1877,6 +1883,15 @@ impl VkBackend {
     /// limit to every following run.
     pub fn set_submission_limits(&mut self, budget_s: f64, abort_s: f64) {
         self.gpu.set_limits(budget_s, abort_s);
+        self.forget_refusals();
+    }
+
+    /// Drafts that did not fit one submission are tried again.
+    fn forget_refusals(&mut self) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.chain_refused.clear();
+            m.group_refused.clear();
+        }
     }
 
     /// The planning target of the submissions of prompts, in seconds, if it differs from that of
@@ -3072,7 +3087,7 @@ impl VkBackend {
                 &first,
                 (&prog.program, &counts, live),
                 &mut meanwhile,
-            )?,
+            ),
             _ if ready.is_some() => {
                 let r = ready.as_ref().ok_or_else(|| Error::Plan("draft".into()))?;
                 let behind = behind.ok_or_else(|| Error::Plan("missing draft".into()))?;
@@ -3082,7 +3097,7 @@ impl VkBackend {
                     self.behind.recorded(r),
                     (behind.program(), r.counts(), 1),
                     &mut meanwhile,
-                )?
+                )
             }
             _ => prog.program.run_meanwhile(
                 &mut self.gpu,
@@ -3090,8 +3105,18 @@ impl VkBackend {
                 live,
                 self.opts.mode,
                 &mut meanwhile,
-            )?,
+            ),
         };
+        // Also if the pass failed: its own rows may be in the slots of the copies by now.
+        let waiting = self.mtp.as_mut().map(|m| &mut m.deferred);
+        settle_copies(
+            &self.gpu,
+            stats.is_ok(),
+            &mut self.attn,
+            waiting,
+            &mut self.damaged,
+        );
+        let stats = stats?;
         if stage == 2 {
             match stats.seconds.as_slice() {
                 _ if ready.is_some() => {}
@@ -3127,13 +3152,9 @@ impl VkBackend {
             self.write_gpu_totals();
         }
         for (a, keys) in self.attn.iter_mut().zip(coarse_keys) {
-            a.deferred.clear();
             let sieved = a.op.sieved(&self.gpu, &mut a.store, keys)?;
             counters.indexer_bytes += sieved;
             counters.indexer_bytes_expected += sieved;
-        }
-        if let Some(m) = &mut self.mtp {
-            m.deferred.clear();
         }
         counters.add(&stats);
         counters.subpasses += 1;
@@ -3303,18 +3324,25 @@ impl VkBackend {
     /// pass.
     fn flush_commits(&mut self) -> Result<()> {
         let mut cmds = Vec::new();
-        for a in &mut self.attn {
+        for a in &self.attn {
             cmds.extend(a.store.copy_commands(&a.deferred));
-            a.deferred.clear();
         }
-        if let Some(m) = &mut self.mtp {
+        if let Some(m) = &self.mtp {
             cmds.extend(m.store.copy_commands(&m.deferred));
-            m.deferred.clear();
         }
-        if !cmds.is_empty() {
-            self.gpu.run_once(&[cmds])?;
+        if cmds.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let ran = self.gpu.run_once(&[cmds]);
+        let waiting = self.mtp.as_mut().map(|m| &mut m.deferred);
+        settle_copies(
+            &self.gpu,
+            ran.is_ok(),
+            &mut self.attn,
+            waiting,
+            &mut self.damaged,
+        );
+        ran.map(|_| ())
     }
 
     /// Discards the rows of the last call: provisional store rows are taken
@@ -4250,7 +4278,15 @@ impl VkBackend {
             counts[at..at + sc.len()].copy_from_slice(&sc);
             list_in_step = true;
         }
-        let stats = prog.program.run(&mut self.gpu, &counts, 1, mode)?;
+        let ran = prog.program.run(&mut self.gpu, &counts, 1, mode);
+        settle_copies(
+            &self.gpu,
+            ran.is_ok(),
+            &mut self.attn,
+            Some(&mut m.deferred),
+            &mut self.damaged,
+        );
+        let stats = ran?;
         self.last.add(&stats);
         if let Some((base, _)) = prog.timestamps.clone() {
             let ticks = self.gpu.read_timestamps(base, 2)?;
@@ -4271,10 +4307,6 @@ impl VkBackend {
                 .or_insert(0.0) += 1.0;
             write_gpu_totals(&self.opts, &self.gpu_totals);
         }
-        for a in &mut self.attn {
-            a.deferred.clear();
-        }
-        m.deferred.clear();
         let h = m.op.read(&self.gpu, MtpRegion::HiddenOut, 0)?;
         self.last.draft_steps += 1;
         let (choice, logits) = match list {
@@ -4356,6 +4388,14 @@ impl VkBackend {
             .and_then(|m| m.store.len(conversation))
             .ok_or_else(|| Error::Range("MTP store".into()))?;
         self.last = PassCounters::default();
+        if self.join && self.pair_expected && steps == 1 {
+            // The pass that may go with the draft is a row longer. What is recorded has to reach
+            // that far before anything is written for it; without room the draft goes alone.
+            match self.room_for_draft(conversation, 2) {
+                Ok(()) | Err(Error::NoRoom(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut draft = PickedDraft::default();
         let mut token = first_token;
         let mut result = Ok(());
@@ -4501,8 +4541,10 @@ impl VkBackend {
             token = pick.token;
         }
         if let Some(m) = &mut self.mtp {
-            // The last step's copy is dropped with the rows it would append.
-            m.deferred.clear();
+            // The last step's copy is dropped with the rows it would append. If no step ran,
+            // the rows of the last pass still wait here.
+            m.deferred
+                .retain(|c| c.conversation != conversation || c.position < before);
             m.store.truncate(conversation, before)?;
         }
         result.map(|_| draft)
@@ -4570,6 +4612,31 @@ fn commit_stages(
         }));
     }
     Ok((base, tab))
+}
+
+/// After a run whose first commands were the copies that waited. What was not handed over still
+/// waits. What ran is done with, also if the run failed later: a second copy would take what
+/// the run has written into the slots, perhaps the row of another conversation. Where nobody
+/// knows whether it ran, the conversation it belongs to is not used any more.
+fn settle_copies(
+    gpu: &Gpu,
+    ok: bool,
+    attn: &mut [AttnLayer],
+    mtp: Option<&mut Vec<CommitCopy>>,
+    damaged: &mut std::collections::HashSet<ConversationId>,
+) {
+    use crate::device::Front;
+    // A walk hands nothing over and succeeds.
+    let front = if ok { Front::Done } else { gpu.front() };
+    if front == Front::Kept {
+        return;
+    }
+    for copies in attn.iter_mut().map(|a| &mut a.deferred).chain(mtp) {
+        if front == Front::Unsure {
+            damaged.extend(copies.iter().map(|c| c.conversation));
+        }
+        copies.clear();
+    }
 }
 
 /// Writes the commit table of one store and its counts.
@@ -4775,13 +4842,14 @@ impl Backend for VkBackend {
     }
 
     fn close(&mut self, conversation: ConversationId) -> Result<()> {
-        self.check_idle(conversation)?;
+        self.check_unread(conversation)?;
         self.discard()?;
         self.flush_commits()?;
         let c = self
             .convs
             .remove(&conversation)
             .ok_or_else(|| Error::Range(format!("no conversation {conversation}")))?;
+        self.damaged.remove(&conversation);
         self.draft_lists.remove(&conversation);
         self.pool.release(c.slot);
         for a in &mut self.attn {

@@ -199,6 +199,17 @@ impl Default for DeviceConfig {
 /// default configuration; device tests always use it.
 pub const SUBMISSION_GUARD_ENV: &str = "MOE_VK_SUBMISSION_GUARD";
 
+/// What became of the first submission of a run ([`Gpu::front`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// It was not handed over.
+    Kept,
+    /// It was, and nobody knows how much of it ran.
+    Unsure,
+    /// It is complete, whatever came after it.
+    Done,
+}
+
 /// Memory types by use, as indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MemoryTypes {
@@ -1485,6 +1496,8 @@ pub struct Gpu {
     memory_budget_ext: bool,
     sparse: sparse::Sparse,
     lost: bool,
+    /// See [`Gpu::front`].
+    front: Front,
     bufs: Vec<Option<Buf>>,
     pipes: Vec<vk::Pipeline>,
     pipe_keys: HashMap<String, PipelineId>,
@@ -1620,6 +1633,7 @@ impl Gpu {
                     memory_budget_ext,
                     sparse,
                     lost: false,
+                    front: Front::Kept,
                     bufs: Vec::new(),
                     pipes: Vec::new(),
                     pipe_keys: HashMap::new(),
@@ -3537,6 +3551,16 @@ impl Gpu {
         }
     }
 
+    /// What became of the first submission of the last run, also if the run failed.
+    pub(crate) fn front(&self) -> Front {
+        self.front
+    }
+
+    /// A run is being prepared: nothing of it has been handed over.
+    pub(crate) fn not_begun(&mut self) {
+        self.front = Front::Kept;
+    }
+
     /// Replays a recorded sequence and waits until it is complete.
     ///
     /// The time measurement is host wall clock around submit and fence wait;
@@ -3556,6 +3580,7 @@ impl Gpu {
         mode: RunMode,
         meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
+        self.front = Front::Kept;
         for b in &rec.buffers {
             self.buf(*b)?;
         }
@@ -3606,6 +3631,7 @@ impl Gpu {
             Some(g) => self.arm_guard(g, rec.cbs.len())?,
             None => Vec::new(),
         };
+        self.front = Front::Unsure;
         let start = Instant::now();
         if audit::active() {
             let phase = audit::phase();
@@ -3716,6 +3742,7 @@ impl Gpu {
                         if let Some(g) = guard {
                             self.check_guard(g, s, &tokens)?;
                         }
+                        self.front = Front::Done;
                         let s = secs;
                         stats.seconds.push(s);
                         if s > self.cfg.abort_s {
@@ -3766,8 +3793,10 @@ impl Gpu {
                     if let Some(g) = guard {
                         for s in 0..rec.cbs.len() {
                             self.check_guard(g, s, &tokens)?;
+                            self.front = Front::Done;
                         }
                     }
+                    self.front = Front::Done;
                 }
             }
         }
@@ -3824,6 +3853,7 @@ impl Gpu {
         parts: [&Recorded; 3],
         meanwhile: &mut dyn FnMut(),
     ) -> Result<PassStats> {
+        self.front = Front::Kept;
         for part in parts {
             for b in &part.buffers {
                 self.buf(*b)?;
@@ -3889,6 +3919,7 @@ impl Gpu {
         let cbs = parts.map(|p| p.cbs[0]);
         let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
         let fence = last.fences[0];
+        self.front = Front::Unsure;
         self.pace.mark(Mark::Ready);
         let start = Instant::now();
         // SAFETY: recorded command buffers, none pending: every earlier run waited for its
@@ -3938,6 +3969,7 @@ impl Gpu {
             }
         }
         checked?;
+        self.front = Front::Done;
         let seconds = ns as f64 * 1e-9;
         stats.seconds.push(seconds);
         stats.finish(seconds, self.cfg.budget_s);
@@ -3955,6 +3987,9 @@ impl Gpu {
     fn check_joined(&mut self, g: BufferId, token: u32) -> Result<()> {
         let kept = self.read_u32(g, guard_word(1, GUARD_END), 1)?[0];
         let end = self.read_u32(g, guard_word(0, GUARD_END), 1)?[0];
+        if kept == token {
+            self.front = Front::Done;
+        }
         if kept == token && end == token {
             return Ok(());
         }
@@ -3969,6 +4004,7 @@ impl Gpu {
 
     /// Records, runs once (measured) and frees a command list.
     pub fn run_once(&mut self, submissions: &[Vec<Cmd>]) -> Result<PassStats> {
+        self.front = Front::Kept;
         let rec = self.record_checked(submissions, true, &[])?;
         let r = self.run(&rec, RunMode::Measured);
         self.free_recorded(rec);

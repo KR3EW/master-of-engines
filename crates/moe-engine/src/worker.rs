@@ -1015,7 +1015,13 @@ impl<B: Backend> RowModel for Adapter<B> {
         }
         for (row, pair, ask) in single {
             let started = self.clock.seconds();
-            core.backend.expect_pair(pair);
+            // The pass will ask for logits where the engine draws or reports probabilities; one
+            // computed ahead without them would be computed for nothing.
+            let drawn = self.backend_picks && {
+                let picks = self.shared.picks.borrow();
+                (picks.get(&ask.conversation)).is_some_and(|p| p.logprobs.is_none())
+            };
+            core.backend.expect_pair(pair && drawn);
             let result = if self.mtp_coupled {
                 let mut picker = MtpPicker(&self.shared);
                 core.backend

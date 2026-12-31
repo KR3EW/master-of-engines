@@ -84,8 +84,19 @@ impl PrefillDone {
 }
 
 impl VkBackend {
-    /// Refuses operations on a conversation a stepwise prefill is reading.
+    /// Refuses operations on a conversation a stepwise prefill is reading, and on one that lost
+    /// a row.
     pub(super) fn check_idle(&self, c: ConversationId) -> Result<()> {
+        if self.damaged.contains(&c) {
+            return Err(Error::Check(format!(
+                "a submission failed with a row of conversation {c}: it can only be closed"
+            )));
+        }
+        self.check_unread(c)
+    }
+
+    /// Refuses operations on a conversation a stepwise prefill is reading.
+    pub(super) fn check_unread(&self, c: ConversationId) -> Result<()> {
         if self.prefill_busy.contains(&c) {
             Err(Error::Range(format!(
                 "conversation {c} is being read by the prefill path"
