@@ -188,6 +188,29 @@ fn a_draft_of_no_steps_keeps_the_copies_of_the_draft_block() {
     assert_eq!(kernels[0], kernels[1], "kernels of the pass that copies");
 }
 
+/// The pass behind a draft reaches into the next class of context, and recorded for that it needs
+/// two submissions: the two cannot go together. The rows that wait are not lost with the attempt.
+#[test]
+fn a_pass_that_outgrows_one_submission_loses_no_row() {
+    let Some(mut b) = joined(large(), SLOW) else {
+        return;
+    };
+    while b.committed_len(1).unwrap() < 1016 {
+        write(&mut b, &[0; 8]).unwrap();
+    }
+    while b.committed_len(1).unwrap() < 1023 {
+        write(&mut b, &[0]).unwrap();
+    }
+    let (_, abort) = b.submission_limits();
+    // What is recorded stays; what is recorded from now on is cut.
+    b.set_submission_limits(SMALL, abort);
+    let before = b.gpu().counters.passes;
+    let draft = b.mtp_draft_with(1, 0, 1, &mut Known);
+    let ran = b.gpu().counters.passes > before;
+    assert!(ran || waits(&mut b), "no copy was made, and none waits");
+    assert_eq!(draft.unwrap().tokens.len(), 1);
+}
+
 /// Seconds per kernel with which a chain needs several submissions of [`SMALL`] and one of the
 /// usual budget.
 const SLOW: f64 = 1e-5;

@@ -4361,6 +4361,14 @@ impl VkBackend {
             .and_then(|m| m.store.len(conversation))
             .ok_or_else(|| Error::Range("MTP store".into()))?;
         self.last = PassCounters::default();
+        if self.join && self.pair_expected && steps == 1 {
+            // The pass that may go with the draft is a row longer. What is recorded has to reach
+            // that far before anything is written for it; without room the draft goes alone.
+            match self.room_for_draft(conversation, 2) {
+                Ok(()) | Err(Error::NoRoom(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut draft = PickedDraft::default();
         let mut token = first_token;
         let mut result = Ok(());

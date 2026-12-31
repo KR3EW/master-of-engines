@@ -538,18 +538,26 @@ impl VkBackend {
         let specs = vec![next(len + 1), next(len + 2)];
         self.joint = Some(counts);
         let pass = self.forward_impl(&rows, &options, &specs);
-        if self.joint.take().is_some() {
-            // Not submitted: the commits still wait.
+        let kept = self.joint.take().is_some();
+        if kept {
+            self.gpu.not_begun();
+        }
+        if kept || pass.is_err() {
+            // The commits that waited wait on, unless they were handed over.
             for (a, w) in self.attn.iter_mut().zip(waiting) {
                 a.deferred = w;
             }
             if let (Some(m), Some(w)) = (&mut self.mtp, waiting_mtp) {
                 m.deferred = w;
             }
-            let e = pass
-                .err()
-                .unwrap_or_else(|| Error::Plan("the joined pass did not run".into()));
-            return self.apart(&e, id, token, hidden, draws, picked);
+            let copies = self.mtp.as_mut().map(|m| &mut m.deferred);
+            settle_copies(&self.gpu, false, &mut self.attn, copies, &mut self.damaged);
+            if self.gpu.front() == crate::device::Front::Kept {
+                let e = pass
+                    .err()
+                    .unwrap_or_else(|| Error::Plan("the joined pass did not run".into()));
+                return self.apart(&e, id, token, hidden, draws, picked);
+            }
         }
         let pass = pass?;
         let counters = std::mem::take(&mut self.last);

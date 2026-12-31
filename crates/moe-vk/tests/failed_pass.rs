@@ -255,5 +255,9 @@ fn a_pass_stopped_with_the_draft_behind_it_costs_no_row() {
             return;
         }
     }
-    panic!("no draft was ready: {:?}, {:?}", b.drafts_behind(), b.write_times());
+    panic!(
+        "no draft was ready: {:?}, {:?}",
+        b.drafts_behind(),
+        b.write_times()
+    );
 }
