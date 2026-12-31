@@ -30,11 +30,12 @@
 - `write.fast.draft_filter` = `free` proposes drafts for requests with `top_p` below 1 without that filter, from the
   short list on the GPU. Every token is still verified with the settings of the request. Off by default, not measured
   on a device. `moe tune --sampling` measures it.
-- `write.fast.weight_loads` = `stream` asks the GPU not to keep weights in its caches while writing. Off by default, the same
-  bits, speed not measured; it may also be slower. `moe tune` measures it with one user and with several.
 - `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
   combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
   kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.
+- `write.fast.weight_loads` = `stream` loads the weights of the write path past the last cache of the GPU, so that they do not push
+  out what is needed again. The same bits. Off by default, speed not measured; with eight rows it may be slower. The kernels
+  of `mul_add`, which `scripts/serve.sh` turns on, have no such form yet. `moe tune` measures it.
 - `moe serve --separate-keys` reuses what was read before only for requests with the same `prompt_cache_key` (or `user`). Without
   it whoever may use the server can find out by guessing how another conversation begins: `cached_tokens` and the time tell how
   far a guess was right. No text of others is given out either way. Off by default.
@@ -72,6 +73,9 @@ Fixed, all of it also in 0.3.1:
   it relies on (VUID 08986), so a correct driver could have failed it.
 - `moe kernels` and the tests refuse a new kernel that breaks this rule and has no twin that keeps it. In 0.3.1, 148 of
   the 1,671 kernels break it; the built-in profile uses 30 of them to read prompts. Generating text uses none.
+- The memory plan with `--grow-context` was 1.3 to about 10 GB too small: the start was let in, loaded the model, and could end in
+  the warm-up for want of memory. With `--prompt-weights original` a check counted 6.8 GB twice and could refuse a start that
+  fits. `--keep-free` above 16 GB and `--park-bytes` now count from the beginning.
 - With `--grow-context` and little memory, long prompts were let in without room for their buffers. Their answers ended with an
   error. Now they wait, or are refused at once.
 - One request with very many small values, tool calls or keys could take gigabytes of memory or hold up all others.

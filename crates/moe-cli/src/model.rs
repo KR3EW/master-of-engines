@@ -293,6 +293,9 @@ pub struct BackendArgs {
     /// (`moe rehearse`).
     #[arg(skip)]
     pub rehearsal: bool,
+    /// Host memory for conversations that leave the device (`moe serve --park-bytes`).
+    #[arg(skip)]
+    pub park_bytes: u64,
     /// Bytes the process may take for itself once the model is there. With it the load says the
     /// memory limit in any case, otherwise only if it may be too small.
     #[arg(skip)]
@@ -480,6 +483,15 @@ fn grow_options(
     }
 }
 
+/// System memory a load leaves: for the rest of the machine at least what growing conversations
+/// leave it too, else the start would end at the first of them, after the load. What
+/// `--park-bytes` allows is taken from the same memory.
+fn host_margin(args: &BackendArgs) -> u64 {
+    let rest = if args.grow_context { args.keep_free } else { 0 };
+    rest.max(moe_vk::headroom::HOST_MARGIN)
+        .saturating_add(args.park_bytes)
+}
+
 /// The options of the Vulkan backend for these arguments and context length.
 pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, String> {
     if !(args.fence_timeout > 0. && args.fence_timeout <= 0.3) {
@@ -534,6 +546,7 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
                 None
             },
             max_device_bytes: args.max_gpu_bytes,
+            host_margin: host_margin(args),
             ..LoadOptions::default()
         },
         device: moe_vk::DeviceConfig {
@@ -641,6 +654,7 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
             grow.machine = Some(moe_vk::backend::memory::UNLIMITED.into());
         }
         options.max_conversations = GROW_OPEN;
+        options.users = users;
         // Follow-ups continue at a checkpoint, with the tokens of a cold read.
         options.reuse = true;
     }
@@ -774,7 +788,7 @@ pub fn held_that_fit(
     let ((one, max, states), (three, _, more)) = (need(3)?, need(5)?);
     let each = (three.saturating_sub(one) / 2).max(1);
     let max = free.map_or(max, |f| {
-        max.min(f.saturating_sub(moe_vk::headroom::HOST_MARGIN + SPARE))
+        max.min(f.saturating_sub(host_margin(args).saturating_add(SPARE)))
     });
     // The states of all of them lie in one buffer.
     let state = (more.saturating_sub(states) / 2).max(1);
@@ -2185,6 +2199,17 @@ pub fn check_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// [`load`] for a server: afterwards the file of `head_screen` (half a GB) is on the device only.
+pub fn load_once(
+    dir: &Path,
+    model_id: Option<&str>,
+    args: &mut BackendArgs,
+) -> Result<Loaded, String> {
+    let loaded = load(dir, model_id, args)?;
+    args.screen = None;
+    Ok(loaded)
+}
+
 /// Opens the checkpoint and the tokenizer in `dir` on the chosen backend. Every failure names
 /// the path.
 pub fn load(dir: &Path, model_id: Option<&str>, args: &BackendArgs) -> Result<Loaded, String> {
@@ -2561,6 +2586,60 @@ mod tests {
         assert_eq!(free(200), all);
         assert!(free(97) < all && free(97) > 1);
         assert_eq!(free(20), 1);
+        // Memory promised to parked conversations is not free for places on the device.
+        let parked = |gb: u64| {
+            let mut args = args.clone();
+            args.park_bytes = gb * 1_000_000_000;
+            held_that_fit(&dir, &args, None, Some(107_000_000_000)).unwrap()
+        };
+        assert_eq!((parked(0), parked(10)), (free(107), free(97)));
+        assert!(parked(10) < parked(0));
+    }
+
+    /// A load leaves what `--keep-free` and `--park-bytes` ask for, not only its own distance.
+    #[test]
+    fn a_load_leaves_what_was_promised() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let margin = |words: &[&str], park: u64| {
+            let line = [&["moe", "--backend", "vulkan"][..], words].concat();
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.park_bytes = park;
+            vulkan_options(&args, 8192).unwrap().load.host_margin
+        };
+        let usual = moe_vk::headroom::HOST_MARGIN;
+        assert_eq!(margin(&[], 0), usual);
+        assert_eq!(margin(&[], 5 << 30), usual + (5 << 30));
+        let grow = |free| margin(&["--grow-context", "--keep-free", free], 0);
+        assert_eq!(grow("40G"), parse_bytes("40G").unwrap());
+        assert_eq!(grow("1G"), usual);
+    }
+
+    /// The server keeps no copy of the screen in its own memory once it is on the device.
+    #[test]
+    fn the_screen_goes_after_the_load() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let Some(dir) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
+            eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+            return;
+        };
+        let line = ["moe", "--backend", "reference"];
+        let mut args = Line::try_parse_from(line).unwrap().backend;
+        let screen = std::sync::Arc::new(moe_vk::head::screen::ScreenData::blank(64));
+        let held = std::sync::Arc::downgrade(&screen);
+        args.screen = Some(screen);
+        let loaded = load_once(Path::new(&dir), None, &mut args).unwrap();
+        assert!(held.upgrade().is_none());
+        drop(loaded);
     }
 
     #[test]

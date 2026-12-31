@@ -359,6 +359,7 @@ impl Gpu {
 
     /// Waits for a segment and makes its ranges usable. The seconds are
     /// those of the allocation and of the binding.
+    #[track_caller]
     pub fn finish_segment(&mut self, job: SegmentJob) -> Result<(SegmentId, [f64; 2])> {
         let made = job
             .thread
@@ -391,13 +392,20 @@ impl Gpu {
                 });
             }
         };
+        crate::null_driver::note(made.mem, job.bytes, std::panic::Location::caller());
+        let counted = crate::null_driver::only_counted(job.bytes);
         let mut at = 0usize;
         for p in &job.parts {
             if let Some(Some(b)) = self.bufs.get_mut(p.buffer.0 as usize)
                 && let Some(v) = &mut b.bound
             {
-                // SAFETY: the parts lie one after the other in the mapping.
-                v.push((p.offset, p.bytes, unsafe { made.ptr.add(at) }));
+                let ptr = if counted {
+                    std::ptr::null_mut()
+                } else {
+                    // SAFETY: the parts lie one after the other in the mapping.
+                    unsafe { made.ptr.add(at) }
+                };
+                v.push((p.offset, p.bytes, ptr));
             }
             at += p.bytes as usize;
         }

@@ -189,6 +189,9 @@ pub struct LoadOptions {
     /// Device bytes the caller needs besides the weights (state, stores,
     /// work buffers); part of the check before the load.
     pub reserve_bytes: u64,
+    /// System memory that has to be left beside all of that: for the rest of the machine, and for
+    /// what the process will take there itself.
+    pub host_margin: u64,
     /// A precision recipe of `moe-pack`. When set, it decides the format of
     /// every dense tensor (and [`LoadOptions::precision`] only names the
     /// tier).
@@ -238,6 +241,7 @@ impl Default for LoadOptions {
             chunk_limit: None,
             max_device_bytes: None,
             reserve_bytes: 0,
+            host_margin: crate::headroom::HOST_MARGIN,
             recipe: None,
             pack_cache: None,
             pack: None,
@@ -1871,7 +1875,7 @@ impl DeviceModel {
         }
         // A small model keeps a small distance.
         let margin = crate::headroom::DEVICE_MARGIN.min(need / 2);
-        gpu.wait_for_room(need)?;
+        gpu.wait_for_room(need, opts.host_margin)?;
         let (room, heaps) = device_room(gpu);
         if need + margin > room {
             return Err(Error::Plan(format!(

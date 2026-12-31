@@ -147,6 +147,9 @@ pub struct VkOptions {
     pub max_pass_rows: u32,
     /// Largest number of open conversations.
     pub max_conversations: u32,
+    /// Conversations written at the same time, for the memory plan of a start with
+    /// [`VkOptions::grow`]: the warm-up has a long one for each.
+    pub users: u32,
     /// Largest number of checkpoints alive at the same time.
     pub max_checkpoints: u32,
     /// Tokens per page of the stores.
@@ -282,6 +285,7 @@ impl Default for VkOptions {
             // would not fit (`tests/tool_plan.rs` checks the defaults against the full shape).
             max_pass_rows: 64,
             max_conversations: 8,
+            users: 1,
             max_checkpoints: 8,
             page_tokens: 256,
             pages_per_buffer: 64,
@@ -1119,8 +1123,10 @@ impl VkBackend {
         opts: VkOptions,
     ) -> Result<VkBackend> {
         // The weights are there; again before the state and the working buffers, which are
-        // many and need page tables of their own.
-        gpu.wait_for_room(opts.load.reserve_bytes)?;
+        // many and need page tables of their own. The copies for prompts are there too.
+        let copies = model.prompt_copies.as_ref().map_or(0, |c| c.bytes(&gpu));
+        let more = opts.load.reserve_bytes.saturating_sub(copies);
+        gpu.wait_for_room(more, opts.load.host_margin)?;
         let cost = opts.cost;
         let mut opts = opts;
         if gpu.cache_walk().is_some() {
@@ -5790,7 +5796,8 @@ const MOST_STATES: u32 = 1024;
 /// the model description and the options before anything is allocated:
 /// the GDP state pool, the key/value and indexer stores filled to
 /// `max_context` for every conversation, and an allowance for work, head
-/// and expert buffers.
+/// and expert buffers. With growing memory: what a start takes until its
+/// warm-up is over; conversations come on top as they grow.
 pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str, u64)> {
     let gdp = crate::gdp::GdpShape {
         heads: desc.gdp.heads as u32,
@@ -5801,11 +5808,14 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     };
     let gdp_layers = desc.count(moe_core::desc::SublayerKind::Gdp) as u64;
     let slots = if opts.grow.is_some() {
-        // Two groups of eight to begin with; the rest follows the need.
-        16
+        u64::from(memory::first_states(opts))
     } else {
         u64::from(state_slots(opts))
     };
+    // Every start goes through the kernels of the longest context, with its buffers.
+    let longest = (opts.grow.as_ref())
+        .and_then(|g| g.classes.last().copied())
+        .unwrap_or(opts.max_context);
     let pool = slots * gdp_layers.max(1) * u64::from(gdp.layer_words()) * 4;
     let stores =
         desc.count(moe_core::desc::SublayerKind::Attention) as u64 + u64::from(desc.mtp.is_some());
@@ -5832,14 +5842,23 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     };
     let d = desc.dim as u64;
     let stage = if opts.reuse { image::STAGE_BYTES } else { 0 };
-    let other = (512u64 << 20) + stage;
+    // The scores of the write path follow the longest context; short ones are in the allowance.
+    let scores = if opts.grow.is_some() {
+        stores * u64::from(MAX_STAGE) * u64::from(longest) * 4
+    } else {
+        0
+    };
+    let other = (512u64 << 20) + stage + scores;
     let head = u64::from(MAX_STAGE) * desc.vocab as u64 * 4 * 4 + d * 4 * 64;
     let mut parts = vec![
         ("gdp_state_pool", pool),
         ("kv_and_indexer_stores", kv + copies),
         ("head_buffers", head),
         ("work_and_other", other),
-        ("prefill_buffers", prefill_glue::prefill_bytes(desc, opts)),
+        (
+            "prefill_buffers",
+            prefill_glue::prefill_bytes(desc, opts, longest),
+        ),
         (
             "draft_panel",
             opts.kernels

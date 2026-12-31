@@ -744,6 +744,7 @@ pub(crate) fn share_passes(
 
 /// How many finished conversations fit beside the users, for the weights of this start.
 fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), String> {
+    backend.park_bytes = args.park_bytes;
     if backend.profile.is_some() || args.hold.is_some() {
         // A plan is made for the memory of the profile, a start for what is free now as well.
         let real = !args.plan_only;
@@ -923,7 +924,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         ),
     ];
     backend.process_bytes = Some(planned.iter().map(|p| p.1).sum());
-    let mut loaded = model::load(&args.model, args.model_id.as_deref(), &backend)?;
+    let mut loaded = model::load_once(&args.model, args.model_id.as_deref(), &mut backend)?;
     if let Some(line) = &oom {
         log(line);
     }
@@ -945,6 +946,12 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));
+    }
+    if let Some(c) = moe_vk::null_driver::counted_memory() {
+        log(
+            &json!({"event": "counted_memory", "peak": c.peak, "expected": c.expected,
+            "at_peak": c.at_peak}),
+        );
     }
     let mut engine_config = model::engine_config(&loaded, draft);
     if backend.profile.is_some() || backend.users.is_some() {
@@ -1053,6 +1060,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let rehearsal = backend.rehearsal;
     if rehearsal
         && backend.grow_context
+        && !moe_vk::null_driver::counts_memory()
         && let model::AnyBackend::Vulkan(vk) = &mut loaded.backend
     {
         let users = backend.users.unwrap_or(1) as usize;

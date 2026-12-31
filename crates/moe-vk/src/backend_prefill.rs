@@ -1294,21 +1294,15 @@ impl VkBackend {
     }
 }
 
-/// Device bytes of the prefill path's buffers for these options (`0` when
-/// the path is off): work regions for a chunk, the copy of the context, the
+/// Device bytes of the prefill path's buffers for these options and prompts of up to `context`
+/// tokens (`0` when the path is off): work regions for a chunk, the copy of the context, the
 /// scores of a query batch, the inner values of the routed experts.
-pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions) -> u64 {
+pub(super) fn prefill_bytes(desc: &ModelDesc, opts: &VkOptions, context: u32) -> u64 {
     if opts.prefill_threshold == 0 {
         return 0;
     }
     let r = u64::from(prefill_rows(opts));
-    // With growing memory the buffers start at the first class.
-    let context = opts
-        .grow
-        .as_ref()
-        .and_then(|g| g.classes.first().copied())
-        .unwrap_or(opts.max_context)
-        .max(1);
+    let context = context.max(1);
     let ctx = u64::from(context);
     let d = desc.dim as u64;
     let s = desc.streams as u64;

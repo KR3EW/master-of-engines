@@ -685,10 +685,8 @@ impl VkBackend {
         }
     }
 
-    /// States a write pass and a prompt take besides those of conversations
-    /// and checkpoints.
     fn working_states(&self) -> u32 {
-        self.opts.max_pass_rows.max(super::MAX_STAGE) + 2
+        working_states(&self.opts)
     }
 
     /// Checkpoints that fit beside the open conversations.
@@ -739,7 +737,7 @@ impl VkBackend {
         // The class says it also while a step has the path in its hands.
         let grown = bytes(m.prefill).saturating_sub(bytes(m.opts.classes[0]));
         let resident = if self.resident.is_some() {
-            super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts)
+            super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts, m.opts.classes[0])
         } else {
             0
         };
@@ -748,10 +746,11 @@ impl VkBackend {
 
     /// Bytes the next prompt takes to build its buffers again.
     fn released_bytes(&self) -> u64 {
-        if self.opts.prefill.pdense_resident && self.resident.is_none() {
-            super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts)
-        } else {
-            0
+        match &self.memory {
+            Some(m) if self.opts.prefill.pdense_resident && self.resident.is_none() => {
+                super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts, m.opts.classes[0])
+            }
+            _ => 0,
         }
     }
 
@@ -1239,10 +1238,36 @@ fn empty_end(gpu: &mut Gpu, store: &mut KvStore, first: u32, n: u32) -> Result<(
     }
 }
 
-/// Bytes a backend with growing memory takes at the start for its stores.
+/// Bytes a backend with growing memory takes for its stores until the warm-up is over: a
+/// conversation of the first class stays open beside a prompt of a chunk, or beside a copy for
+/// every user that shares no page with it; and every conversation of a pass may begin a page and
+/// copy one.
 pub(super) fn first_bytes(opts: &VkOptions, per_page: u64, stores: u64) -> Option<u64> {
     let g = opts.grow.as_ref()?;
-    Some(stores * per_page * (u64::from(g.segment_pages) + 2))
+    let pages = |tokens: u32| u64::from(tokens.div_ceil(opts.page_tokens.max(1)));
+    let long = pages(g.classes.first().copied().unwrap_or(0));
+    let prompt = pages(super::prefill_rows(opts));
+    let begun = 3 * u64::from(super::MAX_STAGE);
+    let copies = match opts.users {
+        0 | 1 => 0,
+        users => u64::from(users) * long,
+    };
+    let all =
+        (long + prompt.max(copies) + begun).next_multiple_of(u64::from(g.segment_pages.max(1)));
+    // Two pages of every store are for copies.
+    Some(stores * per_page * (all + 2))
+}
+
+/// Recurrent states with memory when the warm-up is over: those a pass has to find free, those
+/// of a prompt with its checkpoints, and one for every conversation of a pass.
+pub(super) fn first_states(opts: &VkOptions) -> u32 {
+    (working_states(opts) + STATES_EACH as u32 + super::MAX_STAGE).next_multiple_of(8)
+}
+
+/// States a write pass and a prompt take besides those of conversations
+/// and checkpoints.
+fn working_states(opts: &VkOptions) -> u32 {
+    opts.max_pass_rows.max(super::MAX_STAGE) + 2
 }
 
 #[cfg(test)]
