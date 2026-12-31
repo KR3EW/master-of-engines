@@ -1,0 +1,40 @@
+# Keeps long conversations on a disk of your choice, beside compose.yaml. From the top of the repository,
+# with MODEL_DIR and RENDER_GID as there:
+#
+#   mkdir -p -m 700 /path/on/a/disk
+#   export DISK_DIR=/path/on/a/disk
+#   docker compose -f container/compose.yaml -f container/disk.yaml up
+#
+# **The text of your conversations is then written there, encrypted.** The key is only in memory: after a
+# stop nobody can read the files, and the next start removes them. DISK_DIR has to be writable for user
+# 1000, or for the one in MOE_UID. The server makes the directory "moe" in it, for itself alone.
+#
+# This list takes the place of the one in compose.yaml: what you changed there, change here too.
+services:
+  moe:
+    command:
+      - serve
+      - --model=/model
+      - --model-id=mistral5-nano
+      - --device-profile=/usr/local/share/moe/radeon-8060s-all-0.3.1.json
+      - --pass-rule=cost
+      - --join-prompts=8
+      - --kernel-cache=/opt/moe/kernel-cache
+      - --grow-context
+      - --max-context=262144
+      - --disk-dir=/conversations/moe
+      # Most space used; what was used longest ago makes room. Nothing here looks at how much is free, so
+      # have more than that, or set DISK_BYTES to at most half of what is.
+      - --disk-bytes=${DISK_BYTES:-100G}
+      # Most bytes written per day (UTC), to spare an SSD. A hard disk can take more.
+      - --disk-bytes-per-day=${DISK_BYTES_PER_DAY:-200G}
+      # To go on after a restart of the container. The key then lies beside the files: whoever can read
+      # DISK_DIR, or a backup of it, can read the conversations.
+      # - --disk-keep=restarts
+    volumes:
+      - type: bind
+        source: "${DISK_DIR:?is not set. DISK_DIR is a directory of yours on the disk for conversations}"
+        target: /conversations
+        bind:
+          # If the disk is not mounted, there should be no directory in its place.
+          create_host_path: false

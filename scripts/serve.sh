@@ -9,13 +9,18 @@ usage() {
 Starts moe serve with the device profile radeon-8060s and nearly all its switches for speed on, on
 127.0.0.1 only.
 
-usage: scripts/serve.sh [--switches-off] [--print | --unit] [MODEL_DIR] [options of moe serve]
+usage: scripts/serve.sh [--switches-off] [--disk] [--print | --unit] [MODEL_DIR] [options of moe serve]
        scripts/serve.sh --prepare [--print] [MODEL_DIR] [options of moe prepare]
+       scripts/serve.sh --clear-disk [DIR]
 
   MODEL_DIR   the directory of the model (default: the one of scripts/get-model.sh)
   --switches-off
               the profile as it is in the program. The switches have never run on a device: if the
               server does not start, gets slower or writes nonsense, try this first
+  --disk      for long conversations: up to 262144 tokens each, and those that do not fit into memory
+              go to disk and come back from there instead of being read again. More below
+  --clear-disk
+              remove the conversations --disk has written, and end. Stop the server first
   --prepare   make the files the server otherwise makes while it is idle, and end: closer weights
               (3 GB) and a file for faster writing (0.5 GB). Takes ten minutes to an hour with all
               cores (estimated, not measured), once; do it before the first start. Needs moe 0.2.6
@@ -40,6 +45,17 @@ Some of them round differently, so single words of an answer can differ from tho
 
 The server writes one answer at a time, and further requests wait. For more people add --users 2, 4
 or 8; it then keeps fewer finished conversations in memory.
+
+With --disk the text of conversations is written to disk, encrypted, which moe does not do otherwise.
+It adds --grow-context, --max-context 262144 and these options:
+  - --disk-dir ~/.local/share/moe-conversations. Another one has to be yours alone (chmod 700).
+  - --disk-bytes: 100 GB, or half of what is free there if that is less. What was used longest ago
+    makes room. With less than 20 GB free --disk is refused.
+  - --disk-bytes-per-day 200G, to spare an SSD. Above it nothing is written until the next day (UTC).
+  - --disk-keep-free, if this version of moe has it: up to 20 GB stay free, whoever fills the disk.
+The key is only in memory: after a stop nobody can read the files, and the next start removes them.
+With --disk-keep restarts, which you add yourself, conversations outlive a restart. The key then lies
+beside them, and whoever can read your files, or a backup of them, can read the conversations.
 
 Everything after MODEL_DIR goes to moe serve as it is, for example:
 
@@ -71,11 +87,15 @@ MODE=start
 SWITCHES=1
 CLOSE=0
 PREPARE=0
+DISK=0
+CLEAR=0
 while :; do
   case "${1:-}" in
   --print | --unit) MODE="${1#--}" ;;
   --prepare) PREPARE=1 ;;
   --switches-off) SWITCHES=0 ;;
+  --disk) DISK=1 ;;
+  --clear-disk) CLEAR=1 ;;
   -h | --help)
     usage
     exit 0
@@ -87,6 +107,39 @@ done
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
+conversations="$data/moe-conversations"
+
+# Removes the files of moe serve --disk-dir, by their names, and nothing else. The count of bytes
+# written today stays: the disk has not forgotten them either.
+clear_disk() {
+  local dir="$1" h="[0-9a-f]" name="" i
+  if [ ! -d "$dir" ]; then
+    echo "There are no conversations in $dir."
+    return
+  fi
+  [ -f "$dir/shelf.lock" ] || die "$dir is not a directory of moe serve --disk-dir: it has no shelf.lock"
+  command -v flock >/dev/null || die "this needs flock, from the package util-linux"
+  # The server holds this lock as long as it runs.
+  exec 9<>"$dir/shelf.lock"
+  flock -n 9 || die "a server uses $dir; stop it first"
+  # The key first: without it the rest is unreadable.
+  rm -f -- "$dir/shelf.key"
+  for ((i = 0; i < 64; i++)); do name="$name$h"; done
+  LC_ALL=C find "$dir/" -maxdepth 1 -type f \( -name "[psh]-$name" -o -name "[psh]-$name.tmp" \) -exec rm -f -- {} +
+  echo "The conversations in $dir are removed."
+}
+if [ "$CLEAR" = 1 ]; then
+  [ "$MODE$SWITCHES$PREPARE$DISK" = start100 ] || wrong_call "--clear-disk goes with no other option"
+  case "$#:${1:-}" in
+  0:) ;;
+  1:-* | 1:) wrong_call "--clear-disk takes a directory, or nothing" ;;
+  1:*) conversations="$1" ;;
+  *) wrong_call "--clear-disk takes one directory" ;;
+  esac
+  clear_disk "$conversations"
+  exit 0
+fi
+
 model="$data/moe-models/NemoChonk-Nano-95B-A7B-Preview"
 case "${1:-}" in
 -* | '') [ "$#" -eq 0 ] || [ -n "$1" ] || wrong_call "the directory of the model has no name" ;;
@@ -98,7 +151,7 @@ esac
 
 for option in "$@"; do
   case "$option" in
-  --switches-off | --print | --unit | --prepare) wrong_call "$option has to come before the directory of the model and all other options" ;;
+  --switches-off | --print | --unit | --prepare | --disk | --clear-disk) wrong_call "$option has to come before the directory of the model and all other options" ;;
   esac
 done
 
@@ -113,6 +166,7 @@ cache="${moe%/moe}/moe-kernel-cache-radeon-8060s/kernel-cache"
 model="$(cd -- "$model" && pwd)"
 
 if [ "$PREPARE" = 1 ]; then
+  [ "$DISK" = 0 ] || wrong_call "--disk belongs to a start, not to --prepare"
   [ "$MODE" != unit ] || wrong_call "--prepare is done once, not by a service"
   "$moe" prepare --help >/dev/null 2>&1 ||
     die "$("$moe" --version 2>/dev/null || echo "this version") has no such command; scripts/install.sh installs a newer one"
@@ -140,6 +194,107 @@ for option in "$@"; do
   esac
 done
 
+version="$("$moe" --version 2>/dev/null || true)"
+
+# Whether an option is in the call, and its value.
+value_of() {
+  local name="$1" option previous="" found=1
+  shift
+  value=""
+  for option in "$@"; do
+    case "$option" in
+    "$name="*) value="${option#*=}" found=0 ;;
+    "$name") found=0 ;;
+    *) [ "$previous" != "$name" ] || value="$option" ;;
+    esac
+    previous="$option"
+  done
+  return "$found"
+}
+
+# --disk: a directory that works, and limits that fit the disk it is on. What cannot work ends here.
+# moe itself opens the directory only after minutes of loading (0.3.1 and older).
+disk_dir=""
+disk_says=""
+if [ "$DISK" = 1 ]; then
+  case "$version" in
+  "" | "moe 0.1."* | "moe 0.2."[0-3] | "moe 0.2."[0-3]-*)
+    die "--disk needs moe 0.2.4 or newer, and ${version:-an unknown version} is installed. Those before have no" \
+      "such option, or one that could lead to wrong answers. scripts/install.sh installs a newer one"
+    ;;
+  esac
+  more=()
+  value_of --grow-context "$@" || more+=(--grow-context)
+  value_of --max-context "$@" || more+=(--max-context 262144)
+  if value_of --disk-dir "$@"; then
+    disk_dir="$value"
+  else
+    disk_dir="$conversations"
+    more+=(--disk-dir "$disk_dir")
+  fi
+  case "$disk_dir" in /*) ;; *) wrong_call "--disk-dir has to begin with /, so that a service finds it too" ;; esac
+
+  # The server makes the directory. Until then the one above it says what is possible.
+  at="$disk_dir"
+  while [ ! -e "$at" ] && [ ! -L "$at" ]; do at="$(dirname -- "$at")"; done
+  [ -d "$at" ] || die "$at is not a directory"
+  [ -r "$at" ] && [ -w "$at" ] && [ -x "$at" ] || die "you cannot write to $at, where the conversations should go"
+  used=0
+  if [ "$at" = "$disk_dir" ]; then
+    [ -O "$at" ] || die "$at belongs to another user"
+    rights="$(ls -ld -- "$at/")"
+    [ "${rights:4:6}" = "------" ] || die "others can open $at. The conversations need a directory of their own that is" \
+      "yours alone: chmod 700, or name another one with --disk-dir"
+    used="$(du -sk -- "$at/" 2>/dev/null | cut -f 1 || true)"
+    [[ "$used" =~ ^[0-9]+$ ]] || used=0
+  fi
+  case "$(stat -f -c %T -- "$at" 2>/dev/null || true)" in
+  tmpfs | ramfs) die "$at is in memory, not on a disk. Name another directory with --disk-dir" ;;
+  esac
+
+  # In KB; what the conversations take already counts as free for them.
+  free=""
+  line="$(LC_ALL=C df -Pk -- "$at" 2>/dev/null | tail -n 1 || true)"
+  if [[ "$line" =~ [[:space:]]([0-9]+)[[:space:]]+[0-9]+%[[:space:]] ]]; then free="${BASH_REMATCH[1]}"; fi
+  gb() { echo $(($1 * 1024 / 1000000000)); }
+  keep=20
+  if [ -n "$free" ]; then
+    half="$(gb $(((free + used) / 2)))"
+    if [ $((half / 2)) -lt "$keep" ]; then keep=$((half / 2)); fi
+  fi
+  if value_of --disk-bytes "$@"; then
+    most="$value"
+  else
+    [ -n "$free" ] || die "how much is free in $at could not be read. Say how much --disk may take: --disk-bytes 50G"
+    [ "$half" -ge 10 ] || die "only $(gb $((free + used))) GB are free in $at, and --disk takes no more than half of that. One long" \
+      "conversation alone can take 6 GB. Name another disk with --disk-dir, or set --disk-bytes yourself"
+    if [ "$half" -gt 100 ]; then half=100; fi
+    most="${half}G"
+    more+=(--disk-bytes "$most")
+  fi
+  if value_of --disk-bytes-per-day "$@"; then
+    day="$value"
+  else
+    day=200G
+    more+=(--disk-bytes-per-day "$day")
+  fi
+  # A version that does not have it would not start.
+  if ! value_of --disk-keep-free "$@" && [ "$keep" -gt 0 ] && "$moe" serve --help 2>/dev/null | grep -e --disk-keep-free >/dev/null; then
+    more+=(--disk-keep-free "${keep}G")
+  fi
+  disk_says="Conversations that do not fit into memory go to $disk_dir, encrypted: at most ${most/%G/ GB}, and at most"
+  disk_says="$disk_says ${day/%G/ GB} a day."
+  if [ -n "$free" ]; then disk_says="$disk_says $(gb "$free") GB are free there now."; fi
+  value_of --disk-keep "$@" || true
+  if [ "$value" = restarts ]; then
+    disk_says="$disk_says They outlive a restart. The key lies beside them: whoever can read your files can read the conversations."
+  else
+    disk_says="$disk_says The key is only in memory: after a stop nobody can read them, and the next start removes them."
+  fi
+  disk_says="$disk_says This has never run on a device."
+  set -- "$@" ${more[@]+"${more[@]}"}
+fi
+
 # The switches. An option that is named in the call wins over the one from here.
 profile=radeon-8060s
 more=()
@@ -163,7 +318,7 @@ if is --accuracy=close; then CLOSE=1; fi
 
 # moe refuses these as well, but the second only after minutes of loading, and a service all of them
 # only when it is started.
-for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks --probe-widths; do
+for name in --users --accuracy --tuned --grow-context --pass-rule --pass-users --draft-users --join-prompts --copy-rows --copy-blocks --probe-widths --disk-dir --disk-bytes --disk-bytes-per-day --disk-keep; do
   case "$given" in *" $name "*" $name "* | *" $name $name "*) wrong_call "$name is there twice" ;; esac
 done
 if { has --pass-users || has --draft-users; } && { is --pass-rule=cost || is --pass-rule=count; }; then
@@ -184,7 +339,6 @@ if has --probe-widths && ! is --pass-rule=cost; then
 fi
 # A version does not start with a switch it does not know, so each has a file of its own. The one of
 # 0.2.5 never changes: a service that serve.sh --unit wrote for 0.2.5 names it.
-version="$("$moe" --version 2>/dev/null || true)"
 switches=""
 case "$version" in
 "moe 0.3.1") switches=radeon-8060s-all-0.3.1.json ;;
@@ -276,10 +430,18 @@ unit)
     quoted="$(unit_word "$word")"
     line="$line $quoted"
   done
+  needs=""
+  if [ "$DISK" = 1 ]; then
+    unit_word "$disk_dir" >/dev/null
+    # Only now, when nothing else can be wrong. Without its disk the service would write to the one below.
+    (umask 077 && mkdir -p -- "$disk_dir") || die "$disk_dir could not be made"
+    needs=$'\n'"# Without it the disk is not mounted. The conversations would fill the one below."
+    needs="$needs"$'\n'"AssertPathIsDirectory=${disk_dir//%/%%}"
+  fi
   cat <<EOF
 # Written by scripts/serve.sh --unit. For ~/.config/systemd/user/moe.service
 [Unit]
-Description=MoE, server for Mistral 5 Nano on 127.0.0.1
+Description=MoE, server for Mistral 5 Nano on 127.0.0.1$needs
 
 [Service]
 Type=exec
@@ -340,6 +502,12 @@ start)
   if ! has --users && ! has --plan-only && ! has --help && ! has -h; then
     echo "For one user: one answer is written at a time, further requests wait. For more people add --users 2, 4 or 8;" \
       "fewer finished conversations then stay in memory." >&2
+  fi
+  if [ "$DISK" = 1 ]; then
+    echo "$disk_says" >&2
+  elif has --grow-context && ! has --disk-dir && ! has --plan-only; then
+    echo "Long conversations that do not fit into memory are read again, which can take minutes. To keep them on disk," \
+      "encrypted, start with scripts/serve.sh --disk; --help says what that means." >&2
   fi
   # Only a hint: whether a file fits this model, the server finds out itself.
   case "$given" in

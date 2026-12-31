@@ -187,6 +187,9 @@ takes_the_options() {
   done
 }
 takes_the_options --copy-numbered "--users 4 --copy-numbered" "--first-token-first on" --probe-widths "--users 4 --probe-widths"
+# With little space on the machine that runs this, only a named size gets through.
+expect 1 "$S/serve.sh" --disk "$HOME/models/m" --plan-only --disk-bytes 1G
+[ "$(tail -n 1 <<<"$out")" = "$plain" ] || fail "refused for its options: --disk"
 passed "0.3.1 takes the options serve.sh gives it"
 
 # From 0.3.0 and from 0.2.6: with these scripts each keeps its own switches. After the update a service that was

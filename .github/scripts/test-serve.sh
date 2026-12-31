@@ -27,13 +27,14 @@ passed() {
   echo "PASSED $n: $*"
 }
 # An installation of this version that is none.
-for version in 0.2.0 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
+for version in 0.2.0 0.2.3 0.2.5 0.2.6 0.3.0 0.3.1 0.3.10; do
   at="$W/$version/v"
   mkdir -p "$at/moe-kernel-cache-radeon-8060s/kernel-cache"
   ln -s v "$W/$version/current"
   cat >"$at/moe" <<EOF
 #!/bin/sh
 if [ "\$1" = --version ]; then echo "moe $version"; else echo "CALLED \$*"; fi
+case "\$* $version" in "serve --help "0.[12].* | "serve --help 0.3."[01]) ;; "serve --help "*) echo "      --disk-keep-free <BYTES>" ;; esac
 EOF
   chmod +x "$at/moe"
 done
@@ -400,6 +401,172 @@ call 0 --help
 grep -qF -- "--probe-widths" <<<"$out" || fail "the help does not name --probe-widths"
 passed "--probe-widths is off, goes with --pass-rule cost only, and older versions are named"
 
+# --disk keeps conversations on disk with limits that fit the disk. How much is free there says a
+# stand-in, and so does the kind of the file system, where one is asked for.
+mkdir "$W/bin"
+cat >"$W/bin/df" <<'EOF'
+#!/bin/sh
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/a disk 9999999999 1 $FREE_KB 1% /"
+EOF
+cat >"$W/bin/stat" <<'EOF'
+#!/bin/sh
+echo "${FILE_SYSTEM:-ext2/ext3}"
+EOF
+if ! command -v flock >/dev/null; then
+  # shellcheck disable=SC2016 # for perl
+  printf '#!/bin/sh\nexec perl -e '"'"'open(F, "<&=", 9) or die; exit(flock(F, 6) ? 0 : 1)'"'"'\n' >"$W/bin/flock"
+fi
+chmod +x "$W/bin/"*
+export PATH="$W/bin:$PATH"
+gb=976563 # in KB, rounded up
+kept="$HOME/.local/share/moe-conversations"
+export FREE_KB=$((1000 * gb))
+use 0.3.1
+all="$S/$(file_of 0.3.1) $kernels"
+grown="--grow-context --max-context 262144"
+call 0 --disk --print "$M"
+options "$all --pass-rule cost --join-prompts 8 $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G"
+[ -z "$err" ] || fail "--print says: $err"
+[ ! -e "$kept" ] || fail "--print made a directory"
+call 0 --disk "$M" --plan-only
+[ ! -e "$kept" ] || fail "--plan-only made a directory"
+# Half of what is free, and from the first version that can look itself, a rest that others may not take either.
+for free in "150 75 20" "60 30 15" "20 10 5"; do
+  read -r now most rest <<<"$free"
+  export FREE_KB=$((now * gb))
+  use 0.3.1
+  call 0 --disk --print "$M"
+  [[ "$out" = *" --disk-bytes ${most}G --disk-bytes-per-day 200G" ]] || fail "not $most of $now GB: $out"
+  use 0.3.10
+  call 0 --disk --print "$M"
+  [[ "$out" = *" --disk-bytes ${most}G --disk-bytes-per-day 200G --disk-keep-free ${rest}G" ]] || fail "not $rest GB to stay free: $out"
+done
+use 0.3.1
+passed "--disk takes at most 100 GB and at most half of what is free"
+
+# What is named wins.
+export FREE_KB=$((1000 * gb))
+own="--users 2 --grow-context --max-context=524288 --disk-dir $W/my/disk --disk-bytes=300G --disk-bytes-per-day 1T --disk-keep restarts"
+mkdir "$W/my"
+# shellcheck disable=SC2086 # several words on purpose
+call 0 --disk --print "$M" $own
+options "$all --pass-rule cost --join-prompts 8 $own"
+for more in "--accuracy close" "--tuned"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 --disk --print "$M" $more
+  [[ "$out" = *" $more $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G" ]] || fail "another call with $more: $out"
+done
+call 0 --switches-off --disk --print "$M"
+options "radeon-8060s $kernels $grown --disk-dir $kept --disk-bytes 100G --disk-bytes-per-day 200G"
+# Without --disk nothing of it is there, and whoever wrote the options by hand gets what was there before.
+call 0 --print "$M" --grow-context --disk-dir "$W/my/disk"
+options "$all --pass-rule cost --join-prompts 8 --grow-context --disk-dir $W/my/disk"
+call 0 "$M"
+if grep -q -e --disk <<<"$out$err"; then fail "a disk nobody asked for: $out $err"; fi
+passed "an option for the disk that is named wins, and without --disk nothing changes"
+
+# A start says where the conversations go, how many, and who can read them.
+call 0 --disk "$M"
+for word in "$kept" "at most 100 GB" "200 GB a day" "1000 GB are free" "only in memory" "never run on a device"; do
+  grep -qF -- "$word" <<<"$err" || fail "not said: $word: $err"
+done
+call 0 --disk "$M" --disk-keep=restarts
+grep -qF "whoever can read your files can read the conversations" <<<"$err" || fail "no word about the key: $err"
+if grep -qF "only in memory" <<<"$err"; then fail "the key is said to be only in memory: $err"; fi
+call 0 "$M" --grow-context
+[ "$(grep -cF -- "scripts/serve.sh --disk" <<<"$err")" = 1 ] || fail "no word about --disk: $err"
+for quiet in "--grow-context --disk-dir $W/my/disk" "--grow-context --plan-only" "--users 4"; do
+  # shellcheck disable=SC2086 # several words on purpose
+  call 0 "$M" $quiet
+  if grep -qF -- "scripts/serve.sh --disk" <<<"$err"; then fail "a hint nobody needs with $quiet: $err"; fi
+done
+passed "a start with --disk says where, how much and who can read it"
+
+# What cannot work ends here, before minutes of loading, and nothing is written or started.
+no_disk() {
+  local want="$1" why="$2" mode
+  shift 2
+  for mode in --print --unit start; do
+    if [ "$mode" = start ]; then call "$want" --disk "$@"; else call "$want" --disk "$mode" "$@"; fi
+    [ -z "$out" ] || fail "something was written or started: $out"
+    grep -qF -- "$why" <<<"$err" || fail "not the reason, $why: $err"
+  done
+}
+FREE_KB=$((19 * gb)) no_disk 1 "only 19 GB are free" "$M"
+[ ! -e "$kept" ] || fail "a directory was made on a full disk"
+FREE_KB=$((19 * gb)) call 0 --disk --print "$M" --disk-bytes 5G
+FREE_KB=unknown no_disk 1 "--disk-bytes" "$M"
+FILE_SYSTEM=tmpfs no_disk 1 "is in memory" "$M"
+mkdir "$W/my/open" "$W/my/shut"
+chmod 755 "$W/my/open"
+no_disk 1 "chmod 700" "$M" --disk-dir "$W/my/open"
+chmod 700 "$W/my/open"
+call 0 --disk --print "$M" --disk-dir "$W/my/open"
+echo >"$W/my/file"
+no_disk 1 "is not a directory" "$M" --disk-dir "$W/my/file"
+if [ "$(id -u)" != 0 ]; then
+  chmod 500 "$W/my/shut"
+  no_disk 1 "cannot write" "$M" --disk-dir "$W/my/shut"
+  no_disk 1 "cannot write" "$M" --disk-dir "$W/my/shut/new/one"
+  chmod 700 "$W/my/shut"
+fi
+no_disk 2 "has to begin with /" "$M" --disk-dir here
+no_disk 2 "--disk-dir is there twice" "$M" --disk-dir "$W/my/a" --disk-dir="$W/my/b"
+for old in 0.2.0 0.2.3; do
+  use "$old"
+  no_disk 1 "0.2.4 or newer" "$M"
+done
+use 0.3.1
+call 2 --disk --prepare "$M"
+call 2 "$M" --disk
+grep -qF -- "--disk has to come before" <<<"$err" || fail "not the reason: $err"
+passed "a full disk, one in memory, missing rights and versions with errors are refused before the start"
+
+# A service names the directory and does not start without it: if the disk is not mounted, the
+# conversations would fill the one below.
+strange="$W/my/a b%c"
+call 0 --disk --unit "$M" --disk-dir "$strange"
+grep -qxF "AssertPathIsDirectory=${strange//%/%%}" <<<"$out" || fail "the service starts without its disk: $out"
+[ -d "$strange" ] || fail "the directory was not made"
+case "$(ls -ld "$strange")" in drwx------*) ;; *) fail "others can read it: $(ls -ld "$strange")" ;; esac
+call 0 --unit "$M"
+if grep -q AssertPath <<<"$out"; then fail "a service without --disk changed: $out"; fi
+passed "a service with --disk does not start while its disk is missing"
+
+# --clear-disk removes what the server wrote, and nothing else.
+name="$(printf '0123456789abcdef%.0s' 1 2 3 4)"
+filled() {
+  mkdir -p "$1"
+  chmod 700 "$1"
+  for file in shelf.lock shelf.key written-today "p-$name" "s-$name" "h-$name" "p-$name.tmp" "p-${name}0" p-mine notes.txt; do echo x >"$1/$file"; done
+}
+filled "$kept"
+call 0 --clear-disk
+[ "$(cd "$kept" && echo *)" = "notes.txt p-${name}0 p-mine shelf.lock written-today" ] || fail "left or gone: $(ls "$kept")"
+filled "$W/my/disk"
+call 0 --clear-disk "$W/my/disk"
+[ ! -e "$W/my/disk/shelf.key" ] && [ -e "$W/my/disk/notes.txt" ] || fail "left or gone: $(ls "$W/my/disk")"
+call 0 --clear-disk "$W/my/disk"
+# Not while a server uses it.
+filled "$W/my/disk"
+exec 9<>"$W/my/disk/shelf.lock"
+flock -n 9
+exec 8>&9 9>&-
+call 1 --clear-disk "$W/my/disk"
+grep -qF "stop it first" <<<"$err" || fail "not the reason: $err"
+[ -e "$W/my/disk/shelf.key" ] || fail "it was cleared under a running server"
+exec 8>&-
+call 0 --clear-disk "$W/my/disk"
+call 0 --clear-disk "$W/my/none"
+[ ! -e "$W/my/none" ] || fail "--clear-disk made a directory"
+call 1 --clear-disk "$HOME"
+[ -f "$M/params.json" ] || fail "--clear-disk went through another directory"
+call 2 --clear-disk "$W/my/disk" more
+call 2 --clear-disk --print
+call 2 --clear-disk --disk "$W/my/disk"
+passed "--clear-disk removes the conversations and nothing else, and not under a running server"
+
 # The container has no script that chooses, so its file and the examples beside it have to say the
 # same as serve.sh would, for the version that install.sh puts into it. One option per line, sorted.
 use "$default"
@@ -411,12 +578,15 @@ grep -qx "COPY install.sh $(file_of "$default") /usr/local/share/moe/" "$ROOT/co
   fail "the image does not get the switches of $default"
 of_serve() {
   # shellcheck disable=SC2086 # several words on purpose
-  if [ "$1" = --switches-off ]; then call 0 --switches-off --print "$M"; else call 0 --print "$M" $1; fi
+  case "$1" in --switches-off | --disk) call 0 "$1" --print "$M" ;; *) call 0 --print "$M" $1 ;; esac
   sed -e 's/^.* --device-profile /--device-profile /' -e "s# $kernels##" -e "s#$S/##" -e 's/ --/\n--/g' <<<"$out" | tr ' ' '=' | sort
 }
 of_yaml() { sed -n -E 's/^ *- (--[^ ]+)$/\1/p' | sed 's#/usr/local/share/moe/##' | grep -vE '^--(model|model-id|kernel-cache)=' | sort; }
 same() { [ "$2" = "$3" ] || fail "$1: the container has"$'\n'"$2"$'\n'"and serve.sh"$'\n'"$3"; }
 same compose.yaml "$(of_yaml <"$ROOT/container/compose.yaml")" "$(of_serve "")"
+# The limits can be set from outside there, and the directory is a mount.
+same disk.yaml "$(of_yaml <"$ROOT/container/disk.yaml" | sed -E 's/[$][{][A-Z_]+:-([^}]+)[}]/\1/')" \
+  "$(of_serve --disk | sed "s#^--disk-dir=.*#--disk-dir=/conversations/moe#")"
 examples=0
 while IFS= read -r like; do
   example="$(awk -v head="# like scripts/serve.sh $like" '$0 == head { on = 1; next } /^(#|```|$)/ { on = 0 } on' "$ROOT/container/README.md")"
