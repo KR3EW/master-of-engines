@@ -556,7 +556,8 @@ Computed, not measured, 480 tokens beside agents with 500,000 tokens each:
   a client holds after an answer was cut off inside its reasoning. The prompt format has no empty
   assistant turn, so the message is left out of the prompt and this is reported in
   `X-MoE-Adjusted` (for example `messages[2] left out (assistant message without content or tool
-  calls)`). The neighbouring user messages are then merged by the prompt format.
+  calls)`; after eight of them only the number of the others). The neighbouring user messages are then merged by the
+  prompt format.
 - What the prompt format itself refuses (a tool result without a call, an assistant message at the
   end without `prefix`, …) comes back as 400 `invalid_conversation` with the reason.
 - A prompt that fills the whole context is refused with 400 `context_length_exceeded`.
@@ -674,9 +675,10 @@ to 128 characters of letters, digits and `-_.:`, else a generated id), `X-MoE-Ig
 | 404 | `model_not_found`, `unknown_route` | |
 | 405 | `method_not_allowed` | |
 | 408 | `request_timeout` | The body did not arrive within `MOE_READ_TIMEOUT_S` |
+| 400 | `too_many_values` | More than 262,144 JSON values in the body (what stands in strings does not count): they would take far more memory than the body |
 | 413 | `request_too_large` | Body above `MOE_MAX_BODY_BYTES` |
 | 429 | `queue_full` | All slots busy and the queue is full; `Retry-After` is set |
-| 503 | `engine_busy`, `no_model` | No slot became free within `MOE_QUEUE_TIMEOUT_S`; `Retry-After` is set |
+| 503 | `engine_busy`, `no_model` | No slot became free within `MOE_QUEUE_TIMEOUT_S`, or too many bodies above 64 KiB arrive at once (together they may be 16 times `MOE_MAX_BODY_BYTES`; small ones never wait for that); `Retry-After` is set |
 | 500 | `engine_error`, `tokenizer_error` | The engine failed |
 | 504 | `engine_timeout` | The engine was silent for longer than `MOE_IDLE_TIMEOUT_S` |
 

@@ -37,6 +37,13 @@ pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 /// How long a client has for the end of its answer if the server is to end at once.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
+/// Bodies of the largest size that are read and turned into prompts at the same time. More of
+/// them wait before they are read, so that they do not take memory.
+const LARGE_AT_ONCE: usize = 16;
+
+/// A body up to this size neither waits for others nor is worth a thread of its own.
+const SMALL_BODY: usize = 64 << 10;
+
 /// Header a client may set to name its request; echoed as `X-Request-Id`.
 const CLIENT_REQUEST_ID: &str = "x-client-request-id";
 
@@ -61,6 +68,8 @@ struct Inner {
     log: LogSink,
     stats: Stats,
     slots: Arc<Semaphore>,
+    /// Kilobytes left for bodies above [`SMALL_BODY`] that are not prompts yet.
+    unparsed: Arc<Semaphore>,
     /// Kilobytes left for finished answers that nobody has fetched yet.
     unread: Arc<Semaphore>,
     /// The slot of the one request in the background.
@@ -146,6 +155,11 @@ impl Server {
             inner: Arc::new(Inner {
                 engine,
                 codec,
+                unparsed: Arc::new(Semaphore::new(
+                    (kilobytes(config.max_body_bytes) as usize)
+                        .saturating_mul(LARGE_AT_ONCE)
+                        .min(Semaphore::MAX_PERMITS),
+                )),
                 unread: Arc::new(Semaphore::new(config.max_unread_bytes / 1024)),
                 config,
                 log,
@@ -1119,6 +1133,53 @@ async fn acquire_slot(inner: &Inner, background: bool) -> Result<OwnedSemaphoreP
     }
 }
 
+/// Kilobytes that hold `bytes`.
+fn kilobytes(bytes: usize) -> u32 {
+    u32::try_from(bytes / 1024 + 1).unwrap_or(u32::MAX)
+}
+
+/// Waits until there is room for a body of up to `bytes`; `None`: a small one needs none.
+async fn room_for_body(
+    inner: &Inner,
+    bytes: usize,
+) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
+    if bytes <= SMALL_BODY {
+        return Ok(None);
+    }
+    let room = Arc::clone(&inner.unparsed).acquire_many_owned(kilobytes(bytes));
+    match tokio::time::timeout(inner.config.queue_timeout, room).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        _ => Err(ApiError {
+            retry_after: Some(1),
+            ..ApiError::new(
+                503,
+                "server_error",
+                "engine_busy",
+                "Too many large requests arrive at the same time.",
+            )
+        }),
+    }
+}
+
+/// Runs `work`, for a large request beside the threads that serve connections: they would all
+/// wait for it.
+async fn beside<T: Send + 'static>(
+    large: bool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    if !large {
+        return Ok(work());
+    }
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        ApiError::new(
+            500,
+            "server_error",
+            "internal_error",
+            "Reading the request failed.",
+        )
+    })
+}
+
 fn engine_error(error: EngineError) -> ApiError {
     match error {
         EngineError::UnknownModel(model) => ApiError {
@@ -1361,6 +1422,8 @@ impl StopFilter {
         let found = self
             .stops
             .iter()
+            // The search prepares the whole stop string, however little there is to search.
+            .filter(|stop| stop.len() <= self.held.len())
             .filter_map(|stop| self.held.find(stop.as_str()))
             .min();
         if let Some(position) = found {
@@ -1369,7 +1432,8 @@ impl StopFilter {
         }
         let mut keep = 0;
         for stop in &self.stops {
-            for length in (1..stop.len()).rev() {
+            // No longer than what there is: a stop string can be as long as a request.
+            for length in (1..stop.len().min(self.held.len() + 1)).rev() {
                 if length > keep
                     && stop.is_char_boundary(length)
                     && self.held.ends_with(&stop[..length])
@@ -1835,6 +1899,10 @@ async fn chat_inner(
     if declared.is_some_and(|length| length > limit as u64) {
         return Err(too_large());
     }
+    // Without a length it may become as large as any.
+    let expected = declared.map_or(limit, |length| length as usize);
+    // The work goes on when the client hangs up, so it holds its share itself.
+    let room = Arc::new(room_for_body(inner, expected).await?);
     let reading = axum::body::to_bytes(request.into_body(), limit);
     let body = match inner.config.read_timeout {
         Some(limit) => tokio::time::timeout(limit, reading).await.map_err(|_| {
@@ -1852,7 +1920,13 @@ async fn chat_inner(
     }
     .map_err(|_| too_large())?;
 
-    let raw = RawBody::parse(&body)?;
+    let large = body.len() > SMALL_BODY;
+    let share = Arc::clone(&room);
+    let raw = beside(large, move || {
+        let _share = share;
+        RawBody::parse(&body)
+    })
+    .await??;
     let models = inner.engine.models();
     let model = match raw.model()? {
         Some(id) => models.iter().find(|model| model.id == id).ok_or_else(|| {
@@ -1880,14 +1954,21 @@ async fn chat_inner(
     let efforts = inner.codec.reasoning_efforts();
     let default_effort = inner.codec.default_reasoning_effort();
     let (defaults, _) = resolve_defaults(inner, Some(&model.id));
-    let mut params = raw.into_params(&ParseContext {
-        capabilities: model.capabilities,
-        background: inner.config.background,
-        priority: inner.config.priority,
-        reasoning_efforts: &efforts,
-        default_reasoning_effort: default_effort.as_deref(),
-        defaults: &defaults,
-    })?;
+    let capabilities = model.capabilities;
+    let (background, priority) = (inner.config.background, inner.config.priority);
+    let share = Arc::clone(&room);
+    let mut params = beside(large, move || {
+        let _share = share;
+        raw.into_params(&ParseContext {
+            capabilities,
+            background,
+            priority,
+            reasoning_efforts: &efforts,
+            default_reasoning_effort: default_effort.as_deref(),
+            defaults: &defaults,
+        })
+    })
+    .await??;
     log.stream = params.stream;
     log.ignored.clone_from(&params.ignored);
     log.adjusted.clone_from(&params.adjusted);
@@ -1917,7 +1998,16 @@ async fn chat_inner(
         })??;
     }
 
-    let prompt = inner.codec.encode_chat(&params.chat).map_err(|error| {
+    let chat = std::mem::take(&mut params.chat);
+    let shared = Arc::clone(inner);
+    let (chat, prompt) = beside(large, move || {
+        let _share = room;
+        let prompt = shared.codec.encode_chat(&chat);
+        (chat, prompt)
+    })
+    .await?;
+    params.chat = chat;
+    let prompt = prompt.map_err(|error| {
         let (status, kind, code) = match &error {
             CodecError::Invalid(_) => (400, "invalid_request_error", "invalid_conversation"),
             CodecError::Unsupported(_) => (400, "invalid_request_error", "unsupported_content"),
