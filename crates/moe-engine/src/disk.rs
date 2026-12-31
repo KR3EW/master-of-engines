@@ -339,8 +339,10 @@ pub(crate) struct OnDisk {
     pub(crate) min_tokens: usize,
     /// Conversation and the length of the state that is there.
     pub(crate) saved: HashMap<u64, usize>,
-    /// Lengths that could not be written; not tried again.
+    /// Lengths that could not be written; not tried again for [`REFUSED_FOR`].
     pub(crate) refused: HashMap<u64, usize>,
+    /// Since when there are any.
+    pub(crate) refused_since: Option<Instant>,
     /// Lengths that were on disk and had to go. They are written again only when their memory is
     /// needed: ahead of time two conversations could push each other out for ever.
     pub(crate) gone: HashMap<u64, usize>,
@@ -353,7 +355,25 @@ pub(crate) struct OnDisk {
     pub(crate) pace: (f64, f64),
 }
 
+/// How long what could not be written is left alone. Then the disk may have room again, or a new
+/// day has begun.
+const REFUSED_FOR: Duration = Duration::from_secs(3600);
+
 impl OnDisk {
+    /// A conversation could not be written at this length.
+    pub(crate) fn refuse(&mut self, conv: u64, len: usize) {
+        self.refused.insert(conv, len);
+        self.refused_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Lets everything be tried again that was refused long enough ago.
+    pub(crate) fn forgive(&mut self) {
+        if (self.refused_since).is_some_and(|since| since.elapsed() >= REFUSED_FOR) {
+            self.refused.clear();
+            self.refused_since = None;
+        }
+    }
+
     /// Whether a conversation with its last checkpoint at `len` should be written first.
     pub(crate) fn wants(&self, conv: u64, len: usize) -> bool {
         len >= self.min_tokens
@@ -846,6 +866,7 @@ mod tests {
             min_tokens: 8192,
             saved: HashMap::from([(1, 490_000), (2, 60_000)]),
             refused: HashMap::new(),
+            refused_since: None,
             gone: HashMap::new(),
             urgent: None,
             page_bytes: 5_900_000,

@@ -1207,7 +1207,7 @@ fn note_saved<B: Backend>(
     } else {
         counters.save_errors += 1;
         if same {
-            on_disk.refused.insert(conv, len);
+            on_disk.refuse(conv, len);
         }
     }
     if on_disk.urgent == Some(conv) {
@@ -1849,6 +1849,7 @@ impl<B: Backend> Worker<B> {
             min_tokens: config.disk.as_ref().map_or(0, |o| o.min_tokens.max(1)),
             saved: HashMap::new(),
             refused: HashMap::new(),
+            refused_since: None,
             gone: HashMap::new(),
             urgent: None,
             page_bytes: 0,
@@ -2982,6 +2983,9 @@ impl<B: Backend> Worker<B> {
             return;
         };
         stage::at_disk(stage::AtDisk::Looks);
+        if let Some(on_disk) = &mut self.core.borrow_mut().on_disk {
+            on_disk.forgive();
+        }
         let begun = Instant::now();
         let others = self.driver.active() > 0;
         while let Some(answer) = disk.answer() {
