@@ -1,6 +1,8 @@
 //! Random use of everything that shares the memory: several users, a disk that is slow, full or
 //! hangs, other programs that need memory, requests with and without priority or in the
-//! background, drafts, prompts that are read together, clients that leave, and restarts.
+//! background, drafts, prompts that are read together, clients that leave and some that ask again
+//! at once, stop sequences, drawn answers, conversations longer than proven, work of the
+//! backend in idle time, a machine without memory for one more state, and restarts.
 //!
 //! Every answer is compared with one computed without the engine. No request may wait for ever, be
 //! refused or be cut off while there is memory for it, and the engine has to stop in time.
@@ -13,6 +15,7 @@
 //! - `MOE_INTERPLAY_FROM=1234` begins with another seed. With `MOE_INTERPLAY_RUNS=1` it is a
 //!   single run again, for example one that was found.
 
+mod crowd;
 mod first_token;
 mod model;
 
@@ -23,7 +26,7 @@ use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use model::{INST, MIN, Machine, Model, PAGE, Size, VOCAB, cold, mix};
+use model::{INST, MIN, Machine, Model, PAGE, Size, VOCAB, cold, mix, sampled};
 use moe_engine::shelf::{Keep, ShelfConfig};
 use moe_engine::stage::Stage;
 use moe_engine::{
@@ -133,6 +136,18 @@ struct Scene {
     /// [`EngineConfig::first_token_first`], and then so many milliseconds of reading at a time.
     first: bool,
     pause_ms: u64,
+    /// Tokens that are proven at the beginning; 0: all.
+    proven: u64,
+    /// Steps of work the backend has for idle time.
+    spare: u64,
+    /// Now and then there is no memory for a state or for reading a prompt.
+    no_memory: bool,
+    /// Who leaves asks the same again at once.
+    impatient: bool,
+    /// Reads for a while at a time also without [`Scene::first`].
+    pauses: bool,
+    /// Some requests end with a stop sequence, and some are drawn.
+    own_way: bool,
 }
 
 impl Scene {
@@ -183,6 +198,12 @@ impl Scene {
             squeeze: r.one_in(2),
             first: r.one_in(2),
             pause_ms: r.of(&[50, 200]),
+            proven: r.of(&[0, 0, 300, 900]),
+            spare: r.of(&[0, 0, 20, 2000]),
+            no_memory: r.one_in(3),
+            impatient: r.one_in(3),
+            own_way: r.one_in(2),
+            pauses: r.one_in(3),
         }
     }
 
@@ -195,9 +216,12 @@ impl Scene {
         }
     }
 
-    /// Without the switch the scenes are those from before.
     fn pause(&self) -> Duration {
-        Duration::from_millis(if self.first { self.pause_ms } else { 0 })
+        Duration::from_millis(if self.first || self.pauses {
+            self.pause_ms
+        } else {
+            0
+        })
     }
 
     fn engine(&self, dir: &Path, machine: &Arc<Machine>, stage: &Arc<Stage>) -> Engine {
@@ -275,6 +299,10 @@ struct Open {
     impatient: bool,
     left: bool,
     background: bool,
+    /// Ends the answer.
+    stop: Option<u32>,
+    sampler: SamplerParams,
+    seed: u64,
     got: Vec<u32>,
     heard: Duration,
 }
@@ -282,6 +310,8 @@ struct Open {
 struct Client {
     prompt: Vec<u32>,
     rng: Rng,
+    /// For what came later: the runs from before stay as they were without it.
+    more: Rng,
     turns: u64,
     /// Goes back to this text after a word about another one.
     back_to: Option<Vec<u32>>,
@@ -340,6 +370,7 @@ impl Play {
                 back_to: None,
                 pause: Duration::from_millis(rng.below(40)),
                 rng,
+                more: Rng(mix(seed, 1000 + i)),
                 open: None,
             }
         });
@@ -500,8 +531,16 @@ impl Play {
         let (tokens, max) = (open.got.len(), open.max);
         let need = c.prompt.len() as u64 + u64::from(max) + 64;
         let fits = need <= self.scene.sure();
-        let want = cold(&c.prompt, tokens);
+        let greedy = open.sampler.temperature == 0.0;
+        let want = match greedy {
+            true => cold(&c.prompt, tokens),
+            false => sampled(&c.prompt, tokens, &open.sampler, open.seed),
+        };
         let mut wrong = Vec::new();
+        let stops = |t: &u32| Some(*t) == open.stop;
+        if open.got.iter().rev().skip(1).any(stops) {
+            wrong.push(("wrong answer", "it goes on behind its end".into()));
+        }
         if open.got != want {
             let at = open.got.iter().zip(&want).position(|(a, b)| a != b);
             wrong.push(("wrong answer", format!("other tokens from {at:?} on")));
@@ -510,13 +549,15 @@ impl Play {
             // One that left while it waited; or the engine stops.
             None if left || self.stopped.is_some() => {}
             None => wrong.push(("no end", "the engine dropped the request".into())),
+            Some(Finish::StopSequence(0)) if open.got.last().is_some_and(stops) => {}
             Some(Finish::Length) if tokens < max as usize && fits => {
                 wrong.push(("cut off", format!("{tokens} of {max} tokens")));
             }
             Some(Finish::Length) => {}
             Some(Finish::Cancelled) if left => {}
             Some(Finish::Error(_)) if self.stopped.is_some() => {}
-            Some(Finish::Error(m)) if m.contains("out of conversation memory") && !fits => {}
+            Some(Finish::Error(m))
+                if m.contains("out of conversation memory") && (!fits || self.scene.no_memory) => {}
             Some(other) => wrong.push(("refused", format!("{other:?}"))),
         }
         c.turns -= 1;
@@ -531,6 +572,11 @@ impl Play {
             whole.extend(&open.got);
             c.prompt.extend(text(r.next(), open.got.len()));
             c.back_to = Some(whole);
+            c.pause = self.stage.time();
+            self.report(wrong, &open.what);
+            return;
+        }
+        if left && self.scene.impatient {
             c.pause = self.stage.time();
             self.report(wrong, &open.what);
             return;
@@ -622,6 +668,11 @@ impl Play {
             let room = self.scene.room;
             m.taken.store(r.of(&[0, room / 8, room / 4]), Relaxed);
         }
+        if self.scene.no_memory && r.one_in(20) {
+            let m = &self.machine;
+            r.of(&[&m.no_state, &m.no_point, &m.no_buffers, &m.no_step])
+                .store(1 + r.below(2), Relaxed);
+        }
         if self.scene.pressure && self.scene.squeeze && engine.stats().room_restarts > 0 {
             self.machine.taken.store(self.scene.room / 2, Relaxed);
         }
@@ -652,9 +703,16 @@ impl Play {
             let leaves = r.one_in(5).then(|| r.below(u64::from(max) + 1) as usize);
             let leaves_after = r.one_in(5).then(|| r.of(&[0, 1, 5, 30, 200, 1000, 5000]));
             let (urgent, background) = (r.one_in(4), r.one_in(self.scene.behind));
+            let own = self.scene.own_way;
+            let stop = (own && c.more.one_in(3)).then(|| c.more.below(VOCAB as u64) as u32);
+            let (sampler, seed) = match own && c.more.one_in(3) {
+                true => (SamplerParams::default(), Some(c.more.next())),
+                false => (SamplerParams::greedy(), Some(5)),
+            };
             let request = Request {
-                seed: Some(5),
-                sampler: SamplerParams::greedy(),
+                seed,
+                sampler: sampler.clone(),
+                stop_sequences: stop.iter().map(|t| vec![*t]).collect(),
                 urgent,
                 background,
                 ..Request::new(c.prompt.clone(), max)
@@ -662,7 +720,7 @@ impl Play {
             let what = format!(
                 "client {i}, prompt {}, max_tokens {max}, leaves after {leaves:?} or {leaves_after:?} ms, \
                  urgent {urgent}, \
-                 background {background}",
+                 background {background}, stop {stop:?}, seed {seed:?}",
                 c.prompt.len()
             );
             self.requests += 1;
@@ -677,6 +735,9 @@ impl Play {
                         impatient: r.one_in(if hangs { 2 } else { 4 }),
                         left: false,
                         background,
+                        stop,
+                        sampler,
+                        seed: seed.unwrap_or(5),
                         got: Vec::new(),
                         heard: now,
                     });
@@ -752,6 +813,11 @@ impl Play {
                 let left = format!("{} active, {} queued, nobody there", t.active, t.queued);
                 self.find("left over", &left);
             }
+            let there = self.machine.open.load(Relaxed);
+            if there != t.held {
+                let left = format!("{there} conversations, the engine knows of {}", t.held);
+                self.find("forgotten", &left);
+            }
             let save = self.rng.of(&[0, 300]);
             self.stop(engine, Duration::from_millis(save));
         }
@@ -790,8 +856,11 @@ struct Seen {
 /// Name and number of times.
 type Used = Vec<(&'static str, u64)>;
 
-fn used(t: &moe_engine::EngineStats) -> Used {
+fn used(t: &moe_engine::EngineStats, machine: &Machine) -> Used {
     vec![
+        ("no memory for it", machine.refused.load(Relaxed)),
+        ("proven", machine.proofs.load(Relaxed)),
+        ("work in idle time", machine.spared.load(Relaxed)),
         ("written to disk", t.disk_saved),
         ("back from disk", t.disk_fetched),
         ("left while the disk was at it", t.disk_fetch_left),
@@ -829,6 +898,8 @@ fn run(seed: u64, name: &str) -> Seen {
     let mut all = Used::new();
     for part in 0..=scene.restarts {
         let machine = Arc::new(Machine::default());
+        machine.proven.store(scene.proven, Relaxed);
+        machine.spare.store(scene.spare, Relaxed);
         {
             let mut p = play.lock().unwrap();
             p.machine = machine.clone();
@@ -855,7 +926,11 @@ fn run(seed: u64, name: &str) -> Seen {
         wait_for_the_end(seed, &machine, &rounds);
         started.shutdown();
         let t = started.stats();
-        add(&mut all, used(&t));
+        add(&mut all, used(&t, &machine));
+        if t.mtp_errors > 0 {
+            let mut p = play.lock().unwrap_or_else(PoisonError::into_inner);
+            p.find("drafts failed", &format!("{} times", t.mtp_errors));
+        }
         // One that is slower than reading may be given up; none of these is silent for so long.
         let silent = t.disk_fetch_slow > 0 && t.disk_fetch_longest_s > 29.0;
         if [Disk::Good, Disk::Slow].contains(&scene.disk) && silent {
