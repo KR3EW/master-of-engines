@@ -77,6 +77,10 @@ pub struct Compiler {
     fuse: bool,
     /// Even row distances for kernels with matrix instructions ([`crate::even_rows`]).
     even_rows: bool,
+    /// Weights of the write path past the caches ([`crate::weight_loads`]).
+    weight_stream: bool,
+    /// Kernels of it that a pinned list has only without, by name.
+    unstreamed: std::collections::BTreeSet<String>,
 }
 
 fn fnv1a64(text: &str) -> u64 {
@@ -116,6 +120,8 @@ impl Compiler {
             access: Default::default(),
             fuse: false,
             even_rows: false,
+            weight_stream: false,
+            unstreamed: Default::default(),
         }
     }
 
@@ -262,6 +268,42 @@ impl Compiler {
         self.even_rows
     }
 
+    /// Switches [`crate::weight_loads`] on or off. No output bit depends on it. Every kernel has to
+    /// be asked for again after a change ([`crate::kernels::Kernels::set_weight_stream`]).
+    pub(crate) fn set_weight_stream(&mut self, on: bool) {
+        self.weight_stream = on;
+        self.unstreamed.clear();
+    }
+
+    /// Whether [`crate::weight_loads`] is on.
+    pub(crate) fn weight_stream(&self) -> bool {
+        self.weight_stream
+    }
+
+    /// Covered kernels that run without it because the pinned list has no such form of them.
+    pub(crate) fn unstreamed(&self) -> &std::collections::BTreeSet<String> {
+        &self.unstreamed
+    }
+
+    /// The source of a kernel that loads its weights past the caches, if that is wanted. The list
+    /// of a device profile has the kernels of the profile in this form, not those of every other
+    /// switch; as both forms give the same bits, a kernel it lacks runs as it is.
+    fn stream(&mut self, glsl: &str) -> Option<String> {
+        if !self.weight_stream {
+            return None;
+        }
+        let source = crate::weight_loads::streamed(glsl)?;
+        let listed = |p: &HashMap<_, _>| p.contains_key(&format!("{:016x}.spv", fnv1a64(&source)));
+        if self.pinned.as_ref().is_none_or(listed) {
+            return Some(source);
+        }
+        let name = glsl
+            .lines()
+            .find_map(|l| l.strip_prefix("// generated kernel: "));
+        self.unstreamed.extend(name.map(str::to_owned));
+        None
+    }
+
     /// The source of a kernel with matrix instructions as the switches want it; `None`: as it is.
     pub(crate) fn matrix_source(&self, glsl: &str) -> Result<Option<String>> {
         match self.even_rows {
@@ -277,6 +319,8 @@ impl Compiler {
             false => None,
         };
         let glsl = fused.as_deref().unwrap_or(glsl);
+        let streamed = self.stream(glsl);
+        let glsl = streamed.as_deref().unwrap_or(glsl);
         let hash = fnv1a64(glsl);
         if let Some(words) = self.record(hash, false, glsl) {
             return Ok(words);
@@ -330,8 +374,12 @@ impl Compiler {
             id,
             compiled: true,
         });
-        let w =
+        let mut w =
             words(&bytes).ok_or_else(|| Error::Compile("glslc produced no valid SPIR-V".into()))?;
+        if let Some(bindings) = crate::weight_loads::listed(glsl) {
+            crate::weight_loads::hint(&mut w, &bindings)?;
+        }
+        let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
         if let (Some(dir), Some(file)) = (&self.cache_dir, &file) {
             // A cache that cannot be written is not an error: the kernel works anyway.
             let _ = std::fs::create_dir_all(dir);
@@ -441,5 +489,30 @@ mod tests {
         );
         assert!(c.misses().iter().all(|m| !m.compiled));
         assert_eq!(c.misses()[0].hash, format!("{:016x}", fnv1a64(KERNEL)));
+    }
+
+    /// A pinned list has some kernels with their weights past the caches; the others run as they
+    /// are and are named.
+    #[test]
+    fn a_kernel_that_is_not_listed_with_the_hint_runs_without() {
+        let kernel = |name: &str| format!("// generated kernel: dense/{name}\nvoid main() {{}}\n");
+        let [a, b] = ["a", "b"].map(kernel);
+        let streamed = crate::weight_loads::streamed(&a).unwrap();
+        let entry = |glsl: &str, word| (format!("{:016x}.spv", fnv1a64(glsl)), vec![word]);
+        let mut c = without_glslc();
+        c.pinned = Some([entry(&a, 1), entry(&b, 2), entry(&streamed, 3)].into());
+        assert_eq!(
+            (c.spirv(&a).unwrap(), c.spirv(&b).unwrap()),
+            (vec![1], vec![2])
+        );
+        assert!(c.unstreamed().is_empty());
+        c.set_weight_stream(true);
+        assert_eq!(
+            (c.spirv(&a).unwrap(), c.spirv(&b).unwrap()),
+            (vec![3], vec![2])
+        );
+        assert_eq!(c.unstreamed().iter().collect::<Vec<_>>(), ["dense/b"]);
+        c.set_weight_stream(false);
+        assert_eq!(c.spirv(&a).unwrap(), vec![1]);
     }
 }

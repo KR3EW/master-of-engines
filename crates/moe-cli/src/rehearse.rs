@@ -106,6 +106,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("ahead=tables", Write("ahead", "tables")),
     ("ahead=draft", Write("ahead", "draft")),
     ("mul_add", Write("mul_add", "fma")),
+    ("weight_loads", Write("weight_loads", "stream")),
     ("join", Profile("join", || true.into())),
     (
         "final_stretch_us",

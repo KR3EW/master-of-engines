@@ -30,6 +30,8 @@
 - `write.fast.draft_filter` = `free` proposes drafts for requests with `top_p` below 1 without that filter, from the
   short list on the GPU. Every token is still verified with the settings of the request. Off by default, not measured
   on a device. `moe tune --sampling` measures it.
+- `write.fast.weight_loads` = `stream` asks the GPU not to keep weights in its caches while writing. Off by default, the same
+  bits, speed not measured; it may also be slower. `moe tune` measures it with one user and with several.
 - `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
   combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
   kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.

@@ -138,6 +138,13 @@ Three more switches with the same output either way; the preset has the second:
   of waiting for each row, in the products with 5 and 6 bits of the shared experts, the dense layers and the
   attention in passes of three rows. The other kernels already load early enough, those of `mul_add` too. The bits
   are the same.
+- `write.fast.weight_loads` = `stream` tells the GPU not to keep the weights in its caches when a pass has read them,
+  so that activations and tables stay there longer. The driver (Mesa 26.3.2) sets a bit for it in the load instructions of
+  the products, the experts, the output matrix and the draft head. Nothing else changes and the bits are the same.
+  It can also be slower, where a pass reads the same weights in more than one step. The kernels in this form are those of
+  the preset with `--accuracy fast` and the screened head. With other weights, or with switches that change a product, such
+  as `mul_add`, the kernels that have no such form run as they are; `kernels.weight_loads_not_streamed` in the memory plan
+  names them, some of which are made and never run. Not with `--accuracy close`. Off by default, not measured on a device yet.
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.head_rank` = `free` lets the [screened output matrix](#screening-the-output-matrix) serve `top_k` and `top_p`.

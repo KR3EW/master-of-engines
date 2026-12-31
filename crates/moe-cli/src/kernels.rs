@@ -169,7 +169,8 @@ pub fn run(args: &Args) -> Result<String, String> {
                         .map_err(|e| format!("{}: {e}", file.display()))
                         .and_then(|()| {
                             use crate::calibrate::Accuracy;
-                            let screened = name.starts_with(profile::SCREENED);
+                            let screened = name.starts_with(profile::SCREENED)
+                                || name.starts_with(profile::STREAM);
                             let accuracy = if name.starts_with(profile::CLOSE) {
                                 Some(Accuracy::Close)
                             } else if name.starts_with(profile::NEAR) {

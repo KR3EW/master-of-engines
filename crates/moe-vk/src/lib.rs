@@ -105,6 +105,7 @@ pub mod variant7;
 #[path = "variant8_mod.rs"]
 pub mod variant8;
 pub mod vision;
+pub mod weight_loads;
 
 /// Scalar twin of the expert block (see [`moe_twin::expert`]).
 pub use moe_twin::expert as expert_ref;

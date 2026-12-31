@@ -38,6 +38,7 @@ import json
 import lzma
 import os
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -49,6 +50,8 @@ ORIGIN = ROOT / "crates/moe-cli/src/radeon-8060s.origin.json"
 HEADER = "moe-kernel-list sha256 v1"
 NAME = re.compile(r"[0-9a-f]{16}(\.coop)?\.spv")
 TOP = "moe-kernel-cache-radeon-8060s"
+# What a source says of the bindings whose loads get a hint that glslc leaves out.
+HINTED = re.compile(rb"^// weights loaded with Nontemporal, bindings: ([0-9 ]+)$", re.M)
 # Per kind of module: the tag its name is hashed with and the target of glslc, as in
 # crates/moe-vk/src/compile.rs and prefill_f16.rs, prefill_coop.rs. A change there that
 # is missing here stops the commands: names or bytes no longer match.
@@ -167,6 +170,34 @@ def release(glslc):
     return found.group(1)
 
 
+def hint_weights(module, bindings):
+    """The module with `Nontemporal` at every plain load from these bindings, as
+    crates/moe-vk/src/weight_loads.rs does it."""
+    words = struct.unpack("<%dI" % (len(module) // 4), module)
+    out, bound, pointers, found, at = list(words[:5]), {}, {}, set(), 5
+    while at < len(words):
+        code = list(words[at : at + (words[at] >> 16)])
+        if not code:
+            raise Problem("a module with an instruction of no length")
+        at, op = at + len(code), code[0] & 0xFFFF
+        if op == 71 and code[2] == 33 and code[3] in bindings:  # OpDecorate Binding
+            bound[code[1]] = code[3]
+        elif op == 59 and code[2] in bound:  # OpVariable
+            pointers[code[2]] = bound[code[2]]
+        elif op in (65, 66) and code[3] in pointers:  # OpAccessChain, OpInBoundsAccessChain
+            pointers[code[2]] = pointers[code[3]]
+        elif op == 61 and code[3] in pointers:  # OpLoad
+            found.add(pointers[code[3]])
+            if len(code) == 4:
+                code = [(5 << 16) | op] + code[1:] + [4]
+            else:
+                code[4] |= 4
+        out += code
+    if found != set(bindings):
+        raise Problem("no load of weights from a binding of %s" % bindings)
+    return struct.pack("<%dI" % len(out), *out)
+
+
 def translate(glslc, sources, names):
     """The modules `glslc` makes of the sources of `names`."""
 
@@ -180,6 +211,9 @@ def translate(glslc, sources, names):
         )
         if done.returncode != 0:
             raise Problem("glslc failed: " + done.stderr.decode(errors="replace")[-400:])
+        hinted = HINTED.search(sources[name])
+        if hinted:
+            return hint_weights(done.stdout, [int(b) for b in hinted.group(1).split()])
         return done.stdout
 
     names = sorted(names)
