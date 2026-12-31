@@ -13,6 +13,7 @@ use moe_core::{
     Backend, ConversationState, ImagePoint, ModelDesc, MtpDraft, PassOptions, PassOutput,
     RowRequest, StateImage,
 };
+use moe_engine::SamplerParams;
 use moe_engine::stage::Stage;
 use moe_engine::toy::{ToyBackend, ToyError};
 
@@ -77,6 +78,16 @@ fn best(logits: &[f32]) -> u32 {
 
 /// The answer without any engine: the prompt but its last token is read, the rest written.
 pub fn cold(prompt: &[u32], n: usize) -> Vec<u32> {
+    alone(prompt, n, |logits, _| best(logits))
+}
+
+/// The same with the tokens drawn.
+pub fn sampled(prompt: &[u32], n: usize, params: &SamplerParams, seed: u64) -> Vec<u32> {
+    let draw = |logits: &[f32], at| moe_sample::sample(logits, params, seed, at).unwrap();
+    alone(prompt, n, |logits, at| draw(logits, at).token)
+}
+
+fn alone(prompt: &[u32], n: usize, pick: impl Fn(&[f32], u64) -> u32) -> Vec<u32> {
     let mut conv = Conv::default();
     let (last, read) = prompt.split_last().unwrap();
     if read.len() >= MIN {
@@ -87,11 +98,39 @@ pub fn cold(prompt: &[u32], n: usize) -> Vec<u32> {
     let (mut out, mut t) = (Vec::new(), *last);
     while out.len() < n {
         conv.write(t);
-        t = best(&logits(conv.last()));
+        t = pick(&logits(conv.last()), conv.tokens.len() as u64);
         out.push(t);
     }
     out
 }
+
+/// What the backend answers instead.
+#[derive(Debug)]
+pub enum Fault {
+    Toy(ToyError),
+    /// The machine has no memory for this now. An answer, not a fault of the device.
+    NoRoom(&'static str),
+    /// So many tokens are not proven yet: the device refuses them.
+    Unproven(u64),
+}
+
+impl From<ToyError> for Fault {
+    fn from(e: ToyError) -> Self {
+        Fault::Toy(e)
+    }
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::Toy(e) => e.fmt(f),
+            Fault::NoRoom(what) => write!(f, "out of conversation memory: {what}"),
+            Fault::Unproven(end) => write!(f, "{end} tokens are not proven yet"),
+        }
+    }
+}
+
+impl std::error::Error for Fault {}
 
 /// A checkpoint, counted while it lives.
 pub struct Point(usize, Arc<AtomicUsize>);
@@ -112,6 +151,8 @@ pub enum Did {
     Pass(Vec<u32>),
     /// It was asked whether the next pass may verify a long chain.
     Chain,
+    /// A round of the proof of longer conversations.
+    Proof,
 }
 
 pub type Watch = Box<dyn FnMut(Did) + Send>;
@@ -125,11 +166,58 @@ pub struct Machine {
     pub short: AtomicU64,
     /// Tokens other programs have taken from the room.
     pub taken: AtomicU64,
+    /// Microseconds it takes to hear that there is no room, and how often that was so.
+    pub full_us: AtomicU64,
+    pub full: AtomicU64,
     /// Not 0: memory cannot go back while a prompt is read.
     pub stuck: AtomicU64,
     /// Not 0: the backend is gone, and with it the worker.
     pub gone: AtomicU64,
+    /// So many more times there is no memory for the state of a new conversation.
+    pub no_state: AtomicU64,
+    /// The same for a checkpoint.
+    pub no_point: AtomicU64,
+    /// And so many times none for the buffers a prompt is read with.
+    pub no_buffers: AtomicU64,
+    /// The next time a conversation goes back it fails halfway.
+    pub bad_rollback: AtomicU64,
+    /// And so many times none for the next step of a prompt, whose reading ends with that.
+    pub no_step: AtomicU64,
+    /// Tokens a conversation may have until the proof is over; 0: it is.
+    pub proven: AtomicU64,
+    /// Steps left of the work for idle time.
+    pub spare: AtomicU64,
+    /// Conversations the backend holds.
+    pub open: AtomicU64,
+    /// How often there was no memory, rounds of the proof, and steps in idle time.
+    pub refused: AtomicU64,
+    pub proofs: AtomicU64,
+    pub spared: AtomicU64,
     live: Arc<AtomicUsize>,
+}
+
+impl Machine {
+    /// Whether one of the `times` is left; it is gone then.
+    fn takes(times: &AtomicU64) -> bool {
+        // Only the thread of the worker takes some.
+        let left = times.load(Relaxed);
+        times.store(left.saturating_sub(1), Relaxed);
+        left > 0
+    }
+    fn state(&self, times: &AtomicU64) -> Result<(), Fault> {
+        if Self::takes(times) {
+            self.refused.fetch_add(1, Relaxed);
+            return Err(Fault::NoRoom("no state is free"));
+        }
+        Ok(())
+    }
+    fn within_proof(&self, end: u64) -> Result<(), Fault> {
+        match self.proven.load(Relaxed) {
+            0 => Ok(()),
+            proven if end <= proven => Ok(()),
+            _ => Err(Fault::Unproven(end)),
+        }
+    }
 }
 
 /// Memory for all conversations, and the pace.
@@ -154,6 +242,8 @@ pub struct Model {
     /// Rows of the last pass: conversation, token, state after it.
     pass: Vec<(u64, u32)>,
     machine: Arc<Machine>,
+    /// The conversation whose prompt is being read, chunk by chunk.
+    running: Option<u64>,
     /// Tokens of the running prompt that are read.
     read: Option<usize>,
     /// The last length of it a checkpoint was handed out for.
@@ -165,6 +255,8 @@ pub struct Model {
     /// Prompts read together: their conversations, and the steps left. Their pages are being
     /// written, so nobody else may touch them.
     together: (Vec<u64>, usize),
+    /// Nobody asks for anything ([`Backend::rest`]).
+    resting: bool,
 }
 
 impl Model {
@@ -176,11 +268,13 @@ impl Model {
             convs: HashMap::new(),
             pass: Vec::new(),
             machine,
+            running: None,
             read: None,
             last: None,
             dipped: false,
             filling: HashMap::new(),
             together: (Vec::new(), 0),
+            resting: false,
         }
     }
     /// Tokens of all pages. Whole pages with the same content are there once, as on the device
@@ -215,8 +309,10 @@ impl Model {
             "{c} is being read with others"
         );
     }
-    fn conv(&self, c: u64) -> Result<&Conv, ToyError> {
-        self.convs.get(&c).ok_or(ToyError::UnknownConversation(c))
+    fn conv(&self, c: u64) -> Result<&Conv, Fault> {
+        self.convs
+            .get(&c)
+            .ok_or(ToyError::UnknownConversation(c).into())
     }
     fn point(&self, len: usize) -> Point {
         let live = self.machine.live.fetch_add(1, Relaxed) + 1;
@@ -230,32 +326,34 @@ impl Model {
             "conversations: {} without tokens",
             self.convs.values().filter(|c| c.tokens.is_empty()).count()
         );
+        self.machine.open.store(self.convs.len() as u64, Relaxed);
     }
 }
 
 impl Backend for Model {
-    type Error = ToyError;
+    type Error = Fault;
     type Checkpoint = Point;
 
     fn desc(&self) -> &ModelDesc {
         self.toy.desc()
     }
-    fn open(&mut self, c: u64) -> Result<(), ToyError> {
+    fn open(&mut self, c: u64) -> Result<(), Fault> {
+        self.machine.state(&self.machine.no_state)?;
         self.insert(c, Conv::default());
         Ok(())
     }
-    fn close(&mut self, c: u64) -> Result<(), ToyError> {
+    fn close(&mut self, c: u64) -> Result<(), Fault> {
         self.filling.remove(&c);
         self.untouched(c);
-        self.convs
-            .remove(&c)
-            .map(|_| ())
-            .ok_or(ToyError::UnknownConversation(c))
+        let gone = self.convs.remove(&c);
+        self.machine.open.store(self.convs.len() as u64, Relaxed);
+        gone.map(|_| ())
+            .ok_or(ToyError::UnknownConversation(c).into())
     }
     fn committed_len(&self, c: u64) -> Option<u64> {
         self.convs.get(&c).map(|v| v.tokens.len() as u64)
     }
-    fn forward(&mut self, rows: &[RowRequest], _: &PassOptions) -> Result<PassOutput, ToyError> {
+    fn forward(&mut self, rows: &[RowRequest], _: &PassOptions) -> Result<PassOutput, Fault> {
         let mut out = PassOutput::new(self.desc().dim, VOCAB);
         let hidden = vec![0.0; self.desc().dim];
         self.pass.clear();
@@ -279,6 +377,7 @@ impl Backend for Model {
                 }
             };
             assert_eq!(r.row.position, at, "position of {c}");
+            self.machine.within_proof(at + 1)?;
             let state = mix(before ^ 0x77, u64::from(r.token));
             after.push((state, at + 1));
             let logits = logits(state);
@@ -297,7 +396,7 @@ impl Backend for Model {
         });
         Ok(out)
     }
-    fn commit(&mut self, rows: &[u32]) -> Result<(), ToyError> {
+    fn commit(&mut self, rows: &[u32]) -> Result<(), Fault> {
         for &r in rows {
             let (c, token) = self.pass[r as usize];
             self.convs.get_mut(&c).unwrap().write(token);
@@ -305,27 +404,38 @@ impl Backend for Model {
         self.pass.clear();
         Ok(())
     }
-    fn checkpoint(&mut self, c: u64) -> Result<Point, ToyError> {
+    fn checkpoint(&mut self, c: u64) -> Result<Point, Fault> {
         self.untouched(c);
+        self.machine.state(&self.machine.no_point)?;
         let len = self.conv(c)?.tokens.len();
         Ok(self.point(len))
     }
-    fn rollback(&mut self, c: u64, p: &Point) -> Result<(), ToyError> {
+    fn rollback(&mut self, c: u64, p: &Point) -> Result<(), Fault> {
         self.untouched(c);
         let conv = self.convs.get_mut(&c).unwrap();
         assert!(p.0 <= conv.tokens.len());
         conv.tokens.truncate(p.0);
         conv.state.truncate(p.0);
+        if Machine::takes(&self.machine.bad_rollback) {
+            conv.state.iter_mut().for_each(|s| *s ^= 1);
+            return Err(ToyError::Injected.into());
+        }
         Ok(())
     }
-    fn export_state(&self, _: u64) -> Result<ConversationState, ToyError> {
-        Err(ToyError::Unsupported("state export"))
+    fn export_state(&self, _: u64) -> Result<ConversationState, Fault> {
+        Err(ToyError::Unsupported("state export").into())
     }
-    fn import_state(&mut self, _: u64, _: ConversationState) -> Result<(), ToyError> {
-        Err(ToyError::Unsupported("state import"))
+    fn import_state(&mut self, _: u64, _: ConversationState) -> Result<(), Fault> {
+        Err(ToyError::Unsupported("state import").into())
     }
-    fn mtp_draft(&mut self, c: u64, first: u32, steps: usize) -> Result<MtpDraft, ToyError> {
+    fn mtp_draft(&mut self, c: u64, first: u32, steps: usize) -> Result<MtpDraft, Fault> {
         self.untouched(c);
+        // Nobody would see the error of a draft.
+        let end = self.conv(c)?.tokens.len() + steps;
+        assert!(
+            self.machine.within_proof(end as u64).is_ok(),
+            "a draft of {end}"
+        );
         let mut state = mix(self.conv(c)?.last() ^ 0x77, u64::from(first));
         self.stage
             .advance(Duration::from_micros(500 * steps as u64));
@@ -344,7 +454,7 @@ impl Backend for Model {
     fn drafts_together(&self) -> usize {
         4
     }
-    fn takes_chain(&mut self, _: usize) -> Result<bool, ToyError> {
+    fn takes_chain(&mut self, _: usize) -> Result<bool, Fault> {
         self.did(|| Did::Chain);
         Ok(true)
     }
@@ -362,7 +472,7 @@ impl Backend for Model {
     fn memory_stuck(&self) -> bool {
         self.read.is_some() && self.machine.stuck.load(Relaxed) > 0
     }
-    fn return_memory(&mut self) -> Result<(), ToyError> {
+    fn return_memory(&mut self) -> Result<(), Fault> {
         if self.read.is_none() {
             self.machine.stuck.store(0, Relaxed);
         }
@@ -374,27 +484,45 @@ impl Backend for Model {
     fn checkpoint_capacity(&self) -> Option<usize> {
         Some(MOST * 4)
     }
-    fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask, ToyError> {
+    fn prefill_begin(&mut self, request: PrefillRequest) -> Result<PrefillTask, Fault> {
         let base = self.conv(request.conversation)?.tokens.len();
         request.check(base as u64).map_err(ToyError::Rows)?;
-        let native = base + request.tokens.len() >= MIN;
+        self.machine
+            .within_proof((base + request.tokens.len()) as u64)?;
+        if Machine::takes(&self.machine.no_buffers) {
+            self.machine.refused.fetch_add(1, Relaxed);
+            return Err(Fault::NoRoom("no buffers to read a prompt with"));
+        }
+        // A second prompt is read on the write path, with other bits.
+        let native = base + request.tokens.len() >= MIN && self.running.is_none();
         let chunk = request.chunk;
+        if native {
+            self.running = Some(request.conversation);
+        }
         Ok(if native {
             PrefillTask::native(request, base as u64, chunk)
         } else {
             PrefillTask::new(request, base as u64, chunk)
         })
     }
-    fn prefill_step(&mut self, task: &mut PrefillTask) -> Result<PrefillStep<Point>, ToyError> {
+    fn prefill_step(&mut self, task: &mut PrefillTask) -> Result<PrefillStep<Point>, Fault> {
         if task.is_finished() {
             // As the device says it.
-            return Err(ToyError::Unsupported("second end of a prompt"));
+            return Err(ToyError::Unsupported("second end of a prompt").into());
         }
         if !task.is_native() {
             return moe_core::prefill::prefill_step_default(self, task);
         }
         // The state is there chunk by chunk, the prompt is committed at its end.
         let c = task.conversation();
+        if self.running != Some(c) {
+            return Err(ToyError::Unsupported("prompt under way").into());
+        }
+        if Machine::takes(&self.machine.no_step) {
+            self.machine.refused.fetch_add(1, Relaxed);
+            (self.running, self.read, self.last) = (None, None, None);
+            return Err(Fault::NoRoom("no pages for the next part"));
+        }
         let (base, chunk) = (task.base() as usize, task.chunk());
         let request = task.request().clone();
         let from = self.read.unwrap_or(0);
@@ -418,6 +546,7 @@ impl Backend for Model {
         self.read = (!done).then_some(to);
         self.did(|| Did::Read(self.name(&request), done));
         if done {
+            self.running = None;
             self.convs.get_mut(&c).unwrap().read(&request.tokens);
             task.set_finished();
         }
@@ -429,7 +558,7 @@ impl Backend for Model {
     fn prefill_begin_joint(
         &mut self,
         requests: &[PrefillRequest],
-    ) -> Result<Option<Vec<PrefillTask>>, ToyError> {
+    ) -> Result<Option<Vec<PrefillTask>>, Fault> {
         assert!(
             self.read.is_none() && self.together.0.is_empty(),
             "one chunk at a time"
@@ -438,6 +567,7 @@ impl Backend for Model {
         for r in requests {
             let base = self.conv(r.conversation)?.tokens.len();
             r.check(base as u64).map_err(ToyError::Rows)?;
+            self.machine.within_proof((base + r.tokens.len()) as u64)?;
             if base + r.tokens.len() < MIN || r.tokens.len() > r.chunk {
                 return Ok(None);
             }
@@ -449,7 +579,7 @@ impl Backend for Model {
     fn prefill_step_joint(
         &mut self,
         tasks: &mut [PrefillTask],
-    ) -> Result<Vec<PrefillStep<Point>>, ToyError> {
+    ) -> Result<Vec<PrefillStep<Point>>, Fault> {
         let members: Vec<u64> = tasks.iter().map(PrefillTask::conversation).collect();
         assert_eq!(members, self.together.0);
         // A quarter in every step.
@@ -480,12 +610,13 @@ impl Backend for Model {
         }
         Ok(steps)
     }
-    fn prefill_abort(&mut self, task: PrefillTask) -> Result<u64, ToyError> {
+    fn prefill_abort(&mut self, task: PrefillTask) -> Result<u64, Fault> {
         if self.together.0.contains(&task.conversation()) {
             self.together.0.clear();
         }
         // What was read up to the last checkpoint stays, as on the device.
         let c = task.conversation();
+        self.running.take_if(|r| *r == c);
         let running = self.read.take().is_some();
         if let Some(at) = self.last.take().filter(|_| running) {
             let read = &task.request().tokens[..at - task.base() as usize];
@@ -493,8 +624,9 @@ impl Backend for Model {
         }
         Ok(self.committed_len(c).unwrap_or(0))
     }
-    fn fork(&mut self, from: u64, to: u64, at: Option<&Point>) -> Result<(), ToyError> {
+    fn fork(&mut self, from: u64, to: u64, at: Option<&Point>) -> Result<(), Fault> {
         self.untouched(from);
+        self.machine.state(&self.machine.no_state)?;
         let copy = self.conv(from)?.clone();
         self.insert(to, copy);
         at.map_or(Ok(()), |p| self.rollback(to, p))
@@ -511,16 +643,47 @@ impl Backend for Model {
             .saturating_add(more)
             .saturating_sub(used + taken)
     }
-    fn make_room(&mut self, tokens: u64) -> Result<bool, ToyError> {
-        Ok(self.tokens_left() >= tokens)
+    fn make_room(&mut self, tokens: u64) -> Result<bool, Fault> {
+        let fits = self.tokens_left() >= tokens;
+        if !fits {
+            self.machine.full.fetch_add(1, Relaxed);
+            let us = self.machine.full_us.load(Relaxed);
+            self.stage.advance(Duration::from_micros(us));
+        }
+        Ok(fits)
     }
-    fn tend_memory(&mut self, _: bool) -> Result<bool, ToyError> {
+    fn tend_memory(&mut self, _: bool) -> Result<bool, Fault> {
         Ok(self.machine.short.load(Relaxed) > 0)
+    }
+    fn proven_len(&self) -> Option<u64> {
+        Some(self.machine.proven.load(Relaxed)).filter(|&n| n > 0)
+    }
+    fn prove_longer(&mut self) -> Result<(), Fault> {
+        assert!(self.read.is_none() && self.together.0.is_empty());
+        self.stage.advance(Duration::from_millis(50));
+        self.did(|| Did::Proof);
+        self.machine.proven.store(0, Relaxed);
+        self.machine.proofs.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    fn has_spare_work(&self) -> bool {
+        self.machine.spare.load(Relaxed) > 0
+    }
+    fn spare_step(&mut self) -> Result<(), Fault> {
+        assert!(self.resting, "work for idle time beside a request");
+        self.stage.advance(Duration::from_millis(8));
+        Machine::takes(&self.machine.spare);
+        self.machine.spared.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    fn rest(&mut self, idle: bool) -> Result<(), Fault> {
+        self.resting = idle;
+        Ok(())
     }
     fn page_size(&self) -> Option<usize> {
         Some(PAGE)
     }
-    fn read_page(&mut self, c: u64, page: usize) -> Result<Option<Vec<u32>>, ToyError> {
+    fn read_page(&mut self, c: u64, page: usize) -> Result<Option<Vec<u32>>, Fault> {
         assert!(!self.filling.contains_key(&c));
         let rows = &self.conv(c)?.state[page * PAGE..(page + 1) * PAGE];
         Ok(Some(
@@ -529,7 +692,7 @@ impl Backend for Model {
                 .collect(),
         ))
     }
-    fn read_state(&mut self, c: u64, p: &Point) -> Result<Option<Vec<u32>>, ToyError> {
+    fn read_state(&mut self, c: u64, p: &Point) -> Result<Option<Vec<u32>>, Fault> {
         let rows = &self.conv(c)?.state[p.0 / PAGE * PAGE..p.0];
         Ok(Some(
             rows.iter()
@@ -537,7 +700,7 @@ impl Backend for Model {
                 .collect(),
         ))
     }
-    fn fill_begin(&mut self, c: u64, tokens: &[u32]) -> Result<bool, ToyError> {
+    fn fill_begin(&mut self, c: u64, tokens: &[u32]) -> Result<bool, Fault> {
         // Now and then the memory is not there after all.
         if mix(c, 7).is_multiple_of(8) {
             return Ok(false);
@@ -552,7 +715,7 @@ impl Backend for Model {
         self.filling.insert(c, tokens.len());
         Ok(true)
     }
-    fn fill_page(&mut self, c: u64, page: usize, words: &[u32]) -> Result<(), ToyError> {
+    fn fill_page(&mut self, c: u64, page: usize, words: &[u32]) -> Result<(), Fault> {
         assert!(self.filling.contains_key(&c));
         let state = &mut self.convs.get_mut(&c).unwrap().state;
         assert_eq!(state.len(), page * PAGE, "in order");
@@ -563,7 +726,7 @@ impl Backend for Model {
         );
         Ok(())
     }
-    fn fill_end(&mut self, c: u64, words: &[u32]) -> Result<(), ToyError> {
+    fn fill_end(&mut self, c: u64, words: &[u32]) -> Result<(), Fault> {
         let len = self.filling.remove(&c).unwrap();
         let state = &mut self.convs.get_mut(&c).unwrap().state;
         state.extend(
@@ -579,7 +742,7 @@ impl Backend for Model {
         c: u64,
         points: &[&Point],
         _known: &[&StateImage],
-    ) -> Result<Option<StateImage>, ToyError> {
+    ) -> Result<Option<StateImage>, Fault> {
         let conv = self.conv(c)?;
         let Some(last) = points.last() else {
             return Ok(None);
@@ -601,7 +764,7 @@ impl Backend for Model {
             blocks: Vec::new(),
         }))
     }
-    fn load_image(&mut self, c: u64, image: &StateImage, at: usize) -> Result<bool, ToyError> {
+    fn load_image(&mut self, c: u64, image: &StateImage, at: usize) -> Result<bool, Fault> {
         let p = &image.points[at];
         let state = p
             .state

@@ -20,34 +20,36 @@ const PAUSE: Duration = Duration::from_millis(200);
 /// Longer than a writing pass of the model with four rows.
 const PASS: Duration = Duration::from_millis(12);
 
-type Log = Vec<(Duration, Did)>;
-type Shared<T> = Arc<Mutex<T>>;
+pub(super) type Log = Vec<(Duration, Did)>;
+pub(super) type Shared<T> = Arc<Mutex<T>>;
 
-struct User {
-    request: Request,
-    got: Vec<u32>,
-    cached: Option<u32>,
-    first: Option<Duration>,
-    ended: bool,
+pub(super) struct User {
+    pub(super) request: Request,
+    pub(super) got: Vec<u32>,
+    pub(super) cached: Option<u32>,
+    pub(super) first: Option<Duration>,
+    pub(super) ended: bool,
+    /// What the engine says it was.
+    pub(super) seed: Option<u64>,
 }
 
 /// An engine whose rounds the test counts, and what its backend did.
-struct Table {
+pub(super) struct Table {
     // Goes before the engine does.
     rounds: Rounds,
-    engine: Engine,
-    machine: Arc<Machine>,
+    pub(super) engine: Engine,
+    pub(super) machine: Arc<Machine>,
     log: Shared<Log>,
-    answers: Shared<Vec<Generation>>,
+    pub(super) answers: Shared<Vec<Generation>>,
     /// Stops the answer of the second one when this happens.
     leaves: Shared<Option<(Did, usize)>>,
     /// Another program takes so many tokens of the memory when this happens.
-    squeeze: Shared<Option<(Did, u64)>>,
-    stage: Arc<Stage>,
-    users: Vec<User>,
+    pub(super) squeeze: Shared<Option<(Did, u64)>>,
+    pub(super) stage: Arc<Stage>,
+    pub(super) users: Vec<User>,
 }
 
-fn config(on: bool) -> EngineConfig {
+pub(super) fn config(on: bool) -> EngineConfig {
     EngineConfig {
         draft: Policy::Off,
         prefill_chunk: 128,
@@ -67,13 +69,13 @@ fn config(on: bool) -> EngineConfig {
 }
 
 /// The prompt of a user: they have nothing in common, and the first token is the name.
-fn prompt(name: u32, len: usize) -> Vec<u32> {
+pub(super) fn prompt(name: u32, len: usize) -> Vec<u32> {
     let mut p = text(name.into(), len);
     p[0] = name;
     p
 }
 
-fn ask(name: u32, len: usize, max: u32) -> Request {
+pub(super) fn ask(name: u32, len: usize, max: u32) -> Request {
     Request {
         seed: Some(5),
         sampler: SamplerParams::greedy(),
@@ -82,7 +84,7 @@ fn ask(name: u32, len: usize, max: u32) -> Request {
 }
 
 impl Table {
-    fn new(config: EngineConfig, room: u64) -> Table {
+    pub(super) fn new(config: EngineConfig, room: u64) -> Table {
         let stage = Arc::new(Stage::default());
         let machine = Arc::new(Machine::default());
         let log: Shared<Log> = Arc::default();
@@ -122,7 +124,7 @@ impl Table {
         }
     }
 
-    fn ask(&mut self, request: Request) {
+    pub(super) fn ask(&mut self, request: Request) {
         let answer = self.engine.generate(request.clone()).unwrap();
         self.answers.lock().unwrap().push(answer);
         self.users.push(User {
@@ -131,10 +133,11 @@ impl Table {
             cached: None,
             first: None,
             ended: false,
+            seed: None,
         });
     }
 
-    fn round(&mut self) {
+    pub(super) fn round(&mut self) {
         self.rounds.go(Duration::from_micros(10));
         let now = self
             .log
@@ -159,13 +162,13 @@ impl Table {
                         user.got.push(id);
                     }
                     Event::Prompt { cached, .. } => _ = user.cached.get_or_insert(cached),
-                    Event::End(_) => user.ended = true,
+                    Event::End(end) => (user.ended, user.seed) = (true, Some(end.seed)),
                 }
             }
         }
     }
 
-    fn until(&mut self, what: &str, done: impl Fn(&Table) -> bool) {
+    pub(super) fn until(&mut self, what: &str, done: impl Fn(&Table) -> bool) {
         for _ in 0..100_000 {
             if done(self) {
                 return;
@@ -176,18 +179,18 @@ impl Table {
     }
 
     /// Plays to the end; every answer has the tokens it has without an engine.
-    fn play(&mut self) {
+    pub(super) fn play(&mut self) {
         self.until("all answers end", |t| t.users.iter().all(|u| u.ended));
         for (i, u) in self.users.iter().enumerate() {
             assert_eq!(u.got, cold(&u.request.prompt, u.got.len()), "user {i}");
         }
     }
 
-    fn log(&self) -> Log {
+    pub(super) fn log(&self) -> Log {
         self.log.lock().unwrap().clone()
     }
 
-    fn did(&self) -> Vec<Did> {
+    pub(super) fn did(&self) -> Vec<Did> {
         self.log().into_iter().map(|l| l.1).collect()
     }
 }
