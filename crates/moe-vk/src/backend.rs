@@ -4347,10 +4347,14 @@ impl VkBackend {
         // A picker that draws like the sampler with a key the device knows:
         // the head draws on the device with the same noise, and only token
         // and confidence come back.
-        let device_draw = picker
+        let target = picker.as_ref().and_then(|p| p.sampling(conversation));
+        let free = self.kernels.fast.draft_free;
+        let device_draw = target
             .as_ref()
-            .and_then(|p| p.sampling(conversation))
-            .filter(|(params, _)| draft_drawable(params));
+            .and_then(|(params, seed)| Some((draft_params(params, free)?, *seed)));
+        // A joined pass is drawn with the settings of its draft, so they have to be those of the
+        // request.
+        let same_draw = device_draw == target;
         if let Some((params, seed)) = &device_draw {
             let draws: Vec<_> = (0..steps)
                 .map(|k| sample_spec(params, *seed, (len + 1 + k) as Position))
@@ -4372,7 +4376,7 @@ impl VkBackend {
                         })
                 })
                 .collect();
-            let result = if self.join && steps == 1 && picker.is_some() {
+            let result = if self.join && steps == 1 && picker.is_some() && same_draw {
                 self.draft_and_pass(
                     conversation,
                     first_token,
@@ -5765,10 +5769,22 @@ pub fn runtime_estimate(desc: &ModelDesc, opts: &VkOptions) -> Vec<(&'static str
     parts
 }
 
-/// Keep the draft path unchanged: using a short list instead of the full
-/// draft head can change the proposal, even for a greedy draw.
-fn draft_drawable(params: &moe_sample::SamplerParams) -> bool {
-    params.top_p >= 1.0 && params.logit_bias.is_empty()
+/// What the device draws a draft with; `None`: the host draws it from the logits.
+/// A draft is only a proposal, so with `free` it may leave out the nucleus filter, which the
+/// draft head has no kernel for. Without, the proposals stay as they are: a short list instead
+/// of the full draft head can change them, even for a greedy draw.
+fn draft_params(
+    params: &moe_sample::SamplerParams,
+    free: bool,
+) -> Option<moe_sample::SamplerParams> {
+    if !params.logit_bias.is_empty() {
+        return None;
+    }
+    let mut draft = params.clone();
+    if params.top_p < 1.0 && free && params.validate().is_ok() {
+        draft.top_p = 1.0;
+    }
+    (draft.top_p >= 1.0).then_some(draft)
 }
 
 /// The target head chooses a greedy maximum before applying any filters.
@@ -5841,7 +5857,7 @@ pub fn matrix_ref(m: MatRef, plan: RowPlan) -> MatrixRef {
 
 #[cfg(test)]
 mod draw_tests {
-    use super::device_drawable;
+    use super::{device_drawable, draft_params};
     use moe_sample::SamplerParams;
 
     #[test]
@@ -5855,7 +5871,7 @@ mod draw_tests {
         for mass in [0.9, f32::MIN_POSITIVE, 1.0] {
             p.top_p = mass;
             assert!(device_drawable(&p), "top_p={mass}");
-            assert_eq!(super::draft_drawable(&p), mass == 1.0);
+            assert_eq!(draft_params(&p, false).is_some(), mass == 1.0);
             // Greedy ties use the lower token id, before any filter.
             let pick = moe_sample::sample(&[0.0, 2.0, 2.0], &p, 4, 17).unwrap();
             assert_eq!(pick.token, 1);
@@ -5873,5 +5889,34 @@ mod draw_tests {
         p.min_p = 0.1;
         p.logit_bias.push((1, f32::NEG_INFINITY));
         assert!(!device_drawable(&p));
+    }
+
+    #[test]
+    fn a_free_draft_leaves_out_the_nucleus_and_nothing_else() {
+        let p = SamplerParams {
+            temperature: 0.7,
+            top_k: 17,
+            top_p: 0.9,
+            min_p: 0.1,
+            logit_bias: Vec::new(),
+        };
+        assert_eq!(draft_params(&p, false), None);
+        let whole = SamplerParams {
+            top_p: 1.0,
+            ..p.clone()
+        };
+        assert_eq!(draft_params(&p, true), Some(whole.clone()));
+        // Without a nucleus nothing changes.
+        for free in [false, true] {
+            assert_eq!(draft_params(&whole, free), Some(whole.clone()));
+        }
+        // A forbidden token is not proposed, and what the sampler refuses stays with it.
+        let mut banned = p.clone();
+        banned.logit_bias.push((1, f32::NEG_INFINITY));
+        assert_eq!(draft_params(&banned, true), None);
+        for top_p in [0.0, -0.5, f32::NAN] {
+            let wrong = SamplerParams { top_p, ..p.clone() };
+            assert_eq!(draft_params(&wrong, true), None);
+        }
     }
 }

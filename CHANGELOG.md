@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `write.fast.draft_filter` = `free` proposes drafts for requests with `top_p` below 1 without that filter, from the
+  short list on the GPU. Every token is still verified with the settings of the request. Off by default, not measured
+  on a device. `moe tune --sampling` measures it.
+
 ## 0.3.1
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes

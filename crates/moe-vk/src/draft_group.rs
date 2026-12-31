@@ -117,9 +117,9 @@ impl VkBackend {
         for (i, a) in asks.iter().enumerate() {
             let c = self.conv(a.conversation)?;
             let len = c.tokens.len();
-            let known = picker
-                .sampling(a.conversation)
-                .filter(|(params, _)| draft_drawable(params));
+            let known = picker.sampling(a.conversation).and_then(|(params, seed)| {
+                Some((draft_params(&params, self.kernels.fast.draft_free)?, seed))
+            });
             let fits = a.steps == 1
                 && (a.first_token as usize) < self.model.desc.vocab
                 && len > 0

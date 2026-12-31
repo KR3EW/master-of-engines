@@ -26,6 +26,10 @@ impl DraftPicker for Coupled {
 }
 
 fn open(join: bool, ahead: &str) -> Option<VkBackend> {
+    open_with(join, ahead, "std")
+}
+
+fn open_with(join: bool, ahead: &str, filter: &str) -> Option<VkBackend> {
     let options = VkOptions {
         max_context: 4096,
         // Without the short list there is no chain, and nothing to join.
@@ -38,8 +42,8 @@ fn open(join: bool, ahead: &str) -> Option<VkBackend> {
         ..VkOptions::default()
     };
     let mut b = backend_support::backend(Checkpoint::TinyX32, "joined_draft", options)?;
-    let one =
-        serde_json::json!({"moe_kernel_tuning": 1, "fast": {"draft_rows": "one", "ahead": ahead}});
+    let fast = serde_json::json!({"draft_rows": "one", "ahead": ahead, "draft_filter": filter});
+    let one = serde_json::json!({"moe_kernel_tuning": 1, "fast": fast});
     b.set_kernel_tuning(KernelTuning::from_json(&one).unwrap())
         .unwrap();
     b.set_draft_chain(true);
@@ -152,6 +156,100 @@ fn a_joined_pass_has_the_bits_of_two_submissions() {
         let (used, missed) = joined.joined_passes();
         println!("{used} joined passes used, {missed} dropped");
         assert!(used > 60 && missed > 10, "{used} used, {missed} dropped");
+    }
+}
+
+/// Writes 120 tokens with drafts of `depth` steps, checked as the engine does: the tokens, how many drafted rows were taken and refused, and the state at the end.
+fn written(
+    b: &mut VkBackend,
+    params: &SamplerParams,
+    depth: usize,
+) -> (Vec<u32>, [u32; 2], Vec<u32>) {
+    let mut text = vec![1000u32];
+    let mut rows_taken = [0; 2];
+    while text.len() < 120 {
+        let at = b.committed_len(1).unwrap();
+        let mut tokens = vec![text[at as usize]];
+        if at > 0 && depth > 0 {
+            b.expect_pair(depth == 1);
+            let mut picker = Any(params.clone());
+            let d = b.mtp_draft_with(1, tokens[0], depth, &mut picker).unwrap();
+            tokens.extend(d.tokens);
+        }
+        let specs: Vec<_> = (1..=tokens.len() as u64)
+            .map(|i| {
+                Some(PickSpec {
+                    params,
+                    seed: SEED,
+                    position: at + i,
+                })
+            })
+            .collect();
+        let pass = (b.forward_picked(&rows(at, &tokens), &specs, &OPTIONS)).unwrap();
+        let picks: Vec<u32> = (pass.picks.iter())
+            .map(|p| p.as_ref().unwrap().as_ref().unwrap().token)
+            .collect();
+        let mut keep = 1;
+        while keep < tokens.len() && picks[keep - 1] == tokens[keep] {
+            keep += 1;
+        }
+        rows_taken[0] += keep as u32 - 1;
+        rows_taken[1] += (tokens.len() - keep) as u32;
+        // The same end for every depth, so that the states can be compared.
+        keep = keep.min(120 - text.len());
+        b.commit(&(0..keep as u32).collect::<Vec<_>>()).unwrap();
+        text.extend(&picks[..keep]);
+    }
+    let s = b.export_state(1).unwrap();
+    let trunk = s.attn.iter().flat_map(|a| a.k.iter().chain(&a.v));
+    let state = trunk.chain(&s.last_hidden).map(|x| x.to_bits()).collect();
+    (text, rows_taken, state)
+}
+
+/// Draws from logits like the sampler where the device does not.
+struct Any(SamplerParams);
+
+impl DraftPicker for Any {
+    fn pick(&mut self, _: u64, position: u64, logits: &[f32]) -> Option<DraftPick> {
+        let choice = moe_sample::sample(logits, &self.0, SEED, position).ok()?;
+        Some(DraftPick {
+            token: choice.token,
+            probability: 0.5,
+        })
+    }
+    fn sampling(&self, _: u64) -> Option<(SamplerParams, u64)> {
+        Some((self.0.clone(), SEED))
+    }
+}
+
+/// Requests with a nucleus filter whose drafts are drawn without it: the tokens and the state are
+/// those of writing without drafts.
+#[test]
+fn drafts_without_the_nucleus_change_no_token() {
+    for (temperature, top_p, top_k) in [(1.0, 0.95, 0), (0.7, 0.8, 20), (0.0, 0.9, 0)] {
+        let params = SamplerParams {
+            temperature,
+            top_p,
+            top_k,
+            ..SamplerParams::default()
+        };
+        let Some(mut plain) = open(false, "std") else {
+            return;
+        };
+        let want = written(&mut plain, &params, 0);
+        for (join, depth) in [(false, 1), (true, 1), (false, 2), (false, 3)] {
+            let mut b = open_with(join, "std", "free").expect("as before");
+            let got = written(&mut b, &params, depth);
+            let what = format!("top_p {top_p}, join {join}, depth {depth}");
+            assert_eq!(got.0, want.0, "{what}");
+            assert!(got.2 == want.2, "{what}: other state");
+            let (used, missed) = b.joined_passes();
+            let [taken, refused] = got.1;
+            println!("{what}: {taken} rows taken, {refused} refused");
+            assert!(b.chain_steps() > 20, "{what}");
+            // Such a draft runs by itself, whatever `join` says.
+            assert_eq!((used, missed), (0, 0), "{what}");
+        }
     }
 }
 

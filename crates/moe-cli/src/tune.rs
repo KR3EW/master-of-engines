@@ -2248,6 +2248,7 @@ fn rehearse_steps(
         // The part that is measured only on request, and its winner beside others.
         for names in [
             &["head_rank"][..],
+            &["draft_filter"],
             &["join", "head_rank"],
             &["head_rank", "mul_add"],
         ] {
@@ -2409,11 +2410,11 @@ mod tests {
         assert!(names(2, true).contains(&"pass_rule"));
         // What needs its own work is in none of these.
         let own: Vec<&str> = sampling().iter().map(|s| s.name).collect();
-        assert_eq!(own, ["head_rank"]);
+        assert_eq!(own, ["head_rank", "draft_filter"]);
         assert!(
             [1, 4, 8]
                 .iter()
-                .all(|u| !names(*u, false).contains(&own[0]))
+                .all(|u| own.iter().all(|n| !names(*u, false).contains(n)))
         );
         let both = |rounding, sampling| Task::Both { rounding, sampling };
         assert!(task_of_all(1, &["join"]) == both(false, false));

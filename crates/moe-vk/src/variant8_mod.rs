@@ -51,6 +51,9 @@ pub struct FastChoice {
     pub draft_one: bool,
     /// How several conversations draft.
     pub draft_group: crate::head::DraftGroup,
+    /// Drafts of requests with a nucleus filter are drawn without it, on the device. The pass
+    /// that verifies them keeps the filter, so no token depends on it. No kernel of its own.
+    pub draft_free: bool,
     /// Packed proposal panel size for a one-row draft chain. Zero keeps the exact list.
     pub draft_panel: u32,
     /// Router with the grouping by all lanes.
@@ -155,6 +158,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<String>)> {
             "draft_group",
             vec!["std".into(), "kept".into(), "together".into()],
         ),
+        ("draft_filter", vec!["std".into(), "free".into()]),
         ("router", vec!["std".into(), "group".into()]),
         ("router_next", vec!["std".into(), "free".into()]),
         ("host_read", vec!["std".into(), "lean".into()]),
@@ -271,6 +275,7 @@ impl FastChoice {
                         _ => crate::head::DraftGroup::Apart,
                     }
                 }
+                ("draft_filter", n) => c.draft_free = n == "free",
                 ("router", n) => c.router_group = n == "group",
                 ("router_next", n) => c.router_free = n == "free",
                 ("host_read", n) => c.host_lean = n == "lean",
@@ -316,6 +321,7 @@ impl FastChoice {
             (self.dattn_tile_wave, "dattn_tile", "wave"),
             (self.head_keep, "head_rows", "keep"),
             (self.draft_chains, "draft_order", "chains"),
+            (self.draft_free, "draft_filter", "free"),
             (self.up_first, "moe_up", "first"),
             (self.expert_early == 5, "expert_start", "early"),
             (self.expert_early == 2, "expert_start", "all"),
@@ -526,6 +532,7 @@ mod tests {
             ("draft_panel", "32768"),
             ("wave_load", "ahead"),
             ("draft_group", "together"),
+            ("draft_filter", "free"),
         ] {
             m.insert(k.into(), v.into());
         }
