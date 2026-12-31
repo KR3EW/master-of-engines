@@ -166,14 +166,16 @@ impl VkBackend {
         let m = (self.mtp.as_mut()).ok_or_else(|| Error::Plan("no draft block".into()))?;
         let g = &m.groups[&stage];
         let live = asks.len() as u32;
-        let stats = g
-            .program
-            .run(&mut self.gpu, &counts, live, self.opts.mode)?;
+        let stats = g.program.run(&mut self.gpu, &counts, live, self.opts.mode);
         // The commits that waited ran in front. The rows of the drafts are not kept.
-        for a in &mut self.attn {
-            a.deferred.clear();
-        }
-        m.deferred.clear();
+        settle_copies(
+            &self.gpu,
+            stats.is_ok(),
+            &mut self.attn,
+            Some(&mut m.deferred),
+            &mut self.damaged,
+        );
+        let stats = stats?;
         m.store.commit_deferred(&mut self.gpu, &[])?;
         self.last.add(&stats);
         self.read_group(stage, asks).map(Some)

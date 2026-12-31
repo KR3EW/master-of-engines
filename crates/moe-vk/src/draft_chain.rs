@@ -654,13 +654,16 @@ impl VkBackend {
                     ahead.behind_draft(id, depth as u32);
                 }
             },
-        )?;
-        for a in &mut self.attn {
-            a.deferred.clear();
-        }
-        if let Some(m) = &mut self.mtp {
-            m.deferred.clear();
-        }
+        );
+        let waiting = self.mtp.as_mut().map(|m| &mut m.deferred);
+        settle_copies(
+            &self.gpu,
+            stats.is_ok(),
+            &mut self.attn,
+            waiting,
+            &mut self.damaged,
+        );
+        let stats = stats?;
         self.last.add(&stats);
         self.chain_took(depth, &stats.seconds);
         let out = self.read_chain(id, depth, picked)?;
