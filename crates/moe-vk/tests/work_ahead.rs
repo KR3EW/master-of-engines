@@ -10,7 +10,7 @@ use backend_support::Checkpoint;
 use moe_core::{Backend, DraftPick, DraftPicker, PassOptions, PickSpec, Row, RowRequest};
 use moe_sample::SamplerParams;
 use moe_vk::backend::memory::{GrowOptions, Machine};
-use moe_vk::backend::{VkBackend, VkOptions};
+use moe_vk::backend::{LaterProof, VkBackend, VkOptions};
 use moe_vk::device::{WALK_DEVICES, WalkDevice};
 use moe_vk::kernel_choice::KernelTuning;
 use moe_vk::null_driver;
@@ -168,6 +168,18 @@ fn memory_that_goes_back_does_not_end_the_answer() {
     write(&mut b, &[0, 0]).unwrap();
 }
 
+/// Other kernels may round in another way: what the old ones computed is not handed out.
+#[test]
+fn a_change_of_kernels_drops_the_pass_that_ran_ahead() {
+    let Some(mut b) = joined(None, FAST) else {
+        return;
+    };
+    let before = b.joined_passes();
+    b.set_kernel_tuning(tuning("chains")).unwrap();
+    write(&mut b, &[0, 0]).unwrap();
+    assert_eq!(b.joined_passes(), (before.0, before.1 + 1));
+}
+
 /// A pass that is stopped has copied the rows that waited. Copying them once more would take
 /// what the pass wrote into their slots.
 #[test]
@@ -257,9 +269,71 @@ fn a_pass_that_ran_ahead_takes_no_room_from_the_next() {
     assert_eq!(b.joined_passes().0, before + 1);
 }
 
+struct Done;
+
+impl LaterProof for Done {
+    fn round(&mut self, _: &mut VkBackend) -> Result<bool, moe_vk::Error> {
+        Ok(true)
+    }
+    fn serve(&mut self, _: &mut VkBackend) -> Result<(), moe_vk::Error> {
+        Ok(())
+    }
+}
+
+/// At the end of what is proven a draft goes alone, and with its pass again once more is proven.
+#[test]
+fn drafts_go_with_their_pass_again_once_longer_contexts_are_proven() {
+    let Some(mut b) = joined(None, FAST) else {
+        return;
+    };
+    write(&mut b, &[0, 0]).unwrap();
+    let len = b.committed_len(1).unwrap();
+    b.prove_later(len + 1, 0, Box::new(Done));
+    b.mtp_draft_with(1, 0, 1, &mut Known).unwrap();
+    b.prove_longer().unwrap();
+    let before = b.joined_passes().0;
+    for _ in 0..3 {
+        write(&mut b, &[0, 0]).unwrap();
+        b.mtp_draft_with(1, 0, 1, &mut Known).unwrap();
+    }
+    assert!(b.joined_passes().0 > before);
+}
+
 /// Seconds per kernel with which a chain needs several submissions of [`SMALL`] and one of the
 /// usual budget.
 const SLOW: f64 = 1e-5;
 const SMALL: f64 = 2e-4;
 /// All in one submission, whatever the budget.
 const FAST: f64 = 1e-12;
+
+/// A chain is refused under a small budget and fits the usual one.
+#[test]
+fn a_chain_is_tried_again_with_a_larger_budget() {
+    let Some(mut b) = open(large(), SLOW) else {
+        return;
+    };
+    let (budget, abort) = b.submission_limits();
+    b.set_submission_limits(SMALL, abort);
+    write(&mut b, &[7]).unwrap();
+    write(&mut b, &[7]).unwrap();
+    b.mtp_draft_with(1, 7, 2, &mut Known).unwrap();
+    assert_eq!(b.chain_steps(), 0, "refused");
+    b.set_submission_limits(budget, abort);
+    b.mtp_draft_with(1, 7, 2, &mut Known).unwrap();
+    assert_eq!(b.chain_steps(), 2, "fits now");
+}
+
+/// Without growing memory too, a chain that does not fit is drafted step by step.
+#[test]
+fn a_chain_that_does_not_fit_is_drafted_step_by_step() {
+    let Some(mut b) = open(None, SLOW) else {
+        return;
+    };
+    let (_, abort) = b.submission_limits();
+    b.set_submission_limits(SMALL, abort);
+    write(&mut b, &[7]).unwrap();
+    write(&mut b, &[7]).unwrap();
+    let draft = b.mtp_draft_with(1, 7, 2, &mut Known).unwrap();
+    assert_eq!(draft.tokens.len(), 2);
+    assert_eq!(b.chain_steps(), 0);
+}

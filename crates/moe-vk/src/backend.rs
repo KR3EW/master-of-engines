@@ -769,14 +769,14 @@ struct MtpState {
     /// Programs of one draft step (hidden from the input or from the
     /// previous step).
     drafts: HashMap<bool, PassProgram>,
-    /// A chain that does not fit one submission: its depth and buffers.
-    chain_refused: Option<(usize, Vec<usize>)>,
+    /// Chains that do not fit one submission: depth, and the buffers they were recorded for.
+    chain_refused: HashMap<usize, Vec<usize>>,
     chain_enabled: bool,
     chains: HashMap<usize, draft_chain::Chain>,
-    /// Steps for several conversations by their most rows, and one that does not fit one
+    /// Steps for several conversations by their most rows, and those that do not fit one
     /// submission.
     groups: HashMap<u32, draft_group::Group>,
-    group_refused: Option<(u32, Vec<usize>)>,
+    group_refused: HashMap<u32, Vec<usize>>,
 }
 
 /// The MTP rows of a sub-pass.
@@ -1417,11 +1417,11 @@ impl VkBackend {
                     head: None,
                     deferred: Vec::new(),
                     drafts: HashMap::new(),
-                    chain_refused: None,
+                    chain_refused: HashMap::new(),
                     chain_enabled: false,
                     chains: HashMap::new(),
                     groups: HashMap::new(),
-                    group_refused: None,
+                    group_refused: HashMap::new(),
                 })
             }
             _ => None,
@@ -1708,6 +1708,7 @@ impl VkBackend {
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu)
         }
+        self.forget_refusals();
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
@@ -1715,7 +1716,6 @@ impl VkBackend {
             for (_, group) in m.groups.drain() {
                 group.free(&mut self.gpu);
             }
-            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu)
             }
@@ -1767,6 +1767,8 @@ impl VkBackend {
                 "kernel tuning: commit the pending rows first".into(),
             ));
         }
+        // A pass that ran ahead was computed by the kernels that go.
+        self.discard()?;
         let (generations, slices) =
             check_tuning(&tuning, &self.model, self.opts.any_expert_generation)?;
         if generations != self.generations && !self.convs.is_empty() {
@@ -1799,6 +1801,7 @@ impl VkBackend {
         self.kernels.fast = fast;
         self.select_tables_ahead();
         self.behind.clear(&mut self.gpu);
+        self.forget_refusals();
         if let Some(m) = self.mtp.as_mut() {
             for (_, chain) in m.chains.drain() {
                 chain.free(&mut self.gpu);
@@ -1806,7 +1809,6 @@ impl VkBackend {
             for (_, group) in m.groups.drain() {
                 group.free(&mut self.gpu);
             }
-            m.group_refused = None;
             for (_, p) in m.drafts.drain() {
                 p.free(&mut self.gpu);
             }
@@ -1877,6 +1879,15 @@ impl VkBackend {
     /// limit to every following run.
     pub fn set_submission_limits(&mut self, budget_s: f64, abort_s: f64) {
         self.gpu.set_limits(budget_s, abort_s);
+        self.forget_refusals();
+    }
+
+    /// Drafts that did not fit one submission are tried again.
+    fn forget_refusals(&mut self) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.chain_refused.clear();
+            m.group_refused.clear();
+        }
     }
 
     /// The planning target of the submissions of prompts, in seconds, if it differs from that of

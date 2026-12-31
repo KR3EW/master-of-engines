@@ -191,7 +191,7 @@ impl VkBackend {
         if m.groups.get(&stage).is_some_and(|g| g.buffers == now) {
             return Ok(true);
         }
-        if m.group_refused.as_ref() == Some(&(stage, now.clone())) {
+        if m.group_refused.get(&stage) == Some(&now) {
             return Ok(false);
         }
         if let Some(old) = m.groups.remove(&stage) {
@@ -206,7 +206,9 @@ impl VkBackend {
             Some(g) => {
                 m.groups.insert(stage, g);
             }
-            None => m.group_refused = Some((stage, now)),
+            None => {
+                m.group_refused.insert(stage, now);
+            }
         }
         Ok(fits)
     }

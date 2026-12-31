@@ -961,6 +961,39 @@ fn coupled_mtp_drafts_are_accepted_far_more_often_when_sampling() {
     }
 }
 
+/// A pass is announced to the backend only as it will be asked for. With log probabilities it
+/// hands out its logits, and one computed ahead without them would be computed for nothing.
+#[test]
+fn no_pass_is_announced_that_will_ask_for_logits() {
+    for (backend_picks, logprobs, announced) in [
+        (true, None, true),
+        (true, Some(2), false),
+        (false, None, false),
+    ] {
+        let backend = ToyBackend::new(VOCAB, 1);
+        let counters = backend.counters();
+        let engine = Engine::start(
+            backend,
+            EngineConfig {
+                draft: Policy::FixedDepth(1),
+                lookup: false,
+                backend_picks,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let mut r = request(&prompt(7, 20), 40, SamplerParams::greedy(), 3);
+        r.logprobs = logprobs;
+        run(&engine, r);
+        let pairs = counters.pairs.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            pairs > 0,
+            announced,
+            "{backend_picks}, {logprobs:?}: {pairs}"
+        );
+    }
+}
+
 /// Drawing in the backend: without log probabilities no row of logits reaches the engine, and
 /// the tokens are those of reading the logits and drawing in the engine (every sampler, every
 /// policy).

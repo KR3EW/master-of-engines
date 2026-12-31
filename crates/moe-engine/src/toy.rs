@@ -97,6 +97,8 @@ pub struct ToyCounters {
     pub forks: std::sync::atomic::AtomicU64,
     /// Calls of `mtp_draft_group`.
     pub draft_groups: std::sync::atomic::AtomicU64,
+    /// Calls of `expect_pair` that announced a pass.
+    pub pairs: std::sync::atomic::AtomicU64,
 }
 
 /// A backend whose logits are a hash of the last three tokens.
@@ -573,6 +575,12 @@ impl Backend for ToyBackend {
                 .pick(conversation, position, logits)
                 .map(|pick| (pick.token, pick.probability))
         })
+    }
+
+    fn expect_pair(&mut self, next: bool) {
+        self.counters
+            .pairs
+            .fetch_add(u64::from(next), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn drafts_together(&self) -> usize {

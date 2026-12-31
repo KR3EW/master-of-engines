@@ -171,9 +171,6 @@ impl VkBackend {
     /// submission holds it. The scores over a very long context do not
     /// leave room for that; the steps then run one by one.
     pub(super) fn chain_fits(&mut self, id: u64, depth: usize) -> Result<bool> {
-        if self.memory.is_none() {
-            return Ok(true);
-        }
         self.room_for_draft(id, depth)?;
         let now = self.stores_buffers();
         let Some(m) = self.mtp.as_mut() else {
@@ -182,7 +179,7 @@ impl VkBackend {
         if m.chains.get(&depth).is_some_and(|p| p.buffers == now) {
             return Ok(true);
         }
-        if m.chain_refused.as_ref() == Some(&(depth, now.clone())) {
+        if m.chain_refused.get(&depth) == Some(&now) {
             return Ok(false);
         }
         if let Some(old) = m.chains.remove(&depth) {
@@ -198,7 +195,7 @@ impl VkBackend {
             }
             Err(Error::Plan(why)) if why == TOO_LONG => {
                 if let Some(m) = self.mtp.as_mut() {
-                    m.chain_refused = Some((depth, now));
+                    m.chain_refused.insert(depth, now);
                 }
                 Ok(false)
             }
@@ -447,9 +444,11 @@ impl VkBackend {
         Ok(())
     }
 
-    /// Whether the pass of two rows behind a draft of one step can go with it.
-    fn can_join(&self, options: &PassOptions) -> bool {
+    /// Whether the pass of two rows behind a draft of one step can go with it. `end`: the tokens
+    /// it reaches.
+    fn can_join(&self, options: &PassOptions, end: u64) -> bool {
         self.join
+            && self.proven().is_none_or(|proven| end <= proven)
             && self.pair_expected
             && options.mtp_context
             && self.trace.is_none()
@@ -483,7 +482,8 @@ impl VkBackend {
         let options = PassOptions { mtp_context: true };
         let start = Instant::now();
         self.ensure_program(2, false)?;
-        if draws.len() != 1 || !self.can_join(&options) {
+        let end = self.conv(id)?.tokens.len() as u64 + 2;
+        if draws.len() != 1 || !self.can_join(&options, end) {
             let out = self.run_chain(id, token, hidden, draws, picked);
             self.chain_alone_s = Some(start.elapsed().as_secs_f64());
             self.joined_in_row = 0;
