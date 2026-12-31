@@ -523,6 +523,10 @@ of them only where the form is complete. Forbidden tokens drop out before the te
 `min_p`. Reasoning before the answer is not held to the form. Two things can still cut an answer off in the middle:
 `max_tokens` (`finish_reason` is `length`) and `stop`.
 
+Schemas may use `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`,
+`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `enum`, `const`, `anyOf` and `$ref` inside the schema, also recursive.
+Others, among them `oneOf`, `allOf`, `pattern` and `format`, cannot be kept. Declared fields come in the order of the schema.
+
 A schema that cannot be kept is refused with 400 and the name of the field, never followed in part. An answer the client began
 itself (`continue_final_message`, `prefix`) cannot be held to a form either, unless it ends inside the reasoning.
 

@@ -201,6 +201,7 @@ fn drafts_never_change_a_masked_answer() {
     ];
     let mut ended = 0;
     let (mut accepted, mut discarded) = (0, 0);
+    let mut openings = (0, 0);
     for (draft, backend_picks, copy) in ways {
         let engine = Engine::start(
             toy(1.5),
@@ -214,7 +215,12 @@ fn drafts_never_change_a_masked_answer() {
         for (kind, shape) in shapes() {
             for sampler in samplers() {
                 for seed in 0..6 {
-                    let r = request(seed as u32, &sampler, seed, Some(mask(&shape)));
+                    // Nothing expected, the marker of the reasoning, or what the form may forbid.
+                    let expected = [None, Some(ToyCodec::THINK), Some(u32::from(b'}'))];
+                    let r = Request {
+                        opening: expected[seed as usize % 3],
+                        ..request(seed as u32, &sampler, seed, Some(mask(&shape)))
+                    };
                     let want = by_hand(&r);
                     let (got, summary) = run(&engine, r);
                     let what = format!("{kind} {draft:?} {backend_picks} {seed}");
@@ -227,7 +233,10 @@ fn drafts_never_change_a_masked_answer() {
         let stats = engine.stats();
         accepted += stats.accepted_draft_rows;
         discarded += stats.discarded_rows;
+        openings.0 += stats.openings.rows;
+        openings.1 += stats.openings.accepted;
     }
+    assert!(openings.1 > 0 && openings.0 > openings.1, "{openings:?}");
     assert!(ended > 300, "{ended}");
     assert!(
         accepted > 1000 && discarded > 1000,

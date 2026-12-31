@@ -245,8 +245,9 @@ system prompt. Then everything behind it is read again. `cached_tokens` in the a
 
 **Can it read pictures?** The engine can (`--vision`), the device profile cannot yet, so in practice no.
 
-**Can it force JSON?** Not yet. `response_format` with a schema is refused, so that you do not rely on something that is not
-checked. Tools work.
+**Can it force JSON?** Yes, if you start the server with `MOE_STRUCTURED_OUTPUT=1`: JSON by `response_format`, forced tool calls
+and strict tool arguments. It is off by default because it has not run on a device yet. Without it such a request is refused, so
+that you do not rely on something that is not checked. See [structured output](server.md#structured-output).
 
 **I get 503 or 429.** All places are busy. 503 means that a request waited longer than 60 seconds, 429 that the queue is full. Start
 with more `--users`, or raise `MOE_QUEUE_TIMEOUT_S`.

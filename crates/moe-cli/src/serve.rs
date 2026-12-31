@@ -1050,8 +1050,15 @@ pub fn run(args: &Args) -> Result<String, String> {
     let model::Loaded {
         backend, tokenizer, ..
     } = loaded;
-    let codec: Arc<dyn ChatCodec> =
-        Arc::new(TekkenCodec::new(tokenizer).map_err(|e| format!("prompt format: {e}"))?);
+    let mut codec = TekkenCodec::new(tokenizer).map_err(|e| format!("prompt format: {e}"))?;
+    if config.structured_output {
+        let masks = crate::masks::JsonMasks::new(codec.tokenizer())
+            .map_err(|e| format!("structured output: {e}"))?;
+        codec = codec
+            .with_masks(Arc::new(masks))
+            .map_err(|e| format!("structured output: {e}"))?;
+    }
+    let codec: Arc<dyn ChatCodec> = Arc::new(codec);
     // The engine shares passes between conversations; let the server use that unless the
     // operator set a limit.
     if std::env::var_os("MOE_MAX_CONCURRENT").is_none() {
