@@ -1450,7 +1450,8 @@ impl Recorded {
 pub enum RunMode {
     /// Submit and wait one submission at a time; every duration is measured.
     Measured,
-    /// Submit everything, wait once; only the total is measured (hot path).
+    /// Submit everything, then wait; only the total is reported (hot path). The limits hold for
+    /// every submission all the same: its time is that from the end of the one before to its own.
     Batched,
 }
 
@@ -2052,7 +2053,14 @@ impl Gpu {
     /// nobody knows when they end: the device counts as lost, and nothing it could use goes back.
     fn unfinished(&mut self, what: &'static str, code: vk::Result) -> Error {
         self.lost = true;
-        vk_err(what)(code)
+        match vk_err(what)(code) {
+            // Whatever the driver said, the caller has to learn what it means.
+            Error::Vk { what, code } => Error::Vk {
+                what,
+                code: format!("{code}: the device was lost"),
+            },
+            e => e,
+        }
     }
 
     /// Changes the per-submission limits (seconds). The abort limit stays
@@ -3622,6 +3630,8 @@ impl Gpu {
             return Ok(stats);
         }
         let wait_ns = (self.cfg.fence_timeout_s.max(0.001) * 1e9) as u64;
+        // Longest submission of a batch.
+        let mut longest = 0.0f64;
         // SAFETY: command buffers are fully recorded and not pending (the
         // previous run waited for all fences and reset them).
         unsafe {
@@ -3681,10 +3691,19 @@ impl Gpu {
                     self.pace.mark(Mark::Sent);
                     meanwhile();
                     if !rec.fences.is_empty() {
-                        let spent = start.elapsed().as_nanos();
-                        let left = u128::from(wait_ns).saturating_sub(spent) as u64;
-                        if let Err(e) = self.await_fences(&rec.fences, left) {
-                            return Err(self.unfinished("wait for fences", e));
+                        // One after the other, as the queue runs them: a pass may take longer
+                        // than one submission may, and a long one must not hide among short
+                        // ones. All have to end before anything goes back.
+                        let mut before = start;
+                        for fence in &rec.fences {
+                            let spent = before.elapsed().as_nanos();
+                            let left = u128::from(wait_ns).saturating_sub(spent) as u64;
+                            if let Err(e) = self.await_fences(&[*fence], left) {
+                                return Err(self.unfinished("wait for fences", e));
+                            }
+                            let now = Instant::now();
+                            longest = longest.max((now - before).as_secs_f64());
+                            before = now;
                         }
                         self.pace.mark(Mark::Done);
                         self.device
@@ -3701,12 +3720,9 @@ impl Gpu {
         }
         stats.finish(start.elapsed().as_secs_f64(), self.cfg.budget_s);
         self.counters.add_pass(&stats);
-        // Batched mode cannot see single submissions; the average is the
-        // weakest statement that still catches a sequence planned far too long.
-        let average = stats.total_s / f64::from(stats.submissions.max(1));
-        if mode == RunMode::Batched && average > self.cfg.abort_s {
+        if mode == RunMode::Batched && longest > self.cfg.abort_s {
             return Err(Error::SafetyStop {
-                seconds: average,
+                seconds: longest,
                 limit: self.cfg.abort_s,
             });
         }

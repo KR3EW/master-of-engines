@@ -36,7 +36,8 @@ fn nothing_goes_back_to_a_device_that_may_still_bind() {
         let mut before = null_driver::given_back_too_early();
         null_driver::take_submissions(answer);
         if drops {
-            assert!(gpu.drop_segment(segment).is_err());
+            let e = gpu.drop_segment(segment).unwrap_err();
+            assert!(e.is_device_lost() && !e.is_memory_refused(), "{e}");
         } else {
             let extra = gpu.create_buffer(4096).unwrap();
             let job = gpu.start_segment(&[part(1)]).unwrap();
@@ -48,7 +49,9 @@ fn nothing_goes_back_to_a_device_that_may_still_bind() {
             let counted = null_driver::given_back_too_early();
             assert!(counted > before, "{answer:?}");
             before = counted;
-            assert!(gpu.finish_segment(job).is_err());
+            // No answer of a driver that is short of memory: nobody may go on with this device.
+            let e = gpu.finish_segment(job).unwrap_err();
+            assert!(e.is_device_lost() && !e.is_memory_refused(), "{e}");
         }
         assert!(gpu.is_lost(), "{answer:?}, drops {drops}");
         assert!(gpu.start_segment(&[part(2)]).is_err());
