@@ -44,6 +44,17 @@ Fixed, all of it also in 0.3.1:
 
 - With `--disk-keep restarts`, conversations saved with other weights went on with the new ones if the files had the same names
   and sizes, and so did those saved with a recipe file that was edited since. The answers could be wrong.
+- With `join`, which `scripts/serve.sh` turns on, the server could end with exit code 3: with `--grow-context` when memory went
+  back to the machine between a draft and its pass, and possibly where a conversation grew into the next size of buffers. All
+  running answers were lost. Programs that use the backend without the strict checks of `moe serve` could get numbers of one
+  conversation into the state of another after a pass that failed.
+- With `--disk-dir` and `--draft off` or `--draft-sources lookup` the server ended with exit code 3 when it put the first long
+  conversation on disk, again after every start.
+- With `--disk-dir`: the count of bytes written per day was lost when the disk was full, a conversation too large for the limits
+  pushed out all others, a read error that passes deleted good files, and what was refused once was never tried again. With
+  `--disk-keep restarts` an interrupted start could leave an empty key file, and a power cut pages without their end.
+- `moe generate` and programs without a guard took a healthy device for a lost one if several submissions together took longer
+  than `--fence-timeout`, and did not notice a single submission above the limit.
 - `moe tune` took a damaged file of results for an empty one and lost all measurements, among them which switch had ended the
   program. The file is kept now. A second Ctrl-C, a short call after a long one, and a change of the power settings no longer
   spoil the result either.
