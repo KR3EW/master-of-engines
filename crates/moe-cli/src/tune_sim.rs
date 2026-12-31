@@ -126,12 +126,23 @@ impl Machine {
             put(&mut r, rules::WRITE, 77.0);
             put(&mut r, rules::EDIT, 130.0);
             let three = 100 + (600.0 * share) as u64;
-            r.rows = [
-                (1, (30, 17.8)),
-                (2, (870 - three, 20.2)),
-                (3, (three, 23.0)),
-            ]
-            .into();
+            // At equal rows a reading spread as little as one with the same rows, and a little
+            // more where the rows were others.
+            let even = writes + speed + (s.each + 0.7 * share) * self.dice.normal();
+            let by = 1.0 / (1.0 + even / 100.0);
+            let rows = [
+                (1, 30, 17.8),
+                (2, 870 - three, 20.2 - 0.3 * share),
+                (3, three, 23.0),
+            ];
+            let mut whole = rules::Whole::default();
+            for (n, passes, ms) in rows {
+                r.rows.insert(n, (passes, ms * by));
+                let draft = passes as f64 * (n - 1) as f64 * 1.3 * by;
+                whole.drafts += draft;
+                whole.wall += passes as f64 * (ms + 0.13) * by + draft;
+            }
+            r.whole = Some(whole);
         }
         r.answers.insert("a".into(), "t".into());
         self.pass_time(if both { 34 } else { 17 });
@@ -360,7 +371,7 @@ fn table_of_spreads() {
 
 /// What docs/tuning.md says of whole runs: a switch without effect wins in at most about one of
 /// twenty cases with every kind of spread, one that costs something hardly ever, and with
-/// `--repeat` both are rare.
+/// `--repeat` both are rare. Gains of three percent are found also where the passes have other rows.
 #[test]
 fn chance_and_drift_rarely_win_in_whole_runs() {
     for (name, spread) in SPREADS {
@@ -371,4 +382,9 @@ fn chance_and_drift_rarely_win_in_whole_runs() {
         let worse = quota(30, spread, &[], -1.5, false);
         assert!(worse.wrong_on < 2.5, "{name}: {worse:?}");
     }
+    // Passes of other rows hide no gain.
+    let rows = Spread { rows: 0.3, ..QUIET };
+    let gains: Vec<_> = FOUR.iter().map(|n| (*n, 3.0)).collect();
+    let q = quota(60, rows, &gains, 0.0, false);
+    assert!(q.found > 95.0, "{q:?}");
 }

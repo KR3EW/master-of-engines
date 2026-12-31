@@ -808,7 +808,14 @@ impl Machine {
         let ended = self.finish(engine);
         measured?;
         ended?;
+        // Several users write at the same time, so their times do not add up.
+        let whole = out.whole.take().filter(|_| self.users == 1);
         if task != Task::Prompts {
+            let ms = |v: f64| (v * 1e4).round() / 1e4;
+            out.whole = whole.map(|w| rules::Whole {
+                wall: ms(w.wall),
+                drafts: ms(stats.mtp_seconds * 1e3),
+            });
             out.rows = passes(&stats.passes_by_rows, &learnt);
             for (measure, rows) in rules::PASS {
                 if let Some((_, ms)) = out.rows.get(&rows).filter(|r| r.0 >= rules::ENOUGH) {
@@ -870,6 +877,7 @@ impl Machine {
             if a.summary.cached_tokens > 0 {
                 return Err(End::Broken("a prompt was not read as a whole".into()));
             }
+            wrote(out, &a);
             let ms = a.summary.prompt_time.as_secs_f64() * 1e3;
             times.entry(measure).or_default().push(ms);
             out.answers.insert(name.clone(), digest(&a.tokens));
@@ -893,6 +901,7 @@ impl Machine {
         let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
         for (measure, name, prompt) in &p.write {
             let a = answer(engine, prompt.clone(), WRITE_TOKENS, draw, stop)?;
+            wrote(out, &a);
             let sum = sums.entry(measure).or_default();
             sum.0 += a.tokens.len() as f64;
             sum.1 += a.summary.generation_time.as_secs_f64();
@@ -920,6 +929,7 @@ impl Machine {
             let (mut tokens, mut seconds) = (0.0, 0.0);
             for (_, name, prompt) in p.write.iter().filter(|w| w.0 == rules::WRITE) {
                 let a = answer(engine, prompt.clone(), WRITE_TOKENS, draw, stop)?;
+                wrote(out, &a);
                 tokens += a.tokens.len() as f64;
                 seconds += a.summary.generation_time.as_secs_f64();
                 let name = format!("{name}-{measure}");
@@ -944,6 +954,7 @@ impl Machine {
         let mut files = Vec::new();
         for (measure, prompt, most) in &p.round {
             let a = answer(engine, prompt.clone(), *most, draw, stop)?;
+            wrote(out, &a);
             let seconds = a.summary.generation_time.as_secs_f64();
             if seconds > 0.0 {
                 let rate = a.tokens.len() as f64 / seconds;
@@ -1045,6 +1056,11 @@ impl Machine {
         }
         Ok(())
     }
+}
+
+/// Adds the time an answer took to write.
+fn wrote(out: &mut Reading, a: &Answer) {
+    out.whole.get_or_insert_default().wall += a.summary.generation_time.as_secs_f64() * 1e3;
 }
 
 /// Power and clock every second, only written down.

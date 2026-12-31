@@ -204,7 +204,12 @@ pub const SWITCHES: &[Switch] = &[
         "dense_blocks",
         Prompts,
         Prefill("dense_blocks"),
-        &[Percent(READ_LONG, 1.3)],
+        // Prompts of every length have these products, as those of the two further below.
+        &[
+            Percent(READ_LONG, 1.3),
+            Percent(READ_SHORT, 2.0),
+            Percent(READ_MIDDLE, 2.0),
+        ],
     ),
     switch(
         "expert_blocks",
@@ -264,7 +269,11 @@ pub const SWITCHES: &[Switch] = &[
             "experts_beside",
             Prompts,
             Prefill("experts_beside"),
-            &[Percent(READ_LONG, 1.0)],
+            &[
+                Percent(READ_LONG, 1.0),
+                Percent(READ_SHORT, 2.0),
+                Percent(READ_MIDDLE, 2.0),
+            ],
         ),
         &["gdp_beside"],
     ),
@@ -273,7 +282,11 @@ pub const SWITCHES: &[Switch] = &[
             "moe_beside",
             Prompts,
             Prefill("moe_beside"),
-            &[Percent(READ_LONG, 1.0)],
+            &[
+                Percent(READ_LONG, 1.0),
+                Percent(READ_SHORT, 2.0),
+                Percent(READ_MIDDLE, 2.0),
+            ],
         ),
         &["gdp_beside", "experts_beside"],
     ),
@@ -587,6 +600,18 @@ pub struct Reading {
     /// How many write passes had so many rows, and the milliseconds of one on average.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rows: BTreeMap<u64, (u64, f64)>,
+    /// With one user: what all of the writing took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Whole>,
+}
+
+/// Milliseconds of all writing of a reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Whole {
+    /// From the end of each prompt to the end of its answer.
+    pub wall: f64,
+    /// Of it in drafts of the MTP layer.
+    pub drafts: f64,
 }
 
 impl Reading {
@@ -672,6 +697,9 @@ impl Block {
         if measure == WIDE {
             return self.wide();
         }
+        if measure == EVEN {
+            return self.even();
+        }
         let v = |r: &Reading| r.values.get(measure).copied().filter(|v| *v > 0.0);
         Some([
             v(&self.before)?,
@@ -736,7 +764,12 @@ impl Noise {
         // Student's t for one side, by the number of pairs.
         const ONE: [f64; 10] = [6.31, 2.92, 2.35, 2.13, 2.02, 1.94, 1.89, 1.86, 1.83, 1.81];
         const TWO: [f64; 10] = [12.7, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23];
-        let table = if choices > 1 { TWO } else { ONE };
+        const THREE: [f64; 10] = [19.1, 5.34, 3.74, 3.19, 2.91, 2.75, 2.64, 2.57, 2.51, 2.47];
+        let table = match choices {
+            0 | 1 => ONE,
+            2 => TWO,
+            _ => THREE,
+        };
         table[self.pairs.clamp(1, 10) - 1] * self.percent
     }
 }
@@ -812,6 +845,7 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
     let mut by_rows = false;
     for need in s.needs {
         let (Percent(measure, least) | Amount(measure, least)) = *need;
+        let measure = block.at_equal_rows(&[s.name], measure);
         let Some((percent, amount, agree)) = block.gain(measure) else {
             continue;
         };
@@ -882,6 +916,11 @@ pub fn judge_again(
     }
     let means = s.needs.iter().filter_map(|need| {
         let (Percent(measure, least) | Amount(measure, least)) = *need;
+        let even = first.at_equal_rows(&[s.name], measure);
+        let measure = match again.at_equal_rows(&[s.name], measure) == even {
+            true => even,
+            false => measure,
+        };
         let (p, a, _) = first.gain(measure)?;
         let (q, b, _) = again.gain(measure)?;
         let bar = Noise::of(blocks.iter().copied(), measure)?.bar(s.needs.len());
@@ -923,9 +962,13 @@ fn slower(block: &Block, blocks: &[&Block], rounds: bool, uneven: bool) -> Optio
     let (by_rows, lost): (Vec<&String>, Vec<_>) = measures
         .filter(clearly)
         .partition(|m| uneven && by_speed(m));
+    // At equal rows it can be told after all.
+    let even = uneven && !rounds && block.even().is_some();
+    let even_name = EVEN.to_owned();
     match lost.first() {
         Some(m) => Some(Verdict::SlowerElsewhere((*m).clone())),
-        None if by_rows.is_empty() => None,
+        None if even && clearly(&&even_name) => Some(Verdict::SlowerElsewhere(even_name)),
+        None if by_rows.is_empty() || even => None,
         None => Some(Verdict::OtherRows(block.rows_text().unwrap_or_default())),
     }
 }
@@ -948,7 +991,8 @@ pub fn small(
             verdicts.get(s.name),
             Some(Verdict::NotFaster | Verdict::WithinNoise | Verdict::NotAgain(_))
         );
-        let gain = blocks.get(s.name).and_then(|b| b.gain(WRITE));
+        let gain = blocks.get(s.name);
+        let gain = gain.and_then(|b| b.gain(b.at_equal_rows(&[s.name], WRITE)));
         let worse = |(percent, _, agree): (f64, f64, bool)| agree && percent < 0.0;
         s.part == Writing && !s.rounds && undecided && gain.is_some_and(|g| !worse(g))
     };
@@ -1043,7 +1087,15 @@ pub fn judge_together(
     let gains = |m: &&String| clear(block, m).is_some();
     for (name, one) in names.iter().filter_map(|n| alone.get_key_value(*n)) {
         let measures = one.before.values.keys().filter(|m| counts(m));
-        for m in measures.filter(|m| !(uneven && by_speed(m))) {
+        let other = uneven || one.uneven(rows_with(&[name.as_str()]));
+        for m in measures {
+            let mut m = m.as_str();
+            if other && by_speed(m) {
+                m = block.at_equal_rows(names, m);
+                if by_speed(m) || one.even().is_none() {
+                    continue;
+                }
+            }
             let (Some((most, bar)), Some((all, ..))) = (clear(one, m), block.gain(m)) else {
                 continue;
             };
@@ -1057,7 +1109,8 @@ pub fn judge_together(
     }
     let measures = block.before.values.keys().filter(|m| counts(m));
     let faster: Vec<&String> = measures.filter(gains).collect();
-    if faster.iter().any(|m| !(uneven && by_speed(m))) {
+    let even = uneven && clear(block, block.at_equal_rows(names, WRITE)).is_some();
+    if even && block.even().is_some() || faster.iter().any(|m| !(uneven && by_speed(m))) {
         Ok(())
     } else if !faster.is_empty() {
         Err(Verdict::OtherRows(block.rows_text().unwrap_or_default()).text())
@@ -1148,6 +1201,13 @@ pub fn without(names: &[&'static str], goes: &str, users: u32) -> Vec<&'static s
 /// Mean time of the passes of five to eight rows, which go through the same kernels. Every number
 /// of rows weighs the same in all four readings, so more short passes are no gain.
 pub const WIDE: &str = "pass_5_to_8_rows_ms";
+
+/// Mean time of a pass with one user, with its drafts and what lies between two passes, as if all
+/// four readings had had the same passes. Between two runs of the same answer it differed half as
+/// much as the tokens per second.
+pub const EVEN: &str = "pass_at_equal_rows_ms";
+/// Share of its passes that a reading has to have in common with the others for that.
+const COMMON: f64 = 0.75;
 
 /// What a switch does to the number of rows of the passes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1247,6 +1307,46 @@ impl Block {
         })
     }
 
+    /// What to compare for this measure: tokens per second of one user as [`EVEN`], if these
+    /// switches are not there to change the rows and everything for it was counted.
+    fn at_equal_rows<'a>(&self, names: &[&str], measure: &'a str) -> &'a str {
+        let even = measure == WRITE && rows_with(names) == Rows::Same && self.even().is_some();
+        if even { EVEN } else { measure }
+    }
+
+    /// [`EVEN`] of before, after, first and second. A draft step belongs to each row beyond the
+    /// first, so deeper drafts are longer as well; the rest belongs to the pass.
+    fn even(&self) -> Option<[f64; 4]> {
+        let four = [&self.before, &self.after, &self.first, &self.second];
+        let enough = |r: &Reading, n: &u64| r.rows.get(n).is_some_and(|p| p.0 >= ENOUGH);
+        let all = self.before.rows.keys().copied();
+        let common: Vec<u64> = all.filter(|n| four.iter().all(|r| enough(r, n))).collect();
+        let passes = |r: &Reading, n: &u64| r.rows.get(n).map_or(0.0, |p| p.0 as f64);
+        let weight = |n: &u64| four.iter().map(|r| passes(r, n)).sum::<f64>();
+        let weights: f64 = common.iter().map(weight).sum();
+        let mut out = [0.0; 4];
+        for (to, r) in out.iter_mut().zip(four) {
+            let whole = r.whole?;
+            let (mut count, mut own, mut drafted) = (0.0, 0.0, 0.0);
+            for (n, (passes, ms)) in &r.rows {
+                count += *passes as f64;
+                own += *passes as f64 * ms;
+                drafted += *passes as f64 * n.saturating_sub(1) as f64;
+            }
+            if common.iter().map(|n| passes(r, n)).sum::<f64>() < COMMON * count {
+                return None;
+            }
+            let draft = whole.drafts / drafted.max(1.0);
+            let rest = (whole.wall - own - whole.drafts) / count;
+            for n in &common {
+                let (_, ms) = r.rows.get(n)?;
+                *to += weight(n) * (ms + draft * n.saturating_sub(1) as f64 + rest);
+            }
+            *to /= weights;
+        }
+        out.iter().all(|v| *v > 0.0).then_some(out)
+    }
+
     /// [`WIDE`] of before, after, first and second, over the numbers of rows all four have.
     fn wide(&self) -> Option<[f64; 4]> {
         let four = [&self.before, &self.after, &self.first, &self.second];
@@ -1268,8 +1368,8 @@ impl Block {
 
 /// The gains of a block for people: every measure without, with, and the change in percent.
 pub fn table(block: &Block) -> Value {
-    let wide = WIDE.to_owned();
-    let rows = block.before.values.keys().chain([&wide]).filter_map(|m| {
+    let more = [WIDE.to_owned(), EVEN.to_owned()];
+    let rows = block.before.values.keys().chain(&more).filter_map(|m| {
         let [a, b, x, y] = block.four(m)?;
         let (percent, ..) = block.gain(m)?;
         let round = |v: f64, by: f64| (v * by).round() / by;
@@ -1291,6 +1391,7 @@ mod tests {
             values: values.iter().map(|(m, v)| ((*m).into(), *v)).collect(),
             answers: [("a".to_owned(), tokens.to_owned())].into(),
             rows: BTreeMap::new(),
+            whole: None,
         }
     }
     /// Without: 100 and `100 + spread`; with: `v` and `v + spread`.
@@ -1403,6 +1504,124 @@ mod tests {
         let mut r = Reading::default();
         r.put(WRITE, f64::INFINITY);
         assert!(r.values.is_empty());
+    }
+
+    /// The same answer twice, 4.4 percent apart only because the drafts were deeper. Times in
+    /// passes of one row. At equal rows the two are nearly the same.
+    fn seen(deep: bool, faster: f64) -> Reading {
+        type Rows = [(u64, u64, f64); 4];
+        let (rows, draft, rest, speed): (Rows, f64, f64, f64) = match deep {
+            false => (
+                [(1, 2, 1.0), (2, 504, 1.111), (3, 109, 1.26), (4, 14, 1.486)],
+                0.072,
+                0.0062,
+                100.0,
+            ),
+            true => (
+                [
+                    (1, 2, 0.994),
+                    (2, 40, 1.122),
+                    (3, 477, 1.261),
+                    (4, 13, 1.508),
+                ],
+                0.0708,
+                0.0083,
+                104.4,
+            ),
+        };
+        let by = 1.0 - faster / 100.0;
+        let mut r = reading(&[(WRITE, speed / by)], "t");
+        let (mut own, mut drafted, mut passes) = (0.0, 0.0, 0.0);
+        for (n, count, ms) in rows {
+            r.rows.insert(n, (count, ms * by));
+            own += count as f64 * ms * by;
+            drafted += (count * (n - 1)) as f64;
+            passes += count as f64;
+        }
+        let drafts = draft * by * drafted;
+        let wall = own + drafts + rest * by * passes;
+        r.whole = Some(Whole { wall, drafts });
+        r
+    }
+
+    /// A reading with deeper drafts neither hides the gain of a switch nor makes one.
+    #[test]
+    fn other_rows_are_compared_at_equal_ones() {
+        let of = |deep: [bool; 4], gain: f64| {
+            let [a, x, y, b] = deep;
+            let block = Block {
+                before: seen(a, 0.0),
+                first: seen(x, gain),
+                second: seen(y, gain - 0.1),
+                after: seen(b, 0.1),
+                likeness: None,
+                upon: Vec::new(),
+            };
+            let all = [&block; 12];
+            let set = judge_together(&block, &all, &["join"], &BTreeMap::new());
+            (verdict("join", &block), set.is_ok())
+        };
+        for i in 0..16 {
+            let deep = [i & 1 > 0, i & 2 > 0, i & 4 > 0, i & 8 > 0];
+            let (v, set) = of(deep, 5.0);
+            assert!(
+                matches!(v, Verdict::Faster(g) if (3.0..7.0).contains(&g)),
+                "{deep:?} {v:?}"
+            );
+            assert!(set, "{deep:?}");
+            for gain in [0.0, -5.0] {
+                let (v, set) = of(deep, gain);
+                assert!(!matches!(v, Verdict::Faster(_)) && !set, "{deep:?} {v:?}");
+            }
+        }
+        // A switch that is there to change the rows is judged by what a user sees.
+        let b = Block {
+            before: seen(false, 0.0),
+            first: seen(true, 0.0),
+            second: seen(true, 0.0),
+            after: seen(false, 0.0),
+            likeness: None,
+            upon: Vec::new(),
+        };
+        assert_eq!(b.at_equal_rows(&["pass_rule"], WRITE), WRITE);
+        assert_eq!(b.at_equal_rows(&["join"], WRITE), EVEN);
+        assert_eq!(b.at_equal_rows(&["join"], EDIT), EDIT);
+        // Too few passes in common, or nobody counted.
+        let mut few = b.clone();
+        few.first.rows = [(3, (500, 23.0))].into();
+        assert_eq!(few.at_equal_rows(&["join"], WRITE), WRITE);
+        few = b;
+        few.after.whole = None;
+        assert_eq!(few.at_equal_rows(&["join"], WRITE), WRITE);
+    }
+
+    /// Short prompts are enough to win, for the switches that work there; a loss with long ones
+    /// still counts.
+    #[test]
+    fn a_gain_with_short_prompts_only_is_one() {
+        let of = |name: &str, measure: &str, long: f64| {
+            let mut b = block(measure, 95.0, 0.1);
+            let other = block(READ_LONG, long, 0.1);
+            for (r, o) in [
+                (&mut b.before, other.before),
+                (&mut b.first, other.first),
+                (&mut b.second, other.second),
+                (&mut b.after, other.after),
+            ] {
+                r.values.extend(o.values);
+            }
+            verdict(name, &b)
+        };
+        for name in ["moe_beside", "experts_beside", "dense_blocks"] {
+            for measure in [READ_SHORT, READ_MIDDLE] {
+                assert!(
+                    matches!(of(name, measure, 100.0), Verdict::Faster(_)),
+                    "{name}"
+                );
+                let lost = Verdict::SlowerElsewhere(READ_LONG.into());
+                assert_eq!(of(name, measure, 104.0), lost, "{name}");
+            }
+        }
     }
 
     /// Measured again: what is there once more stays, chance does not.

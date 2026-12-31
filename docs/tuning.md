@@ -93,6 +93,8 @@ A switch is only on if all of this holds:
 - Both measurements with it are better than both without.
 - The gain is larger than the spread between equal measurements of the same run explains, and larger than the two
   measurements without it, or the two with it, lie apart. A clock that jumps once in between is no gain.
+- `dense_blocks`, `experts_beside` and `moe_beside` win with short, middle or long prompts, by 2 % with the first two. For
+  three chances the spread counts for more than for one.
 - Nothing else that was measured beside it got slower.
 
 With `--users`, everybody writes English first and then everybody German, and both are measured and shown apart, because
@@ -120,11 +122,15 @@ If the rule does not win alone, a switch that would only make it worth it is not
 
 **Passes with other rows.** The same answer can go through passes of other sizes from one run to the next, and that alone
 changed the speed of one user by up to 4.4 %. `moe tune` writes down how many passes had how many rows. If more than a tenth of them
-differ between two measurements, more tokens per second are no gain: the verdict is `unclear: the passes had other rows`,
-with the shares of all four. `--pass-rule cost` is there to change them and is judged as before, as is what rounds
+differ between two measurements, tokens per second say little. **With one user the time of a pass is compared instead**
+(`pass_at_equal_rows_ms`): the passes of all four measurements are put together, and each is charged for that same mixture
+with its own times, its drafts and what lies between two passes included. Between two runs of the same answer this differed
+half as much as the tokens per second, so it decides for every switch for writing, not only where the rows differ. The gain in
+tokens per second stands beside it. With several users more tokens per second are no gain then: the verdict is
+`unclear: the passes had other rows`, with the shares of all four. `--pass-rule cost` is there to change them and is judged as before, as is what rounds
 differently. `draft_group` may change them, but then alike in both measurements. The time of a pass is always compared at
 equal rows; for five to eight rows with four users it is `pass_5_to_8_rows_ms`, with the same threshold of 1 ms.
-Fewer tokens per second in such passes are no loss either: if something else gained, the verdict is the same `unclear`
+Fewer tokens per second in such passes are no loss either: with several users, if something else gained, the verdict is the same `unclear`
 instead of `faster, but ... got worse`.
 
 **Unclear because of other rows is neither a win nor a loss.** The switch stays off, because nothing shows that it helps, and

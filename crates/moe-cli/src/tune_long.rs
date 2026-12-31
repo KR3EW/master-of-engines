@@ -573,6 +573,7 @@ mod tests {
     fn block(measure: &str, without: f64, with: f64, words: &str) -> Block {
         let reading = |v: f64, w: &str| Reading {
             rows: BTreeMap::new(),
+            whole: None,
             values: [(measure.to_owned(), v)].into(),
             answers: [(format!("{measure}-0"), w.to_owned())].into(),
         };
