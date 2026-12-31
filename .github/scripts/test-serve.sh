@@ -419,7 +419,7 @@ if ! command -v flock >/dev/null; then
 fi
 chmod +x "$W/bin/"*
 export PATH="$W/bin:$PATH"
-gb=976563 # in KB, rounded up
+gb=1048576 # in KB, as moe reads the G behind a number
 kept="$HOME/.local/share/moe-conversations"
 export FREE_KB=$((1000 * gb))
 use 0.3.1

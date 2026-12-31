@@ -258,7 +258,7 @@ if [ "$DISK" = 1 ]; then
   free=""
   line="$(LC_ALL=C df -Pk -- "$at" 2>/dev/null | tail -n 1 || true)"
   if [[ "$line" =~ [[:space:]]([0-9]+)[[:space:]]+[0-9]+%[[:space:]] ]]; then free="${BASH_REMATCH[1]}"; fi
-  gb() { echo $(($1 * 1024 / 1000000000)); }
+  gb() { echo $(($1 / 1048576)); } # as moe reads the G behind a number
   keep=20
   if [ -n "$free" ]; then
     half="$(gb $(((free + used) / 2)))"
