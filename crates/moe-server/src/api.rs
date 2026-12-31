@@ -286,6 +286,39 @@ fn plain_name(name: &str) -> String {
         .collect()
 }
 
+/// Most values in the JSON of a request body. A value of two bytes takes up to some hundred bytes
+/// once it is read, so the size of the body alone does not limit the memory.
+const MAX_VALUES: usize = 1 << 18;
+
+/// Whether `body` has more than [`MAX_VALUES`] values: every one follows a bracket or a comma.
+/// What stands in strings does not count.
+fn has_too_many_values(body: &[u8]) -> bool {
+    if body.len() <= MAX_VALUES {
+        return false;
+    }
+    let (mut values, mut in_string, mut escaped) = (0, false, false);
+    for &byte in body {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b',' | b'[' | b'{' => values += 1,
+                _ => {}
+            }
+        }
+    }
+    values > MAX_VALUES
+}
+
+/// Assistant messages without content that are named one by one; of more only the number is.
+const MAX_NAMED: usize = 8;
+
 /// The fields of a request body, not yet interpreted.
 pub struct RawBody(HashMap<String, Box<RawValue>>);
 
@@ -344,6 +377,14 @@ impl RawBody {
     /// Splits a request body into its top-level fields. `null` fields count
     /// as absent.
     pub fn parse(body: &[u8]) -> Result<Self, ApiError> {
+        if has_too_many_values(body) {
+            return Err(ApiError::new(
+                400,
+                "invalid_request_error",
+                "too_many_values",
+                format!("The request body has more than {MAX_VALUES} JSON values."),
+            ));
+        }
         let mut fields: HashMap<String, Box<RawValue>> =
             serde_json::from_slice(body).map_err(|e| {
                 ApiError::new(
@@ -1067,6 +1108,7 @@ fn parse_messages(
         return Err(ApiError::invalid("messages", "must not be empty"));
     }
     let mut messages = Vec::with_capacity(items.len());
+    let mut left_out = 0;
     for (index, item) in items.iter().enumerate() {
         let at = format!("messages[{index}]");
         let object = item
@@ -1159,9 +1201,12 @@ fn parse_messages(
                 // assistant turn and would refuse the whole conversation, so
                 // the message is left out, and that is reported.
                 if parts.is_empty() && tool_calls.is_empty() {
-                    adjusted.push(format!(
-                        "{at} left out (assistant message without content or tool calls)"
-                    ));
+                    left_out += 1;
+                    if left_out <= MAX_NAMED {
+                        adjusted.push(format!(
+                            "{at} left out (assistant message without content or tool calls)"
+                        ));
+                    }
                     continue;
                 }
                 let prefix = match object.get("prefix") {
@@ -1176,6 +1221,10 @@ fn parse_messages(
             }
         };
         messages.push(message);
+    }
+    if left_out > MAX_NAMED {
+        let more = left_out - MAX_NAMED;
+        adjusted.push(format!("{more} more messages left out for the same reason"));
     }
     Ok(messages)
 }
