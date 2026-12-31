@@ -19,6 +19,7 @@ use serde_json::Value;
 const LIST: &str = include_str!("../src/radeon-8060s.keys");
 const ORIGIN: &str = include_str!("../src/radeon-8060s.origin.json");
 const ACCESS: &str = include_str!("../src/radeon-8060s.access");
+const ROWS: &str = include_str!("../src/radeon-8060s.rows");
 
 /// SHA-256 of the source, and the generator keys.
 type Source = (String, Vec<String>);
@@ -170,6 +171,41 @@ fn every_module_says_what_it_reads_and_writes() {
     );
     let writes = |l: &&str| !l.ends_with(" 0");
     assert!(ACCESS.lines().skip(1).filter(writes).count() > LIST.lines().count() * 9 / 10);
+}
+
+/// Every listed module with matrix instructions says how far apart its rows lie, and every one
+/// whose distances break the rule of Vulkan has a twin that keeps it: the kernel `even_rows`
+/// takes instead. So a new kernel that breaks the rule fails here until it has one.
+#[test]
+fn every_kernel_with_odd_rows_has_an_even_twin() {
+    let rows = moe_vk::cache_list::parse_rows(ROWS).unwrap();
+    let matrix = moe_vk::matrix_rows::CAPABILITY.to_string();
+    let with_matrices: BTreeSet<&str> = ACCESS
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let fields: Vec<&str> = l.split(' ').collect();
+            let has = fields[3].split(',').any(|c| c == matrix);
+            has.then_some(fields[0])
+        })
+        .collect();
+    let said: BTreeSet<&str> = rows.keys().map(String::as_str).collect();
+    assert!(with_matrices.len() > 300);
+    assert_eq!(
+        said, with_matrices,
+        "run `moe kernels --modules DIR` and take its rows.txt"
+    );
+    let origin: Value = serde_json::from_str(ORIGIN).unwrap();
+    let names = |module: &str| keys(&origin["modules"][module]["generator_keys"]);
+    let mut odd = BTreeSet::new();
+    let mut even = BTreeSet::new();
+    for (module, r) in &rows {
+        let into = if r.odd { &mut odd } else { &mut even };
+        into.extend(names(module));
+    }
+    let twin = |key: &String| format!("{key}{}", moe_vk::even_rows::MARK);
+    let alone: Vec<&String> = odd.iter().filter(|k| !even.contains(&twin(k))).collect();
+    assert!(alone.is_empty(), "odd rows and no even twin: {alone:#?}");
 }
 
 /// The check of barriers is worth nothing if it finds nothing: with one barrier less in every

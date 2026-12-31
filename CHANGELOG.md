@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
+  combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
+  kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.
+- `moe tune` checks the matrix instruction with rows a multiple of 16 bytes apart. The old check broke the rule of Vulkan
+  it relies on (VUID 08986), so a correct driver could have failed it.
+- `moe kernels` and the tests refuse a new kernel that breaks this rule and has no twin that keeps it. In 0.3.1, 148 of
+  the 1,671 kernels break it; the built-in profile uses 30 of them to read prompts. Generating text uses none.
+- Use the kernel cache for this build. The list of kernels has changed.
+
 ## 0.3.1
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes

@@ -61,6 +61,7 @@ pub mod kernelgen;
 pub mod kernels;
 pub mod kvstore;
 pub mod mathfn_attn;
+pub mod matrix_rows;
 pub mod model;
 pub mod moe_block;
 pub mod mtp;

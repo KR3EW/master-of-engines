@@ -47,6 +47,9 @@ pub struct KernelSource {
     pub module: String,
     /// The generated GLSL.
     pub glsl: String,
+    /// Push constants that were no multiple of four in some dispatch of the walk, as bits
+    /// ([`crate::kernels::Kernels::recorded`]).
+    pub uneven: u16,
 }
 
 /// What modules read and write, by name ([`crate::cache_list::parse_access`]).
@@ -155,6 +158,7 @@ impl Compiler {
                 list.push(KernelSource {
                     module,
                     glsl: glsl.to_owned(),
+                    uneven: 0,
                 });
                 list.len() - 1
             });

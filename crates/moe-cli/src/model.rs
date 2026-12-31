@@ -265,6 +265,11 @@ pub struct BackendArgs {
         default_value_if("device_profile", clap::builder::ArgPredicate::IsPresent, "device-f16")
     )]
     pub prefill_rounding: String,
+    /// Vulkan backend, without --device-profile: with --prefill-rounding device-f16, rows of the
+    /// matrix operands in workgroup memory a multiple of 16 bytes apart, as Vulkan asks. Same
+    /// bits; its speed is not measured. A profile has `prefill.even_rows` for it.
+    #[arg(long)]
+    pub prefill_even_rows: bool,
     /// Vulkan backend: GDP state kernel of the prefill path: auto (device profile), head,
     /// default, l4-g8-ahead, l4-g16-ahead. Same bits.
     #[arg(long, default_value = "auto")]
@@ -583,6 +588,10 @@ pub fn vulkan_options(args: &BackendArgs, context: u32) -> Result<VkOptions, Str
                 "--prefill-rounding: unknown class {} (exact, device-f16)",
                 args.prefill_rounding
             ))?;
+            p.even_rows = args.prefill_even_rows;
+            if p.even_rows && args.prefill_rounding != "device-f16" {
+                return Err("--prefill-even-rows needs --prefill-rounding device-f16".into());
+            }
             if args.prefill_standard_experts {
                 p.expert_kernels = moe_vk::prefill::run::kern2::ExpertKernels::Standard;
             }

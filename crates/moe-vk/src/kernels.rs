@@ -63,17 +63,23 @@ impl Kernels {
         }
     }
 
-    /// In a walk that writes down sources: every one, with the keys of its pipelines.
+    /// In a walk that writes down sources: every one, with the keys of its pipelines and what
+    /// their dispatches had as push constants.
     pub fn recorded(&self, gpu: &Gpu) -> Vec<(crate::compile::KernelSource, Vec<String>)> {
         let sources = self.compiler.recorded_sources().into_iter();
         let mut out: Vec<_> = sources.map(|s| (s, Vec::new())).collect();
-        for (number, key) in gpu.cache_walk().iter().flat_map(|w| &w.pipelines) {
-            if let Some((_, keys)) = (*number as usize)
+        let Some(walk) = gpu.cache_walk() else {
+            return out;
+        };
+        for (id, (number, key)) in (0..).zip(&walk.pipelines) {
+            if let Some((source, keys)) = (*number as usize)
                 .checked_sub(1)
                 .and_then(|i| out.get_mut(i))
-                && !keys.contains(key)
             {
-                keys.push(key.clone());
+                source.uneven |= walk.uneven.get(&id).copied().unwrap_or(0);
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
             }
         }
         out

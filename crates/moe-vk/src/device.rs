@@ -1001,6 +1001,9 @@ pub struct CacheWalk {
     /// Round of the warm-up, and the rounds each pipeline was used in, as bits.
     pub(crate) round: u8,
     pub(crate) rounds: HashMap<u32, u8>,
+    /// Push constants of each pipeline that were no multiple of four in some dispatch, as bits
+    /// ([`crate::matrix_rows`]).
+    pub(crate) uneven: HashMap<u32, u16>,
 }
 
 /// An empty compute kernel (`void main() {}`, 64 lanes): stands in, during a
@@ -1642,6 +1645,7 @@ impl Gpu {
                         pipelines: Vec::new(),
                         round: 0,
                         rounds: HashMap::new(),
+                        uneven: HashMap::new(),
                     }),
                     cfg,
                     abort_bound,
@@ -2934,6 +2938,15 @@ impl Gpu {
         } else {
             submissions
         };
+        if let Some(walk) = &mut self.cache_walk {
+            for c in submissions.iter().flatten() {
+                if let Cmd::Dispatch { pipeline, pc, .. } = c {
+                    let bits = pc.iter().enumerate().filter(|(_, v)| !v.is_multiple_of(4));
+                    let bits = bits.fold(0, |m, (i, _)| m | 1 << i);
+                    *walk.uneven.entry(pipeline.0).or_default() |= bits;
+                }
+            }
+        }
         let mut rec = Recorded {
             measured_decode: false,
             expected: submissions.iter().map(|_| Default::default()).collect(),

@@ -170,7 +170,7 @@ fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
     if has("small_experts") && has("compact_experts") {
         return Some("small_experts does not go with compact_experts");
     }
-    let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | Write(..)));
+    let kernels = |w: &&str| *w != "even_rows" && matches!(place(w), Some(Prefill(_) | Write(..)));
     if with.contains(&"accuracy=close") && with.iter().any(kernels) {
         return Some("--accuracy close goes with the kernels of the profile");
     }
