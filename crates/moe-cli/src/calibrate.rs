@@ -131,12 +131,31 @@ fn too_large(model: &Path, args: &BackendArgs, wanted: &Wanted, server: bool) ->
 
 /// [`planned`] for a server with this model: what [`choose`] takes once the files are there.
 pub fn planned_for(model: &Path, args: &BackendArgs) -> Result<Option<Packed>, String> {
-    match wanted(args)? {
-        Some(w) if too_large(model, args, &w, true) => {
-            no_room(&w.recipe.name);
-            Ok(None)
-        }
-        _ => planned(args),
+    let Some(mut w) = wanted(args)? else {
+        return Ok(None);
+    };
+    if too_large(model, args, &w, true) {
+        no_room(&w.recipe.name);
+        return Ok(None);
+    }
+    give_way(model, args, &mut w, true);
+    Ok(Some(Packed {
+        recipe: w.recipe,
+        cache: None,
+    }))
+}
+
+/// Takes what may stand in for the weights asked for where only that has room, and says so.
+fn give_way(model: &Path, args: &BackendArgs, wanted: &mut Wanted, server: bool) {
+    let recipe = &wanted.recipe;
+    let small = |_: &mut Recipe| !fits(model, args, recipe, server);
+    if let Some(fast) = wanted.instead.take_if(small) {
+        say(
+            &json!({"event": "accuracy", "state": "skipped", "wanted": wanted.recipe.name,
+            "reason": "its memory plan is above the limit of the profile",
+            "message": "With these users and this context there is no room for the closer weights, so this start goes on as with --accuracy fast."}),
+        );
+        wanted.recipe = fast;
     }
 }
 
@@ -299,7 +318,9 @@ fn open(
         return Ok(None);
     };
     cache.read_and_verify().map_err(|e| e.to_string())?;
-    cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
+    for (file, bytes) in cache.tidy_others(moe_pack::tidy::KEEP_BYTES) {
+        crate::prepare::removed(&file, bytes);
+    }
     Ok(Some(Arc::new(cache)))
 }
 
@@ -371,17 +392,7 @@ pub fn choose(
         });
         return Ok(None);
     }
-    if let Some(fast) = wanted
-        .instead
-        .take_if(|_| !fits(model, args, &wanted.recipe, idle))
-    {
-        say(
-            &json!({"event": "accuracy", "state": "skipped", "wanted": wanted.recipe.name,
-            "reason": "its memory plan is above the limit of the profile",
-            "message": "With these users and this context there is no room for the closer weights, so this start goes on with --accuracy fast."}),
-        );
-        wanted.recipe = fast;
-    }
+    give_way(model, args, &mut wanted, idle);
     let name = wanted.recipe.name.clone();
     let checked = MistralCheckpoint::open(model)
         .map_err(|e| e.to_string())
@@ -414,7 +425,14 @@ pub fn choose(
         Err(e) => e,
     };
     let ready = writable(&checkpoint, &wanted.recipe, &dir);
-    if ready.is_ok() && !idle && wanted.named {
+    let mut failure = None;
+    if ready.is_ok()
+        && !idle
+        && wanted.named
+        && let Err(why) = enough_memory()
+    {
+        failure = Some(why);
+    } else if ready.is_ok() && !idle && wanted.named {
         let clock = Instant::now();
         say(
             &json!({"event": "accuracy", "state": "packing", "weights": name, "reason": why,
@@ -431,8 +449,8 @@ pub fn choose(
                 });
                 return Ok(None);
             }
-            Ok(None) => failed("the file is gone"),
-            Err(e) => failed(&e),
+            Ok(None) => failure = Some("the file is gone".to_owned()),
+            Err(e) => failure = Some(e),
         }
     }
     // The next best weights that are there.
@@ -448,6 +466,14 @@ pub fn choose(
         .packed
         .as_ref()
         .map_or("fast-v0, usual packing", |p| &p.recipe.name);
+    if let Some(why) = failure {
+        say(
+            &json!({"event": "accuracy", "state": "failed", "weights": now, "wanted": name,
+            "reason": why,
+            "message": "This run goes on with other weights than those asked for: the ones named here. The next one tries again."}),
+        );
+        return Ok(None);
+    }
     match ready {
         Err(e) => {
             say(
@@ -470,14 +496,11 @@ pub fn choose(
             })))
         }
         Ok(()) => {
-            // Otherwise the attempt above failed and said so.
-            if !wanted.named {
-                say(
-                    &json!({"event": "accuracy", "state": "skipped", "weights": now, "wanted": name,
-                    "reason": why,
-                    "message": "This run uses the usual packing, so its answers are those of --accuracy plain. `moe prepare` makes the better file, and so does `moe serve` while it is idle."}),
-                );
-            }
+            say(
+                &json!({"event": "accuracy", "state": "skipped", "weights": now, "wanted": name,
+                "reason": why,
+                "message": "This run uses the usual packing, so its answers are those of --accuracy plain. `moe prepare` makes the better file, and so does `moe serve` while it is idle."}),
+            );
             Ok(None)
         }
     }
@@ -498,7 +521,7 @@ pub fn choose_exactly(model: &Path, args: &mut BackendArgs) -> Result<(), String
     let name = wanted.map_or_else(|| "the usual packing".to_owned(), |r| r.name);
     Err(format!(
         "the weights `{name}` are not there and could not be made (see above); nothing is measured \
-         with others. --accuracy plain needs no file"
+         with others. `moe prepare` makes them beforehand"
     ))
 }
 
@@ -609,6 +632,12 @@ impl Calibration {
         }
         Ok(())
     }
+}
+
+/// [`room`] for a command that makes the file first. The small model of the unit tests needs next
+/// to nothing, and their machine may have little.
+fn enough_memory() -> Result<(), String> {
+    if cfg!(test) { Ok(()) } else { room() }
 }
 
 fn room() -> Result<(), String> {
@@ -958,6 +987,73 @@ mod tests {
             assert_eq!(choose(&model, &mut a, idle).unwrap().is_some(), idle);
             assert!(a.packed.is_none());
             assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// Going from one accuracy to the next and back packs nothing anew: the files of all of them
+    /// stay, and those of `--head-screen` beside them.
+    #[test]
+    fn the_files_of_every_accuracy_have_room_together() {
+        let base = moe_format::testing::TempDir::new("moe-all-files").unwrap();
+        let model = base.path().join("model");
+        crate::kernels::write_headers(&model).unwrap();
+        let checkpoint = MistralCheckpoint::open(&model).unwrap();
+        let all: u64 = ["fast-v1", "near-v0", "close-v0"]
+            .iter()
+            .map(|name| for_inputs(Recipe::builtin(name).unwrap()))
+            .map(|recipe| file_bytes(&checkpoint, &recipe).unwrap())
+            .sum();
+        assert!(all > 9_000_000_000, "{all}");
+        assert!(all <= moe_pack::tidy::KEEP_BYTES, "{all}");
+        // That of this version and of the one before.
+        let screens = 2 * crate::prepare::FILE_BYTES;
+        assert!(all + screens <= crate::prepare::KEEP_BYTES, "{all}");
+    }
+
+    /// The plan is for the weights a start takes: `near` and `close` give way to `fast` where only
+    /// that has room.
+    #[test]
+    fn a_plan_gives_way_as_a_start_does() {
+        let Some(tiny) = tiny() else { return };
+        let base = moe_format::testing::TempDir::new("moe-plan-room").unwrap();
+        let model = base.path().join("model");
+        crate::kernels::write_headers(&model).unwrap();
+        std::fs::copy(tiny.join("tekken.json"), model.join("tekken.json")).unwrap();
+        let needed = |name: &str| {
+            let a = BackendArgs {
+                packed: Some(Packed {
+                    recipe: for_inputs(Recipe::builtin(name).unwrap()),
+                    cache: None,
+                }),
+                hold: Some(1),
+                ..args(base.path(), &["--max-context", "8192"])
+            };
+            let plan = crate::model::plan_only(&model, &a).unwrap();
+            plan["device_bytes_needed"].as_u64().unwrap()
+        };
+        let fast = needed("fast-v1");
+        for (option, name) in [("near", "near-v0"), ("close", "close-v0")] {
+            let more = needed(name);
+            assert!(more > fast);
+            for (limit, want) in [(more, name), (more - 1, "fast-v1"), (fast - 1, "fast-v1")] {
+                let limit = limit.to_string();
+                let line = ["--accuracy", option, "--max-context", "8192"];
+                let mut a = args(
+                    base.path(),
+                    &[&line[..], &["--max-gpu-bytes", &limit]].concat(),
+                );
+                let plan = planned_for(&model, &a).unwrap().unwrap();
+                assert_eq!(plan.recipe.name, want, "{option}, {limit}");
+                // And says which.
+                let named = BackendArgs {
+                    packed: Some(plan),
+                    ..a.clone()
+                };
+                let said = crate::model::plan_only(&model, &named).unwrap();
+                assert_eq!(said["weights"], format!("{want} feedback-2"));
+                let start = choose(&model, &mut a, true).unwrap().unwrap();
+                assert_eq!(start.recipe.name, want, "{option}, {limit}");
+            }
         }
     }
 

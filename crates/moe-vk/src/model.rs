@@ -837,6 +837,11 @@ pub fn open_pack_cache(
     write: bool,
 ) -> Result<Option<(moe_pack::PackCache, bool)>> {
     use moe_pack::{CacheError, Error as PackError, PackCache};
+    let tidy = |cache: &PackCache| {
+        for (file, _) in cache.tidy_others(moe_pack::tidy::KEEP_BYTES) {
+            eprintln!("pack cache {}: removed, unused for longest", file.display());
+        }
+    };
     let foreign = |e: &PackError| {
         let PackError::Cache { kind, .. } = e else {
             return false;
@@ -854,7 +859,7 @@ pub fn open_pack_cache(
     match found {
         Ok(Some(cache)) => {
             if write {
-                cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
+                tidy(&cache);
             }
             return Ok(Some((cache, false)));
         }
@@ -889,7 +894,7 @@ pub fn open_pack_cache(
         Err(e) => return Err(err(e)),
     }
     let cache = PackCache::open(dir, recipe, &key).map_err(err)?;
-    cache.tidy_others(moe_pack::tidy::KEEP_BYTES);
+    tidy(&cache);
     Ok(Some((cache, true)))
 }
 

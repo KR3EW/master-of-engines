@@ -19,9 +19,14 @@ fn model_dir() -> Option<PathBuf> {
     dir
 }
 
-/// `moe generate` behind `before`, a piece of shell.
+/// `moe generate` behind `before`, a piece of shell, on a machine with enough memory.
 fn moe(before: &str, model: &Path, dir: &Path) -> Command {
+    let memory = dir.with_file_name("enough");
+    let kb = 100_000_000;
+    let text = format!("MemTotal: {kb} kB\nMemAvailable: {kb} kB\n");
+    std::fs::write(&memory, text).unwrap();
     let mut c = Command::new("sh");
+    c.env("MOE_TEST_MEMINFO", memory);
     c.arg("-c")
         .arg(format!("{before} exec \"$0\" \"$@\""))
         .arg(env!("CARGO_BIN_EXE_moe"))
@@ -119,4 +124,28 @@ fn a_full_disk_and_a_killed_run_leave_nothing_behind() {
     assert_eq!(states.last().unwrap(), "done", "{states:?}");
     assert_eq!(again["tokens"], made["tokens"]);
     assert!(std::fs::read(&cache).unwrap() == whole);
+}
+
+/// The work needs 8 GB. With less the system may end the run in the middle of it, so it is not
+/// begun, and the log names the weights that are used instead.
+#[test]
+fn too_little_memory_is_known_before_the_work() {
+    let Some(model) = model_dir() else { return };
+    let base = TempDir::new("moe-accuracy-memory").unwrap();
+    let dir = base.path().join("cache");
+    let memory = base.path().join("meminfo");
+    std::fs::write(&memory, "MemTotal: 16000000 kB\nMemAvailable: 4000000 kB\n").unwrap();
+    let out = moe("", &model, &dir)
+        .env("MOE_TEST_MEMINFO", &memory)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(!log.contains("\"state\":\"packing\""), "{log}");
+    assert!(log.contains("8000 MB are needed"), "{log}");
+    assert!(
+        log.contains("\"weights\":\"fast-v0, usual packing\""),
+        "{log}"
+    );
+    assert!(files(&dir).is_empty());
 }

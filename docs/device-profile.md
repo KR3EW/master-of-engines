@@ -488,7 +488,7 @@ first start, which takes as long as any start without the file; later starts rea
 The routed experts are not in it. The file belongs to one checkpoint, one recipe and one version of
 the codec, and its checksums are compared at every start: a damaged file is made anew, and where
 none can be written the model loads as without the option. Files of other checkpoints or versions
-are removed, the one used longest ago first, while all together take more than 8 GB. Nothing else
+are removed, the one used longest ago first, while all together take more than 11 GB, and the log names each. That is room for `fast`, `near` and `close` together. Nothing else
 in the directory is touched. In `startup`, `pack_s` is the time for this file, and `expert_wait_s`
 the time the upload waited for the next experts.
 
@@ -602,7 +602,7 @@ without it. Rows whose list becomes too long use the full matrix.
   matrix on the device. A damaged file is made again in the same way.
 - **If it cannot be made,** because the directory cannot be written or the disk is full, the log
   says so and the server goes on without it.
-- **Space.** What `moe` keeps in the directory takes at most 9 GB together with the cache of packed
+- **Space.** What `moe` keeps in the directory takes at most 12.5 GB together with the cache of packed
   weights there; the files used longest ago go first, none that was used within a day.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
 - **Not used** when a row needs every logit, for example for `logprobs` or `logit_bias`.
@@ -672,7 +672,7 @@ What they give, against our exact mode and against the published weights, is in 
   then the weights. So whoever restarts in between has the first already. `moe prepare` needs one pass over the texts
   for both. The file of `--head-screen` serves every choice here.
 - **Other commands** (`moe generate`, `moe batch`) make a missing file first if `--accuracy` is named. Without it they use
-  the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later.
+  the file if it is there, else `plain`, and say so. `moe tune` makes it first, so that it measures what a server has later, and ends with the reason if it cannot.
 - **`near` goes with every switch of the profile,** also with all of `scripts/radeon-8060s-all-0.3.1.json`, and with
   `--prompt-weights original`.
 - **`close` goes with the kernels of the preset.** With a profile file that changes `prefill` or

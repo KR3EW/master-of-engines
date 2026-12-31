@@ -410,7 +410,12 @@ fn contexts_that_fit(serve: crate::serve::Args) -> Result<Vec<u32>, String> {
         b.max_context = context;
         b.hold = Some(1);
         b.resolve_profile()?;
-        b.packed = crate::calibrate::planned_for(serve.model(), &b)?;
+        // Those asked for by name, not what a start takes where they have no room.
+        b.packed = if b.accuracy.is_some() {
+            crate::calibrate::planned(&b)?
+        } else {
+            crate::calibrate::planned_for(serve.model(), &b)?
+        };
         let plan = crate::model::plan_with(serve.model(), &checkpoint, &b)?;
         if plan["fits_max_device_bytes"] == true {
             fit.push(context);

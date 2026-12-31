@@ -804,7 +804,9 @@ pub fn plan_with(
 ) -> Result<serde_json::Value, String> {
     let context = context_length(dir).min(args.max_context);
     let mut opts = vulkan_options(&planned(dir, args)?, context)?;
-    vulkan_plan(checkpoint, &mut opts, args.hold)
+    let mut plan = vulkan_plan(checkpoint, &mut opts, args.hold)?;
+    plan["weights"] = args.weights().into();
+    Ok(plan)
 }
 
 /// What tells the weights in `dir` from others with the same names and sizes: a fingerprint of the
@@ -938,6 +940,7 @@ pub fn load_vulkan(
     let mut opts = vulkan_options(args, context)?;
     opts.device.half_buffers |= args.half_buffers;
     let mut plan = vulkan_plan(&open_headers(dir)?, &mut opts, args.hold)?;
+    plan["weights"] = args.weights().into();
     let first_use = first_use_limit(args.abort_after, args.first_use_abort_after)?;
     if args.profile.is_some() && plan["fits_max_device_bytes"] != true {
         return Err("device profile exceeds the memory limit".into());
