@@ -128,7 +128,7 @@ fn nobody_passes_the_proof() {
 /// to a disk that hangs: that is given up in time, for somebody looks at it.
 #[test]
 fn the_proof_does_not_wait_for_a_disk_nobody_looks_at() {
-    // Only the one that lies idle is long enough to be written, and nobody asks for the others.
+    // Only the one that lies idle is long enough to be written, and nobody asks for another one.
     let (_dir, disk) = on_disk("proof", NEVER, 1300);
     let with_disk = EngineConfig {
         disk: Some(disk),
@@ -147,7 +147,10 @@ fn the_proof_does_not_wait_for_a_disk_nobody_looks_at() {
     t.until("it is read", |t| t.did().contains(&Did::Read(11, false)));
     // Until everybody but the last one has what is needed.
     *t.squeeze.lock().unwrap() = Some((Did::Proof, 0));
-    t.ask(ask(12, 1700, 5));
+    // Longer than what is proven. It goes on from the idle one, so it does not ask the disk.
+    let mut longer = next_turn(&t, 1, 5);
+    longer.prompt.extend(text(78, 200));
+    t.ask(longer);
     t.until("it is proven", |t| t.did().contains(&Did::Proof));
     t.stage.let_disk(u64::MAX);
     t.play();
@@ -378,6 +381,7 @@ fn nobody_goes_on_from_an_unknown_state() {
 fn a_machine_without_memory_is_no_fault() {
     const OWN: &str = "MOE_CROWD_AUDITED";
     if std::env::var_os(OWN).is_none() {
+        let mut ended = Vec::new();
         for case in 0..6 {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "crowd::a_machine_without_memory_is_no_fault"])
@@ -385,9 +389,12 @@ fn a_machine_without_memory_is_no_fault() {
                 .env(OWN, case.to_string())
                 .output()
                 .unwrap();
-            let said = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "case {case}: {}\n{said}", out.status);
+            if !out.status.success() {
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                ended.push(format!("case {case}, {}: {said}", out.status));
+            }
         }
+        assert!(ended.is_empty(), "{}", ended.join("\n"));
         return;
     }
     moe_engine::enable_audit();
