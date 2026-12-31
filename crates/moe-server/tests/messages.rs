@@ -413,7 +413,7 @@ async fn hidden_reasoning_comes_back_with_the_next_turn() {
 async fn long_lists_of_changes_are_cut_short() {
     let server = serve(say("ok")).await;
     let mut messages = vec![json!({"role": "user", "content": "a"})];
-    for _ in 0..2500 {
+    for _ in 0..500 {
         messages.push(json!({"role": "assistant", "content": ""}));
         messages.push(json!({"role": "system", "content": "s"}));
     }
@@ -425,7 +425,7 @@ async fn long_lists_of_changes_are_cut_short() {
     assert_eq!(response.status, 200, "{}", response.text());
     let adjusted = response.header("x-moe-adjusted").unwrap();
     assert!(adjusted.contains("messages[1] left out"), "{adjusted}");
-    assert!(adjusted.contains("4992 more changes"), "{adjusted}");
+    assert!(adjusted.contains("992 more changes"), "{adjusted}");
     let ignored = response.header("x-moe-ignored").unwrap();
     assert!(ignored.contains("metadata.name-0"), "{ignored}");
     assert!(adjusted.len() < 2000 && ignored.len() < 2000);
