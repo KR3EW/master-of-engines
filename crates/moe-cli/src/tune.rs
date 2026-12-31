@@ -1749,9 +1749,9 @@ fn load(args: &Args, line: &BackendArgs) -> Result<Option<(Machine, Prompts)>, S
     backend.copy_blocks = args.allow_rounding && args.users == 1 && !args.long;
     backend.half_buffers = true;
     backend.resolve_profile()?;
-    // What is measured is what a server has later, so the weights are made first if they are missing.
-    backend.accuracy = crate::calibrate::effective(&backend);
-    crate::calibrate::choose(&args.model, &mut backend, false)?;
+    // What is measured is what a server has later, so the weights are made first if they are missing,
+    // and nothing is measured without them.
+    crate::calibrate::choose_exactly(&args.model, &mut backend)?;
     let users = args.users;
     let screen = match backend.head_screen {
         None => None,
@@ -2370,6 +2370,38 @@ mod tests {
         assert!(d.max_abort_s.is_some_and(|s| s <= 0.3) && d.budget_s <= 0.1);
         let args = backend_args(1, None).unwrap();
         assert!(args.abort_after <= 0.3 && args.fence_timeout <= 0.3);
+    }
+
+    /// A server has the weights of its accuracy once their file is there. Where it cannot be made,
+    /// nothing is measured with others.
+    #[test]
+    fn no_other_weights_are_measured() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: Args,
+        }
+        let Some(tiny) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
+            eprintln!("skipped: MOE_TINY_MODEL_DIR is not set");
+            return;
+        };
+        let base = moe_format::testing::TempDir::new("moe-tune-weights").unwrap();
+        let model = base.path().join("model");
+        crate::kernels::write_headers(&model).unwrap();
+        let tekken = Path::new(&tiny).join("tekken.json");
+        std::fs::copy(tekken, model.join("tekken.json")).unwrap();
+        let blocked = base.path().join("file");
+        std::fs::write(&blocked, b"no directory").unwrap();
+        let mut line = backend_args(1, None).unwrap();
+        line.pack_cache = Some(blocked);
+        line.head_screen = Some("off".into());
+        let args = Line::try_parse_from(["tune", "--model", model.to_str().unwrap()]);
+        let said = load(&args.unwrap().args, &line).err().unwrap();
+        assert!(
+            said.contains("fast-v1") && said.contains("moe prepare"),
+            "{said}"
+        );
     }
 
     #[test]

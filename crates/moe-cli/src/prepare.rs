@@ -149,7 +149,10 @@ pub(crate) fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let mut name = file.as_os_str().to_owned();
-    name.push(format!(".tmp{}", std::process::id()));
+    // The time as well: in containers every program has the same process number.
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let nanos = since.unwrap_or_default().as_nanos();
+    name.push(format!(".tmp{}{nanos}", std::process::id()));
     let part = PathBuf::from(name);
     let written = std::fs::File::create_new(&part)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
@@ -408,10 +411,11 @@ impl Screen {
     }
 }
 
-/// Bytes everything the server keeps in the directory may take together.
-const KEEP_BYTES: u64 = 9_000_000_000;
+/// Bytes everything the server keeps in the directory may take together: the packed weights of
+/// [`moe_pack::tidy::KEEP_BYTES`], this file and that of an earlier version.
+pub(crate) const KEEP_BYTES: u64 = 12_500_000_000;
 /// Bytes of the file, to know in time whether there is room.
-const FILE_BYTES: u64 = 540_000_000;
+pub(crate) const FILE_BYTES: u64 = 540_000_000;
 /// Bytes left free on the disk.
 pub(crate) const SPARE_BYTES: u64 = 1_000_000_000;
 /// Files used within this time belong to a server that may still run.
@@ -526,9 +530,14 @@ fn tidy(own: &Path, keep: u64) {
         }
         if std::fs::remove_file(&path).is_ok() {
             total -= bytes;
-            log(&json!({"event": "cache_removed", "file": path, "bytes": bytes}));
+            removed(&path, bytes);
         }
     }
+}
+
+/// Says that a file had to go: what needs it later has to make it again.
+pub(crate) fn removed(file: &Path, bytes: u64) {
+    log(&json!({"event": "cache_removed", "file": file, "bytes": bytes}));
 }
 
 /// Reads the texts, one pass per step, then hands the states to a thread that makes the file.
@@ -644,6 +653,20 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(dir.join("new")).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a container every program has the same process number.
+    #[test]
+    fn the_part_of_another_writer_is_left_alone() {
+        let dir = moe_format::testing::TempDir::new("moe-store").unwrap();
+        let file = dir.path().join("screen.bin");
+        let theirs = dir
+            .path()
+            .join(format!("screen.bin.tmp{}", std::process::id()));
+        std::fs::write(&theirs, b"theirs").unwrap();
+        store(&file, b"ours").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use moe_format::mistral::{Group, TensorKind, classify};
 use moe_format::numeric::fp8;
@@ -915,10 +915,13 @@ pub fn pack_checkpoint_with(
     let plan = PackPlan::new(checkpoint, recipe, key, options.max_part_bytes)?;
     fs::create_dir_all(out_dir).map_err(|e| Error::io(out_dir, e))?;
 
+    // The time as well: in containers every program has the same process number.
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let nonce = format!(
-        "{}-{}",
+        "{}-{}-{}",
         std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        since.unwrap_or_default().as_nanos()
     );
     let names = plan.file_names();
     let finals: Vec<PathBuf> = names.iter().map(|name| out_dir.join(name)).collect();

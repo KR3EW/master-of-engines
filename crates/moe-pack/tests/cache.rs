@@ -726,3 +726,56 @@ fn bad_sources_and_recipes_fail_cleanly() {
     assert_eq!(file_names(poisoned.path()).len(), 2);
     assert!(Path::new(&poisoned.join("params.json")).exists());
 }
+
+/// In a container every program has the same process number, and one that was killed leaves its
+/// parts: their names must neither stop another writer nor be taken for its own.
+#[test]
+fn parts_of_another_writer_are_left_alone() {
+    let (dir, checkpoint) = checkpoint(7);
+    let recipe = Recipe::fast_v0();
+    let key = CacheKey::for_checkpoint(&checkpoint, &recipe, FingerprintMode::Quick).unwrap();
+    let name = cache_file_name(&recipe.name, &key.id(), 0);
+    let out = TempDir::new("moe-pack-others").unwrap();
+    let pid = std::process::id();
+    let theirs: Vec<_> = (0..200)
+        .map(|n| out.join(&format!(".{name}.tmp-{pid}-{n}")))
+        .collect();
+    for file in &theirs {
+        std::fs::write(file, b"theirs").unwrap();
+    }
+    pack_checkpoint(&checkpoint, &recipe, out.path(), &options()).unwrap();
+    PackCache::open(out.path(), &recipe, &key)
+        .unwrap()
+        .verify()
+        .unwrap();
+    for file in &theirs {
+        assert_eq!(std::fs::read(file).unwrap(), b"theirs");
+    }
+    drop(dir);
+}
+
+/// The time of a file says when it was used last, and whoever clears up looks at every file by
+/// itself: a part with an old time would go from a cache that is in use.
+#[test]
+fn every_part_is_marked_as_used() {
+    let (dir, checkpoint) = checkpoint(8);
+    let recipe = Recipe::fast_v0();
+    let small = PackOptions {
+        max_part_bytes: 96 * 1024,
+        ..options()
+    };
+    let made = pack_checkpoint(&checkpoint, &recipe, dir.path(), &small).unwrap();
+    assert!(made.files.len() >= 3);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90 * 24 * 3600);
+    for file in &made.files {
+        let file = std::fs::File::options().append(true).open(file).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let cache = PackCache::open(dir.path(), &recipe, &made.key).unwrap();
+    cache.tidy_others(u64::MAX);
+    for file in &made.files {
+        let used = std::fs::metadata(file).unwrap().modified().unwrap();
+        let age = used.elapsed().unwrap_or_default();
+        assert!(age.as_secs() < 3600, "{}: {age:?}", file.display());
+    }
+}
