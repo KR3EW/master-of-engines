@@ -470,11 +470,13 @@ mod tests {
         }
 
         fn start(direct: bool, compact: bool, more: &[&str], open_at: Option<u32>) -> Traced {
-            let mut text = profile::preset().unwrap();
-            text["prefill"]["direct_kv"] = direct.into();
-            text["prefill"]["compact_experts"] = compact.into();
-            text["prefill"]["expert_space"] = compact.into();
-            Self::with_profile(&text, more, open_at)
+            let keys = [
+                ("direct_kv", direct),
+                ("compact_experts", compact),
+                ("expert_space", compact),
+            ];
+            let text = Self::preset_with(&keys.map(|(k, on)| (k, on.into())));
+            Self::with_text(&text, more, |args| args.open_at = open_at)
         }
 
         /// Every switch of the prompt path that goes with the others.
@@ -483,18 +485,37 @@ mod tests {
             let mut text: Value = serde_json::from_str(all).unwrap();
             text["prefill"]["direct_kv"] = true.into();
             text["prefill"]["compact_experts"] = true.into();
-            Self::with_profile(&text, more, None)
+            Self::with_text(&text, more, |_| {})
         }
 
-        fn with_profile(text: &Value, more: &[&str], open_at: Option<u32>) -> Traced {
+        /// The preset with these keys of `prefill`, with halves in the buffers.
+        fn with_profile(keys: &[(&str, Value)], more: &[&str]) -> Traced {
+            Self::with_text(&Self::preset_with(keys), more, |a| a.half_buffers = true)
+        }
+
+        /// The settings of [`Traced::with_profile`]; its files go to `root`.
+        fn settings(
+            root: &Path,
+            keys: &[(&str, Value)],
+            more: &[&str],
+        ) -> crate::model::BackendArgs {
+            let mut args = Self::settings_of(root, &Self::preset_with(keys), more);
+            args.half_buffers = true;
+            args
+        }
+
+        fn preset_with(keys: &[(&str, Value)]) -> Value {
+            let mut text = profile::preset().unwrap();
+            for (key, value) in keys {
+                text["prefill"][*key] = value.clone();
+            }
+            text
+        }
+
+        fn settings_of(root: &Path, text: &Value, more: &[&str]) -> crate::model::BackendArgs {
             use clap::Parser as _;
-            moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
-            let root = moe_format::testing::TempDir::new("direct-kv").unwrap();
-            let dir = root.path().join("headers");
-            write_headers(&dir).unwrap();
-            let file = root.path().join("profile.json");
+            let file = root.join("profile.json");
             std::fs::write(&file, text.to_string()).unwrap();
-            let trace = root.path().join("trace.jsonl");
             let line = ["x".as_ref(), "--device-profile".as_ref(), file.as_os_str()];
             let line = line.into_iter().chain(more.iter().map(AsRef::as_ref));
             let mut args = Options::try_parse_from(line).unwrap().backend;
@@ -502,13 +523,27 @@ mod tests {
             args.resolve_profile().unwrap();
             args.kernel_cache = None;
             args.head_screen = None;
-            args.open_at = open_at;
-            crate::model::check_open_at(&args).unwrap();
-            args.prefill_trace = Some(trace.clone());
+            args.prefill_trace = Some(root.join("trace.jsonl"));
             args.kernel_access =
                 std::sync::Arc::new(moe_vk::cache_list::parse_access(profile::ACCESS).unwrap());
             let device = moe_vk::device::WALK_DEVICES[0].name.to_owned();
             args.cache_walk = Some(moe_vk::device::WalkDevice::Named(device));
+            args
+        }
+
+        fn with_text(
+            text: &Value,
+            more: &[&str],
+            change: impl FnOnce(&mut crate::model::BackendArgs),
+        ) -> Traced {
+            moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+            let root = moe_format::testing::TempDir::new("direct-kv").unwrap();
+            let dir = root.path().join("headers");
+            write_headers(&dir).unwrap();
+            let mut args = Self::settings_of(root.path(), text, more);
+            change(&mut args);
+            crate::model::check_open_at(&args).unwrap();
+            let trace = root.path().join("trace.jsonl");
             let (vk, _) = crate::model::load_vulkan(&dir, &args, args.max_context).unwrap();
             let mut out = Traced {
                 vk,
@@ -635,6 +670,140 @@ mod tests {
         t.vk.open(1).unwrap();
         assert_eq!(t.read(1, 5000)[1], json!([4096, 904, direct(1, 4096, 904)]));
         assert_eq!(t.read(1, 77), [json!([5000, 77, direct(1, 5000, 77)])]);
+    }
+
+    /// Whether two commands are the same but for the places of whole states in their pool, which
+    /// are handed out in no fixed order. `slots`: which place stands for which, one to one.
+    fn alike(a: &str, b: &str, state: u32, slots: &mut Vec<(u64, u64)>) -> bool {
+        let digit = |c: char| c.is_ascii_digit();
+        let texts = a.split(digit).filter(|t| !t.is_empty());
+        if !texts.eq(b.split(digit).filter(|t| !t.is_empty())) {
+            return false;
+        }
+        let numbers = |s: &str| -> Vec<u64> {
+            let list = s.split(|c| !digit(c)).filter(|n| !n.is_empty());
+            list.map(|n| n.parse().unwrap()).collect()
+        };
+        let (a, b, state) = (numbers(a), numbers(b), u64::from(state));
+        a.len() == b.len()
+            && a.into_iter().zip(b).filter(|(a, b)| a != b).all(|(a, b)| {
+                let pair = (a / state, b / state);
+                if !slots.contains(&pair) {
+                    if slots.iter().any(|s| s.0 == pair.0 || s.1 == pair.1) {
+                        return false;
+                    }
+                    slots.push(pair);
+                }
+                a % state == b % state
+            })
+    }
+
+    /// `prefill.small_experts_rows` at the real shape: a chunk up to the limit has the commands it
+    /// has with small tiles everywhere, a longer one those it has without any, down to the last
+    /// constant, buffer and barrier. Also a short rest behind a long chunk, a few rows behind a
+    /// long conversation, and two prompts in a chunk, which count together. The buffers have the
+    /// same sizes.
+    #[test]
+    fn a_chunk_has_small_expert_tiles_by_its_length() {
+        use moe_core::Backend as _;
+        if !alone("a_chunk_has_small_expert_tiles_by_its_length") {
+            return;
+        }
+        const LIMIT: usize = 768;
+        // Rows of the chunk that decide, and its commands.
+        type Chunks = Vec<(usize, Vec<String>)>;
+        let limit = || ("small_experts_rows", Value::from(LIMIT));
+        let read = |keys: &[(&str, Value)]| -> ((u64, u32), Chunks) {
+            let line = ["--max-context", "24576", "--users", "2"];
+            // All begin with the same warm-up, so that states and pages are handed out alike.
+            let mut t = Traced::with_profile(&[limit()], &line);
+            let args = Traced::settings(t._dir.path(), keys, &line);
+            let to = crate::model::vulkan_options(&args, args.max_context).unwrap();
+            t.vk.switch_to(&to).unwrap();
+            t.vk.chunk_commands();
+            let mut out = Vec::new();
+            for c in 1..=3 {
+                t.vk.open(c).unwrap();
+            }
+            for (c, n) in [
+                (1, 40),
+                (2, LIMIT),
+                (3, LIMIT + 1),
+                (1, 4095),
+                (1, 40),
+                (3, 5000),
+            ] {
+                let got = t.read(c, n);
+                let rows = got.iter().map(|c| c[1].as_u64().unwrap() as usize);
+                let rows: Vec<usize> = rows.collect();
+                let commands = t.vk.chunk_commands();
+                // One text for all chunks of a prompt: cut where the tokens are taken in.
+                let starts = commands.iter().enumerate();
+                let starts = starts.filter(|(_, c)| c.contains("label: \"embedding\""));
+                let mut starts: Vec<usize> = starts.map(|(i, _)| i).collect();
+                assert_eq!(starts.len(), rows.len(), "{n}");
+                starts.push(commands.len());
+                let parts = starts.windows(2).map(|w| commands[w[0]..w[1]].to_vec());
+                out.extend(rows.into_iter().zip(parts));
+            }
+            for (a, b) in [(300, 400), (400, 400)] {
+                for c in [2, 3] {
+                    t.vk.close(c).unwrap();
+                    t.vk.open(c).unwrap();
+                }
+                let both = [t.request(2, a), t.request(3, b)];
+                let mut tasks = t.vk.prefill_begin_joint(&both).unwrap().expect("one chunk");
+                while !t.vk.prefill_step_joint(&mut tasks).unwrap()[0].done {}
+                out.push((a + b, t.vk.chunk_commands()));
+            }
+            ((t.vk.gpu().allocated_bytes(), t.vk.state_words()), out)
+        };
+        let on = || Value::from(true);
+        let small = read(&[("small_experts", on())]);
+        // The last as `scripts/serve.sh` has them.
+        let all = [
+            "expert_space",
+            "expert_lean",
+            "expert_blocks",
+            "even_rows",
+            "dense_blocks",
+            "pdense_live",
+            "gdp_beside",
+            "moe_beside",
+            "half_gdp",
+            "half_streams",
+            "half_experts",
+        ];
+        for more in [&[][..], &["expert_space"], &all] {
+            let more: Vec<(&str, Value)> = more.iter().map(|k| (*k, on())).collect();
+            let long = read(&more);
+            let short = if more.len() > 1 {
+                read(&[&more[1..], &[("small_experts", on())]].concat())
+            } else {
+                small.clone()
+            };
+            let both = read(&[&more[..], &[limit()]].concat());
+            assert_eq!((both.0, both.0), (short.0, long.0));
+            let sizes: Vec<usize> = both.1.iter().map(|c| c.0).collect();
+            assert_eq!(sizes, [40, 768, 769, 4095, 40, 4096, 904, 700, 800]);
+            for (i, (rows, commands)) in both.1.iter().enumerate() {
+                let (want, other) = if *rows <= LIMIT {
+                    (&short, &long)
+                } else {
+                    (&long, &short)
+                };
+                let what = format!("{more:?}, chunk {i} of {rows} rows");
+                assert_eq!(commands.len(), want.1[i].1.len(), "{what}");
+                let mut slots = Vec::new();
+                for (got, want) in commands.iter().zip(&want.1[i].1) {
+                    assert!(
+                        alike(got, want, both.0.1, &mut slots),
+                        "{what}: {got}\n{want}"
+                    );
+                }
+                assert!(commands.len() > 100 && *commands != other.1[i].1, "{what}");
+            }
+        }
     }
 
     /// Off, nothing is said of it; and pages of another format take the copies.

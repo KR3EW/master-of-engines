@@ -1254,6 +1254,12 @@ impl VkBackend {
         self.opts.prefill_threshold
     }
 
+    /// Rows up to which a chunk has expert kernels of its own
+    /// ([`crate::prefill::run::PrefillOptions::small_experts_rows`]); 0: every chunk has the same.
+    pub fn small_experts_rows(&self) -> u32 {
+        self.opts.prefill.small_experts_rows
+    }
+
     /// The largest context of a conversation.
     pub fn max_context(&self) -> u32 {
         self.opts.max_context

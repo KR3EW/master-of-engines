@@ -295,7 +295,9 @@ pub fn settings(names: &[&str]) -> BTreeMap<String, Value> {
     let fast = |k: &str| (format!("write.fast.{k}"), plain["write"]["fast"][k].clone());
     let place = |n: &&str| match rules::find(n).map(|s| s.set) {
         None => Vec::new(),
-        Some(Set::Prefill(k)) => vec![(format!("prefill.{k}"), plain["prefill"][k].clone())],
+        Some(Set::Prefill(k) | Set::PrefillRows(k, _)) => {
+            vec![(format!("prefill.{k}"), plain["prefill"][k].clone())]
+        }
         Some(Set::Write(k, _)) => vec![fast(k)],
         Some(Set::Writes(list)) => list.iter().map(|(k, _)| fast(k)).collect(),
         Some(Set::Top(k, _)) => vec![(k.to_owned(), plain[k].clone())],

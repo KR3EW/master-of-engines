@@ -53,13 +53,15 @@ pub struct Args {
 /// Where a switch is set.
 enum Place {
     Prefill(&'static str),
+    /// The same with a number.
+    PrefillRows(&'static str, u32),
     /// In `write.fast`.
     Write(&'static str, &'static str),
     Profile(&'static str, fn() -> Value),
     /// On the command line.
     Line(&'static [&'static str]),
 }
-use Place::{Line, Prefill, Profile, Write};
+use Place::{Line, Prefill, PrefillRows, Profile, Write};
 
 /// Every switch that is off in the preset, and the options that change what a start prepares.
 /// A test compares this with what a profile accepts.
@@ -69,6 +71,10 @@ const SWITCHES: &[(&str, Place)] = &[
     ("experts_beside", Prefill("experts_beside")),
     ("gdp_beside", Prefill("gdp_beside")),
     ("small_experts", Prefill("small_experts")),
+    (
+        "small_experts_rows",
+        PrefillRows("small_experts_rows", profile::SMALL_LIMITS[1]),
+    ),
     ("expert_space", Prefill("expert_space")),
     ("compact_experts", Prefill("compact_experts")),
     ("expert_lean", Prefill("expert_lean")),
@@ -170,7 +176,13 @@ fn refusal(users: u32, with: &[&str]) -> Option<&'static str> {
     if has("small_experts") && has("compact_experts") {
         return Some("small_experts does not go with compact_experts");
     }
-    let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | Write(..)));
+    if has("small_experts_rows") && has("small_experts") {
+        return Some("small_experts_rows does not go with small_experts");
+    }
+    if has("small_experts_rows") && has("compact_experts") {
+        return Some("small_experts_rows does not go with compact_experts");
+    }
+    let kernels = |w: &&str| matches!(place(w), Some(Prefill(_) | PrefillRows(..) | Write(..)));
     if with.contains(&"accuracy=close") && with.iter().any(kernels) {
         return Some("--accuracy close goes with the kernels of the profile");
     }
@@ -189,9 +201,18 @@ fn whole_sets() -> Vec<Vec<&'static str>> {
     let mut out: Vec<Vec<&str>> = Vec::new();
     for bits in 0..16 {
         let one = |i: u32, a: &'static str, b: &'static str| if bits >> i & 1 == 0 { b } else { a };
+        // Small tiles everywhere, or in short chunks beside the spare values in long ones, or
+        // the smaller buffer.
+        let [no_small, no_limit, no_space, no_compact] = match bits & 3 {
+            0 => ["-", "small_experts_rows", "expert_space", "compact_experts"],
+            2 => ["small_experts", "-", "-", "compact_experts"],
+            _ => ["small_experts", "small_experts_rows", "-", "-"],
+        };
         let left_out = [
-            one(0, "small_experts", "expert_space"),
-            one(0, "-", "compact_experts"),
+            no_small,
+            no_limit,
+            no_space,
+            no_compact,
             one(1, "eight_rows=quad4", "eight_rows=quad8"),
             one(2, "mul_add", "-"),
             one(3, "draft_group=together", "draft_group=kept"),
@@ -308,6 +329,7 @@ fn arguments(
     for name in with {
         match place(name).ok_or_else(|| format!("unknown switch `{name}`"))? {
             Prefill(key) => v["prefill"][key] = true.into(),
+            PrefillRows(key, rows) => v["prefill"][key] = (*rows).into(),
             Write(key, value) => v["write"]["fast"][key] = (*value).into(),
             Profile(key, value) => v[key] = value(),
             Line(more) => line.extend(*more),
@@ -460,7 +482,7 @@ mod tests {
             let on = preset["prefill"][key] == true;
             let here = SWITCHES
                 .iter()
-                .any(|s| matches!(s.1, Prefill(k) if k == key));
+                .any(|s| matches!(s.1, Prefill(k) | PrefillRows(k, _) if k == key));
             assert!(
                 on != here,
                 "prefill.{key}: on in the preset or a switch here"

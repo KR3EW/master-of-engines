@@ -1806,6 +1806,12 @@ fn warm_up(
             }
             if i == 0 {
                 vk.close(conversation)?;
+                // Chunks up to a limit have expert kernels of their own. The short prompt ran them
+                // too, but this is the largest work they get.
+                let limit = (vk.small_experts_rows() as usize).min(longest);
+                if limit > short {
+                    warm_prompt(vk, conversation, limit, options)?;
+                }
             } else if !rounds.keep || rounds.long.is_none() {
                 rounds.long = None;
                 vk.close(conversation)?;
@@ -1819,22 +1825,34 @@ fn warm_up(
         for class in vk.further_classes() {
             vk.warm_prefill_class(class)?;
             for n in [short, vk.prefill_chunk().unwrap_or(2048).max(1) + short] {
-                vk.open(conversation)?;
-                let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
-                    conversation,
-                    tokens: warm_tokens(10, n, vocab),
-                    options,
-                    checkpoints_at: vec![n as u64],
-                    outputs: Vec::new(),
-                    chunk: vk.prefill_chunk().unwrap_or(2048).max(1),
-                })?;
-                while !vk.prefill_step(&mut task)?.done {}
-                vk.close(conversation)?;
+                warm_prompt(vk, conversation, n, options)?;
             }
         }
         vk.end_warm_classes()
     })();
     result.map(|()| (started.elapsed().as_secs_f64(), two_rows))
+}
+
+/// Reads a prompt of `n` tokens in a conversation that is closed again.
+fn warm_prompt(
+    vk: &mut VkBackend,
+    conversation: u64,
+    n: usize,
+    options: moe_core::PassOptions,
+) -> Result<(), moe_vk::Error> {
+    use moe_core::Backend as _;
+    let vocab = vk.desc().vocab;
+    vk.open(conversation)?;
+    let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
+        conversation,
+        tokens: warm_tokens(10, n, vocab),
+        options,
+        checkpoints_at: vec![n as u64],
+        outputs: Vec::new(),
+        chunk: vk.prefill_chunk().unwrap_or(2048).max(1),
+    })?;
+    while !vk.prefill_step(&mut task)?.done {}
+    vk.close(conversation)
 }
 
 /// Rows of `n` in total over conversations that all stand at their entry of `at`, handed out

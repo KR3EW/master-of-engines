@@ -21,6 +21,9 @@
 - `moe serve --fetch-ahead on` brings the conversation of the next request back from disk while the answers before it
   are still written, if there is memory for it. Off by default; needs `--disk-dir`. The order of the requests and the
   tokens stay the same. It has only been replayed with a cost model and tested without a device.
+- `prefill.small_experts_rows` (768 or 3072) reads short chunks with small expert tiles, while longer ones keep `expert_space`.
+  Calculated 0.1 s less for a prompt of 540 tokens; not measured. It rounds differently up to the limit. Off by default;
+  `moe tune --allow-rounding` tries it.
 - `moe serve --separate-keys` reuses what was read before only for requests with the same `prompt_cache_key` (or `user`). Without
   it whoever may use the server can find out by guessing how another conversation begins: `cached_tokens` and the time tell how
   far a guess was right. No text of others is given out either way. Off by default.

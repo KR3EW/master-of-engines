@@ -82,8 +82,9 @@ fn a_start_takes_what_the_plan_says_and_nothing_uses_the_place_given_up() {
         println!("compact_experts: {less} bytes less, {was:?} to {is:?}");
         assert_eq!((was.0 - is.0, was.1 - is.1), (less, less));
     }
-    let refused: [(bool, Set); 4] = [
+    let refused: [(bool, Set); 5] = [
         (true, |o| o.small_experts = true),
+        (true, |o| o.small_experts_rows = 768),
         (true, |o| o.audit = Some(AuditPlan::default())),
         (true, |o| o.pair = Some(Choice::H128x)),
         (false, |_| {}),

@@ -55,6 +55,8 @@ pub enum Part {
 pub enum Set {
     /// In `prefill` of the profile.
     Prefill(&'static str),
+    /// The same with a number.
+    PrefillRows(&'static str, u32),
     /// In `write.fast`.
     Write(&'static str, &'static str),
     /// At the top of the profile.
@@ -150,7 +152,7 @@ pub const LONG_500: &str = "write_at_500k_tokens_per_s";
 
 use Need::{Amount, Percent};
 use Part::{Long, Prompts, Rounding, Sampling, Together, Writing};
-use Set::{Option as Line, Prefill, Top, Write, Writes};
+use Set::{Option as Line, Prefill, PrefillRows, Top, Write, Writes};
 
 /// All switches that are off in the profile and can change while the weights stay, in the order
 /// they are measured: by the gain counted or computed for them, not measured.
@@ -200,6 +202,21 @@ pub const SWITCHES: &[Switch] = &[
             &[Amount(READ_SHORT, 25.0)],
         )
     },
+    // The same up to a number of rows, so that long prompts keep their kernels: first between the
+    // short and the middle prompt, then between the middle and the long one. The second has to win
+    // by the middle prompt, which only it changes.
+    rounds(switch(
+        "small_experts_768",
+        Prompts,
+        PrefillRows("small_experts_rows", 768),
+        &[Amount(READ_SHORT, 25.0)],
+    )),
+    rounds(switch(
+        "small_experts_3072",
+        Prompts,
+        PrefillRows("small_experts_rows", 3072),
+        &[Amount(READ_MIDDLE, 25.0)],
+    )),
     switch(
         "dense_blocks",
         Prompts,
@@ -499,7 +516,24 @@ const EITHER: [[&str; 2]; 6] = [
 #[cfg(test)]
 pub fn exclude_each_other(a: &str, b: &str) -> bool {
     let in_it = |both: &str, one: &str| BOTH.iter().any(|(b, of)| *b == both && of.contains(&one));
-    EITHER.iter().any(|p| p.contains(&a) && p.contains(&b)) || in_it(a, b) || in_it(b, a)
+    EITHER.iter().any(|p| p.contains(&a) && p.contains(&b))
+        || a != b && TILES.contains(&a) && TILES.contains(&b)
+        || in_it(a, b)
+        || in_it(b, a)
+}
+
+/// Small expert tiles everywhere, up to the narrower and up to the wider limit: one of them.
+const TILES: [&str; 3] = ["small_experts", "small_experts_768", "small_experts_3072"];
+
+/// Which of [`TILES`] stays, by what has won. Everywhere takes the place of the wider limit,
+/// unless long prompts have the spare values then. Where only the narrower limit won, the middle
+/// prompt gained nothing by them, and they end before it.
+fn tiles(won: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let [all, near, far] = TILES;
+    if won(all) && won(far) && !won("expert_space") {
+        return Some(all);
+    }
+    [far, near, all].into_iter().find(|n| won(n))
 }
 
 /// Switches that are measured only with `--allow-rounding`, and what each may change.
@@ -524,6 +558,15 @@ pub const ASKED_FOR: &[(&str, &str)] = &[
     (
         "mul_add_waves_users",
         "the same as mul_add_users; the waves of the GDP input change no bit",
+    ),
+    (
+        "small_experts_768",
+        "short groups of rows go through other expert kernels, in prompts or rests of prompts of at \
+         most 768 tokens",
+    ),
+    (
+        "small_experts_3072",
+        "the same in prompts or rests of prompts of at most 3072 tokens",
     ),
     (
         "half_gdp",
@@ -562,6 +605,7 @@ pub fn apply(profile: &mut Value, names: &[&str]) {
     for s in names.iter().filter_map(|n| find(n)) {
         match s.set {
             Prefill(key) => profile["prefill"][key] = true.into(),
+            PrefillRows(key, rows) => profile["prefill"][key] = rows.into(),
             Write(key, value) => profile["write"]["fast"][key] = value.into(),
             Writes(list) => {
                 for (key, value) in list {
@@ -895,9 +939,14 @@ pub fn small(
 /// what gained most stays: where both at once were measured and are not the best, the better one
 /// of the two is on alone.
 pub fn together(verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str> {
-    let gain = |name: &str| match verdicts.get(name) {
+    let faster = |name: &str| match verdicts.get(name) {
         Some(Verdict::Faster(g)) => Some(*g),
         _ => None,
+    };
+    let stays = tiles(|name| faster(name).is_some());
+    let gain = |name: &str| {
+        let goes = TILES.contains(&name) && stays != Some(name);
+        faster(name).filter(|_| !goes)
     };
     let loses = |name: &str| {
         EITHER.iter().any(|pair| {
@@ -1317,7 +1366,7 @@ mod tests {
             .filter(|s| s.rounds)
             .map(|s| s.name)
             .collect();
-        assert_eq!(list.len(), 9);
+        assert_eq!(list.len(), 11);
         for name in list {
             assert_eq!(asked_for(name, false), name == "small_experts");
             assert!(asked_for(name, true));
@@ -1427,6 +1476,47 @@ mod tests {
         let mut one = verdicts(2.0, 5.0);
         one.insert("expert_space".into(), Verdict::NotFaster);
         assert_eq!(together(&one), ["small_experts", "join"]);
+    }
+
+    /// Small tiles go as far as they have been seen to pay: everywhere, unless the spare values
+    /// have won for long prompts; else up to the widest limit that won. Percent do not decide,
+    /// because the limits are measured by other prompts.
+    #[test]
+    fn small_tiles_go_as_far_as_they_pay() {
+        let of = |list: &[&str]| {
+            let gains = list.iter().zip([9.0, 2.0, 8.0, 3.0]);
+            let one = |(n, g): (&&str, f64)| ((*n).to_owned(), Verdict::Faster(g));
+            together(&gains.map(one).collect())
+        };
+        let [all, near, far] = ["small_experts", "small_experts_768", "small_experts_3072"];
+        let space = "expert_space";
+        assert_eq!(of(&[all, space]), [all]);
+        assert_eq!(of(&[all, near, far]), [all]);
+        assert_eq!(of(&[all, far, near, space]), [far, space]);
+        assert_eq!(of(&[near, far]), [far]);
+        assert_eq!(of(&[near, far, space]), [far, space]);
+        // It paid for the short prompt, but not for the middle one.
+        assert_eq!(of(&[all, near]), [near]);
+        assert_eq!(of(&[all, near, space]), [near, space]);
+    }
+
+    /// The limit is measured on both of its sides: each by a prompt it changes, and the prompts
+    /// around it by the same measurement.
+    #[test]
+    fn a_limit_lies_between_two_prompts() {
+        let long = |m: &str| crate::tune::prompt_tokens(m).unwrap();
+        for (name, inside, outside) in [
+            ("small_experts_768", READ_SHORT, READ_MIDDLE),
+            ("small_experts_3072", READ_MIDDLE, READ_LONG),
+        ] {
+            let s = find(name).unwrap();
+            let PrefillRows("small_experts_rows", rows) = s.set else {
+                panic!("{name}")
+            };
+            assert!(crate::profile::SMALL_LIMITS.contains(&rows));
+            assert!(matches!(s.needs, [Amount(m, _)] if *m == inside));
+            assert!(long(inside) < rows as usize && (rows as usize) < long(outside));
+        }
     }
 
     /// Two switches and both at once: whatever gained most, and never two of them that were

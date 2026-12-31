@@ -1001,6 +1001,9 @@ pub struct CacheWalk {
     /// Round of the warm-up, and the rounds each pipeline was used in, as bits.
     pub(crate) round: u8,
     pub(crate) rounds: HashMap<u32, u8>,
+    /// The commands of every chunk of a prompt as text, if asked for
+    /// ([`Gpu::note_chunk_commands`]).
+    pub(crate) commands: Option<Vec<String>>,
 }
 
 /// An empty compute kernel (`void main() {}`, 64 lanes): stands in, during a
@@ -1643,6 +1646,7 @@ impl Gpu {
                         pipelines: Vec::new(),
                         round: 0,
                         rounds: HashMap::new(),
+                        commands: None,
                     }),
                     cfg,
                     abort_bound,
@@ -2542,6 +2546,42 @@ impl Gpu {
     pub fn note_walk_round(&mut self, round: u8) {
         if let Some(walk) = &mut self.cache_walk {
             walk.round = round;
+        }
+    }
+
+    /// From now on a walk keeps the commands of the chunks it reads, for comparisons between
+    /// settings; returns those since the last call.
+    pub fn note_chunk_commands(&mut self) -> Vec<String> {
+        let walk = self.cache_walk.as_mut();
+        let old = walk.and_then(|w| w.commands.replace(Vec::new()));
+        old.unwrap_or_default()
+    }
+
+    /// Notes the stages of a chunk, if a walk asked for them: kernels by their names, everything
+    /// else as recorded, without the estimated times.
+    pub(crate) fn note_commands<'a>(
+        &mut self,
+        stages: impl Iterator<Item = &'a crate::seq::Stage>,
+    ) {
+        use crate::seq::Stage;
+        let Some(walk) = &mut self.cache_walk else {
+            return;
+        };
+        let Some(commands) = &mut walk.commands else {
+            return;
+        };
+        for stage in stages {
+            let mut stage = stage.clone();
+            let kernel = match &mut stage {
+                Stage::Work(w) | Stage::Indirect { work: w, .. } | Stage::Piece { work: w, .. } => {
+                    w.seconds_per_unit = 0.0;
+                    let id = std::mem::replace(&mut w.pipeline, PipelineId(0));
+                    let made = walk.pipelines.get(id.0 as usize);
+                    made.map_or("?", |(_, key)| key.as_str())
+                }
+                _ => "",
+            };
+            commands.push(format!("{kernel} {stage:?}"));
         }
     }
 
