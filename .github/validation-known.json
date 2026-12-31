@@ -135,10 +135,10 @@
     },
     {
       "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
-      "previous": "pf-attn-score(-tiled8)?/.*",
+      "previous": "pf-attn-score(-tiled[48])?/.*",
       "kernel": "=",
       "binding": "5",
-      "reason": "Unit: a query row, or a tile of eight. A row has a stride of the whole context for its scores. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+      "reason": "Unit: a query row, or a tile of four or eight. A row has a stride of the whole context for its scores. The planner cuts the stage along its units (`pieces` in hazard.rs)."
     },
     {
       "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
@@ -163,7 +163,7 @@
     },
     {
       "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
-      "previous": "pf-prod/[^/]*/c[0-9]+/lpr[0-9]+/t64x32-4x2-pf/(strict|fast)/store/dense",
+      "previous": "pf-prod/[^/]*/c[0-9]+/lpr[0-9]+/t64x(32-4x2|64-4x4)-pf/(strict|fast)/store/dense",
       "kernel": "=",
       "binding": "2|3",
       "reason": "Unit: 64 rows of the matrix. It writes only their columns of the output (from word p6, stride p7). The input (p4) is another region, which ends before the output or begins behind it. The planner cuts the stage along its units (`pieces` in hazard.rs)."
