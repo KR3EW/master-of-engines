@@ -3467,6 +3467,10 @@ struct Ahead {
 const LONG_ANSWER: u32 = 600;
 
 fn one_waits_for_the_disk(dir: &Shelved, room: u64, limits: &Limits) -> Ahead {
+    one_waits_behind(LONG_ANSWER, dir, room, limits)
+}
+
+fn one_waits_behind(max: u32, dir: &Shelved, room: u64, limits: &Limits) -> Ahead {
     let mut p = play_disk(room, dir, limits);
     let mut chats: Vec<Vec<u32>> = (0..3).map(|c| text(1200 + c, 8000)).collect();
     for (c, chat) in chats.iter_mut().enumerate() {
@@ -3475,7 +3479,7 @@ fn one_waits_for_the_disk(dir: &Shelved, room: u64, limits: &Limits) -> Ahead {
         p.until("it is written", |p| p.stats().disk_saved == c as u64 + 1);
     }
     assert_eq!((p.stats().held, p.stats().disk_fetched), (2, 0));
-    let long = begin(&p.s, &chats[2], |r| r.max_tokens = LONG_ANSWER);
+    let long = begin(&p.s, &chats[2], |r| r.max_tokens = max);
     p.until("the long answer begins", |p| p.stats().active == 1);
     let next = begin(&p.s, &chats[0], |r| r.max_tokens = 24);
     Ahead {
@@ -3578,7 +3582,8 @@ fn the_one_that_is_fetched_keeps_its_turn() {
     assert_eq!(p.stats().read_again_tokens, 0);
 }
 
-/// Without memory for both, the answer that runs goes on as if nobody waited.
+/// There is room for both as far as the running answer was promised some, but not for all it may
+/// still write: nothing is fetched that would have to go again.
 #[test]
 fn nothing_is_fetched_ahead_without_room_for_it() {
     let dir = Shelved::new("ahead-room");
@@ -3592,9 +3597,9 @@ fn nothing_is_fetched_ahead_without_room_for_it() {
         chats,
         long,
         next,
-    } = one_waits_for_the_disk(&dir, 16_400, &limits);
+    } = one_waits_behind(3000, &dir, 18_000, &limits);
     let got = p.rest_of(&long, "the long one");
-    assert_eq!(got, cold_long(&chats[2], LONG_ANSWER));
+    assert_eq!(got, cold_long(&chats[2], 3000));
     let stats = p.stats();
     assert_eq!((stats.disk_fetched_ahead, stats.room_pauses), (0, 0));
     assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
