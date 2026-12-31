@@ -6,6 +6,9 @@ use std::cell::Cell;
 
 use super::*;
 
+#[path = "tune_sim_mixed.rs"]
+mod mixed;
+
 /// Random numbers, the same in every run.
 struct Dice(u64);
 impl Dice {
@@ -177,6 +180,10 @@ impl Measure for Machine {
             likeness: None,
             upon: upon.iter().map(|n| (*n).to_owned()).collect(),
         })
+    }
+
+    fn row(&mut self, _: &Run, _: &[&'static str]) -> Result<Reading, End> {
+        unreachable!("only with --mixed")
     }
 }
 

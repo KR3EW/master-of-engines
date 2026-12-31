@@ -544,7 +544,6 @@ const EITHER: [[&str; 2]; 6] = [
 ];
 
 /// Whether only one of the two can be on.
-#[cfg(test)]
 pub fn exclude_each_other(a: &str, b: &str) -> bool {
     let in_it = |both: &str, one: &str| BOTH.iter().any(|(b, of)| *b == both && of.contains(&one));
     EITHER.iter().any(|p| p.contains(&a) && p.contains(&b))
@@ -1310,6 +1309,11 @@ impl Reading {
         self.rows.iter().map(share).collect()
     }
 
+    /// How many rows a pass had on average.
+    pub fn mean_rows(&self) -> f64 {
+        self.shares().iter().map(|(n, s)| *n as f64 * s).sum()
+    }
+
     /// For people: `4 rows 90 %, 8 rows 10 %`.
     pub fn rows_text(&self) -> String {
         let shares = self.shares();
@@ -1430,6 +1434,14 @@ impl Block {
             }
         }
         (weights > 0.0).then(|| sums.map(|s| s / weights))
+    }
+}
+
+/// A measure that got clearly worse with these switches, by this block alone.
+pub fn got_worse(block: &Block, names: &[&str]) -> Option<String> {
+    match slower(block, &[block], false, block.uneven(rows_with(names))) {
+        Some(Verdict::SlowerElsewhere(measure)) => Some(measure),
+        _ => None,
     }
 }
 
