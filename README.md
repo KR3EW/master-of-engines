@@ -193,8 +193,9 @@ The server runs use a toy model, 5,000 of them with `--probe-widths`. The startu
 compute answers. A separate CPU replay of direct KV packing matched all 3,901,952 half-words.
 
 The race checks reached every listed access in the nine new programs, but not in all older ones. Artificial addresses
-produced conflicts in 174 older programs. Separately, four new expert variants without `even_rows` violate Vulkan
-alignment rule VUID 08986. The comparison profiles use `even_rows`. CPU checks cannot predict driver behavior or speed.
+produced conflicts in 174 older programs. Separately, 148 programs violate Vulkan alignment rule
+VUID 08986, and the built-in profile reads prompts with 30 of them. With `even_rows`, as in
+the comparison profiles, none does. CPU checks cannot predict driver behavior or speed.
 
 [What was checked, how, and what is still open](https://github.com/KR3EW/master-of-engines/blob/main/docs/verification-0.3.1.md)
 

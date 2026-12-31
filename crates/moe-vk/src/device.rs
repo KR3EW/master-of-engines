@@ -1004,6 +1004,9 @@ pub struct CacheWalk {
     /// The commands of every chunk of a prompt as text, if asked for
     /// ([`Gpu::note_chunk_commands`]).
     pub(crate) commands: Option<Vec<String>>,
+    /// Push constants of each pipeline that were no multiple of four in some dispatch, as bits
+    /// ([`crate::matrix_rows`]).
+    pub(crate) uneven: HashMap<u32, u16>,
 }
 
 /// An empty compute kernel (`void main() {}`, 64 lanes): stands in, during a
@@ -1647,6 +1650,7 @@ impl Gpu {
                         round: 0,
                         rounds: HashMap::new(),
                         commands: None,
+                        uneven: HashMap::new(),
                     }),
                     cfg,
                     abort_bound,
@@ -2982,6 +2986,15 @@ impl Gpu {
         } else {
             submissions
         };
+        if let Some(walk) = &mut self.cache_walk {
+            for c in submissions.iter().flatten() {
+                if let Cmd::Dispatch { pipeline, pc, .. } = c {
+                    let bits = pc.iter().enumerate().filter(|(_, v)| !v.is_multiple_of(4));
+                    let bits = bits.fold(0, |m, (i, _)| m | 1 << i);
+                    *walk.uneven.entry(pipeline.0).or_default() |= bits;
+                }
+            }
+        }
         let mut rec = Recorded {
             measured_decode: false,
             expected: submissions.iter().map(|_| Default::default()).collect(),

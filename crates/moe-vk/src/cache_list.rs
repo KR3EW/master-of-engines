@@ -124,6 +124,53 @@ pub fn parse_access(table: &str) -> Result<HashMap<String, [Access; BINDINGS]>> 
     Ok(out)
 }
 
+/// First line of a table of row distances.
+const ROWS_HEADER: &str = "moe-kernel-rows v1";
+
+/// What the matrix loads and stores of each module of a verified directory ask for
+/// ([`crate::matrix_rows`]): a line per module that has any, with `odd` or `even` and the push
+/// constants that have to be multiples of four as a hexadecimal mask.
+pub fn row_table(dir: &Path, list: &str) -> Result<String> {
+    let modules = verify(dir, list)?;
+    let mut lines: Vec<String> = modules
+        .iter()
+        .filter_map(|(name, words)| {
+            let r = crate::matrix_rows::rows(words)?;
+            let kind = if r.odd { "odd" } else { "even" };
+            Some(format!("{name} {kind} {:x}", r.words))
+        })
+        .collect();
+    lines.sort();
+    Ok(format!("{ROWS_HEADER}\n{}\n", lines.join("\n")))
+}
+
+/// Reads a [`row_table`].
+pub fn parse_rows(table: &str) -> Result<HashMap<String, crate::matrix_rows::Rows>> {
+    let bad =
+        |i: usize| Error::KernelCache(format!("table of row distances: line {} is invalid", i + 1));
+    let mut lines = table.lines().enumerate();
+    if lines.next().map(|l| l.1) != Some(ROWS_HEADER) {
+        return Err(bad(0));
+    }
+    let mut out = HashMap::new();
+    for (i, line) in lines {
+        let fields: Vec<_> = line.split(' ').collect();
+        let entry = match fields.as_slice() {
+            [name, kind @ ("odd" | "even"), words] if module_name(name) => {
+                let words = u16::from_str_radix(words, 16).ok();
+                words.map(|words| (*name, *kind == "odd", words))
+            }
+            _ => None,
+        };
+        let (name, odd, words) = entry.ok_or_else(|| bad(i))?;
+        let rows = crate::matrix_rows::Rows { odd, words };
+        if out.insert(name.to_owned(), rows).is_some() {
+            return Err(bad(i));
+        }
+    }
+    Ok(out)
+}
+
 /// In place of the modules of `list`, for a start with the driver that computes nothing: modules
 /// that do nothing, but read, write and ask for what the `table` ([`access_table`]) says. What a
 /// start checks about the real ones is checked about these.

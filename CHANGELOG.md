@@ -30,11 +30,15 @@
 - `write.fast.draft_filter` = `free` proposes drafts for requests with `top_p` below 1 without that filter, from the
   short list on the GPU. Every token is still verified with the settings of the request. Off by default, not measured
   on a device. `moe tune --sampling` measures it.
+- `prefill.even_rows` now also goes with `--accuracy close`, with every pair of expert kernels and with every
+  combination of `pdense_wide`, `attn_merged` and `gdp_fold` the profile accepts. Before, `close` refused it and the others had no
+  kernels for it in the cache. Without a profile there is `--prefill-even-rows`. Off by default, the same bits, speed not measured.
 - `moe serve --separate-keys` reuses what was read before only for requests with the same `prompt_cache_key` (or `user`). Without
   it whoever may use the server can find out by guessing how another conversation begins: `cached_tokens` and the time tell how
   far a guess was right. No text of others is given out either way. Off by default.
 - `moe serve --grow-context --open-at 24576` serves conversations up to that length before the longer ones are proven, which took
   about a minute of the start in old measurements. Off by default, not measured in this version.
+- Use the kernel cache for this build. The list of kernels has changed.
 
 Fixed, all of it also in 0.3.1:
 
@@ -48,6 +52,10 @@ Fixed, all of it also in 0.3.1:
 - The cache for packed weights was too small for all three accuracies: the third one silently removed the first. It now holds
   11 GB, 12.5 GB with the file for `--head-screen`, and names what it removes.
 - `--plan-only` said that `near` and `close` do not fit where the server starts with `fast`. The plan now names the weights.
+- `moe tune` checks the matrix instruction with rows a multiple of 16 bytes apart. The old check broke the rule of Vulkan
+  it relies on (VUID 08986), so a correct driver could have failed it.
+- `moe kernels` and the tests refuse a new kernel that breaks this rule and has no twin that keeps it. In 0.3.1, 148 of
+  the 1,671 kernels break it; the built-in profile uses 30 of them to read prompts. Generating text uses none.
 - With `--grow-context` and little memory, long prompts were let in without room for their buffers. Their answers ended with an
   error. Now they wait, or are refused at once.
 - One request with very many small values, tool calls or keys could take gigabytes of memory or hold up all others.

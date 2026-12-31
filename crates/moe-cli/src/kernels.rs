@@ -46,7 +46,8 @@ pub struct Args {
     /// The translated modules of this version: reads from them what every kernel reads and
     /// writes, checks the barriers of all settings with it and writes it to `access.txt`,
     /// from which `radeon-8060s.access` comes. Without it that table is used. The check runs
-    /// in builds with debug assertions, or with `MOE_VK_CHECK_BARRIERS=1`.
+    /// in builds with debug assertions, or with `MOE_VK_CHECK_BARRIERS=1`. The same for how far
+    /// apart the rows of matrix operands lie: `rows.txt` and `radeon-8060s.rows`.
     #[arg(long, value_name = "DIR")]
     modules: Option<PathBuf>,
 }
@@ -112,16 +113,23 @@ impl Drop for Scratch {
 
 pub fn run(args: &Args) -> Result<String, String> {
     std::fs::create_dir(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
-    let table = match &args.modules {
-        None => profile::ACCESS.to_owned(),
+    let (table, rows) = match &args.modules {
+        None => (profile::ACCESS.to_owned(), profile::ROWS.to_owned()),
         Some(dir) => {
-            let table =
-                moe_vk::cache_list::access_table(dir, profile::KEYS).map_err(|e| e.to_string())?;
-            let file = args.out.join("access.txt");
-            std::fs::write(&file, &table).map_err(|e| format!("{}: {e}", file.display()))?;
-            table
+            let write = |name: &str, table: moe_vk::Result<String>| -> Result<String, String> {
+                let table = table.map_err(|e| e.to_string())?;
+                let file = args.out.join(name);
+                std::fs::write(&file, &table).map_err(|e| format!("{}: {e}", file.display()))?;
+                Ok(table)
+            };
+            use moe_vk::cache_list::{access_table, row_table};
+            (
+                write("access.txt", access_table(dir, profile::KEYS))?,
+                write("rows.txt", row_table(dir, profile::KEYS))?,
+            )
         }
     };
+    let rows = moe_vk::cache_list::parse_rows(&rows).map_err(|e| e.to_string())?;
     let access = moe_vk::cache_list::parse_access(&table).map_err(|e| e.to_string())?;
     let access = std::sync::Arc::new(access);
     moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
@@ -194,14 +202,20 @@ pub fn run(args: &Args) -> Result<String, String> {
     let mut all: BTreeMap<String, Kernel> = BTreeMap::new();
     let walked = settings.len();
     let mut results: Vec<(usize, Recorded)> = Vec::new();
+    let mut crooked = std::collections::BTreeSet::new();
     for (i, result) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        results.push((i, result?));
+        let result = result?;
+        let text: Value = serde_json::from_str(&settings[i].1).map_err(|e| e.to_string())?;
+        let even = text["prefill"]["even_rows"] == true;
+        crooked.extend(crooked_rows(even, &result, &rows));
+        results.push((i, result));
     }
     if args.only.is_none() {
         // The checks `moe tune` begins with.
         let target = moe_vk::device::WalkDevice::Named(moe_vk::device::WALK_DEVICES[0].name.into());
         let sources =
             moe_vk::selfcheck::sources(target, access.clone()).map_err(|e| e.to_string())?;
+        crooked.extend(crooked_rows(true, &sources, &rows));
         results.push((settings.len(), sources));
         settings.push(("checks of moe tune".into(), String::new(), 0, 0));
     }
@@ -257,6 +271,13 @@ pub fn run(args: &Args) -> Result<String, String> {
         }
         eprintln!("{text}");
     }
+    if !crooked.is_empty() {
+        let list: Vec<String> = crooked.into_iter().collect();
+        return Err(format!(
+            "matrix rows not a multiple of 16 bytes apart:\n{}",
+            list.join("\n")
+        ));
+    }
     let mut list = Vec::new();
     for (module, k) in &mut all {
         k.keys.sort();
@@ -281,6 +302,35 @@ pub fn run(args: &Args) -> Result<String, String> {
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&file, text + "\n").map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(format!("{} kernels from {walked} settings", all.len()))
+}
+
+/// The kernels of one setting whose matrix loads or stores have addresses Vulkan does not allow
+/// ([`moe_vk::matrix_rows`]): with `even_rows` those made with odd distances, and always those
+/// that got push constants which make them wrong. A kernel without a line in the table is not
+/// judged; a test requires a line of every one that is listed.
+fn crooked_rows(
+    even: bool,
+    made: &Recorded,
+    rows: &std::collections::HashMap<String, moe_vk::matrix_rows::Rows>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (source, keys) in made {
+        let Some(r) = rows.get(&source.module) else {
+            continue;
+        };
+        let name = format!("{} ({})", source.module, keys.join(", "));
+        if even && r.odd {
+            out.push(format!("{name}: odd distances with `even_rows`"));
+        }
+        let wrong = source.uneven & r.words;
+        if wrong != 0 {
+            let words: Vec<_> = (0..16).filter(|w| wrong >> w & 1 == 1).collect();
+            out.push(format!(
+                "{name}: push constants {words:?} are not always multiples of four"
+            ));
+        }
+    }
+    out
 }
 
 type Recorded = Vec<(moe_vk::compile::KernelSource, Vec<String>)>;
@@ -437,6 +487,28 @@ mod tests {
         assert!(parse_part("4/4").is_ok_and(|p| (p.k, p.n) == (4, 4)));
     }
 
+    #[test]
+    fn crooked_rows_are_named() {
+        use moe_vk::matrix_rows::Rows;
+        let made = |uneven| {
+            let source = moe_vk::compile::KernelSource {
+                module: "m".into(),
+                glsl: String::new(),
+                uneven,
+            };
+            vec![(source, vec!["key".to_owned()])]
+        };
+        let found = |even, uneven, odd, words| {
+            let rows = [("m".to_owned(), Rows { odd, words })].into();
+            crooked_rows(even, &made(uneven), &rows).len()
+        };
+        assert_eq!(found(true, 0b1000, false, 0b0110), 0);
+        assert_eq!(found(true, 0b0100, false, 0b0110), 1);
+        assert_eq!(found(false, 0b0100, true, 0b0110), 1);
+        assert_eq!(found(false, 0, true, 0b0110), 0);
+        assert_eq!(found(true, 0b0100, true, 0b0110), 2);
+    }
+
     /// The driver that computes nothing changes what the whole process says of its disk and
     /// memory, so a test with it runs in a process of its own. Whether this is that one.
     fn alone(test: &str) -> bool {
@@ -586,6 +658,31 @@ mod tests {
             self.seen = lines.len();
             new
         }
+    }
+
+    /// A walk sees what its dispatches have as push constants: they fit the table, and not one
+    /// that asks for more.
+    #[test]
+    fn a_walk_compares_its_push_constants() {
+        if !alone("a_walk_compares_its_push_constants") {
+            return;
+        }
+        moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+        let root = moe_format::testing::TempDir::new("crooked").unwrap();
+        let (dir, file) = (root.path().join("headers"), root.path().join("p.json"));
+        write_headers(&dir).unwrap();
+        std::fs::write(&file, profile::preset().unwrap().to_string()).unwrap();
+        let access = moe_vk::cache_list::parse_access(profile::ACCESS).unwrap();
+        let access = std::sync::Arc::new(access);
+        let kinds = (false, None, None);
+        let made = walk(&dir, &file, 24576, 4096, kinds, (None, None), &access).unwrap();
+        let mut rows = moe_vk::cache_list::parse_rows(profile::ROWS).unwrap();
+        assert!(crooked_rows(false, &made, &rows).is_empty());
+        assert!(!crooked_rows(true, &made, &rows).is_empty());
+        for r in rows.values_mut() {
+            r.words = u16::MAX;
+        }
+        assert!(!crooked_rows(false, &made, &rows).is_empty());
     }
 
     /// Records of the eight attention layers, and their bytes.

@@ -324,6 +324,13 @@ All three are off by default: they are counted in machine code, not measured.
 products of the prompt path stage in workgroup memory. Vulkan asks for a multiple of 16 bytes there
 (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). No output bit depends on it. It is off by
 default because its speed is not measured yet: more rows start in the same bank of that memory.
+Without it 30 of the 31 kernels with matrix instructions that the built-in profile uses to read prompts
+break the rule. A driver may then compute something else without an error; RADV of Mesa 26.3.2,
+the only one the profile accepts, loads at most 8 bytes at once from that memory, and the kernels compared on the device gave
+the right bits. Not all of the 30 were. The switch costs at
+most 3 KB of workgroup memory per kernel, no buffer and no reads. It is the only switch of
+`prefill` that goes with `--accuracy close`. Without a profile, `--prefill-even-rows` does the
+same for `--prefill-rounding device-f16`. Generating text uses no matrix instructions.
 
 The planner learns the rates of the device from what ran. Copies and fills alone teach
 nothing, and a slow submission with a short estimate counts only when a second one
@@ -446,6 +453,12 @@ machine, that no command of any setting reads what another one wrote without a b
 between. A module without a line there is an error once the check is asked for
 (`MOE_VK_CHECK_BARRIERS=1`), and a test takes single barriers away and expects to be told.
 
+A fourth table, [radeon-8060s.rows](../crates/moe-cli/src/radeon-8060s.rows), says for each module
+with matrix instructions whether the rows it loads and stores lie a multiple of 16 bytes apart, also taken from the
+SPIR-V, and which push constants have to be multiples of four for that. `moe kernels` compares them with
+every dispatch of every setting, and refuses a setting with `even_rows` that still uses a kernel with odd distances.
+A test fails if a listed kernel with odd distances has no twin for `even_rows`.
+
 CI generates the sources again and fails if a module has no origin, if its source has
 changed, or if the list and the generated kernels are not the same. CI checks the sources,
 not yet the translated bytes.
@@ -471,7 +484,7 @@ packages of Homebrew (2026.5) and Fedora 44 (2026.1). The workflow
 [kernel-rebuild](../.github/workflows/kernel-rebuild.yml) repeats it once a month.
 
 For maintainers: after a change of the kernels `kernel_cache.py record` writes the first two
-tables, `moe kernels --modules DIR` the third (`access.txt` in its output), and
+tables, `moe kernels --modules DIR` the other two (`access.txt` and `rows.txt` in its output), and
 `kernel_cache.py pack` makes the archive. `pack` translates every module again and stops
 at the first difference.
 

@@ -16,6 +16,8 @@ const MAX_DEVICE_BYTES: u64 = 85_000_000_000;
 pub const KEYS: &str = include_str!("radeon-8060s.keys");
 /// What each of these modules reads and writes, for the check of barriers in `moe kernels`.
 pub const ACCESS: &str = include_str!("radeon-8060s.access");
+/// How far apart the rows of their matrix operands lie, for the check in `moe kernels`.
+pub const ROWS: &str = include_str!("radeon-8060s.rows");
 /// Where archives with the listed modules are published, if a version has one.
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 
@@ -155,6 +157,11 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     // `--accuracy close`: other formats, so other kernels, for the products of the trunk. Only with
     // the prompt and write path of the preset ([`BackendArgs::resolve_profile`]).
     add(format!("{CLOSE}-preset"), &preset, &CONTEXTS, &CHUNKS)?;
+    // The one switch of the prompt path it goes with. The kernels that depend on the context are
+    // those of `even-rows`.
+    let mut even = preset.clone();
+    even["prefill"]["even_rows"] = true.into();
+    add(format!("{CLOSE}-even"), &even, &CONTEXTS[3..4], &CHUNKS)?;
     for format in moe_vk::kvstore::StorePrecision::NAMES {
         let mut v = preset.clone();
         v["long_conversation_format"] = format.into();
@@ -487,6 +494,8 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         let on = |b: bool| if b { '1' } else { '0' };
         let flags: String = [wide, merged, fold].map(on).iter().collect();
         add(format!("switches-{flags}"), &v, contexts, &CHUNKS[..1])?;
+        v["prefill"]["even_rows"] = true.into();
+        add(format!("switches-{flags}-even"), &v, contexts, &CHUNKS[..1])?;
     }
     let mut v = preset.clone();
     v["copy_blocks"] = true.into();
@@ -626,7 +635,10 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
         }
         let on = |b: bool| if b { '1' } else { '0' };
         let flags: String = [x, ppair, resident, next, pmix].map(on).iter().collect();
-        add(format!("prompt-{pair}-{flags}"), &v, contexts, &CHUNKS[..1])?;
+        let name = format!("prompt-{pair}-{flags}");
+        add(name.clone(), &v, contexts, &CHUNKS[..1])?;
+        v["prefill"]["even_rows"] = true.into();
+        add(format!("{name}-even"), &v, contexts, &CHUNKS[..1])?;
     }
     // Write path: the preset, whose kernels for wide passes come all together, then without
     // them the kernels for three rows or the expert products of two rows, each in both orders,
@@ -1201,12 +1213,15 @@ impl BackendArgs {
         // Without the option too: the kernels belong to the weights a start has, named or not.
         let accuracy = crate::calibrate::effective(self);
         if accuracy == Some(crate::calibrate::Accuracy::Close) {
-            let preset = Profile::parse(PRESET)?;
+            let mut preset = Profile::parse(PRESET)?;
+            // The same products with other distances in workgroup memory.
+            preset.prefill.even_rows = profile.prefill.even_rows;
             let same = (&profile.prefill, &profile.write) == (&preset.prefill, &preset.write);
             if !same {
                 return Err(format!(
                     "--accuracy close goes with the kernels of the profile {NAME}; leave `prefill` \
-                     and `write` of the profile file as they are there"
+                     and `write` of the profile file as they are there, except for \
+                     `prefill.even_rows`"
                 ));
             }
             for (form, one) in FP8_FORMS {
@@ -1237,6 +1252,7 @@ impl BackendArgs {
             || self.prefill_gbps.is_some()
             || self.prefill_gdp_us.is_some()
             || self.prefill_profile
+            || self.prefill_even_rows
             || self.max_pass_rows < 8
             || !(CONTEXTS.contains(&self.max_context)
                 || self.grow_context && GROWN.contains(&self.max_context))
@@ -1337,6 +1353,36 @@ mod tests {
         for (form, [_, two, ..]) in LATENT_FORMS {
             assert_eq!(usual["dense_by_form"][form]["2"], two, "{form}");
             assert!(write(&["--accuracy", "plain"])["dense_by_form"][form].is_null());
+        }
+    }
+    /// Of the switches of the prompt path only the one that changes no product.
+    #[test]
+    fn close_weights_go_with_even_rows_alone() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let dir = moe_format::testing::TempDir::new("close-even").unwrap();
+        let file = dir.path().join("profile.json");
+        let start = |keys: &[&str]| {
+            let mut v = preset().unwrap();
+            for key in keys {
+                v["prefill"][*key] = true.into();
+            }
+            std::fs::write(&file, v.to_string()).unwrap();
+            let line = ["moe", "--accuracy", "close", "--device-profile"].map(OsStr::new);
+            let line = line.into_iter().chain([file.as_os_str()]);
+            let mut args = Line::try_parse_from(line).unwrap().backend;
+            args.resolve_profile()
+                .map(|()| args.profile.unwrap().prefill.even_rows)
+        };
+        use std::ffi::OsStr;
+        assert_eq!(start(&[]), Ok(false));
+        assert_eq!(start(&["even_rows"]), Ok(true));
+        for more in ["gdp_beside", "expert_lean"] {
+            assert!(start(&["even_rows", more]).is_err_and(|e| e.contains("--accuracy close")));
         }
     }
     #[test]
