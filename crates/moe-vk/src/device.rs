@@ -2224,15 +2224,16 @@ impl Gpu {
 
     /// Waits until `need` more bytes fit into the memory of the machine, at most
     /// [`crate::headroom::WAIT`]; an error that says what is short otherwise. Checks nothing
-    /// where the driver of the card reports nothing.
-    pub fn wait_for_room(&self, need: u64) -> Result<()> {
+    /// where the driver of the card reports nothing. `host_margin`: system memory that is left
+    /// then ([`crate::headroom::HOST_MARGIN`] or more).
+    pub fn wait_for_room(&self, need: u64, host_margin: u64) -> Result<()> {
         crate::null_driver::note_need(need);
         let Some(source) = &self.source else {
             return Ok(());
         };
         crate::headroom::wait_for(
             || source.room(),
-            need,
+            (need, host_margin),
             crate::headroom::WAIT,
             std::thread::sleep,
         )

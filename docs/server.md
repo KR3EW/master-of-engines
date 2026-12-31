@@ -182,7 +182,8 @@ from what the chat of another user has read, also while that one is written.
 
 With `--park-bytes SIZE` conversations without a place move to host memory instead of being dropped,
 and a later prompt takes them back without reading. Common beginnings are kept once. The copies
-run after the answer is out, in submissions of at most 32 MiB. Host memory holds what users
+run after the answer is out, in submissions of at most 32 MiB. Where the GPU shares the memory of the
+machine, SIZE is taken off what the places on the device may use. Host memory holds what users
 wrote; it is never logged, it is gone when the server stops, and it is written to disk only if
 you name a directory for that (`--disk-dir`, below).
 
