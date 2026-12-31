@@ -10,7 +10,7 @@ use common::{Random, has, schema_mask, small_vocabulary, vocabulary};
 use moe_grammar::{Grammar, GrammarMask, MaskError, ROLLBACK_TOKENS, TokenMask, Vocabulary};
 use serde_json::Value;
 
-const SCHEMAS: [&str; 36] = [
+const SCHEMAS: [&str; 37] = [
     "true",
     r#"{"type":"object"}"#,
     r#"{"type":"string"}"#,
@@ -49,10 +49,12 @@ const SCHEMAS: [&str; 36] = [
     r#"{"anyOf":[{"type":"array","items":{"type":"array","items":{"type":"integer"}}},{"type":"array","items":{"type":"array","items":{"type":"string"}}},{"const":1},{"const":12}]}"#,
     r##"{"$defs":{"a/b":{"type":"array","items":{"$ref":"#/$defs/%25c"}},"%c":{"anyOf":[{"$ref":"#/$defs/a~1b"},{"enum":["x"]}]}},"$ref":"#/$defs/a~1b"}"##,
     r#"{"type":"object","properties":{"a":{"type":"object","properties":{"a":{"type":"string","maxLength":3}},"required":["a"]},"b":{"type":"array","items":{"type":"object","properties":{"a":{"type":"boolean"}},"additionalProperties":false}}},"additionalProperties":false}"#,
+    r##"{"anyOf":[{"type":"array","maxItems":1,"items":{"$ref":"#/$defs/x"}},{"type":"array","minItems":3,"items":{"$ref":"#/$defs/x"}}],
+        "$defs":{"x":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}}}"##,
 ];
 
 /// Texts that lead into places random tokens rarely reach.
-const STARTS: [&str; 12] = [
+const STARTS: [&str; 13] = [
     "",
     "{\"a\"",
     "{\"a\": 1, \"",
@@ -65,6 +67,7 @@ const STARTS: [&str; 12] = [
     "{\"kind\":\"x",
     "{\"b\":1,\"x\":true,",
     "{\"next\":{\"next\":",
+    "[{\"a\":1},{}",
 ];
 
 fn check(

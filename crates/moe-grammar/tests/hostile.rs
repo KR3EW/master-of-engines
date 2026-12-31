@@ -67,15 +67,17 @@ fn run(vocabulary: &Arc<Vocabulary>, schema: &str, start: &str, tokens: usize) -
         let time = Instant::now();
         mask.fill(&mut allowed);
         slowest = slowest.max(time.elapsed());
-        let possible: Vec<u32> = (0..vocabulary.len())
-            .filter(|&token| has(&allowed, token))
-            .map(|token| token as u32)
-            .collect();
-        assert!(mask.may_end() || !possible.is_empty(), "stuck");
-        if possible.is_empty() {
+        let token = token.or_else(|| {
+            let possible: Vec<u32> = (0..vocabulary.len())
+                .filter(|&token| has(&allowed, token))
+                .map(|token| token as u32)
+                .collect();
+            assert!(mask.may_end() || !possible.is_empty(), "stuck");
+            (!possible.is_empty()).then(|| possible[random.below(possible.len())])
+        });
+        let Some(token) = token else {
             return false;
-        }
-        let token = token.unwrap_or_else(|| possible[random.below(possible.len())]);
+        };
         assert!(has(&allowed, token as usize));
         mask.accept(token).unwrap();
         done += 1;
@@ -124,6 +126,23 @@ fn ambiguous_nesting_does_not_explode() {
     });
     let schema = format!(r#"{{"anyOf":[{choices}]}}"#);
     run(&vocabulary, &schema, &r#"{"a":"#.repeat(60), 60);
+}
+
+/// Two brackets can be read in 8,192 ways that all differ.
+#[test]
+fn readings_followed_at_once_are_limited() {
+    let _turn = TURN.lock();
+    let vocabulary = large_vocabulary();
+    let schema = array_of_choices(128, |i| {
+        array_of_choices(64, |j| {
+            format!(r#"{{"items":{{"minimum":{}}}}}"#, i * 64 + j)
+        })
+    });
+    run(&vocabulary, &schema, "[[[", 60);
+}
+
+fn array_of_choices(count: usize, item: impl Fn(usize) -> String) -> String {
+    format!(r#"{{"items":{{"anyOf":[{}]}}}}"#, join(count, item))
 }
 
 #[test]
@@ -229,11 +248,11 @@ fn memory_does_not_grow_with_the_output() {
     let vocabulary = large_vocabulary();
     let schema = r#"{"type":"array","maxItems":1000000,"items":{"type":"array","maxItems":1000000,"items":{"enum":[1,[2]]}}}"#;
     let text = |n: usize| "[".to_owned() + &"[1,[2],1,1],".repeat(n);
-    let short = run(&vocabulary, schema, &text(200), 0);
-    let long = run(&vocabulary, schema, &text(2_000), 0);
+    let short = run(&vocabulary, schema, &text(2_000), 0);
+    let long = run(&vocabulary, schema, &text(20_000), 0);
     assert!(long.tokens > 9 * short.tokens);
     assert!(
-        long.memory < 2 * short.memory + (8 << 20),
+        long.memory < short.memory + (2 << 20),
         "{} and {} bytes, slowest {:?}",
         short.memory,
         long.memory,
