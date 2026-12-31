@@ -208,6 +208,46 @@ fn every_kernel_with_odd_rows_has_an_even_twin() {
     assert!(alone.is_empty(), "odd rows and no even twin: {alone:#?}");
 }
 
+/// The kernels that load their weights past the caches have a twin that does not, reads and writes
+/// the same and is hardly smaller: the hint takes a word per load at most. No other kernel of the
+/// list says it is one of them.
+#[test]
+fn every_kernel_that_streams_its_weights_has_a_twin() {
+    let origin: Value = serde_json::from_str(ORIGIN).unwrap();
+    let modules = origin["modules"].as_object().unwrap();
+    let table = |text: &'static str| -> BTreeMap<&str, &str> {
+        let lines = text.lines().skip(1);
+        lines.filter_map(|l| l.split_once(' ')).collect()
+    };
+    let (access, list) = (table(ACCESS), table(LIST));
+    let size = |m: &str| -> usize { list[m].split(' ').next().unwrap().parse().unwrap() };
+    let mark = moe_vk::weight_loads::MARK;
+    let mut twins = BTreeMap::new();
+    for (name, o) in modules {
+        for key in keys(&o["generator_keys"]) {
+            twins.entry(key).or_insert_with(Vec::new).push(name);
+        }
+    }
+    let mut n = 0;
+    for (name, o) in modules {
+        let names = keys(&o["generator_keys"]);
+        if !names.iter().any(|k| k.ends_with(mark)) {
+            continue;
+        }
+        n += 1;
+        for key in names {
+            let plain = key.strip_suffix(mark).unwrap();
+            assert!(moe_vk::weight_loads::weights(plain).is_some(), "{key}");
+            let same = |t: &&&String| {
+                access[t.as_str()] == access[name.as_str()]
+                    && (0..1024).contains(&(size(name) as i64 - size(t) as i64))
+            };
+            assert!(twins[plain].iter().any(|t| same(&t)), "{key}: no twin");
+        }
+    }
+    assert!(n > 50, "{n}");
+}
+
 /// The check of barriers is worth nothing if it finds nothing: with one barrier less in every
 /// sequence, whichever it is, the walk has to stop at it.
 #[test]

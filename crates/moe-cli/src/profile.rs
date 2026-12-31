@@ -94,6 +94,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("host_read", &["lean"]),
     ("ahead", &["tables", "draft"]),
     ("mul_add", &["fma"]),
+    ("weight_loads", &["stream"]),
 ];
 
 /// The profile of this name, as JSON.
@@ -113,6 +114,11 @@ pub const CLOSE: &str = "close";
 pub const FAST: &str = "accurate-";
 /// The same for `--accuracy near`.
 pub const NEAR: &str = "near-";
+
+/// Name of the setting with `write.fast.weight_loads`, as a server starts it: with the weights of
+/// `--accuracy fast` and the screened head. Other weights and other switches of the write path
+/// share some of its kernels and keep the rest as they are ([`moe_vk::weight_loads`]).
+pub const STREAM: &str = "accurate-weight-stream";
 
 /// Everything the profile accepts, as name, profile text, context and chunk capacity: what the
 /// list of modules must cover (`moe kernels`). The preset with every context and chunk, and every
@@ -756,6 +762,16 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
             (name, text.clone(), CONTEXTS[3], CHUNKS[0])
         }));
     }
+    let mut v = preset.clone();
+    v["write"]["fast"]["weight_loads"] = "stream".into();
+    let (text, context, chunk) = (v.to_string(), CONTEXTS[3], CHUNKS[0]);
+    Profile::parse(&text).map_err(|e| format!("{STREAM}: {e}"))?;
+    out.push((
+        format!("{STREAM}/c{context}/p{chunk}"),
+        text,
+        context,
+        chunk,
+    ));
     Ok(out)
 }
 #[derive(Clone, Debug, Deserialize)]

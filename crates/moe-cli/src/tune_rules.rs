@@ -265,6 +265,12 @@ pub const SWITCHES: &[Switch] = &[
         Write("wave_load", "ahead"),
         &[Percent(WRITE, 1.0)],
     ),
+    switch(
+        "weight_loads",
+        Writing,
+        Write("weight_loads", "stream"),
+        &[Percent(WRITE, 1.0)],
+    ),
     // For one user only: with several, most passes begin with other rows than the last.
     switch(
         "ahead_tables",
@@ -439,6 +445,12 @@ pub const SWITCHES: &[Switch] = &[
         "attn_uniform_users",
         Together,
         Write("attn_uniform", "cast"),
+        &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
+    ),
+    switch(
+        "weight_loads_users",
+        Together,
+        Write("weight_loads", "stream"),
         &[Percent(TOGETHER_EN, 1.0), Percent(TOGETHER_DE, 1.0)],
     ),
     // The time between two passes: waking up, and reading what the last one left.

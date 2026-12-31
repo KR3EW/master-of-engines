@@ -2600,10 +2600,10 @@ mod tests {
             list.iter().filter(|s| s.part == p).count()
         };
         assert_eq!((part(Part::Prompts), part(Part::Writing)), (3, 3));
-        assert_eq!(names(1, false).len(), 22);
+        assert_eq!(names(1, false).len(), 23);
         // The promising ones come first in a long run too.
         assert_eq!(names(1, false)[..6], names(1, true));
-        assert_eq!(names(8, false).len(), 11);
+        assert_eq!(names(8, false).len(), 12);
         assert_eq!(
             names(4, false),
             [
@@ -2612,6 +2612,7 @@ mod tests {
                 "expert_start_all_users",
                 "attn_fetch_users",
                 "attn_uniform_users",
+                "weight_loads_users",
                 "final_stretch_users",
                 "small_ones_users",
                 "gdp_waves_users",
@@ -2744,17 +2745,21 @@ mod tests {
             // The promising one at least.
             assert!(of(users, true, true).0.len() < chosen(users, true, true).len());
         }
-        // 21 of the 30 with those that round fit; a second call takes the others.
-        assert_eq!(of(1, false, true).0.len(), 9);
+        // 21 of the 31 with those that round fit; a second call takes the others.
+        assert_eq!(of(1, false, true).0.len(), 10);
         // What docs/tuning.md says.
         for users in [1, 2, 4] {
             let (waiting, text) = of(users, false, false);
             assert!(waiting.is_empty() && text.contains("45 minutes are enough"));
         }
         let (waiting, text) = of(8, false, false);
-        let late = ["small_ones_users", "eight_rows_quad4", "gdp_waves_users"];
+        let late = [
+            "final_stretch_users",
+            "small_ones_users",
+            "eight_rows_quad4",
+        ];
         assert_eq!(waiting[..3], late);
-        assert_eq!(waiting[3..], ["mtp_context"]);
+        assert_eq!(waiting[3..], ["gdp_waves_users", "mtp_context"]);
         assert!(text.contains("The next call goes on"));
         assert!(of(8, false, true).0.contains(&"mul_add_waves_users"));
         let list = chosen(8, true, false);

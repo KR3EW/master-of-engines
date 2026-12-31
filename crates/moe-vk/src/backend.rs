@@ -1135,6 +1135,7 @@ impl VkBackend {
         let (generations, slices) = check_tuning(&tuning, &model, opts.any_expert_generation)?;
         kernels.fast = tuning.fast_choice()?;
         kernels.set_fuse(kernels.fast.mul_add);
+        kernels.set_weight_stream(kernels.fast.weight_stream);
         kernels.compiler.set_even_rows(opts.prefill.even_rows);
         let prefill_blocked = prefill_block(&generations, model.expert_layout);
         if prefill_blocked.is_some() {
@@ -1684,6 +1685,11 @@ impl VkBackend {
             None => serde_json::json!("same order as the write path"),
             Some(why) => serde_json::json!(format!("off: {why}")),
         };
+        let left = self.kernels.compiler.unstreamed();
+        if !left.is_empty() {
+            // `weight_loads = stream` with other switches: the listed kernels do not have both.
+            v["weight_loads_not_streamed"] = serde_json::json!(left);
+        }
         v
     }
 
@@ -1793,12 +1799,16 @@ impl VkBackend {
         }
         // The draft block holds its products from the start.
         let held = match &self.mtp {
-            Some(m) if self.kernels.compiler.fuse() != fast.mul_add => {
+            Some(m)
+                if self.kernels.compiler.fuse() != fast.mul_add
+                    || self.kernels.compiler.weight_stream() != fast.weight_stream =>
+            {
                 Some(m.op.products(&mut self.gpu, &mut self.kernels)?)
             }
             _ => None,
         };
         self.kernels.set_fuse(fast.mul_add);
+        self.kernels.set_weight_stream(fast.weight_stream);
         for (_, p) in self.programs.drain() {
             p.free(&mut self.gpu);
         }

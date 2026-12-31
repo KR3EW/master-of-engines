@@ -38,8 +38,8 @@ The times are computed from the speed of 0.2.0, not measured. Near the limit not
 with what is left. The switch that promises most is measured first. Before the model is loaded, `moe tune` says how many
 switches it has time for and which have to wait, and at the end which are still open.
 
-- Without `--allow-rounding` one call should do for everything, with two exceptions. With eight users four switches may
-  have to wait: `small_ones_users`, `eight_rows_quad4`, `gdp_waves_users` and `mtp_context`. With four users more switches
+- Without `--allow-rounding` one call should do for everything, with two exceptions. With eight users five switches may
+  have to wait: `final_stretch_users`, `small_ones_users`, `eight_rows_quad4`, `gdp_waves_users` and `mtp_context`. With four users more switches
   follow if `--pass-rule cost` wins, and some of them can wait too.
 - With `--allow-rounding` one or four users may need a second call, and eight users may need three calls.
 - `--quick` with eight users has time for one switch only, `join_prompts`. It promises most there, by far. For everything
@@ -101,7 +101,8 @@ With `--users`, everybody writes English first and then everybody German, and bo
 drafts are accepted at other rates. A switch such as `--pass-rule cost` wins if one language reaches the threshold and the
 other does not get clearly slower. `attn_fetch` and `attn_uniform` are measured again with several users
 (`attn_fetch_users`, `attn_uniform_users`), because passes of four and eight rows spend more time in the attention. They
-need 1 % in one of the two languages, as do two more: `final_stretch_users` is `final_stretch_us` = 300, and
+need 1 % in one of the two languages, as do three more: `weight_loads_users` is `weight_loads` = `stream`,
+`final_stretch_users` is `final_stretch_us` = 300, and
 `small_ones_users` is `host_read` = `lean`, `head_scan` = `copy` and `moe_up` = `first` at once, because each alone is too
 small to be seen. `expert_start` is measured with eight users, and with four as described below, and has to make a pass 1 ms shorter.
 Its other value, `all`, is measured with one user (`expert_start_all`) and with two or four (`expert_start_all_users`), and

@@ -71,17 +71,29 @@ impl Kernels {
         let Some(walk) = gpu.cache_walk() else {
             return out;
         };
+        let mut run = std::collections::HashSet::new();
         for (id, (number, key)) in (0..).zip(&walk.pipelines) {
             if let Some((source, keys)) = (*number as usize)
                 .checked_sub(1)
                 .and_then(|i| out.get_mut(i))
             {
-                source.uneven |= walk.uneven.get(&id).copied().unwrap_or(0);
-                if !keys.contains(key) {
-                    keys.push(key.clone());
+                if let Some(uneven) = walk.uneven.get(&id) {
+                    source.uneven |= uneven;
+                    run.insert(source.module.clone());
+                }
+                // Pipelines keep the name of the kernel; which form of it this is, the source says.
+                let form = crate::weight_loads::listed(&source.glsl);
+                let key = format!("{key}{}", form.map_or("", |_| crate::weight_loads::MARK));
+                if !keys.contains(&key) {
+                    keys.push(key);
                 }
             }
         }
+        // Some kernels are made and then replaced by another one before anything is recorded with
+        // them. In this form they need no place in the list: without one they stay as they are.
+        out.retain(|(s, _)| {
+            crate::weight_loads::listed(&s.glsl).is_none() || run.contains(&s.module)
+        });
         out
     }
 
@@ -91,6 +103,15 @@ impl Kernels {
     pub fn set_fuse(&mut self, on: bool) {
         if self.compiler.fuse() != on {
             self.compiler.set_fuse(on);
+            self.ids.clear();
+            self.made.clear();
+        }
+    }
+
+    /// The same for [`crate::weight_loads`].
+    pub fn set_weight_stream(&mut self, on: bool) {
+        if self.compiler.weight_stream() != on {
+            self.compiler.set_weight_stream(on);
             self.ids.clear();
             self.made.clear();
         }
