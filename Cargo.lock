@@ -764,6 +764,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moe-grammar"
+version = "0.3.1"
+dependencies = [
+ "moe-tokenizer",
+ "serde_json",
+]
+
+[[package]]
 name = "moe-image"
 version = "0.3.1"
 dependencies = [
