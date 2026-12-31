@@ -58,6 +58,9 @@ Fixed, all of it also in 0.3.1:
 - `moe tune` took a damaged file of results for an empty one and lost all measurements, among them which switch had ended the
   program. The file is kept now. A second Ctrl-C, a short call after a long one, and a change of the power settings no longer
   spoil the result either.
+- Packed weights did not always notice another model in the same directory, for example one of which only some layers were trained
+  further, and old weights then ran together with new ones. A small file beside them now says what they were made from. After a
+  copy of the model the first start reads about 7 GB once more to compare, and says so.
 - `moe tune` measured with the unpacked weights if packing failed, and `moe logits` went on with another model of the same size
   after an interruption. Both now notice.
 - The cache for packed weights was too small for all three accuracies: the third one silently removed the first. It now holds
