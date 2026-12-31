@@ -381,18 +381,21 @@ fn block_rows(page: usize, size: usize) -> std::ops::Range<usize> {
 
 /// Whole pages and states one by one ([`moe_core::Backend::read_page`]).
 impl VkBackend {
-    /// The key/value and indexer spans of rows of one store.
+    /// The key/value and indexer spans of rows of one store. Without drafts the rows of the block
+    /// are never computed: then they are zeros, as those a window dropped.
     fn row_spans(
         &self,
         c: ConversationId,
         store: usize,
         rows: std::ops::Range<usize>,
     ) -> Result<Vec<Span>> {
+        let block = store >= self.attn.len();
         let store = self
             .image_stores()
             .nth(store)
             .ok_or_else(|| Error::Range("no such store".into()))?;
         let shape = store.shape();
+        let none = block && store.len(c) == Some(0);
         let mut out = Vec::new();
         if rows.is_empty() {
             return Ok(out);
@@ -400,7 +403,10 @@ impl VkBackend {
         // Page by page: neighbours may be joined to one run, and the order of the words must not
         // depend on where the pages lie.
         let page = self.opts.page_tokens as usize;
-        let first = store.first(c).unwrap_or(0) as usize;
+        let first = match store.first(c) {
+            _ if none => rows.end,
+            first => first.unwrap_or(0) as usize,
+        };
         let mut from = rows.start;
         while from < rows.end {
             let to = ((from / page + 1) * page).min(rows.end);
@@ -552,7 +558,8 @@ impl VkBackend {
         let last_hidden = rest[..hidden].iter().map(|w| f32::from_bits(*w)).collect();
         let cv = self.conv(c)?;
         let (len, slot) = (cv.tokens.len(), cv.slot);
-        if mtp_len + 1 != len && self.mtp.is_some() {
+        // None at all: it was written without drafts.
+        if mtp_len + 1 != len && mtp_len != 0 && self.mtp.is_some() {
             return Err(short());
         }
         let whole = len / self.opts.page_tokens as usize * self.opts.page_tokens as usize;
@@ -563,6 +570,11 @@ impl VkBackend {
             whole.saturating_sub(1).min(mtp_len)..mtp_len,
         )?);
         self.put_all(&spans, state)?;
+        if mtp_len == 0
+            && let Some(m) = &mut self.mtp
+        {
+            m.store.truncate(c, 0)?;
+        }
         let cv = self
             .convs
             .get_mut(&c)

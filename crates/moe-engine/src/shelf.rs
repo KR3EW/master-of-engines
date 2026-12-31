@@ -261,6 +261,46 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+/// The same in place of one that an interrupted write left.
+fn fresh_file(path: &Path) -> io::Result<fs::File> {
+    match private_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(path)?;
+            private_file(path)
+        }
+        other => other,
+    }
+}
+
+/// Makes a small file. Whatever happens on the way, it is not there or it is whole.
+fn whole_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let written = (|| {
+        let mut f = fresh_file(&temporary)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&temporary, path)?;
+        // The new name has to outlast a power cut as well. Not every file system can say so.
+        if let Some(dir) = path.parent() {
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// Whether what could not be read is lost: the file is gone, or the disk has a bad place there.
+/// Everything else, too many open files, say, may be over the next time.
+fn is_lost(e: &io::Error) -> bool {
+    /// `EIO` on every Unix.
+    const BAD_PLACE: i32 = 5;
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(BAD_PLACE)
+}
+
 #[cfg(unix)]
 fn only_owner(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -347,7 +387,8 @@ impl Shelf {
                 }
             }
             Keep::Restarts => match fs::read(&key_path) {
-                Ok(bytes) => {
+                // An empty one is what a kill left before the key was in it: it opened nothing.
+                Ok(bytes) if !bytes.is_empty() => {
                     if !only_owner(&key_path)? {
                         return Err(ShelfError::Setup(format!(
                             "{} is open to other users",
@@ -358,14 +399,12 @@ impl Shelf {
                         .try_into()
                         .map_err(|_| ShelfError::Setup("the key file is damaged".into()))?
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {
                     let key = random()?;
-                    let mut f = private_file(&key_path)?;
-                    f.write_all(&key)?;
-                    f.sync_all()?;
+                    whole_file(&key_path, &key)?;
                     key
                 }
-                Err(e) => return Err(e.into()),
             },
         };
         // One secret, two keys.
@@ -406,7 +445,7 @@ impl Shelf {
             )));
         }
         let probe = config.dir.join(format!("probe-{}", std::process::id()));
-        private_file(&probe)?;
+        fresh_file(&probe)?;
         fs::remove_file(&probe)?;
         Ok(())
     }
@@ -455,8 +494,9 @@ impl Shelf {
         }
         let mut found = Vec::new();
         for (name, bytes) in heads {
-            // Of another key, or damaged: `get` removes it.
+            // Of another key, or damaged.
             let Ok((body, _)) = self.get('h', &name, bytes) else {
+                let _ = fs::remove_file(self.path('h', &name));
                 continue;
             };
             let head = Head::parse(name, &body);
@@ -480,6 +520,7 @@ impl Shelf {
                 continue;
             }
             let Ok((body, seal)) = self.get('s', &name, bytes) else {
+                let _ = fs::remove_file(self.path('s', &name));
                 continue;
             };
             let Some((point, rest)) = split_state(name, &body) else {
@@ -497,6 +538,9 @@ impl Shelf {
             found.push((time, head, 0));
         }
         found.sort_unstable_by_key(|(time, head, _)| (*time, head.point.name));
+        for (_, head, _) in &found {
+            self.drop_cut_pages(&head.point.pages);
+        }
         for (_, head, bytes) in found {
             let foreign = head.mark != self.mark();
             self.add_state(head, bytes, foreign);
@@ -524,6 +568,29 @@ impl Shelf {
             }
         }
         Ok(())
+    }
+
+    /// Removes those of a state's `pages` that lost their end. After a power cut the files written
+    /// last may have their names and not all of their bytes. Known now, the state before is gone on
+    /// from; found out while reading, all would be read again. All pages behind the first one have
+    /// the same size, the one most of them have, and the first one may be a little smaller.
+    fn drop_cut_pages(&mut self, pages: &[Name]) {
+        let size = |name: &Name| self.pages.get(name).copied();
+        let mut sizes: HashMap<u64, usize> = HashMap::new();
+        for bytes in pages.iter().skip(1).filter_map(size) {
+            *sizes.entry(bytes).or_insert(0) += 1;
+        }
+        let most = sizes.into_iter().max_by_key(|(bytes, n)| (*n, *bytes));
+        let whole = most.map_or(0, |(bytes, _)| bytes);
+        let cut = |(i, name): &(usize, &Name)| {
+            size(name).is_some_and(|n| n <= (HEAD + TAG) as u64 || *i > 0 && n != whole)
+        };
+        let cut: Vec<Name> = (pages.iter().enumerate().filter(cut))
+            .map(|(_, name)| *name)
+            .collect();
+        for name in &cut {
+            self.remove_page(name);
+        }
     }
 
     /// Counts a state in; `more`: bytes of its head.
@@ -573,6 +640,15 @@ impl Shelf {
         {
             self.day.1 = bytes;
         }
+    }
+
+    /// Writes the count over the one before, which has the same length: never an empty file first,
+    /// which is all that a full disk or a kill would leave, and with it a new day's worth of bytes.
+    fn write_day(&self) -> io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        let options = options.write(true).create(true).truncate(false);
+        let mut file = options.open(self.config.dir.join(DAY_FILE))?;
+        file.write_all(format!("{:020} {:020}\n", self.day.0, self.day.1).as_bytes())
     }
 
     /// Bytes on disk.
@@ -723,6 +799,8 @@ impl Shelf {
             .map(|e| (e.point.len, e.point.name))
             .collect();
         line.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
+        // Pages of one that was interrupted wait for the next time.
+        let waiting = self.loose.clone();
         let mut gone = 0;
         let mut kept = line.first().map_or(0, |(len, _)| *len);
         for i in 1..line.len() {
@@ -735,7 +813,10 @@ impl Shelf {
                 gone += 1;
             }
         }
-        self.drop_loose_pages();
+        let useless: Vec<Name> = self.loose.difference(&waiting).copied().collect();
+        for name in &useless {
+            self.remove_page(name);
+        }
         gone
     }
 
@@ -785,6 +866,9 @@ impl Shelf {
         if self.pages.contains_key(name) {
             return Ok(false);
         }
+        if !self.whole_fits(name, (HEAD + words.len() * 4 + TAG) as u64) {
+            return Err(ShelfError::Limit);
+        }
         let mut body = Vec::with_capacity(words.len() * 4 + TAG);
         body.extend(words.iter().flat_map(|w| w.to_le_bytes()));
         let (bytes, _) = self.put('p', name, body)?;
@@ -793,6 +877,22 @@ impl Shelf {
             self.loose.insert(*name);
         }
         Ok(true)
+    }
+
+    /// Whether the state that is being written, with the page `name` of `bytes`, can be whole within
+    /// the limits. One that cannot is not begun: others would go for it, and the bytes of the day.
+    fn whole_fits(&self, name: &Name, bytes: u64) -> bool {
+        // As large as the largest there is.
+        let own = self.points.values().filter(|e| !e.foreign);
+        let state = own.map(|e| e.bytes).max().unwrap_or(0);
+        let today = (self.config.max_bytes_per_day).saturating_sub(self.written_today());
+        let mut held = self.held.iter().filter(|p| p.pages.contains(name));
+        held.all(|p| {
+            let need = |pages: usize| (pages as u64).saturating_mul(bytes).saturating_add(state);
+            let missing = || p.pages.iter().filter(|p| !self.pages.contains_key(*p));
+            let all = need(p.pages.len());
+            all <= self.config.max_bytes && (all <= today || need(missing().count()) <= today)
+        })
     }
 
     /// Puts a state away: `words` is whatever the backend needs besides the whole pages.
@@ -896,7 +996,9 @@ impl Shelf {
         if self.day.0 != day {
             self.day = (day, 0);
         }
-        if self.day.1 + bytes > self.config.max_bytes_per_day || bytes > self.config.max_bytes {
+        if self.day.1.saturating_add(bytes) > self.config.max_bytes_per_day
+            || bytes > self.config.max_bytes
+        {
             return Err(ShelfError::Limit);
         }
         self.shrink_to(self.config.max_bytes - bytes);
@@ -924,13 +1026,7 @@ impl Shelf {
         let temporary = path.with_extension("tmp");
         let begun = Instant::now();
         let written = (|| {
-            let mut f = match private_file(&temporary) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    fs::remove_file(&temporary)?;
-                    private_file(&temporary)?
-                }
-                other => other?,
-            };
+            let mut f = fresh_file(&temporary)?;
             f.write_all(magic)?;
             f.write_all(&nonce)?;
             f.write_all(&body)?;
@@ -943,10 +1039,7 @@ impl Shelf {
         // What was tried counts: it wore the disk.
         self.day.1 += bytes;
         self.traffic.written += bytes;
-        let _ = fs::write(
-            self.config.dir.join(DAY_FILE),
-            format!("{} {}\n", self.day.0, self.day.1),
-        );
+        let _ = self.write_day();
         self.traffic.write_s += begun.elapsed().as_secs_f64();
         if let Err(e) = written {
             let _ = fs::remove_file(&temporary);
@@ -957,7 +1050,7 @@ impl Shelf {
     }
 
     /// Reads and opens a record: what is in it, and its last bytes. One that does not open is
-    /// removed.
+    /// removed; one that cannot be read now stays ([`is_lost`]).
     fn get(&mut self, kind: char, name: &Name, bytes: u64) -> Result<(Vec<u8>, [u8; TAG])> {
         let begun = Instant::now();
         let read = (|| {
@@ -990,7 +1083,12 @@ impl Shelf {
             Ok((body, tag))
         });
         self.traffic.open_s += begun.elapsed().as_secs_f64();
-        if opened.is_err() {
+        let useless = match &opened {
+            Ok(_) => false,
+            Err(ShelfError::Io(e)) => is_lost(e),
+            Err(_) => true,
+        };
+        if useless {
             match kind {
                 'p' => self.remove_page(name),
                 's' if self.points.contains_key(name) => self.remove_state(name),

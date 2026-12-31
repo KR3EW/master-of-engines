@@ -1233,7 +1233,7 @@ fn note_saved<B: Backend>(
     } else {
         counters.save_errors += 1;
         if same {
-            on_disk.refused.insert(conv, len);
+            on_disk.refuse(conv, len);
         }
     }
     if on_disk.urgent == Some(conv) {
@@ -1878,7 +1878,13 @@ impl<B: Backend> Worker<B> {
             && config.exact_reuse.is_some()
             && let Some(page) = core.borrow().backend.page_size()
         {
-            match Disk::start(options.shelf.clone(), page, options.under_way) {
+            let mut shelf = options.shelf.clone();
+            // A conversation without the rows of the block that proposes drafts cannot go on with
+            // it, nor the other way round: each kind is read again from its text by the other.
+            if mtp_depth == 0 && core.borrow().backend.desc().mtp.is_some() {
+                shelf.origin.push_str("\ndrafts: without the block");
+            }
+            match Disk::start(shelf, page, options.under_way) {
                 Ok(started) => disk = Some(started),
                 Err(e) => {
                     use std::io::Write as _;
@@ -1890,6 +1896,7 @@ impl<B: Backend> Worker<B> {
             min_tokens: config.disk.as_ref().map_or(0, |o| o.min_tokens.max(1)),
             saved: HashMap::new(),
             refused: HashMap::new(),
+            refused_since: None,
             gone: HashMap::new(),
             urgent: None,
             page_bytes: 0,
@@ -3189,6 +3196,9 @@ impl<B: Backend> Worker<B> {
             return;
         };
         stage::at_disk(stage::AtDisk::Looks);
+        if let Some(on_disk) = &mut self.core.borrow_mut().on_disk {
+            on_disk.forgive();
+        }
         let begun = Instant::now();
         let others = self.driver.active() > 0;
         while let Some(answer) = disk.answer() {

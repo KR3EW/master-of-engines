@@ -92,10 +92,21 @@ impl Drop for Shelf {
 }
 
 fn start(vk: VkBackend, users: usize, shelf: Option<(&Shelf, Keep)>) -> Engine {
+    start_with(vk, users, shelf, Policy::OneOrTwo, true)
+}
+
+fn start_with(
+    vk: VkBackend,
+    users: usize,
+    shelf: Option<(&Shelf, Keep)>,
+    draft: Policy,
+    mtp: bool,
+) -> Engine {
     Engine::start(
         vk,
         EngineConfig {
-            draft: Policy::OneOrTwo,
+            draft,
+            mtp,
             pass_rule: PassRule::Cost,
             max_rows_per_pass: 8,
             max_active: users,
@@ -234,6 +245,67 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     while !done() {
         assert!(Instant::now() < end, "{what}");
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Without the block that proposes drafts (`--draft off`, `--draft-sources lookup`) its rows are
+/// never computed. The conversations go to disk and come back all the same.
+#[test]
+fn conversations_without_draft_rows_go_to_disk_and_come_back() {
+    let Some((dir, segment)) = segment(StorePrecision::F32) else {
+        return;
+    };
+    for (name, draft) in [("off", Policy::Off), ("lookup", Policy::OneOrTwo)] {
+        let shelf = Shelf::new(&format!("no-drafts-{name}"));
+        let run = || {
+            let vk = open(&dir, StorePrecision::F32, RESERVE + 30 * segment);
+            start_with(vk, 1, Some((&shelf, Keep::Restarts)), draft, false)
+        };
+        let mut chat = words(7, 4000);
+        let engine = run();
+        assert_eq!(turn(&engine, &mut chat), 4000);
+        let done = || engine.stats().disk_saved + engine.stats().disk_errors > 0;
+        wait("it is written, or not", done);
+        assert_eq!(engine.stats().disk_errors, 0, "{name}");
+        drop(engine);
+        let engine = run();
+        let read = turn(&engine, &mut chat);
+        let stats = engine.stats();
+        assert!(read < 600, "{name}: {read} read again");
+        assert_eq!((stats.disk_fetched, stats.disk_errors), (1, 0), "{name}");
+        // It goes on, and to disk once more.
+        wait("the next turn is written", || engine.stats().disk_saved > 0);
+        assert!(turn(&engine, &mut chat) < 600, "{name}");
+        assert_eq!(engine.stats().failed, 0, "{name}");
+    }
+}
+
+/// A restart switches drafts on or off. What was saved the other way is read again from its text;
+/// whoever switches back finds what was saved before.
+#[test]
+fn drafts_switched_over_a_restart_read_again_and_never_go_on_with_missing_rows() {
+    let Some((dir, segment)) = segment(StorePrecision::F32) else {
+        return;
+    };
+    for first in [true, false] {
+        let shelf = Shelf::new(&format!("switched-{first}"));
+        let mut chat = words(8, 4000);
+        for (n, mtp) in [first, !first, first].into_iter().enumerate() {
+            let vk = open(&dir, StorePrecision::F32, RESERVE + 30 * segment);
+            let shelved = Some((&shelf, Keep::Restarts));
+            let engine = start_with(vk, 1, shelved, Policy::OneOrTwo, mtp);
+            let len = chat.len();
+            // The last start asks for the text the first one saved, and a little more.
+            let read = turn(&engine, &mut chat);
+            match n {
+                2 => assert!(read < 600, "{first}: {read} read again"),
+                _ => assert_eq!(read, len, "{first}, start {n}"),
+            }
+            let done = || engine.stats().disk_saved + engine.stats().disk_errors > 0;
+            wait("it is written, or not", done);
+            let stats = engine.stats();
+            assert_eq!((stats.failed, stats.disk_errors), (0, 0), "{first}");
+        }
     }
 }
 

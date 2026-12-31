@@ -208,9 +208,9 @@ pub(crate) enum Answer {
     State(Vec<u32>, Traffic),
     /// A record is damaged or gone.
     Failed,
-    /// The states of these conversations are not on disk any more: others needed the space, or a
-    /// longer conversation with the same beginning replaced them. Comes before the answer to the
-    /// order that did it.
+    /// The states of these conversations are not on disk any more: others needed the space, a
+    /// longer conversation with the same beginning replaced them, or a page was damaged. Comes
+    /// before the answer to the order that did it.
     Gone(Vec<u64>),
 }
 
@@ -345,8 +345,10 @@ pub(crate) struct OnDisk {
     pub(crate) min_tokens: usize,
     /// Conversation and the length of the state that is there.
     pub(crate) saved: HashMap<u64, usize>,
-    /// Lengths that could not be written; not tried again.
+    /// Lengths that could not be written; not tried again for [`REFUSED_FOR`].
     pub(crate) refused: HashMap<u64, usize>,
+    /// Since when there are any.
+    pub(crate) refused_since: Option<Instant>,
     /// Lengths that were on disk and had to go. They are written again only when their memory is
     /// needed: ahead of time two conversations could push each other out for ever.
     pub(crate) gone: HashMap<u64, usize>,
@@ -359,7 +361,25 @@ pub(crate) struct OnDisk {
     pub(crate) pace: (f64, f64),
 }
 
+/// How long what could not be written is left alone. Then the disk may have room again, or a new
+/// day has begun.
+const REFUSED_FOR: Duration = Duration::from_secs(3600);
+
 impl OnDisk {
+    /// A conversation could not be written at this length.
+    pub(crate) fn refuse(&mut self, conv: u64, len: usize) {
+        self.refused.insert(conv, len);
+        self.refused_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Lets everything be tried again that was refused long enough ago.
+    pub(crate) fn forgive(&mut self) {
+        if (self.refused_since).is_some_and(|since| since.elapsed() >= REFUSED_FOR) {
+            self.refused.clear();
+            self.refused_since = None;
+        }
+    }
+
     /// Whether a conversation with its last checkpoint at `len` should be written first.
     pub(crate) fn wants(&self, conv: u64, len: usize) -> bool {
         len >= self.min_tokens
@@ -790,7 +810,11 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
                 }
             }
         };
-        if matches!(answer, Answer::Wrote { .. } | Answer::Kept { .. }) {
+        // A damaged page may have been a part of others too.
+        if matches!(
+            answer,
+            Answer::Wrote { .. } | Answer::Kept { .. } | Answer::Failed
+        ) {
             let there = |point: &Point| shelf.has_point(&point.name);
             let gone: Vec<u64> = (known.iter())
                 .filter(|(_, point)| !there(point))
@@ -852,6 +876,7 @@ mod tests {
             min_tokens: 8192,
             saved: HashMap::from([(1, 490_000), (2, 60_000)]),
             refused: HashMap::new(),
+            refused_since: None,
             gone: HashMap::new(),
             urgent: None,
             page_bytes: 5_900_000,
@@ -962,6 +987,59 @@ mod tests {
         assert!(matches!(next(), Some(Answer::State(..))));
         // Nothing was found for this one: that has to be said, for somebody waits.
         orders.send(vec![Order::Fetch { conv: 2 }]).unwrap();
+        assert!(matches!(next(), Some(Answer::Failed)));
+        drop(orders);
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page two conversations share turns out to be damaged when one of them comes back. The other
+    /// one is in memory and believed to be on disk: its memory would be given away for nothing.
+    #[test]
+    fn a_damaged_page_is_told_of_all_that_need_it() {
+        let dir = std::env::temp_dir().join(format!("moe-disk-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shelf = Shelf::open(ShelfConfig {
+            dir: dir.clone(),
+            keep: crate::shelf::Keep::Run,
+            max_bytes: 1 << 24,
+            max_bytes_per_day: 1 << 24,
+            page: 2,
+            origin: "x".into(),
+        })
+        .unwrap();
+        for tokens in [[1, 2, 3], [1, 2, 4]] {
+            let p = shelf.point(&tokens);
+            shelf.hold(&p);
+            shelf.put_page(&p.pages[0], &[7, 8]).unwrap();
+            shelf.put_point(&p, &[11]).unwrap();
+            shelf.release(&p.name);
+        }
+        let (orders, inbox) = channel();
+        let (outbox, answers) = channel();
+        let thread = std::thread::spawn(move || serve(shelf, &inbox, &outbox, &Gate::new(AHEAD)));
+        let next = || answers.recv_timeout(Duration::from_secs(5)).ok();
+        let plan = Order::Plan {
+            conv: 1,
+            tokens: vec![1, 2, 3],
+            alive: vec![1],
+        };
+        orders.send(vec![plan]).unwrap();
+        assert!(matches!(next(), Some(Answer::Plan { there: true, .. })));
+        orders.send(vec![Order::Leave]).unwrap();
+        for file in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap()) {
+            if file.file_name().to_string_lossy().starts_with("p-") {
+                std::fs::write(file.path(), "damaged").unwrap();
+            }
+        }
+        let find = Order::Find {
+            prompt: vec![1, 2, 4, 5],
+            limit: 3,
+            above: 0,
+        };
+        orders.send(vec![find, Order::Fetch { conv: 2 }]).unwrap();
+        assert!(matches!(next(), Some(Answer::Found(3))));
+        assert!(matches!(next(), Some(Answer::Gone(convs)) if convs == [1]));
         assert!(matches!(next(), Some(Answer::Failed)));
         drop(orders);
         thread.join().unwrap();

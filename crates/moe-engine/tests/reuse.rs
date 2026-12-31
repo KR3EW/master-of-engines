@@ -2426,6 +2426,35 @@ fn what_the_disk_dropped_is_written_again_only_when_it_has_to_go() {
     assert!(p.stats().disk_fetched_tokens >= 2900, "{:?}", p.stats());
 }
 
+/// The disk took nothing for a while: it was full, or the limit of the day was reached. A
+/// conversation that stayed in memory meanwhile is written when an hour has passed.
+#[test]
+fn what_the_disk_refused_is_tried_again_later() {
+    let dir = Shelved::new("refused");
+    let mut p = play_disk(u64::MAX, &dir, &Limits::default());
+    // The shelf is open once the worker does its first round.
+    p.round();
+    // Nothing can be written to a directory that is not there.
+    let away = Shelved::new("refused-away");
+    std::fs::rename(&dir.0, &away.0).unwrap();
+    p.answer(&text(765, 3000), 24);
+    p.until("it is refused", |p| p.stats().disk_errors == 1);
+    std::fs::rename(&away.0, &dir.0).unwrap();
+    for _ in 0..1000 {
+        p.round();
+    }
+    assert_eq!(
+        (p.stats().disk_errors, p.stats().disk_saved),
+        (1, 0),
+        "not at once"
+    );
+    for _ in 0..61 {
+        p.rounds.go(std::time::Duration::from_secs(60));
+    }
+    p.until("it is written", |p| p.stats().disk_saved == 1);
+    assert_eq!(p.stats().disk_errors, 1);
+}
+
 /// A conversation rests before it is written, unless its memory is needed.
 #[test]
 fn a_conversation_is_written_after_a_rest_or_when_it_has_to_go() {
