@@ -337,6 +337,7 @@ fn measure(
         progress.users.entry(1).or_default().trying = Some(vec![NAME.into()]);
         progress.save(dir, key)?;
         let block = long.block(*length);
+        let block = block.and_then(|b| same_power(key, &tuned::power_now()).map(|()| b));
         let work = progress.users.entry(1).or_default();
         if !matches!(block, Err(End::Broken(_))) {
             work.trying = None;
@@ -375,9 +376,10 @@ pub(super) fn run(args: &Args) -> Result<String, String> {
     let dir = model::own_cache_dir()?;
     let key = Key::here()?;
     let mut progress = Progress::open(&dir, &key);
+    let asked = Progress::was_asked(&dir, &key);
     let work = progress.users.entry(1).or_default();
-    if let Some(what) = work.after_a_crash() {
-        say(&format!("{what} ended the last call and is left out"));
+    if let Some(what) = work.after_a_crash(asked) {
+        say(&what);
     }
     if args.fresh {
         work.long.clear();
@@ -449,10 +451,11 @@ pub(super) fn run(args: &Args) -> Result<String, String> {
         return Ok(String::new());
     }
     let stop = Arc::new(AtomicBool::new(false));
-    listen(stop.clone())?;
+    listen(stop.clone(), Progress::asked(&dir, &key))?;
     let mut long = Long::new(&machine, &prompts, &beside, &stop)?;
     let done = measure(&mut long, &left, deadline, (&dir, &key, &mut progress));
     let ended = machine.finish(long.engine);
+    Progress::was_asked(&dir, &key);
     match done {
         Ok(()) => {
             ended?;
@@ -462,6 +465,9 @@ pub(super) fn run(args: &Args) -> Result<String, String> {
             say("stopped; the same command goes on from here. The file for --tuned is as before");
             Ok(String::new())
         }
+        Err(End::Changed(e)) => Err(format!(
+            "stopped: {e}. That length does not count, and the file for --tuned is as before"
+        )),
         Err(End::Broken(e)) => Err(format!(
             "stopped: {e}. The file for --tuned is as before; --fresh tries it again"
         )),
@@ -476,7 +482,7 @@ pub(super) fn rehearse(
 ) -> Result<serde_json::Value, String> {
     let text = |e: End| match e {
         End::Asked => "stopped".to_owned(),
-        End::Broken(e) => e,
+        End::Changed(e) | End::Broken(e) => e,
     };
     let lengths = [(70_000, rules::LONG_250), (90_000, rules::LONG_500)];
     let line = line(None, &[NAME])?;

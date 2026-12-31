@@ -31,6 +31,7 @@ everything else that runs makes the measurement less certain.
 | `--minutes N` | another time limit |
 | `--allow-rounding` | also measure and switch on what [rounds differently](#switches-that-round-differently): answers may have other words |
 | `--prompt-weights original` | measure with the published weights for prompts, as `moe serve` with this option. All switches can be measured; for `dense_blocks` some copies are written again from the model files, a few seconds each time |
+| `--repeat` | measure every winner a second time before it counts; [see below](#one-of-twenty) |
 | `--fresh` | forget what earlier calls measured for this number of users |
 
 The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the next call goes on
@@ -81,15 +82,17 @@ The switch wins by the same rules as all others.
    none of them. Several gains of half a percent each are too small to be seen, their sum is not. A switch that was worse
    in both of its measurements stays out. The set wins or loses as a whole, by the rules below, and it gets one
    measurement of its own, not one per combination.
-4. **All winners together** against none of them. If they are not good together, the weakest is left out and the rest
-   is measured again. The small ones count as one.
+4. **All winners together** against none of them. If they are not good together, or clearly gain less than one of them does
+   alone, the weakest is left out and the rest is measured again. The small ones count as one. Is there no time left for
+   that, the set that an earlier call measured stays on; without one, only the best switch is on.
 
 A switch is only on if all of this holds:
 
 - Every answer has the same tokens as without it.
 - The gain reaches the threshold of the switch, and at least 1 %.
 - Both measurements with it are better than both without.
-- The gain is larger than the spread between equal measurements of the same run explains.
+- The gain is larger than the spread between equal measurements of the same run explains, and larger than the two
+  measurements without it, or the two with it, lie apart. A clock that jumps once in between is no gain.
 - Nothing else that was measured beside it got slower.
 
 With `--users`, everybody writes English first and then everybody German, and both are measured and shown apart, because
@@ -138,8 +141,15 @@ several.
 
 A small real gain can fail this. That is intended: without the fourth rule, a switch without any effect would win in
 about one of six cases. With it, simulated switches without effect won in at most one of twenty. The same holds for the
-small ones as one. If they win, each of them is on, also one that does nothing by itself: which of them it was, the
+small ones as one, which `--repeat` does not measure again. If they win, each of them is on, also one that does nothing by itself: which of them it was, the
 measurement does not say.
+
+### One of twenty
+
+One of twenty for each switch means that about every second call over all of them has a winner that does nothing. It costs
+no speed, but it is no finding either. **With `--repeat` every winner is measured a second time.** It stays one only if the
+second gain alone reaches half of what chance explains and both on average reach the threshold. Each takes about two minutes; what there is no time for follows in the next call with `--repeat`, and until
+then a winner that was measured once is on. Use it before you tell others that a switch helps.
 
 ## Switches that round differently
 
@@ -197,7 +207,9 @@ checked them again.
 
 Ctrl-C ends it after the work on the device; a second one ends it at once. What was measured stays, and the same command goes
 on from there. If the device fails or a submission takes too long, `moe tune` ends, and the switch that was being
-measured is not tried again (`--fresh` does). Temperature is not looked at: that is the job of the firmware. Power
+measured is not tried again (`--fresh` does). If the program was asked to stop and was then ended before it could, that
+switch is tried once more. If the power setting changes meanwhile, `moe tune` ends as well: the results hold for one setting.
+A file with measurements that cannot be read is kept with the ending `.damaged`, and everything is measured again. Temperature is not looked at: that is the job of the firmware. Power
 and clock are only written down.
 
 ## Sharing

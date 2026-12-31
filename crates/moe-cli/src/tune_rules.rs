@@ -590,10 +590,13 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// Four decimals, so that the file gives back the same number.
+    /// Four decimals, so that the file gives back the same number. What is no number stays out:
+    /// the file could not be read with it.
     pub fn put(&mut self, measure: &str, value: f64) {
-        self.values
-            .insert(measure.into(), (value * 1e4).round() / 1e4);
+        if value.is_finite() {
+            self.values
+                .insert(measure.into(), (value * 1e4).round() / 1e4);
+        }
     }
 }
 
@@ -621,7 +624,15 @@ pub struct Likeness {
     pub compared: usize,
     /// For each differing word: how far the less likely of the two lies behind the most likely
     /// one, in log probability without the switch.
+    #[serde(deserialize_with = "gaps")]
     pub gaps: Vec<f64>,
+}
+
+/// JSON has no word for a distance that is no number and writes `null`. Read as an error it would
+/// take every other measurement with it; as what it was, it locks its switch.
+fn gaps<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<f64>, D::Error> {
+    let list = Vec::<Option<f64>>::deserialize(from)?;
+    Ok(list.into_iter().map(|g| g.unwrap_or(f64::NAN)).collect())
 }
 
 impl Likeness {
@@ -681,6 +692,15 @@ impl Block {
             .all(|p| [x, y].iter().all(|q| sign * (q - p) * amount > 0.0));
         Some((100.0 * amount / without, amount, agree))
     }
+
+    /// Whether the gain is larger than equal measurements of this block lie apart. Over a whole
+    /// run a single jump of the clock is lost among the others, here it is half of a gain.
+    fn steady(&self, measure: &str) -> bool {
+        self.four(measure).is_some_and(|[a, b, x, y]| {
+            let gain = ((x + y) - (a + b)).abs() / 2.0;
+            gain > (a - b).abs().max((x - y).abs())
+        })
+    }
 }
 
 pub fn higher_is_better(measure: &str) -> bool {
@@ -730,6 +750,8 @@ pub enum Verdict {
     NotFaster,
     /// Better on average, but not beyond the spread of equal measurements.
     WithinNoise,
+    /// Faster by this many percent, but not when it was measured again (`--repeat`).
+    NotAgain(f64),
     /// Faster or, beside a gain in something else, slower, but in passes of other rows, which
     /// chance can do as well.
     OtherRows(String),
@@ -751,6 +773,9 @@ impl Verdict {
             Verdict::Faster(g) => format!("faster by {g:.1} %"),
             Verdict::NotFaster => "not faster, or by too little".into(),
             Verdict::WithinNoise => "unclear: within the spread of equal measurements".into(),
+            Verdict::NotAgain(g) => {
+                format!("unclear: faster by {g:.1} % at first, but not when measured again")
+            }
             Verdict::SlowerElsewhere(m) => format!("faster, but {m} got worse"),
             Verdict::OtherRows(rows) => format!(
                 "unclear: the passes had other rows, which alone changes the speed ({rows})"
@@ -800,7 +825,7 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
             continue;
         }
         match noise(measure) {
-            Some(n) if agree && percent > n.bar(s.needs.len()) => {
+            Some(n) if agree && block.steady(measure) && percent > n.bar(s.needs.len()) => {
                 // The time of a pass is one of equal rows.
                 if uneven && by_speed(measure) {
                     by_rows = true;
@@ -829,6 +854,47 @@ pub fn judge(s: &Switch, block: &Block, blocks: &[&Block], allow_rounding: bool)
         return Verdict::RoundsDifferently(best);
     }
     Verdict::Faster(best)
+}
+
+/// The verdict on a switch that was faster and was measured `again`. Of many switches without
+/// any effect one of twenty is faster by chance; that it is once more is rare. The second gain
+/// alone has to reach half of what chance explains, and both on average the threshold.
+pub fn judge_again(
+    s: &Switch,
+    first: &Block,
+    again: &Block,
+    blocks: &[&Block],
+    allow_rounding: bool,
+) -> Verdict {
+    let once = judge(s, first, blocks, allow_rounding);
+    let Verdict::Faster(best) = once else {
+        return once;
+    };
+    let second = judge(s, again, blocks, allow_rounding);
+    if matches!(
+        second,
+        Verdict::OtherTokens
+            | Verdict::MoreThanRounding(_)
+            | Verdict::OtherRows(_)
+            | Verdict::SlowerElsewhere(_)
+    ) {
+        return second;
+    }
+    let means = s.needs.iter().filter_map(|need| {
+        let (Percent(measure, least) | Amount(measure, least)) = *need;
+        let (p, a, _) = first.gain(measure)?;
+        let (q, b, _) = again.gain(measure)?;
+        let bar = Noise::of(blocks.iter().copied(), measure)?.bar(s.needs.len());
+        let mean = (p + q) / 2.0;
+        let reached = match need {
+            Percent(..) => mean,
+            Amount(..) => (a + b) / 2.0,
+        };
+        (reached >= least && mean >= LEAST && q > bar / 2.0).then_some(mean)
+    });
+    means
+        .reduce(f64::max)
+        .map_or(Verdict::NotAgain(best), Verdict::Faster)
 }
 
 /// Whether the number of rows of the passes changes this measure.
@@ -880,7 +946,7 @@ pub fn small(
     let member = |s: &&Switch| {
         let undecided = matches!(
             verdicts.get(s.name),
-            Some(Verdict::NotFaster | Verdict::WithinNoise)
+            Some(Verdict::NotFaster | Verdict::WithinNoise | Verdict::NotAgain(_))
         );
         let gain = blocks.get(s.name).and_then(|b| b.gain(WRITE));
         let worse = |(percent, _, agree): (f64, f64, bool)| agree && percent < 0.0;
@@ -944,8 +1010,14 @@ pub fn won(s: &Switch, verdicts: &BTreeMap<String, Verdict>) -> Vec<&'static str
 }
 
 /// Whether all winners at once are as good as they were one by one: the same tokens, nothing
-/// clearly slower and something clearly faster.
-pub fn judge_together(block: &Block, blocks: &[&Block], names: &[&str]) -> Result<(), String> {
+/// clearly slower, something clearly faster, and no gain clearly smaller than that of one of them
+/// `alone`.
+pub fn judge_together(
+    block: &Block,
+    blocks: &[&Block],
+    names: &[&str],
+    alone: &BTreeMap<String, Block>,
+) -> Result<(), String> {
     let rounds = names.iter().any(|n| find(n).is_some_and(|s| s.rounds));
     if block.before.answers != block.after.answers || block.first.answers != block.second.answers {
         return Err("answers are not repeatable".into());
@@ -962,11 +1034,27 @@ pub fn judge_together(block: &Block, blocks: &[&Block], names: &[&str]) -> Resul
         Some(unclear) => return Err(unclear.text()),
         None => {}
     }
-    let gains = |m: &&String| {
-        let noise = Noise::of(blocks.iter().copied(), m);
-        matches!((block.gain(m), noise), (Some((percent, _, true)), Some(n))
-            if percent >= LEAST && percent > n.bar(1))
+    let clear = |b: &Block, m: &str| {
+        let bar = Noise::of(blocks.iter().copied(), m)?.bar(1);
+        let (percent, _, agree) = b.gain(m)?;
+        let clear = agree && b.steady(m) && percent >= LEAST && percent > bar;
+        clear.then_some((percent, bar))
     };
+    let gains = |m: &&String| clear(block, m).is_some();
+    for (name, one) in names.iter().filter_map(|n| alone.get_key_value(*n)) {
+        let measures = one.before.values.keys().filter(|m| counts(m));
+        for m in measures.filter(|m| !(uneven && by_speed(m))) {
+            let (Some((most, bar)), Some((all, ..))) = (clear(one, m), block.gain(m)) else {
+                continue;
+            };
+            // Both gains spread, so their difference does by the root of two.
+            if one.upon.is_empty() && most - all > (bar * std::f64::consts::SQRT_2).max(LEAST) {
+                return Err(format!(
+                    "{m} gains {all:.1} %, and {most:.1} % with {name} alone"
+                ));
+            }
+        }
+    }
     let measures = block.before.values.keys().filter(|m| counts(m));
     let faster: Vec<&String> = measures.filter(gains).collect();
     if faster.iter().any(|m| !(uneven && by_speed(m))) {
@@ -1264,6 +1352,76 @@ mod tests {
         );
     }
 
+    /// A clock that jumps once within a measurement gives half of the jump as a gain. Among many
+    /// quiet measurements the spread of the run does not show it.
+    #[test]
+    fn a_jump_of_the_clock_is_no_gain() {
+        let quiet = block(WRITE, 100.0, 0.2);
+        let mut all = vec![&quiet; 12];
+        let mut jump = block(WRITE, 104.05, 0.1);
+        jump.after = jump.first.clone();
+        jump.after.values.insert(WRITE.into(), 104.0);
+        all.push(&jump);
+        let v = judge(find("join").unwrap(), &jump, &all, false);
+        assert_eq!(v, Verdict::WithinNoise);
+        assert!(judge_together(&jump, &all, &["join"], &BTreeMap::new()).is_err());
+    }
+
+    /// Two that get in each other's way are worse together than the better one alone.
+    #[test]
+    fn a_set_is_no_worse_than_one_of_it_alone() {
+        let one = |v| block(WRITE, v, 0.1);
+        let alone = BTreeMap::from([("join".into(), one(106.0)), ("moe_up".into(), one(102.0))]);
+        let of = |v: f64| {
+            let b = one(v);
+            judge_together(&b, &[&b, &b, &b], &["join", "moe_up"], &alone)
+        };
+        assert!(of(108.0).is_ok());
+        // Smaller by less than one percent is no difference.
+        assert!(of(105.5).is_ok());
+        assert!(of(103.0).unwrap_err().contains("with join alone"));
+        let noisy = block(WRITE, 104.0, 2.0);
+        assert!(judge_together(&noisy, &[&noisy], &["join", "moe_up"], &alone).is_err());
+    }
+
+    /// A distance that is no number locks its switch, also after it was written and read, and
+    /// takes nothing else with it.
+    #[test]
+    fn a_distance_that_is_no_number_can_be_read_back() {
+        let mut b = block(FILES, 130.0, 0.1);
+        for gap in [f64::NAN, f64::INFINITY] {
+            b.likeness = Some(Likeness {
+                answers: 2,
+                compared: 100,
+                gaps: vec![0.1, gap],
+            });
+            let text = serde_json::to_string(&b).unwrap();
+            let back: Block = serde_json::from_str(&text).expect("the state can be read");
+            assert_eq!(back.first, b.first);
+            assert!(back.likeness.unwrap().check().is_err());
+        }
+        let mut r = Reading::default();
+        r.put(WRITE, f64::INFINITY);
+        assert!(r.values.is_empty());
+    }
+
+    /// Measured again: what is there once more stays, chance does not.
+    #[test]
+    fn a_second_measurement_takes_back_what_was_chance() {
+        let s = find("join").unwrap();
+        let first = block(WRITE, 103.0, 0.5);
+        let of = |again: &Block| judge_again(s, &first, again, &[&first, again, &first], false);
+        assert!(matches!(of(&block(WRITE, 102.6, 0.5)), Verdict::Faster(g) if g < 3.0));
+        assert!(matches!(
+            of(&block(WRITE, 100.1, 0.5)),
+            Verdict::NotAgain(_)
+        ));
+        assert!(matches!(of(&block(WRITE, 97.0, 0.5)), Verdict::NotAgain(_)));
+        let mut other = block(WRITE, 103.0, 0.5);
+        other.second.answers.insert("a".into(), "x".into());
+        assert_eq!(of(&other), Verdict::OtherTokens);
+    }
+
     #[test]
     fn other_tokens_end_it() {
         let mut b = block(WRITE, 120.0, 0.1);
@@ -1308,8 +1466,8 @@ mod tests {
         kept.second.answers = b.first.answers.clone();
         kept.likeness = b.likeness.clone();
         assert_eq!(verdict("join", &kept), Verdict::OtherTokens);
-        assert!(judge_together(&kept, &[&kept], &["join"]).is_err());
-        assert!(judge_together(&kept, &[&kept], &["mul_add"]).is_ok());
+        assert!(judge_together(&kept, &[&kept], &["join"], &BTreeMap::new()).is_err());
+        assert!(judge_together(&kept, &[&kept], &["mul_add"], &BTreeMap::new()).is_ok());
         b.second.answers.insert("a".into(), "y".into());
         assert_eq!(judge(s, &b, &[&b], true), Verdict::OtherTokens);
         let list: Vec<&str> = SWITCHES
@@ -1349,7 +1507,7 @@ mod tests {
             judge(s, &b, &[&b], true),
             Verdict::MoreThanRounding(_)
         ));
-        assert!(judge_together(&b, &[&b], &["copy_blocks"]).is_err());
+        assert!(judge_together(&b, &[&b], &["copy_blocks"], &BTreeMap::new()).is_err());
         // It pays for no loss above four percent in another task.
         b.likeness = Some(l(2000, &[0.1]));
         for (lost, wins) in [(97.0, true), (95.0, false)] {
@@ -1379,7 +1537,7 @@ mod tests {
             verdict("gdp_beside", &b),
             Verdict::SlowerElsewhere(READ_SHORT.into())
         );
-        assert!(judge_together(&b, &[&b], &["gdp_beside"]).is_err());
+        assert!(judge_together(&b, &[&b], &["gdp_beside"], &BTreeMap::new()).is_err());
     }
 
     /// One language is enough to win, unless the other one gets clearly slower.
@@ -1594,10 +1752,18 @@ mod tests {
         assert!(faster(&verdict("join_prompts", &b2)));
         // All winners at once by the same rule.
         let all = with_rows(block(TOGETHER_EN, 105.0, 0.1), [&a, &b, &b, &a]);
-        assert!(judge_together(&all, &[&all], &["attn_fetch_users"]).is_err());
-        assert!(judge_together(&all, &[&all], &["attn_fetch_users", "pass_rule"]).is_ok());
+        assert!(judge_together(&all, &[&all], &["attn_fetch_users"], &BTreeMap::new()).is_err());
+        assert!(
+            judge_together(
+                &all,
+                &[&all],
+                &["attn_fetch_users", "pass_rule"],
+                &BTreeMap::new()
+            )
+            .is_ok()
+        );
         let one = with_rows(block(TOGETHER_EN, 105.0, 0.1), [&a, &b, &a, &a]);
-        assert!(judge_together(&one, &[&one], &["draft_group_kept"]).is_err());
+        assert!(judge_together(&one, &[&one], &["draft_group_kept"], &BTreeMap::new()).is_err());
     }
 
     /// Fewer tokens per second in passes of other rows are no more a loss than more of them are a
@@ -1624,15 +1790,21 @@ mod tests {
         let uneven = of([&a, &b, &a, &a], 80.0, 95.0);
         let v = verdict("join_prompts", &uneven);
         assert!(matches!(v, Verdict::OtherRows(_)), "{v:?}");
-        let all = judge_together(&uneven, &[&uneven], &["join_prompts"]).unwrap_err();
+        let all =
+            judge_together(&uneven, &[&uneven], &["join_prompts"], &BTreeMap::new()).unwrap_err();
         assert!(all.starts_with("unclear"), "{all}");
         // Equal rows, or a switch that is there to change them: a loss.
         let lost = Verdict::SlowerElsewhere(TOGETHER_EN.into());
         let even = of([&a, &a, &a, &a], 80.0, 95.0);
         assert_eq!(verdict("join_prompts", &even), lost);
-        let all = judge_together(&even, &[&even], &["join_prompts"]).unwrap_err();
+        let all = judge_together(&even, &[&even], &["join_prompts"], &BTreeMap::new()).unwrap_err();
         assert!(all.contains("got worse"), "{all}");
-        let chosen = judge_together(&uneven, &[&uneven], &["join_prompts", "pass_rule"]);
+        let chosen = judge_together(
+            &uneven,
+            &[&uneven],
+            &["join_prompts", "pass_rule"],
+            &BTreeMap::new(),
+        );
         assert!(chosen.unwrap_err().contains("got worse"));
         // The time until the first token knows no rows: worse there is a loss, whatever else is.
         let mut late = of([&a, &b, &a, &a], 120.0, 95.0);
