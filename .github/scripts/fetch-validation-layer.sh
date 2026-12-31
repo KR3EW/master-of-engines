@@ -26,7 +26,7 @@ fi
 mkdir -p "$1"
 cd "$1"
 
-if sha256sum --check --status <<< "$FILES" 2>/dev/null; then
+if sha256sum --check --status - <<< "$FILES" 2>/dev/null; then
   echo "ok (already present): validation layer $VERSION"
   exit 0
 fi
