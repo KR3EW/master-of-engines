@@ -671,6 +671,64 @@ fn what_is_left_of_the_day_is_not_spent_on_half_a_conversation() {
     put(&mut s, &begun).unwrap();
 }
 
+/// The process ended while the key was made: there is no key yet, and nothing it could open.
+#[test]
+fn a_key_that_was_never_written_is_made_again() {
+    let dir = Dir::new("no-key");
+    drop(Shelf::open(config(&dir.0, Keep::Restarts)).unwrap());
+    let key = dir.0.join("shelf.key");
+    fs::write(&key, b"").unwrap();
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!(fs::read(&key).unwrap().len(), 32);
+    let long = text(1, 100);
+    put(&mut s, &long).unwrap();
+    drop(s);
+    let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
+    drop(s);
+    // One that was changed is somebody's to look at.
+    fs::write(&key, b"short").unwrap();
+    assert!(Shelf::open(config(&dir.0, Keep::Restarts)).is_err());
+}
+
+/// In a container the server has the same number at every start.
+#[test]
+fn a_probe_left_behind_does_not_stop_the_next_start() {
+    let dir = Dir::new("probe");
+    let config = config(&dir.0, Keep::Run);
+    Shelf::check_dir(&config).unwrap();
+    let probe = dir.0.join(format!("probe-{}", std::process::id()));
+    fs::write(&probe, b"").unwrap();
+    Shelf::check_dir(&config).unwrap();
+    assert!(!probe.exists());
+}
+
+/// After a power cut the files written last have their names and not all of their bytes. The state
+/// before them is whole and is what the conversation goes on from.
+#[test]
+fn pages_cut_short_by_a_power_cut_leave_the_state_before() {
+    for left in [0, 100] {
+        let dir = Dir::new(&format!("power-{left}"));
+        let long = text(1, 200);
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        put(&mut s, &long[..100]).unwrap();
+        put(&mut s, &long).unwrap();
+        let last = s.point(&long).pages[11];
+        drop(s);
+        let hex: String = last.iter().map(|b| format!("{b:02x}")).collect();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.0.join(format!("p-{hex}")))
+            .unwrap();
+        file.set_len(left).unwrap();
+        let mut s = Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100, "{left}");
+        // Only the lost one is written again.
+        assert_eq!(put(&mut s, &long).unwrap(), 1, "{left}");
+        assert_eq!(take(&mut s, &long).unwrap().unwrap(), 200);
+    }
+}
+
 /// Its user went on while a conversation was written. The pages that are there already stay for the
 /// next time, also when another conversation is written in between.
 #[test]

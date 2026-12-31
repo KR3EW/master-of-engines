@@ -255,6 +255,38 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+/// The same in place of one that an interrupted write left.
+fn fresh_file(path: &Path) -> io::Result<fs::File> {
+    match private_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(path)?;
+            private_file(path)
+        }
+        other => other,
+    }
+}
+
+/// Makes a small file. Whatever happens on the way, it is not there or it is whole.
+fn whole_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let written = (|| {
+        let mut f = fresh_file(&temporary)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&temporary, path)?;
+        // The new name has to outlast a power cut as well. Not every file system can say so.
+        if let Some(dir) = path.parent() {
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
 #[cfg(unix)]
 fn only_owner(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -321,7 +353,8 @@ impl Shelf {
                 }
             }
             Keep::Restarts => match fs::read(&key_path) {
-                Ok(bytes) => {
+                // An empty one is what a kill left before the key was in it: it opened nothing.
+                Ok(bytes) if !bytes.is_empty() => {
                     if !only_owner(&key_path)? {
                         return Err(ShelfError::Setup(format!(
                             "{} is open to other users",
@@ -332,14 +365,12 @@ impl Shelf {
                         .try_into()
                         .map_err(|_| ShelfError::Setup("the key file is damaged".into()))?
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {
                     let key = random()?;
-                    let mut f = private_file(&key_path)?;
-                    f.write_all(&key)?;
-                    f.sync_all()?;
+                    whole_file(&key_path, &key)?;
                     key
                 }
-                Err(e) => return Err(e.into()),
             },
         };
         // One secret, two keys.
@@ -380,7 +411,7 @@ impl Shelf {
             )));
         }
         let probe = config.dir.join(format!("probe-{}", std::process::id()));
-        private_file(&probe)?;
+        fresh_file(&probe)?;
         fs::remove_file(&probe)?;
         Ok(())
     }
@@ -471,6 +502,9 @@ impl Shelf {
             found.push((time, head, 0));
         }
         found.sort_unstable_by_key(|(time, head, _)| (*time, head.point.name));
+        for (_, head, _) in &found {
+            self.drop_cut_pages(&head.point.pages);
+        }
         for (_, head, bytes) in found {
             let foreign = head.mark != self.mark();
             self.add_state(head, bytes, foreign);
@@ -498,6 +532,29 @@ impl Shelf {
             }
         }
         Ok(())
+    }
+
+    /// Removes those of a state's `pages` that lost their end. After a power cut the files written
+    /// last may have their names and not all of their bytes. Known now, the state before is gone on
+    /// from; found out while reading, all would be read again. All pages behind the first one have
+    /// the same size, the one most of them have, and the first one may be a little smaller.
+    fn drop_cut_pages(&mut self, pages: &[Name]) {
+        let size = |name: &Name| self.pages.get(name).copied();
+        let mut sizes: HashMap<u64, usize> = HashMap::new();
+        for bytes in pages.iter().skip(1).filter_map(size) {
+            *sizes.entry(bytes).or_insert(0) += 1;
+        }
+        let most = sizes.into_iter().max_by_key(|(bytes, n)| (*n, *bytes));
+        let whole = most.map_or(0, |(bytes, _)| bytes);
+        let cut = |(i, name): &(usize, &Name)| {
+            size(name).is_some_and(|n| n <= (HEAD + TAG) as u64 || *i > 0 && n != whole)
+        };
+        let cut: Vec<Name> = (pages.iter().enumerate().filter(cut))
+            .map(|(_, name)| *name)
+            .collect();
+        for name in &cut {
+            self.remove_page(name);
+        }
     }
 
     /// Counts a state in; `more`: bytes of its head.
@@ -895,13 +952,7 @@ impl Shelf {
         let temporary = path.with_extension("tmp");
         let begun = Instant::now();
         let written = (|| {
-            let mut f = match private_file(&temporary) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    fs::remove_file(&temporary)?;
-                    private_file(&temporary)?
-                }
-                other => other?,
-            };
+            let mut f = fresh_file(&temporary)?;
             f.write_all(magic)?;
             f.write_all(&nonce)?;
             f.write_all(&body)?;
