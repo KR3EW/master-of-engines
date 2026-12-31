@@ -18,6 +18,14 @@
 - `MOE_MESSAGES_API=1` also serves the Messages API (`/v1/messages`, `/v1/messages/count_tokens`), without stored state. Off by
   default.
 - `GET /v1/models/{id}`.
+- `moe serve --fetch-ahead on` brings the conversation of the next request back from disk while the answers before it
+  are still written, if there is memory for it. Off by default; needs `--disk-dir`. The order of the requests and the
+  tokens stay the same. It has only been replayed with a cost model and tested without a device.
+- `moe serve --separate-keys` reuses what was read before only for requests with the same `prompt_cache_key` (or `user`). Without
+  it whoever may use the server can find out by guessing how another conversation begins: `cached_tokens` and the time tell how
+  far a guess was right. No text of others is given out either way. Off by default.
+- `moe serve --grow-context --open-at 24576` serves conversations up to that length before the longer ones are proven, which took
+  about a minute of the start in old measurements. Off by default, not measured in this version.
 
 Fixed, all of it also in 0.3.1:
 
@@ -29,6 +37,8 @@ Fixed, all of it also in 0.3.1:
 - A tool call with a name no function can have is now text. Before, it came back with the next turn and the conversation was
   refused from then on.
 - Messages that client libraries build from a stream are accepted when they come back (`parsed`, `parsed_arguments`, `null`).
+- With `--disk-dir`, a conversation that waited more than 30 seconds for memory is now fetched from disk. Before, the
+  server took that wait for a disk that hangs and read the whole conversation again. The answers were right either way.
 
 ## 0.3.1
 

@@ -35,7 +35,9 @@ use moe_engine::{
 const RUNS: u64 = 300;
 /// And these: each found something once. Another scene or another engine makes other runs of them,
 /// but it costs nothing to keep them.
-const FOUND: [u64; 11] = [406, 419, 609, 710, 827, 1106, 1578, 3143, 3535, 4477, 13174];
+const FOUND: [u64; 12] = [
+    406, 419, 609, 710, 827, 1106, 1578, 3143, 3535, 4477, 13174, 701978,
+];
 /// How long a request may wait without an event, on the clock of the stage. All others together
 /// are done sooner.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -133,6 +135,8 @@ struct Scene {
     /// [`EngineConfig::first_token_first`], and then so many milliseconds of reading at a time.
     first: bool,
     pause_ms: u64,
+    /// [`EngineConfig::fetch_ahead`].
+    ahead: bool,
 }
 
 impl Scene {
@@ -183,6 +187,7 @@ impl Scene {
             squeeze: r.one_in(2),
             first: r.one_in(2),
             pause_ms: r.of(&[50, 200]),
+            ahead: r.one_in(2),
         }
     }
 
@@ -244,6 +249,7 @@ impl Scene {
             read_pause: self.pause(),
             read_pause_long: self.pause() / 2,
             first_token_first: self.first,
+            fetch_ahead: self.ahead,
             long_answer_after: Duration::from_millis(self.long_after_ms),
             disk,
             ..EngineConfig::default()
@@ -865,9 +871,10 @@ fn run(seed: u64, name: &str) -> Seen {
         started.shutdown();
         let t = started.stats();
         add(&mut all, used(&t));
-        // One that is slower than reading may be given up; none of these is silent for so long.
+        // One that is slower than reading may be given up; none of these is silent for so long. The
+        // longest wait counts that for memory too, which is part of it when fetching ahead.
         let silent = t.disk_fetch_slow > 0 && t.disk_fetch_longest_s > 29.0;
-        if [Disk::Good, Disk::Slow].contains(&scene.disk) && silent {
+        if [Disk::Good, Disk::Slow].contains(&scene.disk) && silent && !scene.ahead {
             let mut p = play.lock().unwrap_or_else(PoisonError::into_inner);
             p.find(
                 "gave up on a disk that works",

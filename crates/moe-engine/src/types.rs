@@ -229,6 +229,11 @@ pub struct EngineConfig {
     /// ([`crate::DiskOptions`]). Needs [`EngineConfig::exact_reuse`]. `None`: they are gone when
     /// their memory is needed, and nothing is ever written.
     pub disk: Option<crate::DiskOptions>,
+    /// With [`EngineConfig::disk`]: while all places are taken, the conversation of the request
+    /// that is next comes back from disk already, if there is memory for it beside the running
+    /// ones. The order of the requests stays. The caller has to hand over one request more than
+    /// [`EngineConfig::max_active`], or there is none to look at. The tokens are the same.
+    pub fetch_ahead: bool,
     /// A disk that does not answer for this long hangs: what was to come from there is read as a
     /// prompt, and what was to be written goes without.
     pub disk_silence: Duration,
@@ -315,6 +320,7 @@ impl Default for EngineConfig {
             max_held_bytes: 0,
             costly_tokens: 100_000,
             disk: None,
+            fetch_ahead: false,
             disk_silence: Duration::from_secs(30),
             max_queue: 64,
             min_reuse: 4,

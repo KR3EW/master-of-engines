@@ -375,6 +375,7 @@ on with limits that fit the disk ([user guide](user-guide.md#long-conversations)
 | `--disk-keep-free SIZE` | `0` | So much of the disk stays free, whoever fills it. If less would be left nothing more is written until there is room again; what is there stays. `0`: not looked at. Not in 0.3.1 and older. |
 | `--disk-min-tokens N` | `8192` | Shorter conversations are read again instead. |
 | `--save-on-stop SECONDS` | `7` | With `--disk-keep restarts`: so long after the signal to stop conversations are still written. `0`: none. |
+| `--fetch-ahead on` | `off` | The conversation of the next request comes back while the others are still computed, see below. |
 
 - **What is written:** the keys, values and recurrent states of the conversation, encrypted with
   AES-256-GCM. File names show nothing of the content; sizes and times can be seen. A file that
@@ -405,6 +406,22 @@ on with limits that fit the disk ([user guide](user-guide.md#long-conversations)
 - **To get rid of all files,** stop the server and call `scripts/serve.sh --clear-disk DIR`, or empty the directory yourself,
   `shelf.key` included. The next start makes a new key. The files are deleted, not overwritten: with `--disk-keep restarts`
   the old key may still be found on the medium by somebody who has the disk.
+
+#### Fetching for the next request
+
+By default a request gets its conversation from disk when it is its turn. Nothing else runs in that place meanwhile: with
+one user and several agents that is up to 40 s for 500,000 tokens in `f32` from hard disks. With `--fetch-ahead on` the
+server looks at the request that is next while the others are still computed, and fetches its conversation then.
+
+- **The order stays, and so do the tokens.** Nobody goes before the one whose conversation is on its way.
+- **Only with room.** Nothing is fetched ahead unless it fits beside the running answers and 16,384 more tokens for each of
+  them. In `f32` that means two conversations of up to about 500,000 tokens; where both do not fit, it is as without.
+- **What to expect,** replayed with a cost model from the times and token counts of agents, not measured on a device: requests waited 11 to 34 %
+  less on average with hard disks (0.3 to 0.65 GB/s) and 5 to 17 % less with an SSD (1.7 GB/s). The gain is smallest where
+  conversations are so long that two rarely fit. With one agent at a time there is none.
+- **It hands one more request to the engine.** That one does not count as waiting for `MOE_QUEUE_TIMEOUT_S` any more. If you
+  set `MOE_MAX_CONCURRENT` yourself, make it one more than `--users`.
+- `disk_fetched_ahead` in `/v1/moe/stats` counts the conversations that were here before their turn.
 
 #### When the server stops
 
@@ -466,9 +483,10 @@ To see whether it works, look at `cache` in `/v1/moe/stats`:
 | Counter | |
 |---|---|
 | `disk_fetched`, `disk_fetched_tokens`, `disk_bytes_read` | Conversations that came back, their tokens, the bytes read for them. |
-| `disk_fetch_seconds`, `disk_fetch_longest_s` | How long requests waited for that once it was their turn, all together and the longest. |
+| `disk_fetch_seconds`, `disk_fetch_longest_s` | How long requests waited for that once it was their turn, all together and the longest. With `--fetch-ahead on` also the time before their turn. |
 | `disk_read_seconds`, `disk_open_seconds` | Of it, reading the files, and checking and decrypting them. |
 | `read_again`, `read_again_tokens` | Prompts that continued a conversation whose memory had been given away and that did not come from disk, and the tokens read once more. **With a disk that keeps up this stays near 0.** It is counted without `--disk-dir` too. |
+| `disk_fetched_ahead` | Of `disk_fetched`, those that were here before their request had a place (`--fetch-ahead on`). |
 | `disk_saved`, `disk_pages_written`, `disk_bytes_written` | Conversations, new pages and bytes written since the start. |
 | `disk_errors`, `disk_fetch_slow` | Writes and reads that failed or were refused by a limit, and waits that were given up. |
 | `disk_fetch_left` | Conversations found on disk that were not fetched, or not to the end, because the client had left. |
