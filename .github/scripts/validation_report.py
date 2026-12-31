@@ -11,10 +11,16 @@ a subject:
   <id of the message>: <kernel>                       (or `-` if it is about no kernel)
 
 A message passes only if an entry of FILE (.github/validation-known.json next to this directory
-by default) describes it. An entry has `id`, a `reason`, and for a hazard `previous` and
-`kernel`, for anything else `message`; all but the reason are regular expressions that have to
-match the whole text. Everything else fails the run: other messages, warnings included, a line
-that cannot be read, and a log without a device, because then the layer was not there.
+by default) describes it. An entry has an `id` and a `reason`, and besides:
+
+  for a hazard      `previous`, `kernel` (`=`: the same as before) and the `binding` of the
+                    buffer in the later kernel (`-` for a fill or a copy)
+  for a test        `test`: every message with this id from a test that makes mistakes on purpose
+  for anything else `message`
+
+All but the reason and `=` are regular expressions that have to match the whole text. Everything
+else fails the run: other messages, warnings included, a line that cannot be read, and a log
+without a device, because then the layer was not there.
 
 --expect turns the verdict around, for the canaries: the run passes only if at least one message
 is not known and the subject of each such message matches REGEX.
@@ -38,16 +44,18 @@ def load_known(text):
     """The entries, compiled. An entry that would excuse too much is an error."""
     out = []
     for i, e in enumerate(json.loads(text)["known"]):
-        hazard = str(e.get("id", "")).startswith(HAZARD)
-        fields = {"id", "previous", "kernel"} if hazard else {"id", "message"}
+        if "test" in e:
+            fields = {"id", "test"}
+        elif str(e.get("id", "")).startswith(HAZARD):
+            fields = {"id", "previous", "kernel", "binding"}
+        else:
+            fields = {"id", "message"}
         if set(e) != fields | {"reason"} or not all(isinstance(v, str) and v for v in e.values()):
             raise ValueError(f"entry {i}: needs exactly {sorted(fields)} and a reason")
         rules = {f: re.compile(e[f], re.S) for f in fields}
-        for f in fields - {"message"}:
-            if rules[f].fullmatch("no-such-thing/at-all"):
+        for f, rule in rules.items():
+            if rule.fullmatch("no-such-thing/at-all") or rule.fullmatch(""):
                 raise ValueError(f"entry {i}: `{f}` matches everything")
-        if not hazard and rules["message"].fullmatch(""):
-            raise ValueError(f"entry {i}: `message` matches everything")
         out.append((rules, e))
     return out
 
@@ -80,9 +88,18 @@ def describe(m):
 
 def entry_for(m, known):
     earlier, later, _ = describe(m)
-    seen = {"id": m["id"], "previous": earlier, "kernel": later, "message": m["message"]}
+    seen = {
+        "id": m["id"],
+        "previous": earlier,
+        "kernel": later,
+        "binding": properties(m["message"]).get("descriptor_binding", "-"),
+        "message": m["message"],
+        "test": m["test"],
+    }
     for rules, e in known:
-        if all(r.fullmatch(seen[f]) for f, r in rules.items()):
+        if e.get("kernel") == "=" and earlier != later:
+            continue
+        if all(r.fullmatch(seen[f]) for f, r in rules.items() if e[f] != "="):
             return e
     return None
 
@@ -115,7 +132,8 @@ def judge(lines, known, expect=None):
     out.append(f"validation layer: {', '.join(sorted(layers)) or 'none'}")
     for _, e in known:
         if excused[id(e)]:
-            what = f"{e['previous']} -> {e['kernel']}" if "previous" in e else e["message"]
+            pair = f"{e['previous']} -> {e['kernel']}" if "previous" in e else ""
+            what = pair or e.get("message") or f"test {e['test']}"
             out.append(f"known, {excused[id(e)]} x {e['id']}: {what}")
             out.append(f"    {e['reason']}")
     for i, (subject, ms) in enumerate(unknown.items()):
@@ -142,33 +160,39 @@ def judge(lines, known, expect=None):
 def self_test():
     instance = json.dumps({"event": "instance", "layer": LAYER, "program": "t"})
 
-    def message(id_, text, kernel="", severity="error"):
+    def message(id_, text, kernel="", severity="error", test="t"):
         objects = [{"type": "COMMAND_BUFFER", "name": ""}, {"type": "PIPELINE", "name": kernel}]
         return json.dumps(
             {"event": "message", "severity": severity, "id": id_, "message": text,
-             "objects": objects, "program": "t", "test": "t"}
+             "objects": objects, "program": "t", "test": test}
         )
 
-    def hazard(kind, earlier, later, command="vkCmdDispatch"):
+    def hazard(kind, earlier, later, command="vkCmdDispatch", binding=3, test="t"):
         region = f"prior_debug_region = {earlier}\n" if "/" in earlier else ""
         prior = "vkCmdDispatch" if "/" in earlier else earlier
         text = (
             f"vkCmdDispatch(): {kind} hazard detected.\n[Extra properties]\n"
             f"message_type = BufferDescriptorError\ncommand = {command}\n"
-            f"prior_command = {prior}\n{region}seq_no = 3"
+            f"prior_command = {prior}\n{region}"
+            + (f"descriptor_binding = {binding}\n" if later else "") + "seq_no = 3"
         )
-        return message(HAZARD + kind, text, later)
+        return message(HAZARD + kind, text, later, test=test)
 
+    waw = HAZARD + "WRITE-AFTER-WRITE"
     known = load_known(json.dumps({"known": [
-        {"id": HAZARD + "WRITE-AFTER-WRITE", "previous": "a/.*", "kernel": "b/.*", "reason": "r"},
-        {"id": HAZARD + "WRITE-AFTER-WRITE", "previous": "a/.*", "kernel": "vkCmdFillBuffer",
+        {"id": waw, "previous": "a/.*", "kernel": "b/.*", "binding": "3", "reason": "r"},
+        {"id": waw, "previous": "a/.*", "kernel": "vkCmdFillBuffer", "binding": "-",
          "reason": "r"},
+        {"id": waw, "previous": "c/.*", "kernel": "=", "binding": "3", "reason": "r"},
+        {"id": HAZARD + ".*", "test": "on_purpose", "reason": "r"},
         {"id": "VUID-x", "message": "only this.*", "reason": "r"},
     ]}))
     good = [
         ("nothing said", [instance]),
         ("known pair", [instance, hazard("WRITE-AFTER-WRITE", "a/1", "b/2")]),
         ("known fill", [instance, hazard("WRITE-AFTER-WRITE", "a/1", "", "vkCmdFillBuffer")]),
+        ("known pair of one kernel", [instance, hazard("WRITE-AFTER-WRITE", "c/1", "c/1")]),
+        ("mistake of a test", [instance, hazard("READ-AFTER-WRITE", "x/1", "y/1", test="on_purpose")]),
         ("known message", [instance, message("VUID-x", "only this\nand more")]),
     ]
     bad = [
@@ -176,6 +200,10 @@ def self_test():
         ("another layer", [instance.replace(LAYER, "1.3.0")]),
         ("other kind", [instance, hazard("READ-AFTER-WRITE", "a/1", "b/2")]),
         ("other order", [instance, hazard("WRITE-AFTER-WRITE", "b/2", "a/1")]),
+        ("other binding", [instance, hazard("WRITE-AFTER-WRITE", "a/1", "b/2", binding=5)]),
+        ("not the same kernel", [instance, hazard("WRITE-AFTER-WRITE", "c/1", "c/2")]),
+        ("mistake of another test", [instance, hazard("READ-AFTER-WRITE", "x/1", "y/1")]),
+        ("other id in that test", [instance, message("VUID-z", "z", test="on_purpose")]),
         ("other kernel", [instance, hazard("WRITE-AFTER-WRITE", "a/1", "bb/2")]),
         ("other earlier command", [instance, hazard("WRITE-AFTER-WRITE", "vkCmdCopyBuffer", "b/2")]),
         ("other text", [instance, message("VUID-x", "not only this")]),
@@ -196,11 +224,17 @@ def self_test():
     assert not judge([raw], known, wanted)[0], "a canary without the layer"
     assert not judge([instance, raw, message("VUID-z", "z")], known, wanted)[0], "something else"
     assert not judge([instance, hazard("WRITE-AFTER-WRITE", "a/1", "b/2")], known, ".*")[0]
+    pair = {"id": waw, "previous": "a", "kernel": "b", "binding": "3", "reason": "r"}
+    load_known(json.dumps({"known": [pair]}))
     for entry in (
-        {"id": HAZARD + "WRITE-AFTER-WRITE", "previous": ".*", "kernel": "b", "reason": "r"},
-        {"id": HAZARD + "WRITE-AFTER-WRITE", "kernel": "b", "reason": "r"},
+        {**pair, "previous": ".*"},
+        {**pair, "kernel": ".*"},
+        {**pair, "binding": ".*"},
+        {**pair, "reason": ""},
+        {k: v for k, v in pair.items() if k != "previous"},
+        {k: v for k, v in pair.items() if k != "binding"},
+        {"id": HAZARD + ".*", "test": ".*", "reason": "r"},
         {"id": "VUID-x", "message": ".*", "reason": "r"},
-        {"id": "VUID-x", "message": "x", "reason": ""},
         {"id": ".*", "message": "x", "reason": "r"},
     ):
         try:

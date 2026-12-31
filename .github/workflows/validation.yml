@@ -12,8 +12,9 @@
 # a reason. Before the tests, two programs with one mistake each have to be refused.
 #
 # The layer sees whole buffers where a kernel uses a part, so the pairs of kernels that share a
-# buffer side by side are listed there one by one. That they really do not meet is checked from
-# their push constants while the same tests record (crates/moe-vk/src/hazard.rs).
+# buffer side by side are listed there one by one. For most of them crates/moe-vk/src/hazard.rs
+# compares the ranges from the push constants while the same tests record; the list says where
+# it does not. What a listed pair does wrong, only that check can find.
 #
 # Not part of `ci`: this workflow has a result of its own.
 name: validation

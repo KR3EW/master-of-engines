@@ -1,1 +1,138 @@
-{"known": []}
+{
+  "known": [
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "attn-post/.*",
+      "kernel": "vkCmdFillBuffer",
+      "binding": "-",
+      "reason": "The fills clear the histogram and a counter behind it; attn-post writes the few words between the two. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "attn-prep/.*",
+      "kernel": "dense/.*",
+      "binding": "3",
+      "reason": "attn-prep writes the query rows at the start of the buffer, the products write the rows behind them. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "dense/.*",
+      "kernel": "dense/.*",
+      "binding": "3",
+      "reason": "Products of one stage, each with output rows of its own, or parts of one matrix whose rows lie in several weight buffers. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-READ-AFTER-WRITE",
+      "previous": "dense/.*",
+      "kernel": "dense/.*",
+      "binding": "2",
+      "reason": "Products side by side in the ordered draft step: the input rows of one are not the output rows of the other. hazard.rs compares both ranges and refuses any other read behind a write."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-READ",
+      "previous": "dense/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "The same products the other way round: the output rows of the later one are not the input rows of the earlier one. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE)",
+      "previous": "trunk-prod/.*",
+      "kernel": "=",
+      "binding": "2|3|5",
+      "reason": "Parts of one matrix whose rows lie in several weight buffers: the same input, and output rows of their own (MATRIX_SEGMENT_KERNELS in hazard.rs). A projection with a window moves it in the state pool, binding 5, row by row."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-READ",
+      "previous": "expert-up/.*",
+      "kernel": "dense/.*",
+      "binding": "3",
+      "reason": "Ordered passes run the routed experts beside the shared one: the experts read the latent input, the product writes the inner values of the shared expert. By the layout of the work buffer; hazard.rs does not know the range of this kernel."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-READ",
+      "previous": "router/.*",
+      "kernel": "trunk-prod/.*/conv-.*",
+      "binding": "3",
+      "reason": "Ordered passes run the router beside the projections of the mixer: it reads the gate rows, they write their own region. By the layout of the work buffer; hazard.rs does not know the range of this kernel."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "dense/.*",
+      "kernel": "expert-mix/.*",
+      "binding": "3",
+      "reason": "Ordered passes run the sum of the experts beside the shared expert, each writes its own region. By the layout of the work buffer; hazard.rs does not know the range of this kernel."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "idx-score/.*",
+      "kernel": "=",
+      "binding": "3|4",
+      "reason": "Scores of the key buffers and of the pending slots: positions of their own, and counters that are only added to with atomics (`score_parts` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "mtp-vec/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Two modes of one kernel, the activation of the shared expert and the norm of the routed sum, each in regions of its own (`draft_vectors_apart` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-(chunk-kloop(-t8)?|sum)/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Pieces of one stage, cut along its units: the same kernel, buffers and push constants up to the first unit, and every unit writes its own rows (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-conv-par/.*",
+      "kernel": "=",
+      "binding": "1|3",
+      "reason": "Pieces of one stage, cut along its units: the same kernel, buffers and push constants up to the first unit, and every unit writes its own rows (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-gdp-prep/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Pieces of one stage, cut along its units: the same kernel, buffers and push constants up to the first unit, and every unit writes its own rows (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-load-(F16|Fp8)/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Rows of several pages, each into its own rows of the mirror. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/attn-pack-run/.*",
+      "kernel": "=",
+      "binding": "4",
+      "reason": "Runs of rows, each packed into records of its own. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "vision/product-.*",
+      "kernel": "=",
+      "binding": "4",
+      "reason": "Queries, keys and values of one layer, or parts of one matrix whose rows lie in several weight buffers, each with output words of its own. By their push constants in vision.rs; hazard.rs does not know the range of this kernel."
+    },
+    {
+      "id": "SYNC-HAZARD-.*",
+      "test": "early_experts_(of_short_passes_)?have_the_bits_of_the_usual_order_and_need_their_barriers",
+      "reason": "The test leaves out one barrier after the other and expects other numbers. The layer has to complain there."
+    },
+    {
+      "id": "VUID-vkDestroyDevice-device-05137",
+      "message": "[^\\n]*VkDevice 0x[0-9a-f]+(\\[[^\\]\\n]*\\])? has [0-9]+ leaked objects that have not been destroyed\\.\\nVkFence 0x[0-9a-f]+(, VkFence 0x[0-9a-f]+)*(\\.?\\nThe Vulkan spec states: .*)?",
+      "reason": "Recorded sequences that are dropped with their device do not give back their fences, and only those. The device is idle by then and the process ends or opens another one."
+    },
+    {
+      "id": "WARNING-Setting-Limit-Adjusted",
+      "message": "(?!.*(?i:robustBufferAccess))[^\\n]*Warning that validation is adjusting settings:\\n(\\t(Forcing|Adding) [^\\n]*\\n?)+",
+      "reason": "The layer switches on device features that its own instrumentation needs. Nothing else is accepted: not that it switches a check off, and not robust access, with which it would no longer look at the bounds."
+    }
+  ]
+}
