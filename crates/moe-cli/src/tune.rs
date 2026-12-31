@@ -66,8 +66,9 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(5..=600))]
     minutes: Option<u32>,
     /// Also measure and switch on what is faster but rounds differently: `copy_blocks`,
-    /// `mul_add` (alone and with `gdp_waves`), `small_experts`, `half_gdp`, `half_streams` and `half_experts`. Answers may
-    /// then have other words than without --tuned, where two words are nearly equally likely.
+    /// `mul_add` (alone and with `gdp_waves`), `small_experts` (everywhere and only in short
+    /// prompts), `half_gdp`, `half_streams` and `half_experts`. Answers may then have other words
+    /// than without --tuned, where two words are nearly equally likely.
     /// With `copy_blocks`, changes in load can move block boundaries and change the answer.
     #[arg(long)]
     allow_rounding: bool,
@@ -312,6 +313,12 @@ const PROMPTS: [(&str, usize, usize); 3] = [
     (rules::READ_MIDDLE, 1058, 3),
     (rules::READ_LONG, 8000, 2),
 ];
+/// Tokens of the prompt a measure is about.
+#[cfg(test)]
+pub fn prompt_tokens(measure: &str) -> Option<usize> {
+    let of = |(m, tokens, _): &(&str, usize, usize)| (*m == measure).then_some(*tokens);
+    PROMPTS.iter().find_map(of)
+}
 const WRITE_TOKENS: u32 = 256;
 /// Tokens of each user in the round before a measurement with `--pass-rule cost`.
 const LEARN_TOKENS: u32 = 64;
@@ -389,10 +396,12 @@ struct Machine {
 
 /// Whether a switch changes kernels, so that a proof has to follow.
 fn new_kernels(s: &Switch) -> bool {
-    matches!(
-        s.set,
-        Set::Prefill(_) | Set::Write(..) | Set::Writes(_) | Set::Top("join", _)
-    )
+    matches!(s.set, Set::Write(..) | Set::Writes(_) | Set::Top("join", _)) || for_prompts(s)
+}
+
+/// Whether a switch changes the kernels that read prompts, and no others.
+fn for_prompts(s: &Switch) -> bool {
+    matches!(s.set, Set::Prefill(_) | Set::PrefillRows(..))
 }
 
 impl Machine {
@@ -400,10 +409,8 @@ impl Machine {
     fn set(&mut self, names: &[&'static str], writing: bool) -> Result<(), String> {
         let differs = |s: &&Switch| names.contains(&s.name) != self.now.contains(&s.name);
         let changed: Vec<&Switch> = rules::SWITCHES.iter().filter(differs).collect();
-        let prompts = changed.iter().any(|s| matches!(s.set, Set::Prefill(_)));
-        let passes = changed
-            .iter()
-            .any(|s| new_kernels(s) && !matches!(s.set, Set::Prefill(_)));
+        let prompts = changed.iter().any(|s| for_prompts(s));
+        let passes = changed.iter().any(|s| new_kernels(s) && !for_prompts(s));
         let args = with(&self.line, &self.args, names)?;
         let options = model::vulkan_options(&args, args.max_context)?;
         let mut vk = self.shared.lock();
@@ -2429,6 +2436,8 @@ mod tests {
                         "copy_blocks",
                         "mul_add",
                         "mul_add_waves",
+                        "small_experts_768",
+                        "small_experts_3072",
                         "half_gdp",
                         "half_streams",
                         "half_experts",
@@ -2526,8 +2535,8 @@ mod tests {
             // The promising one at least.
             assert!(of(users, true, true).0.len() < chosen(users, true, true).len());
         }
-        // 21 of the 28 with those that round fit; a second call takes the others.
-        assert_eq!(of(1, false, true).0.len(), 7);
+        // 21 of the 30 with those that round fit; a second call takes the others.
+        assert_eq!(of(1, false, true).0.len(), 9);
         // What docs/tuning.md says.
         for users in [1, 2, 4] {
             let (waiting, text) = of(users, false, false);
@@ -3151,12 +3160,12 @@ mod tests {
         assert_eq!(of(&[]), "");
         let mut seen = BTreeSet::new();
         for s in rules::SWITCHES {
-            if let Set::Prefill(_) = s.set {
+            if for_prompts(s) {
                 assert_eq!(s.rounds, !of(&[s.name]).is_empty(), "{}", s.name);
                 assert!(!s.rounds || seen.insert(of(&[s.name])), "{}", s.name);
             }
         }
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 6);
         assert!(seen.insert(of(&["half_gdp", "half_streams"])));
     }
 
@@ -3169,6 +3178,7 @@ mod tests {
             for b in &rules::SWITCHES[i + 1..] {
                 let two_values = match (a.set, b.set) {
                     (Set::Write(k, v), Set::Write(l, w)) => k == l && v != w,
+                    (Set::PrefillRows(k, v), Set::PrefillRows(l, w)) => k == l && v != w,
                     _ => false,
                 };
                 // One of them is the other and more, for the same number of users.

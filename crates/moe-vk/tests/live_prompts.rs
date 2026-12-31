@@ -54,6 +54,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("pair=h128r", "expert pair requires device-f16"),
     ("pair=h128v", "expert pair requires device-f16"),
     ("small_experts", "expert pair requires device-f16"),
+    ("small_experts_rows", "expert pair requires device-f16"),
     ("expert_lean", "expert pair requires device-f16"),
     ("expert_space", "expert pair requires device-f16"),
     ("compact_experts", "expert pair requires device-f16"),
@@ -154,6 +155,7 @@ fn switches() -> Vec<(&'static str, Set)> {
         moe_beside: _,
         experts_beside: _,
         small_experts: _,
+        small_experts_rows: _,
         pgdp8: _,
         pgdp_fold: _,
         pstream: _,
@@ -245,6 +247,10 @@ fn switches() -> Vec<(&'static str, Set)> {
         ("small_experts", |o| {
             o.pair = Some(Choice::H128x);
             o.small_experts = true;
+        }),
+        ("small_experts_rows", |o| {
+            o.pair = Some(Choice::H128x);
+            o.small_experts_rows = 768;
         }),
         ("pgdp8", |o| o.pgdp8 = true),
         ("pgdp_fold", |o| o.pgdp_fold = true),

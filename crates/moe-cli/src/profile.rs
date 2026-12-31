@@ -57,6 +57,11 @@ const PRESET: &str = include_str!("radeon-8060s.json");
 /// Rows of a rest that joins the last chunk with `prefill.sieve`.
 const TAIL: u32 = 512;
 const CHUNKS: [usize; 4] = [4096, 8192, 10240, 12288];
+
+/// Rows up to which a chunk can have small expert tiles while longer ones do not
+/// (`prefill.small_experts_rows`): between the lengths of the prompts `moe tune` reads, and below
+/// the smallest chunk. The warm-up proves the kernels of the longer ones by a whole chunk.
+pub const SMALL_LIMITS: [u32; 2] = [768, 3072];
 /// Contexts the profile accepts.
 pub const CONTEXTS: [u32; 7] = [8192, 16384, 20480, 24576, 32768, 49152, 65536];
 
@@ -177,6 +182,31 @@ pub fn settings() -> Result<Vec<(String, String, u32, usize)>, String> {
     let mut small = preset.clone();
     small["prefill"]["small_experts"] = true.into();
     add("small".into(), &small, &CONTEXTS, &CHUNKS[..1])?;
+    // Small tiles in short chunks only: the kernels of both forms, none of its own.
+    let mut limit = preset.clone();
+    limit["prefill"]["small_experts_rows"] = SMALL_LIMITS[1].into();
+    add("small-limit".into(), &limit, &CONTEXTS[3..4], &CHUNKS[..1])?;
+    for key in [
+        "expert_space",
+        "expert_lean",
+        "expert_blocks",
+        "even_rows",
+        "dense_blocks",
+        "pdense_live",
+        "gdp_beside",
+        "moe_beside",
+        "half_gdp",
+        "half_streams",
+        "half_experts",
+    ] {
+        limit["prefill"][key] = true.into();
+    }
+    add(
+        "small-limit-all".into(),
+        &limit,
+        &CONTEXTS[3..4],
+        &CHUNKS[2..3],
+    )?;
     // Other sources for all products of the prompt path; the attention kernels depend on the context.
     let mut even = preset.clone();
     even["prefill"]["even_rows"] = true.into();
@@ -799,6 +829,10 @@ struct Prompt {
     /// Expert tiles of few rows with the arithmetic of the write path.
     #[serde(default)]
     small_experts: bool,
+    /// The same in chunks of at most this many rows only, one of [`SMALL_LIMITS`]; longer chunks
+    /// have the experts the other switches ask for. 0: as `small_experts` says.
+    #[serde(default)]
+    small_experts_rows: u32,
     /// Attention with merged weight sums and spaced rows (`p64m` instead of `p64`).
     #[serde(default)]
     attn_merged: bool,
@@ -861,7 +895,7 @@ impl Profile {
 
     /// The switches of the prompt path that are on and round differently: rows read with one of
     /// them are other rows.
-    pub fn rounding_prompts(&self) -> Vec<&'static str> {
+    pub fn rounding_prompts(&self) -> Vec<String> {
         let p = &self.prefill;
         let all = [
             ("small_experts", p.small_experts),
@@ -869,7 +903,11 @@ impl Profile {
             ("half_streams", p.half_streams),
             ("half_experts", p.half_experts),
         ];
-        all.iter().filter(|s| s.1).map(|s| s.0).collect()
+        let on = all.iter().filter(|s| s.1).map(|s| s.0.to_owned());
+        // Another limit rounds other rows.
+        let limit = Some(p.small_experts_rows).filter(|n| *n > 0);
+        on.chain(limit.map(|n| format!("small_experts_rows={n}")))
+            .collect()
     }
 
     /// The draft policy of the profile, by its name.
@@ -901,6 +939,16 @@ impl Profile {
                     .into(),
             );
         }
+        for (other, on) in [
+            ("small_experts", p.small_experts),
+            ("compact_experts", p.compact_experts),
+        ] {
+            if on && p.small_experts_rows > 0 {
+                return Err(format!(
+                    "device profile: small_experts_rows does not go with {other}"
+                ));
+            }
+        }
         if !(1..=3).contains(&v.draft)
             || (v.one_or_two && v.draft != 2)
             || !matches!(v.copy_rows, 0 | 2..=4 | 8)
@@ -922,7 +970,8 @@ impl Profile {
             || (p.expert_space && p.pair != "h128v")
             || (p.compact_experts && p.pair != "h128v")
             || ((p.gdp_beside || p.experts_beside) && !(p.pdense_wide && p.gdp_fold))
-            || (p.small_experts && !p.pdense_x)
+            || ((p.small_experts || p.small_experts_rows > 0) && !p.pdense_x)
+            || (p.small_experts_rows > 0 && !SMALL_LIMITS.contains(&p.small_experts_rows))
             || (p.half_gdp && !(p.pdense_wide && p.gdp_fold))
             || (p.half_streams && !p.pdense_x)
             || (p.half_experts && !(p.pdense_x && p.pair == "h128v" && !p.pmix))
@@ -1067,6 +1116,7 @@ impl Profile {
         p.experts_beside = self.prefill.experts_beside;
         p.gdp_beside = self.prefill.gdp_beside;
         p.small_experts = self.prefill.small_experts;
+        p.small_experts_rows = self.prefill.small_experts_rows;
         p.pgdp_fold = self.prefill.gdp_fold;
         p.index_coop = self.prefill.sieve;
         p.expert_space = self.prefill.expert_space;
@@ -1363,6 +1413,44 @@ mod tests {
             let e = with(&[on(), ("pair", pair.into())]).unwrap_err();
             assert!(e.contains("unsupported device profile"), "{pair}: {e}");
         }
+    }
+
+    /// A limit for the small expert tiles goes with the spare values, which longer chunks have
+    /// then, and with nothing that contradicts it. Rows read with another limit are other rows.
+    #[test]
+    fn small_experts_can_end_at_a_number_of_rows() {
+        let with = |keys: &[(&str, Value)]| {
+            let mut v: Value = serde_json::from_str(PRESET).unwrap();
+            for (key, value) in keys {
+                v["prefill"][*key] = value.clone();
+            }
+            let profile = Profile::parse(&v.to_string())?;
+            let mut o = VkOptions::default();
+            profile.configure(&mut o)?;
+            Ok::<_, String>((o.prefill, profile.rounding_prompts()))
+        };
+        let limit = |n: u32| ("small_experts_rows", Value::from(n));
+        let (p, rounds) = with(&[]).unwrap();
+        assert_eq!((p.small_experts_rows, rounds.len()), (0, 0));
+        let mut seen = std::collections::BTreeSet::new();
+        for n in SMALL_LIMITS {
+            let (p, rounds) = with(&[limit(n), ("expert_space", true.into())]).unwrap();
+            assert!(p.small_experts_rows == n && p.expert_space && !p.small_experts);
+            assert_eq!(rounds.len(), 1);
+            assert!(seen.insert(rounds));
+        }
+        for other in ["small_experts", "compact_experts"] {
+            let e = with(&[limit(768), (other, true.into())]).unwrap_err();
+            let want = format!("small_experts_rows does not go with {other}");
+            assert!(e.contains(&want), "{e}");
+        }
+        assert!(with(&[limit(1000)]).is_err());
+        assert!(SMALL_LIMITS.iter().all(|n| (*n as usize) < CHUNKS[0]));
+        let narrow = [("pdense_x", false.into()), ("pair", "h128x".into())];
+        let wide = ["pdense_wide", "attn_merged", "gdp_fold"].map(|k| (k, false.into()));
+        let narrow = [&narrow[..], &wide].concat();
+        assert!(with(&narrow).is_ok());
+        assert!(with(&[&narrow[..], &[limit(768)]].concat()).is_err());
     }
 
     /// The screen comes with the profile, in the default directory; the command line can name

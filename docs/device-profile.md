@@ -246,6 +246,16 @@ another order, so the last bits of a prompt can differ from those without the sw
 processor, over 3,240 positions, the divergence from the exact weights did not grow. No speed is
 measured.
 
+`prefill.small_experts_rows` (768 or 3072; 0, the default, is off) does the same only in chunks of at
+most this many rows. A chunk is what is read in one piece: a short prompt, the new part of a long
+conversation, or the rest of a long prompt. Two prompts read together count together. Longer chunks
+keep the experts they have without it, so it goes together with `expert_space`, which then applies to
+them alone. It does not go together with `small_experts` or `compact_experts`. It needs no more memory
+and no kernel that the two forms do not have. The warm-up reads one more prompt of this length per
+round. The rows of a chunk up to the limit round as with `small_experts`, those of a longer one do not
+change. Saved conversations go on only with the same limit. `pdense_live` needs no such limit: it
+already looks at the rows of each chunk. No speed is measured.
+
 `prefill.half_gdp` and `prefill.half_streams`, off by default, store as FP16 what one kernel of the
 prompt path leaves in memory for the next: the first the input projections of a GDP layer and what its
 preparation writes over them, the second the residual streams and the outputs added to them. Half the
@@ -266,7 +276,7 @@ No speed is measured.
 `prefill.expert_space` leaves 384 spare values between the packed inner rows of the experts, which
 otherwise lie 8 KiB apart and compete for the same places of the cache. It needs `h128v`, takes no
 more memory and keeps every output bit. It is off by default and does not go together with
-`small_experts`.
+`small_experts`; with `small_experts_rows` it applies to the longer chunks.
 
 `prefill.compact_experts` makes the buffer between the two expert products as large as the packed
 inner rows in it. It is sized for unpacked rows otherwise, and half of it is never written, or
@@ -276,7 +286,7 @@ The extra room can let the default `fast` fit instead of `plain`, or a requested
 fit instead of falling back to `fast`. That can change answers, sometimes only after the next restart
 when the packed weights are ready. Compare with `--accuracy plain` on both sides and check the
 weight recipe in the startup log. `--plan-only` checks a memory budget, not output equality.
-It needs `h128v`, is off by default and cannot be used with `small_experts` or an audit.
+It needs `h128v`, is off by default and cannot be used with `small_experts`, `small_experts_rows` or an audit.
 Restart to change it or, while it is on, to change `expert_space`. Neither output equality nor
 speed has been tested on a device.
 

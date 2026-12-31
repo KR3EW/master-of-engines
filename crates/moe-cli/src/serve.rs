@@ -152,7 +152,7 @@ pub(crate) fn prompts_of(args: &model::BackendArgs) -> String {
     }
     for name in args.profile.iter().flat_map(|p| p.rounding_prompts()) {
         out.push_str("\nprompts: ");
-        out.push_str(name);
+        out.push_str(&name);
     }
     out
 }

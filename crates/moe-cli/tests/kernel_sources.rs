@@ -265,6 +265,9 @@ fn every_kernel_runs_alone_in_two_rounds() {
         ("direct-kv/c24576/p4096", "8"),
         ("compact-cross-111/c24576/p4096", "8"),
         ("compact/c65536/p12288", "1"),
+        // Two forms of the experts, by the length of the chunk.
+        ("small-limit/c24576/p4096", "1"),
+        ("small-limit-all/c24576/p10240", "8"),
     ] {
         let dir = TempDir::new("warm-rounds").unwrap();
         let text = moe_kernels(
@@ -282,18 +285,15 @@ fn every_kernel_runs_alone_in_two_rounds() {
 /// beyond the proven length is refused until then.
 #[test]
 fn an_early_server_uses_no_kernel_before_its_two_rounds() {
-    for users in ["1", "8"] {
+    for (setting, users) in [
+        ("preset/c24576/p10240", "1"),
+        ("preset/c24576/p10240", "8"),
+        ("small-limit/c24576/p4096", "1"),
+    ] {
         let dir = TempDir::new("open-at").unwrap();
         let text = moe_kernels(
             &dir.path().join("sources"),
-            &[
-                "--only",
-                "preset/c24576/p10240",
-                "--rounds",
-                users,
-                "--open-at",
-                "4096",
-            ],
+            &["--only", setting, "--rounds", users, "--open-at", "4096"],
         );
         for step in [
             "rounds: ",
@@ -302,7 +302,7 @@ fn an_early_server_uses_no_kernel_before_its_two_rounds() {
             "requests after: ",
         ] {
             let proven = text.lines().find(|l| l.starts_with(step));
-            println!("{users}: {proven:?}");
+            println!("{setting}, {users}: {proven:?}");
             assert!(proven.is_some(), "{step}");
         }
     }

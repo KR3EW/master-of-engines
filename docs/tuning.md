@@ -152,7 +152,14 @@ not even measured. They compute the same sums with another rounding:
 | `mul_add` | the products of the write path round once per weight instead of twice, in every answer | 0.4 ms per pass of two rows, 0.6 of four or 3 of eight |
 | `mul_add_waves` | `mul_add` and `gdp_waves` at once; the waves themselves change no bit | that of `mul_add` |
 | `small_experts` | short groups of rows of a prompt go through other expert kernels; not together with `expert_space` | 25 ms per prompt of 500 tokens |
+| `small_experts_768` | the same only in chunks of at most 768 rows; goes together with `expert_space` | 25 ms per prompt of 500 tokens |
+| `small_experts_3072` | the same up to 3072 rows | 25 ms per prompt of 1,000 tokens |
 | `half_gdp`, `half_streams`, `half_experts` | what one kernel that reads prompts leaves for the next is rounded to 16 bits | long prompts 1 % faster |
+
+The two limits of `small_experts` find out up to which length it pays: the prompt of 500 tokens lies below the first, the
+one of 1,000 between the two and the one of 8,000 above both. One of the three stays on. If the first limit wins and the
+second does not, small tiles end there. If `small_experts` and the second limit win, the limit stays when `expert_space` has
+won as well, because long prompts can keep that then, and otherwise `small_experts`.
 
 `mul_add` and `gdp_waves` shorten the same kernel, so their gains do not add up. Each is measured alone and both at once
 (`mul_add_waves`, not with `--quick`), and what gained most stays. If both at once are not the best, only the better one of
