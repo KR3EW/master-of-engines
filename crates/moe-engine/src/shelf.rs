@@ -549,6 +549,15 @@ impl Shelf {
         }
     }
 
+    /// Writes the count over the one before, which has the same length: never an empty file first,
+    /// which is all that a full disk or a kill would leave, and with it a new day's worth of bytes.
+    fn write_day(&self) -> io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        let options = options.write(true).create(true).truncate(false);
+        let mut file = options.open(self.config.dir.join(DAY_FILE))?;
+        file.write_all(format!("{:020} {:020}\n", self.day.0, self.day.1).as_bytes())
+    }
+
     /// Bytes on disk.
     pub fn bytes(&self) -> u64 {
         self.bytes
@@ -840,7 +849,9 @@ impl Shelf {
         if self.day.0 != day {
             self.day = (day, 0);
         }
-        if self.day.1 + bytes > self.config.max_bytes_per_day || bytes > self.config.max_bytes {
+        if self.day.1.saturating_add(bytes) > self.config.max_bytes_per_day
+            || bytes > self.config.max_bytes
+        {
             return Err(ShelfError::Limit);
         }
         self.shrink_to(self.config.max_bytes - bytes);
@@ -879,10 +890,7 @@ impl Shelf {
         // What was tried counts: it wore the disk.
         self.day.1 += bytes;
         self.traffic.written += bytes;
-        let _ = fs::write(
-            self.config.dir.join(DAY_FILE),
-            format!("{} {}\n", self.day.0, self.day.1),
-        );
+        let _ = self.write_day();
         self.traffic.write_s += begun.elapsed().as_secs_f64();
         if let Err(e) = written {
             let _ = fs::remove_file(&temporary);

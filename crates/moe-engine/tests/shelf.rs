@@ -603,3 +603,28 @@ fn a_directory_that_is_just_being_left_is_waited_for() {
     Shelf::open(config(&dir.0, Keep::Restarts)).unwrap();
     leaves.join().unwrap();
 }
+
+/// What was written today is known whatever happens while the count is written: it is written over
+/// the one before and the file is never emptied first, so a full disk or a kill leaves a count.
+#[test]
+fn the_count_of_the_day_is_never_gone() {
+    let dir = Dir::new("count");
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    put(&mut s, &text(1, 100)).unwrap();
+    let before = s.written_today();
+    drop(s);
+    // What stands behind the count goes with it if the file is emptied.
+    let count = dir.0.join("written-today");
+    let behind = "x".repeat(100);
+    let line = fs::read_to_string(&count).unwrap();
+    fs::write(&count, format!("{line}{behind}")).unwrap();
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    assert_eq!(s.written_today(), before);
+    put(&mut s, &text(2, 100)).unwrap();
+    let written = s.written_today();
+    assert!(written > before);
+    drop(s);
+    assert!(fs::read_to_string(&count).unwrap().ends_with(&behind));
+    let s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    assert_eq!(s.written_today(), written);
+}
