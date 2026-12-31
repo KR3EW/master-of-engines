@@ -14,6 +14,7 @@ use std::process::Command;
 
 use moe_format::testing::TempDir;
 use moe_pack::Digest;
+use moe_vk::compile::Compiler;
 use serde_json::Value;
 
 const LIST: &str = include_str!("../src/radeon-8060s.keys");
@@ -126,6 +127,46 @@ fn generate(out: &Path, more: &[&str]) -> (Value, BTreeMap<String, Source>) {
     (report, kernels)
 }
 
+/// Asks for each of the listed kernels in `dir` with `weight_loads` = `stream`, as a start that
+/// read the modules and as a walk that knows only their names. Whatever the kernel, both have to
+/// come to one that is listed, and to the same. Returns how many of them load past the caches.
+fn streams_only_what_is_listed(dir: &Path, made: &BTreeMap<String, Source>) -> usize {
+    let listed: BTreeSet<&str> = LIST
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    let mut start = Compiler::new(None);
+    start.pin_stand_ins(LIST, ACCESS).unwrap();
+    let mut walk = Compiler::new(None);
+    walk.record_sources();
+    walk.set_listed(LIST).unwrap();
+    let mut blind = Compiler::new(None);
+    blind.record_sources();
+    for c in [&mut start, &mut walk, &mut blind] {
+        c.set_weight_stream(true);
+    }
+    let plain = |n: &&String| listed.contains(n.as_str()) && !n.ends_with(".coop.spv");
+    for name in made.keys().filter(plain) {
+        let glsl = std::fs::read_to_string(dir.join(format!("{name}.glsl"))).unwrap();
+        start.spirv(&glsl).unwrap_or_else(|e| panic!("{name}: {e}"));
+        walk.spirv(&glsl).unwrap();
+        blind.spirv(&glsl).unwrap();
+    }
+    let sources = walk.recorded_sources();
+    for s in &sources {
+        assert!(listed.contains(s.module.as_str()), "{}", s.module);
+    }
+    assert_eq!(start.unstreamed(), walk.unstreamed());
+    // Without the list some would be missing, else this shows nothing.
+    if !walk.unstreamed().is_empty() {
+        let missing = |s: &moe_vk::compile::KernelSource| !listed.contains(s.module.as_str());
+        assert!(blind.recorded_sources().iter().any(missing));
+    }
+    let end = format!("{}\n", moe_vk::weight_loads::MARK);
+    sources.iter().filter(|s| s.glsl.contains(&end)).count()
+}
+
 /// Part `part` of the walk. Whatever it makes has to be as listed. What it does not make another
 /// part has to: for that it prints one digit for every generator key of every listed module.
 fn one_part(part: &str) {
@@ -148,6 +189,7 @@ fn one_part(part: &str) {
             whole.entry(name.clone()).or_insert((digest, Vec::new())).1 = listed;
         }
     }
+    streams_only_what_is_listed(&dir.path().join("sources"), &made);
     let found = faults(LIST, ORIGIN, &whole);
     assert!(found.is_empty(), "part {part}: {}", found.join("\n"));
     println!(
@@ -289,6 +331,12 @@ fn every_module_comes_from_the_generator() {
          (crates/moe-cli/scripts/kernel_cache.py):\n{}",
         found.len(),
         found.join("\n")
+    );
+    let names = generated.values().map(|(_, names)| names);
+    let streamed = |n: &&Vec<String>| n.iter().any(|k| k.ends_with(moe_vk::weight_loads::MARK));
+    assert_eq!(
+        streams_only_what_is_listed(&dir.path().join("sources"), &generated),
+        names.filter(streamed).count()
     );
 
     // The check notices each kind of fault.
