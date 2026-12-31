@@ -1495,10 +1495,18 @@ impl Prefill {
         }
         if !long.is_empty() {
             // Zeroed: the first long rows start from lists that give no floor.
-            let made: Vec<BufferId> = long
-                .iter()
-                .map(|b| gpu.create_buffer(*b))
-                .collect::<Result<_>>()?;
+            let mut made: Vec<BufferId> = Vec::new();
+            for bytes in &long {
+                match gpu.create_buffer(*bytes) {
+                    Ok(b) => made.push(b),
+                    Err(e) => {
+                        for b in made {
+                            gpu.destroy_buffer(b);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
             self.index_long = made.try_into().ok();
         }
         if let Some((key, bufs, products)) = &mut self.union {

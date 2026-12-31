@@ -713,6 +713,7 @@ impl VkBackend {
                     .into(),
             ));
         }
+        self.clear_for_reading(end)?;
         self.ensure_prefill()?;
         self.prefill_reach(end)?;
         let dst = self.take_state()?;
