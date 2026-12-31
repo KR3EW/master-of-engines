@@ -908,8 +908,8 @@ fn json_type(name: &str) -> Value {
     Value::Object(vec![("type".to_owned(), Value::Str(name.to_owned()))])
 }
 
-/// `^[a-zA-Z0-9_-]{1,64}$`
-fn is_function_name(name: &str) -> bool {
+/// Whether a prompt can name this function, in a tool list or in a call: `^[a-zA-Z0-9_-]{1,64}$`.
+pub fn is_function_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()

@@ -11,12 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
-use moe_tokenizer::OutputEvent;
+use moe_tokenizer::{OutputEvent, is_function_name};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -173,6 +173,7 @@ impl Server {
         Router::new()
             .route("/v1/chat/completions", post(chat))
             .route("/v1/models", get(models))
+            .route("/v1/models/{*id}", get(model))
             .route("/health", get(health))
             .route("/v1/moe/stats", get(stats))
             .fallback(not_found)
@@ -655,7 +656,7 @@ async fn not_found() -> Response {
         404,
         "invalid_request_error",
         "unknown_route",
-        "Unknown route. Available: POST /v1/chat/completions, GET /v1/models, GET /health, GET /v1/moe/stats.",
+        "Unknown route. Available: POST /v1/chat/completions, GET /v1/models, GET /v1/models/{id}, GET /health, GET /v1/moe/stats.",
     ))
 }
 
@@ -695,6 +696,31 @@ async fn models(State(inner): State<Arc<Inner>>) -> Response {
         .map(|model| model_json(&inner, model))
         .collect();
     json_response(StatusCode::OK, &json!({"object": "list", "data": data}))
+}
+
+async fn model(State(inner): State<Arc<Inner>>, Path(id): Path<String>) -> Response {
+    let models = inner.engine.models();
+    match models.iter().find(|model| model.id == id) {
+        Some(model) => json_response(StatusCode::OK, &model_json(&inner, model)),
+        None => error_response(&unknown_model(&id, &models)),
+    }
+}
+
+fn unknown_model(id: &str, models: &[ModelInfo]) -> ApiError {
+    let known: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    ApiError {
+        param: Some("model".to_owned()),
+        ..ApiError::new(
+            404,
+            "invalid_request_error",
+            "model_not_found",
+            format!(
+                "The model '{}' does not exist. Available: {}.",
+                id.chars().take(80).collect::<String>(),
+                known.join(", ")
+            ),
+        )
+    }
 }
 
 async fn health(State(inner): State<Arc<Inner>>) -> Response {
@@ -1579,6 +1605,12 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
             }
         }
     }
+    if calls.misnamed > 0 {
+        log.adjusted.push(format!(
+            "{} tool call(s) of the model passed on as text (not a function name)",
+            calls.misnamed
+        ));
+    }
     let reason = if reason == "stop" && calls.count > 0 {
         "tool_calls"
     } else {
@@ -1605,11 +1637,17 @@ struct Calls {
     count: usize,
     /// The current call has no arguments so far.
     blank: bool,
+    /// The current call has a name no function can have, so it is text.
+    nameless: bool,
+    /// How many of those there were.
+    misnamed: usize,
 }
 
 /// Turns parser events into deltas. `Ok(true)` means a stop string ended
 /// the answer. A call that ends without arguments gets an empty object, which clients can
-/// parse, unless the answer was cut off there (`whole` is `false`).
+/// parse, unless the answer was cut off there (`whole` is `false`). A call whose name no
+/// function can have is text: nobody offered that function, and a conversation with such a call
+/// in it would be refused from then on.
 async fn forward(
     inner: &Inner,
     parsed: &mut Vec<OutputEvent>,
@@ -1620,12 +1658,15 @@ async fn forward(
     whole: bool,
 ) -> Result<bool, Gone> {
     for event in parsed.drain(..) {
+        if let OutputEvent::ToolCallStart { name, .. } = &event {
+            calls.nameless = calls.offered && !is_function_name(name.trim());
+            calls.misnamed += usize::from(calls.nameless);
+        }
+        let as_text = !calls.offered || calls.nameless;
         let event = match event {
-            OutputEvent::ToolCallStart { name, .. } if !calls.offered => OutputEvent::Text(name),
-            OutputEvent::ToolCallArguments { delta, .. } if !calls.offered => {
-                OutputEvent::Text(delta)
-            }
-            OutputEvent::ToolCallEnd { .. } if !calls.offered => continue,
+            OutputEvent::ToolCallStart { name, .. } if as_text => OutputEvent::Text(name),
+            OutputEvent::ToolCallArguments { delta, .. } if as_text => OutputEvent::Text(delta),
+            OutputEvent::ToolCallEnd { .. } if as_text => continue,
             other => other,
         };
         let delta = match event {
@@ -1640,7 +1681,7 @@ async fn forward(
                 }
                 continue;
             }
-            OutputEvent::ToolCallStart { index, name } => {
+            OutputEvent::ToolCallStart { name, .. } => {
                 let held = std::mem::take(&mut stop.held);
                 if !held.is_empty() {
                     sink.delta(Delta::Content(held), logprobs).await?;
@@ -1648,17 +1689,21 @@ async fn forward(
                 calls.count += 1;
                 calls.blank = true;
                 Delta::ToolStart {
-                    index,
+                    // Not the parser's number, which also counts calls that became text.
+                    index: calls.count - 1,
                     id: tool_call_id(inner),
-                    name,
+                    name: name.trim().to_owned(),
                 }
             }
-            OutputEvent::ToolCallArguments { index, delta } => {
+            OutputEvent::ToolCallArguments { delta, .. } => {
                 calls.blank &= delta.trim().is_empty();
-                Delta::ToolArguments { index, text: delta }
+                Delta::ToolArguments {
+                    index: calls.count - 1,
+                    text: delta,
+                }
             }
-            OutputEvent::ToolCallEnd { index } if calls.blank && whole => Delta::ToolArguments {
-                index,
+            OutputEvent::ToolCallEnd { .. } if calls.blank && whole => Delta::ToolArguments {
+                index: calls.count - 1,
                 text: "{}".to_owned(),
             },
             OutputEvent::ToolCallEnd { .. } | OutputEvent::End => continue,
@@ -1855,22 +1900,10 @@ async fn chat_inner(
     let raw = RawBody::parse(&body)?;
     let models = inner.engine.models();
     let model = match raw.model()? {
-        Some(id) => models.iter().find(|model| model.id == id).ok_or_else(|| {
-            let known: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
-            ApiError {
-                param: Some("model".to_owned()),
-                ..ApiError::new(
-                    404,
-                    "invalid_request_error",
-                    "model_not_found",
-                    format!(
-                        "The model '{}' does not exist. Available: {}.",
-                        id.chars().take(80).collect::<String>(),
-                        known.join(", ")
-                    ),
-                )
-            }
-        })?,
+        Some(id) => models
+            .iter()
+            .find(|model| model.id == id)
+            .ok_or_else(|| unknown_model(&id, &models))?,
         None => models
             .first()
             .ok_or_else(|| ApiError::new(503, "server_error", "no_model", "No model is loaded."))?,

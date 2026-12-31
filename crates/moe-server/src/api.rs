@@ -136,6 +136,8 @@ pub const IGNORED: &[&str] = &[
     "messages[].annotations",
     "messages[].audio",
     "messages[].reasoning_details",
+    "messages[].parsed",
+    "messages[].tool_calls[].function.parsed_arguments",
     "messages[].content[].detail",
 ];
 
@@ -1090,7 +1092,7 @@ fn parse_messages(
                 "role" | "content" => {}
                 key if allowed.contains(&key) => {}
                 // Harmless: not part of the prompt format.
-                "name" | "refusal" | "annotations" | "audio" | "reasoning_details"
+                "name" | "refusal" | "annotations" | "audio" | "reasoning_details" | "parsed"
                 | "function_call" => {
                     if !field.is_null() {
                         if key == "function_call" {
@@ -1102,6 +1104,8 @@ fn parse_messages(
                         ignored.push(format!("messages[].{key}"));
                     }
                 }
+                // As in the body itself, `null` counts as absent.
+                _ if field.is_null() => {}
                 _ => return Err(ApiError::unsupported(format!("{at}.{key}"), "")),
             }
         }
@@ -1150,7 +1154,7 @@ fn parse_messages(
                         closed: true,
                     });
                 }
-                let tool_calls = parse_tool_calls(&at, object.get("tool_calls"))?;
+                let tool_calls = parse_tool_calls(&at, object.get("tool_calls"), ignored)?;
                 if !text.is_empty() {
                     parts.push(ContentPart::Text(text));
                 }
@@ -1180,7 +1184,11 @@ fn parse_messages(
     Ok(messages)
 }
 
-fn parse_tool_calls(at: &str, value: Option<&Value>) -> Result<Vec<ToolCall>, ApiError> {
+fn parse_tool_calls(
+    at: &str,
+    value: Option<&Value>,
+    ignored: &mut Vec<String>,
+) -> Result<Vec<ToolCall>, ApiError> {
     let items = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
@@ -1231,10 +1239,16 @@ fn parse_tool_calls(at: &str, value: Option<&Value>) -> Result<Vec<ToolCall>, Ap
                                     }
                                 }
                             }
+                            _ if field.is_null() => {}
+                            // Client libraries keep the parsed arguments beside the text.
+                            "parsed_arguments" => ignored.push(
+                                "messages[].tool_calls[].function.parsed_arguments".to_owned(),
+                            ),
                             _ => return Err(ApiError::unsupported(param, "")),
                         }
                     }
                 }
+                _ if field.is_null() => {}
                 _ => return Err(ApiError::unsupported(param, "")),
             }
         }

@@ -716,6 +716,88 @@ async fn a_call_without_arguments_has_an_empty_object() {
     }
 }
 
+/// Such a call cannot come back in the next turn: the prompt format refuses its name, and with it
+/// the whole conversation from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_with_an_impossible_name_is_text() {
+    let tools = json!([{"type": "function", "function": {"name": "wetter"}}]);
+    let body = with(user("x"), json!({"tools": tools}));
+    let ort = r#"{"ort": "Köln"}"#;
+    let long = "x".repeat(65);
+    let server = start(ToyScript::default()).await;
+    for name in ["", "get wetter", "wetter!", long.as_str()] {
+        // Alone it is no call at all; before a good one it takes no number.
+        for good in [false, true] {
+            let mut calls = vec![(name, ort)];
+            if good {
+                calls.push((" wetter\n", ort));
+            }
+            server.engine.set_script(ToyScript {
+                tokens: script_tokens("", "Moment. ", &calls),
+                ..ToyScript::default()
+            });
+            for (text, reason, calls) in both_ways(&server, &body).await {
+                assert_eq!(text, format!("Moment. {name}{ort}"), "{name:?}");
+                if good {
+                    assert_eq!(reason, "tool_calls", "{name:?}");
+                    assert_eq!(calls, [("wetter".to_owned(), ort.to_owned())], "{name:?}");
+                } else {
+                    assert_eq!((reason.as_str(), calls), ("stop", vec![]), "{name:?}");
+                }
+            }
+        }
+    }
+    let response = server.post(&body).await;
+    let adjusted = response.header("x-moe-adjusted").unwrap();
+    assert!(adjusted.contains("passed on as text"), "{adjusted}");
+}
+
+/// The messages client libraries build from a stream carry fields of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_come_back_as_client_libraries_keep_them() {
+    let server = start(say("ok")).await;
+    let turn = |parsed: Value, arguments: Value, extra: Value| {
+        json!({"model": MODEL, "messages": [
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": "", "refusal": null, "annotations": null,
+             "audio": null, "function_call": null, "parsed": parsed, "tool_calls": [
+                {"id": "abc123def", "type": "function", "index": 0, "extra": extra,
+                 "function": {"name": "f", "arguments": "{}", "parsed_arguments": arguments}}]},
+            {"role": "tool", "tool_call_id": "abc123def", "content": "y"},
+        ]})
+    };
+    let response = server
+        .post(&turn(json!(null), json!(null), json!(null)))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.header("x-moe-ignored"), None);
+    let response = server
+        .post(&turn(json!({"a": 1}), json!({"b": 2}), json!(null)))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(
+        response.header("x-moe-ignored"),
+        Some("messages[].parsed, messages[].tool_calls[].function.parsed_arguments")
+    );
+    // What nobody knows is still refused by name.
+    let response = server.post(&turn(json!(null), json!(null), json!(1))).await;
+    assert_eq!(
+        response.json()["error"]["param"],
+        "messages[1].tool_calls[0].extra"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_model_can_be_asked_for() {
+    let server = start(say("ok")).await;
+    let one = server.get(&format!("/v1/models/{MODEL}")).await;
+    assert_eq!(one.status, 200);
+    assert_eq!(one.json(), server.get("/v1/models").await.json()["data"][0]);
+    let none = server.get("/v1/models/some/other").await;
+    assert_eq!(none.status, 404);
+    assert_eq!(none.json()["error"]["code"], "model_not_found");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_and_unsupported_parameters_are_named() {
     let server = start(say("ok")).await;
