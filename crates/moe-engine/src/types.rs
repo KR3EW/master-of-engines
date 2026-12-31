@@ -385,6 +385,10 @@ pub struct Request {
     /// [`crate::Engine::picture_numbers`]. All of them, also those a held conversation has
     /// read: only what is missing is computed.
     pub pictures: Vec<moe_core::Picture>,
+    /// Which tokens the output may consist of. An end token ([`EngineConfig::eos`]) comes only
+    /// where the mask may end; `max_tokens` cuts the output all the same. `None`: every token,
+    /// and nothing is computed otherwise than without this field.
+    pub mask: Option<moe_sample::OutputMask>,
 }
 
 impl Request {
@@ -407,6 +411,7 @@ impl Request {
             background: false,
             urgent: false,
             pictures: Vec::new(),
+            mask: None,
         }
     }
 }

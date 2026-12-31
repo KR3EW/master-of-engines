@@ -65,6 +65,9 @@ pub struct Config {
     /// ([`crate::GenerateRequest::opening`]), so that the first visible text comes a pass sooner.
     /// It changes neither the prompt nor the answer.
     pub expect_reasoning: bool,
+    /// Hold answers to the form a request asks for: `response_format` with JSON, a forced
+    /// `tool_choice`, strict tools. Off: such requests are refused.
+    pub structured_output: bool,
     /// Requests that may wait for a free slot.
     pub max_queue: usize,
     /// Longest wait for a free slot.
@@ -107,6 +110,7 @@ impl Default for Config {
             priority: false,
             copy_numbered: false,
             expect_reasoning: false,
+            structured_output: false,
             max_queue: 16,
             queue_timeout: Duration::from_secs(60),
             idle_timeout: None,
@@ -210,6 +214,12 @@ pub const VARIABLES: &[(&str, &str, bool, &str)] = &[
         "30",
         false,
         "time running answers get to finish after SIGINT or SIGTERM",
+    ),
+    (
+        "MOE_STRUCTURED_OUTPUT",
+        "0",
+        false,
+        "1 = JSON by response_format, forced tool calls and strict tools; 0 = refuse them",
     ),
     ("MOE_LOG", "on", false, "log lines on stderr: on or off"),
     (
@@ -327,6 +337,13 @@ impl Config {
                 }
                 "MOE_ALLOW_UNAUTHENTICATED" => {
                     config.allow_unauthenticated = match value.trim() {
+                        "1" | "true" | "on" => true,
+                        "0" | "false" | "off" => false,
+                        _ => return Err(ConfigError(format!("{n}: expected 1 or 0"))),
+                    }
+                }
+                "MOE_STRUCTURED_OUTPUT" => {
+                    config.structured_output = match value.trim() {
                         "1" | "true" | "on" => true,
                         "0" | "false" | "off" => false,
                         _ => return Err(ConfigError(format!("{n}: expected 1 or 0"))),

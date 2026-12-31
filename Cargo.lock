@@ -690,6 +690,7 @@ dependencies = [
  "moe-core",
  "moe-engine",
  "moe-format",
+ "moe-grammar",
  "moe-pack",
  "moe-ref",
  "moe-server",
@@ -723,6 +724,7 @@ dependencies = [
  "moe-core",
  "moe-draft",
  "moe-format",
+ "moe-grammar",
  "moe-image",
  "moe-pack",
  "moe-ref",
@@ -812,6 +814,9 @@ dependencies = [
 [[package]]
 name = "moe-sample"
 version = "0.3.1"
+dependencies = [
+ "moe-grammar",
+]
 
 [[package]]
 name = "moe-server"
@@ -821,7 +826,9 @@ dependencies = [
  "futures-core",
  "hyper",
  "hyper-util",
+ "moe-grammar",
  "moe-image",
+ "moe-sample",
  "moe-tokenizer",
  "png",
  "serde",

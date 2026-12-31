@@ -252,6 +252,7 @@ fn pictures_need_the_switch() {
     // Numbers without the picture they stand for.
     let bare = Request {
         pictures: Vec::new(),
+        mask: None,
         ..request
     };
     assert!(seeing.generate(bare).is_err());

@@ -77,7 +77,8 @@ impl moe_server::Engine for Engine {
             id: self.config().model_id.clone(),
             context_length: self.config().context_length,
             capabilities: Capabilities {
-                grammar: false,
+                // The output has to be able to end.
+                grammar: !self.config().eos.is_empty(),
                 logprobs: true,
                 max_top_logprobs: MAX_TOP_LOGPROBS,
                 pictures: self.picture_shape().map(|s| moe_server::PictureShape {
@@ -165,9 +166,9 @@ impl moe_server::Engine for Engine {
         if request.model != self.config().model_id {
             return Err(EngineError::UnknownModel(request.model));
         }
-        if request.grammar.is_some() {
+        if request.grammar.is_some() && request.mask.is_none() {
             return Err(EngineError::Invalid(
-                "this engine cannot constrain the output to a grammar".to_owned(),
+                "this engine keeps to a grammar only with a mask for it".to_owned(),
             ));
         }
         let sampling = request.sampling;
@@ -213,6 +214,7 @@ impl moe_server::Engine for Engine {
                     pixels: p.pixels,
                 })
                 .collect(),
+            mask: request.mask,
         };
         let (tx, stream) = EventStream::channel(capacity);
         self.submit(engine_request, Box::new(ServerSink(tx)))

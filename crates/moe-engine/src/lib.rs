@@ -32,6 +32,7 @@ pub mod cost;
 mod disk;
 mod engine;
 pub mod frequent;
+mod masked;
 mod pictures;
 mod reuse;
 #[cfg(feature = "server")]
@@ -61,4 +62,4 @@ pub use types::{
 pub use write::{CheckedToken, Choose, ConversationWriter, StepReport, WriteConfig, WriteError};
 
 pub use moe_draft::{CopyConfig, ManualClock, Policy, SharedClock};
-pub use moe_sample::SamplerParams;
+pub use moe_sample::{OutputMask, SamplerParams};

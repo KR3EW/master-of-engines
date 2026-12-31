@@ -542,6 +542,7 @@ fn answer(
             background: false,
             urgent: false,
             pictures: Vec::new(),
+            mask: None,
         })
         .map_err(|e| e.to_string())?;
     let (mut tokens, mut at, mut lists) = (Vec::new(), Vec::new(), Vec::new());

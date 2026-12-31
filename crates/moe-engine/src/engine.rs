@@ -347,6 +347,11 @@ impl Engine {
             .sampler
             .validate()
             .map_err(|e| SubmitError::Invalid(e.to_string()))?;
+        if request.mask.is_some() && self.config.eos.is_empty() {
+            return Err(SubmitError::Invalid(
+                "a masked output needs an end token, the engine knows none".to_owned(),
+            ));
+        }
         let context = self.config.context_length as usize;
         if request.prompt.len() >= context {
             return Err(SubmitError::Invalid(format!(

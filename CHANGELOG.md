@@ -12,6 +12,9 @@
 - `moe serve --expect-reasoning on` checks the hidden marker that opens the reasoning as a draft in the first
   writing pass, so that the first visible text comes a pass sooner. Off by default, not measured on the device.
   `/v1/moe/stats` counts it under `expected_openings`.
+- The server can keep answers to a form: JSON by `response_format`, forced tool calls by `tool_choice`, and strict tool
+  arguments. Off by default (`MOE_STRUCTURED_OUTPUT=1`); without it such requests are refused as before. Requests that ask
+  for no form are computed as before. See [structured output](docs/server.md#structured-output).
 
 ## 0.3.1
 
