@@ -201,7 +201,7 @@ impl VkBackend {
         self.ensure_prefill()?;
         self.flush_commits()?;
         self.prefill_reach(base + tokens.len() as u64)?;
-        if !self.have_pages(self.pages_for(tokens.len() as u64))? {
+        if !self.have_pages(self.pages_for(tokens.len() as u64))? && !self.in_place {
             return Err(Error::NoRoom("a prompt needs new pages".into()));
         }
         let mut pf = self

@@ -913,6 +913,9 @@ pub struct VkBackend {
     /// Why the prefill path is off for this choice of kernels (a kernel
     /// generation it does not have), if it is.
     prefill_blocked: Option<String>,
+    /// Rows a commit computes again take the places it has just given back: they need no spare
+    /// pages, and refusing them would leave the conversation without rows it already has.
+    in_place: bool,
     /// GPU seconds per part since the start, and passes per row stage
     /// ([`VkOptions::gpu_timestamps`]).
     gpu_totals: BTreeMap<String, f64>,
@@ -1516,6 +1519,7 @@ impl VkBackend {
             tuning,
             generations,
             prefill_blocked,
+            in_place: false,
             gpu_totals: BTreeMap::new(),
             image_stage: None,
         };
@@ -3426,7 +3430,7 @@ impl VkBackend {
         if self.memory.is_some() && !write_idx.is_empty() {
             let ids: Vec<u64> = write_idx.iter().map(|&i| rows[i].conversation).collect();
             self.set_write_reach(&ids, write_idx.len());
-            if !self.have_pages(self.pages_for(write_idx.len() as u64))? {
+            if !self.have_pages(self.pages_for(write_idx.len() as u64))? && !self.in_place {
                 return Err(Error::NoRoom("a pass needs a new page".into()));
             }
         }
@@ -3915,6 +3919,18 @@ impl VkBackend {
                 self.pool.release(s);
             }
         }
+        let outer = std::mem::replace(&mut self.in_place, true);
+        let done = self.compute_again(recompute, again);
+        self.in_place = outer;
+        done
+    }
+
+    /// The rows of a commit whose recurrent state was not kept.
+    fn compute_again(
+        &mut self,
+        recompute: Vec<Recompute>,
+        again: Vec<(ConversationId, Vec<TokenId>, bool)>,
+    ) -> Result<()> {
         for r in recompute {
             self.prefill_recompute(r)?;
         }
