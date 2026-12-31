@@ -15,6 +15,20 @@
 - The server can keep answers to a form: JSON by `response_format`, forced tool calls by `tool_choice`, and strict tool
   arguments. Off by default (`MOE_STRUCTURED_OUTPUT=1`); without it such requests are refused as before. Requests that ask
   for no form are computed as before. See [structured output](docs/server.md#structured-output).
+- `MOE_MESSAGES_API=1` also serves the Messages API (`/v1/messages`, `/v1/messages/count_tokens`), without stored state. Off by
+  default.
+- `GET /v1/models/{id}`.
+
+Fixed, all of it also in 0.3.1:
+
+- With `--disk-keep restarts`, conversations saved with other weights went on with the new ones if the files had the same names
+  and sizes, and so did those saved with a recipe file that was edited since. The answers could be wrong.
+- With `--grow-context` and little memory, long prompts were let in without room for their buffers. Their answers ended with an
+  error. Now they wait, or are refused at once.
+- One request with very many small values, tool calls or keys could take gigabytes of memory or hold up all others.
+- A tool call with a name no function can have is now text. Before, it came back with the next turn and the conversation was
+  refused from then on.
+- Messages that client libraries build from a stream are accepted when they come back (`parsed`, `parsed_arguments`, `null`).
 
 ## 0.3.1
 

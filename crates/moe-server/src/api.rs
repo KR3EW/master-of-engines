@@ -137,6 +137,8 @@ pub const IGNORED: &[&str] = &[
     "messages[].annotations",
     "messages[].audio",
     "messages[].reasoning_details",
+    "messages[].parsed",
+    "messages[].tool_calls[].function.parsed_arguments",
     "messages[].content[].detail",
 ];
 
@@ -318,11 +320,25 @@ fn has_too_many_values(body: &[u8]) -> bool {
     values > MAX_VALUES
 }
 
-/// Assistant messages without content that are named one by one; of more only the number is.
-const MAX_NAMED: usize = 8;
+/// Changes to messages that are named one by one; of more only the number is.
+pub(crate) const MAX_NAMED: usize = 8;
 
-/// The fields of a request body, not yet interpreted.
-pub struct RawBody(HashMap<String, Box<RawValue>>);
+/// The fields of a request body, not yet interpreted, and the conversation if another route has
+/// read it already.
+pub struct RawBody(HashMap<String, Box<RawValue>>, Option<Conversation>);
+
+/// The messages of a request.
+#[derive(Debug, Default)]
+pub(crate) struct Conversation {
+    /// The messages, as the tokenizer takes them.
+    pub messages: Vec<Message>,
+    /// The files of their pictures; `None`: the engine takes no pictures.
+    pub files: Option<Vec<PictureFile>>,
+    /// See [`ChatParams::ignored`].
+    pub ignored: Vec<String>,
+    /// See [`ChatParams::adjusted`].
+    pub adjusted: Vec<String>,
+}
 
 /// FNV-1a, to turn `prompt_cache_key` into a stable conversation id.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -397,7 +413,31 @@ impl RawBody {
                 )
             })?;
         fields.retain(|_, raw| raw.get() != "null");
-        Ok(RawBody(fields))
+        Ok(RawBody(fields, None))
+    }
+
+    /// The names of the fields, sorted.
+    pub(crate) fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Takes a field out.
+    pub(crate) fn take(&mut self, name: &str) -> Option<Box<RawValue>> {
+        self.0.remove(name)
+    }
+
+    /// Sets a field to a JSON text made of checked pieces.
+    pub(crate) fn put(&mut self, name: &str, json: String) {
+        if let Ok(value) = RawValue::from_string(json) {
+            self.0.insert(name.to_owned(), value);
+        }
+    }
+
+    /// Sets the messages, in place of the field `messages`.
+    pub(crate) fn set_conversation(&mut self, conversation: Conversation) {
+        self.1 = Some(conversation);
     }
 
     /// The `model` field.
@@ -427,11 +467,9 @@ impl RawBody {
     }
 
     /// Interprets all fields.
-    pub fn into_params(self, context: &ParseContext<'_>) -> Result<ChatParams, ApiError> {
-        let mut names: Vec<&str> = self.0.keys().map(String::as_str).collect();
-        names.sort_unstable();
+    pub fn into_params(mut self, context: &ParseContext<'_>) -> Result<ChatParams, ApiError> {
         let mut ignored = Vec::new();
-        for name in names {
+        for name in self.names() {
             self.check_name(name, &mut ignored)?;
         }
         // Any other tier, and any other type, changes nothing and stays in the list.
@@ -445,13 +483,26 @@ impl RawBody {
             ignored.retain(|name| name != "service_tier");
         }
 
-        let messages = self
-            .value("messages")?
-            .ok_or_else(|| ApiError::invalid("messages", "the field is required"))?;
         let mut adjusted = Vec::new();
         let mut files = context.capabilities.pictures.map(|_| Vec::new());
+        let messages = if let Some(mut read) = self.1.take() {
+            ignored.append(&mut read.ignored);
+            adjusted = read.adjusted;
+            let more = adjusted.len().saturating_sub(MAX_NAMED);
+            if more > 0 {
+                adjusted.truncate(MAX_NAMED);
+                adjusted.push(format!("{more} more changes to messages"));
+            }
+            files = read.files;
+            read.messages
+        } else {
+            let messages = self
+                .value("messages")?
+                .ok_or_else(|| ApiError::invalid("messages", "the field is required"))?;
+            parse_messages(&messages, &mut ignored, &mut adjusted, &mut files)?
+        };
         let mut chat = ChatRequest {
-            messages: parse_messages(&messages, &mut ignored, &mut adjusted, &mut files)?,
+            messages,
             ..ChatRequest::default()
         };
 
@@ -1185,7 +1236,7 @@ fn parse_messages(
                 "role" | "content" => {}
                 key if allowed.contains(&key) => {}
                 // Harmless: not part of the prompt format.
-                "name" | "refusal" | "annotations" | "audio" | "reasoning_details"
+                "name" | "refusal" | "annotations" | "audio" | "reasoning_details" | "parsed"
                 | "function_call" => {
                     if !field.is_null() {
                         if key == "function_call" {
@@ -1197,6 +1248,8 @@ fn parse_messages(
                         ignored.push(format!("messages[].{key}"));
                     }
                 }
+                // As in the body itself, `null` counts as absent.
+                _ if field.is_null() => {}
                 _ => return Err(ApiError::unsupported(format!("{at}.{key}"), "")),
             }
         }
@@ -1245,7 +1298,7 @@ fn parse_messages(
                         closed: true,
                     });
                 }
-                let tool_calls = parse_tool_calls(&at, object.get("tool_calls"))?;
+                let tool_calls = parse_tool_calls(&at, object.get("tool_calls"), ignored)?;
                 if !text.is_empty() {
                     parts.push(ContentPart::Text(text));
                 }
@@ -1282,7 +1335,11 @@ fn parse_messages(
     Ok(messages)
 }
 
-fn parse_tool_calls(at: &str, value: Option<&Value>) -> Result<Vec<ToolCall>, ApiError> {
+fn parse_tool_calls(
+    at: &str,
+    value: Option<&Value>,
+    ignored: &mut Vec<String>,
+) -> Result<Vec<ToolCall>, ApiError> {
     let items = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
@@ -1333,10 +1390,16 @@ fn parse_tool_calls(at: &str, value: Option<&Value>) -> Result<Vec<ToolCall>, Ap
                                     }
                                 }
                             }
+                            _ if field.is_null() => {}
+                            // Client libraries keep the parsed arguments beside the text.
+                            "parsed_arguments" => ignored.push(
+                                "messages[].tool_calls[].function.parsed_arguments".to_owned(),
+                            ),
                             _ => return Err(ApiError::unsupported(param, "")),
                         }
                     }
                 }
+                _ if field.is_null() => {}
                 _ => return Err(ApiError::unsupported(param, "")),
             }
         }

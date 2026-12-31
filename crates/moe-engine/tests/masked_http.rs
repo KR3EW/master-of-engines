@@ -28,6 +28,7 @@ async fn serve() -> std::net::SocketAddr {
         port: 0,
         max_concurrent: 4,
         structured_output: true,
+        messages_api: true,
         ..Config::default()
     };
     // At random it would hardly ever end its reasoning.
@@ -40,10 +41,14 @@ async fn serve() -> std::net::SocketAddr {
 }
 
 async fn ask(addr: std::net::SocketAddr, body: Value) -> Value {
+    ask_at(addr, "/v1/chat/completions", body).await
+}
+
+async fn ask_at(addr: std::net::SocketAddr, path: &str, body: Value) -> Value {
     let body = body.to_string();
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+        "POST {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
@@ -86,6 +91,48 @@ async fn the_answers_have_the_form_that_was_asked_for() {
         if running.len() >= 4 {
             for (form, answer) in running.drain(..) {
                 check(form, &answer.await.unwrap());
+            }
+        }
+    }
+}
+
+/// The other route asks for the same forms in its own words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_messages_api_keeps_the_forms_too() {
+    let addr = serve().await;
+    let schema = json!({"type": "object"});
+    let tools = json!([{"name": "read", "input_schema": schema, "strict": true},
+        {"name": "write", "input_schema": schema}]);
+    let format = json!({"type": "json_schema", "schema": {"const": {"b": [1, "x"]}}});
+    let forms = [
+        json!({"output_config": {"format": format}}),
+        json!({"tools": tools, "tool_choice": {"type": "any"}}),
+        json!({"tools": tools, "tool_choice": {"type": "tool", "name": "write",
+            "disable_parallel_tool_use": true}}),
+    ];
+    for turn in 0..6 {
+        for (form, extra) in forms.iter().enumerate() {
+            let text = format!("x{turn}");
+            let mut body = json!({"messages": [{"role": "user", "content": text}],
+                "max_tokens": 600});
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let answer = ask_at(addr, "/v1/messages", body).await;
+            let blocks = answer["content"].as_array().unwrap();
+            if form == 0 {
+                let text = blocks[0]["text"].as_str().unwrap();
+                let json: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(json, json!({"b": [1, "x"]}), "{answer}");
+                continue;
+            }
+            assert_eq!(answer["stop_reason"], "tool_use", "{answer}");
+            assert!(form == 1 || blocks.len() == 1, "{answer}");
+            for block in blocks {
+                assert_eq!(block["type"], "tool_use", "{answer}");
+                assert!(form == 1 || block["name"] == "write", "{answer}");
+                let input = block["input"].as_object().unwrap();
+                assert!(!input.contains_key("INVALID_JSON"), "{answer}");
             }
         }
     }

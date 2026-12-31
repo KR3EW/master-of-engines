@@ -35,7 +35,9 @@ makes it use the real tokenizer and prompt format, `MOE_TOY_DELAY_MS` sets the p
 | Route | Purpose |
 |---|---|
 | `POST /v1/chat/completions` | Chat completion, with or without `stream` |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | The Messages API, only with `MOE_MESSAGES_API=1`. See "The Messages API" |
 | `GET /v1/models` | The models of the engine with context length and capabilities |
+| `GET /v1/models/{id}` | One of them, or 404 `model_not_found` |
 | `GET /health` | Self-description: status, version, model, active and waiting requests, default sampling and where it comes from, limits, how many tokens a conversation may have without waiting for the warm-up (`ready_up_to_tokens`, see `--open-at`), the parameter lists below, and the engine's description of itself (`engine`). Always open, also when a key is set. HTTP 503 with `"status": "no_model"` if the engine serves no model |
 | `GET /v1/moe/stats` | Counters as JSON: requests, completed, cancelled, rejected, busy, errors, token totals, active, queued; and under `engine` the counters the engine reports (see "Engine counters") |
 
@@ -80,7 +82,8 @@ A field with the value `null` counts as absent.
 ### Accepted and ignored (named in `X-MoE-Ignored` and in the log)
 
 `metadata`, `store`, `service_tier`, `safety_identifier`, `stream_options.include_obfuscation`,
-and in messages `name`, `refusal`, `annotations`, `audio`, `reasoning_details`. `prediction` is listed
+and in messages `name`, `refusal`, `annotations`, `audio`, `reasoning_details`, `parsed`, and `parsed_arguments` in the
+functions of their tool calls. `prediction` is listed
 here too if the engine's tokenizer cannot encode plain text.
 
 ### Accepted only with the value that changes nothing
@@ -700,7 +703,12 @@ Without `stream`:
   (`max_tokens` or the context was reached), `tool_calls` (the model ended its turn and called at
   least one tool).
 - Tool call ids are nine letters and digits. A call without arguments has `"{}"`, so that `arguments` is JSON;
-  only where the answer was cut off (`length`) it can be empty or incomplete.
+  only where the answer was cut off (`length`) it can be empty or incomplete. What the model writes as arguments is passed on
+  as it is, also if it is not valid JSON: check it before you run anything.
+- **A call whose name no function can have** (empty, with spaces or other characters than letters, digits, `_` and `-`, or
+  longer than 64) is part of `content`, name and arguments in a row, as without a tool list. As a call it would come back
+  with the next turn, and the prompt format would refuse the conversation from then on. White space around a good name
+  is taken off. The log names such calls under `adjusted`.
 - `logprobs.content` lists every generated text token (reasoning included, control tokens not) with
   `token`, `logprob`, `bytes` and `top_logprobs`. A token that is part of a character shows as
   U+FFFD in `token`; `bytes` is exact.
@@ -732,6 +740,61 @@ the engine.
 Response headers: `X-Request-Id` (the value of the request header `X-Client-Request-Id` if it is 1
 to 128 characters of letters, digits and `-_.:`, else a generated id), `X-MoE-Ignored`,
 `X-MoE-Adjusted`.
+
+## The Messages API
+
+Off by default. With `MOE_MESSAGES_API=1` the server also takes requests in the form of the Messages API, for clients
+that speak nothing else. Give such a client the address of the server without `/v1`.
+
+It is another form of the same thing: the prompt, the engine and the limits are those of the chat route, and **nothing is
+stored between requests**. Everything the chat route refuses is refused here too, by name.
+
+```sh
+MOE_MESSAGES_API=1 moe serve ...
+curl -s http://127.0.0.1:8080/v1/messages \
+  -d '{"max_tokens":1000,"messages":[{"role":"user","content":"Hi"}]}'
+```
+
+**Requests**
+
+| Field | |
+|---|---|
+| `model`, `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `service_tier` | As on the chat route; `max_tokens` may be absent |
+| `system` | Text or text blocks, with a blank line between them. A first block of one line in the form of a header (`x-name: value`) is left out: some clients name themselves there, differently in every conversation, and no two of them could share what was read of the system prompt |
+| `messages` | Blocks `text`, `image` (`base64`; needs `--vision`), `tool_use`, `tool_result`, `thinking`. Tool results are put in front of the other blocks of their message. An assistant message at the end is the start of the answer. A `system` message after the first turn becomes a user message, because the prompt format has no place for it |
+| `stop_sequences` | `stop` |
+| `tools` | Tools the client runs itself. `strict: true` needs [structured output](#structured-output). Tools a service would run (web search and the like) are refused |
+| `tool_choice` | `auto` and `none`; `any` and `tool` need [structured output](#structured-output). With `disable_parallel_tool_use` the answer ends after its first call |
+| `output_config` | `effort` is `reasoning_effort`, `format` is `response_format` |
+| `thinking` | `disabled` asks for as little as the model can. The amount follows `output_config.effort`; `budget_tokens` has no effect. `display: "omitted"` hides the text |
+| `metadata.user_id` | `user`, a key for the cache |
+
+Accepted without effect and named in `X-MoE-Ignored`: `cache_control` everywhere (every prompt is cached as far as it can be),
+`context_management`, `speed`, `thinking.budget_tokens`, `output_config.task_budget`, other `metadata`, and `is_error` of a
+tool result with content: the prompt format has no mark for it, so the text has to say what went wrong. Every other field is
+refused. `thread` is refused with the code `thread_unsupported_request`; client libraries then send the whole conversation
+themselves, as they have to here.
+
+**Answers**
+
+- Blocks `thinking`, `text` and `tool_use`. `stop_reason` is `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` or
+  `model_context_window_exceeded`.
+- **Send reasoning blocks back as they came,** and the next prompt begins with exactly what the model wrote and is not read
+  again. Their `signature` proves nothing. With `display: "omitted"` it holds the reasoning in base64, readable by
+  anyone who has the answer. Reasoning of other models is left out and named in `X-MoE-Adjusted`.
+- **A tool call is sent when it is whole, in one piece,** because clients give up on an answer at the first wrong character in
+  its input. While a long one is written the stream has a `ping` after every five seconds of silence. If the
+  input is not a JSON object the client gets `{"INVALID_JSON": "<what the model wrote>"}`; the check of the tool should
+  refuse that, and the model can try again. A call the limit cut off is left out and named in the log.
+- `usage.input_tokens` counts only what was read anew, `cache_read_input_tokens` the rest. In a stream the first event does
+  not know the cache yet; the last one, `message_delta`, has the right numbers.
+- Errors have the form `{"type": "error", "error": {"type": …, "message": …}, "request_id": …}`, in a stream as an
+  `error` event. `request-id` is the same as `X-Request-Id`.
+- `count_tokens` takes the same body and answers `{"input_tokens": n}` with the exact number. It needs no free slot.
+
+With `MOE_API_KEY` the key may also come as `x-api-key`. Log lines of these requests have `"api": "messages"`.
+
+Tool names may have up to 64 characters, not 128 as there. Not offered: documents, citations, files, batches, containers.
 
 ## Errors
 
@@ -808,6 +871,7 @@ request. Values in a request always win over defaults.
 | `MOE_API_KEY` | unset | no | If set, every route except `/health` needs `Authorization: Bearer <key>`. Compared in constant time, never logged |
 | `MOE_ALLOW_UNAUTHENTICATED` | `0` | no | `1` allows a bind outside loopback without `MOE_API_KEY`. Reported at start (`unauthenticated_bind`) |
 | `MOE_CORS_ORIGINS` | unset | no | Web pages whose scripts may use the server from inside a browser, separated by commas (see "Web pages in a browser"). Unset: none |
+| `MOE_MESSAGES_API` | `0` | no | `1` serves the Messages API too, see "The Messages API". Without it the route does not exist |
 | `MOE_MAX_BODY_BYTES` | `16777216` | no | Largest request body |
 | `MOE_MAX_CONCURRENT` | `1` | no | Generations running at the same time (1 to 1024). `moe serve` takes the number the engine shares its passes between if this is unset: 4, or `--users` (default 1) with a device profile. Leave it unset there: the memory is planned for `--users` |
 | `MOE_MAX_QUEUE` | `16` | no | Requests that may wait for a slot |
