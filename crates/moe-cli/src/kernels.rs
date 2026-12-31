@@ -470,15 +470,28 @@ mod tests {
         }
 
         fn with_experts(direct: bool, compact: bool, more: &[&str]) -> Traced {
+            let mut text = profile::preset().unwrap();
+            text["prefill"]["direct_kv"] = direct.into();
+            text["prefill"]["compact_experts"] = compact.into();
+            text["prefill"]["expert_space"] = compact.into();
+            Self::with_profile(&text, more)
+        }
+
+        /// Every switch of the prompt path that goes with the others.
+        fn with_all(more: &[&str]) -> Traced {
+            let all = include_str!("../../../scripts/radeon-8060s-all.json");
+            let mut text: Value = serde_json::from_str(all).unwrap();
+            text["prefill"]["direct_kv"] = true.into();
+            text["prefill"]["compact_experts"] = true.into();
+            Self::with_profile(&text, more)
+        }
+
+        fn with_profile(text: &Value, more: &[&str]) -> Traced {
             use clap::Parser as _;
             moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
             let root = moe_format::testing::TempDir::new("direct-kv").unwrap();
             let dir = root.path().join("headers");
             write_headers(&dir).unwrap();
-            let mut text = profile::preset().unwrap();
-            text["prefill"]["direct_kv"] = direct.into();
-            text["prefill"]["compact_experts"] = compact.into();
-            text["prefill"]["expert_space"] = compact.into();
             let file = root.path().join("profile.json");
             std::fs::write(&file, text.to_string()).unwrap();
             let trace = root.path().join("trace.jsonl");
@@ -643,5 +656,140 @@ mod tests {
             t.vk.open(1).unwrap();
             assert_eq!(t.read(1, 5000)[1], json!([4096, 904, want]), "{format}");
         }
+    }
+
+    /// Every switch of the prompt path at once, at the lengths where something is cut: one row,
+    /// the last group of 16, a whole chunk, a chunk with its rest and one row more. From nothing,
+    /// from the middle of a page, and where the first rows begin to select.
+    #[test]
+    fn prompts_of_odd_lengths_with_every_switch() {
+        use moe_core::Backend as _;
+        if !alone("prompts_of_odd_lengths_with_every_switch") {
+            return;
+        }
+        // Tokens, and the rows of the chunks they are read in.
+        let lengths: [(usize, &[u64]); 9] = [
+            (1, &[1]),
+            (15, &[15]),
+            (16, &[16]),
+            (17, &[17]),
+            (513, &[513]),
+            (10_240, &[10_240]),
+            (10_241, &[10_241]),
+            (10_752, &[10_752]),
+            (10_753, &[10_240, 513]),
+        ];
+        // Growing memory: a short rest takes the path of the prompt it goes on from.
+        let mut t = Traced::with_all(&[
+            "--max-context",
+            "131072",
+            "--grow-context",
+            "--conversation-format",
+            "f32",
+        ]);
+        let least = t.vk.prefill_threshold() as usize;
+        for base in [0, 33, 2040] {
+            for (n, want) in lengths {
+                // Whole prompts this short are read like generated tokens.
+                let want = if base + n < least { &[] } else { want };
+                t.vk.open(1).unwrap();
+                if base > 0 {
+                    t.read(1, base);
+                }
+                let mut request = t.request(1, n);
+                request.chunk = 10_240;
+                let mut task = t.vk.prefill_begin(request).unwrap();
+                loop {
+                    match t.vk.prefill_step(&mut task) {
+                        Ok(step) if step.done => break,
+                        Ok(_) => {}
+                        Err(e) => panic!("{n} tokens after {base}: {e}"),
+                    }
+                }
+                let mut at = base as u64;
+                let want: Vec<Value> = want
+                    .iter()
+                    .map(|&rows| {
+                        at += rows;
+                        let first = at - rows;
+                        let runs = u64::from(first > 0);
+                        json!([first, rows, direct(runs, first, rows)])
+                    })
+                    .collect();
+                assert_eq!(t.chunks(), want, "{n} tokens after {base}");
+                t.vk.close(1).unwrap();
+            }
+        }
+    }
+
+    /// The buffers of a longer context are refused one after the other: whatever was made before
+    /// goes back.
+    #[test]
+    fn a_longer_context_that_is_refused_keeps_no_memory() {
+        if !alone("a_longer_context_that_is_refused_keeps_no_memory") {
+            return;
+        }
+        let mut t = Traced::with_all(&[
+            "--max-context",
+            "262144",
+            "--grow-context",
+            "--conversation-format",
+            "f32",
+        ]);
+        let mut without = None;
+        let mut refused = 0;
+        for more in 0..40 {
+            t.vk.release_prefill().unwrap();
+            t.vk.warm_prefill_class(24_576).unwrap();
+            moe_vk::null_driver::let_memory_run_out_after(more);
+            let grown = t.vk.warm_prefill_class(262_144);
+            moe_vk::null_driver::let_memory_run_out_after(u64::MAX);
+            let ok = grown.is_ok();
+            t.vk.release_prefill().unwrap();
+            let left = t.vk.gpu().allocated_bytes();
+            println!("refused after {more}: {}, {left} bytes left", !ok);
+            assert_eq!(left, *without.get_or_insert(left), "after {more} buffers");
+            if ok {
+                break;
+            }
+            refused += 1;
+        }
+        assert!((8..39).contains(&refused), "{refused} buffers");
+    }
+
+    /// Rows on both sides of the length from which the indexer keeps bits instead of scores, in
+    /// buffers made for longer contexts.
+    #[test]
+    fn a_chunk_goes_on_into_the_long_contexts() {
+        use moe_core::Backend as _;
+        if !alone("a_chunk_goes_on_into_the_long_contexts") {
+            return;
+        }
+        let mut t = Traced::with_all(&[
+            "--max-context",
+            "262144",
+            "--grow-context",
+            "--conversation-format",
+            "f32",
+        ]);
+        t.vk.open(1).unwrap();
+        let mut base = 0;
+        for n in [130_900, 171, 1, 1, 10_753, 17] {
+            let mut request = t.request(1, n);
+            request.chunk = 10_240;
+            let mut task = t.vk.prefill_begin(request).unwrap();
+            while !t.vk.prefill_step(&mut task).unwrap().done {}
+            for chunk in t.chunks() {
+                assert_eq!(chunk[0], base);
+                let rows = chunk[1].as_u64().unwrap();
+                assert!((1..=10_752).contains(&rows), "{chunk}");
+                assert_eq!(chunk[2]["page_rows"], base * LAYERS, "{chunk}");
+                assert_eq!(chunk[2]["mirror_rows"], rows * LAYERS, "{chunk}");
+                assert_eq!(chunk[2]["kv_bytes_copied"], 0, "{chunk}");
+                base += rows;
+            }
+            assert_eq!(t.vk.committed_len(1), Some(base));
+        }
+        assert_eq!(base, 141_843);
     }
 }

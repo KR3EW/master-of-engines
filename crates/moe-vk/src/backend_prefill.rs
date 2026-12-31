@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::prefill::plan::Interruption;
-use crate::prefill::run::{ChunkReport, Prefill, PromptRun};
+use crate::prefill::run::{ChunkReport, MAX_SNAPSHOTS, Prefill, PromptRun};
 use moe_core::prefill::{PrefillOutput, PrefillRowOutput};
 
 /// What runs between two submissions of a stepwise prefill.
@@ -201,7 +201,7 @@ impl VkBackend {
         self.ensure_prefill()?;
         self.flush_commits()?;
         self.prefill_reach(base + tokens.len() as u64)?;
-        if !self.have_pages(self.pages_for(tokens.len() as u64))? {
+        if !self.have_pages(self.pages_for(tokens.len() as u64))? && !self.in_place {
             return Err(Error::NoRoom("a prompt needs new pages".into()));
         }
         let mut pf = self
@@ -802,13 +802,19 @@ impl VkBackend {
             }
             // Checkpoints dropped since the last chunk gave theirs back.
             self.reclaim();
-            let wanted: Vec<u64> = st
+            let mut wanted: Vec<u64> = st
                 .request
                 .checkpoints_at
                 .iter()
                 .copied()
                 .filter(|at| *at > first && *at <= first + n as u64)
                 .collect();
+            // A chunk has room for so many; the later ones save more reading.
+            if !st.strict {
+                let over = wanted.len().saturating_sub(MAX_SNAPSHOTS as usize);
+                wanted.drain(..over);
+                st.skipped_checkpoints += over as u32;
+            }
             for at in wanted {
                 let room = st.strict || self.states_left() > self.opts.max_pass_rows.max(MAX_STAGE);
                 let slot = if room {
