@@ -259,6 +259,9 @@ fn without_a_mask_the_backend_sees_the_same_calls_as_before() {
     assert_eq!(sums, BEFORE, "{sums:#x?}");
 }
 
+/// Two of them, the eighth and the eighteenth, are newer: where the engine draws the tokens itself, it
+/// no longer asks for a pass together with the draft (`expect_pair`), which would be thrown away.
+/// Line by line nothing else differs there, and the answers are the same.
 const BEFORE: [u64; 20] = [
     0x12bdf99cff6a31a4,
     0x771f8aae82e80120,
@@ -267,7 +270,7 @@ const BEFORE: [u64; 20] = [
     0xfbdd9feced37fd87,
     0xfafd9fee613c5c69,
     0xdb7132bf53629f46,
-    0xe2f16436dacb52ab,
+    0x2d5382a7a948956e,
     0xbbabb66d42aeb113,
     0xf3725c9f2e239aaf,
     0x61a7b95c3c5a17c3,
@@ -277,7 +280,7 @@ const BEFORE: [u64; 20] = [
     0xea29021052ea686b,
     0xf9e0fb66dcff7691,
     0x832c490a773a0e6d,
-    0xf32ea625121a139e,
+    0x5ee7adfbe1b1992d,
     0x0002126aa1378b0c,
     0xcc738650948f0628,
 ];
