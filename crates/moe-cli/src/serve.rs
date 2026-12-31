@@ -939,6 +939,9 @@ pub fn run(args: &Args) -> Result<String, String> {
         if let Some(work) = work {
             vk.set_spare_work(work);
         }
+        if let Some(first) = &vk.model().report.pack_cache {
+            crate::calibrate::record_later(&args.model, first);
+        }
     }
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));

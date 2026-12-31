@@ -683,8 +683,11 @@ What they give, against our exact mode and against the published weights, is in 
 - **Whatever is wrong with the file, the server starts.** Missing, cut short, damaged, made by
   another version or for another model: it is made again. If the directory cannot be written or the
   disk has no room (checked before the work), or if the work fails, the start goes on without it.
-  The log has a line for each case: `"event":"accuracy"` with the `state` `used`, `waiting`,
-  `packing`, `done`, `skipped` or `failed`, and a sentence.
+  The log has a line for each case: `"event":"accuracy"` with the `state` `used`, `checking`, `rejected`,
+  `waiting`, `packing`, `done`, `skipped` or `failed`, and a sentence.
+- **Another model in the same directory is noticed.** A small file beside the packed weights holds the times of the weight files and a
+  checksum of what was packed; if the times differ, as after a copy, the start reads about 7 GB once more and says so, and packs again only
+  if the content differs or cannot be compared.
 - **`fast` changed after 0.2.1-rc.1.** There its projections around the experts had 5 bits. A file made by that version is
   noticed, not used, and a new one is made beside it. The log says so.
 - **All switches of the write path work with `fast`.** `eight_rows`, `mul_add` and `moe_up` have kernels for its two

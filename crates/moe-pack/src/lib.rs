@@ -12,6 +12,7 @@
 //! - [`key`]: the cache key (recipe hash, source fingerprints, format and codec revision);
 //! - [`pack`]: planning from headers alone, parallel packing, atomic writing;
 //! - [`cache`]: validated, memory-mapped reading;
+//! - [`sources`]: whether a cache was made from the weights that are there now;
 //! - [`report`]: error measures per tensor, class and recipe.
 //!
 //! The file format is described in `docs/formats/pack-cache.md`.
@@ -45,6 +46,7 @@ pub mod lanes;
 pub mod pack;
 pub mod recipe;
 pub mod report;
+pub mod sources;
 pub mod tidy;
 
 pub use cache::{PackCache, PackedTensor};
@@ -55,8 +57,8 @@ pub use feedback::Feedback;
 pub use format::{Layout, PackFormat};
 pub use key::{CacheKey, FORMAT_VERSION};
 pub use pack::{
-    PackOptions, PackOutcome, PackPlan, Planes, PlanesFor, effective_weights, pack_checkpoint,
-    pack_checkpoint_with, pack_tensor_planes, recipe_format,
+    PackOptions, PackOutcome, PackPlan, Planes, PlanesFor, Ready, effective_weights,
+    pack_checkpoint, pack_checkpoint_with, pack_tensor_planes, recipe_format,
 };
 pub use recipe::{Recipe, Rule, Selector, TensorClass};
 pub use report::{ErrorStats, RecipeReport, TensorReport};

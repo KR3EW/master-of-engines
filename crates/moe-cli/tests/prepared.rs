@@ -93,6 +93,23 @@ fn one_command_makes_the_files_and_says_whether_it_did() {
     assert_eq!(said["weights"]["made"], true);
     assert!(std::fs::read(&file).unwrap() == whole);
 
+    // A file of an earlier version has no record of its sources: it gets one, and stays.
+    let record = file.with_file_name(
+        file.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace(".p00.moepack", ".sources.json"),
+    );
+    let good = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    let (ok, said, log) = prepare(base, 100, &model, &["--head-screen", "off"]);
+    assert!(ok, "{log}");
+    if std::fs::metadata(&file).unwrap().created().is_ok() {
+        assert_eq!(said["weights"]["made"], false);
+        assert!(log.contains("\"state\":\"recording\""), "{log}");
+        assert!(std::fs::read(&record).unwrap() == good);
+    }
+
     // One of the two cannot be made: an error that says what is there.
     let (ok, _, log) = prepare(base, 100, &model, &[]);
     assert!(!ok, "{log}");
@@ -245,4 +262,32 @@ fn an_idle_server_makes_both_files_and_changes_nothing_under_way() {
     let seen = server.until("start");
     assert!(seen.contains(&"accuracy used".to_owned()), "{seen:?}");
     assert!(server.backend.contains("feedback"), "{}", server.backend);
+    drop(server);
+
+    // A file without a record of its sources gets it beside the running server.
+    let records = || -> Vec<PathBuf> {
+        let files = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path());
+        let is_record = |f: &PathBuf| f.to_string_lossy().ends_with(".sources.json");
+        files.filter(is_record).collect()
+    };
+    // The usual weights of the first server have one too.
+    assert_eq!(records().len(), 2);
+    for record in records() {
+        std::fs::remove_file(record).unwrap();
+    }
+    if std::fs::metadata(packed(&dir).unwrap())
+        .unwrap()
+        .created()
+        .is_err()
+    {
+        return;
+    }
+    let mut server = Server::start(base.path(), &model, &dir);
+    let mut seen = server.until("start");
+    // The start does not wait for it: the line comes before or after that of the start.
+    if !seen.contains(&"accuracy recorded".to_owned()) {
+        seen.extend(server.until("accuracy recorded"));
+    }
+    assert_eq!(records().len(), 1, "{seen:?}");
+    assert!(server.answers());
 }

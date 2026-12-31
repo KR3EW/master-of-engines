@@ -590,6 +590,16 @@ impl PackCache {
         self.parts.len()
     }
 
+    /// The checksum of the header of every part, from its preamble. [`parse_part`] compared it.
+    pub(crate) fn header_digests(&self) -> Vec<Digest> {
+        let of = |part: &Part| {
+            let mut digest = Digest::default();
+            digest.0.copy_from_slice(&part.map[40..72]);
+            digest
+        };
+        self.parts.iter().map(of).collect()
+    }
+
     /// Paths of the part files.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.parts.iter().map(|part| part.path.as_path())

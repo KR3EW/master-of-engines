@@ -827,7 +827,8 @@ pub fn pack_view_from_cache(
 /// load then packs as without a cache. The cache is checked against
 /// the checkpoint through the key in its file name and header (recipe hash,
 /// format and codec revision, quick fingerprints of `params.json` and the
-/// weight files), and its data against the checksums in its header. With
+/// weight files), then against the weights it was made from
+/// ([`moe_pack::PackCache::check_sources`]), and its data against the checksums in its header. With
 /// `write` a damaged cache is packed anew, and other caches in `dir` give way
 /// while all take more than [`moe_pack::tidy::KEEP_BYTES`].
 pub fn open_pack_cache(
@@ -853,7 +854,16 @@ pub fn open_pack_cache(
         moe_pack::CacheKey::for_checkpoint(checkpoint, recipe, moe_pack::FingerprintMode::Quick)
             .map_err(err)?;
     let found = PackCache::find(dir, recipe, &key).and_then(|cache| {
-        cache.as_ref().map_or(Ok(()), PackCache::read_and_verify)?;
+        if let Some(cache) = &cache {
+            cache.check_sources(checkpoint, &mut |why, bytes| {
+                eprintln!(
+                    "pack cache {}: {why}; reading {:.1} GB of the weight files to compare them",
+                    dir.display(),
+                    bytes as f64 / 1e9
+                );
+            })?;
+            cache.read_and_verify()?;
+        }
         Ok(cache)
     });
     match found {

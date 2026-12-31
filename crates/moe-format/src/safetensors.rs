@@ -448,6 +448,7 @@ fn check_coverage(
 pub struct SafetensorsFile {
     path: PathBuf,
     file: File,
+    opened: std::fs::Metadata,
     map: Mmap,
     data_start: usize,
     header: Header,
@@ -487,7 +488,8 @@ impl SafetensorsFile {
         };
 
         let file = File::open(path).map_err(io_error)?;
-        let file_len = file.metadata().map_err(io_error)?.len();
+        let opened = file.metadata().map_err(io_error)?;
+        let file_len = opened.len();
         if file_len < 8 {
             return Err(header_error(HeaderError::FileTooSmall { file_len }));
         }
@@ -526,10 +528,33 @@ impl SafetensorsFile {
         Ok(SafetensorsFile {
             path: path.to_path_buf(),
             file,
+            opened,
             map,
             data_start,
             header,
         })
+    }
+
+    /// Size and times the mapped file had when it was opened. Another file may have its path now.
+    pub fn opened(&self) -> &std::fs::Metadata {
+        &self.opened
+    }
+
+    /// Reads bytes of the mapped file from `offset` on. A disk that fails is an error here, not a
+    /// signal as with the mapping.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            self.file.read_exact_at(buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let from = usize::try_from(offset).unwrap_or(usize::MAX);
+            let bytes = self.map.get(from..).and_then(|b| b.get(..buf.len()));
+            buf.copy_from_slice(bytes.ok_or(std::io::ErrorKind::UnexpectedEof)?);
+            Ok(())
+        }
     }
 
     /// Path the file was opened from.

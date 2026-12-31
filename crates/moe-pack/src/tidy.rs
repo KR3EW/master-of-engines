@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::cache::PackCache;
 use crate::error::Result;
+use crate::sources;
 
 /// Bytes all caches of a directory may take together: room for those of `fast-v1` (2.8 GB),
 /// `near-v0` (3.1 GB) and `close-v0` (3.7 GB), so that going back and forth packs nothing anew.
@@ -21,7 +22,7 @@ pub const KEEP_BYTES: u64 = 11_000_000_000;
 const ABANDONED: Duration = Duration::from_secs(3600);
 
 /// `<recipe>-<16 hex digits>` of the file name of a cache part; `None` for any other name.
-fn stem(name: &str) -> Option<&str> {
+pub(crate) fn stem(name: &str) -> Option<&str> {
     let (stem, part) = name.strip_suffix(".moepack")?.rsplit_once(".p")?;
     let (recipe, id) = stem.rsplit_once('-')?;
     let known = !recipe.is_empty()
@@ -38,8 +39,8 @@ struct Other {
     parts: Vec<(PathBuf, u64)>,
 }
 
-/// Removes what interrupted writers left in a directory: parts under a temporary name that
-/// nobody has touched for an hour. What cannot be removed stays.
+/// Removes what interrupted writers left in a directory: files under a temporary name that
+/// nobody has touched for an hour, and records of sources without their cache. What cannot be removed stays.
 pub fn remove_abandoned(dir: &Path) {
     let now = SystemTime::now();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -50,10 +51,14 @@ pub fn remove_abandoned(dir: &Path) {
         let part = name
             .strip_prefix('.')
             .and_then(|n| n.split_once(".tmp-"))
-            .is_some_and(|(name, _)| stem(name).is_some());
+            .is_some_and(|(name, _)| stem(name).or_else(|| sources::stem_of(name)).is_some());
         let used = meta.modified().unwrap_or(now);
-        if part && meta.is_file() && now.duration_since(used).is_ok_and(|d| d > ABANDONED) {
-            let _ = fs::remove_file(entry.path());
+        if meta.is_file() && now.duration_since(used).is_ok_and(|d| d > ABANDONED) {
+            if part {
+                let _ = fs::remove_file(entry.path());
+            } else {
+                sources::remove_left_over(&entry.path(), name);
+            }
         }
     }
 }
@@ -74,7 +79,8 @@ impl PackCache {
 
     /// Removes other caches from the directory of this one, the one used longest ago first,
     /// until all of them together take at most `keep_bytes`; and what an interrupted writer
-    /// left behind. Touches only files with the names of cache parts and never this cache.
+    /// left behind. Touches only files with the names of cache parts, with the record of their
+    /// sources, and never this cache.
     /// What cannot be removed stays. Returns the parts of caches it removed, with their sizes:
     /// making one again can take an hour, so whoever calls this says so.
     pub fn tidy_others(&self, keep_bytes: u64) -> Vec<(PathBuf, u64)> {
@@ -127,6 +133,7 @@ impl PackCache {
             other.parts.sort();
             for (part, bytes) in other.parts {
                 if fs::remove_file(&part).is_ok() {
+                    sources::forget(&part);
                     total -= bytes;
                     removed.push((part, bytes));
                 }
