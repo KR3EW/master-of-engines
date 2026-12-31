@@ -140,10 +140,11 @@ fn the_proof_does_not_wait_for_a_disk_nobody_looks_at() {
     t.ask(ask(9, 100, 1200));
     t.ask(ask(10, 1400, 3));
     t.until("it is held", |t| t.users[1].ended);
-    // Another program takes what is left beside that one.
     t.stage.let_disk(0);
     t.machine.full_us.store(1000, Relaxed);
-    *t.squeeze.lock().unwrap() = Some((Did::Read(11, false), ROOM - 1500));
+    // Room for some passes, but not for the next part of the prompt.
+    let used = 1403 + 100 + t.users[0].got.len() as u64;
+    *t.squeeze.lock().unwrap() = Some((Did::Read(11, false), ROOM - used - 100));
     t.ask(ask(11, 900, 5));
     t.until("it is read", |t| t.did().contains(&Did::Read(11, false)));
     // Until everybody but the last one has what is needed.
@@ -458,4 +459,129 @@ fn a_machine_without_memory_is_no_fault() {
     let stats = t.engine.stats();
     assert_eq!(t.machine.open.load(Relaxed), stats.held, "forgotten");
     assert_eq!(stats.failed, 0);
+}
+
+/// A conversation of 1,400 tokens (user 1) that is on disk and no longer in memory.
+fn one_on_disk(name: &str, how: EngineConfig) -> (Dir, Table) {
+    let (dir, disk) = on_disk(name, Duration::ZERO, 64);
+    let with_disk = EngineConfig {
+        disk: Some(disk),
+        // The requests of a test have the time of the machine: the stage must not run far ahead.
+        settle_after: Duration::ZERO,
+        ..how
+    };
+    let mut t = Table::new(with_disk, ROOM);
+    // The model refuses to fill the third conversation.
+    t.ask(ask(9, 40, 1));
+    t.play();
+    t.ask(ask(10, 1400, 5));
+    t.play();
+    t.ask(ask(11, 600, 5));
+    t.play();
+    t.until("both are on disk", |t| t.engine.stats().disk_saved == 2);
+    t.machine.short.store(1, Relaxed);
+    t.until("the first one has gone", |t| t.engine.stats().held == 2);
+    t.machine.short.store(0, Relaxed);
+    (dir, t)
+}
+
+/// The next turn of the one on disk, longer than what is proven: from now on no prompt of more than
+/// 1,560 tokens is read.
+fn too_long(t: &Table) -> Request {
+    t.machine.proven.store(1600, Relaxed);
+    let mut longer = next_turn(t, 1, 5);
+    longer.prompt.extend(text(78, 200));
+    longer
+}
+
+/// The request that is next becomes the first one in the middle of a round, behind the look at its
+/// length: it still is not fetched ahead of its turn before that length is proven.
+#[test]
+fn what_is_too_long_yet_is_not_fetched_ahead() {
+    let ahead = EngineConfig {
+        fetch_ahead: true,
+        max_active: 1,
+        ..config(false)
+    };
+    let (_dir, mut t) = one_on_disk("ahead", ahead);
+    let longer = too_long(&t);
+    // Both are there when the first one is let in.
+    t.ask(ask(13, 40, 400));
+    t.ask(longer);
+    t.until("it is proven", |t| t.did().contains(&Did::Proof));
+    assert_eq!(t.engine.stats().disk_fetched, 0, "it came before the proof");
+    t.until("it is there", |t| t.engine.stats().disk_fetched_ahead == 1);
+    assert!(!t.users[3].ended, "ahead of its turn");
+    t.play();
+    whole(&t);
+    assert!(t.users[4].cached >= Some(1390), "{:?}", t.users[4].cached);
+}
+
+/// The same while a long prompt is read, which sends all that wait to the disk.
+#[test]
+fn what_is_too_long_yet_is_not_fetched_beside_a_prompt() {
+    let turns = EngineConfig {
+        read_in_turns: true,
+        ..config(false)
+    };
+    let (_dir, mut t) = one_on_disk("too-long", turns);
+    let longer = too_long(&t);
+    t.ask(ask(13, 1500, 5));
+    // It comes while that one is read, and behind another one.
+    t.until("it is read", |t| t.did().contains(&Did::Read(13, false)));
+    t.ask(ask(14, 1400, 5));
+    t.ask(longer);
+    t.until("it is proven", |t| t.did().contains(&Did::Proof));
+    assert_eq!(t.engine.stats().disk_fetched, 0, "it came before the proof");
+    t.play();
+    whole(&t);
+}
+
+/// While a long prompt is read, the conversation of one that waits comes back from disk, and then
+/// that one is read much sooner: it passes.
+#[test]
+fn who_comes_from_the_disk_passes_a_long_prompt() {
+    for fetch_ahead in [false, true] {
+        let turns = EngineConfig {
+            read_in_turns: true,
+            fetch_ahead,
+            ..config(false)
+        };
+        let (_dir, mut t) = one_on_disk(&format!("passes{fetch_ahead}"), turns);
+        // Less than four times as long as the other one, were that read as a whole.
+        t.ask(ask(13, 4000, 5));
+        t.until("it is read", |t| t.did().contains(&Did::Read(13, false)));
+        let next = next_turn(&t, 1, 1);
+        t.ask(next);
+        t.until("it ends", |t| t.users[4].ended);
+        assert!(t.users[3].got.is_empty(), "it waited for the long one");
+        assert_eq!(t.engine.stats().disk_fetched, 1);
+        t.play();
+        whole(&t);
+    }
+}
+
+/// With separate keys a request without one leaves nothing behind, also if it was broken off and
+/// its client has gone.
+#[test]
+fn a_request_without_a_key_that_left_leaves_nothing() {
+    let c = EngineConfig {
+        background: true,
+        separate_keys: true,
+        ..config(false)
+    };
+    let mut t = Table::new(c, ROOM);
+    t.ask(Request {
+        background: true,
+        ..ask(11, 3000, 5)
+    });
+    let begun = |t: &Table| t.did().contains(&Did::Read(11, false));
+    t.until("it is read", begun);
+    t.ask(ask(12, 100, 60));
+    let stopped = |t: &Table| t.engine.stats().background_stops > 0;
+    t.until("it is broken off", stopped);
+    t.answers.lock().unwrap()[0].cancel();
+    t.play();
+    (0..5).for_each(|_| t.round());
+    assert_eq!(t.machine.open.load(Relaxed), 0);
 }

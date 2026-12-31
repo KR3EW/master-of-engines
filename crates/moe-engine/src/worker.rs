@@ -2040,6 +2040,7 @@ impl<B: Backend> Worker<B> {
 
     fn enqueue(&mut self, mut request: Request, sink: Box<dyn Sink>, at: Instant) {
         request.urgent &= self.config.priority != Priority::Off;
+        self.arrived = true;
         if self.config.separate_keys {
             if self.idle() && !self.asks_the_disk() {
                 self.nameless.clear();
@@ -2129,6 +2130,14 @@ impl<B: Backend> Worker<B> {
             .max(copy.wide_rows)
             .max(copy.blocks);
         Some(usize::try_from(proven).map_or(usize::MAX, |n| n.saturating_sub(rows + 32)))
+    }
+
+    /// Whether a request needs a length that is not proven yet. It has to stay in the queue, where
+    /// [`Worker::wants_longer`] finds it: its conversation would come from the disk before the
+    /// proof and take the memory that needs.
+    fn too_long_yet(&self, request: &Request) -> bool {
+        self.proven_limit()
+            .is_some_and(|limit| request.prompt.len() > limit)
     }
 
     /// Whether the next request, or an answer being written, needs a length not yet proven.
@@ -2470,7 +2479,7 @@ impl<B: Backend> Worker<B> {
         if std::mem::take(&mut self.arrived) {
             self.look_on_disk();
         }
-        let open = self.jobs.iter().filter(|j| !j.background).count();
+        let open = self.places_taken();
         let ended = |t: Instant| t.elapsed() < CHUNK_JUST_ENDED;
         if !self.chunk_ended.is_some_and(ended)
             || self.waiting.is_empty()
@@ -2510,6 +2519,7 @@ impl<B: Backend> Worker<B> {
             let fetch = !waiting.1.cancelled()
                 && !self.looked_up.contains(&waiting.2)
                 && self.begun_for(waiting).is_none()
+                && !self.too_long_yet(&waiting.0)
                 && self.may_be_on_disk(&waiting.0);
             match (fetch, &mut self.disk) {
                 (true, Some(disk)) => disk.queue.extend(self.waiting.remove(at)),
@@ -2572,7 +2582,7 @@ impl<B: Backend> Worker<B> {
             || self.looked_up.contains(&next.2)
             || self.begun_for(next).is_some()
             // It stays in front until the proof of its length ([`Worker::prove_wanted`]).
-            || self.proven_limit().is_some_and(|limit| next.0.prompt.len() > limit)
+            || self.too_long_yet(&next.0)
             || !self.may_be_on_disk(&next.0)
             || !self.has_room_ahead(next)
         {
@@ -3808,6 +3818,7 @@ impl<B: Backend> Worker<B> {
             }
             if sink.cancelled() {
                 self.totals.cancelled += 1;
+                self.close_nameless(request.cache_key);
                 continue;
             }
             let seed = match request.seed {
@@ -4038,7 +4049,7 @@ impl<B: Backend> Worker<B> {
         let held = self.held_limit();
         self.clock += 1;
         // Nobody can go on with a conversation that has no key.
-        let nameless = (job.request.cache_key).is_some_and(|key| self.nameless.remove(&key));
+        let nameless = self.close_nameless(job.request.cache_key);
         let keep_state = self.stop_reading(&mut job) && keep_state && !nameless;
         {
             let mut guard = self.core.borrow_mut();
@@ -4314,7 +4325,7 @@ impl<B: Backend> Worker<B> {
                 if at == 0 {
                     self.blocked = None;
                 }
-                self.forget(submitted, request.background);
+                self.forget(submitted, request.cache_key, request.background);
             }
         }
         // What was broken off belongs to the one that waits already, else to the first one here.
@@ -4324,15 +4335,15 @@ impl<B: Backend> Worker<B> {
             if !self.background[at].1.cancelled() {
                 at += 1;
                 first = false;
-            } else if let Some((_, _, submitted)) = self.background.remove(at) {
-                self.forget(submitted, first);
+            } else if let Some((request, _, submitted)) = self.background.remove(at) {
+                self.forget(submitted, request.cache_key, first);
             }
         }
     }
 
     /// Books a request that left before it was let in. What was read for it is idle from now on;
     /// `background`: also what [`Worker::break_off`] kept.
-    fn forget(&mut self, submitted: Instant, background: bool) {
+    fn forget(&mut self, submitted: Instant, key: Option<u64>, background: bool) {
         self.queued.fetch_sub(1, Ordering::Relaxed);
         self.totals.requests += 1;
         self.totals.cancelled += 1;
@@ -4355,6 +4366,25 @@ impl<B: Backend> Worker<B> {
                 rec.last_used = self.clock;
             }
         }
+        drop(core);
+        self.close_nameless(key);
+    }
+
+    /// The request with this key has ended. If it came without one, nobody can go on with what was
+    /// read for it before it was set back ([`EngineConfig::separate_keys`]).
+    fn close_nameless(&mut self, key: Option<u64>) -> bool {
+        let Some(key) = key.filter(|key| self.nameless.remove(key)) else {
+            return false;
+        };
+        let mut core = self.core.borrow_mut();
+        let left = core.convs.iter();
+        let left = left.filter(|(_, rec)| !rec.busy && rec.key == Some(key));
+        let left: Vec<u64> = left.map(|(&id, _)| id).collect();
+        for id in left {
+            core.convs.remove(&id);
+            let _ = core.backend.close(id).inspect_err(|e| audit_failure(e));
+        }
+        true
     }
 
     /// Ends every job whose receiver asked to stop or went away.

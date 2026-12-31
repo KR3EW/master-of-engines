@@ -53,6 +53,9 @@ const STOPS_IN: Duration = Duration::from_secs(3);
 /// slowest machine needs for one.
 const STUCK: Duration = Duration::from_secs(120);
 
+/// The key of a text for all ([`Request::common`]).
+const EVERYBODY: Option<u64> = Some(0);
+
 struct Rng(u64);
 
 impl Rng {
@@ -148,6 +151,9 @@ struct Scene {
     no_memory: bool,
     /// Who leaves asks the same again at once.
     impatient: bool,
+    /// [`EngineConfig::separate_keys`]: some requests have a key, some have none, and some are
+    /// beginnings for everybody.
+    separate: bool,
     /// Reads for a while at a time also without [`Scene::first`].
     pauses: bool,
     /// Some requests end with a stop sequence, and some are drawn.
@@ -159,7 +165,7 @@ impl Scene {
         let mut r = Rng(seed.wrapping_mul(0x1_0001));
         let users = r.of(&[1, 2, 2, 3, 4, 4, 8]);
         let longest = r.of(&[600, 1500, 3000]);
-        Scene {
+        let mut scene = Scene {
             users,
             clients: r.of(&[2, 2, users, users + 1, users + 3]),
             turns: 2 + r.below(4),
@@ -209,7 +215,16 @@ impl Scene {
             impatient: r.one_in(3),
             own_way: r.one_in(2),
             pauses: r.one_in(3),
+            separate: r.one_in(2),
+        };
+        if r.one_in(3) {
+            // Much room, and a machine that needs it now and then: what is on disk is fetched again,
+            // also ahead of its turn.
+            scene.room *= 8;
+            (scene.pressure, scene.disk) = (true, Disk::Good);
+            scene.clients = scene.clients.max(scene.users + 2);
         }
+        scene
     }
 
     /// Tokens there is room for whatever other programs take.
@@ -274,6 +289,7 @@ impl Scene {
             read_pause_long: self.pause() / 2,
             first_token_first: self.first,
             fetch_ahead: self.ahead,
+            separate_keys: self.separate,
             long_answer_after: Duration::from_millis(self.long_after_ms),
             disk,
             ..EngineConfig::default()
@@ -306,6 +322,9 @@ struct Open {
     impatient: bool,
     left: bool,
     background: bool,
+    /// Whose conversations it may go on from ([`Play::texts`]), and which of these is its own.
+    key: Option<u64>,
+    text: usize,
     /// Ends the answer.
     stop: Option<u32>,
     sampler: SamplerParams,
@@ -319,6 +338,7 @@ struct Client {
     rng: Rng,
     /// For what came later: the runs from before stay as they were without it.
     more: Rng,
+    key: Option<u64>,
     turns: u64,
     /// Goes back to this text after a word about another one.
     back_to: Option<Vec<u32>>,
@@ -364,6 +384,11 @@ struct Play {
     strays: bool,
     /// So was an answer that fits no question.
     stray: bool,
+    /// Everything that was asked and answered, and under which key. [`EVERYBODY`]: a beginning
+    /// for all.
+    texts: Vec<(Option<u64>, Vec<u32>)>,
+    /// A request was set back for memory in this part of the run.
+    set_back: bool,
 }
 
 impl Play {
@@ -378,6 +403,7 @@ impl Play {
                 pause: Duration::from_millis(rng.below(40)),
                 rng,
                 more: Rng(mix(seed, 1000 + i)),
+                key: [None, Some(1), Some(2)][mix(seed, 2000 + i) as usize % 3],
                 open: None,
             }
         });
@@ -404,6 +430,8 @@ impl Play {
             alone: None,
             strays: false,
             stray: false,
+            texts: Vec::new(),
+            set_back: false,
             scene,
         }
     }
@@ -428,6 +456,7 @@ impl Play {
         if self.stopped.is_some() {
             return;
         }
+        self.set_back |= engine.stats().room_restarts > 0;
         self.leave();
         self.nobody_fetches();
         self.nobody_holds();
@@ -544,6 +573,30 @@ impl Play {
             false => sampled(&c.prompt, tokens, &open.sampler, open.seed),
         };
         let mut wrong = Vec::new();
+        // What it was spared of its prompt tells what others have asked. One that was set back
+        // finds what it has read itself.
+        self.texts[open.text].1.extend(&open.got);
+        if self.scene.separate && !self.set_back {
+            let shared = |text: &Vec<u32>| {
+                let both = text.iter().zip(&c.prompt);
+                both.take_while(|(a, b)| a == b).count()
+            };
+            let texts = self.texts.iter().enumerate();
+            let known = texts
+                .filter(|(i, t)| {
+                    *i != open.text && (t.0 == EVERYBODY || t.0.is_some() && t.0 == open.key)
+                })
+                .map(|(_, t)| shared(&t.1))
+                .max()
+                .unwrap_or(0);
+            let cached = end.as_ref().map_or(0, |e| e.cached_tokens as usize);
+            if cached > known {
+                wrong.push((
+                    "knows of others",
+                    format!("{cached} tokens, {known} are its own"),
+                ));
+            }
+        }
         let stops = |t: &u32| Some(*t) == open.stop;
         if open.got.iter().rev().skip(1).any(stops) {
             wrong.push(("wrong answer", "it goes on behind its end".into()));
@@ -677,8 +730,14 @@ impl Play {
         }
         if self.scene.no_memory && r.one_in(20) {
             let m = &self.machine;
-            r.of(&[&m.no_state, &m.no_point, &m.no_buffers, &m.no_step])
-                .store(1 + r.below(2), Relaxed);
+            r.of(&[
+                &m.no_state,
+                &m.no_point,
+                &m.no_buffers,
+                &m.no_step,
+                &m.no_proof,
+            ])
+            .store(1 + r.below(2), Relaxed);
         }
         if self.scene.pressure && self.scene.squeeze && engine.stats().room_restarts > 0 {
             self.machine.taken.store(self.scene.room / 2, Relaxed);
@@ -723,7 +782,14 @@ impl Play {
                 true => (SamplerParams::default(), Some(c.more.next())),
                 false => (SamplerParams::greedy(), Some(5)),
             };
+            // Without separate keys they only say whose conversation is taken over and whose copied.
+            let common = self.scene.separate && c.more.one_in(8);
+            let key = if common { EVERYBODY } else { c.key };
+            let text = self.texts.len();
+            self.texts.push((key, c.prompt.clone()));
             let request = Request {
+                cache_key: c.key,
+                common,
                 seed,
                 sampler: sampler.clone(),
                 opening,
@@ -735,7 +801,8 @@ impl Play {
             let what = format!(
                 "client {i}, prompt {}, max_tokens {max}, leaves after {leaves:?} or {leaves_after:?} ms, \
                  urgent {urgent}, \
-                 background {background}, stop {stop:?}, seed {seed:?}",
+                 background {background}, stop {stop:?}, seed {seed:?}, \
+                 key {key:?}",
                 c.prompt.len()
             );
             self.requests += 1;
@@ -750,6 +817,8 @@ impl Play {
                         impatient: r.one_in(if hangs { 2 } else { 4 }),
                         left: false,
                         background,
+                        key,
+                        text,
                         stop,
                         sampler,
                         seed: seed.unwrap_or(5),
@@ -878,6 +947,7 @@ fn used(t: &moe_engine::EngineStats, machine: &Machine) -> Used {
         ("work in idle time", machine.spared.load(Relaxed)),
         ("written to disk", t.disk_saved),
         ("back from disk", t.disk_fetched),
+        ("back before its turn", t.disk_fetched_ahead),
         ("left while the disk was at it", t.disk_fetch_left),
         ("given up on the disk", t.disk_fetch_slow + t.disk_errors),
         ("closed for memory", t.room_evictions),

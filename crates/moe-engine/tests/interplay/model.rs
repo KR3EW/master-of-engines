@@ -183,6 +183,8 @@ pub struct Machine {
     pub bad_rollback: AtomicU64,
     /// And so many times none for the next step of a prompt, whose reading ends with that.
     pub no_step: AtomicU64,
+    /// And so many times none for a round of the proof.
+    pub no_proof: AtomicU64,
     /// Tokens a conversation may have until the proof is over; 0: it is.
     pub proven: AtomicU64,
     /// Steps left of the work for idle time.
@@ -660,6 +662,10 @@ impl Backend for Model {
     }
     fn prove_longer(&mut self) -> Result<(), Fault> {
         assert!(self.read.is_none() && self.together.0.is_empty());
+        if Machine::takes(&self.machine.no_proof) {
+            self.machine.refused.fetch_add(1, Relaxed);
+            return Err(Fault::NoRoom("no room for the proof"));
+        }
         self.stage.advance(Duration::from_millis(50));
         self.did(|| Did::Proof);
         self.machine.proven.store(0, Relaxed);
@@ -701,6 +707,11 @@ impl Backend for Model {
         ))
     }
     fn fill_begin(&mut self, c: u64, tokens: &[u32]) -> Result<bool, Fault> {
+        let end = tokens.len() as u64;
+        assert!(
+            self.machine.within_proof(end).is_ok(),
+            "{end} tokens come from the disk before the proof"
+        );
         // Now and then the memory is not there after all.
         if mix(c, 7).is_multiple_of(8) {
             return Ok(false);
