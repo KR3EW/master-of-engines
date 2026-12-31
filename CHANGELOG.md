@@ -64,6 +64,8 @@ Fixed, all of it also in 0.3.1:
 - Messages that client libraries build from a stream are accepted when they come back (`parsed`, `parsed_arguments`, `null`).
 - With `--disk-dir`, a conversation that waited more than 30 seconds for memory is now fetched from disk. Before, the
   server took that wait for a disk that hangs and read the whole conversation again. The answers were right either way.
+- With `--copy-blocks`, a copied chain that reaches a picture stays within the usual write width; with `--max-pass-rows` from 8 to
+  30 the answer could end with an error there. Block times no longer affect the price of drafts.
 
 ## 0.3.1
 
