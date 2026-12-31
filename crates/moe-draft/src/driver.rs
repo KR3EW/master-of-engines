@@ -652,12 +652,14 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
         for (slot, &ci) in s.active.iter().enumerate() {
             let conv = &mut conversations[ci];
             conv.copied = 0;
+            // What an earlier pass drafted is no evidence about this one.
+            (conv.drafted, conv.drafted_two) = (false, false);
             if let Some(copy) = conv.copy.as_mut().filter(|c| !c.chain.is_empty()) {
                 let valid = copy.chain.iter().take_while(|t| **t < vocab).count();
                 let extra = conv.copy_extra && left_over > 0;
                 left_over -= usize::from(extra);
                 let share = copy_room(n_active) / n_active + usize::from(extra);
-                copy.cut(if copies { valid.min(share) } else { 0 });
+                copy.cut(&cfg.copy, if copies { valid.min(share) } else { 0 });
                 if !copy.chain.is_empty() {
                     copying = true;
                     conv.copied = copy.chain.len();
@@ -962,7 +964,12 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             .map_err(Error::Model)?;
         let measured = gate.width_measurements(s.rows.len());
         if let Some(t) = started {
-            gate.observe_pass(s.rows.len(), clock.seconds() - t + model.ahead_seconds());
+            let seconds = clock.seconds() - t + model.ahead_seconds();
+            // A block runs on the prompt path: its time is no price of rows on the write path.
+            let block = |&i: &usize| conversations[i].copy.as_ref().is_some_and(|c| c.is_block());
+            if !s.active.iter().any(block) {
+                gate.observe_pass(s.rows.len(), seconds);
+            }
         }
         if trying {
             let measured = gate.width_measurements(s.rows.len()) > measured;
@@ -1173,7 +1180,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 let own = share + usize::from(conv.copy_extra);
                 extra -= usize::from(conv.copy_extra);
                 if let Some(copy) = &mut conv.copy {
-                    copy.cut(own);
+                    copy.cut(&cfg.copy, own);
                     copied += copy.chain.len();
                 }
             }

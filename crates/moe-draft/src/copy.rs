@@ -552,13 +552,24 @@ impl CopyState {
     }
 
     /// Cuts the planned chain to `len` tokens. A block is booked by the rows it still has; below
-    /// the smallest one the chain takes the write path, and no block is booked.
-    pub(crate) fn cut(&mut self, len: usize) {
+    /// the smallest one the chain takes the write path: with no more rows than that has, and no
+    /// block is booked.
+    pub(crate) fn cut(&mut self, cfg: &CopyConfig, len: usize) {
         self.chain.truncate(len);
-        if self.block > 0 {
-            let rows = self.chain.len() + 1;
-            self.block = if rows < BLOCKS[0] { 0 } else { rows };
+        if !self.is_block() {
+            return;
         }
+        self.block = self.chain.len() + 1;
+        if self.block < BLOCKS[0] {
+            self.block = 0;
+            let most = cfg.max_rows.max(cfg.wide_rows);
+            self.chain.truncate(most.saturating_sub(1));
+        }
+    }
+
+    /// Whether the planned chain is a block.
+    pub(crate) fn is_block(&self) -> bool {
+        self.block > 0
     }
 
     /// Prepares the chain of the next pass, at most `budget` tokens. `price`: what a pass of
