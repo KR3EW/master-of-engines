@@ -216,3 +216,51 @@ fn no_other_weights_stand_in() {
     assert!(log.contains("nothing is measured with others"), "{log}");
     assert!(!out.join("manifest.json").exists());
 }
+
+/// Another model under the same names and with the same sizes, and a recipe file that was edited:
+/// what is finished belongs to the old one.
+#[test]
+fn a_replaced_model_or_recipe_is_another_measurement() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let Some(tiny) = model_dir() else { return };
+    let base = TempDir::new("moe-logits-replaced").unwrap();
+    let input = write_input(base.path());
+    let model = base.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    let mut weights = PathBuf::new();
+    for name in ["params.json", "tekken.json", "consolidated.safetensors"] {
+        weights = model.join(name);
+        std::fs::copy(tiny.join(name), &weights).unwrap();
+    }
+    let refused = |out: &Path, more: &[&str], what: &str| {
+        std::fs::remove_file(out.join("window-001.f32")).unwrap();
+        let (done, log) = run(&model, &input, out, more);
+        assert!(!done.status.success(), "{log}");
+        assert!(
+            log.contains("another measurement") && log.contains(what),
+            "{log}"
+        );
+        assert!(!out.join("window-001.f32").exists());
+    };
+
+    let recipe = base.path().join("mine.json");
+    let write = |r: &Recipe| std::fs::write(&recipe, serde_json::to_string(r).unwrap()).unwrap();
+    write(&Recipe::fast_v0());
+    let tier = ["--tier", recipe.to_str().unwrap()];
+    let out = base.path().join("recipe");
+    let (done, log) = run(&model, &input, &out, &tier);
+    assert!(done.status.success(), "{log}");
+    write(&Recipe::dense8_v0());
+    refused(&out, &tier, "weights");
+
+    let out = base.path().join("model-files");
+    let (done, log) = run(&model, &input, &out, &["--tier", "exact"]);
+    assert!(done.status.success(), "{log}");
+    let bytes = std::fs::metadata(&weights).unwrap().len();
+    let mut file = std::fs::File::options().write(true).open(&weights).unwrap();
+    file.seek(SeekFrom::Start(bytes - 4096)).unwrap();
+    file.write_all(&[1; 4096]).unwrap();
+    drop(file);
+    assert_eq!(std::fs::metadata(&weights).unwrap().len(), bytes);
+    refused(&out, &["--tier", "exact"], "model");
+}

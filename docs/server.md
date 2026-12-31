@@ -349,7 +349,8 @@ a wrong token.
 - **After an update** of the server, the graphics driver, its settings or the weights the old files are not
   used, and the conversations are read again from their text. That holds for another package of the same
   driver version too. **The first start after the weights of `--accuracy` were packed counts as well,** because the start
-  before it had others: `moe prepare` before the first start avoids that. With `--disk-keep restarts` such files stay, encrypted, with the key beside them, until
+  before it had others: `moe prepare` before the first start avoids that. Weight files that were copied, moved or replaced
+  count as others too, also with the same names and sizes. With `--disk-keep restarts` such files stay, encrypted, with the key beside them, until
   `--disk-bytes` needs their space: whoever goes back to the earlier version can use them again.
 - **What a longer state of the same conversation replaces goes** at once. The one before it stays, and further ones each
   about half as long as the next. A client that goes back between two of them has more read again, with the same answer.

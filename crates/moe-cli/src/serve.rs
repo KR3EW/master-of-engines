@@ -162,6 +162,11 @@ pub(crate) fn prompts_of(args: &model::BackendArgs) -> String {
 fn weights_of(args: &model::BackendArgs) -> String {
     match &args.packed {
         Some(p) => format!("\n{}", p.recipe.hash()),
+        // A file can be edited under its name.
+        None if args.tier.ends_with(".json") => match model::recipe(&args.tier) {
+            Ok(recipe) => format!("\n{:?}", recipe.map(|r| r.hash())),
+            Err(e) => format!("\n{e}"),
+        },
         None => format!("\n{}", args.tier),
     }
 }
@@ -212,9 +217,10 @@ fn disk_origin(
     files.sort();
     let part = |name: &str| plan.map(|p| p[name].to_string()).unwrap_or_default();
     Ok(format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         env!("CARGO_PKG_VERSION"),
         files.join("\n"),
+        model::identity(model)?,
         part("kernels"),
         part("profile_startup"),
         crate::profile::KEYS
@@ -1191,6 +1197,70 @@ mod tests {
             drop(s);
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// Another model under the same names and with the same sizes, as after fine-tuning: rows of the
+    /// old weights must not go on with the new ones, wherever the difference is and whatever the
+    /// time of the last change says.
+    #[test]
+    fn weights_of_the_same_size_are_another_origin() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let base = moe_format::testing::TempDir::new("moe-replaced").unwrap();
+        let model = base.path().join("model");
+        crate::kernels::write_headers(&model).unwrap();
+        let of = || moe_pack::Digest::of(disk_origin(&model, None).unwrap().as_bytes());
+        let first = of();
+        assert_eq!(first, of());
+        let mut files = std::fs::read_dir(&model)
+            .unwrap()
+            .map(|f| f.unwrap().path());
+        let weights = files
+            .find(|f| f.extension().is_some_and(|e| e == "safetensors"))
+            .unwrap();
+        let before = std::fs::metadata(&weights).unwrap();
+        let write = |at: u64| {
+            let mut file = std::fs::File::options().write(true).open(&weights).unwrap();
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(&[7; 64]).unwrap();
+            // As a copy that keeps the times.
+            file.set_modified(before.modified().unwrap()).unwrap();
+            drop(file);
+            let now = std::fs::metadata(&weights).unwrap();
+            assert_eq!(now.len(), before.len());
+            assert_eq!(now.modified().unwrap(), before.modified().unwrap());
+        };
+        write(before.len() - 64);
+        let second = of();
+        assert_ne!(first, second);
+        // Between the places a fingerprint reads. Only the system knows of it.
+        #[cfg(unix)]
+        {
+            write(before.len() / 2 + (1 << 20));
+            assert_ne!(second, of());
+        }
+    }
+
+    /// A recipe file can be edited under its name.
+    #[test]
+    fn an_edited_recipe_is_another_origin() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            backend: model::BackendArgs,
+        }
+        let base = moe_format::testing::TempDir::new("moe-recipe").unwrap();
+        let file = base.path().join("mine.json");
+        let line = ["moe", "--tier", file.to_str().unwrap()];
+        let args = Line::try_parse_from(line).unwrap().backend;
+        let of = |recipe: moe_pack::Recipe| {
+            std::fs::write(&file, serde_json::to_string(&recipe).unwrap()).unwrap();
+            weights_of(&args)
+        };
+        assert_ne!(
+            of(moe_pack::Recipe::fast_v0()),
+            of(moe_pack::Recipe::dense8_v0())
+        );
     }
 
     /// Saved conversations hold rows of the weights they were computed with.
