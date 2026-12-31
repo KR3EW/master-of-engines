@@ -289,6 +289,10 @@ pub struct BackendArgs {
     /// `moe kernels`: what the modules read and write.
     #[arg(skip)]
     pub kernel_access: std::sync::Arc<moe_vk::compile::AccessTable>,
+    /// `moe kernels`: the kernels asked for become the list of the profile. Everything else with a
+    /// profile asks only for what the list has.
+    #[arg(skip)]
+    pub writes_list: bool,
     /// A start with everything a server does before it opens, on the driver that computes nothing
     /// (`moe rehearse`).
     #[arg(skip)]
@@ -974,6 +978,8 @@ pub fn load_vulkan(
     opts.record_sources = moe_vk::null_driver::enabled() && !args.rehearsal;
     opts.stand_ins = args.rehearsal.then_some(crate::profile::ACCESS);
     opts.record_access = args.kernel_access.clone();
+    let known = args.profile.is_some() && !args.writes_list;
+    opts.listed = known.then_some(crate::profile::KEYS);
     let shortlist = opts.draft_shortlist;
     let start = std::time::Instant::now();
     let mut backend = VkBackend::open_replay(

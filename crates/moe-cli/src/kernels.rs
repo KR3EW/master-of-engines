@@ -373,6 +373,7 @@ fn walk(
     args.resolve_profile()?;
     args.kernel_cache = None;
     args.kernel_access = access.clone();
+    args.writes_list = true;
     // Not the file of this machine: settings with the screen get a blank one below.
     args.head_screen = None;
     args.all_rounds = rounds.is_some();

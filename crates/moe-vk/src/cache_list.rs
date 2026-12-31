@@ -171,6 +171,12 @@ pub fn parse_rows(table: &str) -> Result<HashMap<String, crate::matrix_rows::Row
     Ok(out)
 }
 
+/// The names of the modules of `list`.
+pub(crate) fn names(list: &str) -> Result<std::collections::HashSet<String>> {
+    let entries = parse(list)?;
+    Ok(entries.iter().map(|e| e.name.to_owned()).collect())
+}
+
 /// In place of the modules of `list`, for a start with the driver that computes nothing: modules
 /// that do nothing, but read, write and ask for what the `table` ([`access_table`]) says. What a
 /// start checks about the real ones is checked about these.

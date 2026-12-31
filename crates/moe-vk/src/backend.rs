@@ -141,6 +141,9 @@ pub struct VkOptions {
     /// For a rehearsal of a start on a device opened for a walk: the table of accesses, from
     /// which stand-ins take the place of the listed modules.
     pub stand_ins: Option<&'static str>,
+    /// The list of the device profile, for a walk that does not read its modules
+    /// ([`crate::compile::Compiler::set_listed`]).
+    pub listed: Option<&'static str>,
     /// Largest context of a conversation (tokens).
     pub max_context: u32,
     /// Largest number of rows of one call of `forward`.
@@ -278,6 +281,7 @@ impl Default for VkOptions {
             record_sources: false,
             record_access: Default::default(),
             stand_ins: None,
+            listed: None,
             max_context: 8192,
             // Every conversation, every row of a pass and every checkpoint holds one slot of
             // GDP state, and all slots lie in one buffer (at most 4 GiB). With the full model
@@ -1007,6 +1011,8 @@ impl VkBackend {
                     kernels.compiler.pin_replay(keys)?;
                 }
             }
+        } else if let Some(list) = opts.listed {
+            kernels.compiler.set_listed(list)?;
         }
         let mut opts = opts;
         if opts.vision.as_ref().is_some_and(|v| v.matrix) {
