@@ -91,6 +91,9 @@ pub struct EngineStats {
     pub disk_pages_written: u64,
     /// Conversations taken back from disk.
     pub disk_fetched: u64,
+    /// Of these, those that were here while the request still waited for a place
+    /// ([`crate::EngineConfig::fetch_ahead`]).
+    pub disk_fetched_ahead: u64,
     /// Their tokens, which need not be read again.
     pub disk_fetched_tokens: u64,
     /// Writes that were given up and reads that failed.
@@ -374,6 +377,7 @@ impl EngineStats {
                 "disk_saved": self.disk_saved,
                 "disk_pages_written": self.disk_pages_written,
                 "disk_fetched": self.disk_fetched,
+                "disk_fetched_ahead": self.disk_fetched_ahead,
                 "disk_fetched_tokens": self.disk_fetched_tokens,
                 "disk_errors": self.disk_errors,
                 "disk_bytes_written": self.disk_bytes_written,

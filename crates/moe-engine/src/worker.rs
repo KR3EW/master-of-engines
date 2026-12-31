@@ -1087,6 +1087,10 @@ const CHUNK_JUST_ENDED: Duration = Duration::from_millis(300);
 /// ([`Priority::Auto`]).
 const LONG: usize = 100_000;
 
+/// Tokens an answer that runs is left room for beyond its promise before the conversation of the
+/// next request is fetched ([`EngineConfig::fetch_ahead`]): it should not pause for that.
+const AHEAD_SPARE: u32 = 16_384;
+
 /// How old a number may be that is only for the statistics or for work ahead of time.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
@@ -1294,6 +1298,11 @@ struct Worker<B: Backend> {
     disk: Option<Disk<Waiting>>,
     /// The first waiting request has been looked for there.
     looked_up: Vec<Instant>,
+    /// The request whose conversation was looked for before there was a place for it, and that
+    /// conversation once it is here ([`EngineConfig::fetch_ahead`]).
+    next_up: Option<(Instant, Option<u64>)>,
+    /// When [`Worker::look_ahead`] last looked. It compares whole prompts.
+    looked_ahead: Option<Instant>,
     /// The first waiting request found no room beside this many running ones; it is looked at
     /// again when one of them has ended.
     blocked: Option<usize>,
@@ -1955,6 +1964,8 @@ impl<B: Backend> Worker<B> {
             blocked: None,
             disk,
             looked_up: Vec::new(),
+            next_up: None,
+            looked_ahead: None,
             short: false,
             jobs: Vec::new(),
             next_conv: 1,
@@ -2385,14 +2396,85 @@ impl<B: Backend> Worker<B> {
     /// Whether there is memory for a request beside all that the running ones were promised,
     /// idle conversations counted as free: else the prompt that stops could not go on.
     fn has_room_beside(&self, waiting: &Waiting) -> bool {
+        self.has_room_for(waiting, 0)
+    }
+
+    /// The same with `spare` tokens left.
+    fn has_room_for(&self, waiting: &Waiting, spare: u64) -> bool {
         let core = self.core.borrow();
         let (_, promised) = promises(&self.jobs, &core);
         let idle = core.convs.values().filter(|rec| !rec.busy);
         let idle: usize = idle.map(|rec| rec.tokens.len()).sum();
         let answer = answer_room(&waiting.0, waiting.1.written());
-        let need = waiting.0.prompt.len() as u64 + u64::from(answer);
+        let need = waiting.0.prompt.len() as u64 + u64::from(answer) + spare;
         let there = core.backend.tokens_left_reading();
         there.saturating_add(idle as u64) >= promised.saturating_add(need)
+    }
+
+    /// Requests other than those in the background that have a place. With
+    /// [`EngineConfig::fetch_ahead`] one that waits for the disk counts: it was next, and nobody is
+    /// to take its place while its conversation comes.
+    fn places_taken(&self) -> usize {
+        let front = |r: &Request| !(self.config.background && r.background);
+        let jobs = self.jobs.iter().filter(|j| !j.background).count();
+        let at_disk = self.disk.iter().filter(|_| self.config.fetch_ahead);
+        let at_disk = at_disk.flat_map(|d| d.fetching.iter().map(|f| &f.request).chain(&d.queue));
+        jobs + at_disk.filter(|w| front(&w.0)).count()
+    }
+
+    /// Looks on disk for the conversation of the request that is next, while all places are taken
+    /// ([`EngineConfig::fetch_ahead`]). Only one at a time, and only if it fits beside what the
+    /// running requests hold and may still write: they do not pause for it, and what was fetched
+    /// does not have to go again before it is used.
+    fn look_ahead(&mut self) {
+        if !self.config.fetch_ahead
+            || self.blocked.is_some()
+            || self.asks_the_disk()
+            || self.places_taken() < self.config.max_active.max(1)
+        {
+            return;
+        }
+        let Some(next) = self.waiting.front() else {
+            return;
+        };
+        if (self.looked_ahead).is_some_and(|at| at.elapsed() < LOOK_EVERY) {
+            return;
+        }
+        self.looked_ahead = Some(Instant::now());
+        if next.1.cancelled()
+            || self.looked_up.contains(&next.2)
+            || self.begun_for(next).is_some()
+            || !self.may_be_on_disk(&next.0.prompt)
+            || !self.has_room_ahead(next)
+        {
+            return;
+        }
+        self.next_up = Some((next.2, None));
+        if let Some(disk) = &mut self.disk {
+            disk.queue.extend(self.waiting.pop_front());
+        }
+    }
+
+    /// [`Worker::has_room_beside`], and for what the answers that run may write beyond their
+    /// promise.
+    fn has_room_ahead(&self, waiting: &Waiting) -> bool {
+        let more = |j: &Job| {
+            j.request
+                .max_tokens
+                .saturating_sub(j.promised)
+                .min(AHEAD_SPARE)
+        };
+        let spare = self.jobs.iter().map(|j| u64::from(more(j))).sum();
+        self.has_room_for(waiting, spare)
+    }
+
+    /// Whether what was fetched for this request had to go again before there was a place for it:
+    /// then it is worth another look. Forgets it.
+    fn lost_ahead(&mut self, submitted: Instant) -> bool {
+        let Some((_, conv)) = self.next_up.take_if(|a| a.0 == submitted) else {
+            return false;
+        };
+        conv.is_some_and(|conv| !self.core.borrow().convs.contains_key(&conv))
     }
 
     /// Of those that wait, one that is read much sooner than the first goes before it.
@@ -2836,6 +2918,12 @@ impl<B: Backend> Worker<B> {
     fn asks_the_disk(&self) -> bool {
         let asks = |d: &Disk<Waiting>| d.fetching.is_some() || !d.queue.is_empty();
         self.disk.as_ref().is_some_and(asks)
+    }
+
+    /// Whether nothing can be done before the disk answers, although requests wait: the place that
+    /// is free belongs to one whose conversation comes ([`EngineConfig::fetch_ahead`]).
+    fn only_the_disk_works(&self) -> bool {
+        self.config.fetch_ahead && self.jobs.is_empty() && self.asks_the_disk()
     }
 
     /// Whether the disk needs the worker again soon.
@@ -3365,6 +3453,8 @@ impl<B: Backend> Worker<B> {
             waiting,
             looked_up,
             blocked,
+            jobs,
+            next_up,
             ..
         } = self;
         let mut guard = core.borrow_mut();
@@ -3463,6 +3553,13 @@ impl<B: Backend> Worker<B> {
                             }
                             stage::at_disk(stage::AtDisk::Places);
                             disk.counters.fetched += 1;
+                            if let Some((_, there)) = next_up
+                                .as_mut()
+                                .filter(|a| a.0 == request.2 && !jobs.is_empty())
+                            {
+                                *there = Some(conv);
+                                disk.counters.fetched_ahead += 1;
+                            }
                             disk.counters.fetched_tokens += len as u64;
                         }
                         Err(e) => {
@@ -3491,7 +3588,7 @@ impl<B: Backend> Worker<B> {
     /// Moves waiting requests into free places.
     fn admit(&mut self) {
         self.stop_waiting_for_nobody();
-        while self.jobs.iter().filter(|j| !j.background).count() < self.config.max_active.max(1) {
+        while self.places_taken() < self.config.max_active.max(1) {
             if self.blocked.is_some_and(|n| self.jobs.len() >= n) {
                 break;
             }
@@ -3516,7 +3613,9 @@ impl<B: Backend> Worker<B> {
             // conversation may need.
             self.park_rest();
             let looked_up = self.looked_up.iter().position(|t| *t == waiting.2);
-            if looked_up.map(|i| self.looked_up.swap_remove(i)).is_none()
+            let looked_up = looked_up.map(|i| self.looked_up.swap_remove(i)).is_some();
+            let lost = self.lost_ahead(waiting.2);
+            if (!looked_up || lost)
                 && !waiting.1.cancelled()
                 && self.begun_for(&waiting).is_none()
                 && self.may_be_on_disk(&waiting.0.prompt)
@@ -5126,6 +5225,7 @@ impl<B: Backend> Worker<B> {
             disk_saved: disk.saved,
             disk_pages_written: disk.pages_written,
             disk_fetched: disk.fetched,
+            disk_fetched_ahead: disk.fetched_ahead,
             disk_fetched_tokens: disk.fetched_tokens,
             disk_errors: disk.save_errors + disk.fetch_errors,
             disk_bytes_written: disk.bytes_written,
@@ -5424,6 +5524,15 @@ pub(crate) fn run<B: Backend>(
             worker.proof_failed(&message);
             break;
         }
+        if worker.only_the_disk_works() {
+            // As in idle time, instead of turning round and round.
+            match stage::recv_timeout(&rx, Duration::from_micros(500)) {
+                Ok(Command::Generate(request, sink, at)) => worker.enqueue(*request, sink, at),
+                Ok(Command::SaveUntil(until)) => worker.save_before(until),
+                Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
         loop {
             match rx.try_recv() {
                 Ok(Command::Generate(request, sink, at)) => {
@@ -5445,6 +5554,7 @@ pub(crate) fn run<B: Backend>(
         }
         worker.make_way();
         worker.admit();
+        worker.look_ahead();
         let first = worker.read();
         worker.write(first);
         worker.tend_memory();

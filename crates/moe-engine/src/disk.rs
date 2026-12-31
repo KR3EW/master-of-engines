@@ -293,6 +293,8 @@ pub(crate) struct DiskCounters {
     pub(crate) save_errors: u64,
     pub(crate) fetched: u64,
     pub(crate) fetched_tokens: u64,
+    /// Of `fetched` those that were here before there was a place for their request.
+    pub(crate) fetched_ahead: u64,
     pub(crate) fetch_errors: u64,
     /// Bytes of files.
     pub(crate) bytes_written: u64,

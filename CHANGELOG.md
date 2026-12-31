@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `moe serve --fetch-ahead on` brings the conversation of the next request back from disk while the answers before it
+  are still written, if there is memory for it. Off by default; needs `--disk-dir`. The order of the requests and the
+  tokens stay the same. It has only been replayed with a cost model and tested without a device.
+
 ## 0.3.1
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes

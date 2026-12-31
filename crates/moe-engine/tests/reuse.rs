@@ -1885,6 +1885,8 @@ struct Limits {
     pieces: bool,
     /// Milliseconds between two signs of life for those who wait.
     tell: u64,
+    /// The next conversation comes from disk while all places are taken.
+    ahead: bool,
 }
 
 impl Default for Limits {
@@ -1902,6 +1904,7 @@ impl Default for Limits {
             background: false,
             pieces: false,
             tell: 10_000,
+            ahead: false,
         }
     }
 }
@@ -1949,6 +1952,7 @@ fn setup_disk_on(
         max_held: moe_engine::HOLD_ALL,
         exact_reuse: Some(exact()),
         disk,
+        fetch_ahead: limits.ahead,
         disk_silence: std::time::Duration::from_millis(limits.silence),
         ..EngineConfig::default()
     };
@@ -3448,4 +3452,154 @@ fn nothing_is_fetched_for_a_client_that_left() {
             assert!(e.disk_fetched_tokens >= 1900, "{case}: {e:?}");
         }
     }
+}
+
+/// Three chats of 8,000 tokens with memory for two and a half. The first one is on disk only, the
+/// last one writes a long answer, and the next turn of the first one waits.
+struct Ahead {
+    p: Played,
+    chats: Vec<Vec<u32>>,
+    long: Generation,
+    next: Generation,
+}
+
+/// Tokens of the long answer.
+const LONG_ANSWER: u32 = 600;
+
+fn one_waits_for_the_disk(dir: &Shelved, room: u64, limits: &Limits) -> Ahead {
+    let mut p = play_disk(room, dir, limits);
+    let mut chats: Vec<Vec<u32>> = (0..3).map(|c| text(1200 + c, 8000)).collect();
+    for (c, chat) in chats.iter_mut().enumerate() {
+        let answer = p.answer(chat, 24);
+        *chat = turn(chat, &answer, 1300 + c as u64, 20);
+        p.until("it is written", |p| p.stats().disk_saved == c as u64 + 1);
+    }
+    assert_eq!((p.stats().held, p.stats().disk_fetched), (2, 0));
+    let long = begin(&p.s, &chats[2], |r| r.max_tokens = LONG_ANSWER);
+    p.until("the long answer begins", |p| p.stats().active == 1);
+    let next = begin(&p.s, &chats[0], |r| r.max_tokens = 24);
+    Ahead {
+        p,
+        chats,
+        long,
+        next,
+    }
+}
+
+fn cold_long(prompt: &[u32], max: u32) -> Vec<u32> {
+    let s = setup(0, Some(exact()), 0);
+    let answer = begin(&s, prompt, |r| r.max_tokens = max);
+    answer.collect().unwrap().0
+}
+
+/// The conversation of the one that waits is here before the answer that runs has ended, and only
+/// with the switch.
+#[test]
+fn the_next_conversation_is_fetched_while_an_answer_is_written() {
+    for ahead in [true, false] {
+        let dir = Shelved::new(&format!("ahead-{ahead}"));
+        let limits = Limits {
+            ahead,
+            ..Limits::default()
+        };
+        let Ahead {
+            mut p,
+            chats,
+            long,
+            next,
+        } = one_waits_for_the_disk(&dir, 20_000, &limits);
+        p.until("it is fetched", |p| p.stats().disk_fetched == 1);
+        assert_eq!(p.stats().completed, if ahead { 3 } else { 4 }, "{ahead}");
+        let got = p.rest_of(&long, "the long one");
+        assert_eq!(got, cold_long(&chats[2], LONG_ANSWER));
+        assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+        let stats = p.stats();
+        assert_eq!((stats.disk_fetched, stats.read_again_tokens), (1, 0));
+        assert_eq!((stats.failed, stats.disk_errors), (0, 0));
+    }
+}
+
+/// Other programs take the memory of what was fetched before its turn came: it comes from disk once
+/// more and is not read again.
+#[test]
+fn what_was_fetched_too_early_is_fetched_again() {
+    let dir = Shelved::new("ahead-lost");
+    let limits = Limits {
+        ahead: true,
+        ..Limits::default()
+    };
+    let Ahead {
+        mut p,
+        chats,
+        long,
+        next,
+    } = one_waits_for_the_disk(&dir, 20_000, &limits);
+    p.until("it is fetched", |p| p.stats().disk_fetched_ahead == 1);
+    p.s.counters.short.store(1, Relaxed);
+    p.until("it goes again", |p| p.stats().held == 0);
+    p.s.counters.short.store(0, Relaxed);
+    assert_eq!((p.stats().active, p.stats().completed), (1, 3));
+    let got = p.rest_of(&long, "the long one");
+    assert_eq!(got, cold_long(&chats[2], LONG_ANSWER));
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+    let stats = p.stats();
+    assert_eq!((stats.disk_fetched, stats.read_again_tokens), (2, 0));
+}
+
+/// Nobody takes the place of the one whose conversation is on its way, however soon the other one
+/// could begin.
+#[test]
+fn the_one_that_is_fetched_keeps_its_turn() {
+    let dir = Shelved::new("ahead-order");
+    let limits = Limits {
+        ahead: true,
+        ..Limits::default()
+    };
+    let Ahead {
+        mut p,
+        chats,
+        long,
+        next,
+    } = one_waits_for_the_disk(&dir, 20_000, &limits);
+    // It is looked for, and the disk takes its time.
+    p.stage.let_disk(0);
+    p.rest_of(&long, "the long one");
+    let short = text(1400, 300);
+    let last = begin(&p.s, &short, |r| r.max_tokens = 24);
+    for _ in 0..200 {
+        p.round();
+    }
+    assert_eq!((p.stats().active, p.stats().completed), (0, 4));
+    assert!(last.try_recv().is_err(), "it has not begun");
+    p.stage.let_disk(u64::MAX);
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+    assert_eq!(p.stats().completed, 5, "the last one is not done yet");
+    assert_eq!(p.rest_of(&last, "the last one"), cold(&short));
+    assert_eq!(p.stats().read_again_tokens, 0);
+}
+
+/// Without memory for both, the answer that runs goes on as if nobody waited.
+#[test]
+fn nothing_is_fetched_ahead_without_room_for_it() {
+    let dir = Shelved::new("ahead-room");
+    let limits = Limits {
+        ahead: true,
+        pieces: true,
+        ..Limits::default()
+    };
+    let Ahead {
+        mut p,
+        chats,
+        long,
+        next,
+    } = one_waits_for_the_disk(&dir, 16_400, &limits);
+    let got = p.rest_of(&long, "the long one");
+    assert_eq!(got, cold_long(&chats[2], LONG_ANSWER));
+    let stats = p.stats();
+    assert_eq!((stats.disk_fetched_ahead, stats.room_pauses), (0, 0));
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&chats[0]));
+    assert_eq!(
+        (p.stats().disk_fetched, p.stats().read_again_tokens),
+        (1, 0)
+    );
 }

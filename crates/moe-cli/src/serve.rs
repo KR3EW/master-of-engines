@@ -46,6 +46,11 @@ struct DiskArgs {
     /// longer than that before it is killed (`docker stop` waits 10 s). 0: none.
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(..=3600), default_value_t = 7, requires = "disk_dir")]
     save_on_stop: u32,
+    /// `on`: while all --users write, the conversation of the request that is next comes back from
+    /// disk already, if there is memory for it beside the others. The order stays, and the answers
+    /// are the same. `off` (default): it is fetched when it is its turn, and that place waits.
+    #[arg(long, default_value = "off", value_parser = ["on", "off"], requires = "disk_dir")]
+    fetch_ahead: String,
 }
 
 impl DiskArgs {
@@ -639,6 +644,12 @@ fn no_disk_message(conversations: u64, context: u32, format: &str) -> Option<Str
     ))
 }
 
+/// Requests the server hands to the engine at once: those it computes and, with `--fetch-ahead on`,
+/// the next one, whose conversation it cannot fetch before it knows of it.
+fn handed_over(config: &moe_engine::EngineConfig) -> usize {
+    config.max_active + usize::from(config.fetch_ahead)
+}
+
 /// How `users` conversations share the passes and the reading of prompts.
 pub(crate) fn share_passes(
     config: &mut moe_engine::EngineConfig,
@@ -903,6 +914,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         origin.push_str(chains_of(&backend));
         origin.push_str(&driver_of(&loaded.backend));
         engine_config.disk = args.disk.options(origin)?;
+        engine_config.fetch_ahead = args.disk.fetch_ahead == "on";
     }
     let (held_limit, held_source) = match args.max_held_bytes {
         Some(bytes) => (bytes, "command line".to_owned()),
@@ -992,7 +1004,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     // The engine shares passes between conversations; let the server use that unless the
     // operator set a limit.
     if std::env::var_os("MOE_MAX_CONCURRENT").is_none() {
-        config.max_concurrent = engine_config.max_active;
+        config.max_concurrent = handed_over(&engine_config);
     }
     let with_pictures = engine_config.pictures;
     let engine = Arc::new(
@@ -1083,6 +1095,33 @@ mod tests {
         assert_eq!(usual.0, "");
         assert_ne!(original.0, "");
         assert_eq!(usual.1, original.1);
+    }
+
+    /// The engine can only fetch for a request it has. Off by default, and nothing without a disk.
+    #[test]
+    fn with_fetch_ahead_the_engine_gets_one_request_more() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[arg(long)]
+            grow_context: bool,
+            #[command(flatten)]
+            disk: DiskArgs,
+        }
+        let disk = ["moe", "--grow-context", "--disk-dir", "x"];
+        let usual = Line::try_parse_from(disk).unwrap();
+        assert!(usual.grow_context);
+        assert_eq!(usual.disk.fetch_ahead, "off");
+        let on = disk.iter().chain(&["--fetch-ahead", "on"]);
+        assert_eq!(Line::try_parse_from(on).unwrap().disk.fetch_ahead, "on");
+        assert!(Line::try_parse_from(["moe", "--fetch-ahead", "on"]).is_err());
+        let mut config = moe_engine::EngineConfig {
+            max_active: 2,
+            ..Default::default()
+        };
+        assert_eq!(handed_over(&config), 2);
+        config.fetch_ahead = true;
+        assert_eq!(handed_over(&config), 3);
     }
 
     /// Without a disk the ones that do not stay are read again, and nobody would know why.

@@ -133,6 +133,8 @@ struct Scene {
     /// [`EngineConfig::first_token_first`], and then so many milliseconds of reading at a time.
     first: bool,
     pause_ms: u64,
+    /// [`EngineConfig::fetch_ahead`].
+    ahead: bool,
 }
 
 impl Scene {
@@ -183,6 +185,7 @@ impl Scene {
             squeeze: r.one_in(2),
             first: r.one_in(2),
             pause_ms: r.of(&[50, 200]),
+            ahead: r.one_in(2),
         }
     }
 
@@ -243,6 +246,7 @@ impl Scene {
             read_pause: self.pause(),
             read_pause_long: self.pause() / 2,
             first_token_first: self.first,
+            fetch_ahead: self.ahead,
             long_answer_after: Duration::from_millis(self.long_after_ms),
             disk,
             ..EngineConfig::default()
