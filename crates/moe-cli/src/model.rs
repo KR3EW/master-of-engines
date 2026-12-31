@@ -433,6 +433,9 @@ fn vision_options(form: &str) -> moe_vk::vision::VisionOptions {
     })
 }
 
+/// Tokens the memory for reading prompts is made for first with `--grow-context`.
+const FIRST_SIZE: u32 = 24_576;
+
 /// Conversations open at once with `--grow-context`; what they take decides, not their number.
 const GROW_OPEN: u32 = 1024;
 
@@ -457,7 +460,7 @@ fn grow_options(
     draft_window: u32,
 ) -> moe_vk::backend::memory::GrowOptions {
     // Each class has prefill kernels of its own, which every start uses once.
-    const CLASSES: [u32; 2] = [24_576, 131_072];
+    const CLASSES: [u32; 2] = [FIRST_SIZE, 131_072];
     let mut classes: Vec<u32> = CLASSES.into_iter().filter(|c| *c < context).collect();
     classes.push(context);
     moe_vk::backend::memory::GrowOptions {
@@ -823,8 +826,11 @@ pub fn check_open_at(args: &BackendArgs) -> Result<(), String> {
     if args.profile.is_none() {
         return Err("--open-at needs --device-profile".into());
     }
-    if args.grow_context {
-        return Err("--open-at does not go with --grow-context".into());
+    if args.grow_context && (tokens != FIRST_SIZE || args.max_context <= FIRST_SIZE) {
+        // Everything up to there is proven together, whatever comes later.
+        return Err(format!(
+            "--open-at: with --grow-context only {FIRST_SIZE} goes, and a longer --max-context"
+        ));
     }
     if tokens < OPEN_AT_LEAST || tokens >= args.max_context {
         return Err(format!(
@@ -942,6 +948,10 @@ pub fn load_vulkan(
         keep: true,
         context: args.open_at.map_or(all, |n| n as usize),
         beside: false,
+        prompts: match args.open_at {
+            Some(_) => WarmPrompts::First,
+            None => WarmPrompts::All,
+        },
     };
     for (round, isolated) in [true, true, false].into_iter().enumerate().skip(first) {
         moe_vk::audit::advance();
@@ -990,14 +1000,33 @@ pub fn load_vulkan(
     plan["first_use_abort_after_s"] = serde_json::json!(first_use);
     if let Some(open_at) = args.open_at {
         plan["open_at"] = serde_json::json!(open_at);
+        // Longer sizes are proven with one conversation, which goes from prompt to prompt.
+        let places = if args.grow_context {
+            1
+        } else {
+            proof_places(how.users)
+        };
+        // Without it a start with everything proven first would end as well.
+        backend
+            .room_for_proof()
+            .map_err(|e| format!("first use: {e}"))?;
         let later = LaterRounds {
             rounds: WarmRounds {
                 long: None,
                 keep: true,
                 context: all,
                 beside: true,
+                prompts: if args.grow_context {
+                    WarmPrompts::Longer
+                } else {
+                    WarmPrompts::First
+                },
             },
-            how,
+            how: WarmUse {
+                // As in a start that proves everything first: longer sizes are for prompts.
+                write: !args.grow_context,
+                ..how
+            },
             next: 1,
             budget: args.budget,
             abort_after: args.abort_after,
@@ -1005,7 +1034,7 @@ pub fn load_vulkan(
             fold: how.one && !moe_vk::null_driver::enabled(),
             seconds: 0.0,
         };
-        backend.prove_later(u64::from(open_at), proof_places(how.users), Box::new(later));
+        backend.prove_later(u64::from(open_at), places, Box::new(later));
         eprintln!(
             "{}",
             serde_json::json!({"event":"ready","up_to_tokens":open_at,"complete":false})
@@ -1103,7 +1132,12 @@ fn open_early(vk: &mut VkBackend, open_at: usize, chunk: usize) -> Result<(), St
         .and_then(|()| read_prompt(vk, conversation, longest, chunk))
         .and_then(|()| vk.close(conversation))
         .map_err(|e| format!("long prompt: {e}"))?;
-    proven_alone(vk, "requests after", WALK_BEFORE + 1, &[LATER_ROUND])
+    // Longer sizes of growing memory add to the first proof, a longer context repeats it.
+    let first_too: &[u8] = match vk.further_classes().is_empty() {
+        true => &[LATER_ROUND],
+        false => &[0, LATER_ROUND],
+    };
+    proven_alone(vk, "requests after", WALK_BEFORE + 1, first_too)
 }
 
 fn read_prompt(
@@ -1251,8 +1285,19 @@ struct WarmRounds {
     keep: bool,
     /// The context the long prompt nearly fills.
     context: usize,
-    /// Only the long prompt, in conversations beside those of requests.
+    /// In conversations beside those of requests, without a short prompt.
     beside: bool,
+    prompts: WarmPrompts,
+}
+
+/// Which prompts the rounds read.
+#[derive(Clone, Copy, PartialEq)]
+enum WarmPrompts {
+    All,
+    /// Those within [`WarmRounds::context`].
+    First,
+    /// Those for the longer sizes of memory that grows ([`VkBackend::further_classes`]).
+    Longer,
 }
 
 /// How the rounds use the backend; the same in all of them.
@@ -1294,7 +1339,7 @@ impl moe_vk::backend::LaterProof for LaterRounds {
         let isolated = round < 3;
         eprintln!(
             "{}",
-            serde_json::json!({"event":"proof","round":round,"of":3,"up_to_tokens":self.rounds.context})
+            serde_json::json!({"event":"proof","round":round,"of":3,"up_to_tokens":vk.max_context()})
         );
         if round == 1 {
             vk.begin_proof();
@@ -1306,14 +1351,28 @@ impl moe_vk::backend::LaterProof for LaterRounds {
         vk.note_walk_round(LATER_ROUND + round - 1);
         moe_vk::audit::enter_round(round);
         vk.warm_mode(isolated);
-        if !isolated {
+        if !isolated && self.how.write {
             vk.forget_folds();
         }
         let budget = if isolated { 1.0 } else { 0.5 } * self.budget;
         vk.set_submission_limits(budget, self.abort_after);
         vk.set_prefill_budget((!isolated).then_some(self.budget * 0.2));
         self.rounds.keep = isolated;
-        let (elapsed, _) = warm_up(vk, &mut self.rounds, self.how)?;
+        let elapsed = match warm_up(vk, &mut self.rounds, self.how) {
+            Ok((elapsed, _)) => elapsed,
+            Err(e @ moe_vk::Error::NoRoom(_)) if self.rounds.prompts == WarmPrompts::Longer => {
+                // Other programs took the memory: the round is due again as a whole.
+                if moe_core::Backend::committed_len(vk, BESIDE + 1).is_some() {
+                    moe_core::Backend::close(vk, BESIDE + 1)?;
+                }
+                vk.end_warm_classes()?;
+                vk.reset_prefill_learning();
+                moe_vk::audit::leave_round();
+                self.next = round;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         self.seconds += elapsed;
         vk.reset_prefill_learning();
         moe_vk::audit::leave_round();
@@ -1321,7 +1380,7 @@ impl moe_vk::backend::LaterProof for LaterRounds {
             vk.end_proof();
             eprintln!(
                 "{}",
-                serde_json::json!({"event":"ready","up_to_tokens":self.rounds.context,"complete":true,"proof_s":self.seconds})
+                serde_json::json!({"event":"ready","up_to_tokens":vk.max_context(),"complete":true,"proof_s":self.seconds})
             );
         }
         Ok(!isolated)
@@ -1412,6 +1471,11 @@ impl Reproof {
             // Longer than the indexer takes without choosing, so that it chooses once.
             context: context.max(topk + 600).min(vk.max_context() as usize),
             beside: self.beside,
+            prompts: if self.beside {
+                WarmPrompts::First
+            } else {
+                WarmPrompts::All
+            },
         };
         let how = WarmUse {
             write: changed == Changed::Writing,
@@ -1566,7 +1630,11 @@ fn warm_up(
         }
         // The long conversation stays open next to the short one, a copy or all users.
         let stays = vk.max_conversations() as usize >= (users as usize + 2).max(3);
-        let (skip, first) = if rounds.beside { (1, BESIDE) } else { (0, 0) };
+        let (skip, first) = match (rounds.prompts, rounds.beside) {
+            (WarmPrompts::Longer, _) => (2, BESIDE),
+            (_, true) => (1, BESIDE),
+            (_, false) => (0, 0),
+        };
         for (i, want) in [short, longest].into_iter().enumerate().skip(skip) {
             let conversation = first + i as u64 + 1;
             let chunk = vk.prefill_chunk().unwrap_or(2048).max(1);
@@ -1693,16 +1761,17 @@ fn warm_up(
                 vk.close(conversation)?;
             }
         }
-        if rounds.beside {
+        if rounds.prompts == WarmPrompts::First {
             return Ok(());
         }
         // The prompt kernels of longer contexts, on a prompt of two chunks.
+        let conversation = first + 1;
         for class in vk.further_classes() {
             vk.warm_prefill_class(class)?;
             for n in [short, vk.prefill_chunk().unwrap_or(2048).max(1) + short] {
-                vk.open(1)?;
+                vk.open(conversation)?;
                 let mut task = vk.prefill_begin(moe_core::prefill::PrefillRequest {
-                    conversation: 1,
+                    conversation,
                     tokens: warm_tokens(10, n, vocab),
                     options,
                     checkpoints_at: vec![n as u64],
@@ -1710,7 +1779,7 @@ fn warm_up(
                     chunk: vk.prefill_chunk().unwrap_or(2048).max(1),
                 })?;
                 while !vk.prefill_step(&mut task)?.done {}
-                vk.close(1)?;
+                vk.close(conversation)?;
             }
         }
         vk.end_warm_classes()

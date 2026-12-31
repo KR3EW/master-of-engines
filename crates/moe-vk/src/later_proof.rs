@@ -31,19 +31,39 @@ pub(super) struct Later {
     places: usize,
     /// A round has run since the last request.
     away: bool,
+    /// Memory the rounds will need, kept free of conversations until then
+    /// ([`VkBackend::proof_bytes`]).
+    bytes: u64,
 }
 
 impl VkBackend {
     /// Serves conversations of up to `proven` tokens from now on; `proof` proves the rest,
     /// one round per call of [`moe_core::Backend::prove_longer`], and opens at most `places`
     /// conversations.
+    ///
+    /// Where memory grows, what the rounds need is kept free until they are over. If other
+    /// programs took it, a round ends with [`Error::NoRoom`] and is due again.
     pub fn prove_later(&mut self, proven: u64, places: usize, proof: Box<dyn LaterProof>) {
+        let bytes = self.proof_bytes();
         self.later = Some(Later {
             proof: Some(proof),
             proven,
             places,
             away: false,
+            bytes,
         });
+    }
+
+    /// Memory that waits for the rounds. Nothing while one runs.
+    pub(super) fn kept_for_proof(&self) -> u64 {
+        (self.later.as_ref())
+            .filter(|l| l.proof.is_some())
+            .map_or(0, |l| l.bytes)
+    }
+
+    /// Whether a proof is not over yet, also while one of its rounds runs.
+    pub(super) fn proves_later(&self) -> bool {
+        self.later.is_some()
     }
 
     /// [`crate::device::Gpu::begin_proof`].
@@ -121,17 +141,24 @@ impl VkBackend {
             return Err(Error::Plan("a proof while a prompt is read".into()));
         }
         self.discard()?;
+        self.room_for_proof()?;
         let Some(mut proof) = self.later.as_mut().and_then(|l| l.proof.take()) else {
             return Err(Error::Plan("a proof inside a proof".into()));
         };
-        if proof.round(self)? {
-            self.later = None;
-            return proof.serve(self);
-        }
+        let round = match proof.round(self) {
+            Ok(true) => {
+                self.later = None;
+                return proof.serve(self);
+            }
+            Ok(false) => Ok(()),
+            // Others were faster than the look before the round. It comes once more, as a whole.
+            Err(e @ Error::NoRoom(_)) => Err(e),
+            Err(e) => return Err(e),
+        };
         if let Some(later) = &mut self.later {
             later.away = true;
             later.proof = Some(proof);
         }
-        Ok(())
+        round
     }
 }

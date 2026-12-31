@@ -45,6 +45,10 @@ struct Staged {
     open: usize,
     round: u32,
     fails_in: Option<u32>,
+    /// Rounds are refused for want of memory while more conversations than this are open, and
+    /// the first `short` times whatever is open.
+    room_beside: usize,
+    short: u32,
     log: Log,
 }
 
@@ -163,6 +167,11 @@ impl Backend for Staged {
         if self.fails_in == Some(self.round) {
             return Err(Refused("a submission took too long".into()));
         }
+        if self.open > self.room_beside || self.short > 0 {
+            self.round -= 1;
+            self.short = self.short.saturating_sub(1);
+            return Err(Refused("out of conversation memory: for a proof".into()));
+        }
         // The rounds find their places whatever the requests hold.
         for k in 0..=USERS as u64 {
             self.place()?;
@@ -199,12 +208,23 @@ fn model() -> Option<RefBackend> {
 }
 
 fn staged(config: EngineConfig, fails_in: Option<u32>) -> Option<(Engine, Log)> {
+    staged_beside(config, fails_in, usize::MAX, 0)
+}
+
+fn staged_beside(
+    config: EngineConfig,
+    fails_in: Option<u32>,
+    room_beside: usize,
+    short: u32,
+) -> Option<(Engine, Log)> {
     let log = Log::new(Mutex::new(vec![0]));
     let backend = Staged {
         inner: model()?,
         open: 0,
         round: 0,
         fails_in,
+        room_beside,
+        short,
         log: Arc::clone(&log),
     };
     Some((Engine::start(backend, config).unwrap(), log))
@@ -299,6 +319,77 @@ fn an_idle_engine_proves_the_rest_by_itself() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(rounds(&log), ROUNDS as usize);
+}
+
+/// Without memory for the proof idle conversations go, and the request that waits gets the same
+/// tokens.
+#[test]
+fn idle_conversations_make_room_for_the_proof() {
+    let Some((engine, log)) = staged_beside(config(), None, 1, 0) else {
+        return;
+    };
+    let plain = Engine::start(model().unwrap(), config()).unwrap();
+    for seed in 1..=3 {
+        let ask = || request(seed, 40, 12);
+        assert_eq!(answer(&engine, ask()), answer(&plain, ask()));
+    }
+    let long = || request(7, 200, 12);
+    assert_eq!(answer(&engine, long()), answer(&plain, long()));
+    assert_eq!(rounds(&log), ROUNDS as usize);
+    assert_eq!(engine.stats().ready_up_to_tokens, None);
+}
+
+/// If that is not enough, only who needs a longer conversation is refused. The server goes on.
+#[test]
+fn without_memory_for_the_proof_only_long_requests_end() {
+    let Some((engine, log)) = staged_beside(config(), None, 0, 0) else {
+        return;
+    };
+    let plain = Engine::start(model().unwrap(), config()).unwrap();
+    // It is written while the long one is refused, and holds what the proof would need.
+    let writing = engine.generate(request(1, 20, 60)).unwrap();
+    let Some(Event::Prompt { .. } | Event::Token { .. }) = writing.recv() else {
+        panic!("no answer");
+    };
+    let (_, end) = engine
+        .generate(request(2, 200, 4))
+        .unwrap()
+        .collect()
+        .unwrap();
+    let Finish::Error(refused) = end.finish else {
+        panic!("{:?}", end.finish);
+    };
+    assert!(
+        refused.starts_with("out of conversation memory"),
+        "{refused}"
+    );
+    assert_eq!(rounds(&log), 0);
+    // The one beside it was not touched, and the next short one is served.
+    let (_, end) = writing.collect().unwrap();
+    assert_eq!(end.finish, Finish::Length);
+    let short = || request(3, 40, 12);
+    assert_eq!(answer(&engine, short()), answer(&plain, short()));
+    assert_eq!(engine.stats().ready_up_to_tokens, Some(PROVEN));
+}
+
+/// An idle server without memory for the proof tries again later and serves meanwhile.
+#[test]
+fn an_idle_engine_waits_for_memory_to_prove() {
+    let config = EngineConfig {
+        prove_after: Duration::from_millis(20),
+        ..config()
+    };
+    let Some((engine, log)) = staged_beside(config, None, 0, 2) else {
+        return;
+    };
+    assert_eq!(answer(&engine, request(2, 40, 12)).len(), 12);
+    let begun = Instant::now();
+    while engine.stats().ready_up_to_tokens.is_some() {
+        assert!(begun.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rounds(&log), ROUNDS as usize);
+    assert_eq!(answer(&engine, request(1, 200, 4)).len(), 4);
 }
 
 /// The proof fails while an answer is being written: both the answer and the request that

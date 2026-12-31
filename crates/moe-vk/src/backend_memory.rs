@@ -386,7 +386,7 @@ impl VkBackend {
 
     /// Whether the machine can give `bytes` and keep its reserve.
     fn machine_has(&self, bytes: u64) -> bool {
-        let reserve = self.memory.as_ref().map_or(0, Memory::reserve);
+        let reserve = self.memory.as_ref().map_or(0, Memory::reserve) + self.kept_for_proof();
         self.available()
             .is_none_or(|a| a >= bytes.saturating_add(reserve))
             && (bytes == 0
@@ -413,7 +413,7 @@ impl VkBackend {
                 let segments = pages.div_ceil(u64::from(m.opts.segment_pages));
                 segments * self.draft_segment_bytes()
             });
-            a.saturating_sub(m.reserve())
+            a.saturating_sub(m.reserve() + self.kept_for_proof())
                 .saturating_sub(taken)
                 .saturating_sub(window)
         });
@@ -975,7 +975,53 @@ impl VkBackend {
         if let Some(pf) = &mut self.prefill {
             pf.rehearse_long(false);
         }
-        self.give_back(self.segment_pages())
+        self.give_back(self.segment_pages())?;
+        // A long conversation may be here already, back from disk. The kernels of its class
+        // wait for the end of their proof all the same, and short prompts are read meanwhile.
+        if self.proves_later()
+            && let Some(first) = self.memory.as_ref().map(|m| m.opts.classes[0])
+        {
+            self.set_prefill_class(first)?;
+        }
+        Ok(())
+    }
+
+    /// Memory the prompts of [`VkBackend::warm_prefill_class`] take at most: the buffers of the
+    /// longest class, and a conversation of one chunk and a short prompt.
+    pub(super) fn proof_bytes(&self) -> u64 {
+        let Some(m) = &self.memory else {
+            return 0;
+        };
+        let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);
+        let classes = &m.opts.classes;
+        let buffers = bytes(classes[classes.len() - 1]).saturating_sub(bytes(classes[0]));
+        let tokens = u64::from(self.opts.prefill_chunk) + 1024;
+        let pages = self.pages_for(tokens) as u64;
+        // Its states may begin a group.
+        let states = u64::from(self.pool.group()) * self.pool.slot_bytes();
+        let segments = pages.div_ceil(u64::from(m.opts.segment_pages));
+        buffers + segments * (m.segment_bytes + self.draft_segment_bytes()) + states
+    }
+
+    /// The memory this backend was told the machine has ([`GrowOptions::machine`]).
+    pub fn machine(&self) -> Option<Machine> {
+        self.memory.as_ref()?.opts.machine.clone()
+    }
+
+    /// Whether the machine has the memory a later proof takes ([`VkBackend::prove_later`]).
+    ///
+    /// # Errors
+    /// [`Error::NoRoom`] with what is missing.
+    pub fn room_for_proof(&self) -> Result<()> {
+        let need = self.proof_bytes() + self.released_bytes();
+        // What is kept for it already is part of the need.
+        if self.memory.is_none() || self.machine_has(need.saturating_sub(self.kept_for_proof())) {
+            return Ok(());
+        }
+        Err(Error::NoRoom(format!(
+            "proving longer conversations needs {} MiB, more than this machine can spare now",
+            need >> 20
+        )))
     }
 
     fn set_prefill_class(&mut self, class: u32) -> Result<()> {

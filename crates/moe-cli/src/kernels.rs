@@ -466,10 +466,10 @@ mod tests {
 
     impl Traced {
         fn open(direct: bool, more: &[&str]) -> Traced {
-            Self::with_experts(direct, false, more)
+            Self::start(direct, false, more, None)
         }
 
-        fn with_experts(direct: bool, compact: bool, more: &[&str]) -> Traced {
+        fn start(direct: bool, compact: bool, more: &[&str], open_at: Option<u32>) -> Traced {
             use clap::Parser as _;
             moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
             let root = moe_format::testing::TempDir::new("direct-kv").unwrap();
@@ -489,6 +489,8 @@ mod tests {
             args.resolve_profile().unwrap();
             args.kernel_cache = None;
             args.head_screen = None;
+            args.open_at = open_at;
+            crate::model::check_open_at(&args).unwrap();
             args.prefill_trace = Some(trace.clone());
             args.kernel_access =
                 std::sync::Arc::new(moe_vk::cache_list::parse_access(profile::ACCESS).unwrap());
@@ -616,7 +618,7 @@ mod tests {
         if !alone("direct_kv_and_compact_experts_share_a_chunk") {
             return;
         }
-        let mut t = Traced::with_experts(true, true, &["--max-context", "24576"]);
+        let mut t = Traced::start(true, true, &["--max-context", "24576"], None);
         t.vk.open(1).unwrap();
         assert_eq!(t.read(1, 5000)[1], json!([4096, 904, direct(1, 4096, 904)]));
         assert_eq!(t.read(1, 77), [json!([5000, 77, direct(1, 5000, 77)])]);
@@ -643,5 +645,80 @@ mod tests {
             t.vk.open(1).unwrap();
             assert_eq!(t.read(1, 5000)[1], json!([4096, 904, want]), "{format}");
         }
+    }
+
+    /// The buffers for one longer size and back, as a round of the later proof has them.
+    struct OneClass(u32);
+    impl moe_vk::backend::LaterProof for OneClass {
+        fn round(&mut self, vk: &mut moe_vk::backend::VkBackend) -> moe_vk::Result<bool> {
+            vk.warm_prefill_class(self.0)?;
+            vk.end_warm_classes()?;
+            Ok(false)
+        }
+        fn serve(&mut self, vk: &mut moe_vk::backend::VkBackend) -> moe_vk::Result<()> {
+            vk.warm_mode(false);
+            Ok(())
+        }
+    }
+
+    /// `--open-at` with growing memory at the real shape: the rounds wait for memory that others
+    /// have, go on where they were, and leave nothing of a longer size to short prompts.
+    #[test]
+    fn a_growing_server_proves_its_longer_sizes_when_there_is_memory() {
+        use moe_core::Backend as _;
+        if !alone("a_growing_server_proves_its_longer_sizes_when_there_is_memory") {
+            return;
+        }
+        const FIRST: u32 = 24_576;
+        const NO_ROOM: &str = "out of conversation memory";
+        let more = ["--max-context", "262144", "--grow-context"];
+        let mut t = Traced::start(false, false, &more, Some(FIRST));
+        let context = |t: &Traced| t.vk.memory_state().unwrap().prefill_context;
+        let machine = t.vk.machine().unwrap();
+        let plenty = machine.bytes();
+        assert_eq!((t.vk.proven_len(), context(&t)), (Some(24_576), FIRST));
+        t.vk.open(1).unwrap();
+        t.read(1, 5000);
+        assert!(t.vk.prefill_begin(t.request(1, 20_000)).is_err());
+        // Others have the memory: nothing begins, and short prompts are served.
+        machine.set(machine.taken());
+        let no = t.vk.prove_longer().unwrap_err().to_string();
+        assert!(no.starts_with(NO_ROOM), "{no}");
+        machine.set(plenty);
+        t.vk.prove_longer().unwrap();
+        assert_eq!((t.vk.proven_len(), context(&t)), (Some(24_576), FIRST));
+        t.read(1, 100);
+        // They take it while a round runs: after its first prompt.
+        t.chunks();
+        let (trace, seen, others) = (t.trace.clone(), t.seen, machine.clone());
+        let others = std::thread::spawn(move || {
+            while std::fs::read_to_string(&trace).unwrap().lines().count() <= seen {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            others.set(others.taken());
+        });
+        let no = t.vk.prove_longer().unwrap_err().to_string();
+        others.join().unwrap();
+        assert!(no.starts_with(NO_ROOM), "{no}");
+        assert_eq!((t.vk.proven_len(), context(&t)), (Some(24_576), FIRST));
+        machine.set(plenty);
+        t.read(1, 100);
+        // The rounds two and three. Until then conversations leave free what the proof takes.
+        machine.set(machine.taken() + (40 << 30));
+        let before = t.vk.tokens_left();
+        for left in [Some(24_576), None] {
+            t.vk.prove_longer().unwrap();
+            assert_eq!(t.vk.proven_len(), left);
+        }
+        let after = t.vk.tokens_left();
+        assert!(before < after, "{before}, {after}");
+        machine.set(plenty);
+        // Then prompts of every length.
+        t.read(1, 30_000);
+        assert_eq!(context(&t), 131_072);
+        // Beside a conversation that long, back from disk, a proof keeps the first size as well.
+        t.vk.prove_later(24_576, 1, Box::new(OneClass(131_072)));
+        t.vk.prove_longer().unwrap();
+        assert_eq!(context(&t), FIRST);
     }
 }

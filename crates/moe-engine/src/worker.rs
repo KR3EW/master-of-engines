@@ -725,6 +725,10 @@ fn audit_failure(e: impl std::fmt::Display) {
 /// more tokens. An answer to the caller, not a fault of the backend.
 pub const NO_ROOM: &str = "out of conversation memory";
 
+/// How long an idle engine waits before it looks again whether there is memory for the proof of
+/// longer conversations ([`Backend::prove_longer`]).
+const PROVE_AGAIN: Duration = Duration::from_secs(2);
+
 fn checked<E: std::fmt::Display>(e: E) -> String {
     let message = e.to_string();
     if !message.starts_with(NO_ROOM) {
@@ -1577,6 +1581,20 @@ fn waits_to_be_saved<B: Backend>(core: &Core<B>) -> Option<u64> {
     core.convs.get(&id).filter(|rec| !rec.busy).map(|_| id)
 }
 
+/// Ends a request that was not let in.
+fn end_unread(request: &Request, mut sink: Box<dyn Sink>, message: &str) {
+    sink.send(Event::End(Summary {
+        finish: Finish::Error(message.to_owned()),
+        prompt_tokens: u32::try_from(request.prompt.len()).unwrap_or(u32::MAX),
+        cached_tokens: 0,
+        completion_tokens: 0,
+        prompt_time: Duration::ZERO,
+        generation_time: Duration::ZERO,
+        first_token_time: None,
+        seed: request.seed.unwrap_or(0),
+    }));
+}
+
 /// Gives memory back because it is needed, one step: what is parked goes first (it lies in the
 /// same memory), then the buffers for reading prompts unless a prompt is read or about to be
 /// (`reading`), then the least valuable idle conversation, which is not parked. `false`: only
@@ -2071,12 +2089,27 @@ impl<B: Backend> Worker<B> {
     }
 
     /// One round of the proof of longer conversations. Prompts under way must be read.
-    fn prove_round(&mut self) -> Result<(), String> {
+    /// Idle conversations make room for it; whoever `can_wait` has them written to disk first.
+    /// `false`: there is no memory for it now, and nothing was proven.
+    fn prove_round(&mut self, can_wait: bool) -> Result<bool, String> {
         // Finished conversations beyond the places that are left go first.
         self.park_rest();
-        let proven = self.core.borrow_mut().backend.prove_longer();
+        let proven = loop {
+            let mut guard = self.core.borrow_mut();
+            let core = &mut *guard;
+            let message = match core.backend.prove_longer() {
+                Ok(()) => break Ok(true),
+                Err(e) => e.to_string(),
+            };
+            if !message.starts_with(NO_ROOM) {
+                break Err(format!("proof of longer conversations: {message}"));
+            }
+            if !free_one(core, &mut self.lot, self.clock, false, can_wait) {
+                break Ok(false);
+            }
+        };
         self.publish();
-        proven.map_err(|e| format!("proof of longer conversations: {e}"))
+        proven
     }
 
     /// Proves longer conversations as soon as one is wanted. Everybody waits meanwhile, which
@@ -2091,9 +2124,47 @@ impl<B: Backend> Worker<B> {
             self.prefill_one();
         }
         while self.proven_limit().is_some() {
-            self.prove_round()?;
+            if !self.prove_round(false)? {
+                self.refuse_longer();
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Ends what needs a length that cannot be proven, because other programs or the
+    /// conversations in use have the memory for it. The others go on.
+    fn refuse_longer(&mut self) {
+        let message = format!(
+            "{NO_ROOM}: longer conversations are not proven on this device yet, and the proof has no room now; free memory or ask again later"
+        );
+        let Some(limit) = self.proven_limit() else {
+            return;
+        };
+        for index in (0..self.jobs.len()).rev() {
+            let written = self
+                .core
+                .borrow()
+                .backend
+                .committed_len(self.jobs[index].conv);
+            if written.is_some_and(|n| n > limit as u64) {
+                self.finish(index, Finish::Error(message.clone()), true);
+            }
+        }
+        while self
+            .waiting
+            .front()
+            .is_some_and(|w| w.0.prompt.len() > limit)
+        {
+            let Some((request, sink, submitted)) = self.waiting.pop_front() else {
+                break;
+            };
+            self.begun.retain(|b| b.submitted != submitted);
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            self.totals.failed += 1;
+            end_unread(&request, sink, &message);
+        }
+        self.publish();
     }
 
     /// [`Backend::rest`].
@@ -3496,10 +3567,6 @@ impl<B: Backend> Worker<B> {
                 break;
             }
             self.blocked = None;
-            // Behind the first one the next may need a length that is not proven yet.
-            if self.wants_longer() {
-                break;
-            }
             // With exact reuse one prompt after the other: the backend's prompt path holds
             // one, and the next request may begin with what this one is reading.
             if self.config.exact_reuse.is_some()
@@ -3509,6 +3576,11 @@ impl<B: Backend> Worker<B> {
                 break;
             }
             self.choose_next();
+            // Behind the first one the next may need a length that is not proven yet, and so may
+            // one that was let past others because most of it is read.
+            if self.wants_longer() {
+                break;
+            }
             let Some(waiting) = self.waiting.pop_front() else {
                 break;
             };
@@ -5039,18 +5111,9 @@ impl<B: Backend> Worker<B> {
             self.waiting.append(&mut disk.queue);
         }
         self.waiting.append(&mut self.background);
-        while let Some((request, mut sink, _)) = self.waiting.pop_front() {
+        while let Some((request, sink, _)) = self.waiting.pop_front() {
             self.queued.fetch_sub(1, Ordering::Relaxed);
-            sink.send(Event::End(Summary {
-                finish: Finish::Error(message.to_owned()),
-                prompt_tokens: u32::try_from(request.prompt.len()).unwrap_or(u32::MAX),
-                cached_tokens: 0,
-                completion_tokens: 0,
-                prompt_time: Duration::ZERO,
-                generation_time: Duration::ZERO,
-                first_token_time: None,
-                seed: request.seed.unwrap_or(0),
-            }));
+            end_unread(&request, sink, message);
         }
     }
 
@@ -5314,26 +5377,34 @@ pub(crate) fn run<B: Backend>(
             // Who waited for the server asks at once and should not meet a round of the proof.
             let mut quiet = worker.config.prove_after;
             let mut spare_after = worker.config.spare_after;
+            // Without memory for the proof it comes later, and everything else goes on.
+            let mut prove_at = Instant::now();
             let command = loop {
                 if let Some(command) = early {
                     break command;
                 }
                 if !worker.settle_step() {
                     // A request whose conversation comes from the disk is not idleness.
-                    if !stopping && worker.proven_limit().is_some() && !worker.disk_active() {
+                    let unproven = worker.proven_limit().is_some();
+                    if !stopping && unproven && !worker.disk_active() && Instant::now() >= prove_at
+                    {
                         match stage::recv_timeout(&rx, quiet) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
                             Err(RecvTimeoutError::Timeout) => {}
                         }
                         quiet = Duration::ZERO;
-                        if let Err(message) = worker.prove_round() {
-                            worker.proof_failed(&message);
-                            break 'serve;
+                        match worker.prove_round(true) {
+                            Ok(true) => {}
+                            Ok(false) => prove_at = Instant::now() + PROVE_AGAIN,
+                            Err(message) => {
+                                worker.proof_failed(&message);
+                                break 'serve;
+                            }
                         }
                         continue;
                     }
-                    if !stopping && worker.core.borrow().backend.has_spare_work() {
+                    if !stopping && !unproven && worker.core.borrow().backend.has_spare_work() {
                         match stage::recv_timeout(&rx, spare_after) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
@@ -5353,7 +5424,7 @@ pub(crate) fn run<B: Backend>(
                         }
                         continue;
                     }
-                    if !tends {
+                    if !tends && !unproven {
                         break rx.recv().ok();
                     }
                     worker.publish();
