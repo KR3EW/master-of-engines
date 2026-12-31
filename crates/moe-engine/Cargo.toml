@@ -18,6 +18,7 @@ serde_json = "1"
 # Sealing of conversations on disk (`shelf`); the crate was audited by NCC Group.
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 getrandom = "0.4"
+libc = "0.2"
 sha2 = "0.11"
 
 [features]

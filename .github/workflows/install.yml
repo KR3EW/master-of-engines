@@ -74,6 +74,12 @@ jobs:
           cat "$RUNNER_TEMP/moe.service"
           systemd-analyze verify --user "$RUNNER_TEMP/moe.service" 2>&1 | tee "$RUNNER_TEMP/verify.txt"
           if grep -q 'moe.service' "$RUNNER_TEMP/verify.txt"; then exit 1; fi
+          # With a disk it also names a directory, which has to be there.
+          MOE_INSTALL_DIR="$at" scripts/serve.sh --disk --unit "$at/model" --disk-dir "$at/kept" --disk-bytes 1G > "$RUNNER_TEMP/moe.service"
+          cat "$RUNNER_TEMP/moe.service"
+          systemd-analyze verify --user "$RUNNER_TEMP/moe.service" 2>&1 | tee "$RUNNER_TEMP/verify.txt"
+          if grep -q 'moe.service' "$RUNNER_TEMP/verify.txt"; then exit 1; fi
+          test -d "$at/kept"
 
   install:
     name: install (${{ matrix.name }})

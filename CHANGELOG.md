@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `scripts/serve.sh --disk` keeps long conversations on disk instead of reading them again: up to 262,144 tokens each, at most
+  100 GB and at most half of what is free, at most 200 GB written per day. It is off unless you name it, because the text of
+  conversations is then written, encrypted. `--clear-disk` removes it all. For the container there is `container/disk.yaml`.
+  None of this has run on a device.
+- `moe serve --disk-keep-free SIZE` leaves so much of the disk free, whoever fills it. Off by default.
+- A directory for `--disk-dir` that others can open or that cannot be written to is refused before the model is loaded. Until now
+  that was said after minutes of loading.
+
 ## 0.3.1
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes

@@ -18,8 +18,8 @@
 //! * **Records of another origin** (another model, version or driver) are not used. They stay, for
 //!   whoever goes back to it, until their space is needed: then they go before all others.
 //! * **Limits**: bytes on disk (after those of another origin the state used longest ago goes
-//!   first, with the pages nobody else needs) and bytes written per day. At the daily limit
-//!   nothing more is written.
+//!   first, with the pages nobody else needs), bytes written per day, and bytes of the file system
+//!   that stay free. At the last two nothing more is written.
 //!
 //! This module knows files. When to write and what to read is up to the worker.
 
@@ -71,6 +71,9 @@ pub struct ShelfConfig {
     pub max_bytes: u64,
     /// Most bytes written in one day (UTC).
     pub max_bytes_per_day: u64,
+    /// Bytes of the file system that stay free, whoever fills it: a record that would take from
+    /// them is not written. 0: not looked at.
+    pub keep_free: u64,
     /// Tokens of a page.
     pub page: usize,
     /// What the rows depend on besides the tokens: model, number formats, kernels. Files made
@@ -90,6 +93,8 @@ pub enum ShelfError {
     Damaged,
     /// The daily limit, or a record larger than the shelf.
     Limit,
+    /// Less than [`ShelfConfig::keep_free`] would stay free.
+    Full,
     /// The directory cannot be used.
     Setup(String),
 }
@@ -100,6 +105,7 @@ impl std::fmt::Display for ShelfError {
             ShelfError::Io(e) => write!(f, "shelf: {e}"),
             ShelfError::Damaged => write!(f, "shelf: a record was damaged"),
             ShelfError::Limit => write!(f, "shelf: limit reached"),
+            ShelfError::Full => write!(f, "shelf: too little space would stay free on the disk"),
             ShelfError::Setup(why) => write!(f, "shelf: {why}"),
         }
     }
@@ -264,6 +270,26 @@ fn only_owner(path: &Path) -> io::Result<bool> {
 #[cfg(not(unix))]
 fn only_owner(_: &Path) -> io::Result<bool> {
     Ok(true)
+}
+
+/// Free bytes for this user on the file system of a directory that exists. `None`: not known.
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a zeroed `statvfs` is valid, and the call only writes to it.
+        let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: a terminated path and a valid place for the answer.
+        let ok = unsafe { libc::statvfs(path.as_ptr(), &raw mut fs) } == 0;
+        #[allow(clippy::unnecessary_cast)]
+        ok.then(|| fs.f_bavail as u64 * fs.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 fn make_dir(dir: &Path) -> io::Result<()> {
@@ -847,6 +873,14 @@ impl Shelf {
         if self.bytes + bytes > self.config.max_bytes {
             return Err(ShelfError::Limit);
         }
+        // Nothing goes for it: a file system may give the space of a deleted file back late or, with
+        // snapshots, never, and one record after the other would empty the shelf for nothing.
+        let floor = self.config.keep_free;
+        if floor > 0
+            && free_bytes(&self.config.dir).is_some_and(|n| n < floor.saturating_add(bytes))
+        {
+            return Err(ShelfError::Full);
+        }
         let nonce: [u8; NONCE] = random()?;
         let tag = self
             .cipher
@@ -1028,6 +1062,7 @@ mod tests {
                 keep: Keep::Restarts,
                 max_bytes: 1 << 20,
                 max_bytes_per_day: 1 << 20,
+                keep_free: 0,
                 page: 2,
                 origin: "here".into(),
             })
@@ -1071,6 +1106,7 @@ mod tests {
                 keep: Keep::Restarts,
                 max_bytes: 1 << 24,
                 max_bytes_per_day: 1 << 24,
+                keep_free: 0,
                 page: 2,
                 origin: "here".into(),
             })

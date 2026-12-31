@@ -518,6 +518,7 @@ fn a_pass_that_waits_for_the_disk_does_not_count() {
             keep: Keep::Run,
             max_bytes: 1 << 30,
             max_bytes_per_day: 1 << 40,
+            keep_free: 0,
             page: PAGE,
             origin: "test".into(),
         },

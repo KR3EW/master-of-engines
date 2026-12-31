@@ -97,6 +97,7 @@ docker compose -f container/compose.yaml up
 - **Set no memory limit, or a generous one.** Linux ends the server if the limit is too small, and it does not count the
   memory of the GPU there. The start log says what the limit is.
 - **It does not start again by itself,** on purpose: if the GPU has hung, nobody should repeat that in a loop.
+- For long conversations there is [a second file](../container/README.md#a-disk-for-conversations) that keeps them on a disk.
 - Podman, licenses of what is inside and more: [container/README.md](../container/README.md).
 
 ## 3. Get the model
@@ -203,6 +204,7 @@ Conversations you kept with `--disk-keep restarts` are read again from their tex
 
 - `~/moe`, if you installed by hand;
 - `~/.cache/moe` (or `$XDG_CACHE_HOME/moe`): files MoE made, 3.5 GB, and 3 to 4 GB more for each other `--accuracy` you use;
+- `~/.local/share/moe-conversations`, if you used `scripts/serve.sh --disk`;
 - the directory you gave to `--disk-dir` or `--pack-cache`, if you did;
 - the model.
 

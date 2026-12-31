@@ -123,7 +123,29 @@ How much memory each combination takes, and what has been measured: [several use
 
 ## Long conversations
 
-Finished conversations stay in memory, so a follow-up question reads only what is new. Beyond 65,536 tokens, let them grow:
+Finished conversations stay in memory, so a follow-up question reads only what is new. Memory holds only a few long ones;
+any other is read again when you go back to it, which can take minutes. For long conversations, put `--disk` in front:
+
+```sh
+scripts/serve.sh --disk ~/models/mistral5-nano
+```
+
+Conversations can then have up to 262,144 tokens, and those that do not fit into memory go to
+`~/.local/share/moe-conversations` and come back from there.
+
+- **The text of your conversations is then on the disk.** It is encrypted, only you can open the directory, and the key is only in
+  memory: after a stop nobody can read the files, and the next start with `--disk` removes them. Without `--disk` nothing of
+  a conversation is written.
+- **It does not grow without end:** at most 100 GB, and at most half of what is free when you start. What was used longest
+  ago makes room. At most 200 GB are written per day, to spare an SSD.
+- **Another disk:** add `--disk-dir /path/of/your/own`. A hard disk is enough.
+- **To go on after a restart,** add `--disk-keep restarts`. The key then lies beside the files: whoever can read your files, or a
+  backup of them, can read the conversations. After an update they are read again once. **Up to 0.3.1, remove everything (next
+  point) before you exchange the files of the model:** the server does not notice, and the answers would be wrong.
+- **To remove everything:** stop the server, then `scripts/serve.sh --clear-disk`, with the directory behind it if you named one.
+- In a container: [a disk for conversations](../container/README.md#a-disk-for-conversations).
+
+`serve.sh` does not turn this on by itself, because it writes what you said to disk. By hand:
 
 ```sh
 moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE" \
@@ -134,7 +156,8 @@ moe serve --model "$MODEL" --device-profile radeon-8060s --kernel-cache "$CACHE"
   131072, 262144, 524288 or 1048576.
 - `--disk-dir` moves conversations that no longer fit to disk, encrypted, and brings them back. Without it they are read
   again, which takes minutes for a long one.
-- `--disk-keep restarts` keeps them over a restart. The key then lies beside the files.
+- `--disk-bytes` and `--disk-bytes-per-day` are the limits, 100 GB and 200 GB unless you set them. `moe` itself does not look at
+  how much is free unless you add `--disk-keep-free 20G`.
 - 16 GB of memory stay free for everything else (`--keep-free`).
 
 **These options are new and have never run on a device.** Try them with conversations you can do without. Example for agents,

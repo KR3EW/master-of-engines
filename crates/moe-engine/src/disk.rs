@@ -914,6 +914,7 @@ mod tests {
             keep: crate::shelf::Keep::Run,
             max_bytes: 1 << 24,
             max_bytes_per_day: 1 << 24,
+            keep_free: 0,
             page: 2,
             origin: "x".into(),
         })

@@ -31,6 +31,7 @@ fn config(dir: &Path, keep: Keep) -> ShelfConfig {
         keep,
         max_bytes: 1 << 30,
         max_bytes_per_day: 1 << 40,
+        keep_free: 0,
         page: PAGE,
         origin: "test".into(),
     }
@@ -324,6 +325,33 @@ fn the_limits_hold_and_the_oldest_goes_first() {
     // A restart does not begin a new day.
     let s = Shelf::open(limits).unwrap();
     assert_eq!(s.written_today(), written);
+}
+
+/// The file system belongs to others too. What is there stays, and nothing is counted as written.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_others_filled_is_not_filled_further() {
+    let dir = Dir::new("free");
+    let mut limits = config(&dir.0, Keep::Restarts);
+    // More than nothing is free here, and no disk has so much.
+    limits.keep_free = 1;
+    let (one, two) = (text(1, 100), text(2, 100));
+    let mut s = Shelf::open(limits.clone()).unwrap();
+    put(&mut s, &one).unwrap();
+    let (there, day) = (s.bytes(), s.written_today());
+    drop(s);
+    limits.keep_free = 1 << 62;
+    let mut s = Shelf::open(limits.clone()).unwrap();
+    assert!(matches!(put(&mut s, &two), Err(ShelfError::Full)));
+    s.drop_loose_pages();
+    assert_eq!((s.bytes(), s.written_today()), (there, day));
+    assert_eq!(take(&mut s, &one).unwrap().unwrap(), 100);
+    drop(s);
+    // There is room again.
+    limits.keep_free = 1;
+    let mut s = Shelf::open(limits).unwrap();
+    put(&mut s, &two).unwrap();
+    assert_eq!(take(&mut s, &two).unwrap().unwrap(), 100);
 }
 
 /// After a change of the driver, say. What cannot be used makes room first, whatever its age, but

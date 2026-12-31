@@ -309,7 +309,7 @@ fn only_one_place_asks_for_the_memory_of_the_machine() {
         ("mem_info_", "moe-vk/src/headroom.rs"),
         ("\"/proc/buddyinfo\"", "moe-vk/src/device.rs"),
         ("\"vm_stat\"", "moe-cli/src/model.rs"),
-        ("libc::statvfs(", "moe-cli/src/prepare.rs"),
+        ("libc::statvfs(", "moe-engine/src/shelf.rs"),
         ("libc::sysinfo", ""),
         ("hw.memsize", ""),
     ];
