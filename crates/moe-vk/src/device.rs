@@ -880,10 +880,8 @@ fn make_instance_api(entry: &Entry, vk13: bool) -> Result<Instance> {
         .api_version(vk::make_api_version(0, 1, if vk13 { 3 } else { 2 }, 0));
     let ci = vk::InstanceCreateInfo::default()
         .application_info(&app)
-        .enabled_extension_names(&names)
         .flags(flags);
-    // SAFETY: `ci` and everything it points to outlive the call.
-    match unsafe { entry.create_instance(&ci, None) } {
+    match crate::validation::create_instance(entry, ci, &names)? {
         Ok(instance) => Ok(instance),
         // A loader without any driver behind it: there is no device here, which callers
         // treat differently from a device that fails.
@@ -1225,7 +1223,7 @@ pub fn probe() -> Result<Vec<Capabilities>> {
         .map_err(vk_err("enumerate devices"))
         .and_then(|pds| pds.iter().map(|pd| query_caps(&instance, *pd)).collect());
     // SAFETY: nothing created from the instance is alive.
-    unsafe { instance.destroy_instance(None) };
+    unsafe { crate::validation::destroy_instance(&instance) };
     out
 }
 
@@ -1236,7 +1234,7 @@ pub fn in_use() -> Result<Capabilities> {
     let instance = make_instance(&entry)?;
     let out = choose(&instance, index).and_then(|pd| query_caps(&instance, pd));
     // SAFETY: nothing created from the instance is alive.
-    unsafe { instance.destroy_instance(None) };
+    unsafe { crate::validation::destroy_instance(&instance) };
     out
 }
 
@@ -1484,6 +1482,8 @@ pub struct Gpu {
     /// Digest of the module each pipeline was made from.
     pipe_modules: Vec<u64>,
     pipe_access: Vec<[crate::hazard::Access; BINDINGS]>,
+    /// Names of kernels for the messages of the validation layer ([`crate::validation`]).
+    names: Option<crate::validation::Names>,
     around: Option<(usize, usize)>,
     admitted: std::collections::BTreeMap<u32, u8>,
     /// The same for a further proof at longer contexts, which starts from nothing: what ran
@@ -1596,6 +1596,7 @@ impl Gpu {
                     sparse,
                 ) = parts;
                 Ok(Gpu {
+                    names: crate::validation::Names::new(&instance, &device),
                     _entry: entry,
                     instance,
                     device,
@@ -1651,7 +1652,7 @@ impl Gpu {
             }
             Err(e) => {
                 // SAFETY: no logical device exists on this path.
-                unsafe { instance.destroy_instance(None) };
+                unsafe { crate::validation::destroy_instance(&instance) };
                 Err(e)
             }
         }
@@ -2583,6 +2584,9 @@ impl Gpu {
         let name = self.name_for(key, digest).into_owned();
         self.pipe_modules.resize(id.0 as usize, 0);
         self.pipe_modules.push(digest);
+        if let Some(names) = &mut self.names {
+            names.pipeline(self.pipes[id.0 as usize], &name);
+        }
         self.pipe_keys.insert(name, id);
     }
 
@@ -3257,6 +3261,9 @@ impl Gpu {
                                 Some((self.buf(*buffer)?.buf, *offset))
                             }
                         };
+                        if let Some(names) = &self.names {
+                            names.begin(cb, pipeline.0);
+                        }
                         // SAFETY: recording into our own command buffer with live objects.
                         unsafe {
                             self.device
@@ -3285,6 +3292,9 @@ impl Gpu {
                                 }
                                 _ => {}
                             }
+                        }
+                        if let Some(names) = &self.names {
+                            names.end(cb);
                         }
                         n += 1;
                     }
@@ -3945,7 +3955,7 @@ impl Drop for Gpu {
             self.device.destroy_descriptor_set_layout(self.dsl, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+            crate::validation::destroy_instance(&self.instance);
         }
         audit::complete();
     }

@@ -89,6 +89,7 @@ pub mod trunk_run;
 pub mod trunk_selftest;
 pub mod trunkgen;
 pub mod tune;
+pub mod validation;
 #[path = "variant_mod.rs"]
 pub mod variant;
 #[path = "variant2_mod.rs"]
