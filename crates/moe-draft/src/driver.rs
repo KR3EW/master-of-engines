@@ -42,6 +42,8 @@ const SHARED_PROBE: u64 = 64;
 const NONE: u32 = u32::MAX;
 /// Source of a candidate that belongs to a copied chain.
 const COPY: u32 = u32::MAX;
+/// Source of the candidate for an expected first token ([`Driver::set_opening`]).
+const OPENING: u32 = u32::MAX - 1;
 
 /// How rows are chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -209,6 +211,8 @@ struct Conversation {
     paused: bool,
     /// Drafts for this conversation: always, never, or as the driver is set.
     draft: Option<bool>,
+    /// What its answer is expected to begin with ([`Driver::set_opening`]).
+    opening: Option<Token>,
     /// Its place in the queue for a row: the ticket of its last one; 0: none yet.
     served: u64,
     /// Whether it is its turn to draft ([`DriverConfig::drafts_per_pass`]), and its place in
@@ -388,6 +392,7 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             finish,
             paused: false,
             draft: None,
+            opening: None,
             served: 0,
             turn: false,
             turn_at: 0,
@@ -412,6 +417,19 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
     pub fn set_draft(&mut self, conversation: ConversationId, draft: Option<bool>) {
         if let Some(i) = self.index_of(conversation) {
             self.conversations[i].draft = draft;
+        }
+    }
+
+    /// The token the answer of a conversation most likely begins with, for example the marker a
+    /// chat model opens its reasoning with. The first pass checks it in a row of its own: if it is
+    /// right the pass gives the token behind it as well, if not the row was in vain. It has its
+    /// place whatever limits the drafts of several conversations, before other drafts and
+    /// behind copied rows, but not under [`Policy::Off`] or `Some(false)` in
+    /// [`Driver::set_draft`]. Without effect once the first pass has run. The output is the same
+    /// either way.
+    pub fn set_opening(&mut self, conversation: ConversationId, token: Option<Token>) {
+        if let Some(i) = self.index_of(conversation) {
+            self.conversations[i].opening = token;
         }
     }
 
@@ -667,6 +685,28 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 .unwrap_or(usize::MAX)
                 .min(cfg.max_draft_len);
             let start = s.cands.len();
+            let begins = conv.tokens.len() == conv.prompt_len
+                && cfg.policy != Policy::Off
+                && conv.draft != Some(false);
+            if let Some(token) = conv.opening.filter(|t| begins && budget > 0 && *t < vocab) {
+                // No source knows what comes behind it, and what they say of the first token
+                // would only be a second guess.
+                s.cands.push(Cand {
+                    slot: slot as u32,
+                    token,
+                    parent: None,
+                    depth: 1,
+                    p_cond: 1.0,
+                    p_reach: 1.0,
+                    primary: OPENING,
+                    child_sum: 1.0,
+                    best_child: NONE,
+                    // Chosen by a rule of its own, below.
+                    chain: false,
+                    row: NONE,
+                });
+                continue;
+            }
             if !drafts(conv) || budget == 0 {
                 conv.model_draft.clear();
                 continue;
@@ -852,6 +892,21 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
             }
         }
 
+        // An expected beginning saves its conversation a pass: before what is only guessed, behind
+        // what is copied, and never more rows than a pass may have.
+        let opens = |c: u32| s.cands[c as usize].primary == OPENING;
+        let copied = |c: u32| s.cands[c as usize].primary == COPY;
+        if !trying && (0..s.cands.len() as u32).any(opens) {
+            s.selected.retain(|&c| !opens(c));
+            let sure = s.selected.iter().filter(|&&c| copied(c)).count();
+            let room = cfg.max_rows_per_pass.saturating_sub(n_active + sure);
+            let openings = (0..s.cands.len() as u32).filter(|&c| opens(c)).take(room);
+            s.selected.extend(openings);
+            // Stable: parents stay before their children.
+            s.selected.sort_by_key(|&c| (!copied(c), !opens(c)));
+            s.selected.truncate(sure + room);
+        }
+
         // 3. Lay out the rows: mandatory rows first, then drafts.
         s.rows.clear();
         for &ci in &s.active {
@@ -884,7 +939,9 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                 token: cand.token,
                 parent: Some(parent_row),
             });
-            if cand.primary == COPY {
+            if cand.primary == OPENING {
+                stats.opening.rows += 1;
+            } else if cand.primary == COPY {
                 stats.copy.rows += 1;
                 stats.copy.text_rows += u64::from(conv.copy.as_ref().is_some_and(|c| c.from_text));
             } else {
@@ -958,7 +1015,9 @@ impl<M: RowModel, P: TokenPicker> Driver<M, P> {
                     break;
                 };
                 let cand = &s.cands[s.row_cand[next as usize] as usize];
-                if cand.primary == COPY {
+                if cand.primary == OPENING {
+                    stats.opening.accepted += 1;
+                } else if cand.primary == COPY {
                     stats.copy.accepted += 1;
                     let text = conv.copy.as_ref().is_some_and(|c| c.from_text);
                     stats.copy.text_accepted += u64::from(text);

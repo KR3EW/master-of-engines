@@ -672,6 +672,7 @@ fn one(
             logprobs: None,
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
             draft: None,
             pass_rule: None,

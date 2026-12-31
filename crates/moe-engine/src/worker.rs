@@ -4542,6 +4542,7 @@ impl<B: Backend> Worker<B> {
             .start_with_texts(job.conv, prompt, &job.request.copy_texts, rules)
             .map_err(checked)?;
         driver.set_draft(job.conv, job.request.draft);
+        driver.set_opening(job.conv, job.request.opening);
         job.prompt_time = job.admitted.elapsed();
         job.writing_since = Some(Instant::now());
         // Only with `max_tokens` 0: the driver ends the conversation before the first pass.
@@ -5166,6 +5167,7 @@ impl<B: Backend> Worker<B> {
             shortlists_off: core.counters.shortlists_off,
             fruitless_passes: driver.fruitless_passes,
             copied: driver.copy.clone(),
+            openings: driver.opening,
             sure_passes: driver.sure_passes,
             prompt_tokens: self.totals.prompt_tokens,
             cached_tokens: self.totals.cached_tokens,

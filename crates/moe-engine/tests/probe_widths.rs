@@ -157,6 +157,7 @@ fn guest(seed: u32, tokens: u32, comes: usize) -> Guest {
             logprobs: None,
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
             draft: None,
             pass_rule: None,

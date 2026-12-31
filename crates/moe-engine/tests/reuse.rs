@@ -3270,6 +3270,7 @@ fn who_waits_for_the_disk_gets_a_sign_of_life() {
         grammar: None,
         prediction: Vec::new(),
         copy_texts: Vec::new(),
+        opening: None,
         draft: None,
         pass_rule: None,
         background: false,

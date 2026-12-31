@@ -815,3 +815,72 @@ fn the_background_takes_no_block_before_a_prompt_that_waits() {
         assert_eq!(play(false, Duration::ZERO), (as_before, 0), "{most}");
     }
 }
+
+/// What the clients are waiting for is the second token, where the first one is a marker nobody
+/// sees. Expected ([`Request::opening`]) it comes with the first, not behind the next prompts, and
+/// the others wait no longer for it. A wrong guess changes nothing but a row.
+#[test]
+fn an_expected_marker_brings_the_first_visible_token_a_pass_sooner() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Guess {
+        None,
+        Right,
+        Wrong,
+    }
+    let play = |first, users: u32, guess| {
+        let c = EngineConfig {
+            draft: Policy::OneOrTwo,
+            ..config(first)
+        };
+        let mut t = Table::new(c, 1 << 20);
+        for name in 10..10 + users {
+            // So long that reading the next one takes more than one pause.
+            let mut request = ask(name, 4000, 40);
+            let marker = cold(&request.prompt, 1)[0];
+            request.opening = match guess {
+                Guess::None => None,
+                Guess::Right => Some(marker),
+                Guess::Wrong => Some(marker ^ 1),
+            };
+            t.ask(request);
+        }
+        let mut seen = vec![None; users as usize];
+        while seen.contains(&None) {
+            t.round();
+            let now = t.stage.time();
+            for (at, u) in seen.iter_mut().zip(&t.users) {
+                if u.got.len() > 1 {
+                    at.get_or_insert(now);
+                }
+            }
+        }
+        t.play();
+        let openings = t.engine.stats().openings;
+        (seen, (openings.rows, openings.accepted))
+    };
+    let ms = |t: Option<Duration>| t.unwrap().as_secs_f64() * 1e3;
+    for first in [false, true] {
+        for users in [1, 2, 4] {
+            let n = u64::from(users);
+            let (before, none) = play(first, users, Guess::None);
+            let (after, right) = play(first, users, Guess::Right);
+            let (wrong, missed) = play(first, users, Guess::Wrong);
+            assert_eq!((none, right, missed), ((0, 0), (n, n), (n, 0)));
+            let [before, after, wrong] =
+                [before, after, wrong].map(|l| l.into_iter().map(ms).collect::<Vec<_>>());
+            println!("first {first}, {users}: {before:.1?} {after:.1?} {wrong:.1?}");
+            // Alone it is a pass, beside others also the reading between the two passes, which for
+            // long prompts is half a pause.
+            let least = match users {
+                1 => 5.0,
+                _ => PAUSE.as_secs_f64() * 1e3 / 4.0,
+            };
+            assert!(before[0] - after[0] > least, "{before:?} {after:?}");
+            let pass = PASS.as_secs_f64() * 1e3;
+            for i in 0..users as usize {
+                assert!(after[i] <= before[i] + pass, "{i}: {before:?} {after:?}");
+                assert!(wrong[i] <= before[i] + pass, "{i}: {before:?} {wrong:?}");
+            }
+        }
+    }
+}

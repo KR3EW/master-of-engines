@@ -58,6 +58,15 @@ pub struct WidthProbe {
     pub measured: u64,
 }
 
+/// First tokens that were expected ([`Driver::set_opening`](crate::Driver::set_opening)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpeningStats {
+    /// Rows spent on them, one per answer.
+    pub rows: u64,
+    /// Of those, rows whose token was right: each saved the answer a pass.
+    pub accepted: u64,
+}
+
 /// Counters of a [`Driver`](crate::Driver).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
@@ -81,6 +90,9 @@ pub struct Stats {
     pub sources: Vec<SourceStats>,
     /// Copied chains ([`CopyConfig`](crate::CopyConfig)); their rows are in no source.
     pub copy: crate::copy::CopyStats,
+    /// Expected first tokens ([`Driver::set_opening`](crate::Driver::set_opening)); their rows
+    /// are in no source.
+    pub opening: OpeningStats,
     /// Passes whose draft step was left out ([`crate::DriverConfig::sure_source`]).
     pub sure_passes: u64,
     /// Passes that tried a width, by their rows.

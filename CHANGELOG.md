@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `moe serve --expect-reasoning on` checks the hidden marker that opens the reasoning as a draft in the first
+  writing pass, so that the first visible text comes a pass sooner. Off by default, not measured on the device.
+  `/v1/moe/stats` counts it under `expected_openings`.
+
 ## 0.3.1
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes

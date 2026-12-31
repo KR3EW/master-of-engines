@@ -534,6 +534,7 @@ fn answer(
             logprobs: (draw == Draw::BestAndList).then_some(LISTED),
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
             draft: None,
             pass_rule: None,
