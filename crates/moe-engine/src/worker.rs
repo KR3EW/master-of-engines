@@ -712,7 +712,7 @@ fn auditing() -> bool {
     AUDIT.load(std::sync::atomic::Ordering::SeqCst)
 }
 fn audit_failure(e: impl std::fmt::Display) {
-    if auditing() {
+    if auditing() && !no_room(&e.to_string()) {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "safety stop: backend: {e}");
         std::process::exit(3);
@@ -726,11 +726,14 @@ pub const NO_ROOM: &str = "out of conversation memory";
 /// longer conversations ([`Backend::prove_longer`]).
 const PROVE_AGAIN: Duration = Duration::from_secs(2);
 
+/// Whether a message says so, also from inside another one.
+fn no_room(message: &str) -> bool {
+    message.contains(NO_ROOM)
+}
+
 fn checked<E: std::fmt::Display>(e: E) -> String {
     let message = e.to_string();
-    if !message.starts_with(NO_ROOM) {
-        audit_failure(&message);
-    }
+    audit_failure(&message);
     message
 }
 pub(crate) fn backend_error(error: impl std::fmt::Display) -> ModelError {
@@ -1417,6 +1420,14 @@ pub(crate) fn settle_checkpoints<C>(rec: &mut ConvRec<C>, drop_rest: bool) {
     }
 }
 
+/// The reading of a prompt was broken off: these are the tokens that are committed.
+fn broken_at<C>(rec: &mut ConvRec<C>, committed: &[u32]) {
+    rec.tokens.clear();
+    rec.tokens.extend_from_slice(committed);
+    rec.checkpoints.retain(|(p, _)| *p <= committed.len());
+    settle_checkpoints(rec, true);
+}
+
 /// Keeps at most `most`, spread over the conversation: drops the inner checkpoint whose
 /// neighbours are closest together, never a pinned one.
 fn thin<C>(checkpoints: &mut Vec<(usize, C)>, pinned: &[usize], most: usize) {
@@ -1542,6 +1553,14 @@ fn close_idle<B: Backend>(
     }
     let _ = core.backend.close(victim).inspect_err(|e| audit_failure(e));
     core.counters.evictions += 1;
+}
+
+/// Closes a conversation whose state is unknown after `error`: nobody may go on from it.
+fn lost<B: Backend>(core: &mut Core<B>, conv: u64, error: impl std::fmt::Display) -> String {
+    let message = checked(error);
+    core.convs.remove(&conv);
+    let _ = core.backend.close(conv).inspect_err(|e| audit_failure(e));
+    message
 }
 
 /// Requests a long conversation ([`EngineConfig::costly_tokens`]) is held for without a turn of its own. A client that
@@ -2034,6 +2053,7 @@ impl<B: Backend> Worker<B> {
 
     fn enqueue(&mut self, mut request: Request, sink: Box<dyn Sink>, at: Instant) {
         request.urgent &= self.config.priority != Priority::Off;
+        self.arrived = true;
         if self.config.separate_keys {
             if self.idle() && !self.asks_the_disk() {
                 self.nameless.clear();
@@ -2125,6 +2145,14 @@ impl<B: Backend> Worker<B> {
         Some(usize::try_from(proven).map_or(usize::MAX, |n| n.saturating_sub(rows + 32)))
     }
 
+    /// Whether a request needs a length that is not proven yet. It has to stay in the queue, where
+    /// [`Worker::wants_longer`] finds it: its conversation would come from the disk before the
+    /// proof and take the memory that needs.
+    fn too_long_yet(&self, request: &Request) -> bool {
+        self.proven_limit()
+            .is_some_and(|limit| request.prompt.len() > limit)
+    }
+
     /// Whether the next request, or an answer being written, needs a length not yet proven.
     fn wants_longer(&self) -> bool {
         let Some(limit) = self.proven_limit() else {
@@ -2175,6 +2203,11 @@ impl<B: Backend> Worker<B> {
         // These are short enough. Nothing new is let in.
         while self.jobs.iter().any(|j| j.writing_since.is_none()) {
             self.prefill_one();
+            // It may need memory of a conversation that is written first. Nobody else looks after
+            // the disk here.
+            if waits_to_be_saved(&self.core.borrow()).is_some() {
+                self.tend_disk();
+            }
         }
         while self.proven_limit().is_some() {
             if !self.prove_round(false)? {
@@ -2459,7 +2492,7 @@ impl<B: Backend> Worker<B> {
         if std::mem::take(&mut self.arrived) {
             self.look_on_disk();
         }
-        let open = self.jobs.iter().filter(|j| !j.background).count();
+        let open = self.places_taken();
         let ended = |t: Instant| t.elapsed() < CHUNK_JUST_ENDED;
         if !self.chunk_ended.is_some_and(ended)
             || self.waiting.is_empty()
@@ -2499,6 +2532,7 @@ impl<B: Backend> Worker<B> {
             let fetch = !waiting.1.cancelled()
                 && !self.looked_up.contains(&waiting.2)
                 && self.begun_for(waiting).is_none()
+                && !self.too_long_yet(&waiting.0)
                 && self.may_be_on_disk(&waiting.0);
             match (fetch, &mut self.disk) {
                 (true, Some(disk)) => disk.queue.extend(self.waiting.remove(at)),
@@ -2561,7 +2595,7 @@ impl<B: Backend> Worker<B> {
             || self.looked_up.contains(&next.2)
             || self.begun_for(next).is_some()
             // It stays in front until the proof of its length ([`Worker::prove_wanted`]).
-            || self.proven_limit().is_some_and(|limit| next.0.prompt.len() > limit)
+            || self.too_long_yet(&next.0)
             || !self.may_be_on_disk(&next.0)
             || !self.has_room_ahead(next)
         {
@@ -2676,7 +2710,11 @@ impl<B: Backend> Worker<B> {
         self.write_one(false, first);
         self.driver.set_paused(conv, true);
         for other in others {
-            self.driver.set_paused(other, false);
+            // One may have reached the end of its room meanwhile ([`Worker::keep_promises`]).
+            let halted = |j: &Job| j.conv == other && j.halted;
+            if !self.jobs.iter().any(halted) {
+                self.driver.set_paused(other, false);
+            }
         }
     }
 
@@ -2785,7 +2823,9 @@ impl<B: Backend> Worker<B> {
                     parked.last_used = clock;
                     let mut rec = ConvRec::new(key, clock);
                     rec.tokens = prompt[..reuse].to_vec();
-                    save_checkpoint(&mut core.backend, id, &mut rec, reuse)?;
+                    if let Err(e) = save_checkpoint(&mut core.backend, id, &mut rec, reuse) {
+                        return Err(lost(core, id, e));
+                    }
                     core.convs.insert(id, rec);
                     core.counters.loads += 1;
                     core.counters.cache_hits += 1;
@@ -2835,9 +2875,9 @@ impl<B: Backend> Worker<B> {
                 && !self.begun.iter().any(|b| b.conv == source)
                 && (i + 1 == rec.checkpoints.len() || rec.asked > 0 && reuse + near >= rec.asked)
             {
-                core.backend
-                    .rollback(source, &rec.checkpoints[i].1)
-                    .map_err(checked)?;
+                if let Err(e) = core.backend.rollback(source, &rec.checkpoints[i].1) {
+                    return Err(lost(core, source, e));
+                }
                 rec.cut(source, reuse, &mut core.on_disk);
                 rec.checkpoints.truncate(i + 1);
                 rec.busy = true;
@@ -2874,7 +2914,9 @@ impl<B: Backend> Worker<B> {
                     begun: false,
                     ended: Instant::now(),
                 };
-                save_checkpoint(&mut core.backend, id, &mut copy, reuse)?;
+                if let Err(e) = save_checkpoint(&mut core.backend, id, &mut copy, reuse) {
+                    return Err(lost(core, id, e));
+                }
                 core.convs.insert(id, copy);
                 core.counters.forks += 1;
                 core.counters.cache_hits += 1;
@@ -3792,6 +3834,7 @@ impl<B: Backend> Worker<B> {
             }
             if sink.cancelled() {
                 self.totals.cancelled += 1;
+                self.close_nameless(request.cache_key);
                 continue;
             }
             let seed = match request.seed {
@@ -3816,7 +3859,38 @@ impl<B: Backend> Worker<B> {
             }
             let common = self.longest_common(&request.prompt, request.cache_key);
             let first_new = self.next_conv;
-            match self.place(&request.prompt, request.cache_key) {
+            let mut placed = self.place(&request.prompt, request.cache_key);
+            let full = |placed: &Result<_, String>| placed.as_ref().is_err_and(|m| no_room(m));
+            // No memory for one more state: it takes that of an idle conversation.
+            while full(&placed)
+                && free_one(
+                    &mut self.core.borrow_mut(),
+                    &mut self.lot,
+                    self.clock,
+                    true,
+                    true,
+                )
+            {
+                placed = self.place(&request.prompt, request.cache_key);
+            }
+            if full(&placed) && (!self.jobs.is_empty() || self.disk_makes_room()) {
+                // Or that of a running one when it has ended, as if it had not been looked at yet.
+                self.totals.requests -= 1;
+                self.totals.prompt_tokens -= u64::from(total);
+                if request.seed.is_none() {
+                    self.totals.seeds_chosen -= 1;
+                }
+                self.begun.extend(begun);
+                self.waiting.push_front((request, sink, submitted));
+                self.queued.fetch_add(1, Ordering::Relaxed);
+                self.blocked = Some(self.jobs.len());
+                if self.drop_background() {
+                    self.blocked = None;
+                    continue;
+                }
+                break;
+            }
+            match placed {
                 Ok((conv, reuse)) => {
                     let made = conv >= first_new;
                     if let Some(rec) = self.core.borrow_mut().convs.get_mut(&conv) {
@@ -3944,9 +4018,7 @@ impl<B: Backend> Worker<B> {
     /// Ends the job at `index`. With `keep_state` the conversation stays in the backend for
     /// prefix reuse; without, it is closed (after a failure its state is unknown).
     fn finish(&mut self, index: usize, finish: Finish, keep_state: bool) {
-        if let Finish::Error(ref e) = finish
-            && !e.starts_with(NO_ROOM)
-        {
+        if let Finish::Error(ref e) = finish {
             audit_failure(e);
         }
         self.finish_job(index, finish, keep_state);
@@ -3970,11 +4042,7 @@ impl<B: Backend> Worker<B> {
                 if committed > job.request.prompt.len() {
                     return false;
                 }
-                rec.tokens.clear();
-                rec.tokens
-                    .extend_from_slice(&job.request.prompt[..committed]);
-                rec.checkpoints.retain(|(p, _)| *p <= committed);
-                settle_checkpoints(rec, true);
+                broken_at(rec, &job.request.prompt[..committed]);
                 true
             }
             Err(e) => {
@@ -3997,7 +4065,7 @@ impl<B: Backend> Worker<B> {
         let held = self.held_limit();
         self.clock += 1;
         // Nobody can go on with a conversation that has no key.
-        let nameless = (job.request.cache_key).is_some_and(|key| self.nameless.remove(&key));
+        let nameless = self.close_nameless(job.request.cache_key);
         let keep_state = self.stop_reading(&mut job) && keep_state && !nameless;
         {
             let mut guard = self.core.borrow_mut();
@@ -4091,6 +4159,13 @@ impl<B: Backend> Worker<B> {
                 }
                 step.done
             }
+            Err(e) if no_room(&e.to_string()) => {
+                // The conversation stays as far as it was read before.
+                drop(guard);
+                self.settle_for(None);
+                self.publish();
+                return false;
+            }
             Err(e) => {
                 audit_failure(&e);
                 core.convs.remove(&settling.conv);
@@ -4130,7 +4205,9 @@ impl<B: Backend> Worker<B> {
         let Some((_, last)) = rec.checkpoints.last() else {
             return Ok(None);
         };
-        core.backend.rollback(conv, last).map_err(checked)?;
+        if let Err(e) = core.backend.rollback(conv, last) {
+            return Err(lost(core, conv, e));
+        }
         let tokens = rec.tokens[..end].to_vec();
         rec.cut(conv, from, &mut core.on_disk);
         rec.busy = true;
@@ -4253,8 +4330,82 @@ impl<B: Backend> Worker<B> {
         });
     }
 
+    /// Takes those out of the queues who left them: nobody waits behind them, and they take no
+    /// place of [`EngineConfig::max_queue`].
+    fn drop_left(&mut self) {
+        let mut at = 0;
+        while at < self.waiting.len() {
+            if !self.waiting[at].1.cancelled() {
+                at += 1;
+            } else if let Some((request, _, submitted)) = self.waiting.remove(at) {
+                if at == 0 {
+                    self.blocked = None;
+                }
+                self.forget(submitted, request.cache_key, request.background);
+            }
+        }
+        // What was broken off belongs to the one that waits already, else to the first one here.
+        let mut first = !self.waiting.iter().any(|w| w.0.background);
+        let mut at = 0;
+        while at < self.background.len() {
+            if !self.background[at].1.cancelled() {
+                at += 1;
+                first = false;
+            } else if let Some((request, _, submitted)) = self.background.remove(at) {
+                self.forget(submitted, request.cache_key, first);
+            }
+        }
+    }
+
+    /// Books a request that left before it was let in. What was read for it is idle from now on;
+    /// `background`: also what [`Worker::break_off`] kept.
+    fn forget(&mut self, submitted: Instant, key: Option<u64>, background: bool) {
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        self.totals.requests += 1;
+        self.totals.cancelled += 1;
+        self.looked_up.retain(|t| *t != submitted);
+        let mut core = self.core.borrow_mut();
+        self.begun.retain(|b| {
+            if b.submitted == submitted
+                && let Some(rec) = core.convs.get_mut(&b.conv)
+            {
+                rec.begun = false;
+            }
+            b.submitted != submitted
+        });
+        if background && self.config.background {
+            self.background_cached = None;
+            if let Some(conv) = self.broken_off.take()
+                && let Some(rec) = core.convs.get_mut(&conv)
+            {
+                rec.busy = false;
+                rec.last_used = self.clock;
+            }
+        }
+        drop(core);
+        self.close_nameless(key);
+    }
+
+    /// The request with this key has ended. If it came without one, nobody can go on with what was
+    /// read for it before it was set back ([`EngineConfig::separate_keys`]).
+    fn close_nameless(&mut self, key: Option<u64>) -> bool {
+        let Some(key) = key.filter(|key| self.nameless.remove(key)) else {
+            return false;
+        };
+        let mut core = self.core.borrow_mut();
+        let left = core.convs.iter();
+        let left = left.filter(|(_, rec)| !rec.busy && rec.key == Some(key));
+        let left: Vec<u64> = left.map(|(&id, _)| id).collect();
+        for id in left {
+            core.convs.remove(&id);
+            let _ = core.backend.close(id).inspect_err(|e| audit_failure(e));
+        }
+        true
+    }
+
     /// Ends every job whose receiver asked to stop or went away.
     fn drop_cancelled(&mut self) {
+        self.drop_left();
         for index in (0..self.jobs.len()).rev() {
             // While its rows are read together with others its pages are still being written: it
             // ends with them.
@@ -4700,7 +4851,28 @@ impl<B: Backend> Worker<B> {
                     Turn::Given { step, seconds } => (step, seconds),
                     _ => {
                         let started = Instant::now();
-                        let step = core.backend.prefill_step(task).map_err(checked)?;
+                        let step = match core.backend.prefill_step(task) {
+                            Ok(step) => step,
+                            Err(e) => {
+                                let message = checked(e);
+                                let Some(task) = job.prefill.take_if(|_| no_room(&message)) else {
+                                    return Err(message);
+                                };
+                                // This reading has ended. It begins again from what is there.
+                                let there = core.backend.prefill_abort(task).map_err(checked)?;
+                                let there = usize::try_from(there).unwrap_or(usize::MAX);
+                                let there = prompt.get(..there).ok_or_else(|| message.clone())?;
+                                broken_at(rec, there);
+                                job.read = there.len();
+                                let can_wait = !core.urgent;
+                                if free_one(core, lot, *clock, true, can_wait)
+                                    || waits_to_be_saved(core).is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                return Err(message);
+                            }
+                        };
                         (step, started.elapsed().as_secs_f64())
                     }
                 };
@@ -4832,7 +5004,13 @@ impl<B: Backend> Worker<B> {
                 self.config.read_pause
             };
             let step = Instant::now();
+            let before = self.core.borrow().counters.prefill_steps;
             self.prefill_one();
+            // Nothing was read, and the disk is only looked after between two rounds.
+            let waits = {
+                let core = self.core.borrow();
+                core.counters.prefill_steps == before && waits_to_be_saved(&core).is_some()
+            };
             // Read together the prompts are done so much sooner that the others can write twice
             // as often meanwhile.
             let pause = match self.joint.is_empty() {
@@ -4849,7 +5027,7 @@ impl<B: Backend> Worker<B> {
             // With exact reuse the next prompt is let in only now that this one is read.
             self.admit();
             first = self.first_token_due();
-            if first || over {
+            if first || over || waits {
                 break;
             }
         }
@@ -5616,7 +5794,11 @@ pub(crate) fn run<B: Backend>(
                         }
                         continue;
                     }
-                    if !stopping && !unproven && worker.core.borrow().backend.has_spare_work() {
+                    if !stopping
+                        && !unproven
+                        && worker.core.borrow().backend.has_spare_work()
+                        && !worker.disk_active()
+                    {
                         match stage::recv_timeout(&rx, spare_after) {
                             Ok(command) => break Some(command),
                             Err(RecvTimeoutError::Disconnected) => break None,
