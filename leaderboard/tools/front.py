@@ -236,10 +236,10 @@ def head(forecast=False, checks=False):
 def contents(charts, forecast=False, checks=False):
     entries = [("race", "The race")] if charts else []
     if charts:
-        entries += [("newer", "Newer versions")] + [("feel", "Feel the speed")] * forecast + [("works", "How it works")] * checks
+        entries += [("newer", "Every engine today")] + [("feel", "Feel the speed")] * forecast + [("works", "How it works")] * checks
     entries.append(("start", "Quick start"))
     if charts:
-        entries.append(("speed", "All charts"))
+        entries.append(("speed", "Measured in December"))
         if forecast:
             entries.append(("expected", "Expected speed"))
         if checks:
@@ -409,11 +409,12 @@ def speed_section(text):
         fail(COMPARISON_FILE, "the short version or the date of the measurement is not where the page looks for it")
     out = [
         '<section class="speed" aria-labelledby="speed">',
-        '<h2 id="speed">Every chart: MoE is not the fastest engine</h2>',
+        '<h2 id="speed">What we measured on December 23</h2>',
         '<div class="opening"><p>This is about MoE 0.1.2, not about the current MoE %s. %s</p>'
         % (VERSION, inline(joined(summary[0])[len(HEADLINE) :])),
         "<p>Measured by us on %s, one engine after the other, on the same machine with the same prompts. "
         '<a href="#comparison">All rows, settings and how close the answers are</a></p></div>' % esc(measured.group(1)),
+        '<details class="more"><summary>Show the measured charts, with MoE 0.1.2</summary>',
         '<div class="charts">',
     ]
     for title, what, values in speed_data(text):
@@ -432,6 +433,7 @@ def speed_section(text):
         "</dl>",
         "</div>",
         "</div>",
+        "</details>",
         "</section>",
     ]
     return out, text.replace(summary[0], "", 1)

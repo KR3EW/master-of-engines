@@ -790,7 +790,7 @@ class Charts(SiteCase):
         return found
 
     def test_readme_table_has_the_eight_chart_rows(self):
-        table = source("README.md").split("The same numbers as a table", 1)[1].split("</details>", 1)[0]
+        table = source("README.md").split("What we measured on December 23, with MoE 0.1.2", 1)[1].split("</details>", 1)[0]
         rows = [line for line in table.splitlines() if line.startswith("|")]
         self.assertEqual(len(rows), 10)  # headings, separator, eight tasks
         speed = self.texts["docs/comparison.md"].split("## Speed\n", 1)[1]
@@ -800,6 +800,15 @@ class Charts(SiteCase):
             # The charts omit Super Roc, the last column in the full comparison.
             row, = (line for line in actual if line.startswith(prefix))
             self.assertIn(row.rsplit("|", 2)[0] + "|", rows)
+
+    def test_readme_table_of_the_newest_versions_is_that_of_the_comparison(self):
+        table = source("README.md").split("The same numbers as a table", 1)[1].split("</details>", 1)[0]
+        rows = [line for line in table.splitlines() if line.startswith("|")]
+        section = self.texts["docs/comparison.md"].split("## Newer versions: calculated, not measured\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(rows, [line for line in section.splitlines() if line.startswith("|")])
+        self.assertEqual(len(rows), 9)  # headings, separator, seven tasks
+        before = source("README.md").split("The same numbers as a table", 1)[0].split("## How fast is it?", 1)[1]
+        self.assertTrue(before.strip().startswith("**Calculated, not measured:**"))
 
     def test_no_first_word_is_not_ranked(self):
         # In this run faf returned no text. Its time is the end of the request.
@@ -1079,16 +1088,29 @@ class Show(Charts):
             for lane in race["measured"]:
                 self.assertEqual(lane["low"], float(lane["text"].replace(",", "")))
                 self.assertEqual(bool(lane["mark"]), "‡" in row[lane["name"]] or lane["name"] == "Super Roc", lane["name"])
-            expected = {name: cell for name, cell in zip(later_names, later.get(race["row"], [])) if cell != "–"}
-            self.assertEqual({lane["name"]: lane["text"] for lane in race["newer"]}, expected, race["row"])
-            # Loom has the same version as in December, so its value is no estimate.
-            self.assertEqual({lane["name"] for lane in race["newer"] if not lane["about"]}, {"Loom 0.3.0"} & set(expected), race["row"])
+            expected = {name: cell for name, cell in zip(later_names, later[race["row"]]) if cell != "–"}
+            shown = {lane["name"]: (lane["text"] + " " + lane["mark"]).strip() for lane in race["newer"]}
+            self.assertEqual(shown, expected, race["row"])
+            # Loom has the same version as in December, and § is a value of an older version: those are no estimates.
+            known = {name for name, cell in expected.items() if name == "Loom 0.3.0" or cell.endswith("§")}
+            self.assertEqual({lane["name"] for lane in race["newer"] if not lane["about"]}, known, race["row"])
 
     def test_our_own_engine_is_in_every_chart_of_newer_versions(self):
         section = page_section(self.page(), "newer")
         self.assertIn("<strong>Calculated, not measured.</strong>", section)
-        self.assertEqual(section.count('class="own"'), 3)
-        self.assertEqual(section.count("<h3>"), 3)
+        self.assertEqual(section.count('class="own"'), 6)
+        self.assertEqual(section.count("<h3>"), 6)
+
+    def test_the_race_begins_with_the_newest_versions(self):
+        section = page_section(self.page(), "race")
+        self.assertIn("<strong>Calculated, not measured.</strong>", section)
+        self.assertIn("MoE %s</span>" % front.VERSION, section)
+        self.assertNotIn("MoE 0.1.2", section)
+        self.assertIn("var task = 0, later = true", build_site.SCRIPT)
+        self.assertIn("Too close to call", build_site.SCRIPT)
+
+    def test_an_older_version_has_the_value_we_measured(self):
+        self.refused("docs/comparison.md", "| 147 to 191 | 107.0 § |", "| 147 to 191 | 97.0 § |", "not what we measured")
 
     def test_newer_versions_start_from_a_measured_value(self):
         self.refused("docs/comparison.md", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | 61.4 |", "| 67.8 | **71.4** | 63.5 ‡ | 67.1 | – |", "no measured one")

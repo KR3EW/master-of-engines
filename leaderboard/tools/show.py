@@ -66,12 +66,21 @@ def span(content, source, label):
     return low, high, content
 
 
+OLDER = " §"
+
+
 def newer(text):
     """(engines with their versions, {row: [span or None]}) of the table of newer versions."""
     head, body = front.only_table(text, NEWER_HEADING, COMPARISON_FILE)
     if not head[1].startswith(OWN_ENGINE) or len(set(head)) != len(head):
         fail(COMPARISON_FILE, "the table of newer versions does not begin with our own engine")
-    return head[1:], {row[0]: [span(cell, COMPARISON_FILE, row[0]) for cell in row[1:]] for row in body}
+    return head[1:], {row[0]: [span(cell.replace(OLDER, ""), COMPARISON_FILE, row[0]) for cell in row[1:]] for row in body}
+
+
+def older(text):
+    """{(row, engine with its version)} of the values that are those of an older version."""
+    head, body = front.only_table(text, NEWER_HEADING, COMPARISON_FILE)
+    return {(row[0], name) for row in body for name, cell in zip(head[1:], row[1:]) if cell.endswith(OLDER)}
 
 
 def measured(text):
@@ -98,14 +107,15 @@ def feel(forecast):
 
 def data(comparison, forecast):
     """What site.js needs, as one JSON text that cannot close its element."""
-    rows, (names, now) = measured(comparison), newer(comparison)
+    rows, (names, now), old_ones = measured(comparison), newer(comparison), older(comparison)
     races = []
     for label, short, work, unit in RACE:
         if label not in rows:
             fail(COMPARISON_FILE, "the race needs the row [%s]" % label)
         lanes = [{"name": entry["name"], "own": entry["own"], "low": entry["value"], "high": entry["value"], "text": entry["text"],
                   "mark": entry["mark"]} for entry in rows[label] if entry["value"] is not None and entry["kind"] != "calculated"]
-        later = [{"name": name, "own": name.startswith(OWN_ENGINE), "low": value[0], "high": value[1], "text": value[2], "mark": "",
+        later = [{"name": name, "own": name.startswith(OWN_ENGINE), "low": value[0], "high": value[1], "text": value[2],
+                  "mark": OLDER.strip() if (label, name) in old_ones else "",
                   "about": not any(old["name"] == name.rsplit(" ", 1)[0] and old["low"] == value[0] == value[1] for old in lanes)}
                  for name, value in zip(names, now.get(label, [])) if value]
         races.append({"task": short, "row": label, "work": work, "unit": unit, "measured": lanes, "newer": later})
@@ -117,49 +127,53 @@ def data(comparison, forecast):
 
 
 def race_section(comparison):
-    """Without a script this shows the first race as a finished chart."""
+    """Without a script this shows the first race as a finished chart: the newest versions, calculated."""
     label, _, _, _ = RACE[0]
-    lanes = sorted((entry for entry in measured(comparison)[label] if entry["value"] is not None and entry["kind"] != "calculated"),
-                   key=lambda entry: -entry["value"])
-    longest = max(entry["value"] for entry in lanes)
+    (names, now), old_ones = newer(comparison), older(comparison)
+    lanes = sorted(((name, value, (label, name) in old_ones) for name, value in zip(names, now[label]) if value),
+                   key=lambda lane: -(lane[1][0] + lane[1][1]))
+    longest = max(value[0] + value[1] for _, value, _ in lanes)
     out = [
         '<section class="race" aria-labelledby="race"><div class="inside">',
         '<div class="say"><h2 id="race">Watch them write</h2>',
-        "<p>Every lane runs in real time, at the speed of that engine on the same mini PC. Pick a task and start it.</p></div>",
+        "<p>Every lane runs in real time, with the newest version of each engine on the same mini PC. <strong>Calculated, not "
+        "measured.</strong> Pick a task and start it.</p></div>",
         '<div id="race-app">',
-        '<p class="race-note">%s: measured on December 23, 2026, tokens per second.</p>' % esc(label),
-        '<ol class="lanes">',
+        '<p class="race-note">%s: newest versions, calculated and not measured, tokens per second.</p>' % esc(label),
+        '<ol class="lanes calculated">',
     ]
-    for entry in lanes:
+    for name, value, old in lanes:
         out.append(
             '<li%s><span class="who">%s%s</span><svg class="track" aria-hidden="true" focusable="false"><rect class="fill" width="%s" '
             'height="100%%"/></svg><span class="rate">%s</span></li>'
-            % (' class="own"' if entry["own"] else "", esc(entry["name"]), ' <i>%s</i>' % esc(entry["mark"]) if entry["mark"] else "",
-               front.percent(entry["value"], longest), esc(entry["text"])))
+            % (' class="own"' if name.startswith(OWN_ENGINE) else "", esc(name), " <i>§</i>" if old else "",
+               front.percent(value[0] + value[1], longest), esc(value[2])))
     out += [
         "</ol></div>",
-        '<p class="small">‡ and * are shown but not ranked, <a href="#speed">see below</a>. “Newer versions” is a calculation from '
-        'reported gains, <a href="#newer">not a measurement</a>.</p>',
+        '<p class="small">A range runs at its middle. § is an older version, measured on December 23, and not ranked: nobody reported a gain '
+        'for that task. ‡ and * are not ranked either. <a href="#newer-versions">Where the numbers come from</a></p>',
         "</div></section>",
     ]
     return out
 
 
 NEWER_CHARTS = (
-    ("Writing prose after 18k tokens", "Prose"), ("Writing code after 18k tokens", "Code"), ("Reading 18k tokens", "Reading 18k tokens"),
+    ("Writing prose after 18k tokens", "Prose"), ("Writing code after 18k tokens", "Code"), ("Editing a file", "Editing a file"),
+    ("Reading 18k tokens", "Reading 18k tokens"), ("4 users, together", "Four people"), ("8 users, together", "Eight people"),
 )
 
 
 def newer_section(comparison):
     """From the measurement of December to the calculation of today, one line for each engine."""
-    names, now = newer(comparison)
+    (names, now), old_ones = newer(comparison), older(comparison)
     then = measured(comparison)
     out = [
         '<section class="newer" aria-labelledby="newer">',
-        '<h2 id="newer">The others did not stand still</h2>',
+        '<h2 id="newer">Where every engine stands today</h2>',
         '<div class="opening"><p><strong>Calculated, not measured.</strong> A full dot is what we measured on December 23. The ring is what the '
-        "newest version may reach: our value times the gain reported since. On these numbers MoE is behind most of the others.</p>"
-        '<p>We have no machine to check it at the moment. <a href="#newer-versions">Where each gain comes from</a></p></div>',
+        "newest version may reach. MoE should edit files 16 to 51 % faster than the version we measured and serve eight people 38 to 46 % "
+        "faster.</p><p>MoE is not the fastest engine: for prose and code most of the others are ahead. We have no machine to check it at the "
+        'moment. <a href="#newer-versions">Where each gain comes from</a></p></div>',
         '<div class="moves">',
     ]
     for label, title in NEWER_CHARTS:
@@ -174,6 +188,8 @@ def newer_section(comparison):
                 continue
             if old is None or not old["value"]:
                 fail(COMPARISON_FILE, "row [%s]: [%s] has a calculated value, but no measured one to start from" % (label, name))
+            if (label, name) in old_ones and (value[0], value[1]) != (old["value"], old["value"]):
+                fail(COMPARISON_FILE, "row [%s]: [%s] is marked as an older version, but is not what we measured" % (label, name))
             lines.append((name, engine == "MoE", old["value"], old["text"], value))
         if not any(line[1] for line in lines):
             fail(COMPARISON_FILE, "row [%s]: our own engine is missing" % label)
@@ -190,7 +206,7 @@ def newer_section(comparison):
                 '<li%s><span class="who">%s</span><svg class="slide" aria-hidden="true" focusable="false"><line class="base" x1="0" x2="100%%" '
                 'y1="50%%" y2="50%%"/>%s<circle class="dot" cx="%s" cy="50%%" r="5"/></svg><span class="rate">%s</span></li>'
                 % (' class="own"' if own else "", esc(name), ring, at(old),
-                   "%s, measured, same version" % esc(old_text) if same else "%s → %s" % (esc(old_text), esc(text))))
+                   "%s, %s" % (esc(old_text), "older version" if (label, name) in old_ones else "measured, same version") if same else "%s → %s" % (esc(old_text), esc(text))))
         out.append("</ol></div>")
     return out + ["</div>", "</section>"]
 

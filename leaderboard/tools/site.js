@@ -40,9 +40,9 @@
 
   // ---- The race ----
   function race(root) {
-    var task = 0, later = false, running = 0;
+    var task = 0, later = true, running = 0;
     var tasks = choice("Task", data.races.map(function (r) { return r.task; }), function (index) { task = index; show(); });
-    var times = choice("Versions", ["Measured, December 23", "Newer versions, calculated"], function (index) { later = index === 1; show(); });
+    var times = choice("Versions", ["Newest versions, calculated", "Measured on December 23"], function (index) { later = index === 0; show(); });
     var start = make("button", "go", "Start the race");
     start.type = "button";
     var note = make("p", "race-note"), result = make("p", "race-result"), list = make("ol", "lanes");
@@ -64,7 +64,7 @@
       list.textContent = "";
       list.className = later ? "lanes calculated" : "lanes";
       note.textContent = from.length === 0 ? now.row + ": nobody has published enough to calculate this one."
-        : now.row + (later ? ": calculated from reported gains, not measured. " : ": measured on December 23, 2026. ") + "Tokens per second.";
+        : now.row + (later ? ": newest versions, calculated and not measured. " : ": measured on December 23, 2026. ") + "Tokens per second.";
       var longest = Math.max.apply(null, from.map(middle).concat([1]));
       lanes = from.slice().sort(function (a, b) { return middle(b) - middle(a); }).map(function (lane) {
         var item = make("li", lane.own ? "own" : ""), who = make("span", "who", lane.name);
@@ -75,7 +75,7 @@
         var rate = make("span", "rate", (lane.about && lane.text.indexOf("up to") < 0 ? "≈ " : "") + lane.text);
         [who, track, rate].forEach(function (node) { item.appendChild(node); });
         list.appendChild(item);
-        return { speed: middle(lane), ranked: !lane.mark, name: lane.name, fill: fill, rate: rate, item: item, done: false };
+        return { speed: middle(lane), low: lane.low, high: lane.high, ranked: !lane.mark, name: lane.name, fill: fill, rate: rate, item: item, done: false };
       });
     }
     function run() {
@@ -92,9 +92,17 @@
         });
         tell();
       }
-      // The first of those that are ranked.
-      function best() { return lanes.filter(function (lane) { return lane.ranked; })[0]; }
+      // The first two of those that are ranked. Ranges that overlap, or less than 3 % between them, are a tie: then nobody is first.
+      function front() { return lanes.filter(function (lane) { return lane.ranked; }).slice(0, 2); }
+      function best() { var two = front(); return two.length > 1 && two[1].high * 1.03 >= two[0].low ? null : two[0]; }
+      function time(lane) { return lane.name + " " + (now.work / lane.speed).toFixed(1) + " s"; }
       function tell() {
+        if (!best()) {
+          var close = front(), mine = lanes.filter(function (lane) { return lane.item.classList.contains("own") && close.indexOf(lane) < 0; });
+          result.textContent = "Too close to call: " + close.concat(mine).map(time).join(", ") + " for " + now.work.toLocaleString("en-US") + " " +
+            now.unit + (later ? ". Calculated, not measured." : ".");
+          return;
+        }
         var first = best(), own = lanes.filter(function (lane) { return lane.item.classList.contains("own"); })[0];
         var text = first.name + " needs " + (now.work / first.speed).toFixed(1) + " s for " + now.work.toLocaleString("en-US") + " " + now.unit;
         if (own && own !== first) { text += ", " + own.name + " " + (now.work / own.speed).toFixed(1) + " s"; }

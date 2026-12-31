@@ -75,29 +75,40 @@ today we multiply our own measurement by the gain that was reported since. State
 |---|---:|---:|---:|---:|---:|---:|
 | Writing prose after 18k tokens | 73 | 76 to 81 | 83 | 67.1 | 84 | 63 |
 | Writing code after 18k tokens | 79 | 101 to 107 | 90 | 77.4 | 95 | 67 |
-| Reading 8k tokens | 1,710 to 1,790 | 2,260 to 2,290 | – | 2,388 | 2,140 | – |
-| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,200 | – |
-| 4 users, together | 143 | up to 199 | – | 163.6 | – | 112 to 128 |
+| Editing a file | 147 to 191 | 107.0 § | 128.7 § | 159.8 | 141.9 § | 76.5 § |
+| Reading 8k tokens | 1,710 to 1,860 | 2,260 to 2,290 | 1,630 § | 2,388 | 2,140 | 1,763 § |
+| Reading 18k tokens | 1,660 | 2,450 to 2,490 | 2,230 | 2,396 | 2,200 | 1,780 § |
+| 4 users, together | 143 to 146 | up to 199 | 180 | 163.6 | 108.4 § | 112 to 128 |
+| 8 users, together | 169 to 178 | up to 232 | 182 | – | 135.6 § | 125 to 144 |
 
-**On these numbers MoE is behind most of the others, and further behind than on December 23.** Loom is the only engine with the same
-version as then, so its values are measured.
+§ An older version, as measured on December 23: nobody reported a gain we can use for this task. The newest one is probably faster.
+"–" means never measured.
+
+**MoE is still not the fastest engine.** Against the version we measured, 0.3.1 should write about 8 % faster, edit files 16 to 51 %, and
+serve four people 20 to 23 % and eight people 38 to 46 % faster. The others gained too, so for prose and code it is behind most of them.
+Closest to the front is editing a file: Loom lies within our range. Loom is the only engine with the same version as then, so its values
+are measured.
 
 Where each gain comes from:
 
-- **MoE 0.3.1:** the gain of 0.2.0 on a long answer that we measured (7.6 %), used for prose and code alike. Reading and four users are
-  the [expected speed](expected-speed.md). Nothing new since 0.2.2 has run on a device.
+- **MoE 0.3.1:** the gain of 0.2.0 on a long answer that we measured (7.6 %), used for prose and code alike, and the gain of 0.2.0
+  for reading 18k tokens. The other rows are the [expected speed](expected-speed.md) with the best switches: the lower value with the same
+  tokens, the upper one with switches that can change single tokens. `scripts/serve.sh` turns nearly all of them on. For reading, the lower
+  value is the case that no switch helps. Nothing new since 0.2.2 has run on a device.
 - **Crucible:** a third party, [strix.jreb.nl](https://strix.jreb.nl/), measured 0.51.2 and 0.63.0 on one machine of the same kind: prose
   6 to 13 % faster, code 27 to 34 %, reading 30 to 35 %, four users 30 %. For writing and four users we apply that to our value of 0.52.0,
   which already had a part of it, so those values are rather too high. For reading we use our own value of 0.51.2.
+  It did not measure eight users; there we use the gain with four.
 - **faf:** its release notes of [2.2.0](https://github.com/Cheblan/faf/releases/tag/2.2.0),
   [2.3.0](https://github.com/Cheblan/faf/releases/tag/2.3.0) and [3.0.0](https://github.com/Cheblan/faf/releases/tag/3.0.0): one user
-  31 % faster than 2.1.0, reading 16k tokens 36 % faster than 2.2.0. Our own value has the side effect marked ‡ above.
+  31 % faster than 2.1.0, reading 16k tokens 36 % faster than 2.2.0, four users 39 % and
+  eight 23 % faster than 2.2.0. What 2.2.0 gained for several users is not named. Our own values have the side effect marked ‡ above.
 - **Gufo:** its release notes of [0.45.0](https://github.com/gufo-org/gufo/releases/tag/v0.45.0) and
   [0.46.0](https://github.com/gufo-org/gufo/releases/tag/v0.46.0): writing after 16k tokens 37 % faster together, reading 23 to 24 %.
-  Its value for eight users is of one shared prompt, so we do not carry it over.
+  For eight users it reports 90 % more, but all of them send the same prompt, so we do not carry that over.
 - **libosmos:** its release notes of [0.37.2](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.37.2) (one user 19.5 %, four users
-  5.8 %) and [0.38.3](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.38.3) (about 10 % for one user; 14 % for four, but with
-  other weights, hence the range). No gain for reading is named.
+  5.8 %) and [0.38.3](https://github.com/mrsirg97-rgb/libosmos/releases/tag/v0.38.3) (about 10 % for one user; 14 % for four and
+  15 % for eight, but with other weights, hence the ranges). No gain for reading is named.
 - **Super Roc** is left out: it skips part of the model's work.
 
 These gains were reported on other texts, often with more power, and with settings we have not checked. A real measurement of all of
