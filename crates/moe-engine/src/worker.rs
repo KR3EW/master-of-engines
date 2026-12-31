@@ -1831,7 +1831,13 @@ impl<B: Backend> Worker<B> {
             && config.exact_reuse.is_some()
             && let Some(page) = core.borrow().backend.page_size()
         {
-            match Disk::start(options.shelf.clone(), page, options.under_way) {
+            let mut shelf = options.shelf.clone();
+            // A conversation without the rows of the block that proposes drafts cannot go on with
+            // it, nor the other way round: each kind is read again from its text by the other.
+            if mtp_depth == 0 && core.borrow().backend.desc().mtp.is_some() {
+                shelf.origin.push_str("\ndrafts: without the block");
+            }
+            match Disk::start(shelf, page, options.under_way) {
                 Ok(started) => disk = Some(started),
                 Err(e) => {
                     use std::io::Write as _;
