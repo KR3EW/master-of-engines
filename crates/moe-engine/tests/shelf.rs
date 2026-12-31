@@ -628,3 +628,68 @@ fn the_count_of_the_day_is_never_gone() {
     let s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
     assert_eq!(s.written_today(), written);
 }
+
+/// A conversation that never fits is not begun: before, all others went for it, and then it went
+/// itself.
+#[test]
+fn one_that_does_not_fit_takes_nothing_from_the_others() {
+    let dir = Dir::new("too-large");
+    let mut limits = config(&dir.0, Keep::Run);
+    limits.max_bytes = 20_000;
+    let mut s = Shelf::open(limits).unwrap();
+    let small: Vec<Vec<u32>> = (0..4).map(|i| text(10 + i, 100)).collect();
+    for c in &small {
+        put(&mut s, c).unwrap();
+    }
+    let written = s.written_today();
+    // Its pages alone are more than there may be.
+    let huge = text(1, 100 * PAGE);
+    assert!(matches!(put(&mut s, &huge), Err(ShelfError::Limit)));
+    for c in &small {
+        assert_eq!(take(&mut s, c).unwrap().unwrap(), 100);
+    }
+    assert_eq!(s.written_today(), written, "bytes for nothing");
+}
+
+/// The same for what is left of the day: it is kept for one that will be whole.
+#[test]
+fn what_is_left_of_the_day_is_not_spent_on_half_a_conversation() {
+    let dir = Dir::new("day-left");
+    let mut limits = config(&dir.0, Keep::Run);
+    limits.max_bytes_per_day = 15_000;
+    let mut s = Shelf::open(limits).unwrap();
+    let small = text(2, 100);
+    put(&mut s, &small[..50]).unwrap();
+    let written = s.written_today();
+    let long = text(1, 100 * PAGE);
+    assert!(matches!(put(&mut s, &long), Err(ShelfError::Limit)));
+    assert_eq!(s.written_today(), written, "bytes for nothing");
+    put(&mut s, &small).unwrap();
+    assert_eq!(take(&mut s, &small).unwrap().unwrap(), 100);
+    // Only what is missing counts.
+    let begun: Vec<u32> = [&small[..], &text(3, 20 * PAGE)[..]].concat();
+    put(&mut s, &begun).unwrap();
+}
+
+/// Its user went on while a conversation was written. The pages that are there already stay for the
+/// next time, also when another conversation is written in between.
+#[test]
+fn what_is_left_of_an_interrupted_conversation_is_not_written_again() {
+    let dir = Dir::new("interrupted");
+    let mut s = Shelf::open(config(&dir.0, Keep::Run)).unwrap();
+    let long = text(1, 100);
+    let point = s.point(&long);
+    s.hold(&point);
+    for (i, page) in point.pages.iter().take(4).enumerate() {
+        s.put_page(page, &rows(&long, i)).unwrap();
+    }
+    s.release(&point.name);
+    let other = text(2, 200);
+    for len in [50, 100, 150, 200] {
+        put(&mut s, &other[..len]).unwrap();
+        let point = s.point(&other[..len]);
+        s.drop_superseded(&point, &other[..len]);
+    }
+    assert_eq!(put(&mut s, &long).unwrap(), 2);
+    assert_eq!(take(&mut s, &long).unwrap().unwrap(), 100);
+}

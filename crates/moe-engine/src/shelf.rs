@@ -681,6 +681,8 @@ impl Shelf {
             .map(|e| (e.point.len, e.point.name))
             .collect();
         line.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
+        // Pages of one that was interrupted wait for the next time.
+        let waiting = self.loose.clone();
         let mut gone = 0;
         let mut kept = line.first().map_or(0, |(len, _)| *len);
         for i in 1..line.len() {
@@ -693,7 +695,10 @@ impl Shelf {
                 gone += 1;
             }
         }
-        self.drop_loose_pages();
+        let useless: Vec<Name> = self.loose.difference(&waiting).copied().collect();
+        for name in &useless {
+            self.remove_page(name);
+        }
         gone
     }
 
@@ -738,6 +743,9 @@ impl Shelf {
         if self.pages.contains_key(name) {
             return Ok(false);
         }
+        if !self.whole_fits(name, (HEAD + words.len() * 4 + TAG) as u64) {
+            return Err(ShelfError::Limit);
+        }
         let mut body = Vec::with_capacity(words.len() * 4 + TAG);
         body.extend(words.iter().flat_map(|w| w.to_le_bytes()));
         let (bytes, _) = self.put('p', name, body)?;
@@ -746,6 +754,22 @@ impl Shelf {
             self.loose.insert(*name);
         }
         Ok(true)
+    }
+
+    /// Whether the state that is being written, with the page `name` of `bytes`, can be whole within
+    /// the limits. One that cannot is not begun: others would go for it, and the bytes of the day.
+    fn whole_fits(&self, name: &Name, bytes: u64) -> bool {
+        // As large as the largest there is.
+        let own = self.points.values().filter(|e| !e.foreign);
+        let state = own.map(|e| e.bytes).max().unwrap_or(0);
+        let today = (self.config.max_bytes_per_day).saturating_sub(self.written_today());
+        let mut held = self.held.iter().filter(|p| p.pages.contains(name));
+        held.all(|p| {
+            let need = |pages: usize| (pages as u64).saturating_mul(bytes).saturating_add(state);
+            let missing = || p.pages.iter().filter(|p| !self.pages.contains_key(*p));
+            let all = need(p.pages.len());
+            all <= self.config.max_bytes && (all <= today || need(missing().count()) <= today)
+        })
     }
 
     /// Puts a state away: `words` is whatever the backend needs besides the whole pages.
