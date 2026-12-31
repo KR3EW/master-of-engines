@@ -1,0 +1,351 @@
+{
+  "known": [
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "attn-post/.*",
+      "kernel": "vkCmdFillBuffer",
+      "binding": "-",
+      "reason": "The fills clear the histogram and a counter behind it; attn-post writes the few words between the two. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "attn-prep/.*",
+      "kernel": "dense/.*",
+      "binding": "3",
+      "reason": "attn-prep writes the query rows at the start of the buffer, the products write the rows behind them. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "dense/.*",
+      "kernel": "dense/.*",
+      "binding": "3",
+      "reason": "Products of one stage, each with output rows of its own, or parts of one matrix whose rows lie in several weight buffers. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-READ-AFTER-WRITE",
+      "previous": "dense/.*",
+      "kernel": "dense/.*",
+      "binding": "2",
+      "reason": "Products side by side in the ordered draft step: the input rows of one are not the output rows of the other. hazard.rs compares both ranges and refuses any other read behind a write."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-READ",
+      "previous": "dense/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "The same products the other way round: the output rows of the later one are not the input rows of the earlier one. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE)",
+      "previous": "trunk-prod/.*",
+      "kernel": "=",
+      "binding": "2|3|5",
+      "reason": "Parts of one matrix whose rows lie in several weight buffers: the same input, and output rows of their own (MATRIX_SEGMENT_KERNELS in hazard.rs). A projection with a window moves it in the state pool, binding 5, row by row."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-READ",
+      "previous": "expert-up/.*",
+      "kernel": "dense/.*",
+      "binding": "3",
+      "reason": "Ordered passes run the routed experts beside the shared one: the experts read the latent input, the product writes the inner values of the shared expert. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-READ",
+      "previous": "router/.*",
+      "kernel": "trunk-prod/.*/conv-.*",
+      "binding": "3",
+      "reason": "Ordered passes run the router beside the projections of the mixer: it reads the gate rows, they write their own region. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "dense/.*",
+      "kernel": "expert-mix/.*",
+      "binding": "3",
+      "reason": "Ordered passes run the sum of the experts beside the shared expert, each writes its own region. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "idx-score/.*",
+      "kernel": "=",
+      "binding": "3|4",
+      "reason": "Scores of the key buffers and of the pending slots: positions of their own, and counters that are only added to with atomics (`score_parts` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "mtp-vec/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Two modes of one kernel, the activation of the shared expert and the norm of the routed sum, each in regions of its own (`draft_vectors_apart` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-load-(F16|Fp8)/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Rows of several pages, each into its own rows of the mirror. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/attn-pack-run/.*",
+      "kernel": "=",
+      "binding": "4",
+      "reason": "Runs of rows, each packed into records of its own. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "vision/product-.*",
+      "kernel": "=",
+      "binding": "4",
+      "reason": "Queries, keys and values of one layer, or parts of one matrix whose rows lie in several weight buffers, each with output words of its own. hazard.rs compares the ranges while the test records."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-attn-chunk-kloop(-t8)?/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Unit: a query row. It reads its projections (from word p3) and its selection (p10) and writes its partial sums (p11), three regions of the work buffer. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-attn-sum/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Unit: a query row. It reads its partial sums (from word p11) and writes its row of the mixed output (p12). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-attn-post/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Unit: a row of the chunk. It reads its projections (from words p3 and p13) and writes its eight head weights (p7). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-post/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a row of the chunk. It writes its index key and its record in the mirror, both at row p5 + unit. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-prep/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Unit: a row of the chunk. It writes its own D words from p14 on. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-score(-tiled[48])?/.*",
+      "kernel": "=",
+      "binding": "5",
+      "reason": "Unit: a query row, or a tile of four or eight. A row has a stride of the whole context for its scores. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-select-scan/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Unit: a query row. It writes its own TOPK words from p10 on. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-attn-round-(F16|Fp8)/.*",
+      "kernel": "=",
+      "binding": "2|3",
+      "reason": "Unit: a row of the chunk. It rounds in place its index key and its record in the mirror, and its own queries. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-attn-save-(F16|Fp8)/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Unit: a row. It writes its own record of the page, from p1 on. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-prod/[^/]*/c[0-9]+/lpr[0-9]+/t64x(32-4x2|64-4x4)-pf/(strict|fast)/store/dense",
+      "kernel": "=",
+      "binding": "2|3",
+      "reason": "Unit: 64 rows of the matrix. It writes only their columns of the output (from word p6, stride p7). The input (p4) is another region, which ends before the output or begins behind it. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-gdp-prep/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a row of the chunk. It reads its projections (from word p1) and writes its norms (p12). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-gdp-pack/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a row of the chunk. It rearranges its own projections in place (from word p1, stride p2). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-gdp-post/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a row of the chunk. It normalises its own read-out in place (from word p6, stride p7). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-conv-edge/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a block of rows. It copies the three rows in front of the block to its own place in a table (from word p8). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-conv-par/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a block of rows. It filters them in place (from word p1) and takes the rows in front of them from its place in the table (p8), which nobody writes meanwhile. Behind the last row of a chunk it loads that row and does not use it. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf-conv-par/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Unit: a block of rows. The window behind the last row is written by the block that has it, and that of a snapshot by the block with its row, each into a slot of its own. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-mtp-vec/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Unit: a row. It reads its hidden state (from word p3, or p5) and writes its own words from p4, or p6 on, other regions. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-router/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Unit: a row of the chunk. It writes its chosen experts and its line of the mix table, and adds to the counts with atomics only; nobody reads the counts before the next barrier. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf-route-place/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Unit: an expert. It reads the counts, offsets and choices, which nobody writes meanwhile, and writes its own stretch of the pair list, from its offset on and as long as its count, and the places of its pairs in the mix table: a pair belongs to one expert. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pv-f32/(up|down)-.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a tile of the route table. The scan deals out the pairs of an expert to its tiles without overlap; a tile writes the rows of its own pairs. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/small8/(up|down)/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: a tile of the route table. The scan deals out the pairs of an expert to its tiles without overlap; a tile writes the rows of its own pairs. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/expert-active/.*",
+      "kernel": "=",
+      "binding": "4",
+      "reason": "Unit: a tile of the route table. It writes its own list, HID + 1 words from p11 on. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/attn-gather/.*",
+      "kernel": "=",
+      "binding": "4|5",
+      "reason": "Unit: a tile of query rows. It writes its own keys and values (binding 4) and queries (binding 5). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/attn-union/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Unit: a tile of query rows. It writes its own length, list and places. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf16/attn-weights/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Unit: a query row. It reads the lengths and places the step before made and writes the sums of its own heads behind them. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/attn-weights/.*",
+      "kernel": "=",
+      "binding": "5",
+      "reason": "Unit: a query row. It writes the weights of its own heads. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/attn-divide/.*",
+      "kernel": "=",
+      "binding": "2",
+      "reason": "Unit: a query row. It writes its own row of the mixed output, from p12 on. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/attn-(qk|wv)-twin(-gather)?/.*",
+      "kernel": "=",
+      "binding": "3",
+      "reason": "Unit: 64 rows of the matrix of one tile. It writes their columns of the rows of that tile (from word p6, step p13 per tile). The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-WRITE-AFTER-WRITE",
+      "previous": "pf16/index-pack/.*",
+      "kernel": "=",
+      "binding": "1",
+      "reason": "Unit: 16 keys. It writes their halves and their own two norms. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "pf16/index-lower(-again)?/.*",
+      "kernel": "=",
+      "binding": "5",
+      "reason": "Unit: a query row. It lowers its own floor and reads its own mark, 256 words behind it. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "index-exact/(thin|pick)-.*",
+      "kernel": "=",
+      "binding": "1|2|4",
+      "reason": "Unit: a query row. It has scratch (binding 1), a floor and a mark (4) and a list (2) of its own. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-(WRITE-AFTER-WRITE|READ-AFTER-WRITE|WRITE-AFTER-READ)",
+      "previous": "index-exact/floor-.*",
+      "kernel": "=",
+      "binding": "4|5",
+      "reason": "Unit: a query row. It has scratch (binding 4) and a floor (5) of its own. The planner cuts the stage along its units (`pieces` in hazard.rs)."
+    },
+    {
+      "id": "SYNC-HAZARD-.*",
+      "test": "early_experts_(of_short_passes_)?have_the_bits_of_the_usual_order_and_need_their_barriers",
+      "reason": "The test leaves out one barrier after the other and expects other numbers. The layer has to complain there."
+    },
+    {
+      "id": "VUID-vkDestroyDevice-device-05137",
+      "message": "[^\\n]*VkDevice 0x[0-9a-f]+(\\[[^\\]\\n]*\\])? has [0-9]+ leaked objects that have not been destroyed\\.\\nVkFence 0x[0-9a-f]+(, VkFence 0x[0-9a-f]+)*(\\.?\\nThe Vulkan spec states: .*)?",
+      "reason": "Recorded sequences that are dropped with their device do not give back their fences, and only those. The device is idle by then and the process ends or opens another one."
+    },
+    {
+      "id": "WARNING-Setting-Limit-Adjusted",
+      "message": "(?!.*(?i:robustBufferAccess))[^\\n]*Warning that validation is adjusting settings:\\n(\\t(Forcing|Adding) [^\\n]*\\n?)+",
+      "reason": "The layer switches on device features that its own instrumentation needs. Nothing else is accepted: not that it switches a check off, and not robust access, with which it would no longer look at the bounds."
+    },
+    {
+      "id": "GPUAV-Compile-time-general-buffer",
+      "message": "[^\\n]*This shader will be very slow to compile and runtime performance may also be slow\\.[^\\n]*",
+      "reason": "Only about the time the driver needs for an instrumented kernel."
+    },
+    {
+      "id": "VUID-RuntimeSpirv-Workgroup-06530",
+      "message": "[^\\n]* uses (32772|33792|36868|37120|38400) bytes of shared memory, which is more than maxComputeSharedMemorySize \\(32768\\)\\.(\\n.*)?",
+      "reason": "Kernels for the 64 KiB of the Radeon, which three tests make directly on lavapipe: the list of the long attention, wide expert products, the state of a recurrent head. Mesa says 32 KiB and takes them all the same. A program picks them by the limit of its device."
+    }
+  ]
+}

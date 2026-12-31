@@ -5153,6 +5153,8 @@ impl Prefill {
                         pc[1] = rt.mix();
                         pc[2] = 0;
                         pc[3] = r.latent;
+                        // Not read by the kernel: the rows, for the check of the barriers.
+                        pc[7] = o.max_rows;
                         pieces.push(Piece::plain(
                             work(
                                 format!("{label} experts mix"),
