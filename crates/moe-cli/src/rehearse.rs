@@ -97,6 +97,7 @@ const SWITCHES: &[(&str, Place)] = &[
     ("draft_order", Write("draft_order", "chains")),
     ("draft_group=kept", Write("draft_group", "kept")),
     ("draft_group=together", Write("draft_group", "together")),
+    ("draft_filter", Write("draft_filter", "free")),
     ("moe_up", Write("moe_up", "first")),
     ("wave_load", Write("wave_load", "ahead")),
     ("expert_start=early", Write("expert_start", "early")),

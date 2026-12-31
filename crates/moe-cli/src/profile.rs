@@ -85,6 +85,7 @@ pub const WRITE_CHOICES: &[(&str, &[&str])] = &[
     ("mtp_context", &["rows"]),
     ("draft_order", &["chains"]),
     ("draft_group", &["kept", "together"]),
+    ("draft_filter", &["free"]),
     ("moe_up", &["first"]),
     ("wave_load", &["ahead"]),
     ("expert_start", &["early", "all"]),

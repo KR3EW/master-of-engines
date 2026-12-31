@@ -493,6 +493,12 @@ pub const SWITCHES: &[Switch] = &[
         &[Percent(TOP_P, 1.0), Percent(TOP_K, 1.0)],
     ),
     switch(
+        "draft_filter",
+        Sampling,
+        Write("draft_filter", "free"),
+        &[Percent(TOP_P, 1.0)],
+    ),
+    switch(
         "index_sieve",
         Long,
         Write("index_sieve", "coarse"),

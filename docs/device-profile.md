@@ -141,6 +141,11 @@ Three more switches with the same output either way; the preset has the second:
 - `write.fast.head_scan` = `copy` and `write.fast.attn_uniform` = `cast` load what all lanes of a
   wave read once instead of once per lane. The bits are the same.
 - `write.fast.head_rank` = `free` lets the [screened output matrix](#screening-the-output-matrix) serve `top_k` and `top_p`.
+- `write.fast.draft_filter` = `free` draws the drafts of requests with `top_p` below 1 without that filter. They then
+  use the short list on the GPU like all other drafts, instead of the whole draft head and a draw on the CPU. The pass that
+  checks a draft keeps `top_p`, so no token of an answer changes; drafts may be refused a little more often. Requests with
+  `logit_bias` stay as they are. With `join` and with `ahead` = `draft` these drafts run by themselves. No new kernel. Off by
+  default, not measured on a device yet.
 - `write.fast.index_sieve` = `coarse` makes writing in long conversations read less: see
   [the index of long conversations](#the-index-of-long-conversations).
 - `write.fast.host_read` = `lean` in a profile reads the hidden states of a pass from a
@@ -617,7 +622,8 @@ without it. Rows whose list becomes too long use the full matrix.
 - **Device memory.** 0.6 GB, part of the memory plan (`head_screen`).
 - **Not used** when a row needs every logit, for example for `logprobs` or `logit_bias`.
   In the usual mode, sampling with an effective `top_k` or with `top_p` below 1 bypasses the
-  screen. At temperature zero neither filter applies. The draft path keeps its previous restrictions.
+  screen. At temperature zero neither filter applies. The draft path keeps its previous restrictions,
+  unless `write.fast.draft_filter` = `free`.
 
 With `write.fast.head_rank` = `free` (off by default, never run on a device), passes in which at most three rows have a
 `top_k` or a `top_p` use it too. The token is drawn without them first. Then every token whose bound reaches the logit of

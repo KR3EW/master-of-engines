@@ -504,6 +504,167 @@ fn coupled_mtp_drafts_give_the_same_tokens_and_report_their_acceptance() {
     }
 }
 
+/// The reference backend with a simpler proposal: drafts are drawn without the nucleus filter of
+/// the request and from the first `listed` tokens only, as a head with a short list draws them.
+/// Everything the engine checks them with is the reference as it is.
+struct FreeDrafts {
+    inner: RefBackend,
+    listed: usize,
+}
+
+struct FreePicker {
+    params: SamplerParams,
+    seed: u64,
+    listed: usize,
+}
+
+impl moe_core::DraftPicker for FreePicker {
+    fn pick(&mut self, _: u64, position: u64, logits: &[f32]) -> Option<moe_core::DraftPick> {
+        let logits = &logits[..self.listed.min(logits.len())];
+        let choice = moe_sample::sample(logits, &self.params, self.seed, position).ok()?;
+        Some(moe_core::DraftPick {
+            token: choice.token,
+            probability: 0.5,
+        })
+    }
+}
+
+impl Backend for FreeDrafts {
+    type Error = <RefBackend as Backend>::Error;
+    type Checkpoint = <RefBackend as Backend>::Checkpoint;
+
+    fn desc(&self) -> &moe_core::ModelDesc {
+        self.inner.desc()
+    }
+    fn open(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.inner.open(c)
+    }
+    fn close(&mut self, c: u64) -> Result<(), Self::Error> {
+        self.inner.close(c)
+    }
+    fn committed_len(&self, c: u64) -> Option<u64> {
+        self.inner.committed_len(c)
+    }
+    fn forward(
+        &mut self,
+        rows: &[RowRequest],
+        options: &PassOptions,
+    ) -> Result<moe_core::PassOutput, Self::Error> {
+        self.inner.forward(rows, options)
+    }
+    fn commit(&mut self, rows: &[u32]) -> Result<(), Self::Error> {
+        self.inner.commit(rows)
+    }
+    fn checkpoint(&mut self, c: u64) -> Result<Self::Checkpoint, Self::Error> {
+        self.inner.checkpoint(c)
+    }
+    fn rollback(&mut self, c: u64, point: &Self::Checkpoint) -> Result<(), Self::Error> {
+        self.inner.rollback(c, point)
+    }
+    fn export_state(&self, c: u64) -> Result<ConversationState, Self::Error> {
+        self.inner.export_state(c)
+    }
+    fn import_state(&mut self, c: u64, state: ConversationState) -> Result<(), Self::Error> {
+        self.inner.import_state(c, state)
+    }
+    fn mtp_draft(
+        &mut self,
+        c: u64,
+        first: u32,
+        steps: usize,
+    ) -> Result<moe_core::MtpDraft, Self::Error> {
+        self.inner.mtp_draft(c, first, steps)
+    }
+    fn mtp_draft_with(
+        &mut self,
+        c: u64,
+        first: u32,
+        steps: usize,
+        picker: &mut dyn moe_core::DraftPicker,
+    ) -> Result<moe_core::PickedDraft, Self::Error> {
+        let (params, seed) = picker.sampling(c).expect("the engine names its sampler");
+        let mut free = FreePicker {
+            params: SamplerParams {
+                top_p: 1.0,
+                ..params
+            },
+            seed,
+            listed: self.listed,
+        };
+        self.inner.mtp_draft_with(c, first, steps, &mut free)
+    }
+}
+
+/// A proposal without the nucleus filter changes no token, whether its drafts are taken, refused
+/// at the first or at a later row, and whatever the seed; the next request goes on from the same
+/// state.
+#[test]
+fn drafts_without_the_nucleus_filter_change_no_token() {
+    let Some(tiny) = Tiny::open() else { return };
+    let Some(x32) = refcommon::Checkpoint::TinyX32.dir() else {
+        return;
+    };
+    let prompt = tiny.user("Hello, who are you?");
+    let (mut taken, mut rows) = (0, 0);
+    for (dir, temperature, top_p, top_k) in [
+        (&tiny.dir, 1.0, 0.95, 0),
+        (&x32, 1.0, 0.95, 0),
+        (&x32, 1.0, 0.8, 0),
+        (&x32, 0.7, 0.9, 40),
+    ] {
+        let sampler = SamplerParams {
+            temperature,
+            top_p,
+            top_k,
+            ..SamplerParams::default()
+        };
+        for seed in [3, 4] {
+            // The answer, and one that goes on behind it.
+            let both = |engine: &Engine| {
+                let first = run(engine, request(&prompt, 40, sampler.clone(), seed)).0;
+                let mut more = prompt.clone();
+                more.extend(&first);
+                more.extend(tiny.tokenizer.encode(" And more, please.").unwrap());
+                let second = run(engine, request(&more, 16, sampler.clone(), seed + 9)).0;
+                (first, second)
+            };
+            let plain = both(&tiny.engine_from(
+                dir,
+                EngineConfig {
+                    draft: Policy::Off,
+                    ..EngineConfig::default()
+                },
+            ));
+            for (depth, listed) in [(1, usize::MAX), (3, usize::MAX), (2, 131_072)] {
+                let engine = Engine::start(
+                    FreeDrafts {
+                        inner: RefBackend::new(RefModel::load(dir, WeightMode::Fp8).unwrap()),
+                        listed,
+                    },
+                    EngineConfig {
+                        eos: tiny.tokenizer.eos_id().into_iter().collect(),
+                        draft: Policy::FixedDepth(depth),
+                        lookup: false,
+                        ..EngineConfig::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    both(&engine),
+                    plain,
+                    "top_p {top_p}, depth {depth}, seed {seed}"
+                );
+                let stats = engine.stats();
+                assert_eq!(stats.mtp_errors, 0);
+                taken += stats.sources[0].accepted;
+                rows += stats.sources[0].rows;
+            }
+        }
+    }
+    println!("{taken} of {rows} drafted rows taken");
+    assert!(taken > 50 && rows - taken > 50, "{taken} of {rows}");
+}
+
 /// Two chats that share a long system text, alternating over three turns each, on the real
 /// forward pass: each keeps its own state (every later turn reuses everything but the last
 /// generated token), and the second chat starts from a copy of the shared prefix.

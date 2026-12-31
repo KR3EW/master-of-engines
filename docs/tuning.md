@@ -25,7 +25,7 @@ everything else that runs makes the measurement less certain.
 |---|---|
 | `--quick` | the three most promising switches for prompts and the three for writing, up to 15 minutes; with `--users` those that matter most there |
 | `--users 2`, `4`, `8` | what matters with several users at the same time; run it without the option first |
-| `--sampling` | only what helps requests with `top_p` or `top_k` at a temperature above 0 (`head_rank`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
+| `--sampling` | only what helps requests with `top_p` or `top_k` at a temperature above 0 (`head_rank`, `draft_filter`), measured by writing with `top_p` 0.95 and with `top_k` 20; for one user, after a run without it |
 | `--long` | only what helps very long conversations (`index_sieve`), at 250,000 and 500,000 tokens; [see below](#very-long-conversations) |
 | `--long-text FILE` | a text of yours for `--long` instead of those of this program |
 | `--minutes N` | another time limit |
