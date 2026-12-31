@@ -1023,6 +1023,7 @@ mod tests {
         let plan = Order::Plan {
             conv: 1,
             tokens: vec![1, 2, 3],
+            owner: None,
             alive: vec![1],
         };
         orders.send(vec![plan]).unwrap();
@@ -1035,6 +1036,7 @@ mod tests {
         }
         let find = Order::Find {
             prompt: vec![1, 2, 4, 5],
+            owner: None,
             limit: 3,
             above: 0,
         };
