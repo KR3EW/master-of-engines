@@ -83,6 +83,12 @@ impl Error {
     pub fn is_device_lost(&self) -> bool {
         matches!(self, Error::Vk { code, .. } if code.contains("DEVICE_LOST") || code == "TIMEOUT" || code.contains("was lost"))
     }
+
+    /// Whether the driver refused memory: an answer, after which the device goes on. Not if it
+    /// was lost over it.
+    pub fn is_memory_refused(&self) -> bool {
+        matches!(self, Error::Vk { code, .. } if code.contains("OUT_OF")) && !self.is_device_lost()
+    }
 }
 
 impl From<moe_twin::Error> for Error {

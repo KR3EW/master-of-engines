@@ -310,7 +310,7 @@ impl VkBackend {
             let job = self.gpu.start_segment(&parts)?;
             let id = match self.gpu.finish_segment(job) {
                 Ok((id, _)) => id,
-                Err(Error::Vk { code, .. }) if code.contains("OUT_OF") => return Ok(false),
+                Err(e) if e.is_memory_refused() => return Ok(false),
                 Err(e) => return Err(e),
             };
             if let Some(m) = &mut self.memory {
@@ -468,7 +468,7 @@ impl VkBackend {
         let id = match self.gpu.finish_segment(job) {
             Ok((id, _)) => id,
             // The driver refuses more memory: an answer, not a fault.
-            Err(Error::Vk { code, .. }) if code.contains("OUT_OF") => return Ok(false),
+            Err(e) if e.is_memory_refused() => return Ok(false),
             Err(e) => return Err(e),
         };
         let us = started.elapsed().as_micros() as u64;
@@ -586,7 +586,7 @@ impl VkBackend {
             let job = self.gpu.start_segment(&[part])?;
             let id = match self.gpu.finish_segment(job) {
                 Ok((id, _)) => id,
-                Err(Error::Vk { code, .. }) if code.contains("OUT_OF") => return Ok(false),
+                Err(e) if e.is_memory_refused() => return Ok(false),
                 Err(e) => return Err(e),
             };
             if let Some(m) = &mut self.memory {

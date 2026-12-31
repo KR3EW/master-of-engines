@@ -15,9 +15,11 @@
 use crate::device::WalkIdentity;
 use ash::vk::{self, Handle};
 use std::alloc::Layout;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 static IDENTITY: OnceLock<WalkIdentity> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -38,6 +40,42 @@ pub enum Answer {
     Refused = 3,
     /// The wait itself fails for lack of memory; the work goes on.
     WaitFails = 4,
+    /// Every submission takes its time, one after the other ([`take_times`]).
+    Timed = 5,
+}
+
+/// The queue of [`Answer::Timed`].
+#[derive(Default)]
+struct Queue {
+    /// How long the next submissions take; those behind them end at once.
+    times: VecDeque<Duration>,
+    /// When the last submission ends.
+    free_at: Option<Instant>,
+    /// When the submission of a fence ends.
+    ends: HashMap<u64, Instant>,
+}
+
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+fn queue<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    f(queue.get_or_insert_default())
+}
+
+fn timed() -> bool {
+    ANSWER.load(Ordering::SeqCst) == Answer::Timed as u64
+}
+
+/// Submissions go to this driver from now on, and the next ones take these times, one after the
+/// other as on a queue. For tests of the limits.
+pub fn take_times(times: &[Duration]) {
+    queue(|q| {
+        *q = Queue {
+            times: times.iter().copied().collect(),
+            ..Queue::default()
+        }
+    });
+    take_submissions(Answer::Timed);
 }
 
 /// From now on [`Gpu::run`](crate::Gpu::run) hands its work to this driver, which computes
@@ -350,15 +388,38 @@ functions! {
         UNDER_WAY.fetch_add(1, Ordering::SeqCst);
         vk::Result::SUCCESS
     }
-    submit(_q: vk::Queue, n: u32, _s: *const c_void, _f: vk::Fence) -> vk::Result {
+    submit(_q: vk::Queue, n: u32, _s: *const c_void, f: vk::Fence) -> vk::Result {
         let refused = ANSWER.load(Ordering::SeqCst) == Answer::Refused as u64;
         if refused && UNDER_WAY.load(Ordering::SeqCst) > 0 {
             return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
         }
         UNDER_WAY.fetch_add(u64::from(n), Ordering::SeqCst);
+        if timed() {
+            queue(|q| {
+                let now = Instant::now();
+                let begin = q.free_at.map_or(now, |t| t.max(now));
+                let end = begin + q.times.pop_front().unwrap_or_default();
+                q.free_at = Some(end);
+                q.ends.insert(f.as_raw(), end);
+            });
+        }
         vk::Result::SUCCESS
     }
-    wait_fences(_d: vk::Device, _n: u32, _f: *const vk::Fence, _all: vk::Bool32, _ns: u64) -> vk::Result {
+    wait_fences(_d: vk::Device, n: u32, f: *const vk::Fence, _all: vk::Bool32, ns: u64) -> vk::Result {
+        if timed() {
+            let fences = std::slice::from_raw_parts(f, n as usize);
+            let end = queue(|q| fences.iter().filter_map(|f| q.ends.get(&f.as_raw()).copied()).max());
+            let left = end.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+            let most = Duration::from_nanos(ns);
+            std::thread::sleep(left.min(most));
+            if left > most {
+                return vk::Result::TIMEOUT;
+            }
+            if queue(|q| q.free_at.is_none_or(|t| t <= Instant::now())) {
+                UNDER_WAY.store(0, Ordering::SeqCst);
+            }
+            return vk::Result::SUCCESS;
+        }
         match ANSWER.load(Ordering::SeqCst) {
             a if a == Answer::RunsOut as u64 => vk::Result::TIMEOUT,
             a if a == Answer::WaitFails as u64 => vk::Result::ERROR_OUT_OF_HOST_MEMORY,
