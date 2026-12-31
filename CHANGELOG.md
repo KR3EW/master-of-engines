@@ -31,6 +31,11 @@ Fixed, all of it also in 0.3.1:
 
 - With `--disk-keep restarts`, conversations saved with other weights went on with the new ones if the files had the same names
   and sizes, and so did those saved with a recipe file that was edited since. The answers could be wrong.
+- `moe tune` measured with the unpacked weights if packing failed, and `moe logits` went on with another model of the same size
+  after an interruption. Both now notice.
+- The cache for packed weights was too small for all three accuracies: the third one silently removed the first. It now holds
+  11 GB, 12.5 GB with the file for `--head-screen`, and names what it removes.
+- `--plan-only` said that `near` and `close` do not fit where the server starts with `fast`. The plan now names the weights.
 - With `--grow-context` and little memory, long prompts were let in without room for their buffers. Their answers ended with an
   error. Now they wait, or are refused at once.
 - One request with very many small values, tool calls or keys could take gigabytes of memory or hold up all others.
