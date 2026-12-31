@@ -3288,10 +3288,14 @@ impl<B: Backend> Worker<B> {
             *next_conv += 1;
             match core.backend.fill_begin(conv, &f.request.0.prompt[..f.len]) {
                 Ok(true) => {
-                    f.conv = Some(conv);
-                    f.begun = true;
-                    f.asked = Some(Instant::now());
+                    // Before it is marked as begun: the disk owed nothing while this waited for
+                    // memory, so its silence counts from here.
                     disk.fetch(conv);
+                    if let Some(f) = &mut disk.fetching {
+                        f.conv = Some(conv);
+                        f.begun = true;
+                        f.asked = Some(Instant::now());
+                    }
                     return;
                 }
                 Ok(false) => {}

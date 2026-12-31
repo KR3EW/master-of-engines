@@ -5,6 +5,8 @@
 - `moe serve --fetch-ahead on` brings the conversation of the next request back from disk while the answers before it
   are still written, if there is memory for it. Off by default; needs `--disk-dir`. The order of the requests and the
   tokens stay the same. It has only been replayed with a cost model and tested without a device.
+- With `--disk-dir`, a conversation that waited more than 30 seconds for memory is now fetched from disk. Before, the
+  server took that wait for a disk that hangs and read the whole conversation again. The answers were right either way.
 
 ## 0.3.1
 

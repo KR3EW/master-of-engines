@@ -3608,3 +3608,41 @@ fn nothing_is_fetched_ahead_without_room_for_it() {
         (1, 0)
     );
 }
+
+/// A conversation was found on disk and waits for memory longer than a disk may be silent. That is
+/// not the fault of the disk: it is asked then and waited for. The answer before is too short to be
+/// written, so the disk has nothing to say meanwhile.
+#[test]
+fn waiting_for_memory_is_not_the_silence_of_the_disk() {
+    let dir = Shelved::new("silence");
+    let limits = Limits {
+        users: 2,
+        ..Limits::default()
+    };
+    let mut p = play_disk(8300, &dir, &limits);
+    let first = text(1500, 8000);
+    let answer = p.answer(&first, 24);
+    p.until("it is written", |p| p.stats().disk_saved == 1);
+    let short = text(1501, 100);
+    let runs = begin(&p.s, &short, |r| r.max_tokens = 380);
+    p.until("the short one begins", |p| p.stats().active == 1);
+    assert_eq!(p.stats().held, 0, "the first one had to go");
+    let turn = turn(&first, &answer, 1502, 20);
+    let next = begin(&p.s, &turn, |_| {});
+    for _ in 0..300 {
+        p.rounds.go(std::time::Duration::from_millis(150));
+    }
+    assert_eq!((p.stats().active, p.stats().disk_fetched), (1, 0));
+    // From now on the disk takes a moment for its first page.
+    p.stage.let_disk(0);
+    assert_eq!(p.rest_of(&runs, "the short one"), cold_long(&short, 380));
+    p.until("it is asked", |p| p.stage.fetches_asked() == 1);
+    for _ in 0..5 {
+        p.round();
+    }
+    p.stage.let_disk(u64::MAX);
+    assert_eq!(p.rest_of(&next, "the next one"), cold(&turn));
+    let stats = p.stats();
+    assert_eq!((stats.disk_fetched, stats.disk_fetch_slow), (1, 0));
+    assert_eq!(stats.read_again_tokens, 0);
+}
