@@ -21,6 +21,9 @@
 - `moe serve --fetch-ahead on` brings the conversation of the next request back from disk while the answers before it
   are still written, if there is memory for it. Off by default; needs `--disk-dir`. The order of the requests and the
   tokens stay the same. It has only been replayed with a cost model and tested without a device.
+- `moe tune --repeat` measures every winner a second time before it counts. In simulations at most 12 % of whole runs
+  then had a wrong winner; without it at most 41 %, and 50 % in 0.3.1. One user's writing is now compared at equal rows, so that gains
+  are found that were called unclear, and short prompts can make a switch win.
 - `prefill.small_experts_rows` (768 or 3072) reads short chunks with small expert tiles, while longer ones keep `expert_space`.
   Calculated 0.1 s less for a prompt of 540 tokens; not measured. It rounds differently up to the limit. Off by default;
   `moe tune --allow-rounding` tries it.
@@ -34,6 +37,9 @@ Fixed, all of it also in 0.3.1:
 
 - With `--disk-keep restarts`, conversations saved with other weights went on with the new ones if the files had the same names
   and sizes, and so did those saved with a recipe file that was edited since. The answers could be wrong.
+- `moe tune` took a damaged file of results for an empty one and lost all measurements, among them which switch had ended the
+  program. The file is kept now. A second Ctrl-C, a short call after a long one, and a change of the power settings no longer
+  spoil the result either.
 - `moe tune` measured with the unpacked weights if packing failed, and `moe logits` went on with another model of the same size
   after an interruption. Both now notice.
 - The cache for packed weights was too small for all three accuracies: the third one silently removed the first. It now holds
