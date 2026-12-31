@@ -24,6 +24,9 @@
 - `moe tune --repeat` measures every winner a second time before it counts. In simulations at most 12 % of whole runs
   then had a wrong winner; without it at most 41 %, and 50 % in 0.3.1. One user's writing is now compared at equal rows, so that gains
   are found that were called unclear, and short prompts can make a switch win.
+- `moe tune --mixed --users 8` measures eight switches in 24 fixed rows of several at once instead of one after the other, and
+  then the winners as one set. In simulations it found about 65 % of what there was to gain, and one switch after the other 36 to 46 %
+  in the same time. No device has run it. Off by default.
 - `prefill.small_experts_rows` (768 or 3072) reads short chunks with small expert tiles, while longer ones keep `expert_space`.
   Calculated 0.1 s less for a prompt of 540 tokens; not measured. It rounds differently up to the limit. Off by default;
   `moe tune --allow-rounding` tries it.

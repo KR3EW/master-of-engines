@@ -32,6 +32,7 @@ everything else that runs makes the measurement less certain.
 | `--allow-rounding` | also measure and switch on what [rounds differently](#switches-that-round-differently): answers may have other words |
 | `--prompt-weights original` | measure with the published weights for prompts, as `moe serve` with this option. All switches can be measured; for `dense_blocks` some copies are written again from the model files, a few seconds each time |
 | `--repeat` | measure every winner a second time before it counts; [see below](#one-of-twenty) |
+| `--mixed` | with `--users 8`: several switches at once in fixed rows, which finds smaller gains; [see below](#several-switches-at-once) |
 | `--fresh` | forget what earlier calls measured for this number of users |
 
 The times are computed from the speed of 0.2.0, not measured. Near the limit nothing new begins, and the next call goes on
@@ -156,6 +157,37 @@ One of twenty for each switch means that about every second call over all of the
 no speed, but it is no finding either. **With `--repeat` every winner is measured a second time.** It stays one only if the
 second gain alone reaches half of what chance explains and both on average reach the threshold. Each takes about two minutes; what there is no time for follows in the next call with `--repeat`, and until
 then a winner that was measured once is on. Use it before you tell others that a switch helps.
+
+## Several switches at once
+
+With eight users the gains of single switches are small and one measurement takes more than a minute. `moe tune --mixed` goes
+through 24 fixed rows with two to six of eight switches on in each. Every switch is on in twelve rows and off in twelve, and
+every two of them are on together in six, so each measurement counts for every switch.
+
+```sh
+moe tune --mixed --users 8 --model "$MODEL" --kernel-cache "$CACHE"      # 40 to 55 minutes, computed
+```
+
+- **It finds more in the same time, so far only in simulations:** about 65 % of what there was to gain. One switch after the
+  other with `--repeat` found 36 to 46 %, depending on how long new kernels take. The gains were made up. No device has run it.
+- **What counts as a gain.** The tokens per second of both languages, on average. A slow drift of the machine and passes with
+  other rows are estimated from the 24 rows and taken out. A gain has to be 2.8 times as large as its error, more with few
+  rows. In simulations at most one of 200 switches without effect got there. There is no least gain.
+- **Then all winners as one set against nothing:** without, with, with, without. They are on only if that is faster, with the
+  same tokens and nothing clearly slower. That is why there is no `--repeat` here. The set does not find out a switch
+  without effect among real winners: it costs nothing and brings nothing.
+- **Every row has to give the tokens of a measurement without any switch.** One that does not is named and does not count. If
+  one switch explains three such rows, it is locked, and the other rows go on without it.
+- **If the program ends in a row,** the next call leaves out that row and every switch of it that was in no good row before.
+  Nobody knows which of them it was; a call without `--mixed` measures each by itself. What such a call has locked is in no
+  row.
+- **Every row is written down.** A stop costs one row at most, and the same command goes on.
+- **Not in the rows:** `join_prompts` and `pass_rule`, which have measures of their own, `eight_rows_quad4`, the second value of
+  `eight_rows`, and all that rounds differently. `moe tune --quick --users 8` measures `join_prompts`, which promises most; run
+  that first. Winners that no row has stay on, and the set is measured on top of them. The last call decides what is in the file.
+
+One user has no such rows. In simulations they found hardly more there than one switch after the other, and less where the
+machine drifts.
 
 ## Switches that round differently
 
