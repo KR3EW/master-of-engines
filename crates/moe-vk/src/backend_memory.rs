@@ -746,12 +746,14 @@ impl VkBackend {
 
     /// Bytes the next prompt takes to build its buffers again.
     fn released_bytes(&self) -> u64 {
-        match &self.memory {
-            Some(m) if self.opts.prefill.pdense_resident && self.resident.is_none() => {
-                super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts, m.opts.classes[0])
-            }
-            _ => 0,
+        if !self.opts.prefill.pdense_resident || self.resident.is_some() {
+            return 0;
         }
+        // Without growing memory too: other switches drop the copies ([`VkBackend::drop_prompt_path`]),
+        // and [`VkBackend::restore_prefill`] makes them again only if this says so.
+        let first = |m: &Memory| m.opts.classes[0];
+        let context = self.memory.as_ref().map_or(self.opts.max_context, first);
+        super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts, context)
     }
 
     /// Whether idle time gives the buffers for reading prompts back
