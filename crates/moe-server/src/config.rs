@@ -61,6 +61,8 @@ pub struct Config {
     /// Give the engine the numbered files of a request without their line numbers to copy from
     /// ([`crate::GenerateRequest::copy_texts`]). It changes neither the prompt nor the answer.
     pub copy_numbered: bool,
+    /// Serve the Messages API too (`/v1/messages`). Off: the route does not exist.
+    pub messages_api: bool,
     /// Requests that may wait for a free slot.
     pub max_queue: usize,
     /// Longest wait for a free slot.
@@ -102,6 +104,7 @@ impl Default for Config {
             background: false,
             priority: false,
             copy_numbered: false,
+            messages_api: false,
             max_queue: 16,
             queue_timeout: Duration::from_secs(60),
             idle_timeout: None,
@@ -151,6 +154,12 @@ pub const VARIABLES: &[(&str, &str, bool, &str)] = &[
         "0",
         false,
         "1 = allow a bind outside loopback without MOE_API_KEY",
+    ),
+    (
+        "MOE_MESSAGES_API",
+        "0",
+        false,
+        "1 = serve the Messages API too (/v1/messages)",
     ),
     (
         "MOE_MAX_BODY_BYTES",
@@ -322,6 +331,13 @@ impl Config {
                 }
                 "MOE_ALLOW_UNAUTHENTICATED" => {
                     config.allow_unauthenticated = match value.trim() {
+                        "1" | "true" | "on" => true,
+                        "0" | "false" | "off" => false,
+                        _ => return Err(ConfigError(format!("{n}: expected 1 or 0"))),
+                    }
+                }
+                "MOE_MESSAGES_API" => {
+                    config.messages_api = match value.trim() {
                         "1" | "true" | "on" => true,
                         "0" | "false" | "off" => false,
                         _ => return Err(ConfigError(format!("{n}: expected 1 or 0"))),

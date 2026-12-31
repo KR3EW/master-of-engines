@@ -102,7 +102,7 @@ pub(crate) fn from_part(
 }
 
 /// Decodes standard base64, with or without padding. `None` for anything else.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_end_matches('=').as_bytes();
     if text.len() % 4 == 1 {
         return None;

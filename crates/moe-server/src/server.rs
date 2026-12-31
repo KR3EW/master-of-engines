@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
-use moe_tokenizer::{OutputEvent, is_function_name};
+use moe_tokenizer::{EncodedPrompt, OutputEvent, is_function_name};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -27,8 +27,9 @@ use crate::config::Config;
 use crate::config::Defaults;
 use crate::engine::{
     Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest, ModelInfo,
-    SamplingParams,
+    Picture, SamplingParams,
 };
+use crate::messages::{self, Stop, Usage, Writer};
 use crate::paced::{self, Paced};
 
 /// Receives finished log lines (JSON objects without a newline).
@@ -36,6 +37,12 @@ pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// How long a client has for the end of its answer if the server is to end at once.
 const LAST_WORDS: Duration = Duration::from_millis(500);
+
+/// Longest silence in a stream of the Messages API; clients take a longer one for a dead line.
+const PING_AFTER: Duration = Duration::from_secs(5);
+
+/// Where the Messages API lives.
+const MESSAGES: &str = "/v1/messages";
 
 /// Header a client may set to name its request; echoed as `X-Request-Id`.
 const CLIENT_REQUEST_ID: &str = "x-client-request-id";
@@ -170,7 +177,15 @@ impl Server {
 
     /// The routes, for embedding into another axum application.
     pub fn router(&self) -> Router {
+        let messages_api = if self.inner.config.messages_api {
+            Router::new()
+                .route(MESSAGES, post(messages_route))
+                .route("/v1/messages/count_tokens", post(count_tokens))
+        } else {
+            Router::new()
+        };
         Router::new()
+            .merge(messages_api)
             .route("/v1/chat/completions", post(chat))
             .route("/v1/models", get(models))
             .route("/v1/models/{*id}", get(model))
@@ -268,6 +283,7 @@ impl Server {
             "background": config.background,
             "priority": config.priority,
             "copy_numbered": config.copy_numbered,
+            "messages_api": config.messages_api,
             "max_queue": config.max_queue,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
@@ -590,12 +606,21 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
     let asks = origin.is_some()
         && request.method() == Method::OPTIONS
         && (request.headers()).contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let messages_api = inner.config.messages_api;
+    let for_messages = messages_api && path.starts_with(MESSAGES);
     let authorized = match &inner.config.api_key {
-        Some(key) if path != "/health" => request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-            .is_some_and(|given| constant_time_eq(given, key.0.as_bytes())),
+        Some(key) if path != "/health" => {
+            let headers = request.headers();
+            let bearer = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+            // Clients of the Messages API send the key in a header of its own.
+            let named = headers.get("x-api-key").filter(|_| messages_api);
+            [bearer, named.map(HeaderValue::as_bytes)]
+                .into_iter()
+                .flatten()
+                .any(|given| constant_time_eq(given, key.0.as_bytes()))
+        }
         _ => true,
     };
     let mut response = if asks {
@@ -603,18 +628,28 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
     } else if authorized {
         next.run(request).await
     } else {
-        let mut response = error_response(&ApiError::new(
+        let error = ApiError::new(
             401,
             "authentication_error",
             "invalid_api_key",
             "Missing or wrong API key. Send it as 'Authorization: Bearer <key>'.",
-        ));
+        );
+        let mut response = if for_messages {
+            messages_error(&error, &id)
+        } else {
+            error_response(&error)
+        };
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         response
     };
     if let Ok(value) = HeaderValue::from_str(&id) {
+        if for_messages {
+            // Under this name its clients look for it.
+            let name = HeaderName::from_static("request-id");
+            response.headers_mut().insert(name, value.clone());
+        }
         response
             .headers_mut()
             .insert(HeaderName::from_static("x-request-id"), value);
@@ -651,12 +686,21 @@ async fn front_door(State(inner): State<Arc<Inner>>, mut request: Request, next:
     response
 }
 
-async fn not_found() -> Response {
+async fn not_found(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let off = !inner.config.messages_api && request.uri().path().starts_with(MESSAGES);
+    let hint = if off {
+        " The Messages API is switched off; start the server with MOE_MESSAGES_API=1."
+    } else if inner.config.messages_api {
+        " And POST /v1/messages, POST /v1/messages/count_tokens."
+    } else {
+        ""
+    };
+    let known = "Unknown route. Available: POST /v1/chat/completions, GET /v1/models, GET /v1/models/{id}, GET /health, GET /v1/moe/stats.";
     error_response(&ApiError::new(
         404,
         "invalid_request_error",
         "unknown_route",
-        "Unknown route. Available: POST /v1/chat/completions, GET /v1/models, GET /v1/models/{id}, GET /health, GET /v1/moe/stats.",
+        format!("{known}{hint}"),
     ))
 }
 
@@ -800,6 +844,7 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Response {
 struct RequestLog {
     inner: Arc<Inner>,
     id: String,
+    api: Api,
     started: Instant,
     status: u16,
     stream: bool,
@@ -834,6 +879,7 @@ impl RequestLog {
         RequestLog {
             inner,
             id,
+            api: Api::Chat,
             started: Instant::now(),
             status: 0,
             stream: false,
@@ -915,7 +961,7 @@ impl Drop for RequestLog {
             .map(|time| {
                 (f64::from(self.completion_tokens) / time.as_secs_f64() * 100.0).round() / 100.0
             });
-        self.inner.log(json!({
+        let mut line = json!({
             "event": "chat",
             "id": self.id,
             "status": self.status,
@@ -940,7 +986,11 @@ impl Drop for RequestLog {
             "error": self.engine_error,
             "alone": alone,
             "engine_delta": engine_delta,
-        }));
+        });
+        if self.api == Api::Messages {
+            line["api"] = json!("messages");
+        }
+        self.inner.log(line);
     }
 }
 
@@ -1193,6 +1243,10 @@ struct Job {
     ends_in_thinking: bool,
     /// The prompt offered tools. Without them a call the model writes anyway is text.
     offers_tools: bool,
+    /// The answer ends after its first tool call.
+    single_call: bool,
+    /// The end of the context comes before the limit of the request.
+    context_full: bool,
     _held: Held,
 }
 
@@ -1251,6 +1305,14 @@ enum Sink {
         /// asked for them.
         token_ids: Option<Vec<u32>>,
     },
+    /// The Messages API.
+    Messages {
+        /// Where the events go; `None`: the answer is sent in one piece.
+        tx: Option<mpsc::Sender<Bytes>>,
+        writer: Writer,
+        /// When something was sent last.
+        last: Instant,
+    },
 }
 
 impl Sink {
@@ -1258,22 +1320,53 @@ impl Sink {
     /// whose future is dropped instead).
     async fn closed(&self) {
         match self {
-            Sink::Collect { .. } => std::future::pending().await,
-            Sink::Stream { tx, .. } => tx.closed().await,
+            Sink::Collect { .. } | Sink::Messages { tx: None, .. } => std::future::pending().await,
+            Sink::Stream { tx, .. } | Sink::Messages { tx: Some(tx), .. } => tx.closed().await,
         }
     }
 
-    async fn send_raw(&self, text: String) -> Result<(), Gone> {
+    async fn send_raw(&mut self, text: String) -> Result<(), Gone> {
+        let tx = match self {
+            Sink::Collect { .. } | Sink::Messages { tx: None, .. } => return Ok(()),
+            Sink::Stream { tx, .. } => tx,
+            Sink::Messages {
+                tx: Some(tx), last, ..
+            } => {
+                // While a block is held back there is nothing to send, and that is silence.
+                if text.is_empty() {
+                    return Ok(());
+                }
+                *last = Instant::now();
+                tx
+            }
+        };
+        tx.send(Bytes::from(text)).await.map_err(|_| Gone)
+    }
+
+    /// Completes when a stream of the Messages API was silent for too long; for the others never.
+    async fn quiet(&self) {
         match self {
-            Sink::Collect { .. } => Ok(()),
-            Sink::Stream { tx, .. } => tx.send(Bytes::from(text)).await.map_err(|_| Gone),
+            Sink::Messages {
+                tx: Some(_), last, ..
+            } => tokio::time::sleep(PING_AFTER.saturating_sub(last.elapsed())).await,
+            _ => std::future::pending().await,
         }
+    }
+
+    /// Shows a waiting client that the answer is still coming.
+    async fn sign_of_life(&mut self) -> Result<(), Gone> {
+        let text = match self {
+            Sink::Messages { .. } => messages::ping(),
+            _ => ": waiting\n\n".to_owned(),
+        };
+        self.send_raw(text).await
     }
 
     /// Remembers a generated token for the next chunk (or the answer).
     fn note_token(&mut self, id: u32) {
-        let (Sink::Collect { token_ids, .. } | Sink::Stream { token_ids, .. }) = self;
-        if let Some(ids) = token_ids {
+        if let Sink::Collect { token_ids, .. } | Sink::Stream { token_ids, .. } = self
+            && let Some(ids) = token_ids
+        {
             ids.push(id);
         }
     }
@@ -1341,6 +1434,18 @@ impl Sink {
                 }
                 Ok(())
             }
+            Sink::Messages { writer, .. } => {
+                let events = match delta {
+                    Delta::Reasoning(text) => writer.thinking(&text),
+                    Delta::Content(text) => writer.text(&text),
+                    Delta::ToolStart { id, name, .. } => writer.call(&id, name),
+                    Delta::ToolArguments { text, .. } => {
+                        writer.arguments(&text);
+                        return Ok(());
+                    }
+                };
+                self.send_raw(events).await
+            }
             Sink::Stream { .. } => {
                 let delta = match delta {
                     Delta::Reasoning(text) => json!({"reasoning_content": text}),
@@ -1364,6 +1469,8 @@ enum Outcome {
     Finished {
         reason: &'static str,
         finish: Option<Finish>,
+        /// The stop string that was found.
+        sequence: Option<String>,
     },
     Failed(ApiError),
     Gone,
@@ -1374,6 +1481,8 @@ enum Outcome {
 struct StopFilter {
     stops: Vec<String>,
     held: String,
+    /// The one that was found.
+    found: Option<String>,
 }
 
 impl StopFilter {
@@ -1387,9 +1496,10 @@ impl StopFilter {
         let found = self
             .stops
             .iter()
-            .filter_map(|stop| self.held.find(stop.as_str()))
-            .min();
-        if let Some(position) = found {
+            .filter_map(|stop| Some((self.held.find(stop.as_str())?, stop)))
+            .min_by_key(|(position, _)| *position);
+        if let Some((position, stop)) = found {
+            self.found = Some(stop.clone());
             self.held.truncate(position);
             return (std::mem::take(&mut self.held), true);
         }
@@ -1451,24 +1561,35 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
     let mut stop = StopFilter {
         stops: std::mem::take(&mut job.params.stop),
         held: String::new(),
+        found: None,
     };
     let mut calls = Calls {
         offered: job.offers_tools,
+        single: job.single_call,
         ..Calls::default()
     };
     let request_started = log.started;
 
     let (reason, finish) = loop {
-        let wait = async {
-            match inner.config.idle_timeout {
-                Some(limit) => tokio::time::timeout(limit, job.events.next()).await.ok(),
-                None => Some(job.events.next().await),
+        let event = {
+            let wait = async {
+                match inner.config.idle_timeout {
+                    Some(limit) => tokio::time::timeout(limit, job.events.next()).await.ok(),
+                    None => Some(job.events.next().await),
+                }
+            };
+            let mut wait = std::pin::pin!(wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = sink.closed() => return Outcome::Gone,
+                    () = sink.quiet() => {}
+                    event = &mut wait => break event,
+                }
+                if sink.sign_of_life().await.is_err() {
+                    return Outcome::Gone;
+                }
             }
-        };
-        let event = tokio::select! {
-            biased;
-            () = sink.closed() => return Outcome::Gone,
-            event = wait => event,
         };
         let (id, logprob) = match event {
             None => {
@@ -1504,7 +1625,7 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
                 continue;
             }
             Some(Some(Event::Waiting)) => {
-                if sink.send_raw(": waiting\n\n".to_owned()).await.is_err() {
+                if sink.sign_of_life().await.is_err() {
                     return Outcome::Gone;
                 }
                 continue;
@@ -1626,7 +1747,11 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
     if let Sink::Collect { logprobs: all, .. } = sink {
         all.append(&mut logprobs);
     }
-    Outcome::Finished { reason, finish }
+    Outcome::Finished {
+        reason,
+        finish,
+        sequence: stop.found,
+    }
 }
 
 /// Tool calls of an answer.
@@ -1634,6 +1759,8 @@ async fn drive(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestL
 struct Calls {
     /// See [`Job::offers_tools`].
     offered: bool,
+    /// See [`Job::single_call`].
+    single: bool,
     count: usize,
     /// The current call has no arguments so far.
     blank: bool,
@@ -1643,11 +1770,11 @@ struct Calls {
     misnamed: usize,
 }
 
-/// Turns parser events into deltas. `Ok(true)` means a stop string ended
-/// the answer. A call that ends without arguments gets an empty object, which clients can
-/// parse, unless the answer was cut off there (`whole` is `false`). A call whose name no
-/// function can have is text: nobody offered that function, and a conversation with such a call
-/// in it would be refused from then on.
+/// Turns parser events into deltas. `Ok(true)` means the answer ends here: a stop string, or a
+/// second tool call where only one is wanted. A call that ends without arguments gets an empty
+/// object, which clients can parse, unless the answer was cut off there (`whole` is `false`). A
+/// call whose name no function can have is text: nobody offered that function, and a conversation
+/// with such a call in it would be refused from then on.
 async fn forward(
     inner: &Inner,
     parsed: &mut Vec<OutputEvent>,
@@ -1680,6 +1807,9 @@ async fn forward(
                     return Ok(true);
                 }
                 continue;
+            }
+            OutputEvent::ToolCallStart { .. } if calls.single && calls.count > 0 => {
+                return Ok(true);
             }
             OutputEvent::ToolCallStart { name, .. } => {
                 let held = std::mem::take(&mut stop.held);
@@ -1773,14 +1903,53 @@ fn note_headers(response: &mut Response, log: &RequestLog) {
     }
 }
 
+/// Whose requests and answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Api {
+    Chat,
+    Messages,
+}
+
+fn messages_error(error: &ApiError, request_id: &str) -> Response {
+    let mut response = error_response(error);
+    *response.body_mut() = Body::from(messages::error_json(error, request_id).to_string());
+    response
+}
+
 /// `POST /v1/chat/completions`
 async fn chat(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    respond(inner, request, Api::Chat).await
+}
+
+/// `POST /v1/messages`
+async fn messages_route(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    respond(inner, request, Api::Messages).await
+}
+
+/// `POST /v1/messages/count_tokens`
+async fn count_tokens(State(inner): State<Arc<Inner>>, request: Request) -> Response {
+    let id = (request.extensions().get::<RequestId>()).map_or_else(String::new, |id| id.0.clone());
+    let count = async {
+        let body = read_body(&inner, request).await?;
+        prepare(&inner, &body, Api::Messages, None).await
+    };
+    match count.await {
+        Ok(prepared) => {
+            let tokens = prepared.prompt.tokens.len();
+            json_response(StatusCode::OK, &json!({"input_tokens": tokens}))
+        }
+        Err(error) => messages_error(&error, &id),
+    }
+}
+
+async fn respond(inner: Arc<Inner>, request: Request, api: Api) -> Response {
     let id = request
         .extensions()
         .get::<RequestId>()
         .map_or_else(|| request_id(&inner, request.headers()), |id| id.0.clone());
     let mut log = RequestLog::new(Arc::clone(&inner), id);
-    let mut response = match chat_inner(&inner, request, &mut log).await {
+    log.api = api;
+    let mut response = match chat_inner(&inner, request, api, &mut log).await {
         Ok(Reply::Json(response)) => response,
         Ok(Reply::Stream(job, mut sink, rx)) => {
             let mut response = Response::new(Body::from_stream(ChannelBody(rx)));
@@ -1807,7 +1976,10 @@ async fn chat(State(inner): State<Arc<Inner>>, request: Request) -> Response {
         }
         Err(error) => {
             log.fail(&error);
-            error_response(&error)
+            match api {
+                Api::Chat => error_response(&error),
+                Api::Messages => messages_error(&error, &log.id),
+            }
         }
     };
     note_headers(&mut response, &log);
@@ -1820,7 +1992,102 @@ enum Reply {
     Stream(Box<Job>, Sink, mpsc::Receiver<Bytes>),
 }
 
+fn messages_usage(log: &RequestLog) -> Usage {
+    Usage {
+        prompt: log.prompt_tokens,
+        cached: log.cached_tokens,
+        completion: log.completion_tokens,
+        reasoning: log.reasoning_tokens,
+    }
+}
+
+/// The answer of the Messages API in one piece.
+fn messages_answer(
+    job: &Job,
+    sink: Sink,
+    outcome: Outcome,
+    log: &mut RequestLog,
+) -> Result<Response, ApiError> {
+    let (reason, finish, sequence) = match outcome {
+        Outcome::Finished {
+            reason,
+            finish,
+            sequence,
+        } => (reason, finish, sequence),
+        Outcome::Failed(error) => return Err(error),
+        // Not reachable without a stream: its future is dropped.
+        Outcome::Gone => {
+            return Err(ApiError::new(
+                499,
+                "invalid_request_error",
+                "client_closed_request",
+                "The client closed the connection.",
+            ));
+        }
+    };
+    let Sink::Messages { mut writer, .. } = sink else {
+        return Err(ApiError::new(500, "server_error", "internal", "wrong sink"));
+    };
+    writer.finish(reason != "length");
+    usage_json(job, finish.as_ref(), log);
+    log.adjusted.append(&mut writer.notes);
+    log.status = 200;
+    log.end = reason;
+    let stop = Stop {
+        reason,
+        sequence,
+        context_full: job.context_full,
+    };
+    let mut response = json_response(StatusCode::OK, &Value::Null);
+    *response.body_mut() = Body::from(writer.answer(&stop, messages_usage(log)));
+    Ok(response)
+}
+
+/// A stream of the Messages API, from its first event to its last.
+async fn stream_messages(
+    inner: &Inner,
+    job: &mut Job,
+    sink: &mut Sink,
+    log: &mut RequestLog,
+) -> Result<(), Gone> {
+    if let Sink::Messages { writer, .. } = &*sink {
+        let first = writer.start(messages_usage(log));
+        sink.send_raw(first).await?;
+    }
+    match drive(inner, job, sink, log).await {
+        Outcome::Gone => Err(Gone),
+        Outcome::Failed(error) => {
+            log.fail(&error);
+            sink.send_raw(messages::error_event(&error, &log.id)).await
+        }
+        Outcome::Finished {
+            reason,
+            finish,
+            sequence,
+        } => {
+            usage_json(job, finish.as_ref(), log);
+            let stop = Stop {
+                reason,
+                sequence,
+                context_full: job.context_full,
+            };
+            if let Sink::Messages { writer, .. } = sink {
+                let mut end = writer.finish(reason != "length");
+                end.push_str(&writer.stop(&stop, messages_usage(log)));
+                log.adjusted.append(&mut writer.notes);
+                sink.send_raw(end).await?;
+            }
+            log.end = reason;
+            Ok(())
+        }
+    }
+}
+
 async fn stream_job(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut RequestLog) {
+    if log.api == Api::Messages {
+        let _ = stream_messages(inner, job, sink, log).await;
+        return;
+    }
     let first = json!({"role": "assistant", "content": ""});
     if sink.chunk(first, None, &mut Vec::new()).await.is_err() {
         return;
@@ -1835,7 +2102,7 @@ async fn stream_job(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut Req
                 .await;
             let _ = sink.send_raw("data: [DONE]\n\n".to_owned()).await;
         }
-        Outcome::Finished { reason, finish } => {
+        Outcome::Finished { reason, finish, .. } => {
             let (usage, timings) = usage_json(job, finish.as_ref(), log);
             if let Sink::Stream {
                 base,
@@ -1858,11 +2125,7 @@ async fn stream_job(inner: &Inner, job: &mut Job, sink: &mut Sink, log: &mut Req
     }
 }
 
-async fn chat_inner(
-    inner: &Arc<Inner>,
-    request: Request,
-    log: &mut RequestLog,
-) -> Result<Reply, ApiError> {
+async fn read_body(inner: &Inner, request: Request) -> Result<Bytes, ApiError> {
     let limit = inner.config.max_body_bytes;
     let too_large = || {
         ApiError::new(
@@ -1897,7 +2160,26 @@ async fn chat_inner(
     }
     .map_err(|_| too_large())?;
 
-    let raw = RawBody::parse(&body)?;
+    Ok(body)
+}
+
+/// A request that was read and checked, up to the tokens of its prompt.
+struct Prepared {
+    model: ModelInfo,
+    params: ChatParams,
+    /// Only for the Messages API.
+    options: Option<messages::Options>,
+    prompt: EncodedPrompt,
+    pictures: Vec<Picture>,
+}
+
+async fn prepare(
+    inner: &Arc<Inner>,
+    body: &[u8],
+    api: Api,
+    mut log: Option<&mut RequestLog>,
+) -> Result<Prepared, ApiError> {
+    let mut raw = RawBody::parse(body)?;
     let models = inner.engine.models();
     let model = match raw.model()? {
         Some(id) => models
@@ -1908,7 +2190,16 @@ async fn chat_inner(
             .first()
             .ok_or_else(|| ApiError::new(503, "server_error", "no_model", "No model is loaded."))?,
     };
-    log.model = Some(model.id.clone());
+    if let Some(log) = log.as_deref_mut() {
+        log.model = Some(model.id.clone());
+    }
+    let options = match api {
+        Api::Chat => None,
+        Api::Messages => {
+            let pictures = model.capabilities.pictures.is_some();
+            Some(messages::translate(&mut raw, pictures)?)
+        }
+    };
 
     let efforts = inner.codec.reasoning_efforts();
     let default_effort = inner.codec.default_reasoning_effort();
@@ -1921,13 +2212,15 @@ async fn chat_inner(
         default_reasoning_effort: default_effort.as_deref(),
         defaults: &defaults,
     })?;
-    log.stream = params.stream;
-    log.ignored.clone_from(&params.ignored);
-    log.adjusted.clone_from(&params.adjusted);
-    log.reasoning_effort = params
-        .reasoning_effort
-        .clone()
-        .or_else(|| inner.codec.default_reasoning_effort());
+    if let Some(log) = log {
+        log.stream = params.stream;
+        log.ignored.clone_from(&params.ignored);
+        log.adjusted.clone_from(&params.adjusted);
+        log.reasoning_effort = params
+            .reasoning_effort
+            .clone()
+            .or_else(|| inner.codec.default_reasoning_effort());
+    }
 
     let mut pictures = Vec::new();
     if let (Some(shape), false) = (model.capabilities.pictures, params.pictures.is_empty()) {
@@ -1961,19 +2254,50 @@ async fn chat_inner(
             ..ApiError::new(status, kind, code, error.to_string())
         }
     })?;
+    Ok(Prepared {
+        model: model.clone(),
+        params,
+        options,
+        prompt,
+        pictures,
+    })
+}
+
+async fn chat_inner(
+    inner: &Arc<Inner>,
+    request: Request,
+    api: Api,
+    log: &mut RequestLog,
+) -> Result<Reply, ApiError> {
+    let body = read_body(inner, request).await?;
+    let Prepared {
+        model,
+        mut params,
+        options,
+        prompt,
+        pictures,
+    } = prepare(inner, &body, api, Some(log)).await?;
+    drop(body);
     let prompt_tokens = u32::try_from(prompt.tokens.len()).unwrap_or(u32::MAX);
     log.prompt_tokens = prompt_tokens;
     if prompt_tokens >= model.context_length {
+        let context = model.context_length;
+        let message = match api {
+            Api::Chat => format!(
+                "The prompt has {prompt_tokens} tokens; the context length of the model is {context} tokens, which leaves no room for an answer."
+            ),
+            // The words by which its clients see that they have to shorten the conversation.
+            Api::Messages => {
+                format!("prompt is too long: {prompt_tokens} tokens > {context} maximum")
+            }
+        };
         return Err(ApiError {
             param: Some("messages".to_owned()),
             ..ApiError::new(
                 400,
                 "invalid_request_error",
                 "context_length_exceeded",
-                format!(
-                    "The prompt has {prompt_tokens} tokens; the context length of the model is {} tokens, which leaves no room for an answer.",
-                    model.context_length
-                ),
+                message,
             )
         });
     }
@@ -2071,9 +2395,32 @@ async fn chat_inner(
         max_tokens,
         ends_in_thinking: prompt.ends_in_thinking,
         offers_tools: !params.chat.tools.is_empty(),
+        single_call: options.is_some_and(|options| options.single_call),
+        context_full: wanted.is_none_or(|wanted| wanted > room),
         params,
         _held: held,
     };
+
+    if let Some(options) = options {
+        let id = format!("msg_{}", tool_call_id(inner));
+        let writer = Writer::new(id, model.id, options, !job.params.stream);
+        if job.params.stream {
+            let (tx, rx) = mpsc::channel(64);
+            let sink = Sink::Messages {
+                tx: Some(tx),
+                writer,
+                last: Instant::now(),
+            };
+            return Ok(Reply::Stream(Box::new(job), sink, rx));
+        }
+        let mut sink = Sink::Messages {
+            tx: None,
+            writer,
+            last: Instant::now(),
+        };
+        let outcome = drive(inner, &mut job, &mut sink, log).await;
+        return messages_answer(&job, sink, outcome, log).map(Reply::Json);
+    }
 
     if job.params.stream {
         let (tx, rx) = mpsc::channel(64);
@@ -2105,7 +2452,7 @@ async fn chat_inner(
             "The client closed the connection.",
         )),
         Outcome::Failed(error) => Err(error),
-        Outcome::Finished { reason, finish } => {
+        Outcome::Finished { reason, finish, .. } => {
             let (usage, timings) = usage_json(&job, finish.as_ref(), log);
             let Sink::Collect {
                 reasoning,
@@ -2225,6 +2572,7 @@ mod tests {
         let mut filter = StopFilter {
             stops: stops.iter().map(|stop| (*stop).to_owned()).collect(),
             held: String::new(),
+            found: None,
         };
         let mut out = String::new();
         let mut start = 0;
