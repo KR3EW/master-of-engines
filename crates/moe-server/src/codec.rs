@@ -4,6 +4,9 @@
 //! [`TekkenCodec`] is the real one (`tekken.json`, prompt format v15).
 //! [`ToyCodec`] needs no file and exists for tests.
 
+use std::sync::Arc;
+
+use crate::shape::{MaskSource, OutputTokens};
 use moe_tokenizer::{
     ChatRequest, ContentPart, EncodedPrompt, Message, OutputEvent, OutputParser, PromptFormat,
     ResponseFormat, Tekken,
@@ -74,19 +77,63 @@ pub trait ChatCodec: Send + Sync + 'static {
         let _ = text;
         Ok(None)
     }
+    /// The tokens the form of an output depends on; `None` (the default): no output can be
+    /// held to a form.
+    fn output_tokens(&self) -> Option<OutputTokens> {
+        None
+    }
+    /// The text token with exactly these bytes.
+    fn token_id(&self, bytes: &[u8]) -> Option<u32> {
+        let _ = bytes;
+        None
+    }
+    /// Makes the masks for JSON; `None` (the default): there are none, and requests that need
+    /// them are refused.
+    fn masks(&self) -> Option<&dyn MaskSource> {
+        None
+    }
 }
 
 /// The real codec: a tekken tokenizer with prompt format v15.
-#[derive(Debug)]
 pub struct TekkenCodec {
     tokenizer: Tekken,
+    masks: Option<(OutputTokens, Arc<dyn MaskSource>)>,
+}
+
+impl std::fmt::Debug for TekkenCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TekkenCodec")
+            .field("tokenizer", &self.tokenizer)
+            .field("masks", &self.masks.is_some())
+            .finish()
+    }
 }
 
 impl TekkenCodec {
     /// Wraps a loaded tokenizer; fails if it is not usable for format v15.
     pub fn new(tokenizer: Tekken) -> Result<Self, CodecError> {
         PromptFormat::new(&tokenizer).map_err(|e| CodecError::Internal(e.to_string()))?;
-        Ok(TekkenCodec { tokenizer })
+        Ok(TekkenCodec {
+            tokenizer,
+            masks: None,
+        })
+    }
+
+    /// With masks for JSON over the tokens of this tokenizer.
+    pub fn with_masks(mut self, masks: Arc<dyn MaskSource>) -> Result<Self, CodecError> {
+        let control = *self.format()?.control_tokens();
+        let mut text = vec![0u64; self.tokenizer.vocab_size().div_ceil(64) as usize];
+        for id in self.tokenizer.num_special_tokens()..self.tokenizer.vocab_size() {
+            text[id as usize / 64] |= 1 << (id % 64);
+        }
+        let tokens = OutputTokens {
+            text: text.into(),
+            think: control.begin_think.zip(control.end_think),
+            tool_calls: control.tool_calls,
+            args: control.args,
+        };
+        self.masks = Some((tokens, masks));
+        Ok(self)
     }
 
     /// Loads `tekken.json` from a file.
@@ -151,6 +198,18 @@ impl ChatCodec for TekkenCodec {
             return None;
         }
         self.tokenizer.token_bytes(id).map(<[u8]>::to_vec)
+    }
+
+    fn output_tokens(&self) -> Option<OutputTokens> {
+        self.masks.as_ref().map(|(tokens, _)| tokens.clone())
+    }
+
+    fn token_id(&self, bytes: &[u8]) -> Option<u32> {
+        self.tokenizer.token_id(bytes)
+    }
+
+    fn masks(&self) -> Option<&dyn MaskSource> {
+        self.masks.as_ref().map(|(_, masks)| masks.as_ref())
     }
 
     fn reasoning_efforts(&self) -> Vec<String> {
@@ -382,6 +441,27 @@ impl ChatCodec for ToyCodec {
     fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
         let byte = u8::try_from(id.checked_sub(Self::BYTE_BASE)?).ok()?;
         Some(vec![byte])
+    }
+
+    fn output_tokens(&self) -> Option<OutputTokens> {
+        // The 256 bytes from `BYTE_BASE` on.
+        let word = Self::BYTE_BASE as usize / 64;
+        let text: Vec<u64> = (0..word + 4)
+            .map(|w| if w < word { 0 } else { u64::MAX })
+            .collect();
+        Some(OutputTokens {
+            text: text.into(),
+            think: Some((Self::THINK, Self::END_THINK)),
+            tool_calls: Self::TOOL_CALLS,
+            args: Self::ARGS,
+        })
+    }
+
+    fn token_id(&self, bytes: &[u8]) -> Option<u32> {
+        match bytes {
+            [byte] => Some(Self::BYTE_BASE + u32::from(*byte)),
+            _ => None,
+        }
     }
 
     fn reasoning_efforts(&self) -> Vec<String> {

@@ -65,8 +65,8 @@ A field with the value `null` counts as absent.
 | `reasoning` | Nested form of the same: `{"effort": "high", "enabled": true}`. `enabled: false` asks for no reasoning |
 | `logprobs`, `top_logprobs` | Only if the engine reports the capability; `top_logprobs` up to the engine's limit (at most 20) |
 | `tools` | Functions (`type: "function"`). The JSON text of `parameters` goes into the prompt with the key order of the request |
-| `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt). Without a tool list the answer never has `tool_calls`: a call the model writes all the same is part of `content`, name and arguments in a row |
-| `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only if the engine reports grammar masking, else 400 `unsupported_response_format` |
+| `tool_choice` | `"auto"` (default) or `"none"` (the tool list is left out of the prompt). With structured output also `"required"` (at least one call and no other answer) and `{"type": "function", "function": {"name": …}}` (one call of this function). Without a tool list the answer never has `tool_calls`: a call the model writes all the same is part of `content`, name and arguments in a row |
+| `response_format` | `{"type": "text"}` always. `json_object` and `json_schema` only with structured output, else 400 `unsupported_response_format` |
 | `prompt_cache_key` | Names the conversation for the cache: hashed (FNV-1a, 64 bit) into the key the engine uses to find the state it holds for this conversation (see "Held conversations") |
 | `user` | Used as the cache key when there is no `prompt_cache_key` (hashed in its own name space, so it never equals a `prompt_cache_key`). The request header `X-Client-Request-Id` is not used for this: clients send a new one with every request |
 | `prediction` | `{"type": "content", "content": …}` with a string or a list of `{"type": "text", "text": …}` parts: the answer the client expects (for example a file it is about to have edited). The engine uses it as a draft source: tokens of the prediction are checked in the same pass as the answer, so a good prediction makes the answer faster and a wrong one changes nothing. The answer is always the one the request would get without it |
@@ -92,8 +92,8 @@ names the field.
 ### Rejected (HTTP 400, `unsupported_parameter`, with the name in `error.param`)
 
 Every other field, known or not. Among them: `functions`, `function_call` (use `tools`),
-`tool_choice: "required"` or a forced function, `tools[].function.strict: true` (both need grammar
-masking of tool arguments), `enable_thinking`, `thinking`, `max_thinking_tokens` (use
+without structured output `tool_choice: "required"` or a forced function and
+`tools[].function.strict: true`, `enable_thinking`, `thinking`, `max_thinking_tokens` (use
 `reasoning_effort`), `audio`, `web_search_options`, non-neutral penalties and
 `logit_bias`, `n` above 1, unknown fields inside `stream_options`, `reasoning`, messages, tool calls
 and tools.
@@ -463,6 +463,28 @@ Log probabilities (`logprobs`) describe the distribution of the model: the softm
 that position, before temperature, `top_p`, `top_k` and `min_p` are applied. They do not change
 with the sampling settings of the request.
 
+### Structured output
+
+Off by default. With `MOE_STRUCTURED_OUTPUT=1` the server keeps an answer to a form if the request asks for one:
+
+- `response_format` with `json_object` or `json_schema`: the answer is JSON, or JSON that follows the schema.
+- `tool_choice: "required"` or a function: the answer is a call of an offered tool, or exactly one call of that function.
+  All tools stay in the prompt. Arguments follow `parameters` if the tool is `strict`; otherwise they are any object.
+- `tools[].function.strict: true` with `tool_choice: "auto"`: the model writes as it likes, and the arguments of that tool
+  follow `parameters`.
+
+Before each token the engine works out which tokens may come next. Only these can be drawn, and the end of the answer is one
+of them only where the form is complete. Forbidden tokens drop out before the temperature and before `top_k`, `top_p` and
+`min_p`. Reasoning before the answer is not held to the form. Two things can still cut an answer off in the middle:
+`max_tokens` (`finish_reason` is `length`) and `stop`.
+
+A schema that cannot be kept is refused with 400 and the name of the field, never followed in part. An answer the client began
+itself (`continue_final_message`, `prefix`) cannot be held to a form either, unless it ends inside the reasoning.
+
+Drafts work as ever and change nothing. While a form restricts the next token, the logits of the rows go to the host, which is
+slower than drawing on the device, and there are no copied blocks. In reasoning and free text everything stays on the device.
+Requests that ask for no form are computed exactly as without the switch, also in the same pass.
+
 ### Requests in the background
 
 A client may prepare something nobody waits for yet, for example the summary of a long chat, written
@@ -743,6 +765,7 @@ request. Values in a request always win over defaults.
 | `MOE_READ_TIMEOUT_S` | `30` | no | Longest time a client may take to send the head of a request, and again its body; `0` = no limit |
 | `MOE_WRITE_TIMEOUT_S` | `120` | no | Longest time a client may take nothing of what is to be sent to it, then its connection is closed; `0` = no limit |
 | `MOE_SHUTDOWN_GRACE_S` | `30` | no | After the shutdown signal, running answers may finish for this long |
+| `MOE_STRUCTURED_OUTPUT` | `0` | no | `1`: see "Structured output". `0`: requests that need it are refused |
 | `MOE_LOG` | `on` | no | `on` or `off`: JSON log lines on stderr |
 | `MOE_DEFAULT_TEMPERATURE` | model vendor, else `1.0` | **yes** | `temperature` for requests without one |
 | `MOE_DEFAULT_TOP_P` | model vendor, else `1.0` | **yes** | `top_p` for requests without one |
@@ -843,11 +866,15 @@ All methods after `generate` have default implementations, so an engine that onl
 - `GenerateRequest`: `model`, `prompt: Vec<u32>`, `sampling: SamplingParams` (`temperature`,
   `top_p`, `top_k`, `min_p`, `seed: Option<u64>`, `max_tokens`, `stop`), `conversation: Option<u64>`
   (the cache key from `prompt_cache_key` or `user`), `logprobs: Option<u32>`,
-  `grammar: Option<Grammar>`, `prediction: Vec<u32>` (the tokens of `prediction`, empty without
+  `grammar: Option<Grammar>` (what `response_format` asks for), `mask: Option<OutputMask>` (the
+  tokens the output may consist of; an engine that cannot keep to it refuses the request),
+  `prediction: Vec<u32>` (the tokens of `prediction`, empty without
   one; an engine may use them as drafts and must not let them change the answer).
 - `ChatCodec::encode_text` encodes the plain text of `prediction`; its default answers "cannot",
   and the field is then reported as ignored.
-- `Capabilities`: `grammar` (JSON masking), `logprobs`, `max_top_logprobs`.
+- `ChatCodec::masks`, `output_tokens` and `token_id` make the masks; without them structured output
+  is refused.
+- `Capabilities`: `grammar` (the engine can draw under a mask), `logprobs`, `max_top_logprobs`.
 - `EventStream::channel(capacity)` gives the engine an `EventSender` (`send`, `blocking_send`,
   `is_cancelled`, `cancelled`) and the server the stream.
 - Events: `PromptProgress { processed, total, cached }` (at least once before the first token),

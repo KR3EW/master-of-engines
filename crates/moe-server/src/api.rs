@@ -15,6 +15,7 @@ use serde_json::value::RawValue;
 use crate::config::Defaults;
 use crate::engine::{Capabilities, Grammar};
 use crate::pictures::{self, PictureFile};
+use crate::shape::{OutputShape, ToolShape};
 
 /// An error in the OpenAI format with its HTTP status.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,8 +183,9 @@ pub struct ChatParams {
     pub min_p: f32,
     /// `top_logprobs` if `logprobs` is on
     pub logprobs: Option<u32>,
-    /// Grammar from `response_format`
-    pub grammar: Option<Grammar>,
+    /// The form the answer must have, from `response_format`, `tool_choice` and strict tools;
+    /// `None`: any
+    pub shape: Option<OutputShape>,
     /// Hash of `prompt_cache_key`, or of `user` without it
     pub conversation: Option<u64>,
     /// Text of `prediction` (the predicted output)
@@ -629,14 +631,36 @@ impl RawBody {
             }
         };
 
+        let mut shape = OutputShape::default();
+        let masked = |param: &str, message: &str| {
+            if capabilities.grammar {
+                Ok(())
+            } else {
+                Err(ApiError::unsupported(param, message))
+            }
+        };
+        // The one function a request asks for.
+        let mut forced = None;
         let tool_choice = match self.value("tool_choice")? {
             None => "auto".to_owned(),
             Some(Value::String(choice)) => choice,
-            Some(Value::Object(_)) => {
-                return Err(ApiError::unsupported(
+            Some(Value::Object(choice)) => {
+                masked(
                     "tool_choice",
                     "Forcing a function needs grammar masking, which is not available; use \"auto\" or \"none\".",
-                ));
+                )?;
+                let name = choice.get("function").and_then(|f| f.get("name"));
+                let (Some("function"), Some(name)) = (
+                    choice.get("type").and_then(Value::as_str),
+                    name.and_then(Value::as_str),
+                ) else {
+                    return Err(ApiError::invalid(
+                        "tool_choice",
+                        "expected {\"type\": \"function\", \"function\": {\"name\": ...}}",
+                    ));
+                };
+                forced = Some(name.to_owned());
+                "required".to_owned()
             }
             Some(other) => return Err(expected("tool_choice", "a string or an object", &other)),
         };
@@ -644,15 +668,21 @@ impl RawBody {
             "auto" => true,
             "none" => false,
             "required" => {
-                return Err(ApiError::unsupported(
+                masked(
                     "tool_choice",
                     "\"required\" needs grammar masking, which is not available; use \"auto\" or \"none\".",
-                ));
+                )?;
+                shape.must_call = true;
+                true
             }
             _ => {
                 return Err(ApiError::invalid(
                     "tool_choice",
-                    "expected \"auto\" or \"none\"",
+                    if capabilities.grammar {
+                        "expected \"auto\", \"none\", \"required\" or a function"
+                    } else {
+                        "expected \"auto\" or \"none\""
+                    },
                 ));
             }
         };
@@ -665,13 +695,26 @@ impl RawBody {
                     "Only tools of type \"function\" are supported.",
                 ));
             }
-            if tool.function.strict == Some(true) {
-                return Err(ApiError::unsupported(
-                    format!("{param}.function.strict"),
+            let strict = tool.function.strict == Some(true);
+            if strict {
+                masked(
+                    &format!("{param}.function.strict"),
                     "Strict tool arguments need grammar masking, which is not available.",
-                ));
+                )?;
             }
             if use_tools {
+                // All tools stay in the prompt; a forced one is the only one that can be called.
+                if forced
+                    .as_ref()
+                    .is_none_or(|name| *name == tool.function.name)
+                {
+                    shape.tools.push(ToolShape::new(
+                        &tool.function.name,
+                        strict,
+                        tool.function.parameters.as_ref().map(|raw| raw.get()),
+                        format!("{param}.function.parameters"),
+                    ));
+                }
                 chat.tools.push(Tool {
                     name: tool.function.name,
                     description: tool.function.description.unwrap_or_default(),
@@ -684,7 +727,17 @@ impl RawBody {
             }
         }
 
-        let mut grammar = None;
+        if shape.must_call && shape.tools.is_empty() {
+            return Err(ApiError::invalid(
+                "tool_choice",
+                match &forced {
+                    Some(_) => "the function is not among 'tools'",
+                    None => "\"required\" needs 'tools'",
+                },
+            ));
+        }
+        shape.one_call = forced.is_some();
+
         if let Some(format) = self.typed::<RawResponseFormat>("response_format")? {
             let no_masking = |kind: &str| {
                 ApiError::unsupported(
@@ -702,7 +755,7 @@ impl RawBody {
                         return Err(no_masking("json_object"));
                     }
                     chat.response_format = ResponseFormat::JsonObject;
-                    grammar = Some(Grammar::JsonObject);
+                    shape.grammar = Some(Grammar::JsonObject);
                 }
                 "json_schema" => {
                     if !capabilities.grammar {
@@ -725,7 +778,7 @@ impl RawBody {
                         ));
                     }
                     chat.response_format = ResponseFormat::JsonSchema(schema.get().to_owned());
-                    grammar = Some(Grammar::JsonSchema(schema.get().to_owned()));
+                    shape.grammar = Some(Grammar::JsonSchema(schema.get().to_owned()));
                 }
                 _ => {
                     return Err(ApiError::invalid(
@@ -787,7 +840,7 @@ impl RawBody {
             top_k,
             min_p,
             logprobs,
-            grammar,
+            shape: (!shape.is_free()).then_some(shape),
             conversation,
             prediction,
             reasoning_effort: effort_name,

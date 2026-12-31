@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use common::json_mask::MaskedToyCodec;
 use common::{MODEL, capabilities, joined, say, start, start_with, test_config};
 use moe_server::{
     Capabilities, ChatCodec, CodecError, Config, Grammar, ModelInfo, OutputSplitter,
@@ -890,13 +891,32 @@ async fn json_output_is_refused_without_grammar_masking() {
     assert_eq!(server.post(&with(user("x"), text)).await.status, 200);
     assert_eq!(server.engine.last_request().unwrap().grammar, None);
 
-    // An engine that reports the capability gets the schema, in the key
-    // order of the request.
+    // Engine, codec and configuration have to agree: one alone is not enough.
+    let object = json!({"response_format": {"type": "json_object"}});
+    let on = Config {
+        structured_output: true,
+        ..test_config()
+    };
     let masking = Capabilities {
         grammar: true,
         ..capabilities()
     };
-    let server = start_with(say("{}"), test_config(), masking, Arc::new(ToyCodec)).await;
+    let codec = || Arc::new(MaskedToyCodec { thinks: true });
+    for server in [
+        start_with(say("{}"), test_config(), masking, codec()).await,
+        start_with(say("{}"), on.clone(), capabilities(), codec()).await,
+        start_with(say("{}"), on.clone(), masking, Arc::new(ToyCodec)).await,
+    ] {
+        let response = server.post(&with(user("x"), object.clone())).await;
+        assert_eq!(response.status, 400);
+        let models = server.get("/v1/models").await.json();
+        assert_eq!(models["data"][0]["capabilities"]["grammar"], false);
+    }
+
+    // Together they give the engine the schema, in the key order of the request, and a mask.
+    let server = masked_server(say("{}")).await;
+    let models = server.get("/v1/models").await.json();
+    assert_eq!(models["data"][0]["capabilities"]["grammar"], true);
     let raw = r#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"antwort","strict":true,"schema":{"type":"object","zeta":1,"alpha":2}}}}"#;
     let response = server
         .send("POST", "/v1/chat/completions", &[], raw.as_bytes())
@@ -909,7 +929,7 @@ async fn json_output_is_refused_without_grammar_masking() {
             r#"{"type":"object","zeta":1,"alpha":2}"#.to_owned()
         ))
     );
-    let object = json!({"response_format": {"type": "json_object"}});
+    assert!(sent.mask.is_some());
     assert_eq!(server.post(&with(user("x"), object)).await.status, 200);
     assert_eq!(
         server.engine.last_request().unwrap().grammar,
@@ -922,6 +942,148 @@ async fn json_output_is_refused_without_grammar_masking() {
         response.json()["error"]["param"],
         "response_format.json_schema.schema"
     );
+}
+
+/// A server that holds answers to a form.
+async fn masked_server(script: ToyScript) -> common::TestServer {
+    let config = Config {
+        structured_output: true,
+        ..test_config()
+    };
+    let masking = Capabilities {
+        grammar: true,
+        ..capabilities()
+    };
+    let codec = Arc::new(MaskedToyCodec { thinks: true });
+    start_with(script, config, masking, codec).await
+}
+
+/// Which output a request may have: whether every token of `text` is allowed in turn, and
+/// whether it may end there.
+fn follows(server: &common::TestServer, tokens: &[u32]) -> (bool, bool) {
+    let mask = server.engine.last_request().unwrap().mask.unwrap();
+    let mut output = mask.follow(512, &[ToyCodec::EOS]);
+    for &token in tokens {
+        if !output.allows(token) {
+            assert!(output.accept(token).is_err());
+            return (false, false);
+        }
+        output.accept(token).unwrap();
+    }
+    (true, output.allows(ToyCodec::EOS))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_call_and_strict_arguments_become_a_mask() {
+    let tools = json!([
+        {"type": "function", "function": {"name": "wetter", "strict": true,
+            "parameters": {"const": {"ort": "k"}}}},
+        {"type": "function", "function": {"name": "wett"}},
+    ]);
+    let server = masked_server(say("ok")).await;
+    let ask = |extra: Value| with(with(user("x"), json!({"tools": tools})), extra);
+    let call = |name: &str, args: &str| {
+        let mut tokens = script_tokens("", "", &[(name, args)]);
+        tokens.pop();
+        tokens
+    };
+    let think = |rest: Vec<u32>| {
+        let mut all = vec![ToyCodec::THINK];
+        all.extend(ToyCodec::text("Hm {"));
+        all.push(ToyCodec::END_THINK);
+        all.extend(rest);
+        all
+    };
+    let (right, wrong) = (r#"{"ort":"k"}"#, r#"{"ort":"b"}"#);
+    let (yes, open, no) = ((true, true), (true, false), (false, false));
+
+    // Without strict tools `auto` has no mask at all.
+    let plain = json!({"tools": [tools[1].clone()], "tool_choice": "auto"});
+    assert_eq!(server.post(&with(user("x"), plain)).await.status, 200);
+    assert!(server.engine.last_request().unwrap().mask.is_none());
+    // Nor have strict tools nobody may call.
+    let none = ask(json!({"tool_choice": "none"}));
+    assert_eq!(server.post(&none).await.status, 200);
+    assert!(server.engine.last_request().unwrap().mask.is_none());
+
+    // Strict: text stays free, only the arguments of that tool are held.
+    assert_eq!(server.post(&ask(json!({}))).await.status, 200);
+    assert_eq!(follows(&server, &ToyCodec::text("Ja.")), yes);
+    assert_eq!(follows(&server, &think(ToyCodec::text("Ja."))), yes);
+    assert_eq!(follows(&server, &think(call("wetter", right))), yes);
+    assert_eq!(follows(&server, &call("wetter", wrong)), no);
+    assert_eq!(follows(&server, &call("wett", "irgendwas")), yes);
+    assert_eq!(follows(&server, &call("wind", "{}")), no);
+
+    // Required: a call, after reasoning if the model likes; more may follow.
+    let required = ask(json!({"tool_choice": "required"}));
+    assert_eq!(server.post(&required).await.status, 200);
+    assert_eq!(follows(&server, &[]), open);
+    assert_eq!(follows(&server, &ToyCodec::text("Ja.")), no);
+    assert_eq!(follows(&server, &think(vec![])), open);
+    assert_eq!(follows(&server, &think(think(vec![]))), no);
+    assert_eq!(follows(&server, &think(call("wetter", right))), yes);
+    assert_eq!(follows(&server, &call("wett", r#"{"a":1}"#)), yes);
+    assert_eq!(follows(&server, &call("wett", r#"{"a":"#)), open);
+    assert_eq!(follows(&server, &call("wett", "irgendwas")), no);
+    let two = [call("wetter", right), call("wett", "{}")].concat();
+    assert_eq!(follows(&server, &two), yes);
+
+    // Named: this one, once.
+    let named = json!({"type": "function", "function": {"name": "wetter"}});
+    let named = ask(json!({"tool_choice": named}));
+    assert_eq!(server.post(&named).await.status, 200);
+    assert_eq!(follows(&server, &call("wetter", right)), yes);
+    assert_eq!(follows(&server, &call("wett", "{}")), no);
+    assert_eq!(
+        follows(
+            &server,
+            &[call("wetter", right), call("wetter", right)].concat()
+        ),
+        no
+    );
+    // The model still reads of all tools.
+    let prompt = ToyCodec::render(&server.engine.last_request().unwrap().prompt);
+    assert!(prompt.contains("wett{}"), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_form_that_cannot_be_kept_is_refused_by_name() {
+    let server = masked_server(say("{}")).await;
+    let tool = |parameters: Value| {
+        json!([{"type": "function",
+            "function": {"name": "x", "strict": true, "parameters": parameters}}])
+    };
+    let named = json!({"type": "function", "function": {"name": "y"}});
+    let begun = json!([{"role": "user", "content": "x"}, {"role": "assistant", "content": "{"}]);
+    for (extra, param) in [
+        (json!({"tool_choice": "required"}), "tool_choice"),
+        (
+            json!({"tool_choice": named, "tools": tool(json!({}))}),
+            "tool_choice",
+        ),
+        (json!({"tool_choice": {"type": "function"}}), "tool_choice"),
+        (json!({"tool_choice": "any"}), "tool_choice"),
+        (
+            json!({"tools": tool(json!({"refuse": 1}))}),
+            "tools[0].function.parameters",
+        ),
+        (
+            json!({"response_format": {"type": "json_schema",
+                "json_schema": {"name": "a", "schema": {"refuse": 1}}}}),
+            "response_format.json_schema.schema",
+        ),
+        (
+            json!({"messages": begun, "continue_final_message": true,
+                "response_format": {"type": "json_object"}}),
+            "continue_final_message",
+        ),
+    ] {
+        let response = server.post(&with(user("x"), extra.clone())).await;
+        assert_eq!(response.status, 400, "{extra}");
+        assert_eq!(response.json()["error"]["param"], param, "{extra}");
+    }
+    assert_eq!(server.engine.counters().started.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+moe-grammar = { path = "../moe-grammar" }
 
 [lints]
 workspace = true

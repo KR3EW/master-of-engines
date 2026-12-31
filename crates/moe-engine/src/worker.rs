@@ -186,9 +186,9 @@ pub(crate) struct Counters {
     room_pauses: u64,
     /// Requests that gave their memory to older ones and began once more.
     room_restarts: u64,
-    logit_rows_read: u64,
-    picked_rows: u64,
-    head_shortcuts: u64,
+    pub(crate) logit_rows_read: u64,
+    pub(crate) picked_rows: u64,
+    pub(crate) head_shortcuts: u64,
     shortlists_sent: u64,
     shortlists_off: u64,
     /// Writing passes by row count (index `rows - 1`): passes and seconds.
@@ -452,15 +452,17 @@ impl<B: Backend> Core<B> {
 }
 
 /// Sampler settings of one conversation.
-struct PickEntry {
-    params: SamplerParams,
-    seed: u64,
-    logprobs: Option<u32>,
+pub(crate) struct PickEntry {
+    pub(crate) params: SamplerParams,
+    pub(crate) seed: u64,
+    pub(crate) logprobs: Option<u32>,
 }
 
 /// State shared between the picker, the adapter and the worker (one thread).
 pub(crate) struct Shared {
     picks: RefCell<HashMap<u64, PickEntry>>,
+    /// Token masks of the conversations that have one.
+    masks: crate::masked::Masks,
     /// Log probabilities of the rows of the running pass, in the order of the picker calls.
     pub(crate) row_logprobs: RefCell<Vec<Option<TokenLogprob>>>,
     /// Log probabilities of committed tokens by (conversation, position of the token).
@@ -487,6 +489,7 @@ impl Shared {
     pub(crate) fn with_shortlist(shortlist: crate::shortlist::DraftShortlist) -> Self {
         Shared {
             picks: RefCell::default(),
+            masks: crate::masked::Masks::default(),
             row_logprobs: RefCell::default(),
             logprobs: RefCell::default(),
             error: RefCell::default(),
@@ -595,28 +598,15 @@ impl DraftPicker for MtpPicker<'_> {
     fn pick(&mut self, conversation: u64, position: u64, logits: &[f32]) -> Option<DraftPick> {
         let picks = self.0.picks.borrow();
         let entry = picks.get(&conversation)?;
-        // Greedy decoding draws from a point mass; the softmax of the draft logits says more
-        // about how sure the draft head is.
-        let space = if entry.params.temperature == 0.0 {
-            LogprobSpace::Model
-        } else {
-            LogprobSpace::Sampling
-        };
-        let (choice, logprobs) =
-            moe_sample::sample_with_logprobs(logits, &entry.params, entry.seed, position, 0, space)
-                .ok()?;
-        let probability = logprobs.chosen.logprob.exp();
-        Some(DraftPick {
-            token: choice.token,
-            probability: if probability.is_finite() {
-                probability as f32
-            } else {
-                0.0
-            },
-        })
+        let masked = (self.0.masks).draft(conversation, position, logits, entry);
+        masked.unwrap_or_else(|| entry.draft(logits, position))
     }
 
     fn sampling(&self, conversation: u64) -> Option<(moe_sample::SamplerParams, u64)> {
+        // The device knows no masks: then every step is drawn here.
+        if self.0.masks.holds(conversation) {
+            return None;
+        }
         let picks = self.0.picks.borrow();
         let entry = picks.get(&conversation)?;
         Some((entry.params.clone(), entry.seed))
@@ -624,7 +614,7 @@ impl DraftPicker for MtpPicker<'_> {
 }
 
 /// Log probability of `token` and of the `top` most likely tokens under the model distribution.
-fn model_logprob(
+pub(crate) fn model_logprob(
     logits: &[f32],
     entry: &PickEntry,
     token: u32,
@@ -797,7 +787,18 @@ impl<B: Backend> RowModel for Adapter<B> {
             token: r.token,
             logits,
         };
-        if self.backend_picks {
+        if self.shared.masks.any_in(rows) {
+            let logprobs = crate::masked::run_pass(
+                core,
+                &self.shared.masks,
+                &self.shared.picks.borrow(),
+                rows,
+                self.vocab,
+                self.backend_picks,
+                picked,
+            )?;
+            *self.shared.row_logprobs.borrow_mut() = logprobs;
+        } else if self.backend_picks {
             // The backend draws every token itself; full logits only for log probabilities.
             let picks = self.shared.picks.borrow();
             let mut requests = Vec::with_capacity(rows.len());
@@ -920,6 +921,10 @@ impl<B: Backend> RowModel for Adapter<B> {
                 ModelError::State(format!("conversation {} is not open", row.conversation))
             })?;
             rec.tokens.push(row.token);
+            if let Some(&token) = core.picked.get(index as usize) {
+                let masks = &self.shared.masks;
+                masks.commit(row.conversation, row.position + 1, token);
+            }
             if core.keep_logits {
                 let vocab = self.vocab as usize;
                 let at = index as usize * vocab;
@@ -953,7 +958,7 @@ impl<B: Backend> RowModel for Adapter<B> {
                 .convs
                 .get(&row.conversation)
                 .is_some_and(|rec| rec.tokens.len() as u64 == row.position + 1);
-            if !at_end {
+            if !at_end || self.shared.masks.has_failed(row.conversation) {
                 continue;
             }
             let ask = DraftAsk {
@@ -2233,6 +2238,7 @@ impl<B: Backend> Worker<B> {
         }
         let written = self.driver.remove(job.conv).unwrap_or_default();
         self.shared.picks.borrow_mut().remove(&job.conv);
+        self.shared.masks.forget(job.conv);
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         self.clock += 1;
@@ -3746,6 +3752,7 @@ impl<B: Backend> Worker<B> {
         }
         self.driver.remove(job.conv);
         self.shared.picks.borrow_mut().remove(&job.conv);
+        self.shared.masks.forget(job.conv);
         self.shared.predictions.borrow_mut().remove(&job.conv);
         self.shared.shortlist.borrow_mut().forget(job.conv);
         let held = self.held_limit();
@@ -4518,6 +4525,11 @@ impl<B: Backend> Worker<B> {
                 logprobs: job.request.logprobs,
             },
         );
+        if let Some(mask) = &job.request.mask {
+            let vocab = core.borrow().backend.desc().vocab;
+            let next = prompt.len() as u64;
+            (shared.masks).start(job.conv, mask, vocab, &config.eos, next);
+        }
         if !job.request.prediction.is_empty() {
             shared.predictions.borrow_mut().insert(
                 job.conv,
@@ -4824,7 +4836,11 @@ impl<B: Backend> Worker<B> {
         // A block only where the backend can take it now: not beside a prompt being read.
         let mut blocks = self.config.copy.blocks;
         if blocks > 0 {
-            let takes = alone && {
+            // Of a masked answer every row would bring its logits to the host.
+            let writes = |j: &&Job| j.writing_since.is_some() && !self.driver.is_paused(j.conv);
+            let mut writing = self.jobs.iter().filter(writes);
+            let masked = writing.any(|j| self.shared.masks.holds(j.conv));
+            let takes = alone && !masked && {
                 let backend = &mut self.core.borrow_mut().backend;
                 matches!(backend.takes_chain(blocks), Ok(true))
             };
@@ -4873,7 +4889,12 @@ impl<B: Backend> Worker<B> {
             // A writing pass between two steps of a prefill.
             self.core.borrow_mut().counters.prefill_interleaved_passes += 1;
         }
+        // Whose mask leaves no token: the pass holds an end token in its place.
+        let mut broken = self.shared.masks.take_failed();
         for (conv, token) in tokens {
+            if broken.contains_key(&conv) && self.config.eos.contains(&token) {
+                continue;
+            }
             let Some(job) = self
                 .jobs
                 .iter_mut()
@@ -4901,8 +4922,16 @@ impl<B: Backend> Worker<B> {
         }
         self.shared.logprobs.borrow_mut().clear();
         for (conv, reason) in finished {
-            if let Some(index) = self.jobs.iter().position(|j| j.conv == conv) {
+            if let Some(index) = self.jobs.iter().position(|j| j.conv == conv)
+                && !broken.contains_key(&conv)
+            {
                 self.finish(index, finish_of(reason), true);
+            }
+        }
+        for (conv, message) in broken.drain() {
+            if let Some(index) = self.jobs.iter().position(|j| j.conv == conv) {
+                // What was computed is right; no fault of the backend.
+                self.finish_job(index, Finish::Error(message), true);
             }
         }
         self.hand_out_shortlists();

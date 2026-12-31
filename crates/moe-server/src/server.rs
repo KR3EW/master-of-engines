@@ -16,7 +16,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
-use moe_tokenizer::OutputEvent;
+use moe_sample::OutputMask;
+use moe_tokenizer::{ChatRequest, EncodedPrompt, Message, OutputEvent};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -26,10 +27,11 @@ use crate::codec::{ChatCodec, CodecError, OutputSplitter};
 use crate::config::Config;
 use crate::config::Defaults;
 use crate::engine::{
-    Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest, ModelInfo,
-    SamplingParams,
+    Capabilities, Engine, EngineError, Event, EventStream, Finish, FinishReason, GenerateRequest,
+    ModelInfo, SamplingParams,
 };
 use crate::paced::{self, Paced};
+use crate::shape::OutputShape;
 
 /// Receives finished log lines (JSON objects without a newline).
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -668,6 +670,52 @@ async fn method_not_allowed() -> Response {
     ))
 }
 
+/// What engine, codec and configuration can do together.
+fn capabilities(inner: &Inner, model: &ModelInfo) -> Capabilities {
+    let codec = inner.codec.as_ref();
+    let masks = codec.masks().is_some() && codec.output_tokens().is_some();
+    Capabilities {
+        grammar: model.capabilities.grammar && inner.config.structured_output && masks,
+        ..model.capabilities
+    }
+}
+
+/// The mask of an answer that must have a form. Making it can take a while.
+async fn output_mask(
+    inner: &Arc<Inner>,
+    shape: &OutputShape,
+    prompt: &EncodedPrompt,
+    chat: &ChatRequest,
+) -> Result<OutputMask, ApiError> {
+    // The mask begins with the answer. What the client wrote of it is not known to follow it.
+    let inside = match chat.messages.last() {
+        Some(Message::Assistant { tool_calls, .. }) if !prompt.ends_in_thinking => {
+            shape.grammar.is_some() || shape.must_call || !tool_calls.is_empty()
+        }
+        _ => false,
+    };
+    if prompt.continues_assistant && inside {
+        return Err(ApiError::unsupported(
+            "continue_final_message",
+            "An answer that must have a form (JSON, a forced or a strict tool call) cannot go on from one the client began.",
+        ));
+    }
+    let shared = Arc::clone(inner);
+    let shape = shape.clone();
+    let in_thinking = prompt.ends_in_thinking;
+    tokio::task::spawn_blocking(move || shape.mask(shared.codec.as_ref(), in_thinking))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                500,
+                "server_error",
+                "internal_error",
+                "Preparing the form of the answer failed.",
+            )
+        })?
+        .map_err(|e| ApiError::invalid(e.param, e.message))
+}
+
 fn model_json(inner: &Inner, model: &ModelInfo) -> Value {
     json!({
         "id": model.id,
@@ -676,7 +724,7 @@ fn model_json(inner: &Inner, model: &ModelInfo) -> Value {
         "owned_by": "moe",
         "context_length": model.context_length,
         "capabilities": {
-            "grammar": model.capabilities.grammar,
+            "grammar": capabilities(inner, model).grammar,
             "logprobs": model.capabilities.logprobs,
             "max_top_logprobs": model.capabilities.max_top_logprobs,
             "pictures": model.capabilities.pictures.is_some(),
@@ -1881,7 +1929,7 @@ async fn chat_inner(
     let default_effort = inner.codec.default_reasoning_effort();
     let (defaults, _) = resolve_defaults(inner, Some(&model.id));
     let mut params = raw.into_params(&ParseContext {
-        capabilities: model.capabilities,
+        capabilities: capabilities(inner, model),
         background: inner.config.background,
         priority: inner.config.priority,
         reasoning_efforts: &efforts,
@@ -1955,6 +2003,11 @@ async fn chat_inner(
         ));
     }
 
+    let mask = match &params.shape {
+        None => None,
+        Some(shape) => Some(output_mask(inner, shape, &prompt, &params.chat).await?),
+    };
+
     let waiting = Instant::now();
     let mut permit = acquire_slot(inner, params.background).await?;
     log.queue = waiting.elapsed();
@@ -2015,7 +2068,8 @@ async fn chat_inner(
             },
             conversation: params.conversation,
             logprobs: params.logprobs,
-            grammar: params.grammar.clone(),
+            grammar: params.shape.as_ref().and_then(|s| s.grammar.clone()),
+            mask,
             prediction,
             copy_texts,
             draft: params.draft,

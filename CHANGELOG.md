@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The server can keep answers to a form: JSON by `response_format`, forced tool calls by `tool_choice`, and strict tool
+  arguments. Off by default (`MOE_STRUCTURED_OUTPUT=1`); without it such requests are refused as before. Requests that ask
+  for no form are computed as before. See [structured output](docs/server.md#structured-output).
+
 ## 0.3.1
 
 **This build has not run on a Radeon.** The [verification report](docs/verification-0.3.1.md) includes

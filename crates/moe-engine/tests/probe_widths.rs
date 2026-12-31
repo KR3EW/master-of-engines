@@ -163,6 +163,7 @@ fn guest(seed: u32, tokens: u32, comes: usize) -> Guest {
             background: false,
             urgent: false,
             pictures: Vec::new(),
+            mask: None,
         },
         comes,
         leaves: usize::MAX,
