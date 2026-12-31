@@ -149,3 +149,154 @@ fn too_little_memory_is_known_before_the_work() {
     );
     assert!(files(&dir).is_empty());
 }
+
+const WEIGHTS: &str = "consolidated.safetensors";
+
+/// A copy of the model, written anew: with times of its own.
+fn copy(model: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for name in ["params.json", "tekken.json", WEIGHTS] {
+        let bytes = std::fs::read(model.join(name)).unwrap();
+        let _ = std::fs::remove_file(to.join(name));
+        std::fs::write(to.join(name), bytes).unwrap();
+    }
+}
+
+fn pack_of(dir: &Path) -> PathBuf {
+    let is_pack = |f: &PathBuf| f.extension().is_some_and(|e| e == "moepack");
+    files(dir).into_iter().find(is_pack).unwrap()
+}
+
+/// The file beside the packed weights that says what they were made from.
+fn record_of(dir: &Path) -> Option<PathBuf> {
+    let is_record = |f: &PathBuf| f.to_string_lossy().ends_with(".sources.json");
+    files(dir).into_iter().find(is_record)
+}
+
+/// Turns the values around within every block of 32, in all packed matrices the key of the file
+/// does not look at, and gives the file its old time back.
+fn train_further(model: &Path) -> (usize, usize) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let checkpoint = moe_format::MistralCheckpoint::open(model).unwrap();
+    let recipe = moe_pack::Recipe::fast_v0();
+    let file = &checkpoint.catalog().files()[0];
+    let header = file.file_len() - file.data_len();
+    let (mut changed, mut all) = (Vec::new(), 0);
+    for tensor in file.tensors() {
+        if moe_format::weights::weight_of_scale(&tensor.name).is_some() {
+            continue;
+        }
+        let weight = checkpoint.weight_by_name(&tensor.name).unwrap();
+        let format = moe_pack::recipe_format(&checkpoint, &recipe, &weight);
+        if format == moe_pack::PackFormat::Keep {
+            continue;
+        }
+        all += 1;
+        let sampled = (0..16).any(|i| {
+            let at = (file.data_len() - 4096) * i / 15;
+            at < tensor.end && tensor.begin < at + 4096
+        });
+        if !sampled {
+            let turned: Vec<u8> = weight
+                .raw()
+                .chunks(64)
+                .flat_map(|block| block.chunks(2).rev().flatten().copied())
+                .collect();
+            changed.push((header + tensor.begin, turned));
+        }
+    }
+    drop(checkpoint);
+    let path = model.join(WEIGHTS);
+    let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+    for (at, bytes) in &changed {
+        file.seek(SeekFrom::Start(*at)).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+    file.set_modified(time).unwrap();
+    (changed.len(), all)
+}
+
+/// Another model under the same names, with the same sizes, the same key and the same time of its
+/// last change must not get the packed weights of the old one.
+#[test]
+fn a_model_that_was_trained_further_is_packed_anew() {
+    let Some(tiny) = model_dir() else { return };
+    let base = TempDir::new("moe-accuracy-trained").unwrap();
+    let (model, dir) = (base.path().join("model"), base.path().join("cache"));
+    copy(&tiny, &model);
+    let (_, states) = run("", &model, &dir);
+    assert_eq!(states.last().unwrap(), "done", "{states:?}");
+    let pack = pack_of(&dir);
+    let old = std::fs::read(&pack).unwrap();
+
+    let (changed, all) = train_further(&model);
+    assert_eq!((changed, all), (62, 63));
+    let out = moe("", &model, &dir).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("made from other weights"), "{log}");
+    assert!(log.contains("\"state\":\"done\""), "{log}");
+    assert_eq!(pack_of(&dir), pack, "the key is the same");
+    let new = std::fs::read(&pack).unwrap();
+    assert!(new != old);
+    // What a machine without the old file makes.
+    let fresh = base.path().join("fresh");
+    run("", &model, &fresh);
+    assert!(std::fs::read(pack_of(&fresh)).unwrap() == new);
+    assert_eq!(run("", &model, &dir).1, ["used"]);
+}
+
+/// A copy has other times. It is read once, with a word about it, and nothing is packed.
+#[test]
+fn a_copy_of_the_model_is_not_packed_anew() {
+    let Some(tiny) = model_dir() else { return };
+    let base = TempDir::new("moe-accuracy-copy").unwrap();
+    let (model, dir) = (base.path().join("model"), base.path().join("cache"));
+    let (made, _) = run("", &tiny, &dir);
+    let time = |f: &Path| std::fs::metadata(f).unwrap().created().ok();
+    let before = time(&pack_of(&dir));
+    copy(&tiny, &model);
+    let (again, states) = run("", &model, &dir);
+    assert_eq!(states, ["checking", "used"]);
+    assert_eq!(again["tokens"], made["tokens"]);
+    assert_eq!(run("", &model, &dir).1, ["used"]);
+    assert_eq!(time(&pack_of(&dir)), before);
+}
+
+/// A file of 0.3.1 has no record; a damaged one is none. It is used if it was made after the last
+/// change of the weights, and packed anew if that is not sure. That it was used since says nothing.
+#[test]
+fn without_a_record_the_older_weights_win() {
+    let Some(tiny) = model_dir() else { return };
+    let base = TempDir::new("moe-accuracy-old").unwrap();
+    let (model, dir) = (base.path().join("model"), base.path().join("cache"));
+    copy(&tiny, &model);
+    run("", &model, &dir);
+    if std::fs::metadata(pack_of(&dir)).unwrap().created().is_err() {
+        eprintln!("skipped: this file system does not tell when a file was made");
+        return;
+    }
+    for damaged in [false, true] {
+        let spoil = || {
+            let Some(record) = record_of(&dir) else {
+                return;
+            };
+            std::fs::remove_file(&record).unwrap();
+            if damaged {
+                std::fs::write(&record, "{\"version\": 1, \"cac").unwrap();
+            }
+        };
+        spoil();
+        assert_eq!(run("", &model, &dir).1, ["used"]);
+        copy(&tiny, &model);
+        let used = std::fs::File::options().append(true).open(pack_of(&dir));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        used.unwrap().set_modified(later).unwrap();
+        spoil();
+        let (_, states) = run("", &model, &dir);
+        assert_eq!(states.last().unwrap(), "done", "{states:?}");
+        assert!(record_of(&dir).is_some());
+        assert_eq!(run("", &model, &dir).1, ["used"]);
+    }
+}

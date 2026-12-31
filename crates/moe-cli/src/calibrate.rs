@@ -304,8 +304,20 @@ pub fn sequences(tokenizer: &Tekken) -> Result<Vec<Vec<u32>>, String> {
         .collect()
 }
 
-/// The file of `recipe` if it is there and whole. `Ok(None)`: there is none; an error: it is
-/// damaged and has to be made again.
+/// Says before weight files are read once more why, and how much: a start never takes longer
+/// without a word.
+fn reading(name: &str) -> impl FnMut(&str, u64) {
+    move |why, bytes| {
+        say(
+            &json!({"event": "accuracy", "state": "checking", "weights": name, "reason": why,
+            "bytes": bytes,
+            "message": "Reading the weights these were packed from once more, to know whether they are still the same. If not, they are packed again."}),
+        );
+    }
+}
+
+/// The file of `recipe` if it is there, whole and made from these weights. `Ok(None)`: there is
+/// none; an error: it has to be made again.
 fn open(
     checkpoint: &MistralCheckpoint,
     recipe: &Recipe,
@@ -317,11 +329,18 @@ fn open(
     let Some(cache) = found else {
         return Ok(None);
     };
-    cache.read_and_verify().map_err(|e| e.to_string())?;
+    cache
+        .check_sources(checkpoint, &mut reading(&recipe.name))
+        .and_then(|_| cache.read_and_verify())
+        .map_err(|e| e.to_string())?;
     for (file, bytes) in cache.tidy_others(moe_pack::tidy::KEEP_BYTES) {
         crate::prepare::removed(&file, bytes);
     }
     Ok(Some(Arc::new(cache)))
+}
+
+fn rejected(name: &str, why: &str) {
+    say(&json!({"event": "accuracy", "state": "rejected", "weights": name, "reason": why}));
 }
 
 /// Whether the directory has what 0.2.1-rc.1 made for `--accuracy fast`. It is not used: its
@@ -454,13 +473,17 @@ pub fn choose(
         }
     }
     // The next best weights that are there.
-    if let Some(recipe) = wanted.instead
-        && let Ok(Some(cache)) = open(&checkpoint, &recipe, &dir)
-    {
-        args.packed = Some(Packed {
-            recipe,
-            cache: Some(cache),
-        });
+    if let Some(recipe) = wanted.instead {
+        match open(&checkpoint, &recipe, &dir) {
+            Ok(Some(cache)) => {
+                args.packed = Some(Packed {
+                    recipe,
+                    cache: Some(cache),
+                });
+            }
+            Ok(None) => {}
+            Err(e) => rejected(&recipe.name, &e),
+        }
     }
     let now = args
         .packed
@@ -669,7 +692,20 @@ pub fn make_all(model: &Path, args: &mut BackendArgs) -> Result<Value, String> {
         None => None,
         Some(p) => {
             let dir = directory(args)?;
-            let there = matches!(open(&checkpoint, &p.recipe, &dir), Ok(Some(_)));
+            let there = match open(&checkpoint, &p.recipe, &dir) {
+                Ok(Some(cache)) => {
+                    // Nobody waits for a server here.
+                    if !cache.has_record() {
+                        record(&checkpoint, &cache);
+                    }
+                    true
+                }
+                Ok(None) => false,
+                Err(why) => {
+                    rejected(&p.recipe.name, &why);
+                    false
+                }
+            };
             out["weights"] = json!({"name": p.recipe.name, "directory": dir, "made": !there});
             (!there).then(|| (p.recipe.clone(), dir))
         }
@@ -728,6 +764,49 @@ pub fn make_all(model: &Path, args: &mut BackendArgs) -> Result<Value, String> {
     }
     out["seconds"] = clock.elapsed().as_secs_f64().into();
     Ok(out)
+}
+
+/// Gives a file of an earlier version the record of what it was made from.
+fn record(checkpoint: &MistralCheckpoint, cache: &PackCache) {
+    let name = &cache.recipe().name;
+    let mut reading = |why: &str, bytes: u64| {
+        say(
+            &json!({"event": "accuracy", "state": "recording", "weights": name, "reason": why,
+            "bytes": bytes,
+            "message": "Reading the weights these were packed from once. From then on a copy of the model needs no new packing."}),
+        );
+    };
+    match cache.record_sources(checkpoint, &mut reading) {
+        Ok(()) => say(&json!({"event": "accuracy", "state": "recorded", "weights": name})),
+        Err(e) => say(
+            &json!({"event": "accuracy", "state": "not_recorded", "weights": name,
+            "reason": e.to_string(), "message": "The next start tries again."}),
+        ),
+    }
+}
+
+/// [`record`] beside a server that runs already, on a few cores and not while it computes. No
+/// start waits for this. `first`: the first part of the file its weights came from.
+pub fn record_later(model: &Path, first: &Path) {
+    let unrecorded = |c: &PackCache| !c.has_record();
+    let Some(cache) = PackCache::open_path(first).ok().filter(unrecorded) else {
+        return;
+    };
+    beside_a_server();
+    let model = model.to_owned();
+    let work = move || match MistralCheckpoint::open(&model) {
+        Ok(checkpoint) => record(&checkpoint, &cache),
+        Err(e) => failed(&e.to_string()),
+    };
+    let started = std::thread::Builder::new()
+        .name("moe-record".into())
+        .spawn(move || {
+            crate::prepare::step_back();
+            moe_ref::calibrate::on_cores(crate::prepare::CORES, crate::prepare::step_back, work)
+        });
+    if let Err(e) = started {
+        failed(&e.to_string());
+    }
 }
 
 /// Nothing of this work needs the device: the first step hands it to a thread.

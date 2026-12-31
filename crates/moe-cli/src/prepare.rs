@@ -530,6 +530,7 @@ fn tidy(own: &Path, keep: u64) {
         }
         if std::fs::remove_file(&path).is_ok() {
             total -= bytes;
+            moe_pack::sources::forget(&path);
             removed(&path, bytes);
         }
     }
