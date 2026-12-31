@@ -307,3 +307,30 @@ fn an_early_server_uses_no_kernel_before_its_two_rounds() {
         }
     }
 }
+
+/// The same with memory that grows: the server opens when conversations of the first size are
+/// proven as ever, and the later rounds run the prompt kernels of the longer ones.
+#[test]
+fn a_growing_server_opens_before_its_longer_sizes_are_proven() {
+    for (setting, users) in [
+        ("grow-f32/c262144/p4096", "1"),
+        ("grow-f32/c262144/p4096", "8"),
+        ("grow-fp8/c262144/p4096", "1"),
+    ] {
+        let dir = TempDir::new("open-at-grow").unwrap();
+        let text = moe_kernels(
+            &dir.path().join("sources"),
+            &["--only", setting, "--rounds", users, "--open-at", "24576"],
+        );
+        for step in [
+            "rounds: ",
+            "requests before: ",
+            "later rounds: ",
+            "requests after: ",
+        ] {
+            let proven = text.lines().find(|l| l.starts_with(step));
+            println!("{setting}, {users}: {proven:?}");
+            assert!(proven.is_some(), "{step}");
+        }
+    }
+}

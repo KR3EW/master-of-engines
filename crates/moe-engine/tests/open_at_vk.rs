@@ -7,11 +7,30 @@
 use moe_core::Backend;
 use moe_core::prefill::PrefillRequest;
 use moe_engine::{Engine, EngineConfig, Finish, Policy, Request, SamplerParams};
+use moe_vk::backend::memory::GrowOptions;
 use moe_vk::backend::{LaterProof, VkBackend, VkOptions};
 
 const PROVEN: u64 = 1024;
 
 fn open() -> Option<VkBackend> {
+    open_with(None)
+}
+
+/// Memory that grows in these sizes, the first of them the proven one.
+fn growing() -> GrowOptions {
+    GrowOptions {
+        tokens: 16_384,
+        host_reserve: 0,
+        host_floor: 0,
+        classes: vec![PROVEN as u32, 2048, 4096],
+        segment_pages: 4,
+        idle_release: None,
+        draft_window: None,
+        machine: None,
+    }
+}
+
+fn open_with(grow: Option<GrowOptions>) -> Option<VkBackend> {
     let Some(dir) = std::env::var_os("MOE_TINY_MODEL_DIR") else {
         eprintln!("SKIP open_at_vk: MOE_TINY_MODEL_DIR is not set");
         return None;
@@ -24,6 +43,8 @@ fn open() -> Option<VkBackend> {
         ..VkOptions::default()
     };
     options.hold(4, 1);
+    options.device.sparse_buffers = grow.is_some();
+    options.grow = grow;
     match VkBackend::open(std::path::Path::new(&dir), options) {
         Ok(vk) => Some(vk),
         Err(e) => {
@@ -65,11 +86,52 @@ impl LaterProof for Rounds {
     }
 }
 
+/// The same where memory grows: a prompt for each longer size, beside the conversations.
+struct Sizes(u32);
+impl LaterProof for Sizes {
+    fn round(&mut self, vk: &mut VkBackend) -> moe_vk::Result<bool> {
+        self.0 += 1;
+        vk.warm_mode(self.0 < 3);
+        let c = 1 << 40;
+        for class in vk.further_classes() {
+            vk.warm_prefill_class(class)?;
+            vk.open(c)?;
+            let mut task = vk.prefill_begin(PrefillRequest {
+                conversation: c,
+                tokens: tokens(9, 1100),
+                options: moe_core::PassOptions { mtp_context: true },
+                checkpoints_at: vec![1100],
+                outputs: Vec::new(),
+                chunk: 1024,
+            })?;
+            while !vk.prefill_step(&mut task)?.done {}
+            vk.close(c)?;
+        }
+        vk.end_warm_classes()?;
+        Ok(self.0 == 3)
+    }
+    fn serve(&mut self, vk: &mut VkBackend) -> moe_vk::Result<()> {
+        vk.warm_mode(false);
+        Ok(())
+    }
+}
+
 #[test]
 fn an_answer_goes_on_with_the_same_tokens_after_the_rounds() {
+    same_tokens(None);
+}
+
+#[test]
+fn growing_memory_gives_the_same_tokens_after_its_rounds() {
+    same_tokens(Some(growing()));
+}
+
+fn same_tokens(grow: Option<GrowOptions>) {
     let answers = [false, true].map(|staged| {
-        let mut vk = open()?;
-        if staged {
+        let mut vk = open_with(grow.clone())?;
+        if staged && grow.is_some() {
+            vk.prove_later(PROVEN, 1, Box::new(Sizes(0)));
+        } else if staged {
             vk.prove_later(PROVEN, 2, Box::new(Rounds(0)));
         }
         let engine = Engine::start(

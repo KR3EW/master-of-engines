@@ -529,7 +529,13 @@ default.
   conversations may be without waiting. The log has `ready` and `proof` events.
 - Until the last round is over, one place more than there are users is kept free among the
   finished conversations. Without that room the server opens after the whole warm-up, and the
-  log says so. Not with `--grow-context`.
+  log says so.
+- **With `--grow-context` only `--open-at 24576` goes.** Up to there the warm-up before the server opens is
+  the same as without the option, write passes and drafts included. What comes later are the prompts for the
+  longer sizes of the buffers for reading (131,072 tokens and the full context), three rounds as well. The
+  memory for them is kept free of conversations until then. If other programs take it, finished
+  conversations go first; if that is not enough, an idle server tries again, and a request that needs more
+  than 24,576 tokens ends with an error that says so. The others go on.
 
 With `awake`, as in the profile, one core of the processor wakes for `awake_us` microseconds
 every `every_us` while the GPU computes. With an idle processor the

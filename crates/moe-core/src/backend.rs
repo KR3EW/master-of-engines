@@ -733,7 +733,9 @@ pub trait Backend {
     }
 
     /// One round of the proof. The caller calls it between passes, with no prompt under way;
-    /// conversations keep their state. An error means the device must not go on.
+    /// conversations keep their state. An error means the device must not go on, except one that
+    /// begins like those of a prompt without memory: then nothing was proven, and the round is
+    /// due again when there is room.
     fn prove_longer(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }

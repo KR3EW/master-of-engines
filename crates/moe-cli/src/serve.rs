@@ -271,8 +271,8 @@ pub struct Args {
     /// Open the server as soon as conversations of up to this many tokens are proven on the
     /// device. Longer ones are proven when no request is there; a request that needs one
     /// waits for it, and so do the others meanwhile. `/health` says how far the server is
-    /// (`ready_up_to_tokens`). Needs --device-profile; not with --grow-context. Default:
-    /// everything is proven before the server opens.
+    /// (`ready_up_to_tokens`). Needs --device-profile; with --grow-context only 24576 goes.
+    /// Default: everything is proven before the server opens.
     #[arg(long, value_name = "TOKENS")]
     open_at: Option<u32>,
     /// If the memory of the machine runs out, let the system end this server before other
@@ -743,6 +743,8 @@ fn count_places(args: &Args, backend: &mut model::BackendArgs) -> Result<(), Str
         // The later rounds take places of finished conversations, and two must be left.
         let needed = model::proof_places(backend.users.unwrap_or(1)) as u32 + 2;
         if let (Some(_), Some(held)) = (backend.open_at, backend.hold)
+            // Memory that grows holds what fits, not a number of conversations.
+            && !backend.grow_context
             && held < needed
         {
             log(
