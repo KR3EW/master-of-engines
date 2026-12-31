@@ -329,6 +329,7 @@ impl VkBackend {
             .draft_store()
             .is_some_and(|(s, _)| s.free_pages() >= keep.min(n) + n)
         {
+            self.discard()?;
             let VkBackend {
                 gpu, mtp, memory, ..
             } = self;
@@ -635,7 +636,9 @@ impl VkBackend {
             return Ok(true);
         }
         self.reclaim();
-        Ok(self.have_pages(self.pages_for(tokens))? && self.have_states(self.working_states())?)
+        // A pass that ran ahead has its states already: it is the next one, or makes way for it.
+        let states = self.working_states().saturating_sub(self.states_ahead());
+        Ok(self.have_pages(self.pages_for(tokens))? && self.have_states(states)?)
     }
 
     /// Gives the buffers for reading prompts back if nothing is being read.
@@ -810,6 +813,8 @@ impl VkBackend {
                 return Ok(());
             };
             let first = last as u32 * n as u32;
+            // The rows of a pass that ran ahead are laid out for the pages as they are.
+            self.discard()?;
             let VkBackend { gpu, attn, mtp, .. } = self;
             let stores = attn
                 .iter_mut()

@@ -145,6 +145,29 @@ fn a_pass_that_ran_ahead_is_used() {
     assert_eq!(b.joined_passes(), (before.0 + 1, before.1));
 }
 
+/// Memory goes back to the machine between a draft and its pass, and the pages move: the answer
+/// goes on.
+#[test]
+fn memory_that_goes_back_does_not_end_the_answer() {
+    let Some(mut b) = joined(large(), FAST) else {
+        return;
+    };
+    // Another conversation came and went, and left free segments. Its passes dropped the pass
+    // that ran ahead, so there is a new one.
+    b.open(2).unwrap();
+    for _ in 0..300 {
+        let requests = rows(&b, 2, &[5; 8]);
+        b.forward(&requests, &OPTIONS).unwrap();
+        b.commit(&(0..8).collect::<Vec<_>>()).unwrap();
+    }
+    b.close(2).unwrap();
+    b.mtp_draft_with(1, 0, 1, &mut Known).unwrap();
+    let before = b.memory_state().unwrap().returned;
+    b.give_back(0).unwrap();
+    assert!(b.memory_state().unwrap().returned > before);
+    write(&mut b, &[0, 0]).unwrap();
+}
+
 /// A pass that is stopped has copied the rows that waited. Copying them once more would take
 /// what the pass wrote into their slots.
 #[test]
@@ -209,6 +232,29 @@ fn a_pass_that_outgrows_one_submission_loses_no_row() {
     let ran = b.gpu().counters.passes > before;
     assert!(ran || waits(&mut b), "no copy was made, and none waits");
     assert_eq!(draft.unwrap().tokens.len(), 1);
+}
+
+/// The states of a pass that ran ahead are those the next pass would take.
+#[test]
+fn a_pass_that_ran_ahead_takes_no_room_from_the_next() {
+    let machine: Machine = (64u64 << 30).into();
+    let Some(mut b) = joined(Some(machine.clone()), FAST) else {
+        return;
+    };
+    write(&mut b, &[0, 0]).unwrap();
+    // From now on nobody gets more memory.
+    machine.set(0);
+    let mut held = Vec::new();
+    while b.make_room(16).unwrap() {
+        held.push(b.checkpoint(1).unwrap());
+    }
+    held.pop();
+    assert!(b.make_room(16).unwrap());
+    b.mtp_draft_with(1, 0, 1, &mut Known).unwrap();
+    assert!(b.make_room(16).unwrap(), "with a pass that ran ahead");
+    let before = b.joined_passes().0;
+    write(&mut b, &[0, 0]).unwrap();
+    assert_eq!(b.joined_passes().0, before + 1);
 }
 
 /// Seconds per kernel with which a chain needs several submissions of [`SMALL`] and one of the

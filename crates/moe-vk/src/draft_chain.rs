@@ -626,6 +626,12 @@ impl VkBackend {
         Ok(Some(a.pass))
     }
 
+    /// Recurrent states a pass that ran ahead holds.
+    pub(super) fn states_ahead(&self) -> u32 {
+        let slots = self.ahead.iter().flat_map(|a| &a.pending.slots);
+        slots.filter(|s| **s != NO_SLOT).count() as u32
+    }
+
     /// Passes that ran in one submission with their draft, and those computed for nothing.
     pub fn joined_passes(&self) -> (u64, u64) {
         (self.joined_passes, self.joined_missed)
