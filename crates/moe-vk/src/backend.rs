@@ -5387,11 +5387,15 @@ impl Backend for VkBackend {
     }
 
     fn tokens_left(&self) -> u64 {
-        VkBackend::tokens_left(self, false)
+        VkBackend::tokens_left(self, None)
     }
 
     fn tokens_left_reading(&self) -> u64 {
-        VkBackend::tokens_left(self, true)
+        VkBackend::tokens_left(self, Some(0))
+    }
+
+    fn tokens_left_to_read(&self, end: u64) -> u64 {
+        VkBackend::tokens_left(self, Some(end))
     }
 
     fn make_room(&mut self, tokens: u64) -> Result<bool> {
@@ -5406,7 +5410,7 @@ impl Backend for VkBackend {
             && self.prefill_busy.is_empty()
             && self.prefill_blocked.is_none()
             && (self.memory.is_none() || self.prefill.is_some());
-        Ok(open && self.have_room(rows as u64)?)
+        Ok(open && self.have_room(rows as u64)? && self.chain_has_buffers(rows))
     }
 
     fn tend_memory(&mut self, idle: bool) -> Result<bool> {

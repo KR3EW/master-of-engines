@@ -2492,7 +2492,9 @@ impl<B: Backend> Worker<B> {
         let idle: usize = idle.map(|rec| rec.tokens.len()).sum();
         let answer = answer_room(&waiting.0, waiting.1.written());
         let need = waiting.0.prompt.len() as u64 + u64::from(answer);
-        let there = core.backend.tokens_left_reading();
+        let there = core
+            .backend
+            .tokens_left_to_read(waiting.0.prompt.len() as u64);
         there.saturating_add(idle as u64) >= promised.saturating_add(need)
     }
 
@@ -2845,14 +2847,15 @@ impl<B: Backend> Worker<B> {
         // The full reserve again, unless it is still needed.
         core.backend.dip_into_reserve(false);
         let (held, promised) = promises(&self.jobs, core);
-        while core.backend.tokens_left_reading() < need.saturating_add(promised) {
+        let end = request.prompt.len() as u64;
+        while core.backend.tokens_left_to_read(end) < need.saturating_add(promised) {
             if free_one(core, &mut self.lot, self.clock, true, true) {
                 continue;
             }
             if fetching || waits_to_be_saved(core).is_some() {
                 return Room::Later;
             }
-            let left = core.backend.tokens_left_reading();
+            let left = core.backend.tokens_left_to_read(end);
             // The request in the background gives way ([`Worker::drop_background`]), also one that
             // was broken off while it was read. Then this is asked again.
             let gives_way = !request.background
