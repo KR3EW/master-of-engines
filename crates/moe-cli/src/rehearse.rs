@@ -35,6 +35,10 @@ pub struct Args {
     /// Write logits with these switches (`moe logits`) instead of opening a server.
     #[arg(long, conflicts_with = "tune")]
     logits: bool,
+    /// Count the memory the start asks the device for and compare it with the memory plan. Large
+    /// buffers are numbers only.
+    #[arg(long, conflicts_with_all = ["tune", "logits"])]
+    memory: bool,
     /// Go through what `moe tune` does between its measurements instead.
     #[arg(long, conflicts_with = "with")]
     tune: bool,
@@ -358,6 +362,9 @@ pub fn run(args: &Args) -> Result<String, String> {
     let with: Vec<&str> = args.with.split('+').filter(|w| !w.is_empty()).collect();
     let scratch = crate::kernels::Scratch::new("moe-rehearse");
     moe_vk::null_driver::enable(moe_vk::device::WALK_DEVICES[0]);
+    if args.memory {
+        moe_vk::null_driver::count_memory();
+    }
     let model = scratch.0.join("model");
     std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
     crate::kernels::write_headers(&model)?;

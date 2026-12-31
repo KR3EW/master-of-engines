@@ -1297,6 +1297,10 @@ impl Buf {
             )));
         };
         let Some(bound) = &self.bound else {
+            if crate::null_driver::only_counted(self.size) {
+                f(vec![0u8; len].as_mut_ptr(), 0, len);
+                return Ok(());
+            }
             // SAFETY: the mapping covers the whole buffer, range checked above.
             f(unsafe { self.ptr.add(offset as usize) }, 0, len);
             return Ok(());
@@ -1309,6 +1313,13 @@ impl Buf {
                 )));
             };
             let take = (o + n).min(end) - at;
+            if p.is_null() {
+                // A segment that is only counted ([`crate::null_driver::count_memory`]).
+                let mut none = vec![0u8; take as usize];
+                f(none.as_mut_ptr(), (at - offset) as usize, take as usize);
+                at += take;
+                continue;
+            }
             // SAFETY: `at` lies inside this mapped range and `take` ends in it.
             f(
                 unsafe { p.add((at - o) as usize) },
@@ -2116,6 +2127,7 @@ impl Gpu {
 
     /// Creates a zero-initialised, host-visible storage buffer in the
     /// memory type chosen for weights and device-side work.
+    #[track_caller]
     pub fn create_buffer(&mut self, bytes: u64) -> Result<BufferId> {
         self.alloc(bytes, true, false)
     }
@@ -2123,12 +2135,14 @@ impl Gpu {
     /// Like [`Gpu::create_buffer`], but the host does not touch the pages:
     /// the content is undefined until something is uploaded. For arena chunks,
     /// so that the CPU never writes pages the device will read at full rate.
+    #[track_caller]
     pub fn create_buffer_uninit(&mut self, bytes: u64) -> Result<BufferId> {
         self.alloc(bytes, false, false)
     }
 
     /// Creates a zero-initialised buffer for data the host exchanges with the
     /// device every pass (see [`DeviceConfig::io_host_cached`]).
+    #[track_caller]
     pub fn create_io_buffer(&mut self, bytes: u64) -> Result<BufferId> {
         self.alloc(bytes, true, true)
     }
@@ -2212,6 +2226,7 @@ impl Gpu {
     /// [`crate::headroom::WAIT`]; an error that says what is short otherwise. Checks nothing
     /// where the driver of the card reports nothing.
     pub fn wait_for_room(&self, need: u64) -> Result<()> {
+        crate::null_driver::note_need(need);
         let Some(source) = &self.source else {
             return Ok(());
         };
@@ -2228,6 +2243,7 @@ impl Gpu {
         self.source.as_ref()
     }
 
+    #[track_caller]
     fn alloc(&mut self, bytes: u64, zero: bool, io: bool) -> Result<BufferId> {
         let size = bytes.max(16).next_multiple_of(16);
         if size > self.caps.max_buffer_bytes() {
@@ -2345,6 +2361,7 @@ impl Gpu {
                 }
             }
         };
+        crate::null_driver::note(vb.mem, size, std::panic::Location::caller());
         self.bufs.push(Some(vb));
         Ok(BufferId(self.bufs.len() as u32 - 1))
     }

@@ -871,6 +871,12 @@ pub fn run(args: &Args) -> Result<String, String> {
     if let Some(plan) = &loaded.memory_plan {
         log(&json!({"event": "memory_plan", "plan": plan}));
     }
+    if let Some(c) = moe_vk::null_driver::counted_memory() {
+        log(
+            &json!({"event": "counted_memory", "peak": c.peak, "expected": c.expected,
+            "at_peak": c.at_peak}),
+        );
+    }
     let mut engine_config = model::engine_config(&loaded, draft);
     if backend.profile.is_some() || backend.users.is_some() {
         let users = backend.users.unwrap_or(1) as usize;
@@ -975,6 +981,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     let rehearsal = backend.rehearsal;
     if rehearsal
         && backend.grow_context
+        && !moe_vk::null_driver::counts_memory()
         && let model::AnyBackend::Vulkan(vk) = &mut loaded.backend
     {
         let users = backend.users.unwrap_or(1) as usize;
