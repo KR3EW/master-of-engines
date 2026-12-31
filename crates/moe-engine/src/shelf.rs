@@ -608,7 +608,8 @@ impl Shelf {
         h.finalize().into()
     }
 
-    fn chain(&self, before: Option<&Name>, tokens: &[u32]) -> Name {
+    /// `owner` counts where a chain begins, and so for every name in it.
+    fn chain(&self, owner: Option<u64>, before: Option<&Name>, tokens: &[u32]) -> Name {
         let mut h = Sha256::new();
         h.update(self.names);
         match before {
@@ -617,6 +618,10 @@ impl Shelf {
                 h.update([0; 32]);
                 h.update((self.config.page as u64).to_le_bytes());
                 h.update(self.config.origin.as_bytes());
+                if let Some(owner) = owner {
+                    h.update(b"owner");
+                    h.update(owner.to_le_bytes());
+                }
             }
         }
         h.update((tokens.len() as u64).to_le_bytes());
@@ -628,27 +633,36 @@ impl Shelf {
 
     /// The names of the whole pages of `tokens`.
     pub fn page_names(&self, tokens: &[u32]) -> Vec<Name> {
+        self.page_names_of(None, tokens)
+    }
+
+    fn page_names_of(&self, owner: Option<u64>, tokens: &[u32]) -> Vec<Name> {
         let mut out: Vec<Name> = Vec::with_capacity(tokens.len() / self.config.page);
         for page in tokens.chunks_exact(self.config.page) {
-            out.push(self.chain(out.last(), page));
+            out.push(self.chain(owner, out.last(), page));
         }
         out
     }
 
     /// The state after all of `tokens`.
     pub fn point(&self, tokens: &[u32]) -> Point {
-        let pages = self.page_names(tokens);
+        self.point_of(None, tokens)
+    }
+
+    /// The same for an owner: the names of one are never those of another, nor those without.
+    pub fn point_of(&self, owner: Option<u64>, tokens: &[u32]) -> Point {
+        let pages = self.page_names_of(owner, tokens);
         let rest = &tokens[pages.len() * self.config.page..];
         Point {
-            name: self.state_name(pages.last(), rest),
+            name: self.state_name(owner, pages.last(), rest),
             len: tokens.len(),
             pages,
         }
     }
 
     /// The name of the state after the pages up to `last` and the tokens behind them.
-    fn state_name(&self, last: Option<&Name>, rest: &[u32]) -> Name {
-        let mut name = self.chain(last, rest);
+    fn state_name(&self, owner: Option<u64>, last: Option<&Name>, rest: &[u32]) -> Name {
+        let mut name = self.chain(owner, last, rest);
         // A state after a whole page is not that page.
         name[0] ^= 0x80;
         name
@@ -684,12 +698,23 @@ impl Shelf {
     /// that goes back farther. What went costs reading more again, never a wrong token. Returns
     /// how many went.
     pub fn drop_superseded(&mut self, point: &Point, tokens: &[u32]) -> usize {
+        self.drop_superseded_of(None, point, tokens)
+    }
+
+    /// The same for the states of an owner.
+    pub fn drop_superseded_of(
+        &mut self,
+        owner: Option<u64>,
+        point: &Point,
+        tokens: &[u32],
+    ) -> usize {
         let before = |p: &Point| {
             let n = p.pages.len();
             p.len < point.len.min(tokens.len())
                 && n <= point.pages.len()
                 && p.pages.last() == point.pages[..n].last()
-                && self.state_name(p.pages.last(), &tokens[n * self.config.page..p.len]) == p.name
+                && self.state_name(owner, p.pages.last(), &tokens[n * self.config.page..p.len])
+                    == p.name
         };
         let mut line: Vec<(usize, Name)> = self
             .points
@@ -729,8 +754,13 @@ impl Shelf {
 
     /// The longest state inside `prompt[..limit]` that is complete.
     pub fn best(&self, prompt: &[u32], limit: usize) -> Option<Point> {
+        self.best_of(None, prompt, limit)
+    }
+
+    /// The same among the states of an owner.
+    pub fn best_of(&self, owner: Option<u64>, prompt: &[u32], limit: usize) -> Option<Point> {
         let limit = limit.min(prompt.len());
-        let pages = self.page_names(&prompt[..limit]);
+        let pages = self.page_names_of(owner, &prompt[..limit]);
         let mut found: Vec<&Entry> = self
             .points
             .values()
@@ -744,7 +774,7 @@ impl Shelf {
         found
             .into_iter()
             .find(|e| {
-                self.point(&prompt[..e.point.len]).name == e.point.name
+                self.point_of(owner, &prompt[..e.point.len]).name == e.point.name
                     && self.has_point(&e.point.name)
             })
             .map(|e| e.point.clone())

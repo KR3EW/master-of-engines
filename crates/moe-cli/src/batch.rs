@@ -673,6 +673,7 @@ fn one(
             prediction: Vec::new(),
             copy_texts: Vec::new(),
             cache_key: None,
+            common: false,
             draft: None,
             pass_rule: None,
             background: false,

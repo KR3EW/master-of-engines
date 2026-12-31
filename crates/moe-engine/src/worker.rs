@@ -109,6 +109,13 @@ pub(crate) struct ConvRec<C> {
     pub(crate) begun: bool,
 }
 
+/// Whether a request under `key` may know of what was read under `owner`. With `separate`
+/// ([`EngineConfig::separate_keys`]) every request from outside has a key, a random one if it came
+/// without ([`Worker::enqueue`]); what has none is a beginning of the operator, for everybody.
+pub(crate) fn visible(separate: bool, owner: Option<u64>, key: Option<u64>) -> bool {
+    !separate || owner.is_none() || owner == key
+}
+
 impl<C> ConvRec<C> {
     /// An empty record, busy.
     pub(crate) fn new(key: Option<u64>, clock: u64) -> Self {
@@ -1308,6 +1315,8 @@ struct Worker<B: Backend> {
     to_settle: Option<u64>,
     settling: Option<Settling>,
     pictures: PictureShelf,
+    /// Keys given to requests that came without one ([`EngineConfig::separate_keys`]).
+    nameless: std::collections::HashSet<u64>,
     totals: Totals,
     stats: Arc<Mutex<EngineStats>>,
     queued: Arc<AtomicUsize>,
@@ -1851,6 +1860,7 @@ impl<B: Backend> Worker<B> {
         });
         let lot = Lot {
             max_bytes: config.max_parked_bytes,
+            separate: config.separate_keys,
             ..Lot::default()
         };
         let shared = Rc::new(Shared::with_shortlist(shortlist));
@@ -1960,6 +1970,7 @@ impl<B: Backend> Worker<B> {
             next_conv: 1,
             clock: 0,
             lot,
+            nameless: std::collections::HashSet::new(),
             to_settle: None,
             settling: None,
             pictures: PictureShelf::default(),
@@ -1976,6 +1987,19 @@ impl<B: Backend> Worker<B> {
 
     fn enqueue(&mut self, mut request: Request, sink: Box<dyn Sink>, at: Instant) {
         request.urgent &= self.config.priority != Priority::Off;
+        if self.config.separate_keys {
+            if self.idle() && !self.asks_the_disk() {
+                self.nameless.clear();
+            }
+            if request.common {
+                request.cache_key = None;
+            } else if request.cache_key.is_none() {
+                // One of its own: it has to find what was read of it if it is broken off.
+                let key = fresh_seed();
+                self.nameless.insert(key);
+                request.cache_key = Some(key);
+            }
+        }
         if self.config.background && request.background {
             self.background.push_back((request, sink, at));
         } else if self.is_urgent(&request) {
@@ -2293,7 +2317,7 @@ impl<B: Backend> Worker<B> {
     /// Tokens of the prompt that would have to be read now.
     fn unread(&self, waiting: &Waiting) -> usize {
         let prompt = &waiting.0.prompt;
-        (prompt.len() - 1).saturating_sub(self.held_reuse(prompt))
+        (prompt.len() - 1).saturating_sub(self.held_reuse(prompt, waiting.0.cache_key))
     }
 
     /// The waiting request that may pass one with `left` tokens to read, which came at
@@ -2374,7 +2398,7 @@ impl<B: Backend> Worker<B> {
             let fetch = !waiting.1.cancelled()
                 && !self.looked_up.contains(&waiting.2)
                 && self.begun_for(waiting).is_none()
-                && self.may_be_on_disk(&waiting.0.prompt);
+                && self.may_be_on_disk(&waiting.0);
             match (fetch, &mut self.disk) {
                 (true, Some(disk)) => disk.queue.extend(self.waiting.remove(at)),
                 _ => at += 1,
@@ -2499,13 +2523,16 @@ impl<B: Backend> Worker<B> {
         Ok((conv, reuse))
     }
 
-    /// The longest prefix `prompt` shares with any conversation the backend holds (at most
+    /// The longest prefix `prompt` shares with any conversation `key` may know of (at most
     /// all but its last token), whether or not a checkpoint covers it.
-    fn longest_common(&self, prompt: &[u32]) -> usize {
+    fn longest_common(&self, prompt: &[u32], key: Option<u64>) -> usize {
+        let separate = self.config.separate_keys;
         let core = self.core.borrow();
         let limit = prompt.len().saturating_sub(1);
+        let parked = self.lot.parked.iter();
         core.convs
             .values()
+            .filter(|rec| visible(separate, rec.key, key))
             .map(|rec| {
                 rec.tokens
                     .iter()
@@ -2513,7 +2540,11 @@ impl<B: Backend> Worker<B> {
                     .take_while(|(a, b)| a == b)
                     .count()
             })
-            .chain(self.lot.parked.iter().map(|p| p.image.common(prompt)))
+            .chain(
+                parked
+                    .filter(|p| visible(separate, p.key, key))
+                    .map(|p| p.image.common(prompt)),
+            )
             .max()
             .unwrap_or(0)
             .min(limit)
@@ -2527,8 +2558,12 @@ impl<B: Backend> Worker<B> {
         // The last prompt token is the input of the first writing row.
         let limit = prompt.len() - 1;
         let min_reuse = self.config.min_reuse.max(1);
+        let separate = self.config.separate_keys;
         let mut candidates: Vec<Candidate> = Vec::new();
         for (&id, rec) in &core.convs {
+            if !visible(separate, rec.key, key) {
+                continue;
+            }
             // With exact reuse also one that writes: its prompt is read and does not change
             // any more. None is being read when a request is placed ([`Worker::admit`]).
             if rec.busy && !core.exact {
@@ -2592,7 +2627,7 @@ impl<B: Backend> Worker<B> {
             let owned_by_other = core
                 .convs
                 .get(&source)
-                .is_some_and(|rec| rec.key.is_some() && rec.key != key);
+                .is_some_and(|rec| (separate || rec.key.is_some()) && rec.key != key);
             if checkpoint.is_none()
                 && !owned_by_other
                 && let Some(rec) = core.convs.get_mut(&source)
@@ -2793,11 +2828,12 @@ impl<B: Backend> Worker<B> {
         self.blocked = Some(self.jobs.len());
     }
 
-    /// Tokens of `prompt` a conversation here can be continued from.
-    fn held_reuse(&self, prompt: &[u32]) -> usize {
+    /// Tokens of `prompt` a conversation here that `key` may know of can be continued from.
+    fn held_reuse(&self, prompt: &[u32], key: Option<u64>) -> usize {
         let core = self.core.borrow();
         core.convs
             .values()
+            .filter(|rec| visible(self.config.separate_keys, rec.key, key))
             .map(|rec| {
                 let common = rec
                     .tokens
@@ -2815,8 +2851,9 @@ impl<B: Backend> Worker<B> {
             .unwrap_or(0)
     }
 
-    /// Whether looking on the disk for the beginning of `prompt` could save a longer read.
-    fn may_be_on_disk(&self, prompt: &[u32]) -> bool {
+    /// Whether looking on the disk for the beginning of the prompt could save a longer read.
+    fn may_be_on_disk(&self, request: &Request) -> bool {
+        let prompt = &request.prompt;
         if self
             .disk
             .as_ref()
@@ -2828,7 +2865,7 @@ impl<B: Backend> Worker<B> {
         let Some(min) = core.on_disk.as_ref().map(|d| d.min_tokens) else {
             return false;
         };
-        prompt.len() > min && prompt.len() > self.held_reuse(prompt) + min
+        prompt.len() > min && prompt.len() > self.held_reuse(prompt, request.cache_key) + min
     }
 
     /// Whether a request waits until it is known what of its conversation is on disk, or until
@@ -3020,10 +3057,11 @@ impl<B: Backend> Worker<B> {
                 .as_ref()
                 .map_or(0, |d| d.min_tokens);
             disk.send(Order::Find {
+                owner: request.0.cache_key.filter(|_| self.config.separate_keys),
                 prompt: prompt.clone(),
                 // The last prompt token is the input of the first writing row.
                 limit: prompt.len() - 1,
-                above: self.held_reuse(prompt) + min,
+                above: self.held_reuse(prompt, request.0.cache_key) + min,
             });
             disk.fetching = Some(Fetching::new(request));
         }
@@ -3048,7 +3086,7 @@ impl<B: Backend> Worker<B> {
         let Some(f) = disk.fetching.as_ref().filter(|f| f.len > 0) else {
             return;
         };
-        if !f.request.1.cancelled() || self.another_waits_for(disk, &f.request.0.prompt[..f.len]) {
+        if !f.request.1.cancelled() || self.another_waits_for(disk, &f.request.0, f.len) {
             return;
         }
         if let Some(conv) = f.conv {
@@ -3064,20 +3102,23 @@ impl<B: Backend> Worker<B> {
         release_fetched(disk, &mut self.waiting, looked_up, &mut self.blocked);
     }
 
-    /// Whether a request that is still to be looked for on the disk goes on from `tokens` and has
-    /// not nearly as much in memory.
-    fn another_waits_for(&self, disk: &Disk<Waiting>, tokens: &[u32]) -> bool {
+    /// Whether a request that is still to be looked for on the disk goes on from the first `len`
+    /// tokens of the one that `left` and has not nearly as much in memory.
+    fn another_waits_for(&self, disk: &Disk<Waiting>, left: &Request, len: usize) -> bool {
+        let tokens = &left.prompt[..len];
+        let separate = self.config.separate_keys;
         let min = (self.core.borrow().on_disk.as_ref()).map_or(0, |d| d.min_tokens);
         let looks = |w: &&Waiting| !self.looked_up.contains(&w.2) && self.begun_for(w).is_none();
         (disk.queue.iter())
             .chain(self.waiting.iter().filter(looks))
             .chain(&self.background)
             .filter(|w| !w.1.cancelled())
-            .map(|w| &w.0.prompt)
-            .any(|p| {
-                p.len() > tokens.len()
-                    && p.starts_with(tokens)
-                    && self.held_reuse(p) + min < tokens.len()
+            .map(|w| &w.0)
+            .filter(|r| !separate || r.cache_key == left.cache_key)
+            .any(|r| {
+                r.prompt.len() > tokens.len()
+                    && r.prompt.starts_with(tokens)
+                    && self.held_reuse(&r.prompt, r.cache_key) + min < tokens.len()
             })
     }
 
@@ -3217,6 +3258,7 @@ impl<B: Backend> Worker<B> {
     /// Hands one page to the disk, or begins with a conversation. `false`: nothing to do now.
     fn save_step(&mut self, disk: &mut Disk<Waiting>) -> bool {
         let next = self.next_to_save();
+        let separate = self.config.separate_keys;
         let Worker { core, blocked, .. } = self;
         let mut guard = core.borrow_mut();
         let core = &mut *guard;
@@ -3246,6 +3288,7 @@ impl<B: Backend> Worker<B> {
             };
             disk.send(Order::Plan {
                 conv,
+                owner: rec.key.filter(|_| separate),
                 alive: core.convs.keys().copied().collect(),
                 tokens: rec.tokens[..len].to_vec(),
             });
@@ -3519,7 +3562,7 @@ impl<B: Backend> Worker<B> {
             if looked_up.map(|i| self.looked_up.swap_remove(i)).is_none()
                 && !waiting.1.cancelled()
                 && self.begun_for(&waiting).is_none()
-                && self.may_be_on_disk(&waiting.0.prompt)
+                && self.may_be_on_disk(&waiting.0)
             {
                 if let Some(disk) = &mut self.disk {
                     disk.queue.push_back(waiting);
@@ -3569,7 +3612,7 @@ impl<B: Backend> Worker<B> {
                 let (held, bytes) = (self.held_limit(), self.config.max_held_bytes);
                 evict(&mut self.core.borrow_mut(), held, bytes, self.clock);
             }
-            let common = self.longest_common(&request.prompt);
+            let common = self.longest_common(&request.prompt, request.cache_key);
             let first_new = self.next_conv;
             match self.place(&request.prompt, request.cache_key) {
                 Ok((conv, reuse)) => {
@@ -3750,7 +3793,9 @@ impl<B: Backend> Worker<B> {
         self.shared.shortlist.borrow_mut().forget(job.conv);
         let held = self.held_limit();
         self.clock += 1;
-        let keep_state = self.stop_reading(&mut job) && keep_state;
+        // Nobody can go on with a conversation that has no key.
+        let nameless = (job.request.cache_key).is_some_and(|key| self.nameless.remove(&key));
+        let keep_state = self.stop_reading(&mut job) && keep_state && !nameless;
         {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
@@ -3914,11 +3959,16 @@ impl<B: Backend> Worker<B> {
 
     /// A request is there: goes on with an answer being read if the request continues it (it
     /// would read the same rows itself), else gives up at once.
-    fn settle_for(&mut self, prompt: Option<&[u32]>) {
+    fn settle_for(&mut self, request: Option<&Request>) {
         let Some(settling) = &self.settling else {
             return;
         };
-        if prompt.is_some_and(|p| p.starts_with(&settling.tokens)) {
+        let owner = (self.core.borrow().convs.get(&settling.conv)).and_then(|rec| rec.key);
+        let goes_on = |r: &Request| {
+            visible(self.config.separate_keys, owner, r.cache_key)
+                && r.prompt.starts_with(&settling.tokens)
+        };
+        if request.is_some_and(goes_on) {
             while self.settle_step() {}
             return;
         }
@@ -3972,11 +4022,13 @@ impl<B: Backend> Worker<B> {
             let Some(&(end, _)) = rec.checkpoints.last() else {
                 return;
             };
-            if lot.covers(&rec.tokens[..end], clock) {
+            if lot.covers(&rec.tokens[..end], rec.key, clock) {
                 return;
             }
             let started = Instant::now();
-            let known: Vec<_> = lot.parked.iter().map(|p| &p.image).collect();
+            let known = lot.parked.iter();
+            let known = known.filter(|p| visible(lot.separate, p.key, rec.key));
+            let known: Vec<_> = known.map(|p| &p.image).collect();
             let points = worth_parking(&rec.checkpoints);
             match core.backend.save_image(id, &points, &known) {
                 Ok(Some(image)) => {
@@ -4102,11 +4154,15 @@ impl<B: Backend> Worker<B> {
             return false;
         }
         let left = |prompt: &[u32], read: usize| (prompt.len() - 1).saturating_sub(read);
-        let known = self.longest_common(&request.prompt);
+        let known = self.longest_common(&request.prompt, request.cache_key);
         let own = left(&request.prompt, known);
         let others = unread.iter().map(|j| left(&j.request.prompt, j.read));
         let small = own <= JOIN_PROMPT && others.clone().all(|n| n <= JOIN_PROMPT);
         let shared = |j: &&Job| {
+            let separate = self.config.separate_keys;
+            if !visible(separate, j.request.cache_key, request.cache_key) {
+                return 0;
+            }
             let common = j.request.prompt.iter().zip(&request.prompt);
             common.take_while(|(a, b)| a == b).count()
         };
@@ -5398,7 +5454,7 @@ pub(crate) fn run<B: Backend>(
             match command {
                 Some(Command::Generate(request, sink, at)) => {
                     let request = *request;
-                    worker.settle_for(Some(&request.prompt));
+                    worker.settle_for(Some(&request));
                     worker.enqueue(request, sink, at);
                     if !worker.gather(&rx) {
                         break;
@@ -5417,8 +5473,8 @@ pub(crate) fn run<B: Backend>(
         // A request that came back from disk ends the idle time as well: what was begun in it
         // would keep its conversation in use and its memory taken.
         if worker.settling.is_some() {
-            let prompt = worker.waiting.front().map(|w| w.0.prompt.clone());
-            worker.settle_for(prompt.as_deref());
+            let request = worker.waiting.front().map(|w| w.0.clone());
+            worker.settle_for(request.as_ref());
         }
         if let Err(message) = worker.rest(false) {
             worker.proof_failed(&message);

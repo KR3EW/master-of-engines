@@ -166,8 +166,10 @@ pub struct DiskOptions {
 pub(crate) enum Order {
     /// What of a conversation is missing on disk? Holds the state until `State` or `Leave`.
     /// `alive`: the conversations in memory; only of these [`Answer::Gone`] tells.
+    /// `owner`: only questions of the same one find it.
     Plan {
         conv: u64,
+        owner: Option<u64>,
         tokens: Vec<u32>,
         alive: Vec<u64>,
     },
@@ -177,8 +179,10 @@ pub(crate) enum Order {
     State { words: Vec<u32> },
     /// Ends the plan without a state.
     Leave,
-    /// The longest beginning of `prompt[..limit]` that is there and longer than `above`.
+    /// The longest beginning of `prompt[..limit]` of this owner that is there and longer than
+    /// `above`.
     Find {
+        owner: Option<u64>,
         prompt: Vec<u32>,
         limit: usize,
         above: usize,
@@ -622,7 +626,7 @@ fn wrote(before: Traffic, now: Traffic) -> Traffic {
 
 fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answer>, gate: &Gate) {
     let mut reports = Reports::default();
-    let mut writing: Option<(Point, Vec<u32>)> = None;
+    let mut writing: Option<(Point, Vec<u32>, Option<u64>)> = None;
     let mut found: Option<Point> = None;
     let mut waiting: VecDeque<Order> = VecDeque::new();
     // What the engine believes to be there: conversation and state.
@@ -648,12 +652,13 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
         let answer = match order {
             Order::Plan {
                 conv,
+                owner,
                 tokens,
                 alive,
             } => {
                 known.retain(|id, _| alive.contains(id));
                 planned = conv;
-                let point = shelf.point(&tokens);
+                let point = shelf.point_of(owner, &tokens);
                 let there = shelf.has_point(&point.name);
                 let missing = (0..point.pages.len())
                     .filter(|&i| !shelf.has_page(&point.pages[i]))
@@ -662,18 +667,18 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
                 if there {
                     known.insert(conv, point.clone());
                 }
-                writing = Some((point, tokens));
+                writing = Some((point, tokens, owner));
                 Answer::Plan { missing, there }
             }
             Order::Page { index, words } => {
                 let before = shelf.traffic();
                 let result = match &writing {
-                    Some((point, _)) => shelf.put_page(&point.pages[index], &words).map(|_| ()),
+                    Some((point, ..)) => shelf.put_page(&point.pages[index], &words).map(|_| ()),
                     // The plan failed before; this page was under way.
                     None => Err(ShelfError::Limit),
                 };
                 if let Err(e) = &result
-                    && let Some((point, _)) = writing.take()
+                    && let Some((point, ..)) = writing.take()
                 {
                     reports.say("conversation_not_saved", e);
                     shelf.release(&point.name);
@@ -687,11 +692,11 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
             Order::State { words } => {
                 let before = shelf.traffic();
                 let result = match writing.take() {
-                    Some((point, tokens)) => {
+                    Some((point, tokens, owner)) => {
                         let result = shelf.put_point(&point, &words);
                         shelf.release(&point.name);
                         if result.is_ok() {
-                            shelf.drop_superseded(&point, &tokens);
+                            shelf.drop_superseded_of(owner, &point, &tokens);
                             known.insert(planned, point);
                         }
                         result
@@ -707,17 +712,20 @@ fn serve(mut shelf: Shelf, orders: &Receiver<Vec<Order>>, answers: &Sender<Answe
                 }
             }
             Order::Leave => {
-                if let Some((point, _)) = writing.take() {
+                if let Some((point, ..)) = writing.take() {
                     shelf.release(&point.name);
                 }
                 continue;
             }
             Order::Find {
+                owner,
                 prompt,
                 limit,
                 above,
             } => {
-                found = shelf.best(&prompt, limit).filter(|p| p.len > above);
+                found = shelf
+                    .best_of(owner, &prompt, limit)
+                    .filter(|p| p.len > above);
                 if let Some(point) = &found {
                     shelf.hold(point);
                 }
@@ -927,6 +935,7 @@ mod tests {
             shelf.release(&p.name);
         }
         let find = |t: [u32; 3]| Order::Find {
+            owner: None,
             prompt: t.to_vec(),
             limit: 3,
             above: 0,

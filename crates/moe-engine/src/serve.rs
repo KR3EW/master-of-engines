@@ -196,6 +196,7 @@ impl moe_server::Engine for Engine {
             prediction: request.prediction,
             copy_texts: request.copy_texts,
             cache_key: request.conversation,
+            common: false,
             draft: request.draft,
             pass_rule: request.pass_rule.as_deref().and_then(PassRule::from_name),
             background: request.background,

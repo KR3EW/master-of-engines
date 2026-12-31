@@ -236,6 +236,14 @@ pub struct EngineConfig {
     pub max_queue: usize,
     /// A held conversation is only reused if at least this many prompt tokens can be kept.
     pub min_reuse: usize,
+    /// A request goes on only from conversations last used under its own
+    /// [`Request::cache_key`] and from beginnings the operator gave ([`Request::common`]): in the
+    /// backend, in host memory and on disk. One without a key reuses nothing and leaves nothing
+    /// behind. So neither [`Summary::cached_tokens`] nor the time to the first token tells what
+    /// is in a conversation of another key. How much others ask still shows in how long
+    /// everything takes, and a key is only as good as it is hard to guess. Not with
+    /// [`EngineConfig::pictures`]. Off: any common beginning is shared.
+    pub separate_keys: bool,
     /// Reuse prompts only where the answer keeps the tokens of a cold read
     /// ([`crate::ExactReuse`]). `None`: wherever a held conversation agrees.
     pub exact_reuse: Option<crate::ExactReuse>,
@@ -310,6 +318,7 @@ impl Default for EngineConfig {
             disk_silence: Duration::from_secs(30),
             max_queue: 64,
             min_reuse: 4,
+            separate_keys: false,
             exact_reuse: None,
             max_parked_bytes: 0,
             max_picture_bytes: 512 << 20,
@@ -349,6 +358,10 @@ pub struct Request {
     /// conversation last used under the same key is reused first; one under another key is
     /// never taken over, only copied. `None`: placement by the longest common prefix alone.
     pub cache_key: Option<u64>,
+    /// With [`EngineConfig::separate_keys`]: what this prompt leaves may be the beginning of any
+    /// other request, and it has no key. Only for texts of the operator, never for a request
+    /// from outside.
+    pub common: bool,
     /// Drafts for this request: `Some(true)` also with more writing conversations than
     /// [`EngineConfig::draft_conversations`], as far as the rows fit; `Some(false)` never.
     /// `None`: as the engine is set. The output is the same either way.
@@ -382,6 +395,7 @@ impl Request {
             prediction: Vec::new(),
             copy_texts: Vec::new(),
             cache_key: None,
+            common: false,
             draft: None,
             pass_rule: None,
             background: false,
