@@ -109,6 +109,7 @@ fn start(vk: VkBackend, users: usize, shelf: Option<(&Shelf, Keep)>) -> Engine {
                     keep,
                     max_bytes: 8 << 30,
                     max_bytes_per_day: 1 << 40,
+                    keep_free: 0,
                     page: 256,
                     origin: "test".into(),
                 },

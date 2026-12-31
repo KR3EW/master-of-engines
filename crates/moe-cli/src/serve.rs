@@ -38,6 +38,10 @@ struct DiskArgs {
     /// until the next day.
     #[arg(long, value_name = "BYTES", value_parser = model::parse_bytes, default_value = "200G", requires = "disk_dir")]
     disk_bytes_per_day: u64,
+    /// Bytes of that disk that stay free for everything else (suffix K, M, G, T). If less would be
+    /// left nothing more is written, whoever filled it, until there is room again. 0: not looked at.
+    #[arg(long, value_name = "BYTES", value_parser = model::parse_bytes, default_value = "0", requires = "disk_dir")]
+    disk_keep_free: u64,
     /// Conversations with fewer tokens are read again instead.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1024..), default_value_t = 8192, requires = "disk_dir")]
     disk_min_tokens: u32,
@@ -49,15 +53,11 @@ struct DiskArgs {
 }
 
 impl DiskArgs {
-    /// The options for the engine. The directory is opened once here, so that one that cannot
-    /// be used is an error before anything is served.
-    fn options(&self, origin: String) -> Result<Option<moe_engine::DiskOptions>, String> {
-        use moe_engine::shelf::{Keep, Shelf, ShelfConfig};
-        let Some(dir) = &self.disk_dir else {
-            return Ok(None);
-        };
-        let shelf = ShelfConfig {
-            dir: dir.clone(),
+    /// The directory and its limits.
+    fn shelf(&self, origin: String) -> Option<moe_engine::shelf::ShelfConfig> {
+        use moe_engine::shelf::{Keep, ShelfConfig};
+        Some(ShelfConfig {
+            dir: self.disk_dir.clone()?,
             keep: if self.disk_keep == "restarts" {
                 Keep::Restarts
             } else {
@@ -65,10 +65,26 @@ impl DiskArgs {
             },
             max_bytes: self.disk_bytes,
             max_bytes_per_day: self.disk_bytes_per_day,
+            keep_free: self.disk_keep_free,
             page: 1,
             origin,
+        })
+    }
+
+    /// Whether the directory can be used, if there is one.
+    fn check(&self) -> Result<(), String> {
+        self.shelf(String::new()).map_or(Ok(()), |shelf| {
+            moe_engine::shelf::Shelf::check_dir(&shelf).map_err(|e| format!("--disk-dir: {e}"))
+        })
+    }
+
+    /// The options for the engine. The directory is looked at once more, so that one that cannot
+    /// be used is an error before anything is served.
+    fn options(&self, origin: String) -> Result<Option<moe_engine::DiskOptions>, String> {
+        self.check()?;
+        let Some(shelf) = self.shelf(origin) else {
+            return Ok(None);
         };
-        Shelf::check_dir(&shelf).map_err(|e| format!("--disk-dir: {e}"))?;
         Ok(Some(moe_engine::DiskOptions {
             shelf,
             min_tokens: self.disk_min_tokens as usize,
@@ -785,6 +801,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     if !backend.rehearsal {
         Server::check_address(&config)
             .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
+        args.disk.check()?;
     }
     let draft = draft_policy(args, &backend, draft_variable.as_deref())?;
     // Without the file the server starts all the same and makes it when it is idle.
@@ -1164,6 +1181,7 @@ mod tests {
                 keep: Keep::Restarts,
                 max_bytes: 1 << 20,
                 max_bytes_per_day: 1 << 20,
+                keep_free: 0,
                 page: 1,
                 origin: format!("everything else{origin}"),
             })
@@ -1191,6 +1209,36 @@ mod tests {
             drop(s);
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn the_limits_of_the_disk_reach_the_shelf() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            disk: DiskArgs,
+            #[arg(long)]
+            grow_context: bool,
+        }
+        let dir = std::env::temp_dir().join(format!("moe-limits-{}", std::process::id()));
+        let limits = |more: &[&str]| {
+            let mut words = vec!["moe", "--grow-context", "--disk-dir", dir.to_str().unwrap()];
+            words.extend(more);
+            let cli = Cli::parse_from(words);
+            assert!(cli.grow_context);
+            let shelf = cli.disk.options(String::new()).unwrap().unwrap().shelf;
+            (shelf.max_bytes, shelf.max_bytes_per_day, shelf.keep_free)
+        };
+        let gb = 1 << 30;
+        assert_eq!(limits(&[]), (100 * gb, 200 * gb, 0));
+        let named = [
+            "--disk-bytes=30G",
+            "--disk-bytes-per-day=60G",
+            "--disk-keep-free=20G",
+        ];
+        assert_eq!(limits(&named), (30 * gb, 60 * gb, 20 * gb));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Saved conversations hold rows of the weights they were computed with.

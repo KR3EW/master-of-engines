@@ -327,7 +327,8 @@ and the next request that continues one gets it back from disk, with the same bi
 waits; the others go on. Whatever goes wrong with the disk costs reading the prompt again, never
 a wrong token.
 
-**Off by default: without `--disk-dir` no text and no state of a conversation is written.**
+**Off by default: without `--disk-dir` no text and no state of a conversation is written.** `scripts/serve.sh --disk` turns it
+on with limits that fit the disk ([user guide](user-guide.md#long-conversations)).
 
 | Option | Default | |
 |---|---|---|
@@ -336,6 +337,7 @@ a wrong token.
 | `--disk-keep restarts` | | Conversations outlive a restart. The key is in `DIR/shelf.key`, readable by you only: whoever can read your files, or a backup of them, can read the conversations. |
 | `--disk-bytes SIZE` | `100G` | Most space used. Files that can no longer be used go first, then what was used longest ago. |
 | `--disk-bytes-per-day SIZE` | `200G` | Most bytes written per day (UTC), to spare an SSD. Above it nothing is written until the next day. |
+| `--disk-keep-free SIZE` | `0` | So much of the disk stays free, whoever fills it. If less would be left nothing more is written until there is room again; what is there stays. `0`: not looked at. Not in 0.3.1 and older. |
 | `--disk-min-tokens N` | `8192` | Shorter conversations are read again instead. |
 | `--save-on-stop SECONDS` | `7` | With `--disk-keep restarts`: so long after the signal to stop conversations are still written. `0`: none. |
 
@@ -354,9 +356,19 @@ a wrong token.
 - **What a longer state of the same conversation replaces goes** at once. The one before it stays, and further ones each
   about half as long as the next. A client that goes back between two of them has more read again, with the same answer.
 - **A disk that hangs or is slower than reading the prompt again** is not waited for. The prompt is read, and the log
-  says so (`conversation_not_fetched`).
-- **To get rid of all files,** stop the server and empty the directory, `shelf.key` included. The next start
-  makes a new key.
+  says so (`conversation_not_fetched`). With `f32` that begins somewhere below 40 MB per second (computed): USB sticks, SD
+  cards and slow network drives are no use.
+- **A full disk** costs reading again, no answer. What could not be written is given up and counted in `disk_errors`, and the
+  log says why (`conversation_not_saved`). But `--disk-bytes` knows only the server's own files: if less than that is free, the
+  server can fill the disk for everybody else. `--disk-keep-free` prevents that. `scripts/serve.sh --disk` also takes no more
+  than half of what is free when it is called; a service keeps the number it was written with.
+- **A directory that cannot be used,** because others can open it or you cannot write there, ends the start with a reason. If
+  another server uses it, this one goes on without a disk and says `conversations stay in memory only`.
+- **If the disk is not mounted,** `moe serve` makes the directory in its place and fills the disk below. A service of `scripts/serve.sh --disk
+  --unit` does not start then, and neither does the container.
+- **To get rid of all files,** stop the server and call `scripts/serve.sh --clear-disk DIR`, or empty the directory yourself,
+  `shelf.key` included. The next start makes a new key. The files are deleted, not overwritten: with `--disk-keep restarts`
+  the old key may still be found on the medium by somebody who has the disk.
 
 #### When the server stops
 

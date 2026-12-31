@@ -442,22 +442,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     if moe_vk::null_driver::enabled() {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-        // SAFETY: a zeroed `statvfs` is valid, and the call only writes to it.
-        let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
-        // SAFETY: a terminated path and a valid place for the answer.
-        let ok = unsafe { libc::statvfs(path.as_ptr(), &raw mut fs) } == 0;
-        #[allow(clippy::unnecessary_cast)]
-        ok.then(|| fs.f_bavail as u64 * fs.f_frsize as u64)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        None
-    }
+    moe_engine::shelf::free_bytes(dir)
 }
 
 /// Lowers the priority of this thread and of those it starts.

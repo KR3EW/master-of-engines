@@ -215,6 +215,7 @@ impl Scene {
                     Disk::Full => 40_000,
                     _ => 1 << 40,
                 },
+                keep_free: 0,
                 page: PAGE,
                 origin: "test".into(),
             },
