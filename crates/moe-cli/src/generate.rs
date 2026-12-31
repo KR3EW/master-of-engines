@@ -126,6 +126,7 @@ pub fn run(args: &Args) -> Result<String, String> {
             logprobs: None,
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
             common: false,
             draft: None,

@@ -34,6 +34,7 @@ fn request(prompt: &[u32], max_tokens: u32, sampler: SamplerParams, seed: u64) -
         logprobs: None,
         prediction: Vec::new(),
         copy_texts: Vec::new(),
+        opening: None,
         cache_key: None,
         common: false,
         draft: None,

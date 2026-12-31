@@ -79,5 +79,5 @@ pub use model::{
     RowModel, Token, TokenPicker,
 };
 pub use shared::{BOUNDARY, SharedLookupConfig, SharedLookupSource};
-pub use stats::{SourceStats, Stats, WidthProbe};
+pub use stats::{OpeningStats, SourceStats, Stats, WidthProbe};
 pub use stop::{ByteStop, FinishReason, StopHook, StopRules, StopState};

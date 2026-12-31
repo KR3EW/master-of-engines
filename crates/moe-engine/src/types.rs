@@ -354,6 +354,11 @@ pub struct Request {
     /// the same with and without. At most [`moe_draft::COPY_TEXT_TOKENS`] tokens count, the last
     /// texts first.
     pub copy_texts: Vec<Vec<u32>>,
+    /// The token the output most likely begins with, for example the marker a chat model opens its
+    /// reasoning with. The first writing pass checks it in a row of its own
+    /// ([`moe_draft::Driver::set_opening`]): right, the token behind it comes in the same pass;
+    /// wrong, the row was in vain. The output is the same either way.
+    pub opening: Option<u32>,
     /// A key the client gave for its conversation (`prompt_cache_key`, or `user`). A held
     /// conversation last used under the same key is reused first; one under another key is
     /// never taken over, only copied. `None`: placement by the longest common prefix alone.
@@ -394,6 +399,7 @@ impl Request {
             logprobs: None,
             prediction: Vec::new(),
             copy_texts: Vec::new(),
+            opening: None,
             cache_key: None,
             common: false,
             draft: None,

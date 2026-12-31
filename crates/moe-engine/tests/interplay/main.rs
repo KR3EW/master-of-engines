@@ -653,9 +653,17 @@ impl Play {
             let leaves = r.one_in(5).then(|| r.below(u64::from(max) + 1) as usize);
             let leaves_after = r.one_in(5).then(|| r.of(&[0, 1, 5, 30, 200, 1000, 5000]));
             let (urgent, background) = (r.one_in(4), r.one_in(self.scene.behind));
+            // The scenes that found something once stay what they were.
+            let expects = self.seed % 2 == 1 && !FOUND.contains(&self.seed);
+            let opening = match mix(self.seed, self.requests) % 3 {
+                1 if expects => Some(cold(&c.prompt, 1)[0]),
+                2 if expects => Some(INST),
+                _ => None,
+            };
             let request = Request {
                 seed: Some(5),
                 sampler: SamplerParams::greedy(),
+                opening,
                 urgent,
                 background,
                 ..Request::new(c.prompt.clone(), max)

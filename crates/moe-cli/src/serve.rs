@@ -394,6 +394,14 @@ pub struct Args {
     /// a profile switches them on: blocks can change tokens.
     #[arg(long)]
     copy_numbered: bool,
+    /// `on`: a chat model opens its reasoning with a marker nobody sees. Expect it, and check it in
+    /// the first writing pass together with what comes behind it: the first visible text comes a
+    /// pass sooner, and beside prompts that wait also up to `--read-pause-ms`. Where the answer
+    /// begins otherwise it costs one row. The tokens are the same, except that with
+    /// `--copy-blocks` changes in scheduling can change individual ones. Needs drafts (not
+    /// `--draft off`). `off` (default): nothing is expected.
+    #[arg(long, default_value = "off", value_parser = ["on", "off"])]
+    expect_reasoning: String,
     /// With --vision: longest side a picture is read with, in pixels (default 1540, the most the
     /// model takes). A photo of 4032 x 3024 takes 2352 tokens at 1540 and 1064 at 1024, and the
     /// encoder about a third of the time; small print may become unreadable.
@@ -617,6 +625,23 @@ fn copies_numbered(
     Ok(true)
 }
 
+/// `--expect-reasoning`, a draft like any other: without drafts nothing is checked.
+fn expects_reasoning(
+    args: &Args,
+    backend: &model::BackendArgs,
+    variable: Option<&str>,
+) -> Result<bool, String> {
+    if args.expect_reasoning != "on" {
+        return Ok(false);
+    }
+    if draft_policy(args, backend, variable)? == moe_engine::Policy::Off {
+        return Err(
+            "--expect-reasoning needs drafts: leave out --draft off or MOE_DRAFT=off".into(),
+        );
+    }
+    Ok(true)
+}
+
 /// One sentence for the start log: what the free memory is enough for.
 fn room_message(
     room: moe_vk::backend::memory::ConversationRoom,
@@ -769,6 +794,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     grows_with_blocks(&backend)?;
     let draft_variable = std::env::var("MOE_DRAFT").ok();
     let copy_numbered = copies_numbered(args, &backend, draft_variable.as_deref())?;
+    let expect_reasoning = expects_reasoning(args, &backend, draft_variable.as_deref())?;
     if backend.profile.is_some() && backend.vision.is_some() && !backend.rehearsal {
         // Known now, not after minutes of loading.
         return Err(
@@ -956,6 +982,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     };
     config.priority = engine_config.priority != moe_engine::Priority::Off;
     config.copy_numbered = copy_numbered;
+    config.expect_reasoning = expect_reasoning;
     engine_config.read_in_turns = args.read_in_turns == "on";
     if engine_config.background && engine_config.max_held < 2 {
         return Err(
@@ -1405,6 +1432,27 @@ mod tests {
         ] {
             let e = on(none).unwrap_err();
             assert!(e.contains("--copy-rows"), "{e}");
+        }
+    }
+
+    /// Off unless asked for, and refused where nothing is drafted.
+    #[test]
+    fn the_marker_of_the_reasoning_is_expected_when_asked_for() {
+        let on = |more: &[&str], variable| {
+            let line = [&["serve", "--model", "m"], more].concat();
+            let args = Line::try_parse_from(line).map_err(|e| e.to_string())?.args;
+            expects_reasoning(&args, &args.backend, variable)
+        };
+        assert_eq!(on(&[], None), Ok(false));
+        assert_eq!(on(&["--expect-reasoning", "off"], Some("off")), Ok(false));
+        assert_eq!(on(&["--expect-reasoning", "on"], None), Ok(true));
+        assert!(on(&["--expect-reasoning", "maybe"], None).is_err());
+        for e in [
+            on(&["--expect-reasoning", "on", "--draft", "off"], None),
+            on(&["--expect-reasoning", "on"], Some("off")),
+        ] {
+            let e = e.unwrap_err();
+            assert!(e.contains("--expect-reasoning needs drafts"), "{e}");
         }
     }
 

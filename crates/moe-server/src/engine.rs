@@ -143,6 +143,10 @@ pub struct GenerateRequest {
     /// this request without their line numbers ([`crate::Config::copy_numbered`]). For copied
     /// drafts only, each text for itself; they must not change the output. Usually empty.
     pub copy_texts: Vec<Vec<u32>>,
+    /// The token the answer most likely begins with ([`crate::ChatCodec::opening`],
+    /// [`crate::Config::expect_reasoning`]). An engine may check it as a draft; it must not
+    /// change the output.
+    pub opening: Option<u32>,
     /// Request field `draft`: whether to compute draft rows for this request; `None` leaves
     /// it to the engine. It must not change the output.
     pub draft: Option<bool>,

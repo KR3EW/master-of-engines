@@ -120,6 +120,23 @@ This is about waiting, not about tokens per second. Several users send short pro
   calculated. For eight users the replay is too far off for the later ones, so we give no row.
 - The measured times are medians of 12 rounds each on December 23, 2026, from sending the request to the first text at the client.
 
+### `--expect-reasoning on`
+
+Also about waiting. The same rounds of version 0.1.2 as above, and the chat test with one user:
+
+| First visible text of the first user | Measured, 0.1.2 | Calculated with the option |
+|---|---:|---:|
+| 1 user, about 1,050 tokens | 0.99 s | 0.96 s |
+| 2 users | 0.90 s | 0.68 s |
+| 4 users | 0.89 s | 0.67 s |
+
+- **How it is calculated:** the measured time between the hidden marker and the first text (27 ms alone, 224 and 222 ms with two and
+  four users) goes away, and the first pass gets one more row (2 ms, from the measured times of passes with one and two rows).
+- **It assumes that the answer begins with the marker.** It did in all 644 stored answers with token ids.
+- **For several users this holds for `--join-prompts 1`.** Prompts that are read together begin together, and then it saves about a pass
+  or less.
+- Reading the prompt is by far the largest part for one user, and this option does not change it.
+
 ### Shortened copy blocks
 
 The corrected accounting of `--copy-blocks` is a fix, not a gain in speed. Replayed against the version before the fix: of 48 interrupted

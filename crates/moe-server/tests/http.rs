@@ -2416,6 +2416,35 @@ async fn numbered_files_are_given_to_copy_from() {
     assert_eq!(prompts.len(), 1);
 }
 
+/// The engine hears what the answer will begin with only if the server is told to expect it, and
+/// not where the answer goes on with a text of the client. The prompt stays what it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_marker_of_the_reasoning_is_expected_when_asked_for() {
+    let user = json!({"role": "user", "content": "Hello"});
+    let begun = json!({"role": "assistant", "content": "Well", "prefix": true});
+    let mut prompts = Vec::new();
+    for on in [false, true] {
+        let config = Config {
+            expect_reasoning: on,
+            ..test_config()
+        };
+        let server = start_with(say("ok"), config, capabilities(), Arc::new(ToyCodec)).await;
+        for (messages, expected) in [
+            (json!([user]), on.then_some(ToyCodec::THINK)),
+            (json!([user, begun]), None),
+        ] {
+            let reply = server
+                .post(&json!({"model": MODEL, "messages": messages}))
+                .await;
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            let sent = server.engine.last_request().unwrap();
+            assert_eq!(sent.opening, expected, "{on} {messages}");
+            prompts.push(sent.prompt);
+        }
+    }
+    assert_eq!(prompts[..2], prompts[2..]);
+}
+
 /// The toy codec, but plain text is encoded only once the other end of `gate` is dropped.
 struct GatedCodec {
     entered: std::sync::atomic::AtomicBool,

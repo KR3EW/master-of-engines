@@ -115,6 +115,7 @@ even with the same seed.
 |---|---|
 | `--join-prompts 8` | several people ask at the same moment. Prompts are read together; the first one waits a little longer, the last one much shorter |
 | `--first-token-first on` | off by default, not measured on a device. Several people ask at the same moment and the first answer should begin sooner: its first token does not wait while the next prompt is read. With reasoning on that token is not visible yet, and with `--join-prompts 8` there is often no difference. [What to expect](several-users.md#who-waits-for-whom) |
+| `--expect-reasoning on` | off by default, not measured on a device. The first visible text should come sooner with reasoning on: the marker before it is checked in the same pass. The largest effect is with two to four people who ask at the same moment, alone it is one pass. Not with `--draft off`. [What to expect](several-users.md#the-first-visible-text) |
 | `--pass-rule cost --probe-widths` | the server's initial estimates keep some users waiting while others write. The server occasionally tries a pass with all writers (up to eight), one row each, to learn what it costs. New in 0.3.1, off by default, not measured on a device. [How it decides](several-users.md#trying-wider-passes) |
 | `--priority asked` | you write while agents work. Requests with `"service_tier":"priority"` begin sooner |
 | `--background auto` | requests with `"service_tier":"flex"` run only while nobody else needs the machine |

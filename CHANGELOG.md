@@ -9,6 +9,9 @@
 - `moe serve --disk-keep-free SIZE` leaves so much of the disk free, whoever fills it. Off by default.
 - A directory for `--disk-dir` that others can open or that cannot be written to is refused before the model is loaded. Until now
   that was said after minutes of loading.
+- `moe serve --expect-reasoning on` checks the hidden marker that opens the reasoning as a draft in the first
+  writing pass, so that the first visible text comes a pass sooner. Off by default, not measured on the device.
+  `/v1/moe/stats` counts it under `expected_openings`.
 
 ## 0.3.1
 

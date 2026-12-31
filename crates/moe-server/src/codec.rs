@@ -6,7 +6,7 @@
 
 use moe_tokenizer::{
     ChatRequest, ContentPart, EncodedPrompt, Message, OutputEvent, OutputParser, PromptFormat,
-    ResponseFormat, Tekken,
+    ReasoningEffort, ResponseFormat, Tekken,
 };
 
 /// Why a request could not be encoded or output could not be parsed.
@@ -67,6 +67,13 @@ pub trait ChatCodec: Send + Sync + 'static {
     fn reasoning_efforts(&self) -> Vec<String>;
     /// The reasoning effort used when a request sets none.
     fn default_reasoning_effort(&self) -> Option<String>;
+    /// The token the answer to `prompt`, the encoded `request`, most likely begins with, if one is
+    /// that likely: the marker that opens the reasoning. It is only a guess for the engine to
+    /// check. The default is `None`.
+    fn opening(&self, request: &ChatRequest, prompt: &EncodedPrompt) -> Option<u32> {
+        let _ = (request, prompt);
+        None
+    }
     /// Encodes plain text (no prompt format, no control tokens), for the
     /// request field `prediction`. `Ok(None)`: the codec cannot, and the
     /// prediction is reported as ignored. The default is `Ok(None)`.
@@ -132,6 +139,15 @@ impl OutputSplitter for TekkenSplitter<'_> {
 impl ChatCodec for TekkenCodec {
     fn encode_chat(&self, request: &ChatRequest) -> Result<EncodedPrompt, CodecError> {
         Ok(self.format()?.encode_chat(request)?)
+    }
+
+    fn opening(&self, request: &ChatRequest, prompt: &EncodedPrompt) -> Option<u32> {
+        let default = || self.format().ok()?.default_reasoning_effort();
+        let effort = request.reasoning_effort.or_else(default)?;
+        if prompt.continues_assistant || effort == ReasoningEffort::None {
+            return None;
+        }
+        self.tokenizer.special_id("[THINK]")
     }
 
     fn encode_text(&self, text: &str) -> Result<Option<Vec<u32>>, CodecError> {
@@ -271,6 +287,11 @@ impl ToyCodec {
 }
 
 impl ChatCodec for ToyCodec {
+    fn opening(&self, request: &ChatRequest, prompt: &EncodedPrompt) -> Option<u32> {
+        (!prompt.continues_assistant && request.reasoning_effort != Some(ReasoningEffort::None))
+            .then_some(Self::THINK)
+    }
+
     fn encode_text(&self, text: &str) -> Result<Option<Vec<u32>>, CodecError> {
         Ok(Some(Self::text(text)))
     }

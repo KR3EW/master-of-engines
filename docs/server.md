@@ -287,6 +287,9 @@ Below a quarter of `--keep-free` nobody waits for the disk any more, and answers
 on later with the same tokens. Without `--disk-dir` a long conversation that was
 just used may take the free memory down to 8 GB for a while, because reading it again takes minutes.
 
+- **After 45 seconds without a request the buffers for reading prompts go back,** about 12 GB, and the next prompt builds them
+  again. The one time we measured it, with an early version, that prompt waited about half a second longer for its first token.
+  `--idle-release SECONDS` sets the time, `0` keeps the buffers. When the machine runs short of memory they go back all the same.
 - **Do not set `--keep-free` too low.** A program that takes several GB a second is faster than a hard disk.
 - **If the memory runs out all the same,** Linux ends the program that seems to hold the most, and it does not count the memory
   of the GPU. It would end something else, so the server raises its own `oom_score_adj` to 1000 and goes first (event
@@ -925,6 +928,8 @@ The engine of `moe serve` reports under `engine` in `/v1/moe/stats`, among other
   a prompt was read), `aborted`, `running`, `read_together` (prompts that shared a chunk with
   others, `--join-prompts`) and `times_together`, `first_token_passes` (passes with a first token that came
   before a prompt that waited, `--first-token-first`; one that begins several answers counts once);
+- `expected_openings`, with [`--expect-reasoning on`](several-users.md#the-first-visible-text): answers whose marker was
+  expected (`rows`) and those that did begin with it (`accepted_rows`);
 - `first_token`: time from a request's arrival to its first token (`requests`, `mean_s`, `max_s`,
   `last_s`);
 - `width_probes`, only with [`--probe-widths`](several-users.md#trying-wider-passes): for each number of rows (`rows`) the

@@ -61,6 +61,10 @@ pub struct Config {
     /// Give the engine the numbered files of a request without their line numbers to copy from
     /// ([`crate::GenerateRequest::copy_texts`]). It changes neither the prompt nor the answer.
     pub copy_numbered: bool,
+    /// Tell the engine that an answer with reasoning begins with the marker that opens it
+    /// ([`crate::GenerateRequest::opening`]), so that the first visible text comes a pass sooner.
+    /// It changes neither the prompt nor the answer.
+    pub expect_reasoning: bool,
     /// Requests that may wait for a free slot.
     pub max_queue: usize,
     /// Longest wait for a free slot.
@@ -102,6 +106,7 @@ impl Default for Config {
             background: false,
             priority: false,
             copy_numbered: false,
+            expect_reasoning: false,
             max_queue: 16,
             queue_timeout: Duration::from_secs(60),
             idle_timeout: None,

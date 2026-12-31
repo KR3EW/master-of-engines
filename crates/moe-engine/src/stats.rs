@@ -178,6 +178,9 @@ pub struct EngineStats {
     /// Copied chains ([`crate::EngineConfig::copy`]): passes, draft rows, accepted rows and
     /// chains that ended with a wrong token. Their rows are also in `draft_rows`.
     pub copied: moe_draft::CopyStats,
+    /// Expected first tokens ([`crate::Request::opening`]): rows spent on them and right ones,
+    /// each of which saved its answer a pass. Their rows are also in `draft_rows`.
+    pub openings: moe_draft::OpeningStats,
     /// Passes whose draft step was left out for a sure free source.
     pub sure_passes: u64,
     /// Prompt tokens over all requests.
@@ -468,6 +471,10 @@ impl EngineStats {
             "broken": self.copied.broken,
             "text_rows": self.copied.text_rows,
             "accepted_text_rows": self.copied.text_accepted,
+        });
+        value["expected_openings"] = json!({
+            "rows": self.openings.rows,
+            "accepted_rows": self.openings.accepted,
         });
         value["draft_steps_left_out"] = json!(self.sure_passes);
         value["cost_profile"] = json!(self.cost_profile);

@@ -281,6 +281,7 @@ impl Server {
             "background": config.background,
             "priority": config.priority,
             "copy_numbered": config.copy_numbered,
+            "expect_reasoning": config.expect_reasoning,
             "max_queue": config.max_queue,
             "queue_timeout_s": config.queue_timeout.as_secs_f64(),
             "idle_timeout_s": config.idle_timeout.map(|d| d.as_secs_f64()),
@@ -2067,6 +2068,10 @@ async fn chat_inner(
         },
     };
 
+    let opening = match inner.config.expect_reasoning {
+        true => inner.codec.opening(&params.chat, &prompt),
+        false => None,
+    };
     let mut copy_texts = Vec::new();
     if inner.config.copy_numbered && params.draft != Some(false) {
         let chat = std::mem::take(&mut params.chat);
@@ -2108,6 +2113,7 @@ async fn chat_inner(
             grammar: params.grammar.clone(),
             prediction,
             copy_texts,
+            opening,
             draft: params.draft,
             pass_rule: params.pass_rule.clone(),
             background: params.background,
