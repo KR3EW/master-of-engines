@@ -2024,9 +2024,22 @@ impl Played {
 
 /// Three chats in turn with memory for one and a half: every answer is that of a cold read. `each`
 /// runs before a turn, when nothing is asked of the engine.
-fn three_chats(s: &Setup, turns: u64, mut each: impl FnMut(u64)) {
-    let mut chats: Vec<Vec<u32>> = (0..3).map(|c| chat(&text(70 + c, 3000), c, 40)).collect();
-    for n in 0..turns {
+fn three_chats(s: &Setup, turns: u64, each: impl FnMut(u64)) {
+    go_on(s, &mut three_begun(), 0..turns, each);
+}
+
+fn three_begun() -> Vec<Vec<u32>> {
+    (0..3).map(|c| chat(&text(70 + c, 3000), c, 40)).collect()
+}
+
+/// These turns of [`three_chats`].
+fn go_on(
+    s: &Setup,
+    chats: &mut [Vec<u32>],
+    turns: std::ops::Range<u64>,
+    mut each: impl FnMut(u64),
+) {
+    for n in turns {
         for (c, prompt) in chats.iter_mut().enumerate() {
             each(n);
             let (answer, ..) = s.ask(prompt);
@@ -2153,41 +2166,37 @@ fn conversations_outlive_a_restart_only_with_the_same_origin() {
     assert!(run("one") >= 2900);
 }
 
-/// A disk that does not answer: files are pipes nobody writes to, so opening them blocks.
+/// A disk that does not answer: files are pipes nobody writes to, so opening them blocks. It
+/// answers while the first turns are written, however slowly: only then is there something to wait
+/// for, so the silence that counts as hanging is short for the later ones alone.
 #[cfg(unix)]
 #[test]
 fn a_disk_that_hangs_is_not_waited_for() {
     let dir = Shelved::new("hangs");
-    let limits = Limits {
-        silence: 300,
+    let limits = |silence| Limits {
+        keep: moe_engine::shelf::Keep::Restarts,
+        silence,
         ..Limits::default()
     };
-    let s = setup_disk(6000, Some(&dir), &limits);
-    let mut pipes = Vec::new();
+    let mut chats = three_begun();
+    let s = setup_disk(6000, Some(&dir), &limits(30_000));
+    go_on(&s, &mut chats, 0..2, |_| {});
+    assert_eq!(s.engine.stats().disk_errors, 0);
+    drop(s);
+    let s = setup_disk(6000, Some(&dir), &limits(300));
+    let pipes = Pipes::instead_of(dir.records("p-"));
+    assert!(!pipes.0.is_empty());
     let begun = std::time::Instant::now();
-    three_chats(&s, 4, |turn| {
-        if turn != 2 || !pipes.is_empty() {
-            return;
-        }
-        for file in dir.records("p-") {
-            std::fs::remove_file(&file).unwrap();
-            let made = std::process::Command::new("mkfifo").arg(&file).status();
-            assert!(made.unwrap().success());
-            pipes.push(file);
-        }
-    });
-    assert!(!pipes.is_empty() && begun.elapsed().as_secs() < 60);
+    go_on(&s, &mut chats, 2..4, |_| {});
+    assert!(begun.elapsed().as_secs() < 60);
     let stats = s.engine.stats();
-    assert!(stats.disk_fetch_slow >= 1 && stats.read_again_tokens > 0);
+    assert!(
+        stats.disk_fetch_slow >= 1 && stats.read_again_tokens > 0,
+        "{stats:?}"
+    );
     assert_eq!(stats.failed, 0);
     // The disk is back: the thread finds nothing usable and goes on.
-    for pipe in &pipes {
-        let open = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe);
-        drop(open);
-    }
+    drop(pipes);
 }
 
 /// Files that nobody writes to or reads from: whoever opens one waits.
@@ -2331,35 +2340,45 @@ fn a_disk_that_hangs_on_another_conversation_is_not_waited_for() {
     drop(pipes);
 }
 
-/// Three requests wait for the disk when it hangs: they are served in the order they came.
-#[cfg(unix)]
+/// Three requests wait for the disk when it hangs, before it has said what is there or while the
+/// first one is on its way: they are served in the order they came. How long the disk takes to
+/// write what they go on from is not left to the machine: one that is slower than the silence that
+/// counts as hanging would rightly be given up before the test begins.
 #[test]
 fn those_that_waited_for_the_disk_keep_their_order() {
-    let dir = Shelved::new("order");
-    let limits = Limits {
-        silence: 300,
-        ..Limits::default()
-    };
-    let s = setup_disk(3900, Some(&dir), &limits);
-    let chats: Vec<Vec<u32>> = (0..4).map(|c| text(740 + c, 3000)).collect();
-    let next: Vec<Vec<u32>> = (chats.iter().enumerate())
-        .map(|(c, chat)| turn(chat, &s.ask(chat).0, c as u64, 300 + 100 * c))
-        .collect();
-    until(&s, "they are written", |e| {
-        e.disk_saved >= 3 && e.room_evictions >= 3
-    });
-    let pipes = Pipes::instead_of(dir.records("p-"));
-    s.counters.begun.lock().unwrap().clear();
-    let answers: Vec<_> = (next.iter().take(3))
-        .map(|prompt| begin(&s, prompt, |_| {}))
-        .collect();
-    for (answer, prompt) in answers.into_iter().zip(&next) {
-        let (got, end) = answer.collect().unwrap();
-        assert_eq!((got, end.finish), (cold(prompt), Finish::Length));
+    for (case, orders) in [("asked", 0), ("on its way", 1)] {
+        let dir = Shelved::new(&format!("order-{orders}"));
+        let limits = Limits {
+            silence: 300,
+            ..Limits::default()
+        };
+        let mut p = play_disk(3900, &dir, &limits);
+        let chats: Vec<Vec<u32>> = (0..4).map(|c| text(740 + c, 3000)).collect();
+        let next: Vec<Vec<u32>> = (chats.iter().enumerate())
+            .map(|(c, chat)| turn(chat, &p.answer(chat, 24), c as u64, 300 + 100 * c))
+            .collect();
+        p.until("they are written", |p| {
+            p.stats().disk_saved == 4 && p.stats().room_evictions == 3
+        });
+        // Orders the disk still takes: the question, and not the pages.
+        p.stage.let_disk(orders);
+        p.s.counters.begun.lock().unwrap().clear();
+        let from = p.stage.time();
+        let answers: Vec<_> = (next.iter().take(3))
+            .map(|prompt| begin(&p.s, prompt, |_| {}))
+            .collect();
+        p.until("the disk is given up", |p| p.stats().disk_fetch_slow > 0);
+        let waited = p.stage.time() - from;
+        assert!(waited.as_millis() >= 300, "{case}: {waited:?}");
+        assert_eq!(p.stage.fetches_asked(), orders, "{case}");
+        for (answer, prompt) in answers.iter().zip(&next) {
+            assert_eq!(p.rest_of(answer, case), cold(prompt), "{case}");
+        }
+        let order = p.s.order_of(&[&next[0], &next[1], &next[2]]);
+        assert_eq!(order, [0, 1, 2], "{case}");
+        let stats = p.stats();
+        assert_eq!((stats.failed, stats.disk_fetched), (0, 0), "{case}");
     }
-    assert_eq!(s.order_of(&[&next[0], &next[1], &next[2]]), [0, 1, 2]);
-    assert!(s.engine.stats().disk_fetch_slow > 0);
-    drop(pipes);
 }
 
 /// Room on disk for one of two conversations: what had to go there is not taken for saved when
@@ -2888,17 +2907,22 @@ fn conversations_are_written_beside_the_last_answers() {
         users: 2,
         ..outliving()
     };
-    let s = setup_disk(u64::MAX, Some(&dir), &limits);
+    // On a stage: a slow disk would not be done before the answer is.
+    let mut p = play_disk(u64::MAX, &dir, &limits);
     let (idle, busy) = (text(830, 3000), text(831, 3000));
-    let (answer, ..) = s.ask(&idle);
-    let long = begin(&s, &busy, |r| r.max_tokens = 40_000);
-    while !matches!(long.recv(), Some(Event::Token { .. })) {}
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
-    s.engine.save_until(end);
-    until(&s, "the idle one is written", |e| e.disk_saved == 1);
-    let stats = s.engine.stats();
+    let answer = p.answer(&idle, 24);
+    let long = begin(&p.s, &busy, |r| r.max_tokens = 40_000);
+    p.until("it writes", |_| {
+        matches!(long.try_recv(), Ok(Event::Token { .. }))
+    });
+    let end = p.stage.now() + std::time::Duration::from_secs(600);
+    p.s.engine.save_until(end);
+    p.until("the idle one is written", |p| p.stats().disk_saved == 1);
+    let stats = p.stats();
     assert_eq!((stats.active, stats.failed), (1, 0), "the answer goes on");
-    s.engine.shutdown();
+    p.s.engine.ask_to_stop();
+    // From here on it runs freely.
+    drop(p);
     let (_, summary) = long.collect().unwrap();
     assert!(matches!(summary.finish, Finish::Error(_)));
     assert!(after_restart(&dir, &turn(&idle, &answer, 1, 20)) >= 2900);

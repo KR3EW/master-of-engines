@@ -3,11 +3,14 @@
 //! and the counters show it. The toy backend reads with the default implementation of the
 //! backend interface (one chunk per step).
 
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use moe_engine::stage::{Rounds, Stage};
 use moe_engine::toy::ToyBackend;
-use moe_engine::{Engine, EngineConfig, Event, Finish, Policy, Request, SamplerParams, Summary};
+use moe_engine::{
+    Engine, EngineConfig, Event, Finish, Generation, Policy, Request, SamplerParams, Summary,
+};
 
 const VOCAB: usize = 50;
 
@@ -25,16 +28,79 @@ fn prompt(seed: u32, len: usize) -> Vec<u32> {
         .collect()
 }
 
-fn slow_engine(chunk: usize, draft: Policy) -> Engine {
-    Engine::start(
-        ToyBackend::new(VOCAB, 3).with_pass_delay(Duration::from_millis(2)),
-        EngineConfig {
-            prefill_chunk: chunk,
-            draft,
-            ..EngineConfig::default()
-        },
-    )
-    .unwrap()
+/// An engine that does one round when it is told to, so that what happens beside what does not
+/// depend on how soon a thread of the test wakes up.
+struct Played {
+    // Goes before the engine does.
+    rounds: Rounds,
+    engine: Engine,
+}
+
+fn played(chunk: usize, draft: Policy) -> Played {
+    let stage = Arc::new(Stage::default());
+    let config = EngineConfig {
+        prefill_chunk: chunk,
+        draft,
+        ..EngineConfig::default()
+    };
+    Played {
+        rounds: stage.rounds(),
+        engine: Engine::start_on_stage(ToyBackend::new(VOCAB, 3), config, stage).unwrap(),
+    }
+}
+
+impl Played {
+    fn begin(&self, prompt: &[u32], max_tokens: u32, seed: u64) -> Heard {
+        let request = request(prompt, max_tokens, SamplerParams::default(), seed);
+        Heard {
+            generation: self.engine.generate(request).unwrap(),
+            read: 0,
+            tokens: Vec::new(),
+            end: None,
+        }
+    }
+
+    /// Rounds until it is so; all of `heard` listen after every one.
+    fn until(
+        &mut self,
+        what: &str,
+        heard: &mut [&mut Heard],
+        done: impl Fn(&[&mut Heard]) -> bool,
+    ) {
+        for _ in 0..10_000 {
+            if done(heard) {
+                return;
+            }
+            self.rounds.go(Duration::from_millis(2));
+            heard.iter_mut().for_each(|h| h.listen());
+        }
+        panic!("{what}: {:?}", self.engine.stats());
+    }
+}
+
+/// What has come of one generation.
+struct Heard {
+    generation: Generation,
+    /// Prompt tokens read.
+    read: u32,
+    tokens: Vec<u32>,
+    end: Option<Summary>,
+}
+
+impl Heard {
+    fn listen(&mut self) {
+        while let Ok(event) = self.generation.try_recv() {
+            match event {
+                Event::Prompt { processed, .. } => self.read = processed,
+                Event::Token { id, .. } => self.tokens.push(id),
+                Event::End(summary) => self.end = Some(summary),
+            }
+        }
+    }
+
+    fn finish(&self) -> Option<&Finish> {
+        self.end.as_ref().map(|end| &end.finish)
+    }
 }
 
 fn alone(prompt: &[u32], max_tokens: u32, seed: u64) -> Vec<u32> {
@@ -47,85 +113,24 @@ fn alone(prompt: &[u32], max_tokens: u32, seed: u64) -> Vec<u32> {
         .0
 }
 
-/// Events of one generation with the time they arrived.
-fn timed(generation: moe_engine::Generation) -> mpsc::Receiver<(Instant, Event)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        while let Some(event) = generation.recv() {
-            let end = matches!(event, Event::End(_));
-            if tx.send((Instant::now(), event)).is_err() || end {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-fn split(events: &[(Instant, Event)]) -> (Vec<u32>, Summary) {
-    let tokens = events
-        .iter()
-        .filter_map(|(_, e)| match e {
-            Event::Token { id, .. } => Some(*id),
-            _ => None,
-        })
-        .collect();
-    let summary = events
-        .iter()
-        .find_map(|(_, e)| match e {
-            Event::End(s) => Some(s.clone()),
-            _ => None,
-        })
-        .expect("an end event");
-    (tokens, summary)
-}
-
 #[test]
 fn a_writing_conversation_gets_tokens_while_a_long_prompt_is_read() {
-    let engine = slow_engine(64, Policy::Off);
+    let mut p = played(64, Policy::Off);
     let writer_prompt = prompt(1, 12);
     let reader_prompt = prompt(2, 2000);
-    let writer = timed(
-        engine
-            .generate(request(&writer_prompt, 400, SamplerParams::default(), 5))
-            .unwrap(),
-    );
+    let mut writer = p.begin(&writer_prompt, 400, 5);
     // Let the writer start writing first.
-    let first = writer.recv().unwrap();
-    assert!(matches!(first.1, Event::Prompt { .. }));
-    let mut writer_events = vec![first];
-    loop {
-        let event = writer.recv().unwrap();
-        let token = matches!(event.1, Event::Token { .. });
-        writer_events.push(event);
-        if token {
-            break;
-        }
-    }
-    let reader = timed(
-        engine
-            .generate(request(&reader_prompt, 8, SamplerParams::default(), 6))
-            .unwrap(),
-    );
-    let reader_events: Vec<_> = reader.iter().collect();
-    writer_events.extend(writer.iter());
-    let (reader_tokens, reader_summary) = split(&reader_events);
-    let (writer_tokens, writer_summary) = split(&writer_events);
-    assert_eq!(reader_summary.finish, Finish::Length);
-    assert_eq!(writer_summary.finish, Finish::Length);
-    // When the reader's prompt was in.
-    let read_at = reader_events
-        .iter()
-        .find_map(|(at, e)| match e {
-            Event::Prompt { processed, .. } if *processed == 1999 => Some(*at),
-            _ => None,
-        })
-        .expect("progress up to the end of the prompt");
-    let started_at = reader_events[0].0;
-    let during = writer_events
-        .iter()
-        .filter(|(at, e)| matches!(e, Event::Token { .. }) && *at > started_at && *at < read_at)
-        .count();
-    let stats = engine.stats();
+    p.until("it writes", &mut [&mut writer], |h| !h[0].tokens.is_empty());
+    let mut reader = p.begin(&reader_prompt, 8, 6);
+    let both = &mut [&mut writer, &mut reader];
+    p.until("the prompt is begun", both, |h| h[1].read > 0);
+    let before = both[0].tokens.len();
+    p.until("the prompt is read", both, |h| h[1].read == 1999);
+    let during = both[0].tokens.len() - before;
+    p.until("both are done", both, |h| h.iter().all(|h| h.end.is_some()));
+    assert_eq!(reader.finish(), Some(&Finish::Length));
+    assert_eq!(writer.finish(), Some(&Finish::Length));
+    let stats = p.engine.stats();
     println!(
         "writer tokens while the prompt of 2000 was read: {during}; interleaved passes {}, steps {}",
         stats.prefill_interleaved_passes, stats.prefill_steps
@@ -136,10 +141,10 @@ fn a_writing_conversation_gets_tokens_while_a_long_prompt_is_read() {
     assert!(stats.prefill_steps >= 2000 / 64);
     assert_eq!(stats.prefill_aborts, 0);
     assert_eq!(stats.first_tokens, 2);
-    assert!(writer_summary.first_token_time.is_some());
+    assert!(writer.end.unwrap().first_token_time.is_some());
     // Both as if alone.
-    assert_eq!(writer_tokens, alone(&writer_prompt, 400, 5));
-    assert_eq!(reader_tokens, alone(&reader_prompt, 8, 6));
+    assert_eq!(writer.tokens, alone(&writer_prompt, 400, 5));
+    assert_eq!(reader.tokens, alone(&reader_prompt, 8, 6));
     let json = stats.to_json();
     assert!(
         json["prefill"]["interleaved_write_passes"]
@@ -153,83 +158,56 @@ fn a_writing_conversation_gets_tokens_while_a_long_prompt_is_read() {
 
 #[test]
 fn a_short_prompt_is_not_held_up_by_a_long_one() {
-    let engine = slow_engine(64, Policy::Gate);
+    let mut p = played(64, Policy::Gate);
     let long = prompt(3, 3000);
     let short = prompt(4, 20);
-    let reader = timed(
-        engine
-            .generate(request(&long, 4, SamplerParams::default(), 1))
-            .unwrap(),
-    );
-    // Wait until the long prompt is being read.
-    loop {
-        let (_, event) = reader.recv().unwrap();
-        if let Event::Prompt { processed, .. } = event
-            && processed > 0
-        {
-            break;
-        }
-    }
-    let quick = engine
-        .generate(request(&short, 3, SamplerParams::default(), 2))
-        .unwrap()
-        .collect()
-        .unwrap();
-    let quick_done = Instant::now();
-    let rest: Vec<_> = reader.iter().collect();
-    let long_first_token = rest
-        .iter()
-        .find_map(|(at, e)| matches!(e, Event::Token { .. }).then_some(*at))
-        .expect("the long prompt writes");
+    let mut reader = p.begin(&long, 4, 1);
+    p.until("the long one is read", &mut [&mut reader], |h| {
+        h[0].read > 0
+    });
+    let mut quick = p.begin(&short, 3, 2);
+    let both = &mut [&mut reader, &mut quick];
+    p.until("the short one is done", both, |h| h[1].end.is_some());
     assert!(
-        quick_done < long_first_token,
+        both[0].tokens.is_empty() && both[0].read < 2999,
         "the short request waited for the long prompt"
     );
-    assert_eq!(quick.0, alone(&short, 3, 2));
-    assert_eq!(split(&rest).0, alone(&long, 4, 1));
-    let summary = &quick.1;
-    assert!(summary.first_token_time.unwrap() < Duration::from_secs(5));
+    p.until("the long one is done", both, |h| h[0].end.is_some());
+    assert_eq!(quick.tokens, alone(&short, 3, 2));
+    assert_eq!(reader.tokens, alone(&long, 4, 1));
+    // On the clock of the stage, two milliseconds a round.
+    let first = quick.end.unwrap().first_token_time.unwrap();
+    assert!(first < Duration::from_millis(40), "{first:?}");
 }
 
 #[test]
 fn a_cancelled_prompt_keeps_what_was_read_and_continues_alike() {
     for chunk in [64, 100] {
-        let engine = slow_engine(chunk, Policy::Gate);
+        let mut p = played(chunk, Policy::Gate);
         let long = prompt(5, 1500);
-        let generation = engine
-            .generate(request(&long, 12, SamplerParams::default(), 9))
-            .unwrap();
+        let mut first = p.begin(&long, 12, 9);
         // Cancel once a few chunks are in.
-        loop {
-            match generation.recv().unwrap() {
-                Event::Prompt { processed, .. } if processed as usize >= 4 * chunk => break,
-                Event::Prompt { .. } => {}
-                other => panic!("unexpected event {other:?}"),
-            }
-        }
-        generation.cancel();
-        let summary = loop {
-            if let Event::End(summary) = generation.recv().unwrap() {
-                break summary;
-            }
-        };
-        assert_eq!(summary.finish, Finish::Cancelled);
-        let stats = engine.stats();
+        let some = 4 * chunk as u32;
+        p.until("some is read", &mut [&mut first], |h| h[0].read >= some);
+        first.generation.cancel();
+        p.until("it ends", &mut [&mut first], |h| h[0].end.is_some());
+        assert_eq!(first.finish(), Some(&Finish::Cancelled));
+        let stats = p.engine.stats();
         assert_eq!(stats.prefill_aborts, 1);
         assert_eq!(stats.held, 1);
         let kept = stats.held_tokens;
+        // At most the chunk that was under way comes on top.
         assert!(
-            kept >= 4 * chunk as u64 && kept < 1499,
-            "{kept} tokens kept"
+            kept >= u64::from(some) && kept <= u64::from(first.read) + chunk as u64,
+            "{kept} tokens kept, {} read",
+            first.read
         );
         // The same request again continues from there and writes the same tokens.
-        let (tokens, again) = engine
-            .generate(request(&long, 12, SamplerParams::default(), 9))
-            .unwrap()
-            .collect()
-            .unwrap();
-        assert_eq!(u64::from(again.cached_tokens), kept);
-        assert_eq!(tokens, alone(&long, 12, 9), "chunk {chunk}");
+        let mut again = p.begin(&long, 12, 9);
+        p.until("it is done", &mut [&mut again], |h| h[0].end.is_some());
+        let summary = again.end.unwrap();
+        assert_eq!(u64::from(summary.cached_tokens), kept);
+        assert_eq!(again.tokens, alone(&long, 12, 9), "chunk {chunk}");
     }
 }
 

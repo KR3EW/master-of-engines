@@ -469,7 +469,7 @@ fn cancelling_stops_the_work_and_keeps_the_engine_usable() {
     let generation = slow
         .generate(request(&prompt(1, 8), 20_000, SamplerParams::default(), 1))
         .unwrap();
-    let mut seen = 0;
+    let (mut seen, mut at_cancel) = (0, 0);
     let summary = loop {
         match generation
             .recv()
@@ -479,6 +479,8 @@ fn cancelling_stops_the_work_and_keeps_the_engine_usable() {
                 seen += 1;
                 if seen == 5 {
                     generation.cancel();
+                    // Of the engine: this thread may hear of the fifth token late.
+                    at_cancel = counters.passes.load(Ordering::Relaxed);
                 }
             }
             Event::End(summary) => break summary,
@@ -486,7 +488,9 @@ fn cancelling_stops_the_work_and_keeps_the_engine_usable() {
         }
     };
     assert_eq!(summary.finish, Finish::Cancelled);
-    assert!(seen < 200, "{seen} tokens after cancelling at 5");
+    // The pass that is under way ends, and one more may have begun meanwhile.
+    let passes = counters.passes.load(Ordering::Relaxed) - at_cancel;
+    assert!(passes <= 2, "{passes} passes after cancelling");
 
     // Cancel while reading: the prompt is long, the handle is dropped at once.
     let long = prompt(3, 20_000);
