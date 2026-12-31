@@ -804,6 +804,53 @@ pub fn plan_with(
     vulkan_plan(checkpoint, &mut opts, args.hold)
 }
 
+/// What tells the weights in `dir` from others with the same names and sizes: a fingerprint of the
+/// parameters, and of each weight file its size, a fingerprint and its times. The fingerprint reads
+/// the header and a few places, so it can miss a model of which only some layers were trained
+/// further; a copy can keep the time of the last change, but on Unix nothing keeps the time of the
+/// last change of the file itself (ctime). A file that was only moved or copied counts as another
+/// one. Takes milliseconds.
+pub fn identity(dir: &Path) -> Result<serde_json::Value, String> {
+    use std::io::Read as _;
+    let named = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let since = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH);
+    let mut out = serde_json::Map::new();
+    for entry in std::fs::read_dir(dir).map_err(named)? {
+        let path = entry.map_err(named)?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let weights = name.ends_with(".safetensors");
+        if !weights && name != "params.json" {
+            continue;
+        }
+        let source = if weights {
+            // The header: its length in eight bytes, then the table.
+            let mut length = [0; 8];
+            std::fs::File::open(&path)
+                .and_then(|mut f| f.read_exact(&mut length))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let header = u64::from_le_bytes(length).saturating_add(8);
+            moe_pack::SourceFingerprint::quick(&path, header)
+        } else {
+            moe_pack::SourceFingerprint::full(&path)
+        }
+        .map_err(|e| e.to_string())?;
+        let mut entry =
+            serde_json::json!({"bytes": source.size, "fingerprint": source.digest.to_string()});
+        if weights {
+            let meta = std::fs::metadata(&path).map_err(named)?;
+            let written = meta.modified().map_err(named)?;
+            entry["written"] = format!("{:?}", since(written)).into();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                entry["changed"] = format!("{}.{:09}", meta.ctime(), meta.ctime_nsec()).into();
+            }
+        }
+        out.insert(name.into_owned(), entry);
+    }
+    Ok(out.into())
+}
+
 /// Opens the checkpoint in `dir`. No weight is read.
 pub fn open_headers(dir: &Path) -> Result<MistralCheckpoint, String> {
     MistralCheckpoint::open(dir).map_err(|e| format!("model directory: {e}"))
