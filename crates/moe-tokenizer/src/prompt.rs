@@ -20,6 +20,8 @@
 //! are ordered like the calls they answer, and malformed conversations are
 //! rejected with [`Error::InvalidRequest`].
 
+use std::collections::{HashMap, HashSet};
+
 use crate::error::{Error, Result};
 use crate::parser::OutputParser;
 use crate::pyjson::{self, Value};
@@ -692,22 +694,18 @@ impl<'a> PromptFormat<'a> {
                     // Results follow the order of the calls; results without
                     // a call go last. Equal ids are told apart by the
                     // position of the last result with that id.
-                    let last_position = |id: &str| {
-                        results
-                            .iter()
-                            .rposition(|(other, _)| *other == id)
-                            .unwrap_or(0)
-                    };
+                    // Collecting keeps the last place of an id.
+                    let ids = results.iter().enumerate();
+                    let last_position: HashMap<&str, usize> =
+                        ids.map(|(at, (id, _))| (*id, at)).collect();
+                    let ids = call_ids.iter().enumerate();
+                    let calls: HashMap<&str, usize> =
+                        ids.map(|(at, id)| (id.as_str(), at)).collect();
                     let keys: Vec<(usize, usize)> = results
                         .iter()
                         .map(|(id, _)| {
-                            (
-                                call_ids
-                                    .iter()
-                                    .rposition(|call| call == id)
-                                    .unwrap_or(usize::MAX),
-                                last_position(id),
-                            )
+                            let call = calls.get(id).copied().unwrap_or(usize::MAX);
+                            (call, last_position[id])
                         })
                         .collect();
                     let mut order: Vec<usize> = (0..results.len()).collect();
@@ -763,8 +761,8 @@ impl<'a> PromptFormat<'a> {
         }
 
         // Tool calls and tool results pair up by id.
-        let mut expected: Vec<&str> = Vec::new();
-        let mut observed: Vec<&str> = Vec::new();
+        let mut expected: HashSet<&str> = HashSet::new();
+        let mut observed: HashSet<&str> = HashSet::new();
         for message in messages {
             match message {
                 Normalized::Tool { tool_call_id, .. } => {
@@ -774,7 +772,7 @@ impl<'a> PromptFormat<'a> {
                     if !expected.contains(&tool_call_id.as_str()) {
                         return Err(invalid("unexpected tool call id in tool results"));
                     }
-                    observed.push(tool_call_id);
+                    observed.insert(tool_call_id);
                 }
                 Normalized::Assistant { tool_calls, .. } => {
                     if expected.len() != observed.len() {
@@ -785,10 +783,9 @@ impl<'a> PromptFormat<'a> {
                     expected.clear();
                     observed.clear();
                     for call in tool_calls {
-                        if expected.contains(&call.id.as_str()) {
+                        if !expected.insert(&call.id) {
                             return Err(invalid("duplicate tool call id in assistant message"));
                         }
-                        expected.push(&call.id);
                     }
                 }
                 _ => {}
