@@ -728,11 +728,8 @@ impl VkBackend {
     fn reading_bytes(&self) -> u64 {
         let Some(m) = &self.memory else { return 0 };
         let bytes = |c| crate::prefill::run::context_bytes(&self.model, &self.opts.prefill, c);
-        let grown = if self.prefill.is_some() || self.reads_prompt() {
-            bytes(m.prefill).saturating_sub(bytes(m.opts.classes[0]))
-        } else {
-            0
-        };
+        // The class says it also while a step has the path in its hands.
+        let grown = bytes(m.prefill).saturating_sub(bytes(m.opts.classes[0]));
         let resident = if self.resident.is_some() {
             super::prefill_glue::prefill_bytes(&self.model.desc, &self.opts)
         } else {
